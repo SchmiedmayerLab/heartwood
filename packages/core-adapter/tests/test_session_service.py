@@ -2096,6 +2096,7 @@ def test_later_reports_of_a_refused_action_identity_are_not_journaled(tmp_path: 
     [
         (BackendErrorCode.ACTION_OUTCOME_UNKNOWN, "unknown execution outcome"),
         (BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE, "original agent runtime"),
+        (BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL, "larger input window"),
     ],
 )
 def test_reconciled_fatal_outcome_blocks_a_new_command_before_backend_work(

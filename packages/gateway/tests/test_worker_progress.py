@@ -22,12 +22,19 @@ from typing import Any, cast
 import httpx
 import pytest
 from openhands.sdk import Agent, RemoteConversation
+from openhands.sdk.context.condenser.utils import get_total_token_count
 from openhands.sdk.conversation import ConversationExecutionStatus
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.impl.remote_conversation import RemoteEventsList
 from openhands.sdk.conversation.request import StartConversationRequest
 from openhands.sdk.conversation.state import ConversationState
-from openhands.sdk.event import ActionEvent, MessageEvent, ObservationEvent, StreamingDeltaEvent
+from openhands.sdk.event import (
+    ActionEvent,
+    MessageEvent,
+    ObservationEvent,
+    StreamingDeltaEvent,
+    SystemPromptEvent,
+)
 from openhands.sdk.event import Event as OpenHandsEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
@@ -35,6 +42,7 @@ from openhands.sdk.security import SecurityRisk
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool.builtins.think import ThinkAction, ThinkExecutor, ThinkObservation
+from openhands.sdk.tool.client_tool import ClientToolSpec
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.terminal import TerminalAction
 
@@ -761,6 +769,40 @@ def test_pinned_agent_server_branch_extends_by_its_parent_links(
     assert later[: len(first)] == first
     assert len(later) == len(first) + 3
     assert [event.id for event in later] == _snapshot_ids(agent_server, identity)
+
+
+def test_pinned_agent_server_records_the_fixed_prompt_with_the_first_message(
+    agent_server: httpx.Client, tmp_path: Path
+) -> None:
+    # The gateway counts this prompt, with the research-service schemas the worker adds,
+    # before it starts the first run.
+    service = ClientToolSpec(
+        name="catalog__list_datasets",
+        description="List the synthetic datasets of the project.",
+        parameters={"type": "object", "properties": {}},
+    )
+    llm = TestLLM(model="test-model")
+    request = StartConversationRequest(
+        agent=Agent(llm=llm, tools=[]),
+        workspace=LocalWorkspace(working_dir=tmp_path / "worker-workspace"),
+        client_tools=[service],
+        autotitle=False,
+    )
+    identity = _create(agent_server, request)
+    branch, _paths = _admitted_branch(agent_server, request, identity)
+    assert not any(isinstance(event, SystemPromptEvent) for event in branch.read().events)
+
+    sent = agent_server.post(
+        f"/api/conversations/{identity}/events",
+        json={"role": "user", "content": [{"type": "text", "text": "Begin."}], "run": False},
+    )
+    assert sent.status_code == 200
+    prompt = next(event for event in branch.read().events if isinstance(event, SystemPromptEvent))
+    assert service.name in {tool.name for tool in prompt.tools}
+    without_service = prompt.model_copy(
+        update={"tools": [tool for tool in prompt.tools if tool.name != service.name]}
+    )
+    assert get_total_token_count([prompt], llm) > get_total_token_count([without_service], llm)
 
 
 def _tool_call(call_id: str, name: str, arguments: dict[str, str]) -> MessageToolCall:

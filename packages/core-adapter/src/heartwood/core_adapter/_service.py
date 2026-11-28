@@ -496,12 +496,14 @@ class SessionService:
                     None,
                 )
                 if fatal_error is not None:
-                    incompatible = BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE.value
-                    unavailable_reason = f"{command_kind} is unavailable because this session " + (
-                        "requires its original agent runtime"
-                        if fatal_error.payload.get("code") == incompatible
-                        else "has an unknown execution outcome"
-                    )
+                    unavailable_reason = f"{command_kind} is unavailable because this session " + {
+                        BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE.value: (
+                            "requires its original agent runtime"
+                        ),
+                        BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL.value: (
+                            "needs a model with a larger input window"
+                        ),
+                    }.get(str(fatal_error.payload.get("code")), "has an unknown execution outcome")
             first_sequence = self.store.next_sequence()
             self.store.accept_command(
                 command_id=command.command_id,

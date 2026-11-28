@@ -235,6 +235,16 @@ Keep its history and start a new session in the same project to continue working
 To resume the original conversation, use the Heartwood version that created it.
 Do not edit or delete the persistence marker to bypass this check; pending actions must not be replayed against an unqualified runtime.
 
+### `HW-AGENT-014`: Model Input Window Is Too Small
+
+The session's fixed prompt leaves too little of the model's input window for the conversation.
+The fixed prompt is the system prompt together with the schemas of every tool the session offers, including the tools of enabled research services.
+When a conversation exceeds a token limit of three quarters of the model's input window, OpenHands condenses it to half of that limit and always keeps the fixed prompt and the first message.
+Heartwood refuses the session at its first message, before any model request, when the fixed prompt, the first message and a reserve of 2,048 tokens for the latest message do not fit in that half.
+Without this check, every condensation would drop the latest message and the agent would answer an earlier request.
+A latest message longer than the reserve can still be dropped by condensation.
+Select a model with a larger input window or enable fewer research services, then continue in a new session.
+
 ### `HW-AGENT-999`: The Agent Runtime Reported an Error
 
 An execution backend returned an error without a more specific stable code.

@@ -25,6 +25,7 @@ import pytest
 from litellm.types.utils import Delta, StreamingChoices
 from openhands.sdk import LLM, Agent, LLMStreamChunk, LocalConversation, Tool
 from openhands.sdk.agent import base as agent_base
+from openhands.sdk.context.condenser.utils import get_total_token_count
 from openhands.sdk.conversation import (
     BaseConversation,
     ConversationExecutionStatus,
@@ -34,9 +35,11 @@ from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    LLMConvertibleEvent,
     MessageEvent,
     ObservationEvent,
     PauseEvent,
+    SystemPromptEvent,
     UserRejectObservation,
 )
 from openhands.sdk.event import (
@@ -71,6 +74,7 @@ from openhands.sdk.subagent import (
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import ToolDefinition
 from openhands.sdk.tool.builtins.finish import FinishAction, FinishObservation, FinishTool
+from openhands.sdk.tool.client_tool import ClientToolSpec
 from openhands.sdk.tool.schema import Action, Observation
 from openhands.tools import TaskTrackerTool, TerminalTool
 from openhands.tools.file_editor import FileEditorAction
@@ -1393,6 +1397,84 @@ def test_real_sdk_test_llm_turn_runs_in_background_and_reconciles_once(
         == ()
     )
     backend.close()
+
+
+@pytest.mark.parametrize(
+    ("max_input_tokens", "admitted"), [(16_384, False), (24_576, False), (32_768, True)]
+)
+def test_a_fixed_prompt_above_half_the_condenser_limit_is_refused_before_any_request(
+    tmp_path: Path, max_input_tokens: int, admitted: bool
+) -> None:
+    # Heartwood's own tools and research services make the fixed prompt; condensation keeps
+    # it and fills the rest of half its limit with the newest events.
+    services = [
+        ClientToolSpec(
+            name=f"catalog__synthetic_{index}",
+            description="Return one synthetic catalog record. " * 40,
+            parameters={
+                "type": "object",
+                "properties": {"identifier": {"type": "string", "description": "Record."}},
+                "required": ["identifier"],
+            },
+        )
+        for index in range(6)
+    ]
+    llm = TestLLM.from_messages([_assistant_message("Analysis complete.")])
+    profile = _local_profile(max_input_tokens=max_input_tokens, max_output_tokens=1_024)
+
+    def factory(
+        callback: Callable[[OpenHandsEvent], None],
+        token_callback: Callable[[LLMStreamChunk], None],
+    ) -> BaseConversation:
+        workspace = tmp_path / "workspace"
+        return LocalConversation(
+            agent=backend._build_agent(llm, skills=[], workspace=workspace),
+            workspace=workspace,
+            persistence_dir=tmp_path / "openhands",
+            client_tools=services,
+            callbacks=[callback],
+            token_callbacks=[token_callback],
+            visualizer=None,
+            delete_on_close=False,
+        )
+
+    backend = OpenHandsSdkBackend(
+        profile=profile,
+        workspace=tmp_path / "workspace",
+        persistence_dir=tmp_path / "openhands",
+        conversation_key="fixed-prompt",
+        env={},
+        conversation_factory=factory,
+    )
+    try:
+        conversation = backend._get_conversation()
+        immediate = backend.submit_turn(session_id="session-1", prompt="Analyze synthetic data")
+        # Condensation keeps the system prompt with its tool schemas and the first message.
+        kept = [
+            event
+            for event in cast(LocalConversation, conversation).state.events
+            if isinstance(event, LLMConvertibleEvent)
+        ][:2]
+        assert [type(event) for event in kept] == [SystemPromptEvent, MessageEvent]
+        fixed = get_total_token_count(kept, llm)
+        limit = _context_condenser_settings(profile).max_tokens
+        assert limit == max_input_tokens * 3 // 4
+        assert (fixed + 2_048 <= limit // 2) is admitted
+        if not admitted:
+            assert immediate == (
+                BackendErrorEvent(error_code=BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL),
+            )
+            assert llm.call_count == 0
+            assert not backend._run_active()
+            # The session stays refused; a later message starts no run either.
+            assert backend.submit_turn(session_id="session-1", prompt="Try again") == immediate
+            assert llm.call_count == 0
+            return
+        assert isinstance(immediate[0], BackendLifecycleEvent)
+        _wait_for_lifecycle(backend, BackendLifecycle.FINISHED)
+        assert llm.call_count == 1
+    finally:
+        backend.close()
 
 
 def test_child_completion_during_usage_projection_uses_one_snapshot(

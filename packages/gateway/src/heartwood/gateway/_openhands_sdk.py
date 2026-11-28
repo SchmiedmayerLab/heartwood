@@ -30,6 +30,7 @@ os.environ.setdefault("LOG_LEVEL", "ERROR")
 os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")
 
 from openhands.sdk import LLM, Agent, AgentContext, LLMStreamChunk, LocalConversation, Tool
+from openhands.sdk.context.condenser.utils import get_total_token_count
 from openhands.sdk.conversation import (
     BaseConversation,
     ConversationExecutionStatus,
@@ -42,10 +43,12 @@ from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
     Event,
+    LLMConvertibleEvent,
     MessageEvent,
     ObservationBaseEvent,
     ObservationEvent,
     StreamingDeltaEvent,
+    SystemPromptEvent,
     UserRejectObservation,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
@@ -191,6 +194,9 @@ _AGENT_LLM_ESTIMATED_CHARS_PER_TOKEN = 4
 _AGENT_CONDENSER_INPUT_FRACTION = 0.75
 _AGENT_CONDENSER_MAX_EVENTS = 240
 _AGENT_CONDENSER_KEEP_FIRST = 2
+# Input tokens that the condensed view must hold beside the fixed prompt and the first
+# message, which condensation keeps: room for the researcher's latest message.
+_AGENT_TURN_TOKEN_RESERVE = 2_048
 _AGENT_MAX_ITERATIONS_PER_RUN = 100
 _AGENT_PROGRESS_POLL_SECONDS = 0.25
 _AGENT_REMOTE_PROGRESS_FALLBACK_SECONDS = 5.0
@@ -326,6 +332,8 @@ class OpenHandsSdkBackend:
             raise OpenHandsSdkError("Choose one conversation factory")
         self._worker_context = worker_context
         self._worker_creation_attempted = False
+        self._worker_llm: LLM | None = None
+        self._fixed_prompt_admitted = False
         self._conversation_factory = conversation_factory or (
             self._worker_conversation_factory
             if worker_context is not None
@@ -634,8 +642,12 @@ class OpenHandsSdkBackend:
             )
         try:
             conversation.send_message(prompt, sender=sender)
+            # OpenHands records the fixed prompt with the first message, before any run.
+            fixed_prompt_error = self._fixed_prompt_error(conversation)
         except Exception as error:
             return (_backend_error(error),)
+        if fixed_prompt_error is not None:
+            return (BackendErrorEvent(error_code=fixed_prompt_error),)
         if self._run_active():
             return ()
         if not self._start_run(session_id=session_id, conversation=conversation):
@@ -1008,8 +1020,9 @@ class OpenHandsSdkBackend:
             api_mode=self._api_mode,
         )
         options["api_key"] = placeholder
+        self._worker_llm = LLM(**options)
         agent = self._build_agent(
-            LLM(**options), skills=list(context.skills), workspace=Path("/workspace")
+            self._worker_llm, skills=list(context.skills), workspace=Path("/workspace")
         )
         analyzer, confirmation = _security_configuration()
         request = StartConversationRequest(
@@ -1050,6 +1063,38 @@ class OpenHandsSdkBackend:
             raise OpenHandsSdkError("Worker conversation requires outside reconciliation") from None
         self._security_analyzer = analyzer
         return conversation
+
+    def _fixed_prompt_error(self, conversation: BaseConversation) -> BackendErrorCode | None:
+        """Refuse a fixed prompt that leaves condensation no room for the latest message.
+
+        OpenHands condenses to half of its token limit and always keeps the system prompt,
+        its tool schemas and the first message; the rest of that half holds the newest
+        events. A kept prefix that fills it makes every condensation drop the researcher's
+        latest message, so the agent would answer an earlier one.
+        """
+        limit = _context_condenser_settings(self.profile).max_tokens
+        if limit is None or self._fixed_prompt_admitted:
+            return None
+        llm = (
+            self._worker_llm
+            if isinstance(conversation, RemoteConversation)
+            else _conversation_state(conversation).agent.llm
+        )
+        kept = [
+            event
+            for event in self._read(conversation).branch
+            if isinstance(event, LLMConvertibleEvent)
+        ][:_AGENT_CONDENSER_KEEP_FIRST]
+        if llm is None or not any(isinstance(event, SystemPromptEvent) for event in kept):
+            return BackendErrorCode.INVALID_STATE
+        count = get_total_token_count(kept, llm)
+        if count <= 0:
+            # OpenHands reports a failed count as zero; an uncounted prompt is not admitted.
+            return BackendErrorCode.INVALID_STATE
+        if count + _AGENT_TURN_TOKEN_RESERVE > limit // 2:
+            return BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL
+        self._fixed_prompt_admitted = True
+        return None
 
     def _read(self, conversation: BaseConversation) -> _ConversationRead:
         """Read the conversation's active branch, status and usage.

@@ -592,7 +592,7 @@ def _service(
         base_url=provider.base_url,
         credential_kind="environment",
         api_key_env=_API_KEY_NAME,
-        max_input_tokens=16_384,
+        max_input_tokens=32_768,
         max_output_tokens=256,
     )
     return _service_for_profile(
@@ -613,7 +613,7 @@ def _responses_service(
         base_url=provider.base_url,
         credential_kind="environment",
         api_key_env=_API_KEY_NAME,
-        max_input_tokens=16_384,
+        max_input_tokens=32_768,
         max_output_tokens=256,
     )
     return _service_for_profile(

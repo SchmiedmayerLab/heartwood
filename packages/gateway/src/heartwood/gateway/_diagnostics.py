@@ -211,6 +211,13 @@ _DIAGNOSTICS: dict[str, DiagnosticDefinition] = {
         "Keep the session history and start a new session, or use the original Heartwood version.",
         "/reference/troubleshooting/#hw-agent-013-session-runtime-is-incompatible",
     ),
+    "agent-model-input-window": DiagnosticDefinition(
+        "HW-AGENT-014",
+        "The model's input window is too small for this session's tools",
+        "Select a model with a larger input window or enable fewer research services, "
+        "then continue in a new session.",
+        "/reference/troubleshooting/#hw-agent-014-model-input-window-is-too-small",
+    ),
     "agent-unknown": DiagnosticDefinition(
         "HW-AGENT-999",
         "The agent runtime reported an error",

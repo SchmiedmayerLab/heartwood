@@ -47,7 +47,7 @@ projects:
     members:
       - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001
     budgets:
-      inference: "0.012"
+      inference: "0.020192"
 
 researchers:
   - subject: 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001
@@ -92,9 +92,11 @@ hub:
 # input and 500 output tokens.
 inference:
   models:
-    # OpenHands refuses a model whose input window is below 16384 tokens.
+    # The window holds the fixed prompt of a session with the catalog, jobs and planning
+    # tools, about 8300 tokens, and room for condensation, which Heartwood checks against
+    # half of three quarters of the window.
     - name: synthetic-coder
-      maxInputTokens: 16384
+      maxInputTokens: 32768
       maxOutputTokens: 1024
       supportsToolCalls: true
       litellmParams:

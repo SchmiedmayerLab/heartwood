@@ -104,7 +104,7 @@ def _service(tmp_path: Path, fakes: RunningFakes) -> SessionService:
         base_url=fakes.inference_url,
         credential_kind="environment",
         api_key_env=_KEY_NAME,
-        max_input_tokens=16_384,
+        max_input_tokens=32_768,
         max_output_tokens=256,
     )
     environment = {_KEY_NAME: INFERENCE_API_KEY}
