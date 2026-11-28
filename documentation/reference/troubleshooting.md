@@ -193,6 +193,8 @@ Inspect the project files and Activity & audit, then continue in a new session o
 ### `HW-AGENT-007`: An Agent Turn Has an Unknown Outcome
 
 Heartwood stopped during a model turn before OpenHands recorded a stable completion boundary.
+Heartwood reports the same code when the session history contradicts itself, for example when the agent proposes a second action under an identity it already used.
+Heartwood refuses such a proposal, and the session accepts no further commands.
 Do not repeat the task blindly because the provider may already have processed the request.
 Inspect the session replay and Activity & audit, then continue in a new session.
 

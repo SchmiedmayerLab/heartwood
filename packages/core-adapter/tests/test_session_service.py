@@ -533,6 +533,17 @@ def test_decision_requires_complete_durable_proposal(
         assert service.handle(command).replayed
         assert backend.resolutions == []
         service.handle(command.model_copy(update={"command_id": "after-publication"}))
+        if publication == "changed":
+            # A proposal cannot be replaced under its identity; the session stops instead.
+            refusal = next(
+                event
+                for event in service.replay_events()
+                if event.kind == EventKind.ERROR_RECORDED
+                and event.payload.get("tool_call_id") == actions[1].tool_call_id
+            )
+            assert refusal.payload["code"] == BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value
+            assert backend.resolutions == []
+            return
         assert backend.resolutions == [(group.group_id, decision == CommandKind.APPROVE)]
         events = service.replay_events()
         approval = next(event for event in events if event.kind == EventKind.APPROVAL_RECORDED)
@@ -2035,6 +2046,49 @@ def test_failed_backend_decision_records_a_fatal_unknown_action_outcome(
 
     assert replayed.replayed is True
     assert backend.resolutions == [(_action_group_id(action), True)]
+
+
+def test_later_reports_of_a_refused_action_identity_are_not_journaled(tmp_path: Path) -> None:
+    first = ProposedToolCall(
+        tool_call_id="synthetic-0",
+        action_id="action-1",
+        tool_name="terminal",
+        risk="medium",
+        summary="Run",
+    )
+    repeated = replace(first, action_id="action-2", tool_name="catalog__list_datasets")
+    backend = _RecordingBackend(endpoint="https://model.local.invalid/v1/chat/completions")
+    service = SessionService.local_default(tmp_path, backend=backend)
+    try:
+        backend.event_sink((BackendToolCallEvent(tool_call=first, source_event_id="first"),))
+        backend.event_sink((BackendToolCallEvent(tool_call=repeated, source_event_id="repeated"),))
+        # A backend without a worker lease keeps reporting the refused action.
+        backend.event_sink(
+            (
+                BackendConfirmationRequestEvent(
+                    tool_call=repeated, action_group_id="group-2", source_event_id="request"
+                ),
+                BackendToolExecutionEvent(
+                    tool_execution=ToolExecution(
+                        tool_call_id="synthetic-0",
+                        action_id="action-2",
+                        tool_name="catalog__list_datasets",
+                        exit_code=0,
+                        summary="Listed",
+                    ),
+                    source_event_id="execution",
+                ),
+            )
+        )
+        events = service.replay_events()
+        assert [event.kind for event in events] == [
+            EventKind.TOOL_CALL_PROPOSED,
+            EventKind.ERROR_RECORDED,
+        ]
+        assert events[-1].payload["code"] == BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value
+        assert session_activity(events).fatal
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize(

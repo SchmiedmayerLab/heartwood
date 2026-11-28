@@ -15,7 +15,7 @@ import os
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -1813,6 +1813,7 @@ class SessionService:
         translated: list[SessionEvent] = []
         execution_settled = False
         known_source_event_ids = self._known_source_event_ids_locked()
+        ledger: _ProposalLedger | None = None
         # A read of complete reports waits for these records, never for the settlements
         # below, which run the workflow evaluator.
         with self._report_lock:
@@ -1860,6 +1861,38 @@ class SessionService:
                     )
                 elif isinstance(event, BackendToolCallEvent):
                     tool_call = event.tool_call
+                    ledger = ledger or self._proposal_ledger()
+                    identity = _proposal_identity(
+                        tool_call.action_id, tool_call.tool_name, tool_call.arguments
+                    )
+                    recorded = ledger.proposals.get(tool_call.tool_call_id)
+                    if recorded == identity:
+                        continue  # A redelivery of the recorded proposal.
+                    if recorded is not None:
+                        # A second proposal under a used identity contradicts the reviewed
+                        # history; the worker is not trusted further and the turn's outcome
+                        # is unknown.
+                        if self._worker_lease is not None:
+                            self._worker_lease.fence()
+                        ledger.refused.add(tool_call.tool_call_id)
+                        code = BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+                        translated.append(
+                            self._record_event(
+                                EventKind.ERROR_RECORDED,
+                                {
+                                    "backend_id": self.backend.backend_id,
+                                    "code": code.value,
+                                    "reason": (
+                                        "The agent proposed an action under an identity it "
+                                        f"already used. {backend_error_message(code)}"
+                                    ),
+                                    "tool_call_id": tool_call.tool_call_id,
+                                    **source_payload,
+                                },
+                            )
+                        )
+                        continue
+                    ledger.proposals[tool_call.tool_call_id] = identity
                     translated.append(
                         self._record_event(
                             EventKind.TOOL_CALL_PROPOSED,
@@ -1881,9 +1914,15 @@ class SessionService:
                         )
                     )
                 elif isinstance(event, BackendConfirmationRequestEvent):
+                    ledger = ledger or self._proposal_ledger()
+                    if event.tool_call.tool_call_id in ledger.refused:
+                        continue
                     translated.append(self._record_confirmation_request(event))
                 elif isinstance(event, BackendConfirmationResolutionEvent):
                     tool_call = event.tool_call
+                    ledger = ledger or self._proposal_ledger()
+                    if tool_call.tool_call_id in ledger.refused:
+                        continue
                     if event.approved and not self._approval_recorded(event.action_group_id):
                         # Only a recorded decision approves an action; a backend that reports
                         # execution without one has left review and is not trusted further.
@@ -1914,6 +1953,9 @@ class SessionService:
                     )
                 elif isinstance(event, BackendToolExecutionEvent):
                     execution = event.tool_execution
+                    ledger = ledger or self._proposal_ledger()
+                    if execution.tool_call_id in ledger.refused:
+                        continue
                     translated.append(
                         self._record_event(
                             EventKind.TOOL_EXECUTION_RECORDED,
@@ -2124,6 +2166,27 @@ class SessionService:
             and event.payload.get("command_id") not in withdrawn
             for event in events
         )
+
+    def _proposal_ledger(self) -> _ProposalLedger:
+        """Return the first recorded proposal of each action identity and the refused ones."""
+        ledger = _ProposalLedger()
+        refused = BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value
+        for event in self.replay_events():
+            payload = event.payload
+            identity = payload.get("tool_call_id")
+            if not isinstance(identity, str):
+                continue
+            if event.kind == EventKind.TOOL_CALL_PROPOSED:
+                ledger.proposals.setdefault(
+                    identity,
+                    _proposal_identity(
+                        payload.get("action_id"), payload.get("tool_name"), payload.get("arguments")
+                    ),
+                )
+            elif event.kind == EventKind.ERROR_RECORDED and payload.get("code") == refused:
+                # A later report of a refused action is not attributed to the recorded one.
+                ledger.refused.add(identity)
+        return ledger
 
     def _known_source_event_ids_locked(self) -> set[str]:
         if (
@@ -2698,6 +2761,17 @@ def _command_result_from_receipt(
             f"completed command events do not match the receipt for {command.command_id}"
         )
     return SessionResult(events=selected, replayed=True)
+
+
+@dataclass(slots=True)
+class _ProposalLedger:
+    proposals: dict[str, str] = field(default_factory=dict)
+    refused: set[str] = field(default_factory=set)
+
+
+def _proposal_identity(action_id: object, tool_name: object, arguments: object) -> str:
+    """Return the stable identity a proposal under one `tool_call_id` must keep."""
+    return json.dumps([action_id, tool_name, arguments], sort_keys=True)
 
 
 def _source_event_ids(events: tuple[SessionEvent, ...]) -> frozenset[str]:

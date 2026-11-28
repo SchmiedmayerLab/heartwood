@@ -21,10 +21,12 @@ from heartwood.core_adapter import (
     BackendAgentMessageEvent,
     BackendConfirmationRequestEvent,
     BackendConfirmationResolutionEvent,
+    BackendErrorCode,
     BackendEvent,
     BackendEventSink,
     BackendLifecycle,
     BackendLifecycleEvent,
+    BackendToolCallEvent,
     DeterministicAgentBackend,
     ProposedToolCall,
     SessionService,
@@ -762,6 +764,45 @@ def test_settled_review_and_run_allow_a_replacement(
         assert _activate(restored).intent.conversation_id == lease.intent.conversation_id
     finally:
         restored.close()
+
+
+def test_a_repeated_action_identity_fences_the_worker_with_a_fatal_diagnostic(
+    service: SessionService,
+) -> None:
+    backend = service.backend
+    assert isinstance(backend, RecordingBackend)
+    lease = _activate(service)
+    event_sink, _token_sink = backend.bindings[-1]
+    first = ProposedToolCall(
+        tool_call_id="synthetic-0", tool_name="terminal", risk="medium", summary="First"
+    )
+    event_sink((BackendToolCallEvent(tool_call=first, source_event_id="first"),))
+    repeated = ProposedToolCall(
+        tool_call_id="synthetic-0",
+        tool_name="catalog__list_datasets",
+        risk="low",
+        summary="Repeated",
+    )
+    event_sink(
+        (
+            BackendToolCallEvent(tool_call=repeated, source_event_id="repeated"),
+            BackendConfirmationRequestEvent(
+                tool_call=repeated, action_group_id="group-repeated", source_event_id="request"
+            ),
+        )
+    )
+
+    events = service.replay_events()
+    assert [
+        event.payload["tool_name"] for event in events if event.kind == EventKind.TOOL_CALL_PROPOSED
+    ] == ["terminal"]
+    assert EventKind.CONFIRMATION_REQUESTED not in [event.kind for event in events]
+    refusal = events[-1]
+    assert refusal.kind == EventKind.ERROR_RECORDED
+    assert refusal.payload["code"] == BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value
+    assert refusal.payload["tool_call_id"] == "synthetic-0"
+    assert session_activity(events).fatal
+    assert not lease.active
 
 
 def test_fencing_notifies_the_launcher_once_without_reopening_admission(

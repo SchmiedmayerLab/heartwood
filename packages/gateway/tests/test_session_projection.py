@@ -390,6 +390,11 @@ def test_duplicate_action_proposal_fails_closed_without_replacing_identity() -> 
         (
             _event(
                 0,
+                EventKind.COMMAND_RECEIVED,
+                {"command_id": "command-1", "command_kind": "chat"},
+            ),
+            _event(
+                1,
                 EventKind.TOOL_CALL_PROPOSED,
                 {
                     "tool_call_id": "call-1",
@@ -401,7 +406,7 @@ def test_duplicate_action_proposal_fails_closed_without_replacing_identity() -> 
                 },
             ),
             _event(
-                1,
+                2,
                 EventKind.TOOL_CALL_PROPOSED,
                 {
                     "tool_call_id": "call-1",
@@ -422,6 +427,46 @@ def test_duplicate_action_proposal_fails_closed_without_replacing_identity() -> 
     assert projection.actions[0].state == "outcome-unknown"
     assert projection.lifecycle.status == SessionLifecycle.ERROR
     assert projection.available_commands == ()
+    # A journal that is already contradictory still names a stable diagnostic.
+    code = BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value
+    assert projection.last_command_outcome is not None
+    assert projection.last_command_outcome.status == "rejected"
+    assert projection.last_command_outcome.error_code == code
+    assert projection.researcher_notice is not None
+    assert projection.researcher_notice.detail.startswith(f"{code}: ")
+    assert any(
+        message.content == "Session history failed an integrity check"
+        and (message.detail or "").startswith(f"{code}: ")
+        for message in projection.conversation
+    )
+
+
+def test_integrity_diagnostic_stays_on_commands_after_the_failure() -> None:
+    proposal: dict[str, JsonValue] = {
+        "tool_call_id": "call-1",
+        "tool_name": "terminal",
+        "kind": "terminal",
+        "risk": "medium",
+        "arguments": {"command": "printf first"},
+    }
+    projection = project_session(
+        (
+            _event(0, EventKind.TOOL_CALL_PROPOSED, {**proposal, "action_id": "action-1"}),
+            _event(1, EventKind.TOOL_CALL_PROPOSED, {**proposal, "action_id": "action-2"}),
+            _event(
+                2,
+                EventKind.COMMAND_RECEIVED,
+                {"command_id": "command-2", "command_kind": "chat"},
+            ),
+        ),
+        session_id="session-1",
+    )
+
+    assert projection.lifecycle.status == SessionLifecycle.ERROR
+    assert projection.last_command_outcome is not None
+    assert projection.last_command_outcome.command_id == "command-2"
+    assert projection.last_command_outcome.error_code == BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+    assert projection.researcher_notice is not None
 
 
 @pytest.mark.parametrize("approved_first", [False, True])

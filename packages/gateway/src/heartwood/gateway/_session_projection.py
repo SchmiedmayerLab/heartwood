@@ -17,6 +17,7 @@ from typing import Annotated, ClassVar, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
+from heartwood.core_adapter import BackendErrorCode, backend_error_message
 from heartwood.core_adapter.action_review import AUTOMATIC_REVIEW_ACTOR
 from heartwood.core_adapter.external_actions import ExternalActionRecord
 from heartwood.core_adapter.external_results import (
@@ -577,6 +578,7 @@ class _SessionReduction:
     context: ProjectionModelContext = field(default_factory=ProjectionModelContext)
     lifecycle_sequence: int = -1
     integrity_failed: bool = False
+    integrity_message: str | None = None
     command_outcome: ProjectionCommandOutcome | None = None
     tasks: tuple[ProjectionTask, ...] = ()
     usage: ProjectionUsage | None = None
@@ -609,6 +611,16 @@ def project_session(
         if reduce_event is not None:
             reduce_event(reduction, event)
     activity = reduction.session.activity()
+    if reduction.integrity_message is not None and reduction.command_outcome is not None:
+        # A contradictory history leaves the latest command's outcome unknown, as a fatal
+        # recorded error would, also for commands received after the failure.
+        reduction.command_outcome = reduction.command_outcome.model_copy(
+            update={
+                "status": "rejected",
+                "error_code": BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value,
+                "message": reduction.integrity_message,
+            }
+        )
     lifecycle_error_recoverable = not (activity.fatal or reduction.integrity_failed)
     run_status = _run_lifecycle(activity, recoverable=lifecycle_error_recoverable)
     _settle_actions(reduction, activity, run_status)
@@ -1647,16 +1659,19 @@ def _fail_integrity(
                     "updated_sequence": event.sequence,
                 }
             )
+    code = BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+    message = _error_detail(reason=f"{detail} {backend_error_message(code)}.", code=code.value)
     _append_message(
         reduction.conversation,
         event,
         role="trace",
         label="System",
         content="Session history failed an integrity check",
-        detail=detail,
+        detail=message,
     )
     reduction.lifecycle_sequence = event.sequence
     reduction.integrity_failed = True
+    reduction.integrity_message = reduction.integrity_message or message
 
 
 def _pending_approval(
