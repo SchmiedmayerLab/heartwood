@@ -2959,9 +2959,10 @@ class SessionGateway:
             # A final report can overtake a progress notification. Apply its committed
             # lifecycle before a steered run can produce tokens.
             journal = FileSessionStore(self.sessions_root, session_id).verified_events()
-            events = tuple(
-                event for event in journal if watermark < event.sequence <= last_sequence
+            recovered = tuple(
+                event for event in journal if watermark < event.sequence < last_sequence
             )
+            events = (*recovered, *events)
         self._publish_committed_events(session_id=session_id, events=events)
 
     def _publish_token_delta(
