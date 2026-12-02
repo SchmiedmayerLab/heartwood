@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import tomli_w
 from pydantic import ValidationError
@@ -316,6 +316,13 @@ class LocalModelSelection:
         """Return the validated absolute artifact path."""
         self.validate(project)
         return (project.model_path_root / self.path).resolve()
+
+    def resolved_runtime(self, project: ProjectContext) -> Literal["llama-cpp", "vllm"]:
+        """Resolve the runtime for the selected artifact path."""
+        if self.runtime == "auto":
+            path = self.resolved_path(project)
+            return "llama-cpp" if path.suffix.casefold() == ".gguf" else "vllm"
+        return "llama-cpp" if self.runtime == "llama-cpp" else "vllm"
 
     @classmethod
     def from_choice(

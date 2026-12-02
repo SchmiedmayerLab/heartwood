@@ -569,10 +569,7 @@ class LocalModelLifecycle:
         selected: LocalModelSelection,
         path: Path,
     ) -> None:
-        runtime = selected.runtime
-        if runtime == "auto":
-            runtime = "llama-cpp" if path.suffix.casefold() == ".gguf" else "vllm"
-        if runtime != "llama-cpp":
+        if selected.resolved_runtime(self.project) != "llama-cpp":
             return
         if selected.size_bytes is None or selected.artifact_sha256 is None:
             raise ModelArtifactError(

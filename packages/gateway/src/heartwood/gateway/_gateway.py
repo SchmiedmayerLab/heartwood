@@ -272,6 +272,10 @@ if TYPE_CHECKING:
     from heartwood.gateway._specialists import SpecialistCatalog
 
 _RESERVED_MODEL_PROFILE_IDS = {"heartwood"}
+# The bundled llama.cpp chat template supports native tools for these Qwen2.5 Q4_K_M weights.
+_NATIVE_LLAMA_CPP_ARTIFACT_SHA256 = (
+    "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423"
+)
 # Decisions of one command, when its service is replaced before the command is accepted.
 _COMMAND_ATTEMPTS = 2
 # How long a command waits for its session's earlier worker service to finish closing.
@@ -2879,7 +2883,17 @@ class SessionGateway:
         tool_parser = self.env.get("HEARTWOOD_VLLM_TOOL_PARSER") if managed_inference else None
         native_tool_calling = None if declared is None else declared.supports_tool_calls
         if selected_model is not None:
-            native_tool_calling = managed_model_native_tool_calling(selected_model.tool_call_parser)
+            if selected_model.resolved_runtime(self.project) == "llama-cpp":
+                native_tool_calling = (
+                    managed_inference
+                    and selected_model.artifact_sha256 == _NATIVE_LLAMA_CPP_ARTIFACT_SHA256
+                    and self.env.get("HEARTWOOD_LOCAL_RUNTIME_ARTIFACT_ID")
+                    == selected_model.artifact_id
+                )
+            else:
+                native_tool_calling = managed_model_native_tool_calling(
+                    selected_model.tool_call_parser
+                )
         elif tool_parser:
             native_tool_calling = managed_model_native_tool_calling(tool_parser)
         from heartwood.core_adapter.workflow_runtime import workflow_run

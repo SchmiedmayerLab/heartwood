@@ -34,6 +34,9 @@ export HEARTWOOD_LOCAL_MODEL_CONTEXT="${HEARTWOOD_LOCAL_MODEL_CONTEXT:-32768}"
 export HEARTWOOD_LOCAL_MODEL_THREADS="${HEARTWOOD_LOCAL_MODEL_THREADS:-8}"
 export HEARTWOOD_RUNTIME_ROOT="${runtime_root}"
 export HEARTWOOD_LOCAL_RUNTIME_ARTIFACT_ID="${runtime_artifact_id}"
+if [[ "${HEARTWOOD_PRESERVE_PROJECT_MODEL_STATE:-0}" == "1" ]]; then
+  export HEARTWOOD_MANAGED_MODEL_ALIAS="heartwood-managed-model"
+fi
 
 exec "${HEARTWOOD_PYTHON:-python}" "${script_dir}/qualify_runtime.py" \
   --project "${project}" --log "${runtime_log}" \

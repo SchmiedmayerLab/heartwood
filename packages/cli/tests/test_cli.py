@@ -544,6 +544,20 @@ def test_non_interactive_local_setup_accepts_one_hugging_face_identifier(
     assert "The selected Heartwood-managed model is ready to start" in output
     assert launches
 
+    # A launcher-bound prompt must refuse a runtime that stops answering after doctor.
+    with monkeypatch.context() as runtime:
+        runtime.setenv(MANAGED_RUNTIME_SOCKET_ENV, str(tmp_path / "model.sock"))
+        active = iter((True, False))
+        runtime.setattr(
+            "heartwood.gateway._readiness.managed_local_runtime_active",
+            lambda _selection, _env: next(active),
+        )
+        assert _run(project, runtime, ["doctor", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["state"] == "ready"
+        assert _run(project, runtime, ["--prompt", "Summarize the synthetic data"]) == 70
+        assert "launcher-owned Heartwood model runtime is unavailable" in capsys.readouterr().err
+        assert len(launches) == 1
+
     assert _run(project, monkeypatch, ["setup"]) == 0
     output = capsys.readouterr().out
     assert "Setup complete" in output

@@ -993,17 +993,10 @@ def _local_model_selection(
             f"Select a managed model again with `heartwood setup --model-source heartwood`: {error}"
         ) from error
     model = selection.resolved_path(project)
-    runtime: Literal["llama-cpp", "vllm"]
-    if selection.runtime == "auto":
-        runtime = "llama-cpp" if model.suffix.casefold() == ".gguf" else "vllm"
-    elif selection.runtime == "llama-cpp":
-        runtime = "llama-cpp"
-    else:
-        runtime = "vllm"
     return LocalRuntimeSelection(
         artifact_id=selection.artifact_id,
         model_root=model,
-        runtime=runtime,
+        runtime=selection.resolved_runtime(project),
         model_id=selection.model_id,
         size_bytes=selection.size_bytes,
         artifact_sha256=selection.artifact_sha256,

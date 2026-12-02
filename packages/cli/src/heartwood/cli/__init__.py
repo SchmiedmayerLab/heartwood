@@ -95,6 +95,7 @@ from heartwood.gateway import (
     narrowed_review_check,
     select_gateway_access,
 )
+from heartwood.gateway._managed_inference import MANAGED_RUNTIME_SOCKET_ENV
 from heartwood.session import CommandKind, EventKind, SessionEvent, validate_session_id
 
 __all__ = ["__version__", "main"]
@@ -583,6 +584,13 @@ def _main(argv: Sequence[str] | None = None) -> int:
         if startup.phase == "compute-required":
             if configured_gateway is not None:
                 configured_gateway.stop()
+            if MANAGED_RUNTIME_SOCKET_ENV in os.environ:
+                print(
+                    "The launcher-owned Heartwood model runtime is unavailable or does not serve "
+                    "the selected model.",
+                    file=sys.stderr,
+                )
+                return 70
             print(_format_startup_plan(startup))
             print()
             return run_launch(_launch_options(project, args))

@@ -53,6 +53,7 @@ from heartwood.gateway import (
     GpuEnvironment,
     LocalModelChoice,
     LocalModelDownloadPlan,
+    LocalModelSelection,
     ModelArtifact,
     ModelArtifactCatalog,
     ModelCatalogService,
@@ -3483,6 +3484,87 @@ def test_gateway_downloads_recommended_artifacts_and_snapshots_through_one_inter
     assert constructed_backend["native_tool_calling"] is True
     with pytest.raises(ModelRepositoryError, match="unknown Heartwood-managed model: missing"):
         gateway.download_local_model_now("missing")
+
+
+@pytest.mark.parametrize(
+    ("managed", "binding", "matching_checksum", "runtime", "tool_call_parser", "native"),
+    [
+        (True, "catalog", True, "llama-cpp", None, True),
+        (True, "catalog", True, "auto", None, True),
+        (True, "raw-import", True, "llama-cpp", None, True),
+        (False, "catalog", True, "llama-cpp", None, False),
+        (True, "other", True, "llama-cpp", None, False),
+        (True, "catalog", False, "llama-cpp", None, False),
+        (True, "other", True, "auto", "hermes", False),
+    ],
+    ids=[
+        "pinned-gguf",
+        "auto-gguf",
+        "raw-import",
+        "unmanaged",
+        "different-binding",
+        "different-weights",
+        "gguf-with-vllm-parser",
+    ],
+)
+def test_gateway_uses_native_tools_for_the_pinned_managed_gguf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    managed: bool,
+    binding: str,
+    matching_checksum: bool,
+    runtime: str,
+    tool_call_parser: str | None,
+    native: bool,
+) -> None:
+    catalog_id = "qwen25-7b-instruct-q4_k_m"
+    selected_id = "imported-qwen25" if binding == "raw-import" else catalog_id
+    gateway = _gateway(
+        tmp_path,
+        env={
+            "HEARTWOOD_LOCAL_RUNTIME_ARTIFACT_ID": "other" if binding == "other" else selected_id,
+            "HEARTWOOD_LOCAL_MODEL_CONTEXT": "32768",
+            MANAGED_RUNTIME_SOCKET_ENV: str(tmp_path / "model.sock"),
+        },
+    )
+    artifact = gateway.local_models.artifact_catalog.artifact(catalog_id)
+    selected = LocalModelSelection(
+        artifact_id=selected_id,
+        artifact_sha256=artifact.artifact_sha256 if matching_checksum else "0" * 64,
+        path=str(
+            (gateway.project.models_dir / artifact.source_path).relative_to(
+                gateway.project.model_path_root
+            )
+        ),
+        runtime=runtime,
+        tool_call_parser=tool_call_parser,
+    )
+    constructed_backend: dict[str, object] = {}
+
+    def openhands_backend(**kwargs: object) -> AgentBackend:
+        constructed_backend.update(kwargs)
+        return cast(AgentBackend, object())
+
+    monkeypatch.setattr("heartwood.gateway._openhands_sdk.OpenHandsSdkBackend", openhands_backend)
+    gateway.backend_id = "openhands"
+    gateway._backend(
+        model_settings=ModelSettings(
+            active_profile="heartwood",
+            profiles=(
+                ModelProfile(
+                    profile_id="heartwood",
+                    model="openai/heartwood-managed-model",
+                    base_url="http://127.0.0.1:8765/v1",
+                    policy_endpoint="http://127.0.0.1:8765/v1/chat/completions",
+                    credential_kind="none",
+                ),
+            ),
+        ),
+        selected_model=selected,
+        session_id="native-gguf",
+        managed_inference=managed,
+    )
+    assert constructed_backend["native_tool_calling"] is native
 
 
 def test_gateway_download_uses_the_normalized_model_catalog(
