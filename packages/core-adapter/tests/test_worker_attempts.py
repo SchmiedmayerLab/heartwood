@@ -23,6 +23,7 @@ from heartwood.core_adapter import (
     BackendConfirmationResolutionEvent,
     BackendErrorCode,
     BackendEvent,
+    BackendEventPublisher,
     BackendEventSink,
     BackendLifecycle,
     BackendLifecycleEvent,
@@ -288,6 +289,29 @@ def test_old_callbacks_cannot_reacquire_authority(
     assert len(service.replay_events()) == count
     assert tokens == ["accepted"]
     assert not lease.active
+
+
+def test_worker_progress_defers_while_a_command_waits(service: SessionService) -> None:
+    backend = service.backend
+    assert isinstance(backend, RecordingBackend)
+    lease = _activate(service)
+    publisher, _ = backend.bindings[-1]
+    assert isinstance(publisher, BackendEventPublisher)
+    progress = (BackendAgentMessageEvent(message="Current", source_event_id="progress"),)
+
+    with service._command_lock, service._command_running():
+        deferred = service._worker_request(
+            lambda: publisher.try_publish_progress(progress), stale=None
+        )
+    assert deferred is False
+    assert publisher.try_publish_progress(progress)
+    assert service.replay_events()[-1].payload["worker_attempt_id"] == str(lease.intent.attempt_id)
+
+    service.fence_worker_attempt(attempt_id=lease.intent.attempt_id)
+    assert not publisher.try_publish_progress(
+        (BackendAgentMessageEvent(message="Stale", source_event_id="after-fence"),)
+    )
+    assert not any(event.payload.get("content") == "Stale" for event in service.replay_events())
 
 
 @pytest.mark.parametrize(

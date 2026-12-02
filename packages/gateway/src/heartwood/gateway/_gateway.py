@@ -753,6 +753,7 @@ class SessionGateway:
         self._streaming_text: dict[str, str] = {}
         self._stream_revisions: dict[str, int] = {}
         self._streaming_active: set[str] = set()
+        self._streaming_boundary_sequences: dict[str, int] = {}
         self._published_stream_sequences: dict[str, int] = {}
         self._pending_stream_events: dict[str, dict[int, SessionEvent]] = {}
 
@@ -2763,6 +2764,7 @@ class SessionGateway:
             token_sink=lambda delta: self._publish_token_delta(
                 session_id=session_id,
                 delta=delta,
+                pending_progress=service.pending_progress_events,
             ),
         )
         if self._worker_plan_factory is not None:
@@ -2950,18 +2952,58 @@ class SessionGateway:
         """Publish events committed by the supervised OpenHands worker."""
         if not events:
             return
+        last_sequence = max(event.sequence for event in events)
+        with self._stream_lock:
+            watermark = self._published_stream_sequences.get(session_id, -1)
+        if last_sequence - watermark > sum(event.sequence > watermark for event in events):
+            # A final report can overtake a progress notification. Apply its committed
+            # lifecycle before a steered run can produce tokens.
+            journal = FileSessionStore(self.sessions_root, session_id).verified_events()
+            events = tuple(
+                event for event in journal if watermark < event.sequence <= last_sequence
+            )
         self._publish_committed_events(session_id=session_id, events=events)
 
-    def _publish_token_delta(self, *, session_id: str, delta: str) -> None:
+    def _publish_token_delta(
+        self,
+        *,
+        session_id: str,
+        delta: str,
+        pending_progress: Callable[[], tuple[SessionEvent, ...]] | None = None,
+    ) -> None:
         """Update transient visible model text without writing the event log."""
         if not delta:
             return
         with self._stream_lock:
+            if pending_progress is not None:
+                self._apply_pending_streaming_boundaries(session_id, pending_progress())
             if session_id not in self._streaming_active:
                 return
             self._streaming_text[session_id] = self._streaming_text.get(session_id, "") + delta
             self._advance_stream_revision(session_id)
             self._streams.notify(session_id=session_id)
+
+    def _apply_pending_streaming_boundaries(
+        self, session_id: str, events: tuple[SessionEvent, ...]
+    ) -> None:
+        """Apply committed boundaries before carrying text across a delayed observer."""
+        if not events:
+            return
+        watermark = max(
+            self._published_stream_sequences.get(session_id, -1),
+            self._streaming_boundary_sequences.get(session_id, -1),
+        )
+        last_progress = max(event.sequence for event in events)
+        pending = self._pending_stream_events.get(session_id, {})
+        boundaries = {
+            event.sequence: event
+            for event in (*pending.values(), *events)
+            if watermark < event.sequence <= last_progress
+            and (_starts_streaming_text(event) or _clears_streaming_text(event))
+        }
+        for sequence in sorted(boundaries):
+            self._apply_streaming_boundary(session_id, boundaries[sequence])
+            self._streaming_boundary_sequences[session_id] = sequence
 
     def _session_snapshot(
         self,
@@ -3133,13 +3175,20 @@ class SessionGateway:
         session_id: str,
         events: tuple[SessionEvent, ...],
     ) -> None:
+        boundary_sequence = self._streaming_boundary_sequences.get(session_id, -1)
         for event in events:
-            if _starts_streaming_text(event):
-                self._streaming_active.add(session_id)
-            if _clears_streaming_text(event):
-                self._streaming_active.discard(session_id)
-                if self._streaming_text.pop(session_id, None) is not None:
-                    self._advance_stream_revision(session_id)
+            if event.sequence > boundary_sequence:
+                self._apply_streaming_boundary(session_id, event)
+        if events and events[-1].sequence >= boundary_sequence:
+            self._streaming_boundary_sequences.pop(session_id, None)
+
+    def _apply_streaming_boundary(self, session_id: str, event: SessionEvent) -> None:
+        if _starts_streaming_text(event):
+            self._streaming_active.add(session_id)
+        if _clears_streaming_text(event):
+            self._streaming_active.discard(session_id)
+            if self._streaming_text.pop(session_id, None) is not None:
+                self._advance_stream_revision(session_id)
 
     def _publish_committed_events(
         self,

@@ -35,6 +35,7 @@ from heartwood.core_adapter._facade import (
     BackendErrorCode,
     BackendErrorEvent,
     BackendEvent,
+    BackendEventPublisher,
     BackendExecutionSettledEvent,
     BackendLifecycleEvent,
     BackendSubagentEvent,
@@ -190,15 +191,17 @@ class _FairLock:
         self._depth = 0
         self._waiters: deque[tuple[int, Lock]] = deque()
 
-    def acquire(self) -> None:
+    def acquire(self, *, blocking: bool = True) -> bool:
         thread = get_ident()
         with self._state:
             if self._owner == thread:
                 self._depth += 1
-                return
+                return True
             if self._owner is None:
                 self._owner, self._depth = thread, 1
-                return
+                return True
+            if not blocking:
+                return False
             turn = Lock()
             turn.acquire()
             self._waiters.append((thread, turn))
@@ -212,6 +215,7 @@ class _FairLock:
                     raise
             self.release()
             raise
+        return True
 
     def release(self) -> None:
         with self._state:
@@ -302,6 +306,10 @@ class SessionService:
         self._closing = False
         self._backend_opened = False
         self._event_sink = event_sink or (lambda _events: None)
+        self._progress_notification_lock = Lock()
+        self._progress_notifications: list[SessionEvent] = []
+        self._delivering_progress: tuple[SessionEvent, ...] = ()
+        self._notifying_progress = False
         self._token_sink = token_sink or (lambda _delta: None)
         self._known_source_event_ids: set[str] | None = None
         self._journal_writer_identity: str | None = None
@@ -322,7 +330,10 @@ class SessionService:
         # Sets a reloaded conversation could show again, read from the journal once.
         self._reappearance_candidates: frozenset[str] | None = None
         self.backend.bind_runtime(
-            event_sink=self._accept_unbound_backend_events,
+            event_sink=BackendEventPublisher(
+                self._accept_unbound_backend_events,
+                lambda events: self._accept_backend_events(events, progress=True),
+            ),
             token_sink=self._accept_unbound_backend_token,
         )
 
@@ -1243,7 +1254,12 @@ class SessionService:
             self._worker_lease = lease
             try:
                 self.backend.bind_runtime(
-                    event_sink=lambda events: self._accept_worker_events(lease, events),
+                    event_sink=BackendEventPublisher(
+                        lambda events: self._accept_worker_events(lease, events),
+                        lambda events: self._accept_backend_events(
+                            events, progress=True, lease=lease
+                        ),
+                    ),
                     token_sink=lambda delta: self._accept_worker_token(lease, delta),
                 )
             except Exception:
@@ -2275,26 +2291,84 @@ class SessionService:
             },
         )
 
-    def _accept_backend_events(self, stream: tuple[BackendEvent, ...]) -> None:
-        """Persist final background events and publish their shared projection inputs."""
+    def _accept_backend_events(
+        self,
+        stream: tuple[BackendEvent, ...],
+        *,
+        progress: bool = False,
+        lease: WorkerAttemptLease | None = None,
+    ) -> bool:
+        """Persist backend events, deferring progress while a command owns the journal."""
         if not stream:
-            return
-        with self._command_lock:
+            return True
+        if not self._command_lock.acquire(blocking=not progress):
+            return False
+        try:
+            if progress:
+                if self._command_thread is not None:
+                    return False
+                if lease is None:
+                    if self._worker_attempt_created:
+                        return False
+                elif lease is not self._worker_lease or not lease.active:
+                    return False
             self._await_command_locked()
             if self._closed or (self._worker_lease is not None and not self._worker_lease.active):
-                return
+                return False
             self.store.acquire_writer()
             self._recover_pending_commit_locked()
             if self._worker_admission_error_locked() is not None or (
                 # A session with a worker record journals callbacks only under a live lease.
                 self._worker_record is not None and self._worker_lease is None
             ):
-                return
+                return False
             with self._command_running():
                 translated = self._translate_backend_events(stream)
                 events = (*translated, *self._review_automatically_locked(translated))
+        finally:
+            self._command_lock.release()
         if events:
-            self._event_sink(events)
+            if progress:
+                self._notify_progress(events)
+            else:
+                self._event_sink(events)
+        return True
+
+    def pending_progress_events(self) -> tuple[SessionEvent, ...]:
+        """Return committed progress whose observer may not have received it yet."""
+        with self._progress_notification_lock:
+            return (*self._delivering_progress, *self._progress_notifications)
+
+    def _notify_progress(self, events: tuple[SessionEvent, ...]) -> None:
+        """Notify observers of committed events without delaying the native run."""
+        with self._progress_notification_lock:
+            self._progress_notifications.extend(events)
+            if not self._notifying_progress:
+                self._notifying_progress = True
+                notifier = Thread(
+                    target=self._deliver_progress_notifications,
+                    name="heartwood-progress-notifications",
+                    daemon=True,
+                )
+                try:
+                    notifier.start()
+                except BaseException:
+                    self._notifying_progress = False
+                    raise
+
+    def _deliver_progress_notifications(self) -> None:
+        while True:
+            with self._progress_notification_lock:
+                self._delivering_progress = ()
+                if not self._progress_notifications:
+                    self._notifying_progress = False
+                    return
+                events = tuple(self._progress_notifications)
+                self._progress_notifications.clear()
+                self._delivering_progress = events
+            # Events are already committed. A reader can recover them by replay.
+            with suppress(Exception):
+                self._event_sink(events)
 
     def _proposal_ledger(self) -> _ProposalLedger:
         """Return recorded proposals and the action identities closed to later reports."""

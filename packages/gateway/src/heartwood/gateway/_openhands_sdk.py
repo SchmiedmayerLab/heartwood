@@ -89,6 +89,7 @@ from heartwood.core_adapter import (
     BackendErrorCode,
     BackendErrorEvent,
     BackendEvent,
+    BackendEventPublisher,
     BackendEventSink,
     BackendExecutionSettledEvent,
     BackendLifecycle,
@@ -1458,8 +1459,21 @@ class OpenHandsSdkBackend:
         # progress or final batch delivers that transition in publication order.
         if self._announce_running:
             self._announce_running = False
-            return (_running_event(), *events)
+            if not self._run_cancelled.is_set():
+                return (_running_event(), *events)
         return events
+
+    def _publish_progress(self, events: tuple[BackendEvent, ...]) -> tuple[str, ...]:
+        if self._run_cancelled.is_set():
+            return ()
+        if isinstance(self._event_sink, BackendEventPublisher):
+            batch = (_running_event(), *events) if self._announce_running else events
+            if not self._event_sink.try_publish_progress(batch):
+                return ()
+            self._announce_running = False
+        else:
+            self._event_sink(self._with_run_start(events))
+        return tuple(event.source_event_id for event in events if event.source_event_id is not None)
 
     def _handoff_message(
         self, session_id: str, conversation: BaseConversation, worker: Thread
@@ -1525,11 +1539,8 @@ class OpenHandsSdkBackend:
                             time.monotonic() + _AGENT_REMOTE_PROGRESS_FALLBACK_SECONDS
                         )
                         if events:
-                            await asyncio.to_thread(self._event_sink, self._with_run_start(events))
                             published_source_event_ids.update(
-                                event.source_event_id
-                                for event in events
-                                if event.source_event_id is not None
+                                await asyncio.to_thread(self._publish_progress, events)
                             )
                 run.result()
             except asyncio.CancelledError:
@@ -1552,11 +1563,8 @@ class OpenHandsSdkBackend:
                     known_source_event_ids=frozenset(published_source_event_ids),
                 )
                 if events:
-                    await asyncio.to_thread(self._event_sink, self._with_run_start(events))
                     published_source_event_ids.update(
-                        event.source_event_id
-                        for event in events
-                        if event.source_event_id is not None
+                        await asyncio.to_thread(self._publish_progress, events)
                     )
                 return frozenset(published_source_event_ids)
             if not self._complete_pending_action_view_repair(conversation):

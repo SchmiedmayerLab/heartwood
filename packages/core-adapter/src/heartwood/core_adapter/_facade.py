@@ -405,6 +405,17 @@ BackendEventSink = Callable[[tuple[BackendEvent, ...]], None]
 TokenDeltaSink = Callable[[str], None]
 
 
+@dataclass(frozen=True)
+class BackendEventPublisher:
+    """Deliver final events and try to publish progress between session commands."""
+
+    publish: BackendEventSink
+    try_publish_progress: Callable[[tuple[BackendEvent, ...]], bool]
+
+    def __call__(self, events: tuple[BackendEvent, ...]) -> None:
+        self.publish(events)
+
+
 class AgentBackend(Protocol):
     """Stable facade over OpenHands and deterministic test conversations."""
 

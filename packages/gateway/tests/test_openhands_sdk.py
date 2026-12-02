@@ -93,6 +93,7 @@ from heartwood.core_adapter import (
     BackendErrorEvent,
     BackendEvent,
     BackendEventKind,
+    BackendEventPublisher,
     BackendExecutionSettledEvent,
     BackendLifecycle,
     BackendLifecycleEvent,
@@ -149,7 +150,7 @@ from heartwood.gateway._specialists import (
     load_specialist_catalog,
 )
 from heartwood.schemas.parallel_reviews import ParallelReviewPlan
-from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand
+from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand, SessionEvent
 
 
 @pytest.fixture(autouse=True)
@@ -4012,6 +4013,101 @@ def test_pause_acknowledges_stable_state_while_final_publication_waits(tmp_path:
         release_publication.set()
         conversation.release.set()
         backend.close()
+
+
+@pytest.mark.parametrize(
+    ("journaled", "deferred_start"),
+    [(False, False), (False, True), (True, False)],
+    ids=["before-journal", "steered-before-journal", "after-journal"],
+)
+def test_pause_acknowledges_stable_state_while_progress_publication_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journaled: bool, deferred_start: bool
+) -> None:
+    conversation = _DelayedInterruptConversation()
+    state = _BranchState(conversation.id)
+    conversation.state = state
+    progress_ready, release_progress = Event(), Event()
+    backend = _backend(
+        tmp_path,
+        cast(ConversationFactory, lambda _event_callback, _token_callback: conversation),
+    )
+    service = SessionService.local_default(
+        tmp_path / "sessions", session_id="session-1", backend=backend, env={}
+    )
+    monkeypatch.setattr(openhands_sdk_module, "_AGENT_WORKER_TRANSITION_TIMEOUT_SECONDS", 0.5)
+    test_thread = current_thread()
+    original_reconcile = backend._reconcile_conversation
+    original_interrupt = conversation.interrupt
+    publisher = backend._event_sink
+    assert isinstance(publisher, BackendEventPublisher)
+
+    def reconcile(
+        native: BaseConversation, *, session_id: str, known_source_event_ids: frozenset[str]
+    ) -> tuple[BackendEvent, ...]:
+        if current_thread() is not test_thread and not state.events:
+            backend._announce_running = deferred_start
+            state.events = (
+                MessageEvent(source="agent", llm_message=_assistant_message("Progress retained.")),
+            )
+        return original_reconcile(
+            native, session_id=session_id, known_source_event_ids=known_source_event_ids
+        )
+
+    def offer_progress(events: tuple[BackendEvent, ...]) -> bool:
+        if not journaled:
+            progress_ready.set()
+            assert release_progress.wait(timeout=5)
+        return publisher.try_publish_progress(events)
+
+    def interrupt() -> None:
+        if not journaled:
+            release_progress.set()
+        original_interrupt()
+
+    def publish(events: tuple[SessionEvent, ...]) -> None:
+        if journaled and any(event.kind == EventKind.AGENT_MESSAGE_EMITTED for event in events):
+            progress_ready.set()
+            assert release_progress.wait(timeout=5)
+
+    monkeypatch.setattr(backend, "_reconcile_conversation", reconcile)
+    monkeypatch.setattr(backend, "_event_sink", BackendEventPublisher(publisher, offer_progress))
+    monkeypatch.setattr(conversation, "interrupt", interrupt)
+    monkeypatch.setattr(service, "_event_sink", publish)
+    try:
+        service.handle(_session_command("start", CommandKind.CHAT, prompt="Start"))
+        assert progress_ready.wait(2)
+        paused = service.handle(
+            _session_command("pause", CommandKind.PAUSE), reconcile_before_command=False
+        )
+        assert conversation.stopped.is_set()
+        assert any(event.kind == EventKind.SESSION_PAUSED for event in paused.events)
+        journal = service.replay_events()
+        assert not any(event.kind == EventKind.ERROR_RECORDED for event in journal)
+        assert [
+            event.payload["content"]
+            for event in journal
+            if event.kind == EventKind.AGENT_MESSAGE_EMITTED
+        ] == ["Progress retained."]
+        lifecycle = [event for event in journal if event.kind == EventKind.AGENT_LIFECYCLE_UPDATED]
+        assert lifecycle[-1].payload["status"] == "paused"
+        if journaled:
+            resumed = service.handle(
+                _session_command("resume", CommandKind.RESUME), reconcile_before_command=False
+            )
+            assert any(event.kind == EventKind.SESSION_RESUMED for event in resumed.events)
+            assert not release_progress.is_set()
+            release_progress.set()
+        assert backend.wait_for_idle(2)
+        if not journaled:
+            final = service.replay_events()
+            lifecycle = [
+                event for event in final if event.kind == EventKind.AGENT_LIFECYCLE_UPDATED
+            ]
+            assert lifecycle[-1].payload["status"] == "paused"
+    finally:
+        release_progress.set()
+        conversation.release.set()
+        service.close()
 
 
 def test_real_sdk_continues_at_settled_boundary_without_overlapping_native_runs(
