@@ -18,7 +18,7 @@ from typing import Any
 _SCHEMA = "heartwood.gpu-compatibility.v2"
 _CATALOG_SCHEMA = "heartwood.model-snapshot-catalog.v3"
 _QUALIFICATION_TEST = "heartwood.coding-agent-e2e.v1"
-_MINIMUM_AGENT_CONTEXT_WINDOW = 18_432
+_MINIMUM_AGENT_CONTEXT_WINDOW = 32_768
 _CONFIGURATION_FIELDS = {
     "configuration_id",
     "status",
@@ -90,10 +90,8 @@ def verify_repository(root: Path) -> None:
             raise CompatibilityError(f"duplicate GPU configuration: {configuration_id}")
         seen_ids.add(configuration_id)
         status = _string(configuration, "status")
-        if status != "qualified":
-            raise CompatibilityError(
-                f"managed GPU configurations must be qualified: {configuration_id}"
-            )
+        if status not in {"qualified", "unvalidated"}:
+            raise CompatibilityError(f"invalid GPU qualification status: {configuration_id}")
         snapshot_id = _string(configuration, "model_snapshot")
         snapshot = snapshots.get(snapshot_id)
         if not isinstance(snapshot, dict):
@@ -109,6 +107,13 @@ def verify_repository(root: Path) -> None:
                 _string(configuration, field)
             qualified_platforms.setdefault(snapshot_id, set()).add(
                 _string(configuration, "platform")
+            )
+        elif any(
+            field in configuration
+            for field in ("evaluated_at", "observed_driver_version", "evidence")
+        ):
+            raise CompatibilityError(
+                f"unvalidated GPU configuration claims evidence: {configuration_id}"
             )
         previous_status = qualification_statuses.setdefault(snapshot_id, status)
         if previous_status != status:
@@ -148,11 +153,18 @@ def verify_repository(root: Path) -> None:
     for snapshot_id, snapshot in snapshots.items():
         if not isinstance(snapshot, dict):
             raise CompatibilityError(f"invalid model snapshot: {snapshot_id}")
+        context_window = snapshot.get("context_window")
+        if not isinstance(context_window, int) or context_window < _MINIMUM_AGENT_CONTEXT_WINDOW:
+            raise CompatibilityError(f"model snapshot has an unsupported context: {snapshot_id}")
         configuration = configurations_by_snapshot.get(snapshot_id)
         qualification = snapshot.get("qualification")
         platforms = set(_string_list(snapshot, "validated_platforms"))
         if qualification == "unvalidated":
-            if configuration is not None or platforms or snapshot.get("recommended", False):
+            if (
+                (configuration is not None and qualification_statuses[snapshot_id] != qualification)
+                or platforms
+                or snapshot.get("recommended", False)
+            ):
                 raise CompatibilityError(
                     f"unvalidated model has qualified configuration metadata: {snapshot_id}"
                 )
@@ -167,6 +179,10 @@ def verify_repository(root: Path) -> None:
         if configuration is None:
             raise CompatibilityError(
                 f"model snapshot has no selectable GPU configuration: {snapshot_id}"
+            )
+        if context_window != configuration.get("context_window"):
+            raise CompatibilityError(
+                f"model snapshot context does not match its GPU qualification: {snapshot_id}"
             )
         if qualification != qualification_statuses.get(snapshot_id):
             raise CompatibilityError(
@@ -232,6 +248,10 @@ def _verify_nonselectable_configurations(
             ) from error
         if parsed_date.isoformat() != evaluated_at:
             raise CompatibilityError(f"GPU compatibility {label} evaluated_at must be an ISO date")
+        if label == "historical" and "context_window" in value:
+            context_window = value["context_window"]
+            if type(context_window) is not int or context_window <= 0:
+                raise CompatibilityError("GPU compatibility historical context must be positive")
         gpu_count = value.get("gpu_count")
         if not isinstance(gpu_count, int) or isinstance(gpu_count, bool) or gpu_count <= 0:
             raise CompatibilityError(f"GPU compatibility {label} gpu_count must be positive")

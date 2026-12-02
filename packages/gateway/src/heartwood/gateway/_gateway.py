@@ -21,6 +21,8 @@ from threading import Event, Lock, RLock, Thread
 from typing import TYPE_CHECKING, Concatenate, Literal, Protocol, cast
 from uuid import uuid4
 
+import httpx
+
 from heartwood.adapters.platform import select_platform_adapter
 from heartwood.audit import (
     AuditCheckpointVerification,
@@ -85,10 +87,16 @@ from heartwood.gateway._lifecycle import GatewayClosedError, GatewayOperations, 
 from heartwood.gateway._local_model_contract import (
     managed_model_native_tool_calling,
     managed_model_request_body,
+    managed_model_token_budgets,
 )
 from heartwood.gateway._local_model_lifecycle import LocalModelLifecycle
 from heartwood.gateway._local_models import (
     HuggingFaceModelRepository,
+)
+from heartwood.gateway._managed_inference import (
+    managed_inference_client,
+    require_managed_base_url,
+    runtime_socket_path,
 )
 from heartwood.gateway._mcp_policy import McpDestination, McpServerError
 from heartwood.gateway._mcp_servers import (
@@ -2109,6 +2117,11 @@ class SessionGateway:
                 )
         entry = _catalog_entry(catalog, model_id)
         request_endpoint = connection.request_endpoint(entry.execution_model)
+        max_input_tokens = max_output_tokens = None
+        if connection.connection_id == "heartwood":
+            max_input_tokens, max_output_tokens = self._running_managed_model_budgets(
+                connection, entry.execution_model
+            )
         profile = ModelProfile(
             profile_id=connection.connection_id,
             model=entry.execution_model,
@@ -2125,6 +2138,8 @@ class SessionGateway:
             api_version=connection.api_version,
             aws_region_name=connection.aws_region_name,
             aws_profile_name=connection.aws_profile_name,
+            max_input_tokens=max_input_tokens,
+            max_output_tokens=max_output_tokens,
             description=f"{connection.label}: {entry.display_name}",
         )
         with self._state_lock:
@@ -2835,15 +2850,38 @@ class SessionGateway:
         except ModelSettingsError:
             return _UnconfiguredAgentBackend()
         selected_model = selected_model if profile.is_local else None
-        connection = matching_model_connection(profile, self._model_connections.values())
+        connection = (
+            self._model_connections.get("heartwood")
+            if managed_inference
+            else matching_model_connection(profile, self._model_connections.values())
+        )
         declared = None if connection is None else connection.declared_model(profile.model)
-        if declared is not None:
+        if managed_inference:
+            if connection is None:
+                raise SessionRecoveryError("The Heartwood-managed model connection is unavailable")
+            try:
+                require_managed_base_url(profile.base_url)
+                input_tokens, output_tokens = self._running_managed_model_budgets(
+                    connection, profile.model
+                )
+            except ValueError as error:
+                raise SessionRecoveryError(str(error)) from error
+            profile = replace(
+                profile, max_input_tokens=input_tokens, max_output_tokens=output_tokens
+            )
+        elif declared is not None:
             # Declared limits take precedence; OpenHands resolves any limit left unset.
             profile = replace(
                 profile,
                 max_input_tokens=declared_input_limit(declared) or profile.max_input_tokens,
                 max_output_tokens=declared.max_output_tokens or profile.max_output_tokens,
             )
+        tool_parser = self.env.get("HEARTWOOD_VLLM_TOOL_PARSER") if managed_inference else None
+        native_tool_calling = None if declared is None else declared.supports_tool_calls
+        if selected_model is not None:
+            native_tool_calling = managed_model_native_tool_calling(selected_model.tool_call_parser)
+        elif tool_parser:
+            native_tool_calling = managed_model_native_tool_calling(tool_parser)
         from heartwood.core_adapter.workflow_runtime import workflow_run
         from heartwood.gateway._openhands_sdk import OpenHandsSdkBackend
 
@@ -2866,13 +2904,7 @@ class SessionGateway:
             llm_extra_body=managed_model_request_body(
                 selected_model.model_type if selected_model is not None else None
             ),
-            native_tool_calling=(
-                managed_model_native_tool_calling(selected_model.tool_call_parser)
-                if selected_model is not None
-                else None
-                if declared is None
-                else declared.supports_tool_calls
-            ),
+            native_tool_calling=native_tool_calling,
             api_mode=None if declared is None else declared_api_mode(declared),
             structured_task_outcomes=(
                 workflow_run(FileSessionStore(self.sessions_root, session_id).replay_events())
@@ -3225,6 +3257,53 @@ class SessionGateway:
             self._model_connections[connection_id] = dynamic
             self.model_catalog_service.invalidate(connection_id)
         return dynamic
+
+    def _running_managed_model_budgets(
+        self, connection: ModelConnection, execution_model: str
+    ) -> tuple[int, int]:
+        """Resolve the full window of a launcher-owned model route."""
+        try:
+            runtime_socket_path(self.env)
+        except ValueError as error:
+            raise ModelCatalogError(str(error)) from error
+
+        declared = connection.declared_model(execution_model)
+        context = None if declared is None else declared.context_window_tokens
+        bound_context = self.env.get("HEARTWOOD_LOCAL_MODEL_CONTEXT")
+        if bound_context is not None:
+            try:
+                context = int(bound_context)
+            except ValueError:
+                raise ModelCatalogError(
+                    "HEARTWOOD_LOCAL_MODEL_CONTEXT is invalid. Enter a token count."
+                ) from None
+        if context is None:
+            context = self._served_managed_model_context(
+                connection, connection.provider_model_id(execution_model)
+            )
+        try:
+            return managed_model_token_budgets(context)
+        except ValueError as error:
+            raise ModelCatalogError(str(error)) from error
+
+    def _served_managed_model_context(self, connection: ModelConnection, model_id: str) -> int:
+        self._authorize_model_catalog(connection)
+        try:
+            with managed_inference_client(self.env) as client:
+                response = client.get("models")
+                response.raise_for_status()
+                payload = response.json()
+        except (httpx.HTTPError, OSError, ValueError) as error:
+            raise ModelCatalogError(
+                "could not read the managed runtime's served model metadata"
+            ) from error
+        context = _served_model_context(payload, model_id)
+        if context is None:
+            raise ModelCatalogError(
+                "managed runtime context is unknown; set HEARTWOOD_LOCAL_MODEL_CONTEXT "
+                "to the launcher-configured window"
+            )
+        return context
 
     def _declared_request_endpoint(self, profile: ModelProfile) -> ModelProfile:
         """Move a platform profile to the request path its model declaration selects."""
@@ -3711,6 +3790,21 @@ def _same_route_base(first: str, second: str) -> bool:
         return endpoint.removesuffix("/chat/completions").removesuffix("/responses")
 
     return base(first) == base(second)
+
+
+def _served_model_context(payload: object, model_id: str) -> int | None:
+    """Read vLLM's full served window for exactly one model alias."""
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        return None
+    # Catalog compatibility can expose an input limit with different semantics.
+    contexts = [
+        model.get("max_model_len")
+        for model in models
+        if isinstance(model, dict) and model.get("id") == model_id
+    ]
+    context = contexts[0] if len(contexts) == 1 else None
+    return context if type(context) is int else None
 
 
 def _catalog_entry(catalog: ModelCatalog, model_id: str) -> ModelCatalogEntry:

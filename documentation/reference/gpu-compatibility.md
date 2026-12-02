@@ -28,25 +28,15 @@ Dependency exclusions keep a resolver from replacing the CUDA 12.9 stack with CU
 
 The minimum driver is CUDA's compatibility floor, not evidence that every newer driver is qualified; each live qualification records the driver it observed.
 
-## Qualified Model Configurations
-
-| Platform | Capability Tier | GPU | Model and Immutable Revision | Precision | Context | Execution | Tensor Parallelism | Server Tool Parser | Agent Tool Mode | Outcome | Date |
-|---|---|---|---|---|---:|---|---:|---|---|---|---|
-| Carina | Maximum capability | 2 x L40S, 48 GB each | [Muse-Glimmer-30B](https://huggingface.co/meta-models/Muse-Glimmer-30B/tree/a4e59da52a7bc87ae7251dd5545c0dd437c44b68) | BF16 | 32,768 | CUDA graphs | 2 | `muse_glimmer` tool and reasoning | OpenHands native tools | Qualified | 2026-08-14 |
-| Terra | Powerful | 2 x T4, 16 GB each | [Qwen3-Coder-30B-A3B-Instruct-W4A16-mixed-AWQ](https://huggingface.co/YCWTG/Qwen3-Coder-30B-A3B-Instruct-W4A16-mixed-AWQ/tree/e69e73813144d9b715648d8384b3f2c035397411) | W4A16 AWQ | 18,432 | Eager | 2 | `qwen3_coder` | OpenHands native tools | Qualified | 2026-08-15 |
-
-All listed model repositories declare the Apache-2.0 license at the pinned revision.
-Confirm that a model's license and intended use remain suitable for the project before downloading it.
-The Carina qualification observed NVIDIA driver `590.48.01`; the Terra qualification observed driver `535.154.05`.
-
 ## Historical Qualifications
 
 | Platform | Configuration | Qualified Date | Qualified Runtime | Current Status |
 |---|---|---|---|---|
+| Carina, 2 x L40S | [Muse Glimmer 30B BF16](https://huggingface.co/meta-models/Muse-Glimmer-30B/tree/a4e59da52a7bc87ae7251dd5545c0dd437c44b68), 32,768-token server context, driver `590.48.01` | 2026-08-14 | vLLM `0.27.2rc1.dev77+gac7509e2b.cu129` | Requalification required with the 28,672-input and 4,096-output agent budgets |
 | Carina, 1 x L40S | Qwen3 Coder 30B FP8 | 2026-07-21 | vLLM `0.25.1+cu129` | Requalification required after the runtime update |
+| Terra, 2 x T4 | Qwen3 Coder 30B W4A16 AWQ, 18,432-token context, driver `535.154.05` | 2026-08-15 | vLLM `0.27.2rc1.dev77+gac7509e2b.cu129` | Requalification required at the 32,768-token minimum agent context |
 
-A historical configuration passed with an earlier runtime; changing the runtime expires its qualification, so it is not recommended.
-Its snapshot remains available under advanced model choices for explicit requalification.
+Historical runs apply to the runtime and token limits they recorded. Their snapshots remain available under advanced model choices.
 
 ## Unsupported Configurations
 
@@ -84,7 +74,8 @@ The acceptance test must establish all of the following:
 7. a fresh process replays both decisions and the approved result; and
 8. audit export validates event coverage, hash-chain integrity, and content scrubbing.
 
-The result records the GPU model, count, memory, driver, runtime versions, model revision, context size, tensor parallelism, server parser, and agent tool mode.
+The result records the GPU model, count, memory, driver, runtime versions, model revision, server context size, effective agent token budgets, tensor parallelism, server parser, and effective agent tool mode.
+The generic GPU runner reports hardware evidence and records the named platform as a target. Platform qualification requires evidence from that platform.
 Not-tested configurations are never recommended or selected automatically, and historical, unsupported, and inconclusive results stay in the matrix so they are neither recommended nor retried automatically.
 GPU qualification is a separate, manually run workflow on a GPU runner; it is not part of native worker qualification.
 

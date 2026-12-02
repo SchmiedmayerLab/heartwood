@@ -69,6 +69,7 @@ const runtimeEnvironment = Object.assign({}, process.env, {
     "reference-model-requests.jsonl",
   ),
   HEARTWOOD_RUNTIME_ROOT: repoRoot,
+  HEARTWOOD_LOCAL_MODEL_CONTEXT: "32768",
   HEARTWOOD_LOCAL_RUNTIME_SOCKET: runtimeSocket,
   HEARTWOOD_TOOL_PYTHON: "python",
   LITELLM_LOCAL_MODEL_COST_MAP: "True",

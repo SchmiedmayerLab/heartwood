@@ -50,6 +50,8 @@ def _validate_configuration(configuration: object) -> dict[str, Any]:
             raise ValueError(f"GPU configuration {field} must not be empty")
         if expected_type is int and value <= 0:
             raise ValueError(f"GPU configuration {field} must be positive")
+    if configuration["context_window"] < 32_768:
+        raise ValueError("GPU qualification requires at least 32,768 context tokens")
     return configuration
 
 

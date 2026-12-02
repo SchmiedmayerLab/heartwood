@@ -2797,11 +2797,18 @@ def test_local_model_availability_reflects_installed_runtime_executables(
     )
     gateway.env["PATH"] = "/runtime"
     available = cast(list[dict[str, JsonValue]], gateway.model_artifacts()["models"])
-    assert all(model["available"] is (model["runtime"] == "llama-cpp") for model in available)
-    assert available[0]["model_id"] == "qwen25-7b-instruct-q4_k_m"
-    assert available[0]["active"] is False
-    assert available[0]["selected"] is False
-    assert available[0]["availability_reason"] == "Recommended for this deployment"
+    assert all(
+        model["available"]
+        is (model["runtime"] == "llama-cpp" and cast(int, model["context_window"]) >= 32_768)
+        for model in available
+    )
+    cpu = next(model for model in available if model["model_id"] == "qwen25-7b-instruct-q4_k_m")
+    assert cpu["active"] is False
+    assert cpu["selected"] is False
+    assert (
+        cpu["availability_reason"]
+        == "No completed Heartwood qualification exists for this platform"
+    )
 
     monkeypatch.setattr(
         "heartwood.gateway._local_model_lifecycle.shutil.which",
@@ -2828,7 +2835,10 @@ def test_local_model_availability_reflects_installed_runtime_executables(
         ),
     )
     fully_available = cast(list[dict[str, JsonValue]], gateway.model_artifacts()["models"])
-    assert all(model["available"] for model in fully_available)
+    assert all(
+        model["available"] is (cast(int, model["context_window"]) >= 32_768)
+        for model in fully_available
+    )
     expected_runtime = (
         "vllm" if any(model["runtime"] == "vllm" for model in fully_available) else "llama-cpp"
     )
@@ -2841,7 +2851,9 @@ def test_local_model_availability_reflects_installed_runtime_executables(
             fully_available[0]["availability_reason"]
         )
     else:
-        assert fully_available[0]["availability_reason"] == "Available on this deployment"
+        assert fully_available[0]["availability_reason"] == (
+            "No completed Heartwood qualification exists for this platform"
+        )
 
     monkeypatch.setattr(
         gateway.local_models,
@@ -2869,25 +2881,17 @@ def test_local_model_availability_reflects_installed_runtime_executables(
         "qwen3-coder-next-fp8-vllm",
         "gpt-oss-120b-vllm",
     } & {str(model["model_id"]) for model in terra_models}
-    qualified_terra_model = next(
+    terra_gpu_model = next(
         model
         for model in terra_models
         if model["model_id"] == "qwen3-coder-30b-a3b-instruct-w4a16-awq-vllm"
     )
-    assert qualified_terra_model["qualification"] == "qualified"
-    assert qualified_terra_model["qualification_test"] == "heartwood.coding-agent-e2e.v1"
-    assert qualified_terra_model["qualification_date"] == "2026-08-15"
-    assert qualified_terra_model["qualification_evidence"] == (
-        "https://github.com/SchmiedmayerLab/heartwood/pull/119"
-    )
-    assert qualified_terra_model["available"] is True
-    assert qualified_terra_model["recommended"] is True
-    assert str(qualified_terra_model["availability_reason"]).startswith(
-        "Recommended for this deployment"
-    )
-    assert "Compatible with 2 visible NVIDIA T4 GPU(s)" in str(
-        qualified_terra_model["availability_reason"]
-    )
+    assert terra_gpu_model["qualification"] == "unvalidated"
+    assert terra_gpu_model["qualification_test"] is None
+    assert terra_gpu_model["qualification_date"] is None
+    assert terra_gpu_model["qualification_evidence"] is None
+    assert terra_gpu_model["available"] is False
+    assert terra_gpu_model["recommended"] is False
     muse_on_terra = next(
         model for model in terra_models if model["model_id"] == "muse-glimmer-30b-bf16-vllm"
     )
@@ -2897,7 +2901,7 @@ def test_local_model_availability_reflects_installed_runtime_executables(
     assert muse_on_terra["qualification_evidence"] is None
 
 
-def test_terra_gpu_recommendation_requires_the_qualified_resource_envelope(
+def test_terra_gpu_model_is_unavailable_with_only_one_visible_t4(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2929,10 +2933,10 @@ def test_terra_gpu_recommendation_requires_the_qualified_resource_envelope(
         if model["model_id"] == "qwen3-coder-30b-a3b-instruct-w4a16-awq-vllm"
     )
 
-    assert terra_model["qualification"] == "qualified"
+    assert terra_model["qualification"] == "unvalidated"
     assert terra_model["available"] is False
     assert terra_model["recommended"] is False
-    assert str(terra_model["availability_reason"]).startswith("Requires 2 GPU(s)")
+    assert "requires 2 gpu(s)" in str(terra_model["availability_reason"]).lower()
 
 
 def test_inaccessible_packaged_runtime_is_reported_as_unavailable(
@@ -3380,8 +3384,8 @@ def test_gateway_downloads_recommended_artifacts_and_snapshots_through_one_inter
     assert config.local_model.artifact_id == snapshot_id
     assert config.model_settings.active_profile == "heartwood"
     assert config.model_settings.profile().model == "openai/heartwood-managed-model"
-    assert config.model_settings.profile().max_input_tokens == 16_384
-    assert config.model_settings.profile().max_output_tokens == 2_048
+    assert config.model_settings.profile().max_input_tokens == 28_672
+    assert config.model_settings.profile().max_output_tokens == 4_096
     restarted = _gateway(tmp_path)
     assert restarted.model_settings()["active_profile"] == "heartwood"
     assert restarted.project_readiness()["state"] == "compute-required"

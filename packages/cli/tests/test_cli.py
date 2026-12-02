@@ -18,6 +18,7 @@ import time
 import tomllib
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -47,6 +48,7 @@ from heartwood.cli._models import _MODEL_PREPARATION_ACTIVITY, _wait_for_model_t
 from heartwood.cli._progress import _format_transfer_bytes, _run_with_progress
 from heartwood.cli._setup import _configure_local_model
 from heartwood.gateway import (
+    AuditCheckpointSettings,
     CheckpointSigner,
     CheckpointSignerProfile,
     CheckpointSignerRegistry,
@@ -438,7 +440,7 @@ def test_non_interactive_local_setup_accepts_one_hugging_face_identifier(
     ) -> Path:
         del progress_callback
         destination = cache_dir / artifact.artifact_id / artifact.source_path
-        destination.parent.mkdir(parents=True)
+        destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(b"content")
         return destination
 
@@ -466,6 +468,39 @@ def test_non_interactive_local_setup_accepts_one_hugging_face_identifier(
     assert config.local_model is not None
     assert config.local_model.source_repository == "example/research-model-gguf"
     assert "Heartwood model plan" in capsys.readouterr().out
+
+    from heartwood.gateway._mcp_policy import McpServerSetting
+
+    store = RealSessionGateway(project=ProjectContext(project), env={}).config_store
+    signer = AuditCheckpointSettings(signer_profile="research-audit")
+    servers = (McpServerSetting("catalog", "Catalog", "https://catalog.example.test/mcp"),)
+    old = replace(config.local_model, context_window=18_432)
+    store.update(
+        lambda current: replace(
+            current, local_model=old, audit_settings=signer, mcp_servers=servers
+        )
+    )
+    short_setup = list(setup)
+    short_setup[short_setup.index("--model-id") + 1] = old.artifact_id
+    assert _run(project, monkeypatch, [*short_setup, "--yes-download"]) == 1
+    assert "32,768" in capsys.readouterr().out
+    assert store.load().local_model == old
+    with monkeypatch.context() as input_patch:
+        input_patch.setattr("builtins.input", lambda _prompt: old.artifact_id)
+        assert _run(project, monkeypatch, ["setup", "--yes"]) == 1
+        output = capsys.readouterr().out
+        assert "32,768" in output
+        assert "Setup complete" not in output
+    assert store.load().local_model == old
+
+    assert _run(project, monkeypatch, [*setup, "--yes-download"]) == 0
+    recovered = store.load()
+    assert recovered.local_model is not None
+    assert recovered.local_model.context_window == 32_768
+    assert recovered.model_settings.profile().max_input_tokens == 28_672
+    assert recovered.model_settings.profile().max_output_tokens == 4_096
+    assert recovered.audit_settings == signer
+    assert recovered.mcp_servers == servers
 
     class InteractiveInput(io.StringIO):
         def isatty(self) -> bool:
@@ -1075,6 +1110,7 @@ def test_explicit_catalog_model_can_be_prepared_outside_its_gpu_allocation(
                 "models": [
                     {
                         "model_id": "synthetic-gpu-model",
+                        "context_window": 32_768,
                         "label": "Synthetic GPU Model",
                         "runtime": "vllm",
                         "available": False,

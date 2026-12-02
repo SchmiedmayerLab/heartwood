@@ -148,7 +148,7 @@ def test_import_rejects_symlinks_and_requires_immutable_provenance(tmp_path: Pat
             license_posture="Apache-2.0",
         )
 
-    with pytest.raises(ModelRepositoryError, match="at least 18,432 tokens"):
+    with pytest.raises(ModelRepositoryError, match="at least 32,768 tokens"):
         import_local_model(
             source,
             models_dir=models,

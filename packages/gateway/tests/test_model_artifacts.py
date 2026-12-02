@@ -43,11 +43,11 @@ def test_repository_catalog_contains_only_explicit_download_artifacts() -> None:
         "qwen25-coder-7b-instruct-q4_k_m",
     }
     assert all(artifact.source_revision not in {"main", "latest"} for artifact in catalog.artifacts)
-    qualified = catalog.artifact("qwen25-7b-instruct-q4_k_m")
-    assert qualified.context_window == 32_768
-    assert qualified.qualification == "qualified"
-    assert qualified.validated_platforms == ("generic",)
-    assert qualified.qualification_date == "2026-07-20"
+    candidate = catalog.artifact("qwen25-7b-instruct-q4_k_m")
+    assert candidate.context_window == 32_768
+    assert candidate.qualification == "unvalidated"
+    assert candidate.validated_platforms == ()
+    assert candidate.qualification_date is None
 
 
 def test_artifact_download_verifies_size_and_checksum(tmp_path: Path) -> None:

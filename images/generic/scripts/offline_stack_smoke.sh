@@ -32,6 +32,7 @@ export HEARTWOOD_RUNTIME_ROOT="${runtime_root}"
 export HEARTWOOD_UNUSED_MODEL_API_KEY="synthetic-unused-model-key"
 export LITELLM_LOCAL_MODEL_COST_MAP="True"
 export OPENHANDS_SUPPRESS_BANNER="1"
+export HEARTWOOD_LOCAL_MODEL_CONTEXT=32768
 
 if [[ -z "${HEARTWOOD_LOCAL_RUNTIME_SOCKET:-}" ]]; then
   mkdir -p "${project}"

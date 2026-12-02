@@ -42,6 +42,7 @@ from heartwood.gateway import (
     custom_model_connection_requires_token,
     inspect_deployment,
     load_project_deployment,
+    managed_model_token_budgets,
     model_source_options,
 )
 from heartwood.schemas import ModelArtifactsResponse, StartupPlanResponse
@@ -265,8 +266,19 @@ def _configure_project(
             else:
                 source = existing.model_source
                 if source == "heartwood" and existing.local_model is not None:
-                    model_id = existing.local_model.artifact_id
-                    resume_managed_local = True
+                    try:
+                        managed_model_token_budgets(existing.local_model.context_window)
+                    except ValueError:
+                        if non_interactive and model_id is None:
+                            print(
+                                "The saved model context is below the supported window. "
+                                "Use `heartwood setup --model-source heartwood` to choose again."
+                            )
+                            return 1, None
+                    else:
+                        if model_id is None:
+                            model_id = existing.local_model.artifact_id
+                            resume_managed_local = True
                 else:
                     if source == "custom" and base_url is None:
                         base_url = existing_profile.base_url
@@ -452,8 +464,8 @@ def _configure_project(
             print("Setup did not prepare a usable Heartwood-managed model.")
             print(f"Details: {error}")
             print(
-                "Run `heartwood setup` to choose a recommended model or Other Hugging Face "
-                "model, or start an existing OpenAI-compatible service."
+                "Run `heartwood setup --model-source heartwood` to choose a recommended model "
+                "or Other Hugging Face model, or start an existing OpenAI-compatible service."
             )
             print("Then run `heartwood`.")
         else:
@@ -522,6 +534,10 @@ def _configure_local_model(
     known_local_ids = {item["model_id"]: item for item in catalog_models}
     if model_id in known_local_ids:
         item = known_local_ids[model_id]
+        try:
+            managed_model_token_budgets(item["context_window"])
+        except ValueError as error:
+            raise ModelRepositoryError(str(error)) from error
         print("\nSelected Heartwood-managed model")
         print(f"  {item['label']}")
         print(f"  Hugging Face: {item['source_repository']}")

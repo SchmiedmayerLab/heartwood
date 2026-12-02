@@ -33,7 +33,10 @@ from heartwood.gateway import (
     MANAGED_RUNTIME_SOCKET_ENV,
     LocalContextPlan,
     ManagedRuntimeActivity,
+    ModelArtifact,
+    ModelArtifactError,
     ModelSnapshot,
+    ModelSnapshotError,
     ProjectConfig,
     ProjectConfigStore,
     ProjectContext,
@@ -44,6 +47,8 @@ from heartwood.gateway import (
     discover_slurm_gpu_partitions,
     estimate_local_runtime_memory,
     inspect_gpu_environment,
+    load_model_artifact_catalog,
+    load_model_snapshot_catalog,
     managed_inference_client,
     managed_inference_socket,
     managed_model_token_budgets,
@@ -52,6 +57,7 @@ from heartwood.gateway import (
     plan_local_context_window,
     verify_model_artifact,
 )
+from heartwood.gateway._gateway import _runtime_resource_root
 
 InputFunction = Callable[[str], str]
 RunFunction = Callable[[Sequence[str]], int]
@@ -230,6 +236,7 @@ class LocalRuntimeSelection:
     reasoning_parser: ReasoningParser | None = None
     recommended_cpu_count: int = 8
     qualification_date: str | None = None
+    source_revision: str | None = None
 
 
 def _allocation_resources(
@@ -242,7 +249,7 @@ def _allocation_resources(
         gpus = options.gpus or selection.tensor_parallel_size
         if gpus != selection.tensor_parallel_size:
             raise LaunchConfigurationError(
-                f"{selection.model_id} was qualified with "
+                f"{selection.model_id} is configured for "
                 f"{selection.tensor_parallel_size} GPU(s); choose a catalog model configured "
                 f"for {gpus} GPU(s) instead"
             )
@@ -362,6 +369,35 @@ def _selection_from_snapshot(
     )
 
 
+def _displayed_qualification(
+    selection: LocalRuntimeSelection | None, platform_id: str, *, saved: bool
+) -> tuple[Literal["unvalidated", "qualified"] | None, str | None]:
+    if selection is None:
+        return None, None
+    if not saved or selection.catalog_source != "catalog":
+        return selection.qualification, selection.qualification_date
+    catalog_dir = _runtime_resource_root() / "images" / "generic" / "local-runtime"
+    model: ModelArtifact | ModelSnapshot
+    try:
+        if selection.runtime == "llama-cpp":
+            model = load_model_artifact_catalog(catalog_dir / "model-catalog.toml").artifact(
+                selection.artifact_id
+            )
+        else:
+            model = load_model_snapshot_catalog(catalog_dir / "snapshots.toml").snapshot(
+                selection.artifact_id
+            )
+    except (ModelArtifactError, ModelSnapshotError):
+        return "unvalidated", None
+    if (
+        model.source_revision != selection.source_revision
+        or model.context_window != selection.context_window
+        or platform_id not in model.validated_platforms
+    ):
+        return "unvalidated", None
+    return model.qualification, model.qualification_date
+
+
 def build_launch_plan(options: LaunchOptions, env: Mapping[str, str]) -> LaunchPlan:
     """Build a platform-specific launch plan without changing external state."""
     platform_id = select_platform_adapter(env).adapter_id
@@ -402,6 +438,9 @@ def build_launch_plan(options: LaunchOptions, env: Mapping[str, str]) -> LaunchP
             _slurm_export_argument(env),
             *_reentry_command(options),
         )
+    qualification, qualification_date = _displayed_qualification(
+        selection, platform_id, saved=model_selected
+    )
     return LaunchPlan(
         platform_id,
         allocation_required,
@@ -420,8 +459,8 @@ def build_launch_plan(options: LaunchOptions, env: Mapping[str, str]) -> LaunchP
         model_size_bytes=selection.size_bytes if selection is not None else None,
         model_tier=selection.tier if selection is not None else None,
         model_precision=selection.precision if selection is not None else None,
-        model_qualification=(selection.qualification if selection is not None else None),
-        model_qualification_date=(selection.qualification_date if selection is not None else None),
+        model_qualification=qualification,
+        model_qualification_date=qualification_date,
         startup_seconds_min=(selection.startup_seconds_min if selection is not None else None),
         startup_seconds_max=(selection.startup_seconds_max if selection is not None else None),
         environment_notes=environment_notes,
@@ -947,6 +986,12 @@ def _local_model_selection(
         raise LaunchConfigurationError(str(error)) from error
     if selection is None:
         return None
+    try:
+        managed_model_token_budgets(selection.context_window)
+    except ValueError as error:
+        raise LaunchConfigurationError(
+            f"Select a managed model again with `heartwood setup --model-source heartwood`: {error}"
+        ) from error
     model = selection.resolved_path(project)
     runtime: Literal["llama-cpp", "vllm"]
     if selection.runtime == "auto":
@@ -971,6 +1016,7 @@ def _local_model_selection(
             selection.qualification,
         ),
         qualification_date=selection.qualification_date,
+        source_revision=selection.source_revision,
         minimum_gpu_count=selection.minimum_gpu_count,
         minimum_gpu_memory_bytes=selection.minimum_gpu_memory_bytes,
         recommended_ram_bytes=selection.recommended_ram_bytes,

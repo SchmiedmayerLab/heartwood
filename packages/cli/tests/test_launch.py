@@ -292,8 +292,8 @@ def test_qualified_context_requires_catalog_memory_for_every_gpu(
     assert "verified after allocation" in plan.reason
 
 
-def test_launch_plan_rejects_gpu_count_outside_the_model_qualification(tmp_path: Path) -> None:
-    with pytest.raises(LaunchConfigurationError, match="qualified with 1 GPU"):
+def test_launch_plan_rejects_gpu_count_outside_the_model_configuration(tmp_path: Path) -> None:
+    with pytest.raises(LaunchConfigurationError, match="configured for 1 GPU"):
         build_launch_plan(
             _options(tmp_path, gpus=2),
             {"HEARTWOOD_PLATFORM": "carina"},
@@ -321,6 +321,58 @@ def test_launch_plan_dates_a_qualified_platform_configuration(tmp_path: Path) ->
     )
 
     assert "Qualification: Qualified (2026-07-22)" in plan.format()
+
+
+@pytest.mark.parametrize(
+    ("runtime", "platform", "artifact_id", "source_revision"),
+    [
+        (
+            "llama-cpp",
+            "generic",
+            "qwen25-7b-instruct-q4_k_m",
+            "8911e8a47f92bac19d6f5c64a2e2095bd2f7d031",
+        ),
+        (
+            "vllm",
+            "carina",
+            "muse-glimmer-30b-bf16-vllm",
+            "a4e59da52a7bc87ae7251dd5545c0dd437c44b68",
+        ),
+    ],
+)
+def test_launch_plan_refreshes_a_saved_catalog_qualification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime: str,
+    platform: str,
+    artifact_id: str,
+    source_revision: str,
+) -> None:
+    options = _options(tmp_path, runtime=runtime)
+    adapter = select_platform_adapter({"HEARTWOOD_PLATFORM": "generic"})
+    store = ProjectConfigStore(
+        options.project,
+        ProjectConfig(platform_id=adapter.adapter_id, policy=adapter.default_policy_profile()),
+    )
+    saved = store.load().local_model
+    assert saved is not None
+    saved = replace(
+        saved, artifact_id=artifact_id, catalog_source="catalog", source_revision=source_revision
+    )
+    store.select_local_model(saved)
+    monkeypatch.setattr("heartwood.cli._launch._validate_gpu_environment", lambda *_a, **_kw: ())
+    env = {"HEARTWOOD_PLATFORM": platform, "SLURM_JOB_ID": "101"}
+
+    plan = build_launch_plan(options, env)
+
+    assert plan.model_qualification == "unvalidated"
+    assert plan.model_qualification_date is None
+    assert plan.context_window == saved.context_window
+    assert plan.model_root == saved.resolved_path(options.project)
+    assert store.load().local_model == saved
+    runtime_selection = _local_model_selection(options.project, env)
+    assert runtime_selection is not None
+    assert runtime_selection.qualification == "qualified"
 
 
 @pytest.mark.parametrize(
@@ -552,7 +604,7 @@ def test_launch_reports_a_safe_resumable_model_transfer_failure(
     assert private_failure not in output
 
 
-def test_real_launch_plan_offers_qualified_terra_model_without_implicit_setup(
+def test_real_launch_plan_does_not_offer_an_unvalidated_terra_model(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -588,20 +640,21 @@ def test_real_launch_plan_offers_qualified_terra_model_without_implicit_setup(
     assert run_launch(options, env={"HEARTWOOD_PLATFORM": "terra"}, run_fn=runner) == 64
     output = capsys.readouterr().out
     assert "Model status: recommendation only" in output
-    assert "Qualification: Qualified" in output
-    assert "Compatible with 2 visible Tesla T4 GPU(s)" in output
-    assert "resource recommendation, not a selected model" in output
-    assert "Run `heartwood` to choose Run with Heartwood" in output
+    assert "Catalog model: not selected" in output
+    assert "Qualification: Qualified" not in output
+    assert "No qualified Heartwood-managed model matches the detected resources" in output
     assert not runner_called
     assert not any(options.project.models_dir.iterdir())
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
 def test_launch_rejects_short_context_before_starting_runtime(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    dry_run: bool,
 ) -> None:
-    options = _options(tmp_path, runtime="vllm", context_window=4_096)
+    options = _options(tmp_path, runtime="vllm", context_window=18_432, dry_run=dry_run)
     _snapshot(options.project.models_dir / "model")
     executable = tmp_path / "vllm"
     executable.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -611,7 +664,10 @@ def test_launch_rejects_short_context_before_starting_runtime(
     )
 
     assert run_launch(options, env={"HEARTWOOD_PLATFORM": "generic"}) == 64
-    assert "at least 18,432 tokens" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "32,768" in output
+    assert "heartwood setup --model-source heartwood" in output
+    assert "Heartwood launch plan" not in output
 
 
 def test_explicit_runtime_start_rejects_unsupported_terra_web_interface(
@@ -1241,7 +1297,7 @@ def test_constrained_vllm_gpu_uses_eager_execution(
         model_id="test-model",
         size_bytes=5 * 1024**3,
         artifact_sha256=None,
-        context_window=18_432,
+        context_window=32_768,
         maximum_context_window=32_768,
         tier="standard",
         precision="AWQ int4",
