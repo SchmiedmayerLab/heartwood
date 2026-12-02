@@ -689,6 +689,10 @@ class OpenHandsSdkBackend:
                 before = self._read(conversation)
                 if error_code := self._message_run_error(conversation, before):
                     return (BackendErrorEvent(error_code=error_code),)
+                # A worker can fail while a remote state read is in progress.
+                with self._run_lock:
+                    if self._message_owner is not None and self._run_failed:
+                        return (BackendErrorEvent(error_code=BackendErrorCode.WORKER_STOPPED),)
                 conversation.send_message(prompt, sender=sender)
                 # OpenHands records the fixed prompt with the first message, before any run.
                 if error_code := self._fixed_prompt_error(conversation):

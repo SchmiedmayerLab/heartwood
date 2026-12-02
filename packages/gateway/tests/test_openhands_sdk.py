@@ -17,7 +17,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
-from threading import Barrier, Event, Lock, Thread
+from threading import Barrier, Event, Lock, Thread, current_thread
 from types import SimpleNamespace
 from typing import cast
 
@@ -3365,13 +3365,17 @@ def test_message_during_provider_call_continues_only_if_native_run_leaves_it_idl
         backend.close()
 
 
+@pytest.mark.parametrize("during_pre_send_read", [False, True])
 def test_final_read_failure_blocks_submission_before_native_append(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_pre_send_read: bool
 ) -> None:
     llm = TestLLM.from_messages([_assistant_message("Finished once.")])
     backend = _backend(tmp_path, _conversation_factory(tmp_path, llm, tools=[]))
     read = backend._read
+    run_until_stable = backend._run_until_stable
     publishing, release = Event(), Event()
+    native_finished, submission_reading = Event(), Event()
+    submitter = current_thread()
     failed = False
     published: list[BackendEvent] = []
 
@@ -3380,7 +3384,18 @@ def test_final_read_failure_blocks_submission_before_native_append(
         if not failed and llm.call_count and not backend._execution_in_flight():
             failed = True
             raise RuntimeError("synthetic state read failure")
+        if during_pre_send_read and current_thread() is submitter and native_finished.is_set():
+            submission_reading.set()
+            assert publishing.wait(5)
         return read(conversation)
+
+    async def hold_finalization(
+        *, session_id: str, conversation: BaseConversation
+    ) -> frozenset[str]:
+        events = await run_until_stable(session_id=session_id, conversation=conversation)
+        native_finished.set()
+        assert await asyncio.to_thread(submission_reading.wait, 5)
+        return events
 
     def publish(events: tuple[BackendEvent, ...]) -> None:
         published.extend(events)
@@ -3390,13 +3405,15 @@ def test_final_read_failure_blocks_submission_before_native_append(
 
     backend.bind_runtime(event_sink=publish, token_sink=lambda _: None)
     monkeypatch.setattr(backend, "_read", fail_final_read)
+    if during_pre_send_read:
+        monkeypatch.setattr(backend, "_run_until_stable", hold_finalization)
     try:
         backend.submit_turn(session_id="session-1", prompt="Start")
-        assert publishing.wait(5)
-        assert failed
+        assert (native_finished if during_pre_send_read else publishing).wait(5)
         assert backend.submit_turn(session_id="session-1", prompt="Follow up") == (
             BackendErrorEvent(error_code=BackendErrorCode.WORKER_STOPPED),
         )
+        assert failed
         release.set()
         assert backend.wait_for_idle(5)
         history = backend._get_conversation().state.active_branch()
@@ -3406,6 +3423,7 @@ def test_final_read_failure_blocks_submission_before_native_append(
             BackendErrorCode.WORKER_STOPPED
         ]
     finally:
+        submission_reading.set()
         release.set()
         backend.close()
 
