@@ -2985,6 +2985,78 @@ def test_active_run_can_be_steered_paused_and_resumed(tmp_path: Path) -> None:
     backend.close()
 
 
+@pytest.mark.parametrize("sender", ["heartwood-user", "outside-result"])
+@pytest.mark.parametrize(
+    ("stopped_status", "has_unmatched_action", "expected_error"),
+    [
+        (ConversationExecutionStatus.PAUSED, True, BackendErrorCode.ACTION_OUTCOME_UNKNOWN),
+        (
+            ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
+            True,
+            BackendErrorCode.INVALID_STATE,
+        ),
+        (ConversationExecutionStatus.PAUSED, False, None),
+        (ConversationExecutionStatus.FINISHED, False, None),
+    ],
+)
+def test_submit_rechecks_state_when_run_stops_during_send_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sender: str,
+    stopped_status: ConversationExecutionStatus,
+    has_unmatched_action: bool,
+    expected_error: BackendErrorCode | None,
+) -> None:
+    conversation = _ControlledConversation()
+    state = _BranchState(conversation.id)
+    conversation.state = state
+    backend = _backend(
+        tmp_path,
+        cast(ConversationFactory, lambda _event_callback, _token_callback: conversation),
+    )
+    run = conversation.arun
+    send_message = conversation.send_message
+    run_count = 0
+
+    async def run_to_stopped_state() -> None:
+        nonlocal run_count
+        run_count += 1
+        await run()
+        if has_unmatched_action:
+            state.events = (_terminal_action_event("stopped-action", "stopped-call", "true"),)
+        state.execution_status = stopped_status
+
+    def send_message_as_run_stops(message: str, sender: str | None = None) -> None:
+        send_message(message, sender)
+        conversation.release.set()
+        assert backend.wait_for_idle(timeout=2)
+
+    monkeypatch.setattr(conversation, "arun", run_to_stopped_state)
+    try:
+        backend.submit_turn(session_id="session-1", prompt="Start")
+        assert conversation.started.wait(timeout=2)
+        monkeypatch.setattr(conversation, "send_message", send_message_as_run_stops)
+
+        if sender == "outside-result":
+            events = backend.submit_context(session_id="session-1", content="Follow up")
+        else:
+            events = backend.submit_turn(session_id="session-1", prompt="Follow up")
+
+        assert conversation.messages[-1] == ("Follow up", sender)
+        assert backend.wait_for_idle(timeout=2)
+        if expected_error is not None:
+            assert events == (BackendErrorEvent(error_code=expected_error),)
+            assert run_count == 1
+        else:
+            assert len(events) == 1
+            assert isinstance(events[0], BackendLifecycleEvent)
+            assert events[0].lifecycle == BackendLifecycle.RUNNING
+            assert run_count == 2
+    finally:
+        conversation.release.set()
+        backend.close()
+
+
 def test_resume_waits_for_an_interrupt_still_transitioning_to_paused(
     tmp_path: Path,
 ) -> None:

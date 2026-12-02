@@ -695,6 +695,17 @@ class OpenHandsSdkBackend:
             return (BackendErrorEvent(error_code=fixed_prompt_error),)
         if self._run_active():
             return ()
+        # A run may have stopped while send_message was steering it.
+        try:
+            state = self._read(conversation)
+            outcome_error = self._interrupted_outcome_error(conversation, state=state)
+        except Exception as error:
+            return (_backend_error(error),)
+        if outcome_error is not None:
+            return (BackendErrorEvent(error_code=outcome_error),)
+        # Starting a run while OpenHands waits for confirmation approves its actions.
+        if state.execution_status == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION:
+            return (BackendErrorEvent(error_code=BackendErrorCode.INVALID_STATE),)
         if not self._start_run(session_id=session_id, conversation=conversation):
             return (
                 BackendErrorEvent(
