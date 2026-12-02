@@ -866,10 +866,33 @@ bash reference-platform/cluster/install-chart.sh heartwood --set "images.platfor
   --set "images.openshellGateway=${gateway}" --set "images.openshellRepository=${openshell}" \
   --set "images.hostedGateway=${hosted}" --set "images.funnel=${funnel}" --set "hub.worker.image=${worker}" \
   --set-json "sessions.stagingImages=${staging}" --set-json "hub.modelRoute.binaries=${interpreter}"
+local_route_test=../tests/cluster/test_hosted_worker.py::test_a_stopped_local_runtime_fails_the_hosted_worker_without_fallback
 (cd reference-platform/services && uv run pytest -c pyproject.toml ../tests/cluster \
-  --cluster-context kind-heartwood --staging-image "${worker}")
+  --ignore ../tests/cluster/test_end_to_end.py \
+  --cluster-context kind-heartwood --staging-image "${worker}" -k "not ${local_route_test##*::}")
 python3 deploy/qualify-kubernetes-worker.py run --cluster heartwood \
   --output test-results/kubernetes-qualification/worker
+```
+
+Run the local-runtime outage case after the other chart tests. Set `hub.modelRoute.model` to `local-model` so the hosted worker qualifies the route used by the test.
+
+```bash
+helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
+  heartwood-platform reference-platform/chart/heartwood-platform --reuse-values \
+  --set-string hub.modelRoute.model=local-model --wait --timeout 8m
+(cd reference-platform/services && uv run pytest -c pyproject.toml \
+  "${local_route_test}" --cluster-context kind-heartwood --staging-image "${worker}")
+```
+
+The end-to-end suite keeps servers idle between cases. Qualify the synthetic model for it and increase the idle cull interval.
+
+```bash
+helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
+  heartwood-platform reference-platform/chart/heartwood-platform --reuse-values \
+  --set-string hub.modelRoute.model=synthetic-coder --set jupyterhub.cull.timeout=3600 \
+  --wait --timeout 8m
+(cd reference-platform/services && uv run pytest -c pyproject.toml \
+  ../tests/cluster/test_end_to_end.py --cluster-context kind-heartwood --staging-image "${worker}")
 ```
 
 `images` verifies the gateway build, packages the gateway image, builds the controller image and pushes both with the worker image to the cluster's registry.

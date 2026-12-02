@@ -164,6 +164,8 @@ jobs:
             tests: ""
     env:
       QUALIFICATION_STAGE: ${{ matrix.stage }}
+      LOCAL_ROUTE_TEST: >-
+        ../tests/cluster/test_hosted_worker.py::test_a_stopped_local_runtime_fails_the_hosted_worker_without_fallback
       KIND_VERSION: v0.33.0
       KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
       KUBECTL_VERSION: v1.37.0
@@ -300,7 +302,7 @@ jobs:
           python3 reference-platform/tools/oci_identity.py --context kind-heartwood \
             --images "${output}/images.json" --output "${output}/runtime-manifests.json"
           jq '{hub:{worker:{runtimeImages:.}}}' "${output}/runtime-manifests.json" > "${output}/admission-values.json"
-          bash reference-platform/cluster/install-chart.sh heartwood \
+          bash reference-platform/cluster/install-chart.sh heartwood ${{ matrix.chart }} \
             --values test-results/kubernetes-qualification/published-values.yaml --values "${output}/admission-values.json" \
             --set "images.openshellRepository=${OPENSHELL_REPOSITORY}" \
             --set-json "sessions.stagingImages=${STAGING_IMAGES}"
@@ -327,6 +329,9 @@ jobs:
             format('{0}/test-results/kubernetes-qualification/published-images.json', github.workspace) || '' }}
         run: |
           read -ra tests <<<"${TESTS}"
+          if [[ "${QUALIFICATION_STAGE}" == hosted ]]; then
+            tests+=(-k "not ${LOCAL_ROUTE_TEST##*::}")
+          fi
           uv sync --locked
           # Tests replace the control pod, so its logs are followed into the evidence meanwhile.
           while :; do
@@ -337,6 +342,17 @@ jobs:
           uv run pytest -c pyproject.toml "${tests[@]}" --cluster-context kind-heartwood \
             --staging-image "${WORKER_IMAGE}" \
             --junitxml ../../test-results/kubernetes-qualification/platform-chart.xml
+      - name: Qualify the hosted local model route
+        if: matrix.stage == 'hosted'
+        working-directory: reference-platform/services
+        run: |
+          # A worker's deployment binds it to one qualified model.
+          helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
+            heartwood-platform ../chart/heartwood-platform --reuse-values \
+            --set-string hub.modelRoute.model=local-model --wait --timeout 8m
+          uv run pytest -c pyproject.toml "${LOCAL_ROUTE_TEST}" --cluster-context kind-heartwood \
+            --staging-image "${WORKER_IMAGE}" \
+            --junitxml ../../test-results/kubernetes-qualification/hosted-local-route.xml
       - name: Qualify managed workers on the Kubernetes driver
         if: matrix.stage == 'worker'
         env:
@@ -354,7 +370,7 @@ jobs:
           python3 deploy/qualification_evidence.py
           test-results/kubernetes-qualification/worker --commit "${GITHUB_SHA}"
       - name: Observe the published images on this stage's cluster
-        if: inputs.published-images && matrix.stage != 'hosted'
+        if: inputs.published-images && (matrix.stage == 'platform' || matrix.stage == 'worker')
         working-directory: reference-platform/services
         env:
           PUBLISHED_IMAGE_RECORD: ${{ github.workspace }}/test-results/kubernetes-qualification/published-images.json
@@ -364,7 +380,7 @@ jobs:
             ../tests/cluster/test_hosted_worker.py::test_the_gateway_discovers_the_route_models_with_its_discovery_key \
             ../tests/cluster/test_hosted_worker.py::test_an_approved_tool_call_runs_in_the_worker_through_the_model_route
       - name: Retain observed published image identities
-        if: inputs.published-images
+        if: inputs.published-images && matrix.stage != 'end-to-end'
         id: observed
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -374,7 +390,7 @@ jobs:
           retention-days: 90
       - name: Record the uploaded observation ID
         id: receipt
-        if: inputs.published-images
+        if: inputs.published-images && matrix.stage != 'end-to-end'
         env:
           ARTIFACT_ID: ${{ steps.observed.outputs.artifact-id }}
         run: |

@@ -48,6 +48,8 @@ from identity import (
 )
 from kube import Cluster
 from test_local_model import LOCAL, _scale
+from test_model_route import WORKER_ROUTES, Proxy
+from test_model_route import proxy as proxy
 
 _ROUTE = "platform-route"
 _MODEL = "synthetic-coder"
@@ -560,8 +562,16 @@ def _local_runtime_logs(cluster: Cluster) -> str:
     return result.stdout
 
 
-def test_a_stopped_local_runtime_fails_the_hosted_worker_without_fallback(other: Server) -> None:
+def test_a_stopped_local_runtime_fails_the_hosted_worker_without_fallback(
+    other: Server, proxy: Proxy
+) -> None:
     cluster = other.browser.cluster
+    config = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "configmap/heartwood-control", "--output=json"
+    )
+    assert config.returncode == 0, "Could not read the qualified native worker route"
+    settings = json.loads(json.loads(config.stdout)["data"]["configuration.json"])
+    assert settings["hosted"]["model_route"]["model"] == LOCAL
     catalog = other.connect(_ROUTE, LOCAL)
     (local,) = [item for item in catalog["models"] if item["model_id"] == LOCAL]
     assert local["availability"] == "available"
@@ -594,9 +604,14 @@ def test_a_stopped_local_runtime_fails_the_hosted_worker_without_fallback(other:
             )
             for event in events_of(events, "error.recorded")
         ), "Provider diagnostic must come from a native worker event"
-        # The same hosted session can use its authorized alternative during the outage.
-        other.connect(_ROUTE, _MODEL)
-        _successful_control(other, "Record the synthetic value during the local runtime outage.")
+        # The proxy still serves the synthetic model while the pinned local route fails.
+        key = proxy.generate([_MODEL], WORKER_ROUTES, 1.0)
+        try:
+            status, reply = proxy.chat(key, _MODEL)
+            assert status == 200, status
+            assert reply["choices"][0]["message"]["content"] == "This is the synthetic model."
+        finally:
+            proxy.call(proxy.master, "POST", "/key/delete", {"keys": [key]})
         result = cluster.kubectl("logs", f"--namespace={PLATFORM}", "deployment/synthetic-model")
         assert result.returncode == 0, "Could not read the alternative model observation"
         if f"Received synthetic probe {_interruption_marker(nonce)}" in result.stdout:
