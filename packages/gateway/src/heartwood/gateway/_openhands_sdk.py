@@ -358,6 +358,11 @@ class OpenHandsSdkBackend:
         self._run_thread: Thread | None = None
         self._worker_threads: set[Thread] = set()
         self._run_lock = Lock()
+        # Serialize native message writes with the publisher's final handoff.
+        self._message_lock = Lock()
+        self._message_owner: Thread | None = None
+        self._pending_message_id: str | None = None
+        self._announce_running = False
         self._execution_active = False
         self._run_failed = False
         self._run_cancelled = ThreadEvent()
@@ -665,61 +670,53 @@ class OpenHandsSdkBackend:
     ) -> tuple[BackendEvent, ...]:
         try:
             conversation = self._get_conversation()
+            with self._message_lock:
+                with self._run_lock:
+                    cancelled = self._run_cancelled.is_set()
+                    if self._message_owner is not None:
+                        if self._run_failed:
+                            return (BackendErrorEvent(error_code=BackendErrorCode.WORKER_STOPPED),)
+                        if cancelled and self._execution_active:
+                            return (BackendErrorEvent(error_code=BackendErrorCode.INVALID_STATE),)
+                before = self._read(conversation)
+                if error_code := self._message_run_error(conversation, before):
+                    return (BackendErrorEvent(error_code=error_code),)
+                conversation.send_message(prompt, sender=sender)
+                # OpenHands records the fixed prompt with the first message, before any run.
+                if error_code := self._fixed_prompt_error(conversation):
+                    return (BackendErrorEvent(error_code=error_code),)
+                after = self._read(conversation)
+                if error_code := self._message_run_error(conversation, after):
+                    return (BackendErrorEvent(error_code=error_code),)
+                with self._run_lock:
+                    if self._message_owner is not None:
+                        if self._run_cancelled.is_set() and not cancelled:
+                            return (BackendErrorEvent(error_code=BackendErrorCode.INVALID_STATE),)
+                        # Only the newly appended user message can authorize a handoff.
+                        # A live run may already have advanced beyond it.
+                        leaf = after.branch[-1] if after.branch else None
+                        if (
+                            isinstance(leaf, MessageEvent)
+                            and leaf.source == "user"
+                            and leaf.sender == sender
+                            and _message_text(leaf) == prompt
+                            and all(event.id != leaf.id for event in before.branch)
+                        ):
+                            self._pending_message_id = leaf.id
+                        return ()
+                if not self._start_run(session_id=session_id, conversation=conversation):
+                    return (BackendErrorEvent(error_code=BackendErrorCode.INVALID_STATE),)
         except Exception as error:
             return (_backend_error(error),)
-        if (outcome_error := self._interrupted_outcome_error(conversation)) is not None:
-            return (
-                BackendErrorEvent(
-                    error_code=outcome_error,
-                ),
-            )
-        if self.pending_action_group(session_id=session_id) is not None:
-            return (
-                BackendErrorEvent(
-                    error_code=BackendErrorCode.INVALID_STATE,
-                ),
-            )
-        if self._run_active() and not self._execution_in_flight():
-            return (
-                BackendErrorEvent(
-                    error_code=BackendErrorCode.INVALID_STATE,
-                ),
-            )
-        try:
-            conversation.send_message(prompt, sender=sender)
-            # OpenHands records the fixed prompt with the first message, before any run.
-            fixed_prompt_error = self._fixed_prompt_error(conversation)
-        except Exception as error:
-            return (_backend_error(error),)
-        if fixed_prompt_error is not None:
-            return (BackendErrorEvent(error_code=fixed_prompt_error),)
-        if self._execution_in_flight():
-            return ()
-        if not self._wait_for_run_boundary(_AGENT_WORKER_TRANSITION_TIMEOUT_SECONDS):
-            return (BackendErrorEvent(error_code=BackendErrorCode.WORKER_STOPPED),)
-        # A run may have stopped while send_message was steering it.
-        try:
-            state = self._read(conversation)
-            outcome_error = self._interrupted_outcome_error(conversation, state=state)
-        except Exception as error:
-            return (_backend_error(error),)
-        if outcome_error is not None:
-            return (BackendErrorEvent(error_code=outcome_error),)
-        # Starting a run while OpenHands waits for confirmation approves its actions.
+        return (_running_event(),)
+
+    def _message_run_error(
+        self, conversation: BaseConversation, state: _ConversationRead
+    ) -> BackendErrorCode | None:
+        # Running OpenHands while it waits for confirmation approves the action set.
         if state.execution_status == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION:
-            return (BackendErrorEvent(error_code=BackendErrorCode.INVALID_STATE),)
-        if not self._start_run(session_id=session_id, conversation=conversation):
-            return (
-                BackendErrorEvent(
-                    error_code=BackendErrorCode.INVALID_STATE,
-                ),
-            )
-        return (
-            BackendLifecycleEvent(
-                lifecycle=BackendLifecycle.RUNNING,
-                source_event_id=f"heartwood-run:{uuid.uuid4()}",
-            ),
-        )
+            return BackendErrorCode.INVALID_STATE
+        return self._interrupted_outcome_error(conversation, state=state)
 
     def resolve_confirmation(
         self,
@@ -789,10 +786,7 @@ class OpenHandsSdkBackend:
                 approved=True,
             ),
             *subagents,
-            BackendLifecycleEvent(
-                lifecycle=BackendLifecycle.RUNNING,
-                source_event_id=f"heartwood-run:{uuid.uuid4()}",
-            ),
+            _running_event(),
         )
 
     def pause(self, *, session_id: str) -> tuple[BackendEvent, ...]:
@@ -857,12 +851,7 @@ class OpenHandsSdkBackend:
                     error_code=BackendErrorCode.INVALID_STATE,
                 ),
             )
-        return (
-            BackendLifecycleEvent(
-                lifecycle=BackendLifecycle.RUNNING,
-                source_event_id=f"heartwood-run:{uuid.uuid4()}",
-            ),
-        )
+        return (_running_event(),)
 
     def close(self) -> None:
         """Release OpenHands conversation resources."""
@@ -1334,9 +1323,14 @@ class OpenHandsSdkBackend:
         *,
         session_id: str,
         conversation: BaseConversation,
+        after_worker: Thread | None = None,
     ) -> bool:
-        with self._run_lock:
-            if self._run_active():
+        with self._conversation_lock, self._run_lock:
+            if self._closed or self._conversation_closing or self._run_active():
+                return False
+            if after_worker is not None and (
+                self._message_owner is not after_worker or self._pending_message_id is None
+            ):
                 return False
             self._run_failed = False
             self._run_cancelled.clear()
@@ -1350,6 +1344,9 @@ class OpenHandsSdkBackend:
                 name=f"heartwood-openhands-{session_id}",
                 daemon=True,
             )
+            self._announce_running = after_worker is not None
+            self._message_owner = thread
+            self._pending_message_id = None
             self._run_thread = thread
             self._worker_threads.add(thread)
             thread.start()
@@ -1383,6 +1380,7 @@ class OpenHandsSdkBackend:
             worker = current_thread()
             with self._run_lock:
                 self._execution_active = False
+            reconciled = False
             try:
                 final_events = (
                     *failure,
@@ -1392,6 +1390,7 @@ class OpenHandsSdkBackend:
                         known_source_event_ids=published_source_event_ids,
                     ),
                 )
+                reconciled = True
             except Exception as error:
                 final_events = (
                     *failure,
@@ -1400,14 +1399,81 @@ class OpenHandsSdkBackend:
                         source_event_id=self._error_source(f"finalize:{uuid.uuid4()}"),
                     ),
                 )
+            final_events = self._with_run_start(final_events)
             with self._run_lock:
                 if self._run_thread is worker:
                     self._run_thread = None
+            allow_handoff = False
             try:
                 self._event_sink((*final_events, BackendExecutionSettledEvent()))
+                allow_handoff = reconciled and not failure
             finally:
+                self._finish_publication(session_id, conversation, worker, allow_handoff)
+
+    def _finish_publication(
+        self, session_id: str, conversation: BaseConversation, worker: Thread, allow_handoff: bool
+    ) -> None:
+        with self._message_lock:
+            try:
+                if allow_handoff:
+                    self._handoff_message(session_id, conversation, worker)
+            except Exception as error:
+                diagnostic = _backend_error(
+                    error, source_event_id=self._error_source(f"handoff:{uuid.uuid4()}")
+                )
                 with self._run_lock:
-                    self._worker_threads.discard(worker)
+                    if self._message_owner is worker:
+                        self._run_failed = True
+            else:
+                self._release_worker(worker)
+                return
+        # The session may be handling a command that needs the message lock.
+        try:
+            self._event_sink((diagnostic,))
+        finally:
+            self._release_worker(worker)
+
+    def _release_worker(self, worker: Thread) -> None:
+        with self._run_lock:
+            if self._message_owner is worker:
+                self._message_owner = None
+                self._pending_message_id = None
+            self._worker_threads.discard(worker)
+
+    def _with_run_start(self, events: tuple[BackendEvent, ...]) -> tuple[BackendEvent, ...]:
+        # A deferred run has no command response to announce its start. Its first
+        # progress or final batch delivers that transition in publication order.
+        if self._announce_running:
+            self._announce_running = False
+            if not any(
+                isinstance(event, BackendLifecycleEvent)
+                and event.lifecycle == BackendLifecycle.RUNNING
+                for event in events
+            ):
+                return (_running_event(), *events)
+        return events
+
+    def _handoff_message(
+        self, session_id: str, conversation: BaseConversation, worker: Thread
+    ) -> None:
+        with self._run_lock:
+            if self._message_owner is not worker:
+                return  # A confirmation callback already continued this run.
+            pending_id = self._pending_message_id
+            if pending_id is None:
+                return
+        state = self._read(conversation)
+        if (
+            state.execution_status
+            in {
+                ConversationExecutionStatus.IDLE,
+                ConversationExecutionStatus.PAUSED,
+            }
+            and state.branch
+            and state.branch[-1].id == pending_id
+            and self._message_run_error(conversation, state) is None
+        ):
+            self._start_run(session_id=session_id, conversation=conversation, after_worker=worker)
 
     async def _run_until_stable(
         self,
@@ -1447,7 +1513,7 @@ class OpenHandsSdkBackend:
                             time.monotonic() + _AGENT_REMOTE_PROGRESS_FALLBACK_SECONDS
                         )
                         if events:
-                            await asyncio.to_thread(self._event_sink, events)
+                            await asyncio.to_thread(self._event_sink, self._with_run_start(events))
                             published_source_event_ids.update(
                                 event.source_event_id
                                 for event in events
@@ -1474,7 +1540,7 @@ class OpenHandsSdkBackend:
                     known_source_event_ids=frozenset(published_source_event_ids),
                 )
                 if events:
-                    await asyncio.to_thread(self._event_sink, events)
+                    await asyncio.to_thread(self._event_sink, self._with_run_start(events))
                     published_source_event_ids.update(
                         event.source_event_id
                         for event in events
@@ -1514,8 +1580,9 @@ class OpenHandsSdkBackend:
             can_interrupt = (
                 self._execution_active and run_thread is not None and run_thread.is_alive()
             )
-            if not can_interrupt:
+            if not can_interrupt and self._pending_message_id is None:
                 return False
+            self._pending_message_id = None
             self._run_cancelled.set()
             loop = self._agent_loop
             task = self._agent_task
@@ -2078,6 +2145,12 @@ class OpenHandsSdkBackend:
                     )
                 )
         return tuple(events)
+
+
+def _running_event() -> BackendLifecycleEvent:
+    return BackendLifecycleEvent(
+        lifecycle=BackendLifecycle.RUNNING, source_event_id=f"heartwood-run:{uuid.uuid4()}"
+    )
 
 
 def _message_text(event: MessageEvent) -> str:
