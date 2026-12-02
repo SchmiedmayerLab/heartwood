@@ -122,8 +122,8 @@ def _running_image(fixture: KubernetesFixture, worker: str, sandbox_id: str) -> 
     return _observed_image(pod, "agent", os.environ["HW_REPLACEMENT_WORKER_IMAGE"], "worker")
 
 
-def _read(fixture: KubernetesFixture, worker: str, path: str) -> str:
-    observed = fixture.exec(worker, ["/bin/sh", "-c", f"cat {path} 2>/dev/null || true"])
+def _exec(fixture: KubernetesFixture, worker: str, script: str) -> str:
+    observed = fixture.exec(worker, ["/bin/sh", "-c", script])
     assert observed.exit_code == 0, observed.stderr
     assert isinstance(observed.stdout, str)
     return observed.stdout
@@ -145,7 +145,7 @@ def infrastructure(
     # The shared cases reach a worker and observe absence through these four helpers.
     monkeypatch.setattr(native, "_assert_absent", _absent)
     monkeypatch.setattr(lifecycle, "_absent", _absent)
-    monkeypatch.setattr(lifecycle, "_read", _read)
+    monkeypatch.setattr(lifecycle, "_exec", _exec)
     monkeypatch.setattr(lifecycle, "_running_image", _running_image)
     try:
         fixture.start()

@@ -26,7 +26,7 @@ from test_worker_native_integration import _application, _assert_revoked, _stop,
 from test_worker_native_integration import infrastructure as infrastructure
 from worker_native_fixture import SYNTHETIC_MODEL_INPUT_TOKENS, NativeFixture, command
 
-from heartwood.core_adapter import FileSessionStore
+from heartwood.core_adapter import BackendErrorCode, FileSessionStore
 from heartwood.core_adapter.worker_attempts import current_worker_attempt
 from heartwood.gateway import ProjectContext, SessionGateway
 from heartwood.gateway._model_settings import ModelProfile, ModelSettings
@@ -108,10 +108,10 @@ def _running_image(_fixture: NativeFixture, worker: str, sandbox_id: str) -> dic
     return {"image": str(observed["Image"]), "image_id": str(observed["Image"])}
 
 
-def _read(fixture: NativeFixture, worker: str, path: str) -> str:
+def _exec(fixture: NativeFixture, worker: str, script: str) -> str:
     observed = fixture.control.exec(
         worker,
-        ["/bin/sh", "-c", f"cat {path} 2>/dev/null || true"],
+        ["/bin/sh", "-c", script],
         workspace="default",
         timeout_seconds=15,
         no_login_shell=True,
@@ -119,6 +119,10 @@ def _read(fixture: NativeFixture, worker: str, path: str) -> str:
     assert observed.exit_code == 0, observed.stderr
     assert isinstance(observed.stdout, str)
     return observed.stdout
+
+
+def _read(fixture: NativeFixture, worker: str, path: str) -> str:
+    return _exec(fixture, worker, f"cat {path} 2>/dev/null || true")
 
 
 def _absent(attempt_id: str) -> None:
@@ -219,63 +223,75 @@ def test_native_cancellation_settles_without_repeating_the_effect(
     infrastructure: NativeFixture,
 ) -> None:
     fixture = infrastructure
-    slow = "sleep 15; printf once >> /workspace/cancelled.txt"
-    fixture.provider.scripts = {"cancel-check": [("terminal", {"command": slow}), _FINISH, _FINISH]}
+    effect_file = "/workspace/cancelled.txt"
+    release_file = "/workspace/cancel-release"
+    held_command = f"printf once >> {effect_file}; while [ ! -f {release_file} ]; do sleep 1; done"
+    fixture.provider.scripts = {
+        "cancel-check": [("terminal", {"command": held_command, "timeout": 60}), _FINISH]
+    }
     application = _application(fixture)
     service = application._service("composition")
     try:
         _submit(application, CommandKind.CHAT, {"prompt": "cancel-check: run the slow step."})
-        _approve(application, _pending(application))
+        group_id = _pending(application)
+        _approve(application, group_id)
         attempt, worker = _worker(application)
-        time.sleep(2)
-        _submit(application, CommandKind.PAUSE, {})
-        # Without the pause the script would continue past the step and finish the turn.
+        deadline = time.monotonic() + 30
+        while not (started := _read(fixture, worker, effect_file)) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert started == "once", "The approved step must start exactly once before pausing"
+        pause = _submit(application, CommandKind.PAUSE, {})
+        unknown_code = BackendErrorCode.ACTION_OUTCOME_UNKNOWN.value
+        pause_errors = [
+            event.payload for event in pause.events if event.kind == EventKind.ERROR_RECORDED
+        ]
+        assert all(error.get("code") == unknown_code for error in pause_errors), pause_errors
         _settle(application, status="paused")
         paused = len(fixture.provider.observations)
-        effect = _read(fixture, worker, "/workspace/cancelled.txt")
+        effect = _read(fixture, worker, effect_file)
+        assert effect == "once"
         events = service.replay_events()
         unknown = [
             event
             for event in events
-            if event.kind == EventKind.ERROR_RECORDED
-            and event.payload.get("code") == "HW-AGENT-006"
+            if event.kind == EventKind.ERROR_RECORDED and event.payload.get("code") == unknown_code
         ]
-        executions = _executions(application)
-        succeeded = [item for item in executions if item.get("exit_code") == 0]
-        interrupted = [item for item in executions if item.get("exit_code") != 0]
-        # The record agrees with the observed effect: a completed step is recorded once
-        # with success, and an interrupted step has exactly one cancelled or unknown record.
-        if effect == "once":
-            assert (len(succeeded), len(interrupted), len(unknown)) == (1, 0, 0)
-        else:
-            assert effect == ""
-            assert not succeeded
-            assert len(interrupted) + len(unknown) == 1
-        _submit(application, CommandKind.RESUME, {})
-        _settle(application)
-        # Outlast the cancelled step: neither it nor the resumed turn may repeat the effect.
-        time.sleep(16)
-        final = _read(fixture, worker, "/workspace/cancelled.txt")
-        assert final in {"", "once"}
-        resumed = _executions(application)
-        assert len(resumed) <= 1
-        assert not [
-            observation
-            for observation in fixture.provider.observations[paused:]
-            if observation["route"] != "cancel-check"
+        # The effect happened, but the held tool never returned an execution result.
+        assert len(unknown) == 1
+        assert unknown[0].payload.get("group_id") == group_id
+        assert not _executions(application)
+        resume = _submit(application, CommandKind.RESUME, {})
+        resume_errors = [
+            event.payload for event in resume.events if event.kind == EventKind.ERROR_RECORDED
         ]
+        assert resume_errors == [
+            {
+                "command": CommandKind.RESUME.value,
+                "reason": "resume is unavailable while the agent is error",
+                "affects_lifecycle": False,
+            }
+        ]
+        assert all(event.kind != EventKind.SESSION_RESUMED for event in resume.events)
+        # Release a shell still unwinding so it cannot hide a second execution.
+        _exec(fixture, worker, f"touch {release_file}")
+        _settle(application, status="paused")
+        final = _read(fixture, worker, effect_file)
+        assert final == "once"
+        assert not _executions(application)
+        assert len(fixture.provider.observations) == paused
         _stop(application)
         _assert_revoked(service)
         _absent(attempt)
         _write_evidence(
             fixture,
             {
-                "drill_id": "native-cancellation.v1",
+                "drill_id": "native-cancellation.v2",
                 "effect_after_cancellation": effect,
                 "effect_after_resume": final,
-                "recorded_executions": len(resumed),
-                "recorded_exit_codes": [item.get("exit_code") for item in resumed],
+                "recorded_executions": 0,
+                "recorded_exit_codes": [],
                 "unknown_outcomes": len(unknown),
+                "resume_refused": True,
                 "duplicate_effects": 0,
             },
         )

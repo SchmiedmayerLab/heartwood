@@ -34,7 +34,7 @@ from heartwood.audit import (
 )
 from heartwood.audit._continuity import RetainedCheckpoint, verify_checkpoint_extension
 from heartwood.compliance.replay_evidence import replay_evidence
-from heartwood.core_adapter import SessionService
+from heartwood.core_adapter import SessionResult, SessionService
 from heartwood.core_adapter.checkpoint_evidence import CheckpointEvidenceUnavailableError
 from heartwood.core_adapter.external_actions import ExternalActionAdapter
 from heartwood.core_adapter.worker_attempts import WorkerAttemptIntent, WorkerRuntimeBinding
@@ -281,8 +281,10 @@ def _application(
     return application
 
 
-def _submit(application: SessionGateway, kind: CommandKind, payload: dict[str, JsonValue]) -> None:
-    application.handle(
+def _submit(
+    application: SessionGateway, kind: CommandKind, payload: dict[str, JsonValue]
+) -> SessionResult:
+    return application.handle(
         SessionCommand(
             command_id=str(uuid4()),
             session_id="composition",
