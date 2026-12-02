@@ -181,16 +181,23 @@ def test_authorized_scope_cannot_be_substituted(
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("structured", [False, True])
-def test_duplicate_wire_ids_are_refused_before_admitting_a_task_batch(
-    asynchronous: bool, structured: bool
+@pytest.mark.parametrize("single", [False, True])
+def test_invalid_wire_ids_are_refused_before_admitting_tasks(
+    asynchronous: bool, structured: bool, single: bool
 ) -> None:
     first, second = _actions()
-    second = second.model_copy(
-        update={
-            "tool_call_id": first.tool_call_id,
-            "tool_call": second.tool_call.model_copy(update={"id": first.tool_call_id}),
-        }
-    )
+    if single:
+        actions = [first.model_copy(update={"tool_call_id": second.tool_call_id})]
+        message = "disagrees with its provider tool call ID"
+    else:
+        second = second.model_copy(
+            update={
+                "tool_call_id": first.tool_call_id,
+                "tool_call": second.tool_call.model_copy(update={"id": first.tool_call_id}),
+            }
+        )
+        actions = [first, second]
+        message = "same tool call ID"
 
     def authorize(_actions: Sequence[ActionEvent]) -> ParallelReviewPlan | None:
         pytest.fail("The malformed response reached review authorization")
@@ -201,11 +208,11 @@ def test_duplicate_wire_ids_are_refused_before_admitting_a_task_batch(
     executor = _ReviewBatchExecutor(authorize)
     tools = _tools(structured=structured)
     if asynchronous:
-        with pytest.raises(ActionOutcomeIntegrityError, match="same tool call ID"):
-            asyncio.run(executor.aexecute_batch([first, second], run, tools))
+        with pytest.raises(ActionOutcomeIntegrityError, match=message):
+            asyncio.run(executor.aexecute_batch(actions, run, tools))
     else:
-        with pytest.raises(ActionOutcomeIntegrityError, match="same tool call ID"):
-            executor.execute_batch([first, second], run, tools)
+        with pytest.raises(ActionOutcomeIntegrityError, match=message):
+            executor.execute_batch(actions, run, tools)
 
 
 def test_reused_provider_ids_across_responses_keep_distinct_advisory_actions(

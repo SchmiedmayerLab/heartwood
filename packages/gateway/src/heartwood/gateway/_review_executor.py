@@ -57,18 +57,22 @@ class _ReviewBatchExecutor(ParallelToolExecutor):
         tools: dict[str, ToolDefinition[Any, Any]] | None,
         cancel_token: CancellationToken | None,
     ) -> ParallelToolExecutor | None:
-        if len(actions) < 2 or (cancel_token is not None and cancel_token.is_cancelled):
+        if cancel_token is not None and cancel_token.is_cancelled:
             return None
         bind_action_outcomes(actions, strict=True)
         if len({action.id for action in actions}) != len(actions):
             raise ActionOutcomeIntegrityError("Action batch repeats a durable action ID")
-        if not tools or any(
-            not isinstance(action.action, TaskAction)
-            or action.tool_name not in tools
-            or not isinstance(tools[action.tool_name], TaskTool)
-            or not supports_parallel_review(tools[action.tool_name])
-            or action.action.resume is not None
-            for action in actions
+        if (
+            len(actions) < 2
+            or not tools
+            or any(
+                not isinstance(action.action, TaskAction)
+                or action.tool_name not in tools
+                or not isinstance(tools[action.tool_name], TaskTool)
+                or not supports_parallel_review(tools[action.tool_name])
+                or action.action.resume is not None
+                for action in actions
+            )
         ):
             return None
         plan = self._authorize_review(actions)
