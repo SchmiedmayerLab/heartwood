@@ -42,6 +42,7 @@ from heartwood.gateway.worker_inputs import WorkerInputManifest
 from heartwood.gateway.worker_volumes import WorkerVolumes
 
 PYTHON = "/opt/heartwood/.venv/bin/python"
+SYNTHETIC_MODEL_INPUT_TOKENS = 32_768
 TERMINAL_COMMAND = (
     f"{PYTHON} /skills/aggregate-export/scripts/run.py --summary /inputs/summary.json "
     "--output /workspace/export.json --aggregate-count-floor 20 && cat /workspace/export.json"

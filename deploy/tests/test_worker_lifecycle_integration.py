@@ -24,7 +24,7 @@ import pytest
 import tomli_w
 from test_worker_native_integration import _application, _assert_revoked, _stop, _submit
 from test_worker_native_integration import infrastructure as infrastructure
-from worker_native_fixture import NativeFixture, command
+from worker_native_fixture import SYNTHETIC_MODEL_INPUT_TOKENS, NativeFixture, command
 
 from heartwood.core_adapter import FileSessionStore
 from heartwood.core_adapter.worker_attempts import current_worker_attempt
@@ -583,6 +583,9 @@ def test_native_migrated_project_serves_through_the_operator_manifest(
         profile_id=settings.profile_id,
         model=settings.model,
         base_url=fixture.base_url,
+        max_input_tokens=fixture.model_profile.max_input_tokens
+        if fixture.model_profile
+        else SYNTHETIC_MODEL_INPUT_TOKENS,
         policy_endpoint=settings.model_endpoint,
         credential_kind="environment",
         api_key_env="SYNTHETIC_MODEL_KEY",
