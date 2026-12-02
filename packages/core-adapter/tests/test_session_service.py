@@ -484,7 +484,9 @@ def test_command_identifier_reuse_with_different_content_is_rejected(tmp_path: P
 
 
 @pytest.mark.parametrize("decision", [CommandKind.APPROVE, CommandKind.DENY])
-@pytest.mark.parametrize("publication", ["absent", "partial", "changed", "argument-type"])
+@pytest.mark.parametrize(
+    "publication", ["absent", "partial", "changed", "argument-type", "duplicate-id"]
+)
 def test_decision_requires_complete_durable_proposal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: CommandKind, publication: str
 ) -> None:
@@ -500,6 +502,8 @@ def test_decision_requires_complete_durable_proposal(
         )
         for index in range(2)
     )
+    if publication == "duplicate-id":
+        actions = (actions[0], actions[0])
     group = pending_action_group(actions)
     assert group is not None
     backend = _RecordingBackend(
@@ -527,6 +531,11 @@ def test_decision_requires_complete_durable_proposal(
         publish(actions[:1])
     elif publication == "changed":
         publish((actions[0], replace(actions[1], arguments={"command": "printf different"})))
+    elif publication == "duplicate-id":
+        with monkeypatch.context() as review:
+            review.setattr(service, "_review_mode_locked", lambda **_kwargs: "review-changes")
+            publish(actions[:1])
+            assert service._automatic_review_locked(group) is None
     elif publication == "argument-type":
         publish(actions)
         action = actions[1]
@@ -547,6 +556,12 @@ def test_decision_requires_complete_durable_proposal(
         assert early.events[-1].kind == EventKind.ERROR_RECORDED
         assert not any(event.kind == EventKind.APPROVAL_RECORDED for event in early.events)
         assert backend.resolutions == []
+        if publication == "duplicate-id":
+            assert not any(
+                event.kind in {EventKind.APPROVAL_RECORDED, EventKind.ACTION_DISPATCH_STARTED}
+                for event in service.replay_events()
+            )
+            return
 
         publish(actions)
         if publication == "argument-type":

@@ -1852,6 +1852,8 @@ class SessionService:
             )
             for action in group.actions
         }
+        if len(expected) != len(group.actions):
+            return False
         proposals: dict[str, tuple[JsonValue, str]] = {}
         requests: dict[str, tuple[JsonValue, str]] = {}
         for event in self.replay_events():
