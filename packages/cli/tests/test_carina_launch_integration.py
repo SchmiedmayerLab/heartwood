@@ -149,7 +149,9 @@ def test_read_pty_preserves_unexpected_io_errors(
         _read_pty(1)
 
 
-def test_carina_launch_handoff_setup_and_cleanup(tmp_path: Path) -> None:
+def test_carina_launch_handoff_setup_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     project_root = tmp_path / "agent-project"
     project_root.mkdir()
     project = ProjectContext(project_root)
@@ -249,9 +251,11 @@ def test_carina_launch_handoff_setup_and_cleanup(tmp_path: Path) -> None:
         printf '1, NVIDIA L40S, 46068, 45000, 570.148.08, 8.9\n'
         """,
     )
-    heartwood_python = runtime_root / "heartwood" / "bin" / "python"
-    heartwood_python.parent.mkdir(parents=True)
-    heartwood_python.symlink_to(sys.executable)
+    heartwood_runtime = runtime_root / "heartwood"
+    heartwood_runtime.parent.mkdir(parents=True)
+    # Keep the virtual environment's site configuration with its interpreter.
+    heartwood_runtime.symlink_to(sys.prefix, target_is_directory=True)
+    heartwood_python = heartwood_runtime / "bin" / "python"
     _write_executable(
         runtime_root / "vllm" / "bin" / "python",
         """
@@ -451,10 +455,15 @@ def test_carina_launch_handoff_setup_and_cleanup(tmp_path: Path) -> None:
     (runtime_root / "bootstrap" / "bin").mkdir(parents=True)
     (runtime_root / "bootstrap" / "lib").mkdir()
 
+    # A pytest-only path must not shadow the installed SDK in the allocation.
+    pytest_imports = tmp_path / "pytest-imports"
+    pytest_imports.mkdir()
+    (pytest_imports / "openhands.py").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(pytest_imports))
+
     env = {
         "HOME": str(home),
         "PATH": f"{scheduler_bin}{os.pathsep}{os.environ['PATH']}",
-        "PYTHONPATH": os.pathsep.join(sys.path),
         "HEARTWOOD_PLATFORM": "carina",
         "HEARTWOOD_TEST_SRUN_LOG": str(srun_log),
         "HEARTWOOD_TEST_SCRATCH": str(scratch),
