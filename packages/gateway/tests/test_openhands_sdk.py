@@ -107,6 +107,7 @@ from heartwood.core_adapter import (
     SessionOwnershipError,
     SessionService,
 )
+from heartwood.core_adapter.session_activity import session_activity
 from heartwood.gateway import (
     ModelProfile,
     OpenHandsSdkBackend,
@@ -3187,7 +3188,49 @@ def test_pending_steering_never_dispatches_a_settled_unmatched_action(
         backend.close()
 
 
-@pytest.mark.parametrize("operation", ["pause", "close", "read_failure"])
+def test_deferred_pause_remains_visible_after_terminal_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = TestLLM.from_messages([_assistant_message("Finished once.")])
+    service = _restartable_sdk_service(tmp_path, tmp_path / "state", llm, uuid.uuid4())
+    backend = cast(OpenHandsSdkBackend, service.backend)
+    sink = backend._event_sink
+    publishing, release = Event(), Event()
+    settlements = 0
+
+    def publish(events: tuple[BackendEvent, ...]) -> None:
+        nonlocal settlements
+        if isinstance(events[-1], BackendExecutionSettledEvent):
+            settlements += 1
+            publishing.set()
+            assert release.wait(5)
+        sink(events)
+
+    monkeypatch.setattr(backend, "_event_sink", publish)
+    try:
+        service.handle(_session_command("start", CommandKind.CHAT, prompt="Start"))
+        assert publishing.wait(5)
+        service.handle(_session_command("follow-up", CommandKind.CHAT, prompt="Follow up"))
+        service.handle(_session_command("pause", CommandKind.PAUSE))
+        release.set()
+        assert backend.wait_for_idle(5)
+        events = service.replay_events()
+        statuses = [
+            e.payload["status"] for e in events if e.kind == EventKind.AGENT_LIFECYCLE_UPDATED
+        ]
+        assert statuses[-2:] == ["paused", "finished"]
+        assert session_activity(events).paused
+        projection = project_session(events, session_id="session-1")
+        assert projection.lifecycle.status == "paused"
+        assert projection.lifecycle.can_resume
+        assert "resume" in projection.available_commands
+        assert settlements == llm.call_count == 1
+    finally:
+        release.set()
+        service.close()
+
+
+@pytest.mark.parametrize("operation", ["close", "read_failure"])
 def test_pending_message_cannot_start_after_cancellation_or_failed_state_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
@@ -3224,13 +3267,7 @@ def test_pending_message_cannot_start_after_cancellation_or_failed_state_read(
         backend.submit_turn(session_id="session-1", prompt="Start")
         assert publishing.wait(5)
         assert backend.submit_turn(session_id="session-1", prompt="Follow up") == ()
-        if operation == "pause":
-            events = backend.pause(session_id="session-1")
-            assert any(
-                isinstance(e, BackendLifecycleEvent) and e.lifecycle == BackendLifecycle.PAUSED
-                for e in events
-            )
-        elif operation == "close":
+        if operation == "close":
             monkeypatch.setattr(LocalConversation, "interrupt", observe_interrupt)
             close_thread = Thread(target=backend.close)
             close_thread.start()
@@ -3253,6 +3290,185 @@ def test_pending_message_cannot_start_after_cancellation_or_failed_state_read(
             close_thread.join(5)
             assert not close_thread.is_alive()
         backend.close()
+
+
+@pytest.mark.parametrize(
+    ("iteration_limit", "answer_before_send_returns"),
+    [(1, False), (1, True), (2, True)],
+)
+def test_message_during_provider_call_continues_only_if_native_run_leaves_it_idle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    iteration_limit: int,
+    answer_before_send_returns: bool,
+) -> None:
+    llm = TestLLM.from_messages(
+        [_assistant_message("Original answer."), _assistant_message("Follow-up answer.")]
+    )
+    backend = _backend(tmp_path, _conversation_factory(tmp_path, llm, tools=[]))
+    conversation = cast(LocalConversation, backend._get_conversation())
+    conversation.max_iteration_per_run = iteration_limit
+    in_provider, release, native_done = Event(), Event(), Event()
+    complete = TestLLM.completion
+    send = LocalConversation.send_message
+    run = LocalConversation.arun
+    saw_follow_up: list[bool] = []
+    stops: list[ConversationExecutionStatus] = []
+
+    def reply(
+        model: TestLLM,
+        messages: list[Message],
+        tools: Sequence[ToolDefinition[Action, Observation]] | None = None,
+        add_security_risk_prediction: bool = False,
+        on_token: TokenCallbackType | None = None,
+        call_context: LLMCallContext | None = None,
+        **kwargs: object,
+    ) -> LLMResponse:
+        saw_follow_up.append(any("Follow up" in content_to_str(m.content) for m in messages))
+        if len(saw_follow_up) == 1:
+            in_provider.set()
+            assert release.wait(5)
+        return complete(
+            model, messages, tools, add_security_risk_prediction, on_token, call_context, **kwargs
+        )
+
+    async def record_stop(current: LocalConversation) -> None:
+        await run(current)
+        stops.append(current.state.execution_status)
+        native_done.set()
+
+    def steer(current: LocalConversation, message: str, sender: str | None = None) -> None:
+        send(current, message, sender)
+        if message == "Follow up" and answer_before_send_returns:
+            release.set()
+            assert native_done.wait(5)
+            leaf = current.state.active_branch()[-1]
+            assert isinstance(leaf, MessageEvent)
+            assert leaf.source == "agent"
+
+    monkeypatch.setattr(TestLLM, "completion", reply)
+    monkeypatch.setattr(LocalConversation, "arun", record_stop)
+    monkeypatch.setattr(LocalConversation, "send_message", steer)
+    try:
+        backend.submit_turn(session_id="session-1", prompt="Original task")
+        assert in_provider.wait(5)
+        assert backend.submit_turn(session_id="session-1", prompt="Follow up") == ()
+        release.set()
+        assert backend.wait_for_idle(5)
+        assert saw_follow_up == [False, True]
+        if iteration_limit == 1:
+            assert stops == [ConversationExecutionStatus.IDLE, ConversationExecutionStatus.FINISHED]
+        else:
+            assert stops == [ConversationExecutionStatus.FINISHED]
+    finally:
+        release.set()
+        backend.close()
+
+
+def test_final_read_failure_blocks_submission_before_native_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = TestLLM.from_messages([_assistant_message("Finished once.")])
+    backend = _backend(tmp_path, _conversation_factory(tmp_path, llm, tools=[]))
+    read = backend._read
+    publishing, release = Event(), Event()
+    failed = False
+    published: list[BackendEvent] = []
+
+    def fail_final_read(conversation: BaseConversation) -> openhands_sdk_module._ConversationRead:
+        nonlocal failed
+        if not failed and llm.call_count and not backend._execution_in_flight():
+            failed = True
+            raise RuntimeError("synthetic state read failure")
+        return read(conversation)
+
+    def publish(events: tuple[BackendEvent, ...]) -> None:
+        published.extend(events)
+        if isinstance(events[-1], BackendExecutionSettledEvent):
+            publishing.set()
+            assert release.wait(5)
+
+    backend.bind_runtime(event_sink=publish, token_sink=lambda _: None)
+    monkeypatch.setattr(backend, "_read", fail_final_read)
+    try:
+        backend.submit_turn(session_id="session-1", prompt="Start")
+        assert publishing.wait(5)
+        assert failed
+        assert backend.submit_turn(session_id="session-1", prompt="Follow up") == (
+            BackendErrorEvent(error_code=BackendErrorCode.WORKER_STOPPED),
+        )
+        release.set()
+        assert backend.wait_for_idle(5)
+        history = backend._get_conversation().state.active_branch()
+        assert sum(isinstance(e, MessageEvent) and e.source == "user" for e in history) == 1
+        assert llm.call_count == 1
+        assert [e.error_code for e in published if isinstance(e, BackendErrorEvent)] == [
+            BackendErrorCode.WORKER_STOPPED
+        ]
+    finally:
+        release.set()
+        backend.close()
+
+
+def test_deferred_start_survives_session_deduplication_of_running_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = TestLLM.from_messages([_assistant_message("First."), _assistant_message("Second.")])
+    service = _restartable_sdk_service(tmp_path, tmp_path / "state", llm, uuid.uuid4())
+    backend = cast(OpenHandsSdkBackend, service.backend)
+    conversation = cast(LocalConversation, backend._get_conversation())
+    native_run = LocalConversation.arun
+    sink = backend._event_sink
+    native_done, prior_snapshot, next_snapshot = Event(), Event(), Event()
+    runs = 0
+
+    async def wait_for_progress(current: LocalConversation) -> None:
+        nonlocal runs
+        runs += 1
+        if runs == 2:
+            # No native event has been appended since the previous worker's last read.
+            assert await asyncio.to_thread(next_snapshot.wait, 5)
+        await native_run(current)
+        if runs == 1:
+            native_done.set()
+            assert await asyncio.to_thread(prior_snapshot.wait, 5)
+
+    def publish(events: tuple[BackendEvent, ...]) -> None:
+        sink(events)
+        leaf = conversation.state.active_branch()[-1]
+        if isinstance(leaf, MessageEvent) and leaf.sender == "outside-result":
+            source_id = f"openhands-state:{leaf.id}:running:lifecycle"
+            if any(e.source_event_id == source_id for e in events):
+                (prior_snapshot if runs == 1 else next_snapshot).set()
+
+    monkeypatch.setattr(LocalConversation, "arun", wait_for_progress)
+    monkeypatch.setattr(backend, "_event_sink", publish)
+    try:
+        service.handle(_session_command("start", CommandKind.CHAT, prompt="Start"))
+        assert native_done.wait(5)
+        assert backend.submit_context(session_id="session-1", content="Follow up") == ()
+        assert backend.wait_for_idle(10)
+        assert prior_snapshot.is_set()
+        assert next_snapshot.is_set()
+        assert runs == llm.call_count == 2
+        lifecycle = [
+            e.payload
+            for e in service.replay_events()
+            if e.kind == EventKind.AGENT_LIFECYCLE_UPDATED
+        ]
+        assert [e["status"] for e in lifecycle[-3:]] == ["idle", "running", "finished"]
+        starts = [
+            source
+            for e in lifecycle
+            if isinstance(source := e.get("source_event_id"), str)
+            and source.startswith("heartwood-run:")
+        ]
+        assert len(set(starts)) == len(starts) == 2
+        assert lifecycle[-2]["source_event_id"] == starts[-1]
+    finally:
+        prior_snapshot.set()
+        next_snapshot.set()
+        service.close()
 
 
 def test_live_run_consumes_steering_without_a_second_run(

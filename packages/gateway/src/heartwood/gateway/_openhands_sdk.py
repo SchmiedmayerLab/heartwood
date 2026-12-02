@@ -179,6 +179,14 @@ class _ConversationRead:
     execution_status: ConversationExecutionStatus
     usage: tuple[BackendUsage, ...]
 
+    @property
+    def last_user_message(self) -> MessageEvent | None:
+        """Find the active branch event OpenHands tracks as its last user message."""
+        for event in reversed(self.branch):
+            if isinstance(event, MessageEvent) and event.source == "user":
+                return event
+        return None
+
 
 class OpenHandsSdkError(RuntimeError):
     """Raised when an OpenHands conversation cannot be configured or run."""
@@ -692,17 +700,16 @@ class OpenHandsSdkBackend:
                     if self._message_owner is not None:
                         if self._run_cancelled.is_set() and not cancelled:
                             return (BackendErrorEvent(error_code=BackendErrorCode.INVALID_STATE),)
-                        # Only the newly appended user message can authorize a handoff.
-                        # A live run may already have advanced beyond it.
-                        leaf = after.branch[-1] if after.branch else None
+                        if self._run_failed:
+                            return (BackendErrorEvent(error_code=BackendErrorCode.WORKER_STOPPED),)
+                        message = after.last_user_message
                         if (
-                            isinstance(leaf, MessageEvent)
-                            and leaf.source == "user"
-                            and leaf.sender == sender
-                            and _message_text(leaf) == prompt
-                            and all(event.id != leaf.id for event in before.branch)
+                            message is not None
+                            and message.sender == sender
+                            and _message_text(message) == prompt
+                            and all(event.id != message.id for event in before.branch)
                         ):
-                            self._pending_message_id = leaf.id
+                            self._pending_message_id = message.id
                         return ()
                 if not self._start_run(session_id=session_id, conversation=conversation):
                     return (BackendErrorEvent(error_code=BackendErrorCode.INVALID_STATE),)
@@ -1392,6 +1399,8 @@ class OpenHandsSdkBackend:
                 )
                 reconciled = True
             except Exception as error:
+                with self._run_lock:
+                    self._run_failed = True
                 final_events = (
                     *failure,
                     _backend_error(
@@ -1445,12 +1454,7 @@ class OpenHandsSdkBackend:
         # progress or final batch delivers that transition in publication order.
         if self._announce_running:
             self._announce_running = False
-            if not any(
-                isinstance(event, BackendLifecycleEvent)
-                and event.lifecycle == BackendLifecycle.RUNNING
-                for event in events
-            ):
-                return (_running_event(), *events)
+            return (_running_event(), *events)
         return events
 
     def _handoff_message(
@@ -1463,14 +1467,18 @@ class OpenHandsSdkBackend:
             if pending_id is None:
                 return
         state = self._read(conversation)
+        waiting: Event | None
+        # On its last iteration OpenHands can append the previous answer after
+        # steering and leave the conversation IDLE for the newer user message.
+        if state.execution_status == ConversationExecutionStatus.IDLE:
+            waiting = state.last_user_message
+        elif state.execution_status == ConversationExecutionStatus.PAUSED and state.branch:
+            waiting = state.branch[-1]
+        else:
+            return
         if (
-            state.execution_status
-            in {
-                ConversationExecutionStatus.IDLE,
-                ConversationExecutionStatus.PAUSED,
-            }
-            and state.branch
-            and state.branch[-1].id == pending_id
+            waiting is not None
+            and waiting.id == pending_id
             and self._message_run_error(conversation, state) is None
         ):
             self._start_run(session_id=session_id, conversation=conversation, after_worker=worker)
