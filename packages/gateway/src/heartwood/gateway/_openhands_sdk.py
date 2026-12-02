@@ -693,8 +693,10 @@ class OpenHandsSdkBackend:
             return (_backend_error(error),)
         if fixed_prompt_error is not None:
             return (BackendErrorEvent(error_code=fixed_prompt_error),)
-        if self._run_active():
+        if self._execution_in_flight():
             return ()
+        if not self._wait_for_run_boundary(_AGENT_WORKER_TRANSITION_TIMEOUT_SECONDS):
+            return (BackendErrorEvent(error_code=BackendErrorCode.WORKER_STOPPED),)
         # A run may have stopped while send_message was steering it.
         try:
             state = self._read(conversation)

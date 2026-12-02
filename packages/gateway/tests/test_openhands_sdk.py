@@ -2986,6 +2986,7 @@ def test_active_run_can_be_steered_paused_and_resumed(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("sender", ["heartwood-user", "outside-result"])
+@pytest.mark.parametrize("finalizing", [False, True])
 @pytest.mark.parametrize(
     ("stopped_status", "has_unmatched_action", "expected_error"),
     [
@@ -3003,6 +3004,7 @@ def test_submit_rechecks_state_when_run_stops_during_send_message(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     sender: str,
+    finalizing: bool,
     stopped_status: ConversationExecutionStatus,
     has_unmatched_action: bool,
     expected_error: BackendErrorCode | None,
@@ -3016,6 +3018,9 @@ def test_submit_rechecks_state_when_run_stops_during_send_message(
     )
     run = conversation.arun
     send_message = conversation.send_message
+    reconcile = backend._reconcile_conversation
+    wait_for_run_boundary = backend._wait_for_run_boundary
+    reconciliation_started, release_reconciliation = Event(), Event()
     run_count = 0
 
     async def run_to_stopped_state() -> None:
@@ -3029,19 +3034,40 @@ def test_submit_rechecks_state_when_run_stops_during_send_message(
     def send_message_as_run_stops(message: str, sender: str | None = None) -> None:
         send_message(message, sender)
         conversation.release.set()
-        assert backend.wait_for_idle(timeout=2)
+        if finalizing:
+            assert reconciliation_started.wait(timeout=2)
+        else:
+            assert backend.wait_for_idle(timeout=2)
+
+    def reconcile_after_stop(
+        current: BaseConversation, *, session_id: str, known_source_event_ids: frozenset[str]
+    ) -> tuple[BackendEvent, ...]:
+        if finalizing and run_count == 1 and not backend._execution_in_flight():
+            reconciliation_started.set()
+            assert release_reconciliation.wait(timeout=2)
+        return reconcile(
+            current, session_id=session_id, known_source_event_ids=known_source_event_ids
+        )
+
+    def release_before_wait(timeout: float) -> bool:
+        release_reconciliation.set()
+        return wait_for_run_boundary(timeout)
 
     monkeypatch.setattr(conversation, "arun", run_to_stopped_state)
     try:
         backend.submit_turn(session_id="session-1", prompt="Start")
         assert conversation.started.wait(timeout=2)
         monkeypatch.setattr(conversation, "send_message", send_message_as_run_stops)
+        if finalizing:
+            monkeypatch.setattr(backend, "_reconcile_conversation", reconcile_after_stop)
+            monkeypatch.setattr(backend, "_wait_for_run_boundary", release_before_wait)
 
         if sender == "outside-result":
             events = backend.submit_context(session_id="session-1", content="Follow up")
         else:
             events = backend.submit_turn(session_id="session-1", prompt="Follow up")
 
+        release_reconciliation.set()
         assert conversation.messages[-1] == ("Follow up", sender)
         assert backend.wait_for_idle(timeout=2)
         if expected_error is not None:
@@ -3053,6 +3079,7 @@ def test_submit_rechecks_state_when_run_stops_during_send_message(
             assert events[0].lifecycle == BackendLifecycle.RUNNING
             assert run_count == 2
     finally:
+        release_reconciliation.set()
         conversation.release.set()
         backend.close()
 
