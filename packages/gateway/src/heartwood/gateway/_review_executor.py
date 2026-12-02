@@ -77,7 +77,6 @@ class _ReviewBatchExecutor(ParallelToolExecutor):
             len(roles) != len(plan.scope.reviewer_ids)
             or set(roles) != set(plan.scope.reviewer_ids)
             or len({action.id for action in actions}) != len(actions)
-            or len({action.tool_call_id for action in actions}) != len(actions)
         ):
             raise ValueError("Approved Task batch differs from the authorized advisory review")
         return ParallelToolExecutor(max_workers=plan.scope.workers, lock_manager=self._review_locks)

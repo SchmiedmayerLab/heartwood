@@ -254,7 +254,7 @@ def test_first_read_is_one_snapshot_and_later_reads_transfer_only_new_events(
         assert worker.requests == [("snapshot", None)]
         assert any(isinstance(event, BackendToolCallEvent) for event in events)
         requests = [event for event in events if isinstance(event, BackendConfirmationRequestEvent)]
-        assert [request.tool_call.tool_call_id for request in requests] == ["pending-call"]
+        assert [request.tool_call.tool_call_id for request in requests] == ["pending-action"]
         known = frozenset(event.source_event_id for event in events if event.source_event_id)
 
         # Nothing new: the status and one page holding the admitted leaf and a logged
@@ -292,7 +292,7 @@ def test_status_is_read_from_the_worker_not_from_the_sdk_cache(tmp_path: Path) -
         worker.append(_action("pending-action", "pending-call"))
         group = backend.pending_action_group(session_id="session-1")
         assert group is not None
-        assert [action.tool_call_id for action in group.actions] == ["pending-call"]
+        assert [action.tool_call_id for action in group.actions] == ["pending-action"]
     finally:
         backend.close()
 

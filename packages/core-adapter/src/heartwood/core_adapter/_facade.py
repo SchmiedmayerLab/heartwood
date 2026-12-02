@@ -350,6 +350,7 @@ class BackendExecutionSettledEvent(_BackendEvent):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BackendTaskPlanEvent(_BackendEvent):
     tasks: tuple[BackendTask, ...]
+    originating_action_id: str | None = None
     kind: Literal[BackendEventKind.TASK_PLAN] = field(
         default=BackendEventKind.TASK_PLAN,
         init=False,
@@ -377,6 +378,8 @@ class BackendSubagentEvent(_BackendEvent):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BackendErrorEvent(_BackendEvent):
     error_code: BackendErrorCode
+    approval_preflight_refused: bool = False
+    action_id: str | None = None
     kind: Literal[BackendEventKind.ERROR] = field(
         default=BackendEventKind.ERROR,
         init=False,

@@ -89,6 +89,10 @@ class SessionActivityReducer:
     """Every reviewed action set, in the order it was first reviewed, with its actions."""
     review_decisions: dict[str, ReviewDecision | None] = field(default_factory=dict)
     review_resolutions: dict[str, dict[str, ReviewDecision]] = field(default_factory=dict)
+    review_commands: dict[str, str] = field(default_factory=dict)
+    review_dispatch_required: dict[str, bool] = field(default_factory=dict)
+    review_dispatched: set[str] = field(default_factory=set)
+    review_refusal_event_id: str | None = None
     retained_groups: set[str] = field(default_factory=set)
     continuing: str | None = None
     """The kind of a researcher command received during a pause whose acceptance is not yet
@@ -128,18 +132,30 @@ class SessionActivityReducer:
             self.status, self.paused, self.stopped_by = "running", False, None
         elif kind == EventKind.ERROR_RECORDED.value:
             self.fatal = self.fatal or backend_error_is_fatal(payload.get("code"))
-            if payload.get("automatic_review") == "not-applied":
-                # A withdrawn gateway decision returns its action set to the researcher.
-                group_id = _text(payload.get("group_id"))
+            review_withdrawn = payload.get("automatic_review") == "not-applied"
+            group_id = _text(payload.get("group_id"))
+            command_id = _text(payload.get("command_id"))
+            preflight_refused = payload.get("approval_preflight_refused") is True
+            if (
+                (review_withdrawn or preflight_refused)
+                and command_id
+                and self.review_commands.get(group_id) == command_id
+            ):
+                self.review_refusal_event_id = event.event_id
                 self.review_decisions[group_id] = None
                 self.review_resolutions.pop(group_id, None)
-                self.stopped_by = "review"
-            elif payload.get("affects_lifecycle") is not False:
+                self.review_dispatched.discard(group_id)
+                self.stopped_by = "review" if review_withdrawn else "error"
+            elif payload.get("affects_lifecycle") is not False and (
+                not preflight_refused or backend_error_is_fatal(payload.get("code"))
+            ):
                 self.stopped_by = "error"
         elif kind == EventKind.CONFIRMATION_REQUESTED.value:
             self._review_requested(payload.get("request"))
         elif kind == EventKind.APPROVAL_RECORDED.value:
             self._decision_recorded(payload)
+        elif kind == EventKind.ACTION_DISPATCH_STARTED.value:
+            self._dispatch_recorded(payload)
         elif kind == EventKind.CONFIRMATION_RESOLVED.value:
             self._review_resolved(payload)
         elif kind in {
@@ -213,7 +229,7 @@ class SessionActivityReducer:
         group = self.review_groups.setdefault(group_id, [])
         if tool_call_id not in group:
             group.append(tool_call_id)
-        self.review_decisions[group_id] = None
+        self.review_decisions.setdefault(group_id, None)
 
     def _decision_recorded(self, payload: Mapping[str, object]) -> None:
         group_id = _text(payload.get("group_id"))
@@ -228,20 +244,59 @@ class SessionActivityReducer:
         group.extend(item for item in tool_call_ids if item not in group)
         self.review_decisions[group_id] = decision
         self.review_resolutions[group_id] = dict.fromkeys(tool_call_ids, decision)
+        self.review_commands[group_id] = _text(payload.get("command_id"))
+        self.review_dispatched.discard(group_id)
+        if "dispatch_journaled" in payload:
+            self.review_dispatch_required[group_id] = payload["dispatch_journaled"] is True
+        else:
+            self.review_dispatch_required.pop(group_id, None)
         self.stopped_by = "decision"
 
+    def _dispatch_recorded(self, payload: Mapping[str, object]) -> None:
+        group = _text(payload.get("group_id"))
+        command = _text(payload.get("command_id"))
+        if (
+            command
+            and self.review_commands.get(group) == command
+            and self.review_dispatch_required.get(group) is True
+            and self.review_decisions.get(group) == "approved"
+            and list(self.review_resolutions.get(group, ())) == payload.get("tool_call_ids")
+        ):
+            self.review_dispatched.add(group)
+
+    def review_authorizes(self, group_id: str, tool_call_id: str) -> bool:
+        """Check the most recent decision and required dispatch at the replay position."""
+        return (
+            group_id in self.review_commands
+            and self.review_resolutions.get(group_id, {}).get(tool_call_id) == "approved"
+            and (
+                group_id not in self.review_dispatch_required or group_id in self.review_dispatched
+            )
+        )
+
     def _review_resolved(self, payload: Mapping[str, object]) -> None:
-        self.awaiting_review.discard(str(payload.get("tool_call_id")))
-        if not self.awaiting_review and self.status == "waiting-for-confirmation":
-            self.status = "idle"
         tool_call_id = _text(payload.get("tool_call_id"))
         group_id = _text(payload.get("group_id")) or self.review_group(tool_call_id)
         decision = _decision(payload.get("decision"))
         group = self.review_groups.get(group_id)
         recorded = self.review_decisions.get(group_id)
         # A resolution that contradicts the recorded decision changes nothing.
-        if group is None or decision is None or recorded not in {None, decision}:
+        if (
+            group is None
+            or tool_call_id not in group
+            or decision is None
+            or recorded not in {None, decision}
+            or (group_id in self.review_commands and recorded is None)
+            or (
+                decision == "approved"
+                and recorded is not None
+                and not self.review_authorizes(group_id, tool_call_id)
+            )
+        ):
             return
+        self.awaiting_review.discard(tool_call_id)
+        if not self.awaiting_review and self.status == "waiting-for-confirmation":
+            self.status = "idle"
         resolutions = self.review_resolutions.setdefault(group_id, {})
         resolutions[tool_call_id] = decision
         if recorded is None and all(resolutions.get(item) == decision for item in group):

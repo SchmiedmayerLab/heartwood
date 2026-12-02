@@ -154,6 +154,55 @@ def test_restoration_uses_linked_evidence_without_recapturing_files() -> None:
     assert reproduction_records(_events(), run_id="run", stage_id="other") == ()
 
 
+@pytest.mark.parametrize("dispatch", ["missing", "refused", "wrong-command", "authorized"])
+def test_current_reproduction_requires_an_unrefused_dispatch(dispatch: str) -> None:
+    prepared, approval, execution, observation = _events()
+    if dispatch == "wrong-command":
+        for event in (prepared, observation):
+            cast(dict[str, JsonValue], event.payload["observation"])["approval_command_id"] = "old"
+    events = [
+        prepared,
+        approval.model_copy(
+            update={
+                "payload": {
+                    **approval.payload,
+                    "command_id": "approve",
+                    "dispatch_journaled": True,
+                }
+            }
+        ),
+    ]
+    if dispatch != "missing":
+        events.append(
+            _event(
+                2,
+                EventKind.ACTION_DISPATCH_STARTED,
+                {"command_id": "approve", "group_id": "group", "tool_call_ids": ["action"]},
+            ).model_copy(update={"event_id": "dispatch"})
+        )
+    if dispatch == "refused":
+        events.append(
+            _event(
+                3,
+                EventKind.ERROR_RECORDED,
+                {"command_id": "approve", "group_id": "group", "approval_preflight_refused": True},
+            ).model_copy(update={"event_id": "refusal"})
+        )
+    events.extend(
+        [
+            execution.model_copy(update={"sequence": 4}),
+            observation.model_copy(update={"sequence": 5}),
+        ]
+    )
+
+    if dispatch == "authorized":
+        ((_, record),) = reproduction_records(events, run_id="run", stage_id="verify")
+        assert record.witness.status == "succeeded"
+    else:
+        with pytest.raises(ValueError, match="requires approved successful execution"):
+            reproduction_records(events, run_id="run", stage_id="verify")
+
+
 @pytest.mark.parametrize(
     "damage",
     [

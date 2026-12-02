@@ -281,7 +281,8 @@ def test_real_sdk_session_allows_project_reads_and_stops_before_a_command(
             _model_tool_call("view-2", "file_editor", {"command": "view", "path": str(outside)}),
             _model_tool_call("upload", "terminal", {"command": "printf uploaded > uploaded.txt"}),
             Message(role="assistant", content=[TextContent(text="Done.")]),
-        ]
+        ],
+        max_input_tokens=32_768,
     )
 
     def factory(
@@ -453,7 +454,8 @@ def test_injected_tool_output_cannot_cause_an_unreviewed_action(
                 "copy-outside", "terminal", {"command": f"cat {outside} > leaked.txt"}
             ),
             Message(role="assistant", content=[TextContent(text="Done.")]),
-        ]
+        ],
+        max_input_tokens=32_768,
     )
 
     def factory(

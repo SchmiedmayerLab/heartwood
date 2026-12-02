@@ -30,7 +30,11 @@ os.environ.setdefault("LOG_LEVEL", "ERROR")
 os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")
 
 from openhands.sdk import LLM, Agent, AgentContext, LLMStreamChunk, LocalConversation, Tool
-from openhands.sdk.context.condenser.utils import get_total_token_count
+from openhands.sdk.context.condenser import LLMSummarizingCondenser
+from openhands.sdk.context.view.observation_disposition import (
+    ActionOutcomeIntegrityError,
+    bind_action_outcomes,
+)
 from openhands.sdk.conversation import (
     BaseConversation,
     ConversationExecutionStatus,
@@ -43,16 +47,15 @@ from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
     Event,
-    LLMConvertibleEvent,
     MessageEvent,
     ObservationBaseEvent,
     ObservationEvent,
     StreamingDeltaEvent,
-    SystemPromptEvent,
     UserRejectObservation,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.llm import Metrics, content_to_str
+from openhands.sdk.llm.utils.runtime_metadata import detect_provider
 from openhands.sdk.security import (
     AlwaysConfirm,
     EnsembleSecurityAnalyzer,
@@ -114,6 +117,11 @@ from heartwood.gateway._managed_inference import (
     require_managed_base_url,
 )
 from heartwood.gateway._model_settings import ModelProfile, ModelSettingsError
+from heartwood.gateway._openhands_context_budget import (
+    AGENT_TURN_TOKEN_RESERVE,
+    condenser_token_limit,
+    fixed_prompt_error,
+)
 from heartwood.gateway._openhands_failures import (
     backend_error as _backend_error,
 )
@@ -194,9 +202,6 @@ _AGENT_LLM_ESTIMATED_CHARS_PER_TOKEN = 4
 _AGENT_CONDENSER_INPUT_FRACTION = 0.75
 _AGENT_CONDENSER_MAX_EVENTS = 240
 _AGENT_CONDENSER_KEEP_FIRST = 2
-# Input tokens that the condensed view must hold beside the fixed prompt and the first
-# message, which condensation keeps: room for the researcher's latest message.
-_AGENT_TURN_TOKEN_RESERVE = 2_048
 _AGENT_MAX_ITERATIONS_PER_RUN = 100
 _AGENT_PROGRESS_POLL_SECONDS = 0.25
 _AGENT_REMOTE_PROGRESS_FALLBACK_SECONDS = 5.0
@@ -333,7 +338,7 @@ class OpenHandsSdkBackend:
         self._worker_context = worker_context
         self._worker_creation_attempted = False
         self._worker_llm: LLM | None = None
-        self._fixed_prompt_admitted = False
+        self._fixed_prompt_admitted_limit: int | None = None
         self._conversation_factory = conversation_factory or (
             self._worker_conversation_factory
             if worker_context is not None
@@ -361,7 +366,7 @@ class OpenHandsSdkBackend:
         self._agent_started = False
         self._progress_changed = ThreadEvent()
         self._view_repair_lock = Lock()
-        self._view_repair_tool_call_ids: set[str] = set()
+        self._view_repair_actions: set[str] = set()
         self._view_repair_boundary_reached = False
         self._view_repair_paused_internally = False
 
@@ -530,6 +535,19 @@ class OpenHandsSdkBackend:
         known_source_event_ids: frozenset[str],
     ) -> tuple[BackendEvent, ...]:
         """Translate persisted OpenHands state not yet committed by Heartwood."""
+        if any(
+            source.startswith("openhands:") and source.endswith(":proposal")
+            for source in known_source_event_ids
+        ):
+            source = self._error_source("legacy-action-binding")
+            if source in known_source_event_ids:
+                return ()
+            return (
+                BackendErrorEvent(
+                    error_code=BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE,
+                    source_event_id=source,
+                ),
+            )
         try:
             conversation = self._get_conversation()
             with self._run_lock:
@@ -545,7 +563,11 @@ class OpenHandsSdkBackend:
         except Exception as error:
             backend_error = _backend_error(
                 error,
-                source_event_id=self._error_source("conversation-unavailable"),
+                source_event_id=self._error_source(
+                    "action-history-integrity"
+                    if isinstance(error, ActionOutcomeIntegrityError)
+                    else "conversation-unavailable"
+                ),
             )
             return (
                 () if backend_error.source_event_id in known_source_event_ids else (backend_error,)
@@ -561,15 +583,28 @@ class OpenHandsSdkBackend:
         """Translate one already-owned conversation without reopening it."""
         state = self._read(conversation)
         branch = state.branch
-        actions_by_id, action_groups = self._action_resolution_context(branch)
+        outcomes = bind_action_outcomes(branch, strict=True)
+        actions_by_id, action_groups = self._action_resolution_context(branch, outcomes)
         translated: list[BackendEvent] = []
         seen_source_event_ids = set(known_source_event_ids)
+        settled: set[str] = set()
         for event in branch:
+            outcome_id = outcomes.get(event.id)
+            if outcome_id is not None:
+                if outcome_id in settled:
+                    continue
+                settled.add(outcome_id)
+            failed_action = (
+                actions_by_id.get(outcome_id)
+                if isinstance(event, AgentErrorEvent) and outcome_id is not None
+                else None
+            )
             for backend_event in self._translate_event(
                 event,
                 session_id=session_id,
                 actions_by_id=actions_by_id,
                 action_groups=action_groups,
+                failed_action=failed_action,
             ):
                 if backend_event.source_event_id in seen_source_event_ids:
                     continue
@@ -702,6 +737,17 @@ class OpenHandsSdkBackend:
                     error_code=BackendErrorCode.WORKER_STOPPED,
                 ),
             )
+        try:
+            fixed_prompt_error = self._fixed_prompt_error(conversation)
+        except Exception as error:
+            fixed_prompt_error = _backend_error(error).error_code
+        if fixed_prompt_error is not None:
+            return (
+                BackendErrorEvent(
+                    error_code=fixed_prompt_error,
+                    approval_preflight_refused=True,
+                ),
+            )
         subagents = self._subagent_events_for_unmatched_actions(
             session_id=session_id,
             status=BackendSubagentStatus.RUNNING,
@@ -778,6 +824,12 @@ class OpenHandsSdkBackend:
                     error_code=BackendErrorCode.INVALID_STATE,
                 ),
             )
+        try:
+            fixed_prompt_error = self._fixed_prompt_error(conversation)
+        except Exception as error:
+            return (_backend_error(error),)
+        if fixed_prompt_error is not None:
+            return (BackendErrorEvent(error_code=fixed_prompt_error),)
         if not self._start_run(session_id=session_id, conversation=conversation):
             return (
                 BackendErrorEvent(
@@ -1072,28 +1124,41 @@ class OpenHandsSdkBackend:
         events. A kept prefix that fills it makes every condensation drop the researcher's
         latest message, so the agent would answer an earlier one.
         """
-        limit = _context_condenser_settings(self.profile).max_tokens
-        if limit is None or self._fixed_prompt_admitted:
+        remote = isinstance(conversation, RemoteConversation)
+        if remote:
+            llm = self._worker_llm
+            settings = _context_condenser_settings(self.profile)
+            max_tokens, keep_first = settings.max_tokens, settings.keep_first
+        else:
+            agent = _conversation_state(conversation).agent
+            llm = agent.llm
+            condenser = agent.condenser
+            if not isinstance(condenser, LLMSummarizingCondenser):
+                return None
+            max_tokens, keep_first = condenser.max_tokens, condenser.keep_first
+        if llm is None:
+            return BackendErrorCode.INVALID_STATE
+        if self.profile.max_input_tokens is None:
+            if remote and detect_provider(llm) is not None:
+                # Route metadata is resolved inside the worker. The gateway cannot
+                # probe that route with the worker's credential or observe its cache.
+                return BackendErrorCode.MODEL_CONFIGURATION_INVALID
+            if not remote:
+                llm.resolve_runtime_metadata()
+        limit = condenser_token_limit(llm, max_tokens)
+        if limit is None:
+            return BackendErrorCode.MODEL_CONFIGURATION_INVALID
+        if limit == self._fixed_prompt_admitted_limit:
             return None
-        llm = (
-            self._worker_llm
-            if isinstance(conversation, RemoteConversation)
-            else _conversation_state(conversation).agent.llm
+        error = fixed_prompt_error(
+            self._read(conversation).branch,
+            llm,
+            keep_first=keep_first,
+            limit=limit,
         )
-        kept = [
-            event
-            for event in self._read(conversation).branch
-            if isinstance(event, LLMConvertibleEvent)
-        ][:_AGENT_CONDENSER_KEEP_FIRST]
-        if llm is None or not any(isinstance(event, SystemPromptEvent) for event in kept):
-            return BackendErrorCode.INVALID_STATE
-        count = get_total_token_count(kept, llm)
-        if count <= 0:
-            # OpenHands reports a failed count as zero; an uncounted prompt is not admitted.
-            return BackendErrorCode.INVALID_STATE
-        if count + _AGENT_TURN_TOKEN_RESERVE > limit // 2:
-            return BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL
-        self._fixed_prompt_admitted = True
+        if error is not None:
+            return error
+        self._fixed_prompt_admitted_limit = limit
         return None
 
     def _read(self, conversation: BaseConversation) -> _ConversationRead:
@@ -1191,12 +1256,25 @@ class OpenHandsSdkBackend:
             self._progress_changed.set()
         if not isinstance(event, ObservationBaseEvent):
             return
+        with self._view_repair_lock:
+            if not self._view_repair_actions:
+                return
+        if isinstance(event, ObservationEvent | UserRejectObservation | AgentErrorEvent):
+            action_id = event.action_id
+            if action_id is None:
+                conversation = self._conversation
+                if conversation is None or isinstance(conversation, RemoteConversation):
+                    return
+                branch = _conversation_state(conversation).active_branch()
+                action_id = bind_action_outcomes(branch).get(event.id)
+        else:
+            return
         should_pause = False
         with self._view_repair_lock:
-            if event.tool_call_id not in self._view_repair_tool_call_ids:
+            if action_id is None or action_id not in self._view_repair_actions:
                 return
-            self._view_repair_tool_call_ids.remove(event.tool_call_id)
-            if not self._view_repair_tool_call_ids:
+            self._view_repair_actions.remove(action_id)
+            if not self._view_repair_actions:
                 self._view_repair_boundary_reached = True
                 should_pause = True
         if not should_pause:
@@ -1447,10 +1525,8 @@ class OpenHandsSdkBackend:
             action for action in unmatched_actions if action.id not in view_action_ids
         ]
         with self._view_repair_lock:
-            self._view_repair_tool_call_ids = (
-                {str(action.tool_call_id) for action in unmatched_actions}
-                if missing_actions
-                else set()
+            self._view_repair_actions = (
+                {action.id for action in unmatched_actions} if missing_actions else set()
             )
             self._view_repair_boundary_reached = False
             self._view_repair_paused_internally = False
@@ -1473,7 +1549,7 @@ class OpenHandsSdkBackend:
 
     def _clear_pending_action_view_repair(self) -> None:
         with self._view_repair_lock:
-            self._view_repair_tool_call_ids.clear()
+            self._view_repair_actions.clear()
             self._view_repair_boundary_reached = False
             self._view_repair_paused_internally = False
 
@@ -1520,7 +1596,7 @@ class OpenHandsSdkBackend:
         return tuple(
             BackendSubagentEvent(
                 subagent=BackendSubagent(
-                    invocation_id=event.tool_call_id,
+                    invocation_id=event.id,
                     task_id=None,
                     agent_name=event.action.subagent_type,
                     role_label=self._specialist_role_label(event.action.subagent_type),
@@ -1573,7 +1649,30 @@ class OpenHandsSdkBackend:
         if self._execution_in_flight():
             return None
         state = self._read(conversation) if state is None else state
-        unmatched_actions = ConversationState.get_unmatched_actions(state.branch)
+        try:
+            task_plans = [
+                event
+                for event in state.branch
+                if isinstance(event, ObservationEvent)
+                and isinstance(event.observation, TaskTrackerObservation)
+            ]
+            if task_plans:
+                actions = {
+                    event.id: event for event in state.branch if isinstance(event, ActionEvent)
+                }
+                if any(
+                    not _is_task_tracker_action(actions.get(plan.action_id)) for plan in task_plans
+                ):
+                    return BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+            unmatched_actions = ConversationState.get_unmatched_actions(state.branch)
+        except ActionOutcomeIntegrityError:
+            return BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+        if any(
+            isinstance(event, AgentErrorEvent)
+            and event.recovery_reason in {"server_restart", "interrupted"}
+            for event in state.branch
+        ):
+            return BackendErrorCode.ACTION_OUTCOME_UNKNOWN
         with self._run_lock:
             run_cancelled = self._run_cancelled.is_set()
         intentional_pause = (
@@ -1592,10 +1691,12 @@ class OpenHandsSdkBackend:
     def _action_resolution_context(
         self,
         branch: Sequence[Event],
+        outcomes: Mapping[str, str],
     ) -> tuple[dict[str, ActionEvent], dict[str, PendingActionGroup]]:
         actions_by_id: dict[str, ActionEvent] = {}
         pending_actions: list[ActionEvent] = []
         groups: dict[str, PendingActionGroup] = {}
+        settled: set[str] = set()
         for event in branch:
             if (
                 isinstance(event, ActionEvent)
@@ -1605,9 +1706,11 @@ class OpenHandsSdkBackend:
                 actions_by_id[event.id] = event
                 pending_actions.append(event)
                 continue
-            if not isinstance(event, ObservationEvent | UserRejectObservation):
+            action_id = outcomes.get(event.id)
+            if action_id is None or action_id in settled:
                 continue
-            action = actions_by_id.get(event.action_id)
+            settled.add(action_id)
+            action = actions_by_id.get(action_id)
             if action is None:
                 continue
             if action.id not in groups:
@@ -1636,7 +1739,7 @@ class OpenHandsSdkBackend:
                 tool_call=action,
                 action_group_id=group.group_id,
                 approved=approved,
-                source_event_id=_confirmation_resolution_source(action.tool_call_id),
+                source_event_id=f"openhands:{action.tool_call_id}:confirmation-resolution",
             )
             for action in group.actions
         )
@@ -1648,6 +1751,7 @@ class OpenHandsSdkBackend:
         session_id: str,
         actions_by_id: Mapping[str, ActionEvent] | None = None,
         action_groups: Mapping[str, PendingActionGroup] | None = None,
+        failed_action: ActionEvent | None = None,
     ) -> tuple[BackendEvent, ...]:
         actions_by_id = {} if actions_by_id is None else actions_by_id
         action_groups = {} if action_groups is None else action_groups
@@ -1686,17 +1790,25 @@ class OpenHandsSdkBackend:
                     else ()
                 )
             tool_call = self._proposed_tool_call(event)
+            # Reconciliation deduplicates identical deliveries. A conflicting payload
+            # under the same action ID must reach the journal's integrity check.
+            binding = json.dumps(
+                [tool_call.tool_name, tool_call.arguments],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            proposal_digest = hashlib.sha256(binding.encode("utf-8")).hexdigest()
             translated: list[BackendEvent] = [
                 BackendToolCallEvent(
                     tool_call=tool_call,
-                    source_event_id=f"{source}:proposal",
+                    source_event_id=f"{source}:proposal:{proposal_digest}",
                 )
             ]
             if isinstance(event.action, TaskAction):
                 translated.append(
                     BackendSubagentEvent(
                         subagent=BackendSubagent(
-                            invocation_id=event.tool_call_id,
+                            invocation_id=event.id,
                             task_id=None,
                             agent_name=event.action.subagent_type,
                             role_label=self._specialist_role_label(event.action.subagent_type),
@@ -1709,9 +1821,15 @@ class OpenHandsSdkBackend:
                 )
             return tuple(translated)
         if isinstance(event, ObservationEvent):
+            action = actions_by_id.get(event.action_id)
+            if isinstance(
+                event.observation, TaskTrackerObservation
+            ) and not _is_task_tracker_action(action):
+                raise ActionOutcomeIntegrityError(
+                    "Task plan observation does not belong to a task tracker action"
+                )
             if event.tool_name == _OPENHANDS_FINISH_TOOL_NAME:
                 return ()
-            action = actions_by_id.get(event.action_id)
             action_group = None if action is None else action_groups.get(action.id)
             observation_events: list[BackendEvent] = []
             if (
@@ -1734,6 +1852,7 @@ class OpenHandsSdkBackend:
             if isinstance(event.observation, TaskTrackerObservation):
                 observation_events.append(
                     BackendTaskPlanEvent(
+                        originating_action_id=event.action_id,
                         tasks=tuple(
                             BackendTask(
                                 title=task.title,
@@ -1748,7 +1867,7 @@ class OpenHandsSdkBackend:
                 observation_events.append(
                     BackendSubagentEvent(
                         subagent=BackendSubagent(
-                            invocation_id=event.tool_call_id,
+                            invocation_id=event.action_id,
                             task_id=event.observation.task_id,
                             agent_name=event.observation.subagent,
                             role_label=self._specialist_role_label(event.observation.subagent),
@@ -1785,21 +1904,30 @@ class OpenHandsSdkBackend:
                 approved=False,
             )
         if isinstance(event, AgentErrorEvent):
-            action = next(
-                (
-                    candidate
-                    for candidate in actions_by_id.values()
-                    if candidate.tool_call_id == event.tool_call_id
+            if event.recovery_reason in {"server_restart", "interrupted"}:
+                return (
+                    BackendErrorEvent(
+                        error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN,
+                        action_id=event.action_id if failed_action is None else failed_action.id,
+                        source_event_id=f"{source}:error",
+                    ),
+                )
+            error = BackendErrorEvent(
+                error_code=_classified_error_code(
+                    event.classification,
+                    fallback=BackendErrorCode.ACTION_FAILED,
                 ),
-                None,
+                source_event_id=f"{source}:error",
             )
+            if failed_action is None:
+                return (error,)
             tool_name = event.tool_name or "unknown-tool"
             result, result_truncated = _bounded_tool_result(event.error)
             return (
                 BackendToolExecutionEvent(
                     tool_execution=ToolExecution(
-                        tool_call_id=event.tool_call_id,
-                        action_id=None if action is None else action.id,
+                        tool_call_id=failed_action.id,
+                        action_id=failed_action.id,
                         tool_name=tool_name,
                         exit_code=1,
                         summary=f"{tool_name} failed",
@@ -1808,18 +1936,18 @@ class OpenHandsSdkBackend:
                     ),
                     source_event_id=f"{source}:execution",
                 ),
-                BackendErrorEvent(
-                    error_code=_classified_error_code(
-                        event.classification,
-                        fallback=BackendErrorCode.ACTION_FAILED,
-                    ),
-                    source_event_id=f"{source}:error",
-                ),
+                error,
             )
         if isinstance(event, ConversationErrorEvent):
+            error_code = {
+                "ActionOutcomeIntegrityError": BackendErrorCode.AGENT_OUTCOME_UNKNOWN,
+                "MissingContextLimitError": BackendErrorCode.MODEL_CONFIGURATION_INVALID,
+                "RetainedContextBudgetError": BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL,
+            }.get(event.code)
             return (
                 BackendErrorEvent(
-                    error_code=_classified_error_code(
+                    error_code=error_code
+                    or _classified_error_code(
                         event.classification,
                         fallback=BackendErrorCode.UNKNOWN,
                     ),
@@ -1956,7 +2084,7 @@ def _tool_call(
     project_path = _project_path(event, workspace=workspace)
     arguments = _tool_arguments(event)
     return ProposedToolCall(
-        tool_call_id=event.tool_call_id,
+        tool_call_id=event.id,
         tool_name=tool_name,
         risk=cast(Any, risk),
         summary=_tool_summary(event, tool_name=tool_name),
@@ -1968,6 +2096,14 @@ def _tool_call(
         project_path=project_path,
         specialist_label=specialist_label,
         specialist_capability=specialist_capability,
+    )
+
+
+def _is_task_tracker_action(event: ActionEvent | None) -> bool:
+    return (
+        event is not None
+        and isinstance(event.action, TaskTrackerAction)
+        and event.tool_name == event.tool_call.name == TaskTrackerTool.name
     )
 
 
@@ -1984,7 +2120,7 @@ def _review_class(
     the same operation. Terminal commands are never classified by their text.
     """
     action = event.action
-    if isinstance(action, TaskTrackerAction):
+    if _is_task_tracker_action(event):
         return "plan"
     if isinstance(action, FileEditorAction):
         if (
@@ -2119,7 +2255,7 @@ def _tool_observation(
         result, result_truncated = _bounded_tool_result(observation.text)
     return BackendToolExecutionEvent(
         tool_execution=ToolExecution(
-            tool_call_id=event.tool_call_id,
+            tool_call_id=event.action_id,
             action_id=event.action_id,
             tool_name=tool_name,
             exit_code=resolved_exit_code,
@@ -2153,10 +2289,6 @@ def _bounded_tool_result(value: str) -> tuple[str | None, bool]:
     head_characters = payload_characters // 2
     tail_characters = payload_characters - head_characters
     return f"{head[:head_characters]}{marker}{tail[-tail_characters:]}", True
-
-
-def _confirmation_resolution_source(tool_call_id: str) -> str:
-    return f"openhands-tool-call:{tool_call_id}:confirmation-resolution"
 
 
 def _observation_exit_code(observation: Observation) -> int | None:
@@ -2327,6 +2459,7 @@ def _context_condenser_settings(
         max_tokens=max_tokens,
         max_size=_AGENT_CONDENSER_MAX_EVENTS,
         keep_first=_AGENT_CONDENSER_KEEP_FIRST,
+        retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE,
     )
 
 

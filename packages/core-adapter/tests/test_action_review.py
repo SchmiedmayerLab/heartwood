@@ -29,6 +29,7 @@ from heartwood.core_adapter import (
     BackendEvent,
     BackendLifecycle,
     BackendLifecycleEvent,
+    BackendTaskPlanEvent,
     BackendToolCallEvent,
     BackendToolExecutionEvent,
     CommandConflictError,
@@ -771,7 +772,7 @@ def test_a_failed_automatic_decision_leaves_the_group_for_the_researcher(tmp_pat
         _command(CommandKind.DENY, "deny", target_type="action-set", target_id=group.group_id)
     )
     assert backend.executed == []
-    assert not service._approval_recorded(group.group_id)
+    assert not service._approval_handed_over(group.group_id)
     service.close()
 
 
@@ -855,7 +856,7 @@ def test_a_decision_raised_after_the_backend_started_the_run_is_an_unknown_outco
     ] == [_approvals(service)[0].payload["command_id"]]
     group_id = _approvals(service)[0].payload["group_id"]
     assert isinstance(group_id, str)
-    assert service._approval_recorded(group_id)
+    assert service._approval_handed_over(group_id)
 
 
 class _Surfacing(_ScriptedBackend):
@@ -1229,7 +1230,217 @@ def test_recovery_sends_an_interrupted_researcher_approval_the_backend_never_rec
     service.close()
 
 
+@pytest.mark.parametrize("review_class", ["workspace", "read"])
+@pytest.mark.parametrize(
+    ("error_code", "before_dispatch"),
+    [
+        (BackendErrorCode.MODEL_CONFIGURATION_INVALID, True),
+        (BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL, True),
+        (BackendErrorCode.INVALID_STATE, True),
+        (BackendErrorCode.MODEL_CONFIGURATION_INVALID, False),
+    ],
+)
+def test_recovery_records_a_preflight_refusal_without_an_uncertain_action(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    review_class: ReviewClass,
+    error_code: BackendErrorCode,
+    before_dispatch: bool,
+) -> None:
+    backend = _ScriptedBackend((_action("run-1", review_class),))
+    mode = "review-changes"
+    service = _service(tmp_path, backend, mode=mode)
+    _interrupt_before_dispatch(service)
+    if review_class == "workspace":
+        _chat(service)
+        group = backend.pending_action_group(session_id=_SESSION)
+        assert group is not None
+        with pytest.raises(_Interrupted):
+            service.handle(
+                _command(
+                    CommandKind.APPROVE,
+                    "approve",
+                    target_type="action-set",
+                    target_id=group.group_id,
+                )
+            )
+    else:
+        with pytest.raises(_Interrupted):
+            _chat(service)
+        group = backend.pending_action_group(session_id=_SESSION)
+        assert group is not None
+
+    with monkeypatch.context() as preflight:
+        preflight.setattr(
+            backend,
+            "resolve_confirmation",
+            lambda **_: (
+                BackendErrorEvent(
+                    error_code=error_code, approval_preflight_refused=before_dispatch
+                ),
+            ),
+        )
+        service.reconcile()
+    assert backend.executed == []
+    assert not service.store.unresolved_command_ids()
+    if not before_dispatch:
+        assert len(_unknown_outcomes(service)) == 1
+        service.close()
+        return
+    assert not _unknown_outcomes(service)
+    (refusal,) = [
+        event
+        for event in service.replay_events()
+        if event.kind == EventKind.ERROR_RECORDED and event.payload.get("code") == error_code
+    ]
+    assert refusal.payload["group_id"] == group.group_id
+    assert refusal.payload["approval_preflight_refused"] is True
+
+    service = _restart(service, tmp_path, backend, mode="review-all")
+    service.reconcile()
+    assert not _unknown_outcomes(service)
+    if error_code == BackendErrorCode.MODEL_CONFIGURATION_INVALID:
+        service.handle(
+            _command(CommandKind.DENY, "deny", target_type="action-set", target_id=group.group_id)
+        )
+        assert backend.pending_action_group(session_id=_SESSION) is None
+    assert backend.executed == []
+    service.close()
+
+
+@pytest.mark.parametrize("dispatch_recorded", [False, True])
+@pytest.mark.parametrize("include_resolution", [False, True])
+def test_unexecuted_approval_cannot_authorize_a_later_reported_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dispatch_recorded: bool,
+    include_resolution: bool,
+) -> None:
+    action = _action("run-1", "workspace")
+    backend = _ScriptedBackend((action,))
+    service = _service(tmp_path, backend, mode="review-all")
+    _chat(service)
+    group = backend.pending_action_group(session_id=_SESSION)
+    assert group is not None
+    approve = _command(
+        CommandKind.APPROVE, "approve", target_type="action-set", target_id=group.group_id
+    )
+    if dispatch_recorded:
+        with monkeypatch.context() as preflight:
+            preflight.setattr(
+                backend,
+                "resolve_confirmation",
+                lambda **_: (
+                    BackendErrorEvent(
+                        error_code=BackendErrorCode.INVALID_STATE, approval_preflight_refused=True
+                    ),
+                ),
+            )
+            service.handle(approve)
+    else:
+        _interrupt_before_dispatch(service)
+        with pytest.raises(_Interrupted):
+            service.handle(approve)
+
+    reported = backend.resolve_confirmation(
+        session_id=_SESSION, action_group_id=group.group_id, approved=True
+    )
+    service._accept_backend_events(
+        (
+            *(
+                event
+                for event in reported
+                if include_resolution or isinstance(event, BackendToolExecutionEvent)
+            ),
+            BackendTaskPlanEvent(tasks=(), originating_action_id=action.action_id),
+        )
+    )
+    events = service.replay_events()
+    assert not any(
+        event.kind in {EventKind.TOOL_EXECUTION_RECORDED, EventKind.TASK_PLAN_UPDATED}
+        for event in events
+    )
+    assert any(
+        event.kind == EventKind.ERROR_RECORDED
+        and event.payload.get("code") == BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+        and event.payload.get("tool_call_id") == action.tool_call_id
+        for event in events
+    )
+    service.close()
+
+
+def test_reconciliation_does_not_dispatch_after_discovering_fatal_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    action = _action("run-1", "workspace")
+    backend = _ScriptedBackend((action,))
+    service = _service(tmp_path, backend, mode="review-all")
+    _chat(service)
+    group = backend.pending_action_group(session_id=_SESSION)
+    assert group is not None
+    _interrupt_before_dispatch(service)
+    with pytest.raises(_Interrupted):
+        service.handle(
+            _command(
+                CommandKind.APPROVE, "approve", target_type="action-set", target_id=group.group_id
+            )
+        )
+
+    monkeypatch.setattr(
+        backend,
+        "reconcile",
+        lambda **_: (BackendErrorEvent(error_code=BackendErrorCode.AGENT_OUTCOME_UNKNOWN),),
+    )
+    service.reconcile()
+
+    assert backend.executed == []
+    assert not any(
+        event.kind == EventKind.ACTION_DISPATCH_STARTED for event in service.replay_events()
+    )
+    assert not service.store.unresolved_command_ids()
+    service.reconcile()
+    service.handle(_command(CommandKind.AUDIT_EXPORT, "audit"))
+    assert service.store.read_audit_export()
+    service.close()
+
+
 # Dispatch
+
+
+@pytest.mark.parametrize("dispatched", [False, True])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_first_audit_export_settles_an_interrupted_approval_on_a_fenced_worker(
+    tmp_path: Path, dispatched: bool, reopen: bool
+) -> None:
+    backend = _ScriptedBackend((_action("run-1", "workspace"),))
+    service = _service(tmp_path, backend, mode="review-all", sandboxed=True)
+    _chat(service)
+    group = backend.pending_action_group(session_id=_SESSION)
+    assert group is not None
+    if dispatched:
+        _interrupt_after_dispatch(backend)
+    else:
+        _interrupt_before_dispatch(service)
+    with pytest.raises(_Interrupted):
+        service.handle(
+            _command(
+                CommandKind.APPROVE, "approve", target_type="action-set", target_id=group.group_id
+            )
+        )
+    assert service._worker_lease is not None
+    if reopen:
+        service.fence_worker_attempt(attempt_id=service._worker_lease.intent.attempt_id)
+        service = _restart(service, tmp_path, backend, mode="review-all")
+    else:
+        service._worker_lease.fence()
+
+    service.handle(_command(CommandKind.AUDIT_EXPORT, "audit"))
+
+    assert not service.store.unresolved_command_ids()
+    assert service.store.read_audit_export()
+    assert backend.executed == (["run-1"] if dispatched else [])
+    assert bool(_unknown_outcomes(service)) is dispatched
+    service.close()
 
 
 def _unknown_outcomes(service: SessionService) -> list[SessionEvent]:

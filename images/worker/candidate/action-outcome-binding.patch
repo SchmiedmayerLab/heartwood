@@ -1,0 +1,1099 @@
+diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhands/sdk/agent/agent.py
+--- a/openhands-sdk/openhands/sdk/agent/agent.py
++++ b/openhands-sdk/openhands/sdk/agent/agent.py
+@@ -4,7 +4,8 @@
+ import json
+ import re
+ from collections.abc import Callable
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
++from functools import partial
+ from typing import TYPE_CHECKING, Any
+ 
+ from pydantic import Field, PrivateAttr, ValidationError, model_validator
+@@ -26,6 +27,9 @@
+     normalize_tool_call,
+     parse_tool_call_arguments,
+     prepare_llm_messages,
++)
++from openhands.sdk.context.condenser.llm_summarizing_condenser import (
++    LLMSummarizingCondenser,
+ )
+ from openhands.sdk.context.prompts.presets import PromptPreset, create_registry
+ from openhands.sdk.conversation import (
+@@ -744,6 +748,24 @@
+             mark_finished=lambda: self._mark_conversation_finished(state),
+         )
+ 
++    def _request_context(self, conversation: LocalConversation) -> LLMCallContext:
++        context = conversation.get_llm_call_context()
++        condenser = self.condenser
++        if (
++            isinstance(condenser, LLMSummarizingCondenser)
++            and condenser.retained_tail_reserve
++        ):
++            prefix = tuple(
++                conversation.state.view.events[: max(1, condenser.keep_first)]
++            )
++            return replace(
++                context,
++                validate_input_budget=partial(
++                    condenser.validate_retained_prefix, prefix
++                ),
++            )
++        return context
++
+     @observe(name="agent.step", ignore_inputs=["state", "on_event"])
+     def step(
+         self,
+@@ -793,10 +815,6 @@
+                 "skipping hook check for legacy conversation state."
+             )
+ 
+-        # Build per-conversation context once and thread it through all
+-        # LLM calls in this step (avoids shared mutable state on the LLM).
+-        call_context: LLMCallContext = conversation.get_llm_call_context()
+-
+         # Establish route-aware runtime metadata (cached, no I/O on a hit)
+         # before the condenser decides a token threshold, so a routed model's
+         # real endpoint limit drives condensation on the first step.
+@@ -804,6 +822,7 @@
+ 
+         # Prepare LLM messages from the cached, incrementally-maintained view.
+         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
++        state.view.enforce_properties(state.active_branch())
+         _messages_or_condensation = prepare_llm_messages(
+             state.view, condenser=self.condenser, llm=self.llm
+         )
+@@ -813,6 +832,7 @@
+             on_event(_messages_or_condensation)
+             return
+ 
++        call_context = self._request_context(conversation)
+         _messages = _messages_or_condensation
+ 
+         if _should_handle_non_multimodal_image_input(self.llm, _messages):
+@@ -1014,8 +1034,6 @@
+                 "skipping hook check for legacy conversation state."
+             )
+ 
+-        call_context: LLMCallContext = conversation.get_llm_call_context()
+-
+         # Establish route-aware runtime metadata (cached, no I/O on a hit)
+         # before the condenser decides a token threshold, so a routed model's
+         # real endpoint limit drives condensation on the first step.
+@@ -1023,6 +1041,7 @@
+ 
+         # Prepare LLM messages from the cached, incrementally-maintained view.
+         # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
++        state.view.enforce_properties(state.active_branch())
+         _messages_or_condensation = await aprepare_llm_messages(
+             state.view, condenser=self.condenser, llm=self.llm
+         )
+@@ -1031,6 +1050,7 @@
+             on_event(_messages_or_condensation)
+             return
+ 
++        call_context = self._request_context(conversation)
+         _messages = _messages_or_condensation
+ 
+         if _should_handle_non_multimodal_image_input(self.llm, _messages):
+@@ -1354,7 +1374,6 @@
+         self,
+         *,
+         error: str,
+-        tool_name: str,
+         span_name: str,
+         conversation: LocalConversation,
+         tool_call: MessageToolCall,
+@@ -1365,6 +1384,7 @@
+         thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None,
+         responses_reasoning_item: ReasoningItemModel | None = None,
+         stream: StreamContext | None = None,
++        starts_response: bool = False,
+         validation_errors: list[ToolValidationError] | None = None,
+     ) -> None:
+         try:
+@@ -1395,14 +1415,16 @@
+             tool_name=tool_call.name,
+             tool_call_id=tool_call.id,
+             llm_response_id=llm_response_id,
++            starts_response=starts_response,
+             action=None,
+         )
+         on_event(tc_event)
+         if stream is not None and minted:
+             stream.commit()
+         error_event = AgentErrorEvent(
++            action_id=tc_event.id,
+             error=error,
+-            tool_name=tool_name,
++            tool_name=tc_event.tool_name,
+             tool_call_id=tool_call.id,
+             classification=AGENT_OUTCOME,
+             validation_errors=validation_errors,
+@@ -1428,6 +1450,7 @@
+         thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None,
+         responses_reasoning_item: ReasoningItemModel | None = None,
+         stream: StreamContext | None = None,
++        starts_response: bool = False,
+     ) -> ActionEvent | None:
+         """Converts a tool call into an ActionEvent, validating arguments.
+ 
+@@ -1460,11 +1483,11 @@
+                 logger.error(err)
+                 self._emit_tool_error(
+                     error=err,
+-                    tool_name=tool_name,
+                     span_name="InvalidToolCall",
+                     conversation=conversation,
+                     tool_call=tool_call,
+                     llm_response_id=llm_response_id,
++                    starts_response=starts_response,
+                     on_event=on_event,
+                     thought=thought,
+                     reasoning_content=reasoning_content,
+@@ -1523,11 +1546,11 @@
+             err = f"Error validating tool '{display_tool_name}': {e}. {params}"
+             self._emit_tool_error(
+                 error=err,
+-                tool_name=display_tool_name,
+                 span_name=(tool.action_type.__name__ if tool else "InvalidToolCall"),
+                 conversation=conversation,
+                 tool_call=tool_call,
+                 llm_response_id=llm_response_id,
++                starts_response=starts_response,
+                 on_event=on_event,
+                 thought=thought,
+                 reasoning_content=reasoning_content,
+@@ -1567,6 +1590,7 @@
+             tool_call_id=normalized_tool_call.id,
+             tool_call=normalized_tool_call,
+             llm_response_id=llm_response_id,
++            starts_response=starts_response,
+             security_risk=security_risk,
+             summary=summary,
+         )
+@@ -1634,6 +1658,7 @@
+             err = f"Error executing tool '{tool.name}': {e}"
+             logger.warning(err)
+             error_event = AgentErrorEvent(
++                action_id=action_event.id,
+                 error=err,
+                 tool_name=tool.name,
+                 tool_call_id=action_event.tool_call.id,
+diff --git a/openhands-sdk/openhands/sdk/agent/parallel_executor.py b/openhands-sdk/openhands/sdk/agent/parallel_executor.py
+--- a/openhands-sdk/openhands/sdk/agent/parallel_executor.py
++++ b/openhands-sdk/openhands/sdk/agent/parallel_executor.py
+@@ -258,6 +258,7 @@
+     ) -> list[Event]:
+         """Return a synthetic error for a tool call skipped due to cancellation."""
+         error = AgentErrorEvent(
++            action_id=action.id,
+             error="Tool call cancelled by interrupt.",
+             tool_name=action.tool_name,
+             tool_call_id=action.tool_call_id,
+@@ -314,6 +315,7 @@
+             logger.info(f"Tool error in '{action.tool_name}': {e}")
+             return [
+                 AgentErrorEvent(
++                    action_id=action.id,
+                     error=f"Error executing tool '{action.tool_name}': {e}",
+                     tool_name=action.tool_name,
+                     tool_call_id=action.tool_call_id,
+@@ -327,6 +329,7 @@
+             )
+             return [
+                 AgentErrorEvent(
++                    action_id=action.id,
+                     error=f"Error executing tool '{action.tool_name}': {e}",
+                     tool_name=action.tool_name,
+                     tool_call_id=action.tool_call_id,
+diff --git a/openhands-sdk/openhands/sdk/context/view/observation_disposition.py b/openhands-sdk/openhands/sdk/context/view/observation_disposition.py
+--- a/openhands-sdk/openhands/sdk/context/view/observation_disposition.py
++++ b/openhands-sdk/openhands/sdk/context/view/observation_disposition.py
+@@ -1,7 +1,17 @@
+-from collections.abc import Iterable
++from collections.abc import Collection, Iterable
+ from dataclasses import dataclass
+ 
+-from openhands.sdk.event import Event, EventID, ObservationBaseEvent, ToolCallID
++from openhands.sdk.event import (
++    ActionEvent,
++    AgentErrorEvent,
++    Event,
++    EventID,
++    LLMConvertibleEvent,
++    ObservationBaseEvent,
++    ObservationEvent,
++    ToolCallID,
++    UserRejectObservation,
++)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -11,20 +21,98 @@
+     out_of_view_event_ids: tuple[EventID, ...]
+ 
+ 
+-def get_observation_dispositions(
+-    events: Iterable[Event],
+-) -> tuple[ObservationDisposition, ...]:
+-    """Select the first observation-like outcome per tool call in input order."""
+-    outcomes: dict[ToolCallID, list[EventID]] = {}
++class ActionOutcomeIntegrityError(ValueError):
++    """An outcome does not unambiguously identify the action it settles."""
++
++
++def validate_response_tool_ids(ids: Iterable[ToolCallID]) -> None:
++    seen: set[ToolCallID] = set()
++    for tool_id in ids:
++        _require_new_tool_id(seen, tool_id)
++        seen.add(tool_id)
++
++
++def _require_new_tool_id(seen: Collection[ToolCallID], tool_id: ToolCallID) -> None:
++    if tool_id in seen:
++        raise ActionOutcomeIntegrityError(
++            "One assistant response assigned the same tool call ID to multiple actions"
++        )
++
++
++def bind_action_outcomes(
++    events: Iterable[Event], *, strict: bool = False
++) -> dict[EventID, EventID]:
++    """Bind outcomes to action identities without guessing from a reused label."""
++    actions: dict[EventID, ActionEvent] = {}
++    known: dict[tuple[ToolCallID, str], set[EventID]] = {}
++    bindings: dict[EventID, EventID] = {}
++    batch: dict[ToolCallID, EventID] = {}
++    response_id: str | None = None
+     for event in events:
+-        if isinstance(event, ObservationBaseEvent):
+-            outcomes.setdefault(event.tool_call_id, []).append(event.id)
++        if isinstance(event, ActionEvent):
++            if strict:
++                if event.tool_call.id != event.tool_call_id:
++                    raise ActionOutcomeIntegrityError(
++                        "Action disagrees with its provider tool call ID"
++                    )
++                if event.starts_response or event.llm_response_id != response_id:
++                    batch.clear()
++                response_id = event.llm_response_id
++                _require_new_tool_id(batch, event.tool_call.id)
++                batch[event.tool_call.id] = event.id
++            actions[event.id] = event
++            known.setdefault((event.tool_call_id, event.tool_name), set()).add(event.id)
++            continue
++        if not isinstance(
++            event, (ObservationEvent, UserRejectObservation, AgentErrorEvent)
++        ):
++            if isinstance(event, LLMConvertibleEvent):
++                batch.clear()
++            continue
++        key = (event.tool_call_id, event.tool_name)
++        action_id = event.action_id
++        if action_id is None:
++            candidates = known.get(key, set())
++            if len(candidates) != 1:
++                if strict:
++                    raise ActionOutcomeIntegrityError(
++                        "Tool error has no unique action identity"
++                    )
++                continue
++            action_id = next(iter(candidates))
++        action = actions.get(action_id)
++        if action is None or (action.tool_call_id, action.tool_name) != key:
++            if strict:
++                raise ActionOutcomeIntegrityError(
++                    "Tool outcome disagrees with its action identity"
++                )
++            continue
++        # Parsing a malformed call emits its error between sibling actions. Only
++        # an execution outcome establishes that response dispatch finished.
++        if action.action is not None and batch.get(action.tool_call.id) == action.id:
++            batch.clear()
++        bindings[event.id] = action_id
++    return bindings
+ 
++
++def get_observation_dispositions(
++    events: Iterable[Event], *, bindings: dict[EventID, EventID] | None = None
++) -> tuple[ObservationDisposition, ...]:
++    """Select the first observation-like outcome per action in input order."""
++    ordered = tuple(events)
++    if bindings is None:
++        bindings = bind_action_outcomes(ordered)
++    outcomes: dict[EventID, tuple[ToolCallID, list[EventID]]] = {}
++    for event in ordered:
++        if isinstance(event, ObservationBaseEvent) and (
++            action_id := bindings.get(event.id)
++        ):
++            outcomes.setdefault(action_id, (event.tool_call_id, []))[1].append(event.id)
+     return tuple(
+         ObservationDisposition(
+             tool_call_id=tool_call_id,
+             canonical_event_id=event_ids[0],
+             out_of_view_event_ids=tuple(event_ids[1:]),
+         )
+-        for tool_call_id, event_ids in outcomes.items()
++        for tool_call_id, event_ids in outcomes.values()
+     )
+diff --git a/openhands-sdk/openhands/sdk/context/view/properties/observation_uniqueness.py b/openhands-sdk/openhands/sdk/context/view/properties/observation_uniqueness.py
+--- a/openhands-sdk/openhands/sdk/context/view/properties/observation_uniqueness.py
++++ b/openhands-sdk/openhands/sdk/context/view/properties/observation_uniqueness.py
+@@ -1,5 +1,4 @@
+ from collections.abc import Sequence
+-from logging import getLogger
+ 
+ from openhands.sdk.context.view.manipulation_indices import ManipulationIndices
+ from openhands.sdk.context.view.observation_disposition import (
+@@ -10,16 +9,11 @@
+     Event,
+     EventID,
+     LLMConvertibleEvent,
+-    ObservationBaseEvent,
+-    ToolCallID,
+ )
+ 
+ 
+-logger = getLogger(__name__)
+-
+-
+ class ObservationUniquenessProperty(ViewPropertyBase):
+-    """At most one observation-like event per tool_call_id.
++    """At most one observation-like event per SDK action.
+ 
+     Crash recovery can synthesize an ``AgentErrorEvent`` for an in-flight tool
+     call and then the original ``ObservationEvent`` may still arrive late, so
+@@ -36,33 +30,20 @@
+     def enforce(
+         self,
+         current_view_events: list[LLMConvertibleEvent],
+-        all_events: Sequence[Event],  # noqa: ARG002
++        all_events: Sequence[Event],
+     ) -> set[EventID]:
+-        """Drop observation-like events after the first outcome per tool call."""
++        """Drop observation-like events after the first outcome per action."""
++        visible = {event.id for event in current_view_events}
+         return {
+             event_id
+-            for disposition in get_observation_dispositions(current_view_events)
++            for disposition in get_observation_dispositions(all_events)
+             for event_id in disposition.out_of_view_event_ids
++            if event_id in visible
+         }
+ 
+     def manipulation_indices(
+         self,
+         current_view_events: list[LLMConvertibleEvent],
+     ) -> ManipulationIndices:
+-        """This property does not restrict manipulation indices. If a duplicate
+-        observation-like event slips past ``enforce``, log a warning so the
+-        regression is visible without crashing condensation.
+-        """
+-        seen_tool_call_ids: set[ToolCallID] = set()
+-
+-        for event in current_view_events:
+-            if isinstance(event, ObservationBaseEvent):
+-                if event.tool_call_id in seen_tool_call_ids:
+-                    logger.warning(
+-                        "Duplicate observation-like event for tool_call_id=%s",
+-                        event.tool_call_id,
+-                    )
+-                else:
+-                    seen_tool_call_ids.add(event.tool_call_id)
+-
++        """This property does not restrict manipulation indices."""
+         return ManipulationIndices.complete(current_view_events)
+diff --git a/openhands-sdk/openhands/sdk/context/view/properties/tool_call_matching.py b/openhands-sdk/openhands/sdk/context/view/properties/tool_call_matching.py
+--- a/openhands-sdk/openhands/sdk/context/view/properties/tool_call_matching.py
++++ b/openhands-sdk/openhands/sdk/context/view/properties/tool_call_matching.py
+@@ -1,6 +1,7 @@
+ from collections.abc import Sequence
+ 
+ from openhands.sdk.context.view.manipulation_indices import ManipulationIndices
++from openhands.sdk.context.view.observation_disposition import bind_action_outcomes
+ from openhands.sdk.context.view.properties.base import ViewPropertyBase
+ from openhands.sdk.event import (
+     ActionEvent,
+@@ -8,7 +9,6 @@
+     EventID,
+     LLMConvertibleEvent,
+     ObservationBaseEvent,
+-    ToolCallID,
+ )
+ 
+ 
+@@ -16,7 +16,7 @@
+     """Actions and observations must be paired.
+ 
+     The view that eventually gets serialized for the LLM should contain exactly
+-    one observation-like event for each action ``tool_call_id``. Some providers
++    one observation-like event for each SDK action. Some providers
+     (for example Anthropic tool use) require every ``tool_use`` to have one
+     corresponding ``tool_result`` in the immediately following user message, so
+     duplicate observation-like events are not safe to silently tolerate.
+@@ -25,38 +25,27 @@
+     def enforce(
+         self,
+         current_view_events: list[LLMConvertibleEvent],
+-        all_events: Sequence[Event],  # noqa: ARG002
++        all_events: Sequence[Event],
+     ) -> set[EventID]:
+         """Enforce tool-call matching by removing actions without matching observations,
+         and vice versa.
+         """
+-        # Start by collecting all tool call IDs associated with actions and observations
+-        # separately.
+-        action_tool_call_ids: set[ToolCallID] = set()
+-        observation_tool_call_ids: set[ToolCallID] = set()
+-
+-        for event in current_view_events:
+-            match event:
+-                case ActionEvent():
+-                    action_tool_call_ids.add(event.tool_call_id)
+-                case ObservationBaseEvent():
+-                    observation_tool_call_ids.add(event.tool_call_id)
+-
+-        # If an action event has a tool call ID that doesn't appear in any observation,
+-        # we need to remove it. Likewise, if an observation has a tool call ID that is
+-        # not in any action event, we need to remove it.
+-        events_to_remove: set[EventID] = set()
+-
+-        for event in current_view_events:
+-            match event:
+-                case ActionEvent():
+-                    if event.tool_call_id not in observation_tool_call_ids:
+-                        events_to_remove.add(event.id)
+-                case ObservationBaseEvent():
+-                    if event.tool_call_id not in action_tool_call_ids:
+-                        events_to_remove.add(event.id)
+-
+-        return events_to_remove
++        bindings = bind_action_outcomes(all_events)
++        action_ids = {
++            event.id for event in current_view_events if isinstance(event, ActionEvent)
++        }
++        outcome_action_ids = {
++            bindings[event.id] for event in current_view_events if event.id in bindings
++        }
++        return {
++            event.id
++            for event in current_view_events
++            if (isinstance(event, ActionEvent) and event.id not in outcome_action_ids)
++            or (
++                isinstance(event, ObservationBaseEvent)
++                and bindings.get(event.id) not in action_ids
++            )
++        }
+ 
+     def manipulation_indices(
+         self,
+@@ -74,20 +63,15 @@
+             current_view_events
+         )
+ 
+-        # Actions always come before observations, so we can maintain a set of pending
+-        # tool calls -- these are any tool calls that have been introduced by an action
+-        # but not yet resolved by an observation. If there are any pending tool calls we
+-        # know we're between an action/observation pair.
+-        pending_tool_call_ids: set[ToolCallID] = set()
++        bindings = bind_action_outcomes(current_view_events)
++        pending_action_ids: set[EventID] = set()
++        for index, event in enumerate(current_view_events):
++            if isinstance(event, ActionEvent):
++                pending_action_ids.add(event.id)
++            elif event.id in bindings:
++                pending_action_ids.discard(bindings[event.id])
+ 
+-        for index, event in enumerate(current_view_events):
+-            match event:
+-                case ActionEvent():
+-                    pending_tool_call_ids.add(event.tool_call_id)
+-                case ObservationBaseEvent():
+-                    pending_tool_call_ids.discard(event.tool_call_id)
+-
+-            if pending_tool_call_ids:
++            if pending_action_ids:
+                 # The enumeration index corresponds to the position of the event, but we
+                 # want the index just after.
+                 manipulation_indices.remove(index + 1)
+diff --git a/openhands-sdk/openhands/sdk/context/view/properties/tool_loop_atomicity.py b/openhands-sdk/openhands/sdk/context/view/properties/tool_loop_atomicity.py
+--- a/openhands-sdk/openhands/sdk/context/view/properties/tool_loop_atomicity.py
++++ b/openhands-sdk/openhands/sdk/context/view/properties/tool_loop_atomicity.py
+@@ -1,6 +1,9 @@
+ from collections.abc import Sequence
+ 
+ from openhands.sdk.context.view.manipulation_indices import ManipulationIndices
++from openhands.sdk.context.view.observation_disposition import (
++    get_observation_dispositions,
++)
+ from openhands.sdk.context.view.properties.base import ViewPropertyBase
+ from openhands.sdk.event import (
+     ActionEvent,
+@@ -71,7 +74,14 @@
+ 
+         Requires we iterate over all events to determine the full extent of tool loops.
+         """
+-        all_tool_loops: list[set[EventID]] = self._tool_loops(all_events)
++        duplicates = {
++            event_id
++            for disposition in get_observation_dispositions(all_events)
++            for event_id in disposition.out_of_view_event_ids
++        }
++        all_tool_loops = self._tool_loops(
++            [event for event in all_events if event.id not in duplicates]
++        )
+         view_event_ids: set[EventID] = {event.id for event in current_view_events}
+         events_to_remove: set[EventID] = set()
+ 
+diff --git a/openhands-sdk/openhands/sdk/conversation/state.py b/openhands-sdk/openhands/sdk/conversation/state.py
+--- a/openhands-sdk/openhands/sdk/conversation/state.py
++++ b/openhands-sdk/openhands/sdk/conversation/state.py
+@@ -11,6 +11,7 @@
+ 
+ from openhands.sdk.agent.base import AgentBase
+ from openhands.sdk.context.view import View
++from openhands.sdk.context.view.observation_disposition import bind_action_outcomes
+ from openhands.sdk.conversation.conversation_stats import ConversationStats
+ from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
+ from openhands.sdk.conversation.fifo_lock import FIFOLock
+@@ -23,9 +24,6 @@
+ )
+ from openhands.sdk.event import (
+     ActionEvent,
+-    AgentErrorEvent,
+-    ObservationEvent,
+-    UserRejectObservation,
+ )
+ from openhands.sdk.event.base import Event
+ from openhands.sdk.event.types import EventID
+@@ -794,7 +792,9 @@
+                         f"State change callback failed for field {name}", exc_info=True
+                     )
+ 
+-    def transition(self, to: ConversationExecutionStatus, reason: str) -> None:
++    def transition(
++        self, to: ConversationExecutionStatus, reason: str, *, persist_now: bool = False
++    ) -> None:
+         """Move ``execution_status`` to ``to``; the only way SDK code changes it.
+ 
+         The move is checked against the status table, so a status the run
+@@ -807,6 +807,7 @@
+         Args:
+             to: The status to move to.
+             reason: Short description of why, for the debug log and the error.
++            persist_now: Flush a deferred snapshot before proceeding to external effects.
+ 
+         Raises:
+             InvalidExecutionStatusTransitionError: If the table does not allow
+@@ -825,6 +826,9 @@
+             reason,
+         )
+         self.execution_status = to  # status-write: the checked write
++        if persist_now and self._dirty and self._fs is not None:
++            self._save_base_state(self._fs)
++            self._dirty = False
+ 
+     def block_action(self, action_id: str, reason: str) -> None:
+         """Persistently record a hook-blocked action."""
+@@ -854,45 +858,15 @@
+ 
+     @staticmethod
+     def get_unmatched_actions(events: Sequence[Event]) -> list[ActionEvent]:
+-        """Find actions in the event history that don't have matching observations.
+-
+-        This method identifies ActionEvents that don't have corresponding
+-        ObservationEvents, UserRejectObservations, or AgentErrorEvents,
+-        which typically indicates actions that are pending confirmation or execution.
+-
+-        Note: AgentErrorEvent is matched by tool_call_id (not action_id) because
+-        it doesn't have an action_id field. This is important for crash recovery
+-        scenarios where an error event is emitted after a server restart.
+-
+-        Args:
+-            events: List of events to search through
+-
+-        Returns:
+-            List of ActionEvent objects that don't have corresponding observations,
+-            in chronological order
+-        """
+-        observed_action_ids: set[EventID] = set()
+-        observed_tool_call_ids: set[str] = set()
+-        unmatched_actions = []
+-        # Search in reverse - recent events are more likely to be unmatched
+-        for event in reversed(events):
+-            if isinstance(event, (ObservationEvent, UserRejectObservation)):
+-                observed_action_ids.add(event.action_id)
+-            elif isinstance(event, AgentErrorEvent):
+-                # AgentErrorEvent doesn't have action_id, match by tool_call_id
+-                observed_tool_call_ids.add(event.tool_call_id)
+-            elif isinstance(event, ActionEvent):
+-                # Only executable actions (validated) are considered pending
+-                # Check both action_id and tool_call_id for matching
+-                if (
+-                    event.action is not None
+-                    and event.id not in observed_action_ids
+-                    and event.tool_call_id not in observed_tool_call_ids
+-                ):
+-                    # Insert at beginning to maintain chronological order in result
+-                    unmatched_actions.insert(0, event)
+-
+-        return unmatched_actions
++        """Return executable actions that have no bound outcome."""
++        observed_action_ids = set(bind_action_outcomes(events, strict=True).values())
++        return [
++            event
++            for event in events
++            if isinstance(event, ActionEvent)
++            and event.action is not None
++            and event.id not in observed_action_ids
++        ]
+ 
+     # ===== FIFOLock delegation methods =====
+     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+diff --git a/openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py b/openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py
+--- a/openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py
++++ b/openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py
+@@ -54,7 +54,11 @@
+     UserRejectObservation,
+ )
+ from openhands.sdk.event.conversation_error import ConversationErrorEvent
+-from openhands.sdk.event.error_classification import AGENT_OUTCOME, classify_exception
++from openhands.sdk.event.error_classification import (
++    ErrorClassification,
++    FailureKind,
++    classify_exception,
++)
+ from openhands.sdk.event.reaction import (
+     check_reaction_emoji,
+     find_reaction_target,
+@@ -2383,6 +2387,7 @@
+                         self._state.transition(
+                             ConversationExecutionStatus.RUNNING,
+                             "pending actions confirmed",
++                            persist_now=True,
+                         )
+ 
+                     # Mark the step as holding the state lock so state-mutating
+@@ -2614,6 +2619,7 @@
+                         self._state.transition(
+                             ConversationExecutionStatus.RUNNING,
+                             "pending actions confirmed",
++                            persist_now=True,
+                         )
+ 
+                     if isinstance(self.agent, ACPAgent):
+@@ -3142,13 +3148,18 @@
+             )
+             self._on_event(
+                 AgentErrorEvent(
++                    action_id=ae.id,
++                    recovery_reason="interrupted",
+                     error=(
+-                        "Tool call interrupted before completion. "
+-                        "The conversation was paused."
++                        "The conversation was interrupted before it recorded this "
++                        "tool's outcome. It is unknown whether the action took effect. "
++                        "Do not repeat it."
+                     ),
+                     tool_name=ae.tool_name,
+                     tool_call_id=ae.tool_call_id,
+-                    classification=AGENT_OUTCOME,
++                    classification=ErrorClassification(
++                        kind=FailureKind.INTERNAL, retryable=False
++                    ),
+                 )
+             )
+ 
+diff --git a/openhands-sdk/openhands/sdk/event/llm_convertible/observation.py b/openhands-sdk/openhands/sdk/event/llm_convertible/observation.py
+--- a/openhands-sdk/openhands/sdk/event/llm_convertible/observation.py
++++ b/openhands-sdk/openhands/sdk/event/llm_convertible/observation.py
+@@ -150,13 +150,16 @@
+     represents an error produced by the agent/scaffold, not model output.
+     """
+ 
++    action_id: EventID | None = Field(
++        default=None, description="SDK action this error settles, when known."
++    )
+     source: SourceType = "agent"
+     error: str = Field(..., description="The error message from the scaffold")
+     classification: ErrorClassification | None = Field(
+         default=None,
+         description="Safe structured error semantics for API consumers.",
+     )
+-    recovery_reason: Literal["server_restart"] | None = Field(
++    recovery_reason: Literal["server_restart", "interrupted"] | None = Field(
+         default=None,
+         description="Why this outcome was synthesized during recovery, when known.",
+     )
+diff --git a/openhands-agent-server/openhands/agent_server/event_service.py b/openhands-agent-server/openhands/agent_server/event_service.py
+--- a/openhands-agent-server/openhands/agent_server/event_service.py
++++ b/openhands-agent-server/openhands/agent_server/event_service.py
+@@ -75,7 +75,6 @@
+ from openhands.sdk.errors import RateLimited
+ from openhands.sdk.event import (
+     AgentErrorEvent,
+-    ObservationBaseEvent,
+     ReactionEvent,
+     StreamingDeltaEvent,
+ )
+@@ -1460,47 +1459,50 @@
+         # should be surfaced back to the agent.
+         state = self._conversation.state
+         if state.execution_status == ConversationExecutionStatus.RUNNING:
+-            state.transition(
+-                ConversationExecutionStatus.ERROR, "stale running status on load"
+-            )
+             # Crash recovery scans the full log, not the active branch: the
+             # process may have died between writing an event file and persisting
+             # the advanced HEAD, so the leaf can lag the on-disk events. (Remote
+             # branching is unsupported — #3749 — so there are no abandoned
+             # branches to exclude here anyway.)
+-            unmatched_actions = ConversationState.get_unmatched_actions(state.events)
+-            if unmatched_actions:
+-                first_action = unmatched_actions[0]
+-                # Skip if any observation-like event already exists for this
+-                # tool_call_id, to avoid duplicate observations when an
+-                # observation matches by tool_call_id but not action_id.
+-                already_observed = any(
+-                    isinstance(e, ObservationBaseEvent)
+-                    and e.tool_call_id == first_action.tool_call_id
+-                    for e in state.events
++            tip = next(
++                (
++                    event.id
++                    for event in reversed(state.events)
++                    if not isinstance(event, ConversationStateUpdateEvent)
++                    and not (
++                        isinstance(event, ConversationErrorEvent)
++                        and event.code == UNREADABLE_EVENT_FILE_CODE
++                    )
++                ),
++                None,
++            )
++            recovery_branch = state.events.path_to_root(tip)
++            interrupted = ConversationState.get_unmatched_actions(recovery_branch)
++            if tip is not None and state.leaf_event_id != tip:
++                state.leaf_event_id = tip
++            for action in interrupted:
++                # Append after the recovered tip, preserving every action and outcome in
++                # the batch when the saved HEAD lags events already written to disk.
++                error_event = AgentErrorEvent(
++                    parent_id=tip,
++                    action_id=action.id,
++                    tool_name=action.tool_name,
++                    tool_call_id=action.tool_call_id,
++                    error=(
++                        "The worker restarted before it recorded this tool's outcome. "
++                        "It is unknown whether the action took effect. Do not repeat it."
++                    ),
++                    classification=ErrorClassification(
++                        kind=FailureKind.INTERNAL, retryable=False
++                    ),
++                    recovery_reason="server_restart",
+                 )
+-                if not already_observed:
+-                    # The persisted HEAD can lag this action when the process
+-                    # dies after writing the event file but before autosaving
+-                    # leaf_event_id. Parent the recovery result to the action
+-                    # explicitly; otherwise normal tree stamping attaches it to
+-                    # the stale HEAD, making the action and result siblings and
+-                    # leaving an orphan tool result on the active branch.
+-                    error_event = AgentErrorEvent(
+-                        parent_id=first_action.id,
+-                        tool_name=first_action.tool_name,
+-                        tool_call_id=first_action.tool_call_id,
+-                        error=(
+-                            "A restart occurred while this tool was in progress. "
+-                            "This may indicate a fatal memory error or system crash. "
+-                            "The tool execution was interrupted and did not complete."
+-                        ),
+-                        classification=ErrorClassification(
+-                            kind=FailureKind.INTERNAL, retryable=False
+-                        ),
+-                        recovery_reason="server_restart",
+-                    )
+-                    self._conversation._on_event(error_event)
++                self._conversation._on_event(error_event)
++                tip = error_event.id
++            state.rebuild_view()
++            state.transition(
++                ConversationExecutionStatus.ERROR, "stale running status on load"
++            )
+ 
+         # Likewise, no goal loop survives a reload: a last goal status that is
+         # still active was left by a shutdown or crash mid-loop (close() skips
+diff --git a/openhands-sdk/openhands/sdk/event/base.py b/openhands-sdk/openhands/sdk/event/base.py
+--- a/openhands-sdk/openhands/sdk/event/base.py
++++ b/openhands-sdk/openhands/sdk/event/base.py
+@@ -132,7 +132,7 @@
+                 while j < len(events) and isinstance(events[j], ActionEvent):
+                     event = events[j]
+                     assert isinstance(event, ActionEvent)  # for type checker
+-                    if event.llm_response_id != response_id:
++                    if event.starts_response or event.llm_response_id != response_id:
+                         break
+                     batch_events.append(event)
+                     j += 1
+@@ -183,6 +183,11 @@
+     """
+     if len(events) == 1:
+         return events[0].to_llm_message()
++    from openhands.sdk.context.view.observation_disposition import (
++        validate_response_tool_ids,
++    )
++
++    validate_response_tool_ids(event.tool_call.id for event in events)
+     # Multi-action case - reconstruct original LLM response
+     for e in events[1:]:
+         assert len(e.thought) == 0, (
+diff --git a/openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py b/openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py
+--- a/openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py
++++ b/openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py
+@@ -51,6 +51,14 @@
+     EVENTS = "events"
+ 
+ 
++class MissingContextLimitError(ValueError):
++    """A guarded condenser cannot determine the agent's input budget."""
++
++
++class RetainedContextBudgetError(ValueError):
++    """The condenser cannot keep its fixed prefix and configured turn reserve."""
++
++
+ class LLMSummarizingCondenser(RollingCondenser):
+     """LLM-based condenser that summarizes forgotten events.
+ 
+@@ -68,6 +76,7 @@
+     """Minimum number of events to preserve at the start of the view. The first
+     `keep_first` events in the conversation will never be condensed or summarized.
+     """
++    retained_tail_reserve: int = Field(default=0, ge=0)
+ 
+     minimum_progress: float = Field(default=0.1, gt=0.0, lt=1.0)
+     """Minimum fraction of events that must be condensed (0.0-1.0). If fewer than
+@@ -137,6 +146,18 @@
+         ]
+         return min(limits) if limits else None
+ 
++    def validate_retained_prefix(
++        self, prefix: Sequence[LLMConvertibleEvent], agent_llm: LLM
++    ) -> None:
++        limit = self._effective_max_tokens(agent_llm)
++        if limit is None:
++            raise MissingContextLimitError("The agent input limit is unavailable")
++        tokens = get_total_token_count(prefix, agent_llm)
++        if tokens <= 0 or tokens + self.retained_tail_reserve > limit // 2:
++            raise RetainedContextBudgetError(
++                "The retained prefix leaves insufficient space for new history"
++            )
++
+     def get_condensation_reasons(
+         self, view: View, agent_llm: LLM | None = None
+     ) -> set[Reason]:
+@@ -158,6 +179,10 @@
+ 
+         # Reason 2: Token limit is provided and exceeded.
+         max_tokens = self._effective_max_tokens(agent_llm)
++        if self.retained_tail_reserve and agent_llm is not None:
++            self.validate_retained_prefix(
++                view.events[: max(1, self.keep_first)], agent_llm
++            )
+         if max_tokens is not None and agent_llm is not None:
+             total_tokens = get_total_token_count(view.events, agent_llm)
+             if total_tokens > max_tokens:
+diff --git a/openhands-sdk/openhands/sdk/settings/model.py b/openhands-sdk/openhands/sdk/settings/model.py
+--- a/openhands-sdk/openhands/sdk/settings/model.py
++++ b/openhands-sdk/openhands/sdk/settings/model.py
+@@ -264,6 +264,11 @@
+                 depends_on=("enabled",),
+             ).model_dump()
+         },
++    )
++    retained_tail_reserve: int = Field(
++        default=0,
++        ge=0,
++        description="Minimum tokens reserved for recent history after condensation.",
+     )
+     minimum_progress: float = Field(
+         default=0.1,
+diff --git a/openhands-sdk/openhands/sdk/agent/response_dispatch.py b/openhands-sdk/openhands/sdk/agent/response_dispatch.py
+--- a/openhands-sdk/openhands/sdk/agent/response_dispatch.py
++++ b/openhands-sdk/openhands/sdk/agent/response_dispatch.py
+@@ -12,6 +12,9 @@
+ from typing import TYPE_CHECKING, Any
+ 
+ from openhands.sdk.agent.stream_context import StreamContext
++from openhands.sdk.context.view.observation_disposition import (
++    validate_response_tool_ids,
++)
+ from openhands.sdk.conversation.state import ConversationExecutionStatus
+ from openhands.sdk.event import MessageEvent
+ from openhands.sdk.llm import LLMResponse, Message, TextContent
+@@ -63,6 +66,7 @@
+     This function is pure: no side effects, no logging, no mutation.
+     """
+     if message.tool_calls:
++        validate_response_tool_ids(call.id for call in message.tool_calls)
+         return LLMResponseType.TOOL_CALLS
+ 
+     if any(isinstance(c, TextContent) and c.text.strip() for c in message.content):
+@@ -108,6 +112,7 @@
+             ) = None,
+             responses_reasoning_item: ReasoningItemModel | None = None,
+             stream: StreamContext | None = None,
++            starts_response: bool = False,
+         ) -> ActionEvent | None: ...
+ 
+         def _execute_actions(
+@@ -176,6 +181,7 @@
+                 tool_call,
+                 conversation=conversation,
+                 llm_response_id=llm_response.id,
++                starts_response=i == 0,
+                 on_event=on_event,
+                 security_analyzer=state.security_analyzer,
+                 thought=thought_content if i == 0 else [],
+@@ -230,6 +236,7 @@
+                 tool_call,
+                 conversation=conversation,
+                 llm_response_id=llm_response.id,
++                starts_response=i == 0,
+                 on_event=on_event,
+                 security_analyzer=state.security_analyzer,
+                 thought=thought_content if i == 0 else [],
+diff --git a/openhands-sdk/openhands/sdk/event/llm_convertible/action.py b/openhands-sdk/openhands/sdk/event/llm_convertible/action.py
+--- a/openhands-sdk/openhands/sdk/event/llm_convertible/action.py
++++ b/openhands-sdk/openhands/sdk/event/llm_convertible/action.py
+@@ -77,6 +77,11 @@
+             "This helps in tracking and managing results of parallel function calling "
+             "from the same LLM response."
+         ),
++    )
++
++    starts_response: bool = Field(
++        default=False,
++        description="The first tool call of a newly received assistant response.",
+     )
+ 
+     security_risk: risk.SecurityRisk = Field(
+diff --git a/openhands-sdk/openhands/sdk/llm/call_context.py b/openhands-sdk/openhands/sdk/llm/call_context.py
+--- a/openhands-sdk/openhands/sdk/llm/call_context.py
++++ b/openhands-sdk/openhands/sdk/llm/call_context.py
+@@ -2,7 +2,7 @@
+ 
+ from __future__ import annotations
+ 
+-from collections.abc import Iterator, Mapping, MutableMapping
++from collections.abc import Callable, Iterator, Mapping, MutableMapping
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+ from dataclasses import dataclass, field, replace
+@@ -10,6 +10,7 @@
+ 
+ 
+ if TYPE_CHECKING:
++    from openhands.sdk.llm.llm import LLM
+     from openhands.sdk.llm.llm_session import LLMSession
+ 
+ 
+@@ -33,6 +34,11 @@
+         default=None, compare=False, repr=False
+     )
+ 
++    # An agent request may need to check the selected route after metadata refresh.
++    validate_input_budget: Callable[[LLM], None] | None = field(
++        default=None, compare=False, repr=False
++    )
++
+     def for_conversation(
+         self,
+         conversation_id: str,
+@@ -52,6 +58,7 @@
+             prompt_cache_key=prompt_cache_key or conversation_id,
+             session_id=conversation_id,
+             sessions=sessions,
++            validate_input_budget=None,
+         )
+ 
+ 
+diff --git a/openhands-sdk/openhands/sdk/llm/llm.py b/openhands-sdk/openhands/sdk/llm/llm.py
+--- a/openhands-sdk/openhands/sdk/llm/llm.py
++++ b/openhands-sdk/openhands/sdk/llm/llm.py
+@@ -113,6 +113,7 @@
+     ResponsesAPIStreamEvents,
+ )
+ from litellm.types.utils import (
++    Choices,
+     Delta,
+     ModelResponse,
+     ModelResponseStream,
+@@ -960,6 +961,12 @@
+             ```
+         """
+         return self.session.telemetry
++
++    def _session_for_request(self, call_context: LLMCallContext | None) -> LLMSession:
++        context = resolve_llm_call_context(call_context)
++        if context.validate_input_budget is not None:
++            context.validate_input_budget(self)
++        return self.session_for(context)
+ 
+     def session_for(self, call_context: LLMCallContext | None = None) -> LLMSession:
+         """Return the session a call made with ``call_context`` records in.
+@@ -1733,6 +1740,16 @@
+                 (Gemini sometimes returns empty choices; raising here
+                 inside the retry boundary ensures it is retried).
+         """
++        if resp.choices and isinstance(first := resp.choices[0], Choices):
++            if calls := first.message.tool_calls:
++                # The prompt-mocked converter can replace native calls with a
++                # synthetic one. Validate the provider's IDs before conversion.
++                from openhands.sdk.context.view.observation_disposition import (
++                    validate_response_tool_ids,
++                )
++
++                validate_response_tool_ids(call.id for call in calls)
++
+         raw_resp: ModelResponse | None = None
+         if use_mock_tools:
+             raw_resp = copy.deepcopy(resp)
+@@ -1864,7 +1881,7 @@
+         # cached (1h TTL) and negative-cached on failure, and the probe is a
+         # no-op for providers without runtime metadata.
+         self.resolve_runtime_metadata()
+-        session = self.session_for(call_context)
++        session = self._session_for_request(call_context)
+ 
+         _caller_kwargs = kwargs.copy()
+         enable_streaming = bool(kwargs.get("stream", False)) or self.stream
+@@ -1986,7 +2003,7 @@
+         # probe is a no-op for providers without runtime metadata, so repeated
+         # calls are cheap.
+         await self.aresolve_runtime_metadata()
+-        session = self.session_for(call_context)
++        session = self._session_for_request(call_context)
+ 
+         _caller_kwargs = kwargs.copy()
+         enable_streaming = bool(kwargs.get("stream", False)) or self.stream
+@@ -2128,7 +2145,7 @@
+         # Cached (1h TTL) / negative-cached; no-op for providers without runtime
+         # metadata.
+         self.resolve_runtime_metadata()
+-        session = self.session_for(call_context)
++        session = self._session_for_request(call_context)
+ 
+         _caller_kwargs = kwargs.copy()
+         user_enable_streaming = bool(kwargs.get("stream", False)) or self.stream
+@@ -2295,7 +2312,7 @@
+         # the first request so context management reads runtime (not model-level)
+         # limits. No blocking network I/O in-process.
+         await self.aresolve_runtime_metadata()
+-        session = self.session_for(call_context)
++        session = self._session_for_request(call_context)
+ 
+         _caller_kwargs = kwargs.copy()
+         user_enable_streaming = bool(kwargs.get("stream", False)) or self.stream

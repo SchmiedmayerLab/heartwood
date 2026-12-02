@@ -906,7 +906,7 @@ def _backend_session(
         conversation_id = uuid.uuid4()
         conversation: BaseConversation = LocalConversation(
             agent=OpenHandsAgentSettings(
-                llm=TestLLM.from_messages(script),
+                llm=TestLLM.from_messages(script, max_input_tokens=32_768),
                 tools=register_client_tools(specs),
                 agent_context=_agent_context([]),
                 enable_classify_and_switch_llm_tool=False,

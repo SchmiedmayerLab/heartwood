@@ -20,6 +20,10 @@ from typing import Any
 from uuid import UUID
 
 import httpx
+from openhands.sdk.context.view.observation_disposition import (
+    ActionOutcomeIntegrityError,
+    bind_action_outcomes,
+)
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.request import StartConversationRequest
 from openhands.sdk.conversation.state import ConversationExecutionStatus
@@ -105,6 +109,10 @@ class WorkerResponseError(ValueError):
     """A remote response failed admission before SDK deserialization."""
 
 
+class WorkerHistoryIntegrityError(WorkerResponseError):
+    """The worker's response contradicts the admitted event chain."""
+
+
 class WorkerResponseBudget:
     """Rate-bounded admission shared by a workspace's response transports.
 
@@ -176,12 +184,12 @@ class WorkerResponseBudget:
             if new_response:
                 self._remaining_responses -= 1
 
-    def close(self) -> None:
+    def close(self, *, history_integrity_failed: bool = False) -> None:
         """Refuse further admission permanently."""
         with self._lock:
             self._closed = True
             if self._attempt is not None:
-                self._attempt.fence()
+                self._attempt.fence(history_integrity_failed=history_integrity_failed)
 
     @property
     def open(self) -> bool:
@@ -794,8 +802,10 @@ class WorkerBranch:
                         # The reader that logged it retained the branch it describes first.
                         events = self._events
             return WorkerBranchRead(events, execution_status, stats)
-        except WorkerResponseError:
-            self._workspace._response_budget.close()
+        except WorkerResponseError as error:
+            self._workspace._response_budget.close(
+                history_integrity_failed=isinstance(error, WorkerHistoryIntegrityError)
+            )
             raise
 
     def _get(self, path: str, **params: str | int) -> dict[str, Any]:
@@ -845,7 +855,9 @@ class WorkerBranch:
             items = value["items"]
             # A page starts at the event it was requested from; the first is the leaf itself.
             if not items or items[0].id != page or (first and items[0] != leaf):
-                raise WorkerResponseError("worker history does not continue the admitted branch")
+                raise WorkerHistoryIntegrityError(
+                    "worker history does not continue the admitted branch"
+                )
             new = _require_chain(
                 events[-1] if events else leaf, items[1:] if first else items, seen
             )
@@ -854,7 +866,9 @@ class WorkerBranch:
                     self._positions.get(event.id, len(base)) < len(base) for event in new
                 )
             if repeated:
-                raise WorkerResponseError("worker history does not continue the admitted branch")
+                raise WorkerHistoryIntegrityError(
+                    "worker history does not continue the admitted branch"
+                )
             for event in items[1:] if first else items:
                 if not isinstance(event, ConversationStateUpdateEvent):
                     position = (position[0] + 1, 0)
@@ -875,7 +889,14 @@ class WorkerBranch:
             current = self._events
             shorter, longer = sorted((current, candidate), key=len)
             if longer[: len(shorter)] != shorter:
-                raise WorkerResponseError("worker branch changed between reads")
+                raise WorkerHistoryIntegrityError("worker branch changed between reads")
+            if len(longer) > len(current):
+                try:
+                    bind_action_outcomes(longer, strict=True)
+                except ActionOutcomeIntegrityError as error:
+                    raise WorkerHistoryIntegrityError(
+                        "worker action outcome binding is invalid"
+                    ) from error
             size, values = self._bytes, self._values
             for event in longer[len(current) :]:
                 encoded = event.model_dump_json().encode()
@@ -925,7 +946,9 @@ def _require_chain(
     for event in events:
         expected = (None, ROOT_PARENT_ID) if previous is None else (previous.id,)
         if event.parent_id not in expected or event.id in seen:
-            raise WorkerResponseError("worker history does not continue the admitted branch")
+            raise WorkerHistoryIntegrityError(
+                "worker history does not continue the admitted branch"
+            )
         seen.add(event.id)
         if not isinstance(event, ConversationStateUpdateEvent):
             branch.append(event)

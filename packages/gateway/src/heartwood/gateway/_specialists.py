@@ -22,6 +22,7 @@ os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")
 
 from openhands.sdk import LLM, Agent
 from openhands.sdk.context import AgentContext
+from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from openhands.sdk.skills import Skill
 from openhands.sdk.subagent import (
     AgentDefinition,
@@ -29,6 +30,7 @@ from openhands.sdk.subagent import (
     load_agents_from_dir,
 )
 
+from heartwood.gateway._openhands_context_budget import AGENT_TURN_TOKEN_RESERVE
 from heartwood.gateway._skill_settings import (
     BUNDLED_SKILL_DIGESTS,
     compatible_bundled_manifests,
@@ -214,7 +216,12 @@ def specialist_agent_factory(
                 "load_project_skills": False,
             }
         )
-        return agent.model_copy(update={"agent_context": context})
+        condenser = agent.condenser
+        if isinstance(condenser, LLMSummarizingCondenser):
+            condenser = condenser.model_copy(
+                update={"retained_tail_reserve": AGENT_TURN_TOKEN_RESERVE}
+            )
+        return agent.model_copy(update={"agent_context": context, "condenser": condenser})
 
     return factory
 

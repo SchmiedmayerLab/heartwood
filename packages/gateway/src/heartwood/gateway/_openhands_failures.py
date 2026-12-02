@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 
+from openhands.sdk.context.view.observation_disposition import ActionOutcomeIntegrityError
 from openhands.sdk.event.error_classification import (
     ErrorClassification,
     FailureKind,
@@ -19,7 +20,6 @@ from openhands.sdk.event.error_classification import (
 from heartwood.core_adapter import (
     BackendErrorCode,
     BackendErrorEvent,
-    BackendEvent,
 )
 from heartwood.core_adapter.worker_attempts import WorkerGatewayCapabilityError
 from heartwood.gateway._openhands_persistence import OpenHandsSdkVersionError
@@ -65,8 +65,13 @@ def backend_error(
     error: Exception,
     *,
     source_event_id: str | None = None,
-) -> BackendEvent:
+) -> BackendErrorEvent:
     """Translate a locally caught exception without retaining its text."""
+    if isinstance(error, ActionOutcomeIntegrityError):
+        return BackendErrorEvent(
+            error_code=BackendErrorCode.AGENT_OUTCOME_UNKNOWN,
+            source_event_id=source_event_id,
+        )
     if isinstance(error, OpenHandsSdkVersionError):
         return BackendErrorEvent(
             error_code=BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE,

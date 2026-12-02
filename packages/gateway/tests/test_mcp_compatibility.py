@@ -667,7 +667,7 @@ def _mcp_session(
         conversation_id = uuid.uuid4()
         conversation: BaseConversation = LocalConversation(
             agent=OpenHandsAgentSettings(
-                llm=TestLLM.from_messages(script),
+                llm=TestLLM.from_messages(script, max_input_tokens=32_768),
                 tools=[Tool(name=TerminalTool.name)] if terminal else [],
                 agent_context=_agent_context([]),
                 enable_classify_and_switch_llm_tool=False,

@@ -789,6 +789,15 @@ def test_a_repeated_action_identity_fences_the_worker_with_a_fatal_diagnostic(
             BackendConfirmationRequestEvent(
                 tool_call=repeated, action_group_id="group-repeated", source_event_id="request"
             ),
+            BackendToolCallEvent(
+                tool_call=ProposedToolCall(
+                    tool_call_id="unrelated",
+                    tool_name="terminal",
+                    risk="medium",
+                    summary="Trailing",
+                ),
+                source_event_id="trailing",
+            ),
         )
     )
 
@@ -803,6 +812,19 @@ def test_a_repeated_action_identity_fences_the_worker_with_a_fatal_diagnostic(
     assert refusal.payload["tool_call_id"] == "synthetic-0"
     assert session_activity(events).fatal
     assert not lease.active
+
+
+def test_trusted_history_failure_survives_the_fence(service: SessionService) -> None:
+    lease = _activate(service)
+    lease.fence(history_integrity_failed=True)
+
+    service.fence_worker_attempt(attempt_id=lease.intent.attempt_id)
+    service.fence_worker_attempt(attempt_id=lease.intent.attempt_id)
+
+    errors = [event for event in service.replay_events() if event.kind == EventKind.ERROR_RECORDED]
+    assert [event.payload["code"] for event in errors] == [BackendErrorCode.AGENT_OUTCOME_UNKNOWN]
+    assert errors[0].payload["worker_history_integrity"] is True
+    assert session_activity(service.replay_events()).fatal
 
 
 def test_fencing_notifies_the_launcher_once_without_reopening_admission(

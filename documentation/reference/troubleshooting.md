@@ -221,6 +221,8 @@ The selected model, endpoint, or provider configuration cannot serve the request
 A task reports it when the provider no longer allows the connection's credential to use the selected model.
 Model setup reports the same code when the model is no longer in the connection's model list or the deployment declares no protocol Heartwood supports for it.
 A withdrawn model stays selected until you choose another; Heartwood does not replace it.
+A model whose context limit cannot be resolved needs an explicit input limit in its profile.
+A worker model route that discovers its context limit at run time also needs that value in its deployment profile so the gateway can check it before sending the request.
 Open model settings, choose or correct the connection, and validate it before retrying.
 
 ### `HW-AGENT-012`: Model Provider Is Unavailable
@@ -230,7 +232,7 @@ Check the connection and provider status, then retry the task.
 
 ### `HW-AGENT-013`: Session Runtime Is Incompatible
 
-The session was saved by a different OpenHands SDK version and cannot be resumed without a supported migration.
+The session was saved by a different OpenHands SDK version or uses an older action binding. Its history and audit export remain available.
 Keep its history and start a new session in the same project to continue working with the updated runtime.
 To resume the original conversation, use the Heartwood version that created it.
 Do not edit or delete the persistence marker to bypass this check; pending actions must not be replayed against an unqualified runtime.
@@ -239,8 +241,8 @@ Do not edit or delete the persistence marker to bypass this check; pending actio
 
 The session's fixed prompt leaves too little of the model's input window for the conversation.
 The fixed prompt is the system prompt together with the schemas of every tool the session offers, including the tools of enabled research services.
-When a conversation exceeds a token limit of three quarters of the model's input window, OpenHands condenses it to half of that limit and always keeps the fixed prompt and the first message.
-Heartwood refuses the session at its first message, before any model request, when the fixed prompt, the first message and a reserve of 2,048 tokens for the latest message do not fit in that half.
+With an explicit input limit, Heartwood configures OpenHands to condense at three quarters of that limit. Otherwise OpenHands uses the resolved input limit.
+The condenser targets half of its limit and protects the fixed prefix, including the first message. Before a model run, Heartwood refuses to proceed if that prefix and a reserve of 2,048 tokens do not fit.
 Without this check, every condensation would drop the latest message and the agent would answer an earlier request.
 A latest message longer than the reserve can still be dropped by condensation.
 Select a model with a larger input window or enable fewer research services, then continue in a new session.
