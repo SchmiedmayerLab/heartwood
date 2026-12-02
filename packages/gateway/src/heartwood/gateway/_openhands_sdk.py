@@ -369,7 +369,7 @@ class OpenHandsSdkBackend:
         # Serialize native message writes with the publisher's final handoff.
         self._message_lock = Lock()
         self._message_owner: Thread | None = None
-        self._pending_message_id: str | None = None
+        self._steering_message_id: str | None = None
         self._announce_running = False
         self._execution_active = False
         self._run_failed = False
@@ -713,7 +713,7 @@ class OpenHandsSdkBackend:
                             and _message_text(message) == prompt
                             and all(event.id != message.id for event in before.branch)
                         ):
-                            self._pending_message_id = message.id
+                            self._steering_message_id = message.id
                         return ()
                 if not self._start_run(session_id=session_id, conversation=conversation):
                     return (BackendErrorEvent(error_code=BackendErrorCode.INVALID_STATE),)
@@ -1340,7 +1340,7 @@ class OpenHandsSdkBackend:
             if self._closed or self._conversation_closing or self._run_active():
                 return False
             if after_worker is not None and (
-                self._message_owner is not after_worker or self._pending_message_id is None
+                self._message_owner is not after_worker or self._steering_message_id is None
             ):
                 return False
             self._run_failed = False
@@ -1357,7 +1357,7 @@ class OpenHandsSdkBackend:
             )
             self._announce_running = after_worker is not None
             self._message_owner = thread
-            self._pending_message_id = None
+            self._steering_message_id = None
             self._run_thread = thread
             self._worker_threads.add(thread)
             thread.start()
@@ -1450,7 +1450,7 @@ class OpenHandsSdkBackend:
         with self._run_lock:
             if self._message_owner is worker:
                 self._message_owner = None
-                self._pending_message_id = None
+                self._steering_message_id = None
             self._worker_threads.discard(worker)
 
     def _with_run_start(self, events: tuple[BackendEvent, ...]) -> tuple[BackendEvent, ...]:
@@ -1467,7 +1467,7 @@ class OpenHandsSdkBackend:
         with self._run_lock:
             if self._message_owner is not worker:
                 return  # A confirmation callback already continued this run.
-            pending_id = self._pending_message_id
+            pending_id = self._steering_message_id
             if pending_id is None:
                 return
         state = self._read(conversation)
@@ -1592,9 +1592,9 @@ class OpenHandsSdkBackend:
             can_interrupt = (
                 self._execution_active and run_thread is not None and run_thread.is_alive()
             )
-            if not can_interrupt and self._pending_message_id is None:
+            if not can_interrupt and self._steering_message_id is None:
                 return False
-            self._pending_message_id = None
+            self._steering_message_id = None
             self._run_cancelled.set()
             loop = self._agent_loop
             task = self._agent_task
