@@ -1845,13 +1845,15 @@ class SessionService:
         return False, self._translate_backend_events(stream)
 
     def _pending_proposal_is_durable(self, group: PendingActionGroup) -> bool:
-        fields = ("tool_call_id", "action_id", "tool_name", "kind", "arguments")
         expected = {
-            action.tool_call_id: {field: getattr(action, field) for field in fields}
+            action.tool_call_id: (
+                action.kind,
+                _proposal_identity(action.action_id, action.tool_name, action.arguments),
+            )
             for action in group.actions
         }
-        proposals: dict[str, dict[str, JsonValue]] = {}
-        requests: dict[str, dict[str, JsonValue]] = {}
+        proposals: dict[str, tuple[JsonValue, str]] = {}
+        requests: dict[str, tuple[JsonValue, str]] = {}
         for event in self.replay_events():
             payload = event.payload
             if event.kind == EventKind.TOOL_CALL_PROPOSED:
@@ -1866,7 +1868,12 @@ class SessionService:
                 continue
             identity = payload.get("tool_call_id")
             if isinstance(identity, str) and identity in expected:
-                target[identity] = {field: payload.get(field) for field in fields}
+                target[identity] = (
+                    payload.get("kind"),
+                    _proposal_identity(
+                        payload.get("action_id"), payload.get("tool_name"), payload.get("arguments")
+                    ),
+                )
         return proposals == expected and requests == expected
 
     def _translate_backend_events(
@@ -3085,7 +3092,7 @@ def _latest_group_approval(events: Sequence[SessionEvent], group_id: str) -> Ses
 def _interrupted_approval_calls(
     events: Sequence[SessionEvent], error: Mapping[str, JsonValue]
 ) -> set[str]:
-    """Find the dispatched members still without a result at the error boundary."""
+    """Find dispatched members without a result in the journal before the error."""
     group = error.get("group_id")
     command = error.get("command_id")
     if (
@@ -3118,11 +3125,33 @@ def _interrupted_approval_calls(
         return set()
     if not approval_authorizes_action(events, group, calls[0], expected_command_id=command):
         return set()
-    return {call for call in calls if _unresolved_dispatched_member(events, approval, group, call)}
+    dispatch = next(
+        (
+            event
+            for event in events
+            if event.kind == EventKind.ACTION_DISPATCH_STARTED
+            and event.sequence > approval.sequence
+            and event.payload.get("command_id") == command
+            and event.payload.get("group_id") == group
+            and event.payload.get("tool_call_ids") == members
+        ),
+        None,
+    )
+    if dispatch is None:
+        return set()
+    return {
+        call
+        for call in calls
+        if _unresolved_dispatched_member(events, approval, dispatch, group, call)
+    }
 
 
 def _unresolved_dispatched_member(
-    events: Sequence[SessionEvent], approval: SessionEvent, group: str, call: str
+    events: Sequence[SessionEvent],
+    approval: SessionEvent,
+    dispatch: SessionEvent,
+    group: str,
+    call: str,
 ) -> bool:
     proposal = next(
         (
@@ -3136,15 +3165,27 @@ def _unresolved_dispatched_member(
     )
     if proposal is None:
         return False
-    fields = ("action_id", "tool_name", "kind", "arguments")
-    if not any(
-        event.sequence < approval.sequence
-        and event.kind == EventKind.CONFIRMATION_REQUESTED
-        and isinstance((request := event.payload.get("request")), dict)
-        and request.get("group_id") == group
-        and request.get("tool_call_id") == call
-        and all(request.get(key) == proposal.payload.get(key) for key in fields)
-        for event in events
+    request = next(
+        (
+            payload
+            for event in reversed(events)
+            if event.sequence < approval.sequence
+            and event.kind == EventKind.CONFIRMATION_REQUESTED
+            and isinstance((payload := event.payload.get("request")), dict)
+            and payload.get("group_id") == group
+            and payload.get("tool_call_id") == call
+        ),
+        None,
+    )
+    action_id = proposal.payload.get("action_id")
+    tool_name = proposal.payload.get("tool_name")
+    if (
+        request is None
+        or request.get("kind") != proposal.payload.get("kind")
+        or _proposal_identity(
+            request.get("action_id"), request.get("tool_name"), request.get("arguments")
+        )
+        != _proposal_identity(action_id, tool_name, proposal.payload.get("arguments"))
     ):
         return False
     return not any(
@@ -3152,8 +3193,9 @@ def _unresolved_dispatched_member(
         and (
             (
                 event.kind == EventKind.TOOL_EXECUTION_RECORDED
-                and event.payload.get("action_id") == proposal.payload.get("action_id")
-                and event.payload.get("tool_name") == proposal.payload.get("tool_name")
+                and event.sequence > dispatch.sequence
+                and event.payload.get("action_id") == action_id
+                and event.payload.get("tool_name") == tool_name
             )
             or (
                 event.kind == EventKind.ERROR_RECORDED

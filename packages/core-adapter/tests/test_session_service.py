@@ -484,9 +484,9 @@ def test_command_identifier_reuse_with_different_content_is_rejected(tmp_path: P
 
 
 @pytest.mark.parametrize("decision", [CommandKind.APPROVE, CommandKind.DENY])
-@pytest.mark.parametrize("publication", ["absent", "partial", "changed"])
+@pytest.mark.parametrize("publication", ["absent", "partial", "changed", "argument-type"])
 def test_decision_requires_complete_durable_proposal(
-    tmp_path: Path, decision: CommandKind, publication: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: CommandKind, publication: str
 ) -> None:
     actions = tuple(
         ProposedToolCall(
@@ -494,8 +494,9 @@ def test_decision_requires_complete_durable_proposal(
             action_id=f"action-{index}",
             tool_name="terminal",
             risk="medium",
-            summary="Write a synthetic result",
-            arguments={"command": f"printf synthetic-{index}"},
+            summary="Read a synthetic result",
+            arguments={"command": f"printf synthetic-{index}", "options": {"flag": True}},
+            review_class="read",
         )
         for index in range(2)
     )
@@ -526,14 +527,32 @@ def test_decision_requires_complete_durable_proposal(
         publish(actions[:1])
     elif publication == "changed":
         publish((actions[0], replace(actions[1], arguments={"command": "printf different"})))
+    elif publication == "argument-type":
+        publish(actions)
+        action = actions[1]
+        mismatched = replace(action, arguments={**action.arguments, "options": {"flag": 1}})
+        with monkeypatch.context() as review:
+            review.setattr(service, "_review_mode_locked", lambda **_kwargs: "review-changes")
+            backend.event_sink(
+                (
+                    BackendConfirmationRequestEvent(
+                        tool_call=mismatched, action_group_id=group.group_id
+                    ),
+                )
+            )
     command = _command(decision, target_type="action-set", target_id=group.group_id)
     try:
+        assert backend.resolutions == []
         early = service.handle(command)
         assert early.events[-1].kind == EventKind.ERROR_RECORDED
         assert not any(event.kind == EventKind.APPROVAL_RECORDED for event in early.events)
         assert backend.resolutions == []
 
         publish(actions)
+        if publication == "argument-type":
+            with monkeypatch.context() as review:
+                review.setattr(service, "_review_mode_locked", lambda **_kwargs: "review-changes")
+                assert service._automatic_review_locked(group) is not None
         assert service.handle(command).replayed
         assert backend.resolutions == []
         service.handle(command.model_copy(update={"command_id": "after-publication"}))
@@ -2273,9 +2292,11 @@ def test_group_dispatch_unknown_blocks_late_reports_after_the_receipt(
         tmp_path, backend=backend, session_id=approval.session_id
     )
     try:
+        # A result from before the confirmation request cannot settle the later dispatch.
+        backend.event_sink((BackendToolCallEvent(tool_call=action), result(action)))
+        assert service.replay_events()[-1].kind == EventKind.TOOL_EXECUTION_RECORDED
         backend.event_sink(
             (
-                BackendToolCallEvent(tool_call=action),
                 BackendConfirmationRequestEvent(tool_call=action, action_group_id=group_id),
                 BackendToolCallEvent(tool_call=peer),
                 BackendConfirmationRequestEvent(tool_call=peer, action_group_id=group_id),
@@ -2350,7 +2371,19 @@ def test_group_dispatch_unknown_blocks_late_reports_after_the_receipt(
         service.close()
 
 
-@pytest.mark.parametrize("mismatch", ["dispatch", "members", "command", "proposal", "group"])
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        "dispatch",
+        "members",
+        "command",
+        "proposal",
+        "argument-type",
+        "group",
+        "earlier-result",
+        "last-request",
+    ],
+)
 def test_group_unknown_requires_matching_evidence_at_its_journal_position(
     tmp_path: Path, mismatch: str
 ) -> None:
@@ -2361,6 +2394,7 @@ def test_group_unknown_requires_matching_evidence_at_its_journal_position(
         kind="terminal",
         risk="medium",
         summary="Run the synthetic command",
+        arguments={"options": {"flag": True}},
     )
     group_id = _action_group_id(call)
     dispatch: dict[str, JsonValue] = {
@@ -2373,17 +2407,35 @@ def test_group_unknown_requires_matching_evidence_at_its_journal_position(
     service = SessionService.local_default(tmp_path, backend=backend)
     try:
         backend.event_sink((BackendToolCallEvent(tool_call=call),))
-        backend.event_sink(
-            (
-                replace(request, tool_call=replace(call, action_id="unrelated-action"))
-                if mismatch == "proposal"
-                else request,
-            )
-        )
+        if mismatch == "last-request":
+            backend.event_sink((request,))
+        if mismatch in {"proposal", "last-request"}:
+            reported = replace(request, tool_call=replace(call, action_id="unrelated-action"))
+        elif mismatch == "argument-type":
+            reported = replace(request, tool_call=replace(call, arguments={"options": {"flag": 1}}))
+        else:
+            reported = request
+        backend.event_sink((reported,))
         service._record_event(
             EventKind.APPROVAL_RECORDED,
             {**dispatch, "decision": "approved", "dispatch_journaled": True},
         )
+        if mismatch == "earlier-result":
+            # The wrong action list does not start the approved dispatch.
+            service._record_event(
+                EventKind.ACTION_DISPATCH_STARTED,
+                {**dispatch, "tool_call_ids": ["unrelated-call", call.tool_call_id]},
+            )
+            service._record_event(
+                EventKind.TOOL_EXECUTION_RECORDED,
+                {
+                    "tool_call_id": call.tool_call_id,
+                    "action_id": call.action_id,
+                    "tool_name": call.tool_name,
+                    "exit_code": 0,
+                    "summary": "Earlier completion",
+                },
+            )
         if mismatch != "dispatch":
             service._record_event(EventKind.ACTION_DISPATCH_STARTED, dispatch)
         error: dict[str, JsonValue] = {
@@ -2396,7 +2448,7 @@ def test_group_unknown_requires_matching_evidence_at_its_journal_position(
             error["command_id"] = "different-command"
         elif mismatch == "group":
             error["group_id"] = "unrelated-group"
-        service._record_event(EventKind.ERROR_RECORDED, error)
+        diagnostic = service._record_event(EventKind.ERROR_RECORDED, error)
         if mismatch == "dispatch":
             # A later dispatch cannot prove the earlier reported uncertainty.
             service._record_event(EventKind.ACTION_DISPATCH_STARTED, dispatch)
@@ -2416,7 +2468,11 @@ def test_group_unknown_requires_matching_evidence_at_its_journal_position(
                 ),
             )
         )
-        assert service.replay_events()[-1].kind == EventKind.TOOL_EXECUTION_RECORDED
+        last = service.replay_events()[-1]
+        if mismatch == "earlier-result":
+            assert last == diagnostic
+        else:
+            assert last.kind == EventKind.TOOL_EXECUTION_RECORDED
         service.audit_log.verify()
     finally:
         service.close()
