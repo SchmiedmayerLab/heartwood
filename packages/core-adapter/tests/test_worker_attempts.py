@@ -678,10 +678,23 @@ _REFUSED = (EventKind.ERROR_RECORDED, {"command": "chat", "reason": "prompt is r
         ),
         (
             (
+                (
+                    EventKind.CONFIRMATION_REQUESTED,
+                    {"request": {"group_id": "group-1", "tool_call_id": "call-1"}},
+                ),
+                (
+                    EventKind.CONFIRMATION_RESOLVED,
+                    {"group_id": "group-1", "tool_call_id": "call-1", "decision": "denied"},
+                ),
+            ),
+            False,
+        ),
+        (
+            (
                 (EventKind.CONFIRMATION_REQUESTED, {"request": {"tool_call_id": "call-1"}}),
                 (EventKind.CONFIRMATION_RESOLVED, {"tool_call_id": "call-1"}),
             ),
-            False,
+            True,
         ),
     ],
 )
@@ -745,6 +758,7 @@ def test_settled_review_and_run_allow_a_replacement(
     event_sink(
         (
             BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING, source_event_id="running"),
+            BackendToolCallEvent(tool_call=call, source_event_id="proposal"),
             BackendConfirmationRequestEvent(
                 tool_call=call, action_group_id="group-settled", source_event_id="request"
             ),

@@ -1164,6 +1164,15 @@ def test_interrupted_orphan_has_unknown_effect_and_skipped_tool_keeps_its_outcom
             conversation._on_event(second)
             for event in ParallelToolExecutor._cancelled_error(first):
                 conversation._on_event(event)
+        inferred = backend.reconcile(session_id="session-1", known_source_event_ids=frozenset())
+        inferred_error = next(
+            event
+            for event in inferred
+            if isinstance(event, BackendErrorEvent)
+            and event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+        )
+        assert inferred_error.action_id == second.id
+        with conversation.state:
             conversation._emit_orphaned_action_errors()
         native = [e for e in conversation.state.active_branch() if isinstance(e, AgentErrorEvent)]
         assert [(e.action_id, e.recovery_reason) for e in native] == [
@@ -1177,12 +1186,16 @@ def test_interrupted_orphan_has_unknown_effect_and_skipped_tool_keeps_its_outcom
         )
         events = backend.reconcile(session_id="session-1", known_source_event_ids=frozenset())
         assert [
-            e.action_id
+            e
             for e in events
             if isinstance(e, BackendErrorEvent)
             and e.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
-            and e.action_id is not None
-        ] == [second.id]
+        ] == [inferred_error]
+        known = frozenset(e.source_event_id for e in inferred if e.source_event_id is not None)
+        assert not any(
+            isinstance(e, BackendErrorEvent)
+            for e in backend.reconcile(session_id="session-1", known_source_event_ids=known)
+        )
         assert [
             e.tool_execution.action_id for e in events if isinstance(e, BackendToolExecutionEvent)
         ] == [first.id]
@@ -1590,8 +1603,9 @@ def test_inactive_conversation_with_unmatched_actions_has_unknown_outcome(
     backend.close()
 
 
-def test_cancelled_unmatched_action_is_safe_only_at_an_intentional_pause(
+def test_pause_with_unmatched_action_refuses_resume_and_redispatch(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conversation = _ControlledConversation()
     conversation.state = _BranchState(conversation.id)
@@ -1608,32 +1622,60 @@ def test_cancelled_unmatched_action_is_safe_only_at_an_intentional_pause(
     )
     backend._run_cancelled.set()
 
+    def unexpected_run(**_kwargs: object) -> bool:
+        pytest.fail("An action with unknown outcome must not be redispatched")
+
+    monkeypatch.setattr(backend, "_start_run", unexpected_run)
     paused_events = backend.reconcile(
         session_id="session-1",
         known_source_event_ids=frozenset(),
     )
 
-    assert not any(
-        isinstance(event, BackendErrorEvent)
-        and event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+    assert any(
+        isinstance(event, BackendLifecycleEvent) and event.lifecycle == BackendLifecycle.ERROR
         for event in paused_events
     )
-    assert backend._interrupted_outcome_error(cast(BaseConversation, conversation)) is None
+    assert [event for event in paused_events if isinstance(event, BackendErrorEvent)] == [
+        BackendErrorEvent(
+            error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN,
+            action_id="paused-action",
+            source_event_id="openhands-state:paused-action:interrupted-action",
+        )
+    ]
+    refusal = (BackendErrorEvent(error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN),)
+    assert backend.resume(session_id="session-1") == refusal
+    assert backend.resume(session_id="session-1") == refusal
+    assert backend.submit_turn(session_id="session-1", prompt="Do not continue") == refusal
+    assert conversation.messages == []
+    backend.close()
 
-    conversation.state.execution_status = ConversationExecutionStatus.FINISHED
-    finished_events = backend.reconcile(
-        session_id="session-1",
-        known_source_event_ids=frozenset(),
-    )
-    blocked_turn = backend.submit_turn(session_id="session-1", prompt="Do not continue")
 
-    assert any(
-        isinstance(event, BackendErrorEvent)
-        and event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
-        for event in finished_events
+def test_interrupted_finish_keeps_generic_unknown_outcome(tmp_path: Path) -> None:
+    conversation = _ControlledConversation()
+    conversation.state = _BranchState(conversation.id)
+    conversation.state.execution_status = ConversationExecutionStatus.PAUSED
+    action, _ = _finish_event_pair()
+    conversation.state.events = (
+        action,
+        AgentErrorEvent(
+            action_id=action.id,
+            tool_name=action.tool_name,
+            tool_call_id=action.tool_call_id,
+            recovery_reason="interrupted",
+            error="Synthetic interruption",
+        ),
     )
-    assert isinstance(blocked_turn[0], BackendErrorEvent)
-    assert blocked_turn[0].error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+    backend = _backend(
+        tmp_path,
+        cast(ConversationFactory, lambda _event_callback, _token_callback: conversation),
+    )
+
+    events = backend.reconcile(session_id="session-1", known_source_event_ids=frozenset())
+
+    errors = [event for event in events if isinstance(event, BackendErrorEvent)]
+    assert len(errors) == 1
+    assert errors[0].error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+    assert errors[0].action_id is None
     backend.close()
 
 
@@ -2417,8 +2459,7 @@ def _copy_state_during_step(
 def test_a_stop_during_an_approved_step_never_runs_the_set_again(
     tmp_path: Path, approval_journaled: bool
 ) -> None:
-    # The SDK saves conversation state only when a step releases its lock, so a conversation
-    # reloaded after a stop during the step reports the approved set as pending again.
+    # On restart the SDK reports the in-flight action as interrupted.
     conversation_id = uuid.uuid4()
     live, stopped = tmp_path / "live", tmp_path / "stopped"
     workspace = tmp_path / "workspace"
@@ -2474,9 +2515,8 @@ def test_a_stop_during_an_approved_step_never_runs_the_set_again(
     )
     try:
         restored.reconcile()
-        restored_group = restored.backend.pending_action_group(session_id="session-1")
-        assert restored_group is not None
-        assert restored_group.group_id == group.group_id
+        restored.reconcile()
+        assert restored.backend.pending_action_group(session_id="session-1") is None
         refused = [
             restored.handle(
                 _session_command(
@@ -2501,6 +2541,9 @@ def test_a_stop_during_an_approved_step_never_runs_the_set_again(
         ]
         assert len(unknown) == 1
         assert unknown[0].payload["group_id"] == group.group_id
+        assert unknown[0].payload["command_id"] == approve.command_id
+        assert unknown[0].payload["tool_call_id"] == group.actions[0].tool_call_id
+        assert "tool_call_ids" not in unknown[0].payload
         assert [
             event.payload["decision"]
             for event in events
@@ -2907,10 +2950,20 @@ def test_active_run_can_be_steered_paused_and_resumed(tmp_path: Path) -> None:
 
     active_state = _BranchState(conversation.id)
     active_state.execution_status = ConversationExecutionStatus.RUNNING
-    active_state.events = (_terminal_action_event("active-action", "active-call", "printf safe"),)
+    action = _terminal_action_event("active-action", "active-call", "printf safe")
+    active_state.events = (action,)
     conversation.state = active_state
     assert backend.pending_action_group(session_id="session-1") is None
     assert backend.submit_turn(session_id="session-1", prompt="Steer") == ()
+    active_state.events = (
+        action,
+        ObservationEvent(
+            action_id=action.id,
+            tool_name=action.tool_name,
+            tool_call_id=action.tool_call_id,
+            observation=TerminalObservation(command="printf safe", exit_code=0),
+        ),
+    )
     paused_directly = backend.pause(session_id="session-1")
     assert conversation.stopped.wait(timeout=2)
     paused = (
@@ -4184,27 +4237,42 @@ def test_completed_specialist_workflow_replays_without_model_calls(
     )
     first._register_specialized_agents()
     if structured_reviews:
-        from heartwood.gateway import ProjectContext, SessionGateway
-
         (tmp_path / "workspace").mkdir(exist_ok=True)
         review_gateway = SessionGateway(project=ProjectContext(tmp_path / "workspace"), env={})
         (tmp_path / "workspace/analysis.py").write_text("def incomplete(\n")
         review_snapshot = review_gateway.prepare_research_review({"program": "analysis.py"})
-    first.submit_turn(session_id="session-1", prompt="Review cohort timing")
-    group = _wait_for_pending_group(first)
-    first.resolve_confirmation(
-        session_id="session-1",
-        action_group_id=group.group_id,
-        approved=True,
+
+    def run_review(
+        journal: SessionService, backend: OpenHandsSdkBackend, review_id: str, prompt: str
+    ) -> tuple[BackendEvent, ...]:
+        journal.handle(_session_command(review_id, CommandKind.CHAT, prompt=prompt))
+        group = _wait_for_pending_group(backend)
+        assert backend.wait_for_idle(10)
+        journal.handle(
+            _session_command(
+                f"approve-{review_id}",
+                CommandKind.APPROVE,
+                target_type="action-set",
+                target_id=group.group_id,
+            )
+        )
+        assert backend.wait_for_idle(10)
+        return _wait_for_lifecycle(backend, BackendLifecycle.FINISHED)
+
+    journal_root = tmp_path / "review-journal"
+    first_journal = SessionService.local_default(
+        journal_root, session_id="session-1", backend=first, env={}
     )
-    _wait_for_lifecycle(first, BackendLifecycle.FINISHED)
-    first_task_usage = {
-        key: value.model_dump(mode="json")
-        for key, value in first._get_conversation().conversation_stats.usage_to_metrics.items()
-        if key.startswith("task:")
-    }
-    assert len(first_task_usage) == 1
-    first.close()
+    try:
+        run_review(first_journal, first, "native-review", "Review cohort timing")
+        first_task_usage = {
+            key: value.model_dump(mode="json")
+            for key, value in first._get_conversation().conversation_stats.usage_to_metrics.items()
+            if key.startswith("task:")
+        }
+        assert len(first_task_usage) == 1
+    finally:
+        first_journal.close()
 
     restored_llm = TestLLM.from_messages(
         [
@@ -4236,6 +4304,10 @@ def test_completed_specialist_workflow_replays_without_model_calls(
         ),
     )
 
+    restored_journal = SessionService.local_default(
+        journal_root, session_id="session-1", backend=restored, env={}
+    )
+    restored_journal.reconcile()
     replayed = restored.reconcile(
         session_id="session-1",
         known_source_event_ids=frozenset(),
@@ -4252,29 +4324,20 @@ def test_completed_specialist_workflow_replays_without_model_calls(
     if structured_reviews:
         assert completed_review.review_proposals is not None
         assert completed_review.review_proposals.candidates[0].candidate_id == "syntax-1"
-        from heartwood.core_adapter import DeterministicAgentBackend, SessionService
         from heartwood.core_adapter.workflow_review import assess_workflow_review
         from heartwood.gateway._research_evaluation import ResearchStageEvaluator
         from heartwood.schemas.review import ResearchReviewRun
 
-        journal = SessionService.local_default(
-            tmp_path / "review-journal",
-            session_id="session-1",
-            backend=DeterministicAgentBackend(),
-            env={},
-        )
         try:
-            journal.reconcile()
             record = ResearchReviewRun(
                 review_id="native-review",
                 snapshot=review_snapshot,
                 reviewer_ids=("cohort-feature-reviewer",),
                 started_sequence=0,
             )
-            journal._translate_backend_events(replayed)
             assessed = assess_workflow_review(
                 record,
-                journal.replay_events(),
+                restored_journal.replay_events(),
                 ResearchStageEvaluator(review_gateway.workspace_inspector),
             )
             assert assessed.status == "assessed"
@@ -4282,7 +4345,6 @@ def test_completed_specialist_workflow_replays_without_model_calls(
             assert assessed.assessment.findings[0].verification == "verified"
             assert restored_llm.call_count == 0
         finally:
-            journal.close()
             review_gateway.stop()
     else:
         assert completed_review.review_proposals is None
@@ -4298,12 +4360,9 @@ def test_completed_specialist_workflow_replays_without_model_calls(
         and event.message == "The cohort review is complete."
         for event in replayed
     )
-    restored.submit_turn(session_id="session-1", prompt="Review the revised cohort")
-    second_group = _wait_for_pending_group(restored)
-    restored.resolve_confirmation(
-        session_id="session-1", action_group_id=second_group.group_id, approved=True
+    completed = run_review(
+        restored_journal, restored, "revised-review", "Review the revised cohort"
     )
-    completed = _wait_for_lifecycle(restored, BackendLifecycle.FINISHED)
     task_usage = {
         key: value.model_dump(mode="json")
         for key, value in restored._get_conversation().conversation_stats.usage_to_metrics.items()
@@ -4319,7 +4378,7 @@ def test_completed_specialist_workflow_replays_without_model_calls(
     }
     assert len(completed_tasks) == 2
     assert restored_llm.call_count == 2
-    restored.close()
+    restored_journal.close()
 
 
 @pytest.mark.parametrize("workers", [1, 2])
@@ -4678,8 +4737,25 @@ def test_parent_pause_interrupts_both_native_specialist_model_calls(
         events = backend.pause(session_id="session-1")
         assert both_stopped.wait(5)
         assert not backend._run_active()
+        state = cast(LocalConversation, backend._get_conversation()).state
+        assert state.execution_status == ConversationExecutionStatus.PAUSED
+        # The parent stopped before recording a result for its in-flight tasks.
+        interrupted = {
+            event.action_id
+            for event in state.active_branch()
+            if isinstance(event, AgentErrorEvent) and event.recovery_reason == "interrupted"
+        }
+        assert len(interrupted) >= 2
+        assert interrupted <= {action.action_id for action in group.actions}
+        assert {
+            event.action_id
+            for event in events
+            if isinstance(event, BackendErrorEvent)
+            and event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+            and event.action_id is not None
+        } == interrupted
         assert any(
-            isinstance(event, BackendLifecycleEvent) and event.lifecycle == BackendLifecycle.PAUSED
+            isinstance(event, BackendLifecycleEvent) and event.lifecycle == BackendLifecycle.ERROR
             for event in events
         )
         assert llm.call_count == 1
@@ -4704,7 +4780,17 @@ def test_parent_pause_interrupts_both_native_specialist_model_calls(
         ),
     )
     try:
-        restored.reconcile(session_id="session-1", known_source_event_ids=frozenset())
+        replayed = restored.reconcile(session_id="session-1", known_source_event_ids=frozenset())
+        assert {
+            event.action_id
+            for event in replayed
+            if isinstance(event, BackendErrorEvent)
+            and event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+            and event.action_id is not None
+        } == interrupted
+        assert restored.resume(session_id="session-1") == (
+            BackendErrorEvent(error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN),
+        )
         assert empty.call_count == 0
         assert started == stopped == 2
     finally:

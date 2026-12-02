@@ -86,6 +86,7 @@ from heartwood.gateway import ModelProfile, OpenHandsSdkBackend
 from heartwood.gateway._openhands_persistence import ContentMinimizedLocalFileStore
 from heartwood.gateway._openhands_sdk import _agent_context, _security_configuration
 from heartwood.gateway._remote_workspace import _admit_client_tools, _client_tool_contract
+from heartwood.gateway._session_projection import project_session
 from heartwood.gateway.platform_fakes import (
     DATA_AUDIENCE,
     JOBS_AUDIENCE,
@@ -939,14 +940,25 @@ def test_pausing_the_session_during_an_mcp_call_leaves_the_remote_call_running(
     # The pause waits for a run boundary that the blocked call does not reach.
     assert _codes(paused) == [BackendErrorCode.WORKER_STOPPED.value]
     assert outcomes == ["completed"]
-    (execution,) = _executions(events, "slow_lookup")
-    # The session records an interrupted, failed call although the service completed it.
-    assert execution["exit_code"] == 1
-    assert execution["result"] == (
-        "Tool call interrupted before completion. The conversation was paused."
-    )
-    assert _codes(events)[-1] == BackendErrorCode.ACTION_FAILED.value
-    assert events[-1].payload["status"] == "paused"
+    (proposal,) = [
+        event
+        for event in events
+        if event.kind == EventKind.TOOL_CALL_PROPOSED
+        and event.payload["tool_name"] == "slow_lookup"
+    ]
+    (unknown,) = [
+        event
+        for event in events
+        if event.kind == EventKind.ERROR_RECORDED
+        and event.payload["code"] == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+    ]
+    assert unknown.payload["tool_call_id"] == proposal.payload["tool_call_id"]
+    assert not _executions(events, "slow_lookup")
+    projection = project_session(events, session_id=proposal.session_id)
+    (action,) = [action for action in projection.actions if action.tool_name == "slow_lookup"]
+    assert action.state == "outcome-unknown"
+    assert projection.lifecycle.status == "error"
+    assert not projection.lifecycle.can_resume
 
 
 @pytest.mark.xfail(

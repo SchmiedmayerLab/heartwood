@@ -588,6 +588,7 @@ class OpenHandsSdkBackend:
         translated: list[BackendEvent] = []
         seen_source_event_ids = set(known_source_event_ids)
         settled: set[str] = set()
+        has_action_error = False
         for event in branch:
             outcome_id = outcomes.get(event.id)
             if outcome_id is not None:
@@ -606,12 +607,21 @@ class OpenHandsSdkBackend:
                 action_groups=action_groups,
                 failed_action=failed_action,
             ):
+                # An interruption already journaled on a prior read still explains this state.
+                if (
+                    isinstance(backend_event, BackendErrorEvent)
+                    and backend_event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+                    and backend_event.action_id is not None
+                ):
+                    has_action_error = True
                 if backend_event.source_event_id in seen_source_event_ids:
                     continue
                 translated.append(backend_event)
                 if backend_event.source_event_id is not None:
                     seen_source_event_ids.add(backend_event.source_event_id)
-        for state_event in self._state_events(conversation, state=state):
+        for state_event in self._state_events(
+            conversation, state=state, has_action_error=has_action_error
+        ):
             if state_event.source_event_id in seen_source_event_ids:
                 continue
             translated.append(state_event)
@@ -799,25 +809,23 @@ class OpenHandsSdkBackend:
 
     def resume(self, *, session_id: str) -> tuple[BackendEvent, ...]:
         """Resume OpenHands in the background."""
-        try:
-            conversation = self._get_conversation()
-        except Exception as error:
-            return (_backend_error(error),)
-        if (outcome_error := self._interrupted_outcome_error(conversation)) is not None:
-            return (
-                BackendErrorEvent(
-                    error_code=outcome_error,
-                ),
-            )
         if self._run_active():
             return (
                 BackendErrorEvent(
                     error_code=BackendErrorCode.INVALID_STATE,
                 ),
             )
-        if _execution_status(conversation) not in {
-            BackendLifecycle.PAUSED.value,
-            BackendLifecycle.IDLE.value,
+        try:
+            conversation = self._get_conversation()
+            state = self._read(conversation)
+        except Exception as error:
+            return (_backend_error(error),)
+        outcome_error = self._interrupted_outcome_error(conversation, state=state)
+        if outcome_error is not None:
+            return (BackendErrorEvent(error_code=outcome_error),)
+        if state.execution_status not in {
+            ConversationExecutionStatus.PAUSED,
+            ConversationExecutionStatus.IDLE,
         }:
             return (
                 BackendErrorEvent(
@@ -1673,15 +1681,11 @@ class OpenHandsSdkBackend:
             for event in state.branch
         ):
             return BackendErrorCode.ACTION_OUTCOME_UNKNOWN
-        with self._run_lock:
-            run_cancelled = self._run_cancelled.is_set()
-        intentional_pause = (
-            run_cancelled and state.execution_status == ConversationExecutionStatus.PAUSED
-        )
+        # OpenHands dispatches unmatched actions before its next model call.
+        # A pause alone supplies no durable outcome for those actions.
         if (
             unmatched_actions
             and state.execution_status != ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
-            and not intentional_pause
         ):
             return BackendErrorCode.ACTION_OUTCOME_UNKNOWN
         if state.execution_status == ConversationExecutionStatus.RUNNING:
@@ -1905,13 +1909,9 @@ class OpenHandsSdkBackend:
             )
         if isinstance(event, AgentErrorEvent):
             if event.recovery_reason in {"server_restart", "interrupted"}:
-                return (
-                    BackendErrorEvent(
-                        error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN,
-                        action_id=event.action_id if failed_action is None else failed_action.id,
-                        source_event_id=f"{source}:error",
-                    ),
-                )
+                if failed_action is None:
+                    return ()
+                return (_interrupted_action_error(failed_action.id),)
             error = BackendErrorEvent(
                 error_code=_classified_error_code(
                     event.classification,
@@ -1961,6 +1961,7 @@ class OpenHandsSdkBackend:
         conversation: BaseConversation | None = None,
         *,
         state: _ConversationRead | None = None,
+        has_action_error: bool = False,
     ) -> tuple[BackendEvent, ...]:
         if conversation is None:
             conversation = self._get_conversation()
@@ -1972,7 +1973,6 @@ class OpenHandsSdkBackend:
         branch = state.branch
         anchor = branch[-1].id if branch else str(conversation.id)
         unmatched_actions = ConversationState.get_unmatched_actions(branch)
-        unmatched_group = self._unmatched_action_group(branch)
         lifecycle = _backend_lifecycle(state.execution_status)
         has_typed_conversation_error = any(
             isinstance(event, ConversationErrorEvent) for event in branch
@@ -2003,7 +2003,18 @@ class OpenHandsSdkBackend:
                 source_event_id=(f"openhands-state:{anchor}:{lifecycle.value}:lifecycle"),
             )
         ]
-        if outcome_error is not None:
+        if (
+            outcome_error == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+            and state.execution_status != ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        ):
+            for action in unmatched_actions:
+                if action.tool_name == _OPENHANDS_FINISH_TOOL_NAME:
+                    continue
+                events.append(_interrupted_action_error(action.id))
+                has_action_error = True
+        if outcome_error is not None and not (
+            outcome_error == BackendErrorCode.ACTION_OUTCOME_UNKNOWN and has_action_error
+        ):
             events.append(
                 BackendErrorEvent(
                     error_code=outcome_error,
@@ -2030,6 +2041,9 @@ class OpenHandsSdkBackend:
             state.execution_status == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
             and not execution_active
         ):
+            unmatched_group = pending_action_group(
+                tuple(self._proposed_tool_call(action) for action in unmatched_actions)
+            )
             if unmatched_group is None:  # pragma: no cover - SDK state contract
                 raise OpenHandsSdkError(
                     "OpenHands is waiting for confirmation without unmatched actions"
@@ -2218,8 +2232,12 @@ def _conversation_state(conversation: BaseConversation) -> ConversationState:
     return cast(ConversationState, conversation.state)
 
 
-def _execution_status(conversation: BaseConversation) -> str:
-    return conversation.state.execution_status.value
+def _interrupted_action_error(action_id: str) -> BackendErrorEvent:
+    return BackendErrorEvent(
+        error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN,
+        action_id=action_id,
+        source_event_id=f"openhands-state:{action_id}:interrupted-action",
+    )
 
 
 def _analyzed_risk(
