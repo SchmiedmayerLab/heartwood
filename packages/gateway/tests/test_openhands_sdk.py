@@ -2182,6 +2182,31 @@ def test_restart_reconciliation_does_not_repeat_the_model_call(tmp_path: Path) -
     restored.close()
 
 
+def test_legacy_action_binding_reports_one_incompatibility_without_opening_a_worker(
+    tmp_path: Path,
+) -> None:
+    def unexpected_conversation(
+        _event_callback: object, _token_callback: object
+    ) -> BaseConversation:
+        pytest.fail("Legacy approval identity must be refused before opening the worker")
+
+    backend = _backend(tmp_path, unexpected_conversation)
+    try:
+        known = frozenset({"openhands:legacy-action:proposal"})
+        (diagnostic,) = backend.reconcile(session_id="session-1", known_source_event_ids=known)
+        assert isinstance(diagnostic, BackendErrorEvent)
+        assert diagnostic.error_code == BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE
+        assert diagnostic.source_event_id is not None
+        assert (
+            backend.reconcile(
+                session_id="session-1", known_source_event_ids=known | {diagnostic.source_event_id}
+            )
+            == ()
+        )
+    finally:
+        backend.close()
+
+
 def test_corrupted_openhands_event_store_fails_closed_without_model_work(
     tmp_path: Path,
 ) -> None:
@@ -4081,6 +4106,8 @@ def test_pause_acknowledges_stable_state_while_progress_publication_waits(
         )
         assert conversation.stopped.is_set()
         assert any(event.kind == EventKind.SESSION_PAUSED for event in paused.events)
+        late_progress = (BackendAgentMessageEvent(message="Late", source_event_id="late"),)
+        assert backend._publish_progress(late_progress) == ()
         journal = service.replay_events()
         assert not any(event.kind == EventKind.ERROR_RECORDED for event in journal)
         assert [

@@ -267,6 +267,14 @@ def test_old_callbacks_cannot_reacquire_authority(
     tokens: list[str] = []
     service._token_sink = tokens.append
     lease = _activate(service)
+    unbound, _ = backend.bindings[0]
+    assert isinstance(unbound, BackendEventPublisher)
+    before = service.replay_events()
+    assert not unbound.try_publish_progress(
+        (BackendAgentMessageEvent(message="Unbound", source_event_id="unbound"),)
+    )
+    assert service.replay_events() == before
+
     event_sink, token_sink = backend.bindings[-1]
     event_sink((BackendAgentMessageEvent(message="accepted", source_event_id="before"),))
     token_sink("accepted")
@@ -283,8 +291,11 @@ def test_old_callbacks_cannot_reacquire_authority(
         service.fence_worker_attempt(attempt_id=lease.intent.attempt_id)
     count = len(service.replay_events())
     # Includes callbacks captured before the worker was bound.
-    for events, token in backend.bindings:
-        events((BackendAgentMessageEvent(message="stale", source_event_id=str(uuid4())),))
+    for publisher, token in backend.bindings:
+        assert isinstance(publisher, BackendEventPublisher)
+        stale = (BackendAgentMessageEvent(message="stale", source_event_id=str(uuid4())),)
+        publisher(stale)
+        assert not publisher.try_publish_progress(stale)
         token("stale")
     assert len(service.replay_events()) == count
     assert tokens == ["accepted"]
