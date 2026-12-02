@@ -12,6 +12,10 @@ from typing import Any, override
 
 from openhands.sdk import Agent
 from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
+from openhands.sdk.context.view.observation_disposition import (
+    ActionOutcomeIntegrityError,
+    bind_action_outcomes,
+)
 from openhands.sdk.conversation.cancellation import CancellationToken
 from openhands.sdk.conversation.resource_lock_manager import ResourceLockManager
 from openhands.sdk.event import ActionEvent, Event
@@ -55,6 +59,9 @@ class _ReviewBatchExecutor(ParallelToolExecutor):
     ) -> ParallelToolExecutor | None:
         if len(actions) < 2 or (cancel_token is not None and cancel_token.is_cancelled):
             return None
+        bind_action_outcomes(actions, strict=True)
+        if len({action.id for action in actions}) != len(actions):
+            raise ActionOutcomeIntegrityError("Action batch repeats a durable action ID")
         if not tools or any(
             not isinstance(action.action, TaskAction)
             or action.tool_name not in tools
@@ -73,11 +80,7 @@ class _ReviewBatchExecutor(ParallelToolExecutor):
             for action in actions
             if isinstance(action.action, TaskAction)
         ]
-        if (
-            len(roles) != len(plan.scope.reviewer_ids)
-            or set(roles) != set(plan.scope.reviewer_ids)
-            or len({action.id for action in actions}) != len(actions)
-        ):
+        if len(roles) != len(plan.scope.reviewer_ids) or set(roles) != set(plan.scope.reviewer_ids):
             raise ValueError("Approved Task batch differs from the authorized advisory review")
         return ParallelToolExecutor(max_workers=plan.scope.workers, lock_manager=self._review_locks)
 
