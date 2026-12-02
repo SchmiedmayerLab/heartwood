@@ -1427,12 +1427,13 @@ def test_first_audit_export_settles_an_interrupted_approval_on_a_fenced_worker(
                 CommandKind.APPROVE, "approve", target_type="action-set", target_id=group.group_id
             )
         )
-    assert service._worker_lease is not None
+    lease = service._worker_lease
+    assert lease is not None
     if reopen:
-        service.fence_worker_attempt(attempt_id=service._worker_lease.intent.attempt_id)
+        service.fence_worker_attempt(attempt_id=lease.intent.attempt_id)
         service = _restart(service, tmp_path, backend, mode="review-all")
     else:
-        service._worker_lease.fence()
+        lease.fence()
 
     service.handle(_command(CommandKind.AUDIT_EXPORT, "audit"))
 

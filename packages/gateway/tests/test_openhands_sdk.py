@@ -13,7 +13,7 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
@@ -3310,8 +3310,11 @@ def test_message_during_provider_call_continues_only_if_native_run_leaves_it_idl
     conversation.max_iteration_per_run = iteration_limit
     in_provider, release, native_done = Event(), Event(), Event()
     complete = TestLLM.completion
-    send = LocalConversation.send_message
-    run = LocalConversation.arun
+    send = cast(
+        Callable[[LocalConversation, str | Message, str | None], None],
+        LocalConversation.send_message,
+    )
+    run = cast(Callable[[LocalConversation], Awaitable[None]], LocalConversation.arun)
     saw_follow_up: list[bool] = []
     stops: list[ConversationExecutionStatus] = []
 
@@ -3416,7 +3419,8 @@ def test_final_read_failure_blocks_submission_before_native_append(
         assert failed
         release.set()
         assert backend.wait_for_idle(5)
-        history = backend._get_conversation().state.active_branch()
+        conversation = cast(LocalConversation, backend._get_conversation())
+        history = conversation.state.active_branch()
         assert sum(isinstance(e, MessageEvent) and e.source == "user" for e in history) == 1
         assert llm.call_count == 1
         assert [e.error_code for e in published if isinstance(e, BackendErrorEvent)] == [
@@ -3435,7 +3439,7 @@ def test_deferred_start_survives_session_deduplication_of_running_snapshot(
     service = _restartable_sdk_service(tmp_path, tmp_path / "state", llm, uuid.uuid4())
     backend = cast(OpenHandsSdkBackend, service.backend)
     conversation = cast(LocalConversation, backend._get_conversation())
-    native_run = LocalConversation.arun
+    native_run = cast(Callable[[LocalConversation], Awaitable[None]], LocalConversation.arun)
     sink = backend._event_sink
     native_done, prior_snapshot, next_snapshot = Event(), Event(), Event()
     runs = 0
@@ -3495,7 +3499,7 @@ def test_live_run_consumes_steering_without_a_second_run(
     llm = TestLLM.from_messages([_assistant_message("Both messages received.")])
     backend = _backend(tmp_path, _conversation_factory(tmp_path, llm, tools=[]))
     started, release = Event(), Event()
-    arun = LocalConversation.arun
+    arun = cast(Callable[[LocalConversation], Awaitable[None]], LocalConversation.arun)
     runs = 0
 
     async def run(conversation: LocalConversation) -> None:
