@@ -2195,15 +2195,11 @@ class SessionService:
                         and event.action_id
                         and not event.approval_preflight_refused
                     ):
+                        ledger = ledger or self._proposal_ledger()
+                        if ledger.call_by_action.get(event.action_id) in ledger.interrupted:
+                            continue
                         journal = self.replay_events()
                         approval = _interrupted_action_approval(journal, event.action_id)
-                        if approval and any(
-                            prior.kind == EventKind.ERROR_RECORDED
-                            and prior.payload.get("code") == event.error_code
-                            and approval.items() <= prior.payload.items()
-                            for prior in journal
-                        ):
-                            continue
                     translated.append(
                         self._record_event(
                             EventKind.ERROR_RECORDED,
@@ -2294,8 +2290,14 @@ class SessionService:
     def _proposal_ledger(self) -> _ProposalLedger:
         """Return recorded proposals and the action identities closed to later reports."""
         ledger = _ProposalLedger()
-        for event in self.replay_events():
+        events = self.replay_events()
+        for index, event in enumerate(events):
             payload = event.payload
+            if (
+                event.kind == EventKind.ERROR_RECORDED
+                and payload.get("code") == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+            ):
+                ledger.interrupted.update(_interrupted_approval_calls(events[:index], payload))
             if event.kind == EventKind.CONFIRMATION_REQUESTED:
                 request = payload.get("request")
                 if (
@@ -2318,18 +2320,11 @@ class SessionService:
                         payload.get("action_id"), payload.get("tool_name"), payload.get("arguments")
                     ),
                 )
-            elif event.kind == EventKind.ERROR_RECORDED:
-                code = payload.get("code")
-                if code == BackendErrorCode.AGENT_OUTCOME_UNKNOWN:
-                    ledger.refused.add(identity)
-                elif (
-                    code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
-                    and isinstance(payload.get("group_id"), str)
-                    and isinstance(payload.get("command_id"), str)
-                    and payload.get("approval_preflight_refused") is not True
-                ):
-                    # Only errors bound to a dispatched action close that member on replay.
-                    ledger.interrupted.add(identity)
+            elif (
+                event.kind == EventKind.ERROR_RECORDED
+                and payload.get("code") == BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+            ):
+                ledger.refused.add(identity)
         return ledger
 
     def _untrusted_action_update(
@@ -3051,22 +3046,12 @@ def _interrupted_action_approval(
         and request.get("action_id") == action_id
         and isinstance((group := request.get("group_id")), str)
     }
-    if len(groups) != 1 or any(
-        event.payload.get("tool_call_id") == call
-        and (
-            event.kind == EventKind.TOOL_EXECUTION_RECORDED
-            or (
-                event.kind == EventKind.ERROR_RECORDED
-                and event.payload.get("code") == BackendErrorCode.AGENT_OUTCOME_UNKNOWN
-            )
-        )
-        for event in events
-    ):
+    if len(groups) != 1:
         return {}
     (group,) = groups
     refused = refused_commands(events, group)
-    approvals = [
-        event.payload
+    commands = [
+        command
         for event in events
         if event.kind == EventKind.APPROVAL_RECORDED
         and event.payload.get("group_id") == group
@@ -3074,21 +3059,109 @@ def _interrupted_action_approval(
         and isinstance((command := event.payload.get("command_id")), str)
         and command not in refused
     ]
-    if len(approvals) != 1:
+    if len(commands) != 1:
         return {}
-    (approval,) = approvals
-    command = approval.get("command_id")
-    members = approval.get("tool_call_ids")
+    (command,) = commands
+    binding: dict[str, JsonValue] = {
+        "tool_call_id": call,
+        "group_id": group,
+        "command_id": command,
+    }
+    return binding if _interrupted_approval_calls(events, binding) else {}
+
+
+def _latest_group_approval(events: Sequence[SessionEvent], group_id: str) -> SessionEvent | None:
+    return next(
+        (
+            event
+            for event in reversed(events)
+            if event.kind == EventKind.APPROVAL_RECORDED
+            and event.payload.get("group_id") == group_id
+        ),
+        None,
+    )
+
+
+def _interrupted_approval_calls(
+    events: Sequence[SessionEvent], error: Mapping[str, JsonValue]
+) -> set[str]:
+    """Find the dispatched members still without a result at the error boundary."""
+    group = error.get("group_id")
+    command = error.get("command_id")
     if (
-        approval.get("dispatch_journaled") is not True
+        not isinstance(group, str)
+        or not group
         or not isinstance(command, str)
-        or not isinstance(members, list)
-        or members.count(call) != 1
+        or not command
+        or error.get("approval_preflight_refused") is True
     ):
-        return {}
-    if not approval_authorizes_action(events, group, call, expected_command_id=command):
-        return {}
-    return {"tool_call_id": call, "group_id": group, "command_id": command}
+        return set()
+    approval = _latest_group_approval(events, group)
+    if approval is None or approval.payload.get("dispatch_journaled") is not True:
+        return set()
+    members = approval.payload.get("tool_call_ids")
+    if (
+        not isinstance(members, list)
+        or not members
+        or any(not isinstance(member, str) or not member for member in members)
+    ):
+        return set()
+    calls = cast(list[str], members)
+    if len(set(calls)) != len(calls):
+        return set()
+    if "tool_call_id" in error:
+        call = error["tool_call_id"]
+        if not isinstance(call, str) or call not in calls or "tool_call_ids" in error:
+            return set()
+        calls = [call]
+    elif error.get("tool_call_ids") != calls:
+        return set()
+    if not approval_authorizes_action(events, group, calls[0], expected_command_id=command):
+        return set()
+    return {call for call in calls if _unresolved_dispatched_member(events, approval, group, call)}
+
+
+def _unresolved_dispatched_member(
+    events: Sequence[SessionEvent], approval: SessionEvent, group: str, call: str
+) -> bool:
+    proposal = next(
+        (
+            event
+            for event in events
+            if event.sequence < approval.sequence
+            and event.kind == EventKind.TOOL_CALL_PROPOSED
+            and event.payload.get("tool_call_id") == call
+        ),
+        None,
+    )
+    if proposal is None:
+        return False
+    fields = ("action_id", "tool_name", "kind", "arguments")
+    if not any(
+        event.sequence < approval.sequence
+        and event.kind == EventKind.CONFIRMATION_REQUESTED
+        and isinstance((request := event.payload.get("request")), dict)
+        and request.get("group_id") == group
+        and request.get("tool_call_id") == call
+        and all(request.get(key) == proposal.payload.get(key) for key in fields)
+        for event in events
+    ):
+        return False
+    return not any(
+        event.payload.get("tool_call_id") == call
+        and (
+            (
+                event.kind == EventKind.TOOL_EXECUTION_RECORDED
+                and event.payload.get("action_id") == proposal.payload.get("action_id")
+                and event.payload.get("tool_name") == proposal.payload.get("tool_name")
+            )
+            or (
+                event.kind == EventKind.ERROR_RECORDED
+                and event.payload.get("code") == BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+            )
+        )
+        for event in events
+    )
 
 
 def _approval_intent(
