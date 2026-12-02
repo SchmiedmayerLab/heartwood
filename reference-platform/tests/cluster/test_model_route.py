@@ -68,8 +68,12 @@ class Proxy:
         assert isinstance(key, str)
         return key
 
-    def chat(self, key: str, model: str = SYNTHETIC) -> tuple[int, Any]:
+    def chat(
+        self, key: str, model: str = SYNTHETIC, *, max_tokens: int | None = None
+    ) -> tuple[int, Any]:
         body = {"model": model, "messages": [{"role": "user", "content": "Say hello."}]}
+        if max_tokens is not None:
+            body["max_tokens"] = max_tokens
         return self.call(key, "POST", "/v1/chat/completions", body)
 
 

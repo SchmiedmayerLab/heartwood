@@ -1060,6 +1060,7 @@ def test_the_local_model_serves_tls_with_a_key_file_and_no_web_interface() -> No
         ("--ssl-cert-file", "/etc/llama-server/tls/tls.crt"),
         ("--api-key-file", "/etc/llama-server/key/api-key"),
         ("--alias", "local-model"),
+        ("--ctx-size", "33792"),
     ):
         assert arguments[arguments.index(flag) + 1] == value
     assert "--no-webui" in arguments
@@ -1070,7 +1071,7 @@ def test_the_local_model_serves_tls_with_a_key_file_and_no_web_interface() -> No
     environment = {item["name"]: item["value"] for item in model["env"]}
     assert environment["MODEL_URL"].startswith("https://huggingface.co/ggml-org/")
     assert environment["MODEL_SHA256"] == (
-        "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d"
+        "7566ae7219c93ea2ecc692a931ee122d30c55261d0e2c3347acb8b939d2e9abd"
     )
     assert "sha256sum --check" in model["command"][-1]
     (rule,) = _named(objects, "NetworkPolicy", "llama-server")["spec"]["ingress"]

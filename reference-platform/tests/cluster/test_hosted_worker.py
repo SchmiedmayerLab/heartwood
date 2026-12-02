@@ -13,8 +13,8 @@ call through the model route. The next turn exceeds the key's budget and ends wi
 diagnostic, and deleting the server settles what the session incurred. In project demo,
 an operator rotates the session's key: the attached worker fails, and the worker of the
 next start uses the new key. The second researcher cannot start a server of project
-small. Project other exercises a partial model answer and a worker whose model access
-is withdrawn between worker launches.
+small. Project other exercises a partial model answer, model access withdrawn between
+worker launches, and a local runtime outage.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ from identity import (
     secret,
 )
 from kube import Cluster
+from test_local_model import LOCAL, _scale
 
 _ROUTE = "platform-route"
 _MODEL = "synthetic-coder"
@@ -517,8 +518,14 @@ def _require_model_denial(server: Server, events: list[dict[str, Any]]) -> None:
         raise AssertionError("Missing model-access denial from the diagnostic's native event")
 
 
+def _interruption_marker(nonce: str) -> str:
+    return "interrupt-" + hashlib.sha256(nonce.encode("ascii")).hexdigest()
+
+
 def _require_interruption(log: str, nonce: str) -> None:
-    marker = "interrupt-" + hashlib.sha256(nonce.encode("ascii")).hexdigest()
+    marker = _interruption_marker(nonce)
+    if not any(line.endswith(f"Received synthetic probe {marker}") for line in log.splitlines()):
+        raise AssertionError("Missing synthetic backend request observation")
     if not any(line.endswith(f"_InterruptedAnswerError: {marker}") for line in log.splitlines()):
         raise AssertionError("Missing backend interruption for the submitted request")
 
@@ -545,6 +552,57 @@ def _successful_control(server: Server, prompt: str) -> None:
             if "synthetic model route completed" in json.dumps(event["payload"])
         ]
     )
+
+
+def _local_runtime_logs(cluster: Cluster) -> str:
+    result = cluster.kubectl("logs", f"--namespace={PLATFORM}", "deployment/llama-server")
+    assert result.returncode == 0, "Could not read the local runtime observation"
+    return result.stdout
+
+
+def test_a_stopped_local_runtime_fails_the_hosted_worker_without_fallback(other: Server) -> None:
+    cluster = other.browser.cluster
+    catalog = other.connect(_ROUTE, LOCAL)
+    (local,) = [item for item in catalog["models"] if item["model_id"] == LOCAL]
+    assert local["availability"] == "available"
+    runtime = _local_runtime_logs(cluster)
+    slot_context = re.search(r"\bn_ctx_slot = (\d+)", runtime)
+    assert slot_context is not None, "Local runtime did not report its slot context"
+    assert int(slot_context[1]) >= local["context_window"]
+
+    other.command("chat", {"prompt": "Say hello."})
+    other.wait(lambda events: events_of(events, "agent_message.emitted") or error_codes(events))
+    healthy = _settled_events(other)
+    assert not error_codes(healthy), "Local inference must work before the outage"
+    before = events_of(healthy, "agent_message.emitted")
+    assert before, "The worker did not receive a local completion"
+    completed_inference = "total time ="
+    assert _local_runtime_logs(cluster).count(completed_inference) > runtime.count(
+        completed_inference
+    ), "The healthy turn did not complete at the local runtime"
+
+    nonce = uuid4().hex
+    try:
+        _scale(cluster, 0)
+        other.command("chat", {"prompt": f"Test local inference. synthetic:interrupt:{nonce}"})
+        events = _settled_failure(other)
+        assert set(error_codes(events)) == {"HW-AGENT-012"}
+        assert events_of(events, "agent_message.emitted") == before
+        assert any(
+            re.fullmatch(
+                r"openhands:[a-fA-F0-9-]+:error", event["payload"].get("source_event_id", "")
+            )
+            for event in events_of(events, "error.recorded")
+        ), "Provider diagnostic must come from a native worker event"
+        # The same hosted session can use its authorized alternative during the outage.
+        other.connect(_ROUTE, _MODEL)
+        _successful_control(other, "Record the synthetic value during the local runtime outage.")
+        result = cluster.kubectl("logs", f"--namespace={PLATFORM}", "deployment/synthetic-model")
+        assert result.returncode == 0, "Could not read the alternative model observation"
+        if f"Received synthetic probe {_interruption_marker(nonce)}" in result.stdout:
+            raise AssertionError("The local turn reached the alternative model")
+    finally:
+        _scale(cluster, 1)
 
 
 def test_a_revoked_model_is_refused_in_the_next_hosted_worker(

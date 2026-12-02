@@ -14,10 +14,12 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from heartwood_platform.synthetic_model import _interruption
+from heartwood_platform.common.serving import TlsSettings
+from heartwood_platform.synthetic_model import Settings, _interruption, create_app
 from hub import Browser, Server
 from kube import Cluster
 from model_denial import model_denied
+from starlette.testclient import TestClient
 from test_hosted_worker import (
     _CaseServer,
     _owned_server,
@@ -85,12 +87,35 @@ def test_interruption_requires_the_receipt_for_the_submitted_request() -> None:
     assert receipt
     assert "private" not in receipt
     assert nonce not in receipt
-    log = f"unrelated private fixture log\n_InterruptedAnswerError: {receipt}"
+    log = f"Received synthetic probe {receipt}\n_InterruptedAnswerError: {receipt}"
     _require_interruption(log, nonce)
-    with pytest.raises(
-        AssertionError, match=r"^Missing backend interruption for the submitted request$"
-    ):
+    with pytest.raises(AssertionError, match=r"^Missing synthetic backend request observation$"):
         _require_interruption(log, "2" * 32)
+
+
+def test_synthetic_probe_observes_a_request_even_when_its_model_is_refused(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    key_file = tmp_path / "api-key"
+    key_file.write_text("synthetic-key")
+    app = create_app(
+        Settings(
+            models=("synthetic-coder",),
+            api_key_file=key_file,
+            tls=TlsSettings(certificate_file=tmp_path / "cert", key_file=tmp_path / "key"),
+        )
+    )
+    nonce = "3" * 32
+    messages = [{"role": "user", "content": f"synthetic:interrupt:{nonce}"}]
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer synthetic-key"},
+            json={"model": "local-model", "messages": messages},
+        )
+    assert response.status_code == 404
+    assert f"Received synthetic probe {_interruption(messages)}" in caplog.text
+    assert nonce not in caplog.text
 
 
 def test_existing_named_server_is_preserved() -> None:

@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 import sys
 from collections.abc import AsyncIterator
@@ -51,6 +52,7 @@ INTERRUPT = "synthetic:interrupt"
 SCRIPT = "synthetic:script"
 USAGE = {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500}
 _MAX_BODY = 4 * 1024 * 1024
+_LOGGER = logging.getLogger(__name__)
 
 
 class Settings(BaseModel):
@@ -227,12 +229,15 @@ def create_app(settings: Settings) -> Starlette:
             body = json.loads(raw)
         except ValueError:
             body = None
+        messages = body.get("messages") if isinstance(body, dict) else None
+        interrupted = _interruption(messages) if isinstance(messages, list) else None
+        if interrupted:
+            _LOGGER.warning("Received synthetic probe %s", interrupted)
         if not isinstance(body, dict) or body.get("model") not in settings.models:
             return JSONResponse({"error": {"message": "unknown model"}}, status_code=404)
         message = answer(body)
         common = {"id": "synthetic", "created": 0, "model": body["model"]}
         reason = "tool_calls" if message.get("tool_calls") else "stop"
-        interrupted = _interruption(body["messages"])
         if not body.get("stream"):
             document = json.dumps(
                 {
