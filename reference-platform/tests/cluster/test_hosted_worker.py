@@ -79,7 +79,7 @@ def test_the_gateway_discovers_the_route_models_with_its_discovery_key(small: Se
     assert _MODEL in models
     declared = models[_MODEL]
     assert declared["availability"] == "available"
-    assert (declared["context_window"], declared["supports_tools"]) == (17408, True)
+    assert (declared["context_window"], declared["supports_tools"]) == (32_768 + 1_024, True)
     status, settings = small.api("GET", "/settings/models")
     assert status == 200, settings
     assert settings["active_profile"] == _ROUTE
