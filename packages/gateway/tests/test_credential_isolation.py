@@ -233,8 +233,17 @@ def test_secret_backed_model_requires_complete_review_across_interfaces(
 
 
 def test_reduced_review_follows_the_active_credential_boundary(tmp_path: Path) -> None:
-    project = _configured_project(tmp_path, profile=_local_profile())
-    gateway = SessionGateway(project=project, env={"OPENAI_API_KEY": _SECRET})
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    project = _configured_project(project_root, profile=_local_profile())
+    gateway = SessionGateway(
+        project=project,
+        env={
+            "OPENAI_API_KEY": _SECRET,
+            "HEARTWOOD_LOCAL_RUNTIME_SOCKET": str(tmp_path / "model.sock"),
+            "HEARTWOOD_LOCAL_MODEL_CONTEXT": "32768",
+        },
+    )
     try:
         assert gateway.select_action_review_mode("review-changes")["review_mode"] == (
             "review-changes"

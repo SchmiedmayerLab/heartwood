@@ -1229,6 +1229,7 @@ def test_isolated_smoke_uses_real_openhands_sdk_without_weights() -> None:
     smoke = _read("images/generic/scripts/offline_stack_smoke.sh")
     capable = _read("images/generic/scripts/capable_model_e2e.sh")
     coding_agent = _read("images/generic/scripts/coding_agent_e2e.sh")
+    coding_agent_verifier = _read("images/generic/scripts/verify_coding_agent_e2e.py")
     model_stub = _read("images/generic/scripts/local_model_stub.py")
     reference_smoke = _read("packages/webui/scripts/smoke-reference-analysis.cjs")
 
@@ -1256,7 +1257,8 @@ def test_isolated_smoke_uses_real_openhands_sdk_without_weights() -> None:
     assert 'audit_path="${project}/heartwood-audit-export.jsonl"' in coding_agent
     assert 'audit_path="${state_root}/' not in coding_agent
     assert "Checking direct model inference" in coding_agent
-    assert '"max_tokens": 256' in coding_agent
+    assert "from verify_coding_agent_e2e import probe_runtime_inference" in coding_agent
+    assert '"max_tokens": 256' in coding_agent_verifier
     assert "PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring" in coding_agent
     assert "verify_coding_agent_e2e.py" in coding_agent
     assert "/tmp/heartwood-model-transfer:/transfer:ro" in capable_workflow

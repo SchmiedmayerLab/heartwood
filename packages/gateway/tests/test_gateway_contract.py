@@ -11,11 +11,14 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import os
 import shutil
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from socketserver import UnixStreamServer
 from threading import Event, Thread
 from typing import Any, cast
 
@@ -45,6 +48,7 @@ from heartwood.core_adapter import (
 from heartwood.core_adapter._state import FileSessionStore
 from heartwood.core_adapter.session_activity import session_activity
 from heartwood.gateway import (
+    BUILT_IN_MODEL_CONNECTIONS,
     GpuCapacity,
     GpuEnvironment,
     LocalModelChoice,
@@ -58,13 +62,16 @@ from heartwood.gateway import (
     ModelSettings,
     ModelSnapshot,
     ProjectContext,
-    ProviderModel,
     RestGateway,
     RestRequest,
     RestResponse,
     SessionGateway,
     SessionLifecycle,
     SkillSettingsError,
+)
+from heartwood.gateway._managed_inference import (
+    MANAGED_RUNTIME_SOCKET_ENV,
+    managed_inference_socket,
 )
 from heartwood.gateway._openapi import gateway_openapi
 from heartwood.gateway._openhands_sdk import OpenHandsSdkError
@@ -2961,9 +2968,58 @@ def test_inaccessible_packaged_runtime_is_reported_as_unavailable(
     assert not any(model["available"] for model in models)
 
 
-def test_rest_discovers_and_connects_a_normalized_model_catalog(tmp_path: Path) -> None:
+@pytest.fixture
+def managed_catalog_socket(tmp_path: Path) -> Iterator[Path]:
+    body = json.dumps(
+        {
+            "object": "list",
+            "data": [{"id": "local-coder", "object": "model", "max_model_len": 65_536}],
+        }
+    ).encode()
+
+    class CatalogHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path != "/v1/models":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def address_string(self) -> str:
+            return "local-catalog"
+
+    with (
+        managed_inference_socket(tmp_path) as path,
+        UnixStreamServer(str(path), CatalogHandler) as server,
+    ):
+        path.chmod(0o600)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield path
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_rest_discovers_and_connects_a_normalized_model_catalog(
+    tmp_path: Path, managed_catalog_socket: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The provider SDK reads optional account settings and headers from the process environment.
+    for name in tuple(os.environ):
+        if name.startswith("OPENAI_"):
+            monkeypatch.delenv(name)
+    env = {MANAGED_RUNTIME_SOCKET_ENV: str(managed_catalog_socket)}
+    connections = tuple(
+        connection
+        for connection in BUILT_IN_MODEL_CONNECTIONS
+        if connection.connection_id in {"heartwood", "openai"}
+    )
     service = ModelCatalogService(
-        openai_lister=lambda _connection, _api_key: (ProviderModel("local-coder", "Local Coder"),),
+        env=env,
         compatibility=lambda _connection, _model: (
             "available",
             "Verified by the pinned OpenHands SDK",
@@ -2973,8 +3029,9 @@ def test_rest_discovers_and_connects_a_normalized_model_catalog(tmp_path: Path) 
     )
     gateway = SessionGateway(
         project=ProjectContext(tmp_path),
-        env={},
+        env=env,
         backend_id="deterministic",
+        model_connections=connections,
         model_catalog_service=service,
     )
     rest = RestGateway(gateway)
@@ -2998,7 +3055,7 @@ def test_rest_discovers_and_connects_a_normalized_model_catalog(tmp_path: Path) 
     assert catalog.body["models"] == [
         {
             "model_id": "local-coder",
-            "display_name": "Local Coder",
+            "display_name": "local-coder",
             "execution_model": "openai/local-coder",
             "availability": "available",
             "reason": "Verified by the pinned OpenHands SDK",
@@ -3011,9 +3068,20 @@ def test_rest_discovers_and_connects_a_normalized_model_catalog(tmp_path: Path) 
     profiles = cast(list[dict[str, JsonValue]], connected.body["profiles"])
     assert profiles[0]["model"] == "openai/local-coder"
     assert gateway.config_store.load().model_source == "heartwood"
-    restarted = SessionGateway(project=ProjectContext(tmp_path), env={}, backend_id="deterministic")
+    gateway.stop()
+    restarted = SessionGateway(
+        project=ProjectContext(tmp_path),
+        env={},
+        backend_id="deterministic",
+        model_connections=connections,
+    )
     assert restarted.model_settings()["active_profile"] == "heartwood"
-    assert restarted.config_store.load().model_source == "heartwood"
+    config = restarted.config_store.load()
+    assert config.model_source == "heartwood"
+    profile = config.model_settings.profile()
+    # Selection budgets come from the served window, separate from catalog compatibility.
+    assert profile.max_input_tokens == 61_440
+    assert profile.max_output_tokens == 4_096
     switched = RestGateway(restarted).handle(
         RestRequest(
             method="PUT",
@@ -3029,6 +3097,7 @@ def test_rest_discovers_and_connects_a_normalized_model_catalog(tmp_path: Path) 
         profile["profile_id"] == "heartwood"
         for profile in cast(list[dict[str, JsonValue]], switched.body["profiles"])
     )
+    restarted.stop()
 
 
 def test_rest_shares_project_readiness_and_model_source_setup(tmp_path: Path) -> None:

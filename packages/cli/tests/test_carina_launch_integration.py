@@ -156,11 +156,13 @@ def test_carina_launch_handoff_setup_and_cleanup(tmp_path: Path) -> None:
     project.initialize()
     model_root = project.models_dir / "synthetic-model"
     scratch = tmp_path / "job-scratch"
+    home = tmp_path / "home"
     scheduler_bin = tmp_path / "scheduler-bin"
     runtime_root = tmp_path / "runtimes" / "test"
     srun_log = tmp_path / "srun-export.txt"
     _write_model_snapshot(model_root)
     scratch.mkdir()
+    home.mkdir(mode=0o700)
 
     carina_env = {"HEARTWOOD_PLATFORM": "carina"}
     persist_deployment_profile(project, model_source="heartwood", env=carina_env)
@@ -321,7 +323,9 @@ def test_carina_launch_handoff_setup_and_cleanup(tmp_path: Path) -> None:
                     self.send_error(404)
                     return
                 content_length = int(self.headers.get("Content-Length", "0"))
-                self.rfile.read(content_length)
+                budget = json.loads(self.rfile.read(content_length)).get("max_completion_tokens")
+                with (runtime / "synthetic-vllm-token-budgets").open("a", encoding="utf-8") as log:
+                    log.write(json.dumps(budget if type(budget) is int else None) + "\n")
                 type(self).call_count += 1
                 (runtime / "synthetic-vllm-call-count").write_text(
                     f"{type(self).call_count}\n",
@@ -448,7 +452,7 @@ def test_carina_launch_handoff_setup_and_cleanup(tmp_path: Path) -> None:
     (runtime_root / "bootstrap" / "lib").mkdir()
 
     env = {
-        **os.environ,
+        "HOME": str(home),
         "PATH": f"{scheduler_bin}{os.pathsep}{os.environ['PATH']}",
         "PYTHONPATH": os.pathsep.join(sys.path),
         "HEARTWOOD_PLATFORM": "carina",
@@ -500,6 +504,7 @@ def test_carina_launch_handoff_setup_and_cleanup(tmp_path: Path) -> None:
         for line in audit_export.read_text(encoding="utf-8").splitlines()
     )
     assert (project.runtime_dir / "synthetic-vllm-call-count").read_text(encoding="utf-8") == "2\n"
+    assert (project.runtime_dir / "synthetic-vllm-token-budgets").read_bytes() == b"4096\n4096\n"
     export_value = srun_log.read_text(encoding="utf-8")
     assert "HEARTWOOD_CHECKPOINT_SIGNER_REGISTRY" in export_value
     assert "HEARTWOOD_HOME" not in export_value
@@ -515,6 +520,8 @@ def test_carina_launch_handoff_setup_and_cleanup(tmp_path: Path) -> None:
     assert runtime_environment["sampler"] == "0"
     assert runtime_environment["nccl_p2p_disable"] == "1"
     assert runtime_environment["arguments"].count("--disable-custom-all-reduce") == 1
+    context_index = runtime_environment["arguments"].index("--max-model-len")
+    assert runtime_environment["arguments"][context_index + 1] == "32768"
     tensor_parallel_index = runtime_environment["arguments"].index("--tensor-parallel-size")
     assert runtime_environment["arguments"][tensor_parallel_index + 1] == "2"
     assert not runtime_environment["secret_present"]
@@ -523,5 +530,10 @@ def test_carina_launch_handoff_setup_and_cleanup(tmp_path: Path) -> None:
     assert config["platform_id"] == "carina"
     assert config["model_source"] == "heartwood"
     assert config["models"]["active_profile"] == "heartwood"
+    profile = next(
+        profile for profile in config["models"]["profiles"] if profile["profile_id"] == "heartwood"
+    )
+    assert profile["max_input_tokens"] == 28_672
+    assert profile["max_output_tokens"] == 4_096
     assert (project.runtime_dir / "synthetic-vllm-stopped").is_file()
     assert not any(scratch.iterdir())

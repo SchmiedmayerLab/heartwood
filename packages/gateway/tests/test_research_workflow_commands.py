@@ -1540,6 +1540,17 @@ def _sdk_gateway(
 ) -> SessionGateway:
     from heartwood.gateway._specialists import load_specialist_catalog
 
+    profile = ModelProfile(
+        profile_id="heartwood",
+        model="openai/local-model",
+        base_url="http://127.0.0.1:8765/v1",
+        policy_endpoint="http://127.0.0.1:8765/v1/chat/completions",
+        credential_kind="none",
+        max_input_tokens=32768,
+        max_output_tokens=4096,
+    )
+    llm.max_input_tokens = profile.max_input_tokens
+    llm.max_output_tokens = profile.max_output_tokens
     monkeypatch.setattr(sdk_module, "LLM", lambda **_options: llm)
     repository = Path(__file__).resolve().parents[3]
     catalog = (
@@ -1552,13 +1563,7 @@ def _sdk_gateway(
 
     def backend_factory(*, session_id: str, **_configuration: object) -> OpenHandsSdkBackend:
         return OpenHandsSdkBackend(
-            profile=ModelProfile(
-                profile_id="heartwood",
-                model="openai/local-model",
-                base_url="http://127.0.0.1:8765/v1",
-                policy_endpoint="http://127.0.0.1:8765/v1/chat/completions",
-                credential_kind="none",
-            ),
+            profile=profile,
             workspace=root,
             persistence_dir=gateway.sessions_root / session_id / "openhands",
             conversation_key=f"{root}#{session_id}",
@@ -1623,8 +1628,6 @@ def test_native_gateway_loads_deployment_evidence_and_rechecks_before_dispatch(
         ]
     )
     environment = {"HEARTWOOD_REVIEW_QUALIFICATIONS": str(evidence_path)}
-    llm.max_input_tokens = 32768
-    llm.max_output_tokens = 4096
     gateway = _sdk_gateway(project, llm, monkeypatch, specialists=True, environment=environment)
     try:
         _begin_baseline_plan(gateway, project)

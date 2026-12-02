@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import json
+import socket
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -28,6 +30,10 @@ from heartwood.gateway import (
     ProjectContext,
     ProviderModel,
     SessionGateway,
+)
+from heartwood.gateway._managed_inference import (
+    MANAGED_RUNTIME_SOCKET_ENV,
+    managed_inference_socket,
 )
 from heartwood.gateway._readiness import persist_deployment_profile
 from heartwood.schemas import PolicyProfile
@@ -192,6 +198,7 @@ def _gateway(
     *,
     deployment_policy: PolicyProfile | None = None,
     backend_id: str = "deterministic",
+    env: dict[str, str] | None = None,
 ) -> SessionGateway:
     project = _project(tmp_path)
     if deployment_policy is None:
@@ -205,9 +212,14 @@ def _gateway(
 
     return SessionGateway(
         project=project,
-        env={},
+        env={} if env is None else env,
         backend_id=backend_id,
         deployment_policy=deployment_policy,
+        model_connections=tuple(
+            connection
+            for connection in BUILT_IN_MODEL_CONNECTIONS
+            if connection.protocol != "subscription"
+        ),
         model_catalog_service=ModelCatalogService(
             openai_lister=models,
             anthropic_lister=models,
@@ -450,6 +462,18 @@ _LOCAL_ENDPOINT = "http://127.0.0.1:8765/v1/chat/completions"
 _ALL_ENDPOINTS = (*_policy().allowed_model_endpoints, _LOCAL_ENDPOINT)
 
 
+@pytest.fixture
+def managed_runtime_env(tmp_path: Path) -> Iterator[dict[str, str]]:
+    with managed_inference_socket(tmp_path) as path, socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        path.chmod(0o600)
+        listener.listen()
+        yield {
+            MANAGED_RUNTIME_SOCKET_ENV: str(path),
+            "HEARTWOOD_LOCAL_MODEL_CONTEXT": "32768",
+        }
+
+
 @pytest.mark.parametrize(
     "destinations", [None, ("provider",), ("same-compute",), ("institution-managed",)]
 )
@@ -470,7 +494,10 @@ _ALL_ENDPOINTS = (*_policy().allowed_model_endpoints, _LOCAL_ENDPOINT)
     ids=["all-routes", "endpoints", "capability-tiers", "credentials"],
 )
 def test_readiness_selection_and_calls_agree_on_every_route(
-    tmp_path: Path, destinations: tuple[str, ...] | None, limits: dict[str, object]
+    tmp_path: Path,
+    managed_runtime_env: dict[str, str],
+    destinations: tuple[str, ...] | None,
+    limits: dict[str, object],
 ) -> None:
     permissive = _policy(allowed_model_endpoints=_ALL_ENDPOINTS)
     ceiling = _policy(
@@ -500,17 +527,30 @@ def test_readiness_selection_and_calls_agree_on_every_route(
             earlier.stop()
         # The session's OpenHands backend makes the decision each model call receives;
         # no model is called.
-        gateway = _gateway(project_root, deployment_policy=ceiling, backend_id="openhands")
+        gateway = _gateway(
+            project_root,
+            deployment_policy=ceiling,
+            backend_id="openhands",
+            env=managed_runtime_env if route == "heartwood" else None,
+        )
         try:
             readiness = _readiness_check(gateway, "configuration-coherence")
             readiness_allows = readiness["status"] == "pass"
             assert readiness_allows or "deployment policy" in str(readiness["summary"])
             validation = gateway.validate_model_profile()["policy_decision"]
             validation_allows = cast(dict[str, object], validation)["decision"] == "allow"
-            call = gateway._service("session-1").model_route_decision(
+            service = gateway._service("session-1")
+            call = service.model_route_decision(
                 decision_id="call-model-route", purpose="agent turn"
             )
             call_allows = call.decision == "allow"
+            if route == "heartwood" and not limits:
+                assert call_allows == (destinations in (None, ("same-compute",)))
+            if route == "heartwood":
+                assert service.backend.model_profile_id == "heartwood"
+                assert call.endpoint == _LOCAL_ENDPOINT
+                if call_allows:
+                    assert service.backend.configuration_error is None
         finally:
             gateway.stop()
 

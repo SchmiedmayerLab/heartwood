@@ -198,12 +198,15 @@ def test_catalog_recommends_only_qualified_models_with_compatible_resources() ->
         )
         is None
     )
-    assert source.recommend(
-        platform_id="carina",
-        gpu_count=2,
-        gpu_memory_bytes=48_000_000_000,
-        maximum_tier="maximum",
-    ) == source.snapshot("muse-glimmer-30b-bf16-vllm")
+    assert (
+        source.recommend(
+            platform_id="carina",
+            gpu_count=2,
+            gpu_memory_bytes=48_000_000_000,
+            maximum_tier="maximum",
+        )
+        is None
+    )
 
     assert (
         catalog.recommend_for_capacities(
