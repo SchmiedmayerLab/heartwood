@@ -264,13 +264,12 @@ def test_native_cancellation_settles_without_repeating_the_effect(
         resume_errors = [
             event.payload for event in resume.events if event.kind == EventKind.ERROR_RECORDED
         ]
-        assert resume_errors == [
-            {
-                "command": CommandKind.RESUME.value,
-                "reason": "resume is unavailable while the agent is error",
-                "affects_lifecycle": False,
-            }
-        ]
+        assert len(resume_errors) == 1, resume_errors
+        refusal = resume_errors[0]
+        assert refusal.get("command") == CommandKind.RESUME.value
+        assert refusal.get("reason") == "resume is unavailable while the agent is error"
+        assert refusal.get("affects_lifecycle") is False
+        assert refusal.get("worker_attempt_id") == attempt
         assert all(event.kind != EventKind.SESSION_RESUMED for event in resume.events)
         # Release a shell still unwinding so it cannot hide a second execution.
         _exec(fixture, worker, f"touch {release_file}")
