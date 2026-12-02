@@ -968,8 +968,8 @@ def test_pinned_agent_server_approved_action_is_not_read_as_pending_during_its_s
     try:
         assert agent_server.post(f"/api/conversations/{identity}/run").status_code == 200
         assert executing.wait(10)
-        # The status the worker reports is still the one it saved before the step.
-        assert reported() == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION.value
+        # Approval leaves the confirmation state before execution starts.
+        assert reported() == ConversationExecutionStatus.RUNNING.value
         during = branch.read()
         assert during.execution_status == ConversationExecutionStatus.RUNNING
         assert ConversationState.get_unmatched_actions(during.events)
