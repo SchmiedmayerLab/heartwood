@@ -94,6 +94,14 @@ data:
     {{- include "heartwood.dataSeed" . | nindent 4 }}
 ---
 # The bytes of the synthetic datasets, which the bootstrap Job writes into the buckets.
+{{- $objects := dict }}
+{{- range $project := .Values.projects }}
+{{- range $dataset := $project.datasets | default list }}
+{{- range $file := $dataset.files }}
+{{- $_ := set $objects (printf "%s.%s" $dataset.id $file) ($.Files.Get (printf "files/datasets/%s/%s" $dataset.id $file) | b64enc) }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -101,14 +109,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "heartwood.labels" . | nindent 4 }}
-data:
-  {{- range $project := .Values.projects }}
-  {{- range $dataset := $project.datasets | default list }}
-  {{- range $file := $dataset.files }}
-  {{ printf "%s.%s" $dataset.id $file }}: {{ $.Files.Get (printf "files/datasets/%s/%s" $dataset.id $file) | quote }}
-  {{- end }}
-  {{- end }}
-  {{- end }}
+binaryData: {{ $objects | mustToJson }}
 ---
 apiVersion: v1
 kind: ServiceAccount

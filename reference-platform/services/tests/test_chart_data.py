@@ -11,11 +11,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from heartwood_platform.common.bucket_policies import PolicySettings, bucket_policy
 from heartwood_platform.control.__main__ import Settings as ControlSettings
 from heartwood_platform.data.__main__ import Settings
@@ -89,10 +91,11 @@ def test_the_catalog_holds_each_dataset_file_with_its_size_and_checksum(
             content = (_CHART / "files" / "datasets" / entry.path).read_bytes()
             assert entry.item.size == len(content)
             assert entry.item.sha256 == hashlib.sha256(content).hexdigest()
-    stored = _named(objects, "ConfigMap", "heartwood-data-objects")["data"]
-    assert stored["synthetic-cohort.participants.csv"] == (
-        _CHART / "files/datasets/synthetic-cohort/participants.csv"
-    ).read_text(encoding="utf-8")
+    stored = _named(objects, "ConfigMap", "heartwood-data-objects")["binaryData"]
+    assert (
+        base64.b64decode(stored["synthetic-cohort.participants.csv"])
+        == (_CHART / "files/datasets/synthetic-cohort/participants.csv").read_bytes()
+    )
     seed = SeedSettings.model_validate_json(
         _named(objects, "ConfigMap", "heartwood-data")["data"]["seed.json"]
     )
@@ -128,6 +131,28 @@ def test_a_dataset_file_that_is_missing_fails_the_rendering(tmp_path: Path) -> N
     )
     assert result.returncode != 0
     assert "files/datasets/missing/absent.csv" in result.stderr
+
+
+def test_embedded_dataset_keeps_exact_bytes_and_file_key(tmp_path: Path) -> None:
+    chart = shutil.copytree(_CHART, tmp_path / "chart")
+    content = b"participant,age\nM\xfcller,45\n\n"
+    dataset = chart / "files/datasets/1"
+    dataset.mkdir()
+    (dataset / "230").write_bytes(content)
+    values = chart / "values-kind.yaml"
+    config = yaml.safe_load(values.read_text())
+    config["projects"][0]["datasets"][0].update(id="1", files=["230"])
+    values.write_text(yaml.safe_dump(config))
+    template = [str(chart) if argument == str(_CHART) else argument for argument in _TEMPLATE]
+    result = subprocess.run(
+        [*template, "--values", str(values)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    objects = [document for document in yaml.safe_load_all(result.stdout) if document]
+    stored = _named(objects, "ConfigMap", "heartwood-data-objects")["binaryData"]
+    assert base64.b64decode(stored["1.230"]) == content
 
 
 def test_the_object_store_accepts_only_its_jobs_and_copy_pods(
@@ -322,6 +347,7 @@ def _render_mounted(tmp_path: Path) -> list[dict[str, Any]]:
 
 def test_mounted_dataset_grant_reaches_control_admission_and_store(tmp_path: Path) -> None:
     objects = _render_mounted(tmp_path)
+    assert _named(objects, "ConfigMap", "heartwood-data-objects")["binaryData"] == {}
     settings = ControlSettings.model_validate_json(
         _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
     )
