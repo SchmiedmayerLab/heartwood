@@ -226,6 +226,8 @@ def reconcile_forever(service: JobService, interval: float, stop: threading.Even
 def main() -> None:
     """Serve the job service with the configuration file named on the command line."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    # HTTPX request logs include the full presigned URLs used to check inputs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     settings = Settings.model_validate_json(Path(sys.argv[1]).read_text(encoding="utf-8"))
     application, service = build(settings)
     stop = threading.Event()

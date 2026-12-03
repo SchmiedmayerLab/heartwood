@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -21,7 +23,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from heartwood_platform.common.signing import Credentials, presign
-from heartwood_platform.jobs.__main__ import Settings
+from heartwood_platform.jobs.__main__ import Settings, main
 from heartwood_platform.jobs.objects import ObjectNotFoundError, ProjectBucket, StoreObjects
 from heartwood_platform.jobs.platform import ControlContexts, NoSessionError, NotAMemberError
 from heartwood_platform.jobs.tes import HttpTesExecutor, TaskNotFoundError, TesTask
@@ -117,6 +119,23 @@ def _store(handle: httpx.MockTransport) -> StoreObjects:
         httpx.Client(transport=handle),
         clock=lambda: _NOW,
     )
+
+
+def test_job_service_does_not_log_presigned_input_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["heartwood-jobs", str(tmp_path / "missing.json")])
+    logger = logging.getLogger("httpx")
+    previous_level = logger.level
+    try:
+        with pytest.raises(FileNotFoundError):
+            main()
+        with caplog.at_level(logging.INFO):
+            store = _store(httpx.MockTransport(lambda _: httpx.Response(200)))
+            store.input_url("demo", "cohort.data.csv", 900)
+        assert not any(record.name == "httpx" for record in caplog.records)
+    finally:
+        logger.setLevel(previous_level)
 
 
 def test_inputs_are_existing_project_objects_read_through_short_urls() -> None:
