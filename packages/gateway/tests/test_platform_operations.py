@@ -37,6 +37,7 @@ from heartwood.core_adapter.external_actions import (
     ExternalActionRecord,
     external_action_records,
 )
+from heartwood.core_adapter.external_results import external_result_records
 from heartwood.gateway import (
     _platform_operations,
     platform_operation_lines,
@@ -46,7 +47,11 @@ from heartwood.gateway._mcp_policy import (
 )
 from heartwood.gateway._mcp_servers import McpBoundTool, McpOutsideAdapter, advance_outside_calls
 from heartwood.gateway._platform_operations import _read_only
-from heartwood.gateway._platform_planning import PlanningRecordError, PlanningStateError
+from heartwood.gateway._platform_planning import (
+    OVERVIEW_AGENT_TOOL,
+    PlanningRecordError,
+    PlanningStateError,
+)
 from heartwood.gateway._session_catalog import _session_status
 from heartwood.gateway._session_projection import (
     ProjectionActionRecord,
@@ -783,6 +788,59 @@ def test_a_job_that_fails_after_admission_is_shown_as_failed(tmp_path: Path) -> 
 
 
 # Cancellation
+
+
+def test_worker_can_name_a_running_planned_job_from_a_reviewed_overview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with job_platform(tmp_path) as service:
+        delivered: list[str] = []
+
+        def capture(*, session_id: str, content: str) -> tuple[()]:
+            assert session_id == service.session.store.session_id
+            delivered.append(content)
+            return ()
+
+        monkeypatch.setattr(service.worker, "submit_context", capture)
+        calls = Mock(wraps=service.adapter._call)
+        monkeypatch.setattr(service.adapter, "_call", calls)
+        service.plan(1, "batch")
+        job = service.call("create_task", CPU)
+        service.decide(job)
+        service.jobs.advance(PROJECT_ID, str(job.proposal.operation_id), "RUNNING")
+        service.advance()
+        assert delivered == []
+
+        service.worker.call(OVERVIEW_AGENT_TOOL, {})
+        service.advance()
+        overview = next(
+            record
+            for record in external_action_records(service.session.replay_events()).values()
+            if record.proposal.request.tool_name == OVERVIEW_AGENT_TOOL
+        )
+        service.decide(overview)
+        (release,) = external_result_records(service.session.replay_events()).values()
+        assert release.proposal.operation_id == overview.proposal.operation_id
+        assert delivered == []
+
+        service.decide(release)
+        (message,) = delivered
+        (plan,) = json.loads(message)["content"]["result"]["plans"]
+        (revision,) = plan["revisions"]
+        (operation_id,) = (
+            evidence["operation_id"]
+            for evidence in revision["observation_evidence"]
+            if evidence["status"] == "running"
+        )
+
+        cancel = service.call("cancel_task", {"target_operation_id": operation_id})
+        assert cancel.proposal.request.target_operation_id == job.proposal.operation_id
+        assert _observed(service.record(job)) == "running"
+        assert not any(call.args[2] == "cancel_task" for call in calls.call_args_list)
+        service.decide(cancel)
+        assert sum(call.args[2] == "cancel_task" for call in calls.call_args_list) == 1
+        assert _observed(service.record(job)) == "cancelled"
+        assert service.jobs.task_count == 1
 
 
 def test_cancellation_names_the_earlier_operation_from_the_gateways_record(

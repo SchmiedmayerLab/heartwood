@@ -30,6 +30,7 @@ from heartwood.core_adapter.external_actions import (
     ExternalActionRecord,
     external_action_records,
 )
+from heartwood.core_adapter.external_results import ExternalResultRecord
 from heartwood.core_adapter.worker_attempts import WorkerControlPlane, WorkerRuntimeBinding
 from heartwood.gateway import (
     McpPlanningClient,
@@ -173,7 +174,11 @@ class Platform:
         self.adapter.last_reconciled = 0.0
         advance_outside_calls(self.session, self.adapter, clock=lambda: 1e12)
 
-    def decide(self, record: ExternalActionRecord, kind: CommandKind = CommandKind.APPROVE) -> str:
+    def decide(
+        self,
+        record: ExternalActionRecord | ExternalResultRecord,
+        kind: CommandKind = CommandKind.APPROVE,
+    ) -> str:
         command_id = str(uuid.uuid4())
         self.session.handle(
             SessionCommand(
