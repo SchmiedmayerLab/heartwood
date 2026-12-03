@@ -112,11 +112,12 @@ def planning_lines(projection: PlanningProjection) -> tuple[str, ...]:
                     f"created {estimate.created_at}, valid until {estimate.valid_until}; "
                     f"{state.state}{changed}"
                 )
-                lines.extend(
-                    f"      {'Part' if item.included_in_total else 'In addition'}: "
-                    f"{', '.join(item.element_ids)}: {_cost(item.cost)}"
-                    for item in estimate.element_estimates
-                )
+                for item in estimate.element_estimates:
+                    lines.append(
+                        f"      {'Part' if item.included_in_total else 'In addition'}: "
+                        f"{', '.join(item.element_ids)}: {_cost(item.cost)}"
+                    )
+                    lines.extend(_texts("        Limitation", item.cost.limitations))
                 lines.extend(_texts("      Limitation", estimate.total.limitations))
                 lines.extend(_texts("      Excludes", estimate.exclusions))
                 lines.extend(_texts("      Pricing assumption", estimate.pricing_assumptions))

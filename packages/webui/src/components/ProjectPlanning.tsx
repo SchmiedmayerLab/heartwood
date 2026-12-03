@@ -172,11 +172,14 @@ const RevisionView = ({
               valid until {estimate.valid_until}; {state?.state ?? "unknown"}
               {state?.budget_changed ? "; a budget changed since" : ""}
               {(estimate.element_estimates ?? []).map((item) => (
-                <p key={item.element_ids.join(" ")}>
-                  {item.included_in_total ? "Part" : "In addition"}:{" "}
-                  {item.element_ids.map(displaySafeText).join(", ")}:{" "}
-                  {costLabel(item.cost)}
-                </p>
+                <div key={item.element_ids.join(" ")}>
+                  <p>
+                    {item.included_in_total ? "Part" : "In addition"}:{" "}
+                    {item.element_ids.map(displaySafeText).join(", ")}:{" "}
+                    {costLabel(item.cost)}
+                  </p>
+                  <TextList label="Limitation" items={item.cost.limitations} />
+                </div>
               ))}
               <TextList label="Limitation" items={estimate.total.limitations} />
               <TextList label="Excludes" items={estimate.exclusions} />

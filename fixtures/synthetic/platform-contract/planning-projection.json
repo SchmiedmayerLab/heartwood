@@ -15,7 +15,7 @@
   "services": {
     "budgets": "available",
     "estimates": "available",
-    "checked_at": "2026-07-01T00:00:00Z"
+    "checked_at": "2026-07-01T00:01:00Z"
   },
   "agent_tools": {
     "availability": "unavailable",
@@ -27,7 +27,7 @@
       "schema_version": "heartwood.budget-observation.v1",
       "project_context_id": "launch-synthetic-1",
       "budget_id": "budget-compute",
-      "observed_at": "2026-07-01T00:00:00Z",
+      "observed_at": "2026-07-01T00:01:00Z",
       "denomination": {
         "kind": "currency",
         "unit": "USD"
@@ -46,7 +46,7 @@
       "schema_version": "heartwood.budget-observation.v1",
       "project_context_id": "launch-synthetic-1",
       "budget_id": "budget-inference",
-      "observed_at": "2026-07-01T00:00:00Z",
+      "observed_at": "2026-07-01T00:01:00Z",
       "denomination": {
         "kind": "currency",
         "unit": "USD"
@@ -371,7 +371,7 @@
                 "schema_version": "heartwood.budget-observation.v1",
                 "project_context_id": "launch-synthetic-1",
                 "budget_id": "budget-compute",
-                "observed_at": "2026-07-01T00:00:00Z",
+                "observed_at": "2026-07-01T00:01:00Z",
                 "denomination": {
                   "kind": "currency",
                   "unit": "USD"
@@ -390,7 +390,7 @@
                 "schema_version": "heartwood.budget-observation.v1",
                 "project_context_id": "launch-synthetic-1",
                 "budget_id": "budget-inference",
-                "observed_at": "2026-07-01T00:00:00Z",
+                "observed_at": "2026-07-01T00:01:00Z",
                 "denomination": {
                   "kind": "currency",
                   "unit": "USD"
@@ -704,7 +704,7 @@
                 "schema_version": "heartwood.budget-observation.v1",
                 "project_context_id": "launch-synthetic-1",
                 "budget_id": "budget-compute",
-                "observed_at": "2026-07-01T00:00:00Z",
+                "observed_at": "2026-07-01T00:01:00Z",
                 "denomination": {
                   "kind": "currency",
                   "unit": "USD"
@@ -723,7 +723,7 @@
                 "schema_version": "heartwood.budget-observation.v1",
                 "project_context_id": "launch-synthetic-1",
                 "budget_id": "budget-inference",
-                "observed_at": "2026-07-01T00:00:00Z",
+                "observed_at": "2026-07-01T00:01:00Z",
                 "denomination": {
                   "kind": "currency",
                   "unit": "USD"

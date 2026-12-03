@@ -1279,21 +1279,35 @@ def _element_reviews(
 
 
 def _budget_changed(entries: tuple[_Entry, ...], estimate: PlatformEstimate) -> bool:
-    """Compare budgets observed before the estimate was recorded with the latest ones."""
-    position = next(
-        item.sequence
-        for item in entries
-        if isinstance(item.record, PlatformEstimate)
-        and item.record.estimate_id == estimate.estimate_id
+    """Compare the latest budget snapshots on either side of estimate creation."""
+    observations = _of(entries, BudgetObservation)
+    baseline = _latest_budget_amounts(
+        item for item in observations if item.observed_at <= estimate.created_at
     )
-    before = _latest_budgets(item for item in entries if item.sequence < position)
-    if not before:
+    if not baseline:
         return False
-    latest = _latest_budgets(entries)
+    later = _latest_budget_amounts(
+        item for item in observations if item.observed_at > estimate.created_at
+    )
+    # Any differing pair can indicate a change, even when another pair matches.
     return any(
-        _amounts(observation) != _amounts(latest[budget_id])
-        for budget_id, observation in before.items()
-    ) or set(latest) != set(before)
+        budget_id not in baseline or len(amounts | baseline[budget_id]) > 1
+        for budget_id, amounts in later.items()
+    )
+
+
+def _latest_budget_amounts(
+    observations: Iterable[BudgetObservation],
+) -> dict[str, set[tuple[str | None, ...]]]:
+    """Keep distinct amounts at each budget's latest observed instant."""
+    latest: dict[str, tuple[datetime, set[tuple[str | None, ...]]]] = {}
+    for item in observations:
+        current = latest.get(item.budget_id)
+        if current is None or item.observed_at > current[0]:
+            latest[item.budget_id] = (item.observed_at, {_amounts(item)})
+        elif item.observed_at == current[0]:
+            current[1].add(_amounts(item))
+    return {budget_id: amounts for budget_id, (_, amounts) in latest.items()}
 
 
 def _amounts(observation: BudgetObservation) -> tuple[str | None, ...]:
@@ -1313,7 +1327,9 @@ def _revision_outcomes(revision: PlanRevision) -> list[PlanningOutcome]:
     # A newer estimate for the same scope and elements replaces the older one here.
     latest = {
         (item.scope, frozenset(item.covered_element_ids)): item.estimate_id
-        for item in revision.overview.estimates
+        for item in sorted(
+            revision.overview.estimates, key=lambda item: (item.created_at, item.estimate_id)
+        )
     }
     for state in revision.estimates:
         if state.estimate_id not in latest.values():

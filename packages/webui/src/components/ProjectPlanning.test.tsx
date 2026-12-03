@@ -120,6 +120,49 @@ describe("project planning", () => {
     expect(screen.getByText(admissionNotice)).toBeInTheDocument();
   });
 
+  it("shows a cost limitation alongside its estimate component", async () => {
+    const view = structuredClone(projection);
+    const plan = view.plans?.[0];
+    const estimate = plan?.revisions[0]?.overview.estimates?.[0];
+    const comparison = plan?.comparison.find(
+      (item) => item.estimate_id === estimate?.estimate_id,
+    );
+    const inference = estimate?.element_estimates?.find((item) =>
+      item.element_ids.includes("inference"),
+    );
+    if (!estimate || !inference || !comparison)
+      throw new Error("Missing synthetic estimate or comparison");
+    estimate.total = {
+      ...estimate.total,
+      coverage: "partial",
+      expected: "23.4",
+      lower: "17.64",
+      upper: "35.1",
+      limitations: ["Only some work is priced."],
+    };
+    comparison.total = estimate.total;
+    inference.cost = {
+      ...inference.cost,
+      coverage: "unknown",
+      expected: null,
+      lower: null,
+      upper: null,
+      limitations: ["The inference rate is unavailable."],
+    };
+    render(<ProjectPlanning client={client(view)} />);
+    fireEvent.click(await screen.findByText("Research Planning"));
+
+    const limitation = screen.getByText(
+      "Limitation: The inference rate is unavailable.",
+    );
+    expect(limitation.parentElement).toHaveTextContent(
+      "Part: inference: unknown cost",
+    );
+    expect(
+      screen.getByText("Limitation: Only some work is priced."),
+    ).toBeInTheDocument();
+  });
+
   it("identifies two first-revision alternatives with the same profiles", async () => {
     const view = structuredClone(projection);
     const [first, second] = view.plans?.[0]?.comparison ?? [];

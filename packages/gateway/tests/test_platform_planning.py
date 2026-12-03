@@ -15,6 +15,7 @@ import socket
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from threading import Thread
 from typing import Any, Literal, cast
@@ -182,7 +183,11 @@ def test_complete_plan_and_element_estimates_stay_linked_without_double_counting
     assert set(whole.covered_element_ids) == {"exploration", "batch", "inference"}
     # Breakdowns are part of the total, so together they equal it.
     assert all(item.included_in_total for item in whole.element_estimates)
-    assert sum(float(item.cost.expected or 0) for item in whole.element_estimates) == 24.7
+    amounts = []
+    for item in whole.element_estimates:
+        assert item.cost.expected is not None
+        amounts.append(Decimal(item.cost.expected))
+    assert sum(amounts) == Decimal("24.7")
     assert (batch.scope, batch.covered_element_ids, batch.total.expected) == (
         "elements",
         ("batch",),
@@ -239,6 +244,7 @@ def test_expired_estimates_and_changed_budgets_ask_for_a_new_comparison(
     _estimate(gateway, 1)
 
     # Other work consumes the same allocation while the plan is being reviewed.
+    clock.now += timedelta(minutes=1)
     fakes.budgets.record_spending("budget-compute", "30")
     changed = gateway.refresh_planning()
     clock.now += timedelta(hours=2)
@@ -327,6 +333,159 @@ class _ScriptedClient:
         if self.answer is None:
             raise PlanningServiceError("unavailable")
         return self.answer
+
+
+@pytest.mark.parametrize(
+    "arrival_order",
+    [
+        ("baseline", "estimate", "drop"),
+        ("baseline", "drop", "estimate"),
+        ("drop", "estimate", "baseline"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("minutes_from_creation", "budget_changed"), [(-1, False), (0, False), (1, True)]
+)
+def test_budget_change_uses_observation_time(
+    tmp_path: Path,
+    clock: _Clock,
+    arrival_order: tuple[str, ...],
+    minutes_from_creation: int,
+    budget_changed: bool,
+) -> None:
+    example = PlanningProjection.model_validate_json(
+        (_EXAMPLES / "planning-projection.json").read_text("utf-8")
+    )
+    estimate = example.plans[0].revisions[0].overview.estimates[0]
+    baseline = example.budgets[0].model_copy(
+        update={
+            "observed_at": estimate.created_at - timedelta(minutes=2),
+            "spent": "0",
+            "available": "50",
+            "platform_record_ref": "synthetic-budget:budget-compute:1",
+        },
+    )
+    drop = example.budgets[0].model_copy(
+        update={"observed_at": estimate.created_at + timedelta(minutes=minutes_from_creation)},
+    )
+    observations = {"baseline": baseline, "drop": drop}
+    clock.now = estimate.created_at + timedelta(minutes=2)
+    client = _ScriptedClient(answer=estimate)
+    gateway = _gateway(tmp_path, PlatformPlanningBinding(_LAUNCH, client, clock))
+    try:
+        gateway.record_plan_prediction(_prediction(1))
+        for record in arrival_order:
+            if record == "estimate":
+                _estimate(gateway, 1)
+            else:
+                client.observations = (observations[record],)
+                gateway.refresh_planning()
+        projection = gateway.planning()
+    finally:
+        gateway.stop()
+
+    (state,) = projection.plans[0].revisions[0].estimates
+    assert projection.budgets == (drop,)
+    assert state.budget_changed == budget_changed
+    assert _codes(projection) == (["HW-PLAN-004"] if budget_changed else [])
+
+
+@pytest.mark.parametrize("reverse_delivery", [False, True])
+@pytest.mark.parametrize(
+    ("drop_minute", "has_later_observation"),
+    [(0, True), (1, True), (0, False)],
+    ids=["baseline-tie", "later-tie", "no-later-observation"],
+)
+def test_budget_change_with_conflicting_observations_at_one_instant(
+    tmp_path: Path,
+    clock: _Clock,
+    reverse_delivery: bool,
+    drop_minute: int,
+    has_later_observation: bool,
+) -> None:
+    example = PlanningProjection.model_validate_json(
+        (_EXAMPLES / "planning-projection.json").read_text("utf-8")
+    )
+    estimate = example.plans[0].revisions[0].overview.estimates[0]
+    baseline = example.budgets[0].model_copy(update={"observed_at": estimate.created_at})
+    drop = baseline.model_copy(
+        update={
+            "observed_at": estimate.created_at + timedelta(minutes=drop_minute),
+            "spent": "45",
+            "available": "5",
+            "platform_record_ref": "synthetic-budget:budget-compute:3",
+        }
+    )
+    observations = (baseline, drop)
+    if has_later_observation:
+        later = baseline.model_copy(
+            update={"observed_at": estimate.created_at + timedelta(minutes=1)}
+        )
+        observations += (later,)
+    clock.now = estimate.created_at + timedelta(minutes=2)
+    client = _ScriptedClient(answer=estimate)
+    gateway = _gateway(tmp_path, PlatformPlanningBinding(_LAUNCH, client, clock))
+    try:
+        gateway.record_plan_prediction(_prediction(1))
+        _estimate(gateway, 1)
+        for observation in reversed(observations) if reverse_delivery else observations:
+            client.observations = (observation,)
+            gateway.refresh_planning()
+        projection = gateway.planning()
+    finally:
+        gateway.stop()
+
+    (state,) = projection.plans[0].revisions[0].estimates
+    assert state.budget_changed == has_later_observation
+    assert _codes(projection) == (["HW-PLAN-004"] if has_later_observation else [])
+
+
+@pytest.mark.parametrize("reverse_delivery", [False, True])
+def test_newer_estimate_supersedes_budget_warning_in_either_delivery_order(
+    tmp_path: Path, clock: _Clock, reverse_delivery: bool
+) -> None:
+    example = PlanningProjection.model_validate_json(
+        (_EXAMPLES / "planning-projection.json").read_text("utf-8")
+    )
+    original = example.plans[0].revisions[0].overview.estimates[0]
+    renewed = original.model_copy(
+        update={
+            "estimate_id": "estimate-renewed",
+            "created_at": original.created_at + timedelta(minutes=2),
+        }
+    )
+    drop = example.budgets[0].model_copy(
+        update={"observed_at": original.created_at + timedelta(minutes=1)}
+    )
+    baseline = drop.model_copy(
+        update={
+            "observed_at": original.created_at - timedelta(minutes=1),
+            "spent": "0",
+            "available": "50",
+            "platform_record_ref": "synthetic-budget:budget-compute:1",
+        }
+    )
+    clock.now = original.created_at + timedelta(minutes=3)
+    client = _ScriptedClient(observations=(baseline,))
+    gateway = _gateway(tmp_path, PlatformPlanningBinding(_LAUNCH, client, clock))
+    try:
+        gateway.record_plan_prediction(_prediction(1))
+        gateway.refresh_planning()
+        client.observations = (drop,)
+        gateway.refresh_planning()
+        delivery = (renewed, original) if reverse_delivery else (original, renewed)
+        for estimate in delivery:
+            client.answer = estimate
+            _estimate(gateway, 1)
+        projection = gateway.planning()
+    finally:
+        gateway.stop()
+
+    assert {
+        state.estimate_id: state.budget_changed
+        for state in projection.plans[0].revisions[0].estimates
+    } == {original.estimate_id: True, renewed.estimate_id: False}
+    assert _codes(projection) == []
 
 
 def test_capabilities_that_are_not_offered_are_not_assumed(tmp_path: Path, clock: _Clock) -> None:
@@ -686,6 +845,7 @@ def _produce(
         clock.now += timedelta(hours=2)
         return gateway.planning()
     if code == "HW-PLAN-004":
+        clock.now += timedelta(minutes=1)
         fakes.budgets.set_allocation("budget-compute", "25")
         return gateway.refresh_planning()
     document = _proposal(estimate, {"op-batch": ("batch",)})
@@ -795,22 +955,25 @@ def test_terminal_plan_commands_record_estimate_and_hide_without_planning(
         plain.stop()
 
 
-def _browser_example(gateway: SessionGateway, fakes: RunningFakes) -> PlanningProjection:
+def _browser_example(
+    gateway: SessionGateway, fakes: RunningFakes, clock: _Clock
+) -> PlanningProjection:
     gateway.refresh_planning()
     gateway.record_plan_prediction(_prediction(1))
     _estimate(gateway, 1)
     _estimate(gateway, 1, "batch")
     gateway.record_plan_prediction(_prediction(2))
     _estimate(gateway, 2)
+    clock.now += timedelta(minutes=1)
     fakes.budgets.record_spending("budget-compute", "30")
     return gateway.refresh_planning()
 
 
 def test_browser_example_is_the_gateway_projection(
-    gateway: SessionGateway, fakes: RunningFakes
+    gateway: SessionGateway, fakes: RunningFakes, clock: _Clock
 ) -> None:
     # The browser tests render this file, so it must stay what the gateway produces.
-    projection = _browser_example(gateway, fakes)
+    projection = _browser_example(gateway, fakes, clock)
     example = json.loads((_EXAMPLES / "planning-projection.json").read_text("utf-8"))
 
     assert projection.model_dump(mode="json") == example
@@ -1434,6 +1597,22 @@ def test_shared_lines_repeat_what_each_revision_and_estimate_states() -> None:
         )
         == 3
     )
+
+
+def test_shared_lines_show_component_cost_limitations(
+    gateway: SessionGateway, fakes: RunningFakes
+) -> None:
+    fakes.budgets.estimate_kinds = frozenset({"exploration", "batch"})
+    gateway.record_plan_prediction(_prediction(1))
+    projection = _estimate(gateway, 1)
+
+    lines = planning_lines(projection)
+
+    component = lines.index("      Part: inference: unknown cost")
+    limitation = "Limitation: The platform does not estimate inference work."
+    assert lines[component + 1] == f"        {limitation}"
+    assert f"      {limitation}" in lines
+    assert build_planning_spec(projection).items == lines
 
 
 def _hosted_deployment(
