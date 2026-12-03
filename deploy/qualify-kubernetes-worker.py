@@ -778,14 +778,15 @@ def _cluster_record(cluster: Cluster, launched: dict[str, Any]) -> dict[str, Any
     }
 
 
-def _remove(cluster: Cluster, namespace: str | None) -> bool:
+def _remove(cluster: Cluster, namespace: str | None, *, launch_attempted: bool) -> bool:
     """Remove the fixture's objects and the session; report whether the namespace is gone."""
     removed = False
     try:
-        if namespace is not None:
+        if launch_attempted:
             _launch(cluster, "DELETE")
-            cluster.kubectl("wait", "--for=delete", "namespace/" + namespace, "--timeout=300s")
-            removed = True
+            if namespace is not None:
+                cluster.kubectl("wait", "--for=delete", "namespace/" + namespace, "--timeout=300s")
+                removed = True
     finally:
         try:
             cluster.kubectl(
@@ -837,6 +838,8 @@ def run(arguments: argparse.Namespace) -> None:
         "tree_clean": not _output(["git", "-C", str(ROOT), "status", "--porcelain"]).strip(),
     }
     namespace = None
+    launch_attempted = False
+    completed = False
     record: dict[str, Any] = {}
     returncode = 1
     try:
@@ -854,6 +857,7 @@ def run(arguments: argparse.Namespace) -> None:
             "wait", "--namespace", _SESSIONS, "--for=condition=Ready", "--timeout=300s",
             "pod/" + _LAUNCHER,
         )  # fmt: skip
+        launch_attempted = True
         launched = _launch(cluster, "PUT")
         namespace = launched["namespace"]
         _fixture_objects(cluster, launched, built)
@@ -915,12 +919,18 @@ def run(arguments: argparse.Namespace) -> None:
         (output / "gateway.log").write_text(
             cluster.kubectl("logs", "--namespace", namespace, "openshell-0", "--tail=-1")
         )
+        completed = True
     finally:
         try:
-            removed = _remove(cluster, namespace)
+            removed = _remove(cluster, namespace, launch_attempted=launch_attempted)
         except subprocess.CalledProcessError as error:
             # The evidence records the failed removal; the case error stays the one raised.
             sys.stderr.write(str(error.stderr or ""))
+            removed = False
+        except BaseException as error:
+            if completed:
+                raise
+            sys.stderr.write(f"Qualification cleanup failed ({type(error).__name__})\n")
             removed = False
     (output / "cluster.json").write_text(json.dumps(record, indent=2) + "\n")
     evidence: dict[str, Any] = {
