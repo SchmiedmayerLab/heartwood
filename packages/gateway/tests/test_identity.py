@@ -1294,9 +1294,17 @@ def test_unusable_provider_documents_are_reported_without_their_text(
     assert "elsewhere" not in str(error.value)
 
 
-def test_requests_report_an_unavailable_provider_without_its_text(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("unreachable", "status"),
+    [(True, 503), (False, 502)],
+    ids=["unreachable", "discovery-error"],
+)
+def test_requests_report_an_unavailable_provider_without_its_text(
+    tmp_path: Path, unreachable: bool, status: int
+) -> None:
     provider = _Provider()
-    provider.unreachable = True
+    provider.unreachable = unreachable
+    provider.failing.add("openid-configuration")
     gateway = _gateway(tmp_path / "research")
     app = GatewayAsgiApp(gateway, ingress=_ingress(), access=_access(tmp_path, provider))
     token = provider.token()
@@ -1304,7 +1312,7 @@ def test_requests_report_an_unavailable_provider_without_its_text(tmp_path: Path
     async def scenario() -> list[dict[str, Any]]:
         for path in ("/sessions", "/identity/login", "/sessions/session-1/events/stream"):
             response = await _call(app, "GET", path, headers={"authorization": f"Bearer {token}"})
-            assert _refusal(response) == (503, "HW-INGRESS-005")
+            assert _refusal(response) == (status, "HW-INGRESS-005")
         return await _socket(app, headers={"authorization": f"Bearer {token}"})
 
     assert asyncio.run(scenario()) == [

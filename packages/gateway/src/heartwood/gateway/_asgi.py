@@ -141,9 +141,9 @@ class GatewayAsgiApp:
         if route is not None and method == "GET":
             try:
                 valid = await self._subscription_access(headers)
-            except AccessUnavailableError:
+            except AccessUnavailableError as error:
                 await _send_access_response(
-                    send, AccessResponse(503, check_id="gateway-identity-provider")
+                    send, AccessResponse(error.status_code, check_id="gateway-identity-provider")
                 )
                 return
             if valid is None:
@@ -169,9 +169,9 @@ class GatewayAsgiApp:
         if requires_capability:
             try:
                 actor_id = await asyncio.to_thread(self.access.principal, headers)
-            except AccessUnavailableError:
+            except AccessUnavailableError as error:
                 await _send_access_response(
-                    send, AccessResponse(503, check_id="gateway-identity-provider")
+                    send, AccessResponse(error.status_code, check_id="gateway-identity-provider")
                 )
                 return
             if actor_id is None:
