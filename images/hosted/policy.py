@@ -25,6 +25,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+import grpc
 import openshell
 from google.protobuf.json_format import ParseDict
 
@@ -61,47 +62,93 @@ def main() -> None:
     # The gateway refuses a name that a deletion found absent, so each probe has its own;
     # a name has at most 19 characters.
     name = f"probe-{secrets.token_hex(6)}"
-    labels = {"heartwood.project": "policy-probe", "heartwood.attempt": name}
-    created = client.create(
-        workspace=workspace,
-        name=name,
-        labels=labels,
-        spec=openshell_pb2.SandboxSpec(
-            template=openshell_pb2.SandboxTemplate(
-                image=f"{worker['image_repository']}@{worker['image_digest']}",
-                resources={"limits": {"cpu": worker["cpu"], "memory": worker["memory"]}},
-                labels={**labels, "heartwood.role": "policy-probe"},
-            ),
-            policy=policy,
-            providers=[worker["provider"]],
-            environment={
-                "SESSION_API_KEY": secrets.token_urlsafe(32),
-                "HEARTWOOD_SKILL_PLATFORM": "generic",
-            },
-            command=[
-                "/opt/heartwood/.venv/bin/python",
-                "-I",
-                "-B",
-                "-u",
-                "/opt/heartwood/images/worker/launch.py",
-            ],
+    labels = {"heartwood.project": "policy-probe", "heartwood.attempt": secrets.token_hex(16)}
+    spec = openshell_pb2.SandboxSpec(
+        template=openshell_pb2.SandboxTemplate(
+            image=f"{worker['image_repository']}@{worker['image_digest']}",
+            resources={"limits": {"cpu": worker["cpu"], "memory": worker["memory"]}},
+            labels={**labels, "heartwood.role": "policy-probe"},
         ),
+        policy=policy,
+        providers=[worker["provider"]],
+        environment={
+            "SESSION_API_KEY": secrets.token_urlsafe(32),
+            "HEARTWOOD_SKILL_PLATFORM": "generic",
+        },
+        command=[
+            "/opt/heartwood/.venv/bin/python",
+            "-I",
+            "-B",
+            "-u",
+            "/opt/heartwood/images/worker/launch.py",
+        ],
     )
+
+    def remove_probe(sandbox_id: str | None) -> None:
+        try:
+            observed = client.get(name, workspace=workspace)
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.NOT_FOUND:
+                raise
+            if sandbox_id is not None:
+                return
+        else:
+            if (
+                dict(observed.labels) != labels
+                or not observed.id
+                or (sandbox_id is not None and observed.id != sandbox_id)
+            ):
+                raise RuntimeError("the sandbox at the probe name does not match this policy probe")
+            sandbox_id = observed.id
+        deleted = client.delete(name, workspace=workspace, allow_missing=True, timeout_seconds=60)
+        if sandbox_id is None:
+            # After a lost create reply, the gateway's ALREADY_ABSENT records a name fence.
+            if deleted.outcome == openshell.DeletionOutcome.ALREADY_ABSENT:
+                return
+            # A create that reached the gateway first may be found by deletion.
+            if (
+                deleted.outcome
+                not in (openshell.DeletionOutcome.COMPLETED, openshell.DeletionOutcome.ACCEPTED)
+                or not deleted.sandbox_id
+            ):
+                raise RuntimeError("the OpenShell gateway did not resolve the missing policy probe")
+            sandbox_id = deleted.sandbox_id
+        elif deleted.sandbox_id not in (None, sandbox_id):
+            raise RuntimeError("the OpenShell gateway deleted a different sandbox than the probe")
+        client.wait_deleted(
+            name,
+            workspace=workspace,
+            expected_sandbox_id=sandbox_id,
+            timeout_seconds=60,
+        )
+
+    sandbox_id = None
     try:
+        created = client.create(workspace=workspace, name=name, labels=labels, spec=spec)
+        sandbox_id = created.id
         ready = client.wait_ready(name, workspace=workspace, timeout_seconds=180)
         admission = ready.status.configuration_admission
         if (
-            ready.id != created.id
+            ready.id != sandbox_id
             or admission.state != openshell_pb2.CONFIGURATION_ADMISSION_STATE_ACCEPTED
             or re.fullmatch(r"[0-9a-f]{64}", admission.policy_hash) is None
         ):
             raise SystemExit("the session's OpenShell gateway did not admit the worker policy")
         digest = admission.policy_hash
-    finally:
-        client.delete(name, workspace=workspace, allow_missing=True, timeout_seconds=60)
-        client.wait_deleted(
-            name, workspace=workspace, expected_sandbox_id=created.id, timeout_seconds=60
-        )
+    except BaseException as error:
+        if (
+            sandbox_id is None
+            and isinstance(error, grpc.RpcError)
+            and error.code() == grpc.StatusCode.ALREADY_EXISTS
+        ):
+            raise
+        # A create may have reached the gateway before its reply was lost.
+        try:
+            remove_probe(sandbox_id)
+        except BaseException as cleanup_error:
+            raise error from cleanup_error
+        raise
+    remove_probe(sandbox_id)
     updated, count = _DIGEST.subn(f'sandbox_policy_sha256 = "{digest}"', text)
     if count != 1:
         raise SystemExit("the manifest names no sandbox policy digest")
