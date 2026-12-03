@@ -20,6 +20,7 @@ import pytest
         "binary",
         "packaging",
         "missing-cli",
+        "upstream-cli",
         "records-manifest",
         "records-builder",
         "records-binary",
@@ -70,6 +71,7 @@ def test_substituted_native_artifacts_are_rejected_before_docker(
         "builder_sha256": digest(builder),
         "source_revision": "reviewed",
         "version": "1+test",
+        "cli_version": "openshell 1+test",
         "architecture": "amd64",
         "binaries": binaries_sha256,
         "dockerfile_sha256": digest(dockerfile),
@@ -101,6 +103,8 @@ def test_substituted_native_artifacts_are_rejected_before_docker(
     }
     if changed == "missing-cli":
         del binaries_sha256["openshell"]
+    elif changed == "upstream-cli":
+        record["cli_version"] = "openshell 0.1.9"
     elif changed == "records-missing-file":
         del records_sha256["bin/versitygw"]
     elif changed == "records-architecture":

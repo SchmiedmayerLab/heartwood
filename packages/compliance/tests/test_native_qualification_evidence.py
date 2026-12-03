@@ -1109,6 +1109,7 @@ def _reviewed_inputs(tmp_path: Path) -> tuple[Path, Path]:
                 "builder_sha256": _digest(_ROOT / "deploy/build-worker-candidate.py"),
                 "source_revision": gateway_manifest["source"]["revision"],
                 "version": gateway_manifest["version"],
+                "cli_version": "openshell " + gateway_manifest["version"],
                 "architecture": "amd64",
                 "binaries": {
                     name: _digest(artifacts / "bin" / name)

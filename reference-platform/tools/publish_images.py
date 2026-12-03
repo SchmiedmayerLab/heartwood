@@ -91,6 +91,32 @@ def _native() -> Any:  # noqa: ANN401
     return module
 
 
+def _services_image(artifacts: Path, record: dict[str, Any], tag: str) -> None:
+    _run(
+        [
+            "docker",
+            "build",
+            "--platform",
+            f"linux/{record['architecture']}",
+            "--build-context",
+            f"openshell-cli={artifacts.resolve() / 'bin'}",
+            "--build-arg",
+            f"OPENSHELL_CLI_SHA256={record['binaries']['openshell']}",
+            "--file",
+            str(ROOT / "reference-platform/services/Dockerfile"),
+            "--tag",
+            tag,
+            str(ROOT),
+        ]
+    )
+
+
+def build_services(arguments: argparse.Namespace) -> None:
+    """Build the services image with the CLI from a verified gateway candidate."""
+    _, record = _native().verified_gateway(arguments.gateway_artifacts)
+    _services_image(arguments.gateway_artifacts, record, arguments.tag)
+
+
 def build_images(wheels: Path, artifacts: Path, commit: str, work: Path) -> None:
     """Build every image of the commit as heartwood-<name>:publish."""
     _run(
@@ -106,17 +132,7 @@ def build_images(wheels: Path, artifacts: Path, commit: str, work: Path) -> None
     manifest, record = native.verified_gateway(artifacts.resolve())
     gateway = native.gateway_image(artifacts.resolve(), manifest, record, work)
     _run(["docker", "tag", gateway, "heartwood-sandbox-gateway:publish"])
-    _run(
-        [
-            "docker",
-            "build",
-            "--file",
-            str(ROOT / "reference-platform/services/Dockerfile"),
-            "--tag",
-            "heartwood-platform-services:publish",
-            str(ROOT),
-        ]
-    )
+    _services_image(artifacts, record, "heartwood-platform-services:publish")
     funnel = work / "funnel"
     _run(
         [
@@ -338,6 +354,9 @@ def main() -> int:
     """Run the command named on the command line."""
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
+    services = commands.add_parser("build-services", help=build_services.__doc__)
+    services.add_argument("--gateway-artifacts", required=True, type=Path)
+    services.add_argument("--tag", required=True)
     built = commands.add_parser("build", help=build.__doc__)
     built.add_argument("--commit", required=True)
     built.add_argument("--wheels", required=True, type=Path)
@@ -353,7 +372,9 @@ def main() -> int:
     pinned.add_argument("--repository", default="SchmiedmayerLab/heartwood")
     arguments = parser.parse_args()
     try:
-        {"build": build, "push": publish, "values": pin}[arguments.command](arguments)
+        {"build": build, "build-services": build_services, "push": publish, "values": pin}[
+            arguments.command
+        ](arguments)
     except (RecordError, ValueError, subprocess.CalledProcessError) as error:
         print(f"publish_images: {error}", file=sys.stderr)
         return 1

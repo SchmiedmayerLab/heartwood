@@ -254,7 +254,8 @@ Deploy the verified reference `${image}@${digest}`, never the tag.
 
 ### Sandbox Gateway
 
-Heartwood provides a sandbox gateway build: the upstream OpenShell gateway at the revision recorded in `images/worker/candidate/gateway.json`, with the patches listed there, both the Docker and the Kubernetes compute drivers, and version `0.1.9+heartwood.4`, a local version that no upstream release uses.
+Heartwood provides a sandbox gateway build: the upstream OpenShell gateway at the revision recorded in `images/worker/candidate/gateway.json`, with the patches listed there, both the Docker and the Kubernetes compute drivers, and version `0.1.9+heartwood.5`, a local version that no upstream release uses.
+An `UpdateProvider` request must carry the provider’s immutable ID and positive resource version. A changed binding causes the gateway to refuse the update.
 Native qualification runs against this build on both drivers, and revocation and cleanup claims apply to this build only.
 The patches, their purpose and the upstream change that allows their removal are listed in [Testing and Evidence](../architecture/testing.md#candidate-builds).
 

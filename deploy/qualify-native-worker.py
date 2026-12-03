@@ -115,6 +115,7 @@ def verified_gateway(artifacts: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         or record["builder_sha256"] != digest(ROOT / "deploy/build-worker-candidate.py")
         or record["source_revision"] != manifest["source"]["revision"]
         or record["version"] != manifest["version"]
+        or record.get("cli_version") != "openshell " + manifest["version"]
         or record["architecture"] not in {"amd64", "arm64"}
         or set(record["binaries"]) != {"openshell", "openshell-gateway"}
     ):

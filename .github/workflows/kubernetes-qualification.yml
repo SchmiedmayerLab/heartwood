@@ -92,11 +92,17 @@ jobs:
       - name: Build and check candidate images
         if: ${{ !inputs.published-images }}
         run: bash images/worker/build-candidate-images.sh test-results/worker-candidate "${GITHUB_SHA}"
+      - name: Download the gateway candidate for the services CLI
+        if: ${{ !inputs.published-images }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: worker-gateway-candidate-${{ github.sha }}
+          path: test-results/gateway-candidate
       - name: Build the platform services image
         if: ${{ !inputs.published-images }}
         run: >-
-          docker build --file reference-platform/services/Dockerfile
-          --tag heartwood-platform-services:candidate .
+          python3 reference-platform/tools/publish_images.py build-services
+          --gateway-artifacts test-results/gateway-candidate --tag heartwood-platform-services:candidate
       - name: Build the Funnel image
         if: ${{ !inputs.published-images }}
         run: >-

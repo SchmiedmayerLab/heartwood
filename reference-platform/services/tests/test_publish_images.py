@@ -125,6 +125,35 @@ def test_an_unreadable_registry_stops_the_publication(monkeypatch: pytest.Monkey
         assert publish_images._registry_digest("ghcr.io/o/r:tag") is None
 
 
+def test_services_build_consumes_the_verified_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    checked: list[Path] = []
+    native = publish_images._native()
+
+    def verify(artifacts: Path) -> tuple[dict[str, object], dict[str, object]]:
+        checked.append(artifacts)
+        return {}, {"architecture": "arm64", "binaries": {"openshell": "c" * 64}}
+
+    monkeypatch.setattr(native, "verified_gateway", verify)
+    monkeypatch.setattr(publish_images, "_native", lambda: native)
+    monkeypatch.setattr(publish_images, "_run", calls.append)
+    publish_images.build_services(
+        argparse.Namespace(gateway_artifacts=tmp_path, tag="services:test")
+    )
+    assert checked == [tmp_path]
+    [build] = calls
+    assert build[build.index("--build-context") + 1] == f"openshell-cli={tmp_path / 'bin'}"
+    assert build[build.index("--build-arg") + 1] == "OPENSHELL_CLI_SHA256=" + "c" * 64
+    assert build[build.index("--platform") + 1] == "linux/arm64"
+    dockerfile = Path(build[build.index("--file") + 1]).read_text()
+    assert (
+        "COPY --from=openshell-cli --chmod=0555 /openshell /usr/local/bin/openshell" in dockerfile
+    )
+    assert "sha256sum --check --strict" in dockerfile
+
+
 def test_the_gateway_packaging_of_the_qualification_loads() -> None:
     native = publish_images._native()
 

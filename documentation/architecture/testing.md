@@ -81,7 +81,7 @@ GitHub generates revision archives on request and does not keep their bytes stab
 It covers every relative path, its kind (directory, file, executable file or symbolic link), each file's SHA-256 digest and each link's target; compression, timestamps, ownership, other mode bits and the root directory's name are not part of it.
 The build extracts the archive into an empty directory with Python's `data` filter, which refuses entries and links that leave that directory.
 It also refuses hard links and more than 1 GiB of extracted content, and stops before any patch or build step when the digest differs.
-Release assets, such as the OpenShell CLI and CMake, keep the archive digest `sha256`.
+Release assets, such as the hosted gateway image’s OpenShell CLI and CMake, keep the archive digest `sha256`.
 When a pin moves, the mismatch error reports the digest of the tree it found.
 Each carried patch stays until a pinned upstream release provides its behavior and native qualification passes without it:
 
@@ -101,6 +101,7 @@ Each carried patch stays until a pinned upstream release provides its behavior a
 | `gateway-create-after-absence.patch` (OpenShell gateway) | Records a sandbox name that a deletion found absent, rejects a creation under that name for 24 hours, withdraws the record when the deletion finds a sandbox after all, removes expired records, and reports it as a compute capability | None filed | Without it a creation request still in flight can produce a sandbox after a deletion reported its name absent, see [gateway behavior](../operate/platform-requirements.md#sandbox-gateway) | An OpenShell gateway release that provides the behavior and reports `openshell.compute.create-rejects-deleted-name` |
 | `request-admission-release.patch` (OpenShell gateway) | Records the error of a sandbox creation or deletion with a request identifier as its outcome, refuses a repeated delivery within the replay window with `FAILED_PRECONDITION` and reason `REQUEST_FAILED` without executing it, and releases its admission slot after the window | None filed | Without it every failed creation, such as one refused under a name confirmed absent, keeps its admission slot for the life of the gateway's store, and at the limit the gateway refuses every creation with `RESOURCE_EXHAUSTED` | An OpenShell gateway release that records the handler errors of sandbox creation and deletion, refuses a repeated delivery without executing it, keeps the replay authorization and payload checks, and releases their slots after the replay window |
 | `request-admission-lifecycle.patch` (OpenShell gateway) | Records the errors of sandbox start, stop and update requests with a request identifier in the same way | None filed | Without it a failed start, stop or update keeps its slot for the life of the gateway's store, and these slots count toward the same per-caller limit as creations | An OpenShell gateway release that records the handler errors of these three requests, refuses a repeated delivery without executing it, keeps the replay authorization and payload checks, and releases their slots after the replay window |
+| `provider-update-binding.patch` (OpenShell CLI and gateway) | Exposes the profile workspace and checks the immutable provider ID and resource version on update | None filed | A provider name can refer to a replacement with the same version | An OpenShell release that checks both fields before credential publication and exposes the scoped binding from the mutation response after receipt validation |
 
 A patch, or one unit of it, is removed only when all of these hold:
 
@@ -137,9 +138,10 @@ uv run --no-project --python 3.12.15 deploy/build-worker-candidate.py \
   --gateway --gateway-tests --output test-results/gateway-candidate --cache test-results/gateway-cache
 ```
 
-The binary is built with the Docker and Kubernetes compute drivers, and the image is built from the upstream `Dockerfile.gateway` of the pinned source.
+The CLI and gateway binaries come from the same patched source and locked build. The services image verifies the CLI digest from that build.
+The gateway binary is built with the Docker and Kubernetes compute drivers, and the image is built from the upstream `Dockerfile.gateway` of the pinned source.
 A gateway with more than one driver and no `compute_driver` setting selects a driver by detection, so every gateway configuration in this repository sets `compute_driver`.
-`--gateway-tests` first runs the gateway's deletion, request admission and image update tests and the library tests of the Kubernetes driver crate, which include the tests of the patches to those crates, and needs 12 GiB of container memory; a failed or empty test run prevents packaging.
+`--gateway-tests` first runs the gateway's deletion, request admission, provider update and image update tests and the library tests of the Kubernetes driver crate, which include the tests of the patches to those crates, and needs 12 GiB of container memory; a failed or empty test run prevents packaging.
 The cache keeps the Cargo registry and the source archives, named by their recorded digest and verified again on every use; compiled objects are keyed by the manifest, and Cargo rebuilds them when the enabled features change.
 The record binds source, manifest, lockfile, enabled features, binary, and image identities; it establishes build provenance, not byte-identical gateway builds.
 Deployments run a gateway whose binary and packaging a qualification run recorded, or qualify their own build in the same way, as described in [Sandbox Gateway](../operate/platform-requirements.md#sandbox-gateway).

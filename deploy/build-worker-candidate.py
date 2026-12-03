@@ -442,6 +442,10 @@ def _gateway_tests(container: list[str], rust: str, output: Path) -> list[dict[s
             "--test-threads=1",
             "mutation_replay",
             "image_update_tests",
+            "update_provider_client_driven_cas",
+            "update_provider_stale_version_does_not_overwrite_stored_credential",
+            "update_provider_receipts_freeze_targets_before_credential_publication",
+            "update_provider_retirement_failure_preserves_publication_and_receipts",
         ],
         # The Kubernetes driver crate's library tests, which include those of its patch.
         "kubernetes-driver": ["openshell-driver-kubernetes", "--lib", "--jobs", "1"],
@@ -509,7 +513,6 @@ def build_gateway(output: Path, cache: Path, *, gateway_tests: bool = False) -> 
             cache=cache / "archives",
             limit=128 * 1024 * 1024,
         )
-        cli = _source(manifest["cli"][arch], staging / "cli", cache=cache / "archives")
         container = [
             "docker",
             "run",
@@ -567,6 +570,10 @@ def build_gateway(output: Path, cache: Path, *, gateway_tests: bool = False) -> 
             "--release",
             "--package",
             "openshell-gateway",
+            "--package",
+            "openshell-cli",
+            "--bin",
+            "openshell",
             "--bin",
             "openshell-gateway",
             "--no-default-features",
@@ -580,7 +587,13 @@ def build_gateway(output: Path, cache: Path, *, gateway_tests: bool = False) -> 
         binaries = output / "bin"
         binaries.mkdir()
         shutil.copyfile(target / "release/openshell-gateway", binaries / "openshell-gateway")
-        shutil.copyfile(cli / "openshell", binaries / "openshell")
+        cli_version = subprocess.check_output(
+            [*container, manifest["images"]["rust"], "/target/release/openshell", "--version"],
+            text=True,
+        ).strip()
+        if cli_version != "openshell " + manifest["version"]:
+            raise ValueError("Built CLI reports an unexpected version")
+        shutil.copyfile(target / "release/openshell", binaries / "openshell")
         for binary in binaries.iterdir():
             binary.chmod(0o555)
         dockerfile = checkout / "deploy/docker/Dockerfile.gateway"
@@ -598,6 +611,7 @@ def build_gateway(output: Path, cache: Path, *, gateway_tests: bool = False) -> 
             "architecture": arch,
             "version": manifest["version"],
             "features": list(_GATEWAY_FEATURES),
+            "cli_version": cli_version,
             "build": build,
             "tests": tests,
             "source_revision": manifest["source"]["revision"],
