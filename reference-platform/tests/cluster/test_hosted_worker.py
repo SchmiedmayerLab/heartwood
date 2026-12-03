@@ -13,8 +13,9 @@ call through the model route. The next turn exceeds the key's budget and ends wi
 diagnostic, and deleting the server settles what the session incurred. In project demo,
 an operator rotates the session's key: the attached worker fails, and the worker of the
 next start uses the new key. The second researcher cannot start a server of project
-small. Project other exercises a partial model answer, model access withdrawn between
-worker launches, and a local runtime outage.
+small. Project other exercises model access withdrawn between worker launches and a local
+runtime outage. The second researcher's demo session exercises a partial model answer and
+retains its reservation while inference accounting is incomplete.
 """
 
 from __future__ import annotations
@@ -41,10 +42,12 @@ from identity import (
     PLATFORM,
     SECOND,
     SESSIONS,
+    launch_url,
     probe,
     request,
     researcher,
     secret,
+    spawner_token,
 )
 from kube import Cluster
 from test_local_model import LOCAL, _scale
@@ -175,26 +178,10 @@ def test_settlement_records_the_spending_above_the_key_budget(
 ) -> None:
     session = small.session
     small.remove()
-    query = (
-        "import sqlite3,sys;c=sqlite3.connect('/var/lib/heartwood-control/control.sqlite3');"
-        'print(c.execute("SELECT state, amount, incurred FROM reservation WHERE holder=?",'
-        "(sys.argv[1],)).fetchall())"
-    )
     deadline = time.monotonic() + 300
     rows = "[]"
     while time.monotonic() < deadline:
-        result = cluster.kubectl(
-            "exec",
-            f"--namespace={PLATFORM}",
-            "statefulset/heartwood-control",
-            "--",
-            "/opt/heartwood-platform/.venv/bin/python",
-            "-I",
-            "-c",
-            query,
-            f"session:{session}",
-        )
-        rows = result.stdout.strip()
+        rows = _reservation_rows(cluster, session)
         if "settled" in rows:
             break
         time.sleep(5)
@@ -205,6 +192,28 @@ def test_settlement_records_the_spending_above_the_key_budget(
     # per million.
     assert float(incurred) == pytest.approx(0.0025)
     assert float(incurred) > float(amount) - 0.017920
+
+
+def _reservation_rows(cluster: Cluster, session: str) -> str:
+    query = (
+        "import sqlite3,sys;"
+        "c=sqlite3.connect('file:/var/lib/heartwood-control/control.sqlite3?mode=ro',uri=True);"
+        'print(c.execute("SELECT state, amount, incurred FROM reservation WHERE holder=?",'
+        "(sys.argv[1],)).fetchall())"
+    )
+    result = cluster.kubectl(
+        "exec",
+        f"--namespace={PLATFORM}",
+        "statefulset/heartwood-control",
+        "--",
+        "/opt/heartwood-platform/.venv/bin/python",
+        "-I",
+        "-c",
+        query,
+        f"session:{session}",
+    )
+    assert result.returncode == 0, "Could not read the inference reservation"
+    return result.stdout.strip()
 
 
 def test_the_second_researcher_cannot_start_a_server_of_project_small(
@@ -343,9 +352,29 @@ with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as conn:
         assert status in {201, 202}, status
         self.wait_started()
 
+    def stop_retaining_session(self) -> None:
+        self.stop()
+        if not self.session:
+            return
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            workers = self.browser.cluster.kubectl(
+                "get",
+                "pods",
+                "--all-namespaces",
+                f"--field-selector=metadata.namespace=hw-s-{self.session}",
+                "--selector=heartwood.role=worker",
+                "--output=name",
+            )
+            assert workers.returncode == 0, "Could not observe the session's workers"
+            if not workers.stdout.strip():
+                return
+            time.sleep(3)
+        raise AssertionError("Stopping the Hub server did not remove its worker pods")
+
 
 @contextmanager
-def _owned_server(server: _CaseServer) -> Iterator[Server]:
+def _owned_server(server: _CaseServer, *, retain_session: bool = False) -> Iterator[_CaseServer]:
     if server.registration() is not None:
         raise AssertionError("The named test server is already registered")
     if server.registered_session():
@@ -365,7 +394,10 @@ def _owned_server(server: _CaseServer) -> Iterator[Server]:
             if not registered.get("pending"):
                 if not server.session:
                     server.session = server.registered_session()
-                server.remove()
+                if retain_session:
+                    server.stop_retaining_session()
+                else:
+                    server.remove()
                 break
             if time.monotonic() >= deadline:
                 raise AssertionError("Owned server is still pending cleanup")
@@ -402,14 +434,30 @@ def _stop_other_servers(server: _CaseServer) -> None:
         time.sleep(3)
 
 
-@pytest.fixture
-def other(browser: Browser) -> Iterator[Server]:
+@contextmanager
+def _case_server(
+    browser: Browser, subject: str, project: str, *, retain_session: bool = False
+) -> Iterator[_CaseServer]:
     if not browser.cluster.context.startswith("kind-"):
         raise AssertionError("Hosted failure cases require the synthetic kind deployment")
-    server = _CaseServer(browser, FIRST, "other")
+    server = _CaseServer(browser, subject, project)
     server.owner = uuid4().hex
     _stop_other_servers(server)
-    with _owned_server(server):
+    with _owned_server(server, retain_session=retain_session) as started:
+        yield started
+
+
+@pytest.fixture
+def other(browser: Browser) -> Iterator[Server]:
+    with _case_server(browser, FIRST, "other") as server:
+        yield server
+
+
+@pytest.fixture
+def local_outage_server(browser: Browser) -> Iterator[Server]:
+    # The local-outage test runs in its own workflow step. After an outage the proxy
+    # can retain an unresolved admission, so disposing of the cluster removes the session.
+    with _case_server(browser, FIRST, "other", retain_session=True) as server:
         yield server
 
 
@@ -532,19 +580,6 @@ def _require_interruption(log: str, nonce: str) -> None:
         raise AssertionError("Missing backend interruption for the submitted request")
 
 
-def test_an_interrupted_hosted_answer_cannot_request_or_execute_a_tool(
-    other: Server, cluster: Cluster
-) -> None:
-    other.connect(_ROUTE, _MODEL)
-    nonce = uuid4().hex
-    other.command("chat", {"prompt": f"Record the synthetic value. synthetic:interrupt:{nonce}"})
-    _settled_failure(other)
-    result = cluster.kubectl("logs", f"--namespace={PLATFORM}", "deployment/synthetic-model")
-    if result.returncode:
-        raise AssertionError("Could not read the synthetic backend observation")
-    _require_interruption(result.stdout, nonce)
-
-
 def _successful_control(server: Server, prompt: str) -> None:
     _turn(server, prompt)
     server.wait(
@@ -563,8 +598,9 @@ def _local_runtime_logs(cluster: Cluster) -> str:
 
 
 def test_a_stopped_local_runtime_fails_the_hosted_worker_without_fallback(
-    other: Server, proxy: Proxy
+    local_outage_server: Server, proxy: Proxy
 ) -> None:
+    other = local_outage_server
     cluster = other.browser.cluster
     config = cluster.kubectl(
         "get", f"--namespace={PLATFORM}", "configmap/heartwood-control", "--output=json"
@@ -680,3 +716,45 @@ print("model-policy-verified")
     assert other.session == session
     other.connect(_ROUTE, _MODEL)
     _successful_control(other, "Record the synthetic value after restoring model access.")
+
+
+def test_an_interrupted_hosted_answer_cannot_request_or_execute_a_tool(
+    cluster: Cluster, probe_image: str
+) -> None:
+    with probe(cluster, "hw-worker-interrupted", probe_image) as pod:
+        second = Browser(cluster, pod, "researcher-two")
+        second.sign_in_to_hub()
+        # A lost final response leaves accounting open until the kind cluster is removed.
+        with _case_server(second, SECOND, "demo", retain_session=True) as interrupted:
+            interrupted.connect(_ROUTE, _MODEL)
+            nonce = uuid4().hex
+            interrupted.command(
+                "chat", {"prompt": f"Record the synthetic value. synthetic:interrupt:{nonce}"}
+            )
+            _settled_failure(interrupted)
+            result = cluster.kubectl(
+                "logs", f"--namespace={PLATFORM}", "deployment/synthetic-model"
+            )
+            if result.returncode:
+                raise AssertionError("Could not read the synthetic backend observation")
+            _require_interruption(result.stdout, nonce)
+
+            url = launch_url(SECOND, "demo")
+            token = spawner_token(cluster)
+            before = _unaccounted_request_warnings(cluster)
+            status, _ = request(cluster, pod, "DELETE", url, token)
+            assert status == 502
+            assert _unaccounted_request_warnings(cluster) > before
+            assert interrupted.registered_session() == interrupted.session
+            ((state, _, incurred),) = ast.literal_eval(
+                _reservation_rows(cluster, interrupted.session)
+            )
+            assert (state, incurred) == ("held", None)
+            status, answer = request(cluster, pod, "PUT", url, token)
+            assert (status, answer) == (503, {"error": "the session is being deleted"})
+
+
+def _unaccounted_request_warnings(cluster: Cluster) -> int:
+    result = cluster.kubectl("logs", f"--namespace={PLATFORM}", "statefulset/heartwood-control")
+    assert result.returncode == 0, "Could not read the control service's accounting decision"
+    return result.stdout.count("the worker key still has unaccounted requests")
