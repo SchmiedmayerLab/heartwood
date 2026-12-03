@@ -376,9 +376,12 @@ class RecordsAdapter:
         proposal: ExternalActionProposal,
         decision: ExternalActionDecision,
         inputs: tuple[bytes, ...],
+        *,
+        before_send: Callable[[], None] = lambda: None,
     ) -> ExternalActionObservation:
         if len(inputs) != 1:
             raise ExternalActionError("synthetic service requires one input")
+        before_send()
         self.before_submit()
         return self.call(
             "submit_record",

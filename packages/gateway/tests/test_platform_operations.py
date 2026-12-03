@@ -575,7 +575,12 @@ def test_revoked_access_stays_unknown_until_the_platform_answers(tmp_path: Path)
         assert _observed(settled) == "failed"
         assert settled.decision is not None
         with pytest.raises(ExternalActionError):
-            service.adapter.submit(settled.proposal, settled.decision, ())
+            service.adapter.submit(
+                settled.proposal,
+                settled.decision,
+                (),
+                before_send=lambda verify=None: verify()() if verify else None,
+            )
         assert service.jobs.task_count == 0
         assert service.call("create_task", CPU).phase == "proposed"
 

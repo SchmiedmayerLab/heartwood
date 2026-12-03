@@ -1898,6 +1898,8 @@ def test_kubernetes_data_catalog_research_task(infrastructure: KubernetesFixture
         deployment=settings,
         mcp_destinations=(destination,),
         service_tokens=researcher,
+        service_sign_in_binding=lambda: researcher,
+        bound_service_tokens=lambda scope, audience: (researcher(scope, audience), researcher),
         platform_planning=planning,
     )
     try:

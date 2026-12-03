@@ -1106,8 +1106,11 @@ class McpJobAdapter:
         proposal: ExternalActionProposal,
         decision: ExternalActionDecision,
         inputs: tuple[bytes, ...],  # noqa: ARG002
+        *,
+        before_send: Callable[[], None],
     ) -> ExternalActionObservation:
         request = json.loads(proposal.request.request_json)
+        before_send()
         self.submissions.append(decision.command_id)
         operation = self._call(
             "create_task",

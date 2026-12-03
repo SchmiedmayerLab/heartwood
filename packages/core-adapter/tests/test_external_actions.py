@@ -176,8 +176,11 @@ class Platform:
         proposal: ExternalActionProposal,
         decision: ExternalActionDecision,
         inputs: tuple[bytes, ...],
+        *,
+        before_send: Callable[[], None],
     ) -> ExternalActionObservation:
         assert decision.proposal_sha256 == proposal.sha256
+        before_send()
         self.before_submit()
         self.submissions.append(inputs)
         self.after_submit()
@@ -476,6 +479,60 @@ def test_a_coded_refusal_detail_is_one_bounded_line(detail: str) -> None:
         ExternalActionError(detail, code="HW-INGRESS-004")
 
 
+def test_deadline_reached_while_journaling_submission_is_terminal_without_an_effect(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, worker, platform = setup
+    record = propose(service, worker)
+    write_event = service._record_event
+
+    def write_then_expire(kind: EventKind, payload: dict[str, JsonValue]) -> SessionEvent:
+        event = write_event(kind, payload)
+        state = payload.get("record")
+        if isinstance(state, dict) and state.get("phase") == "submitting":
+            service.clock = record.proposal.expires_at.isoformat
+        return event
+
+    monkeypatch.setattr(service, "_record_event", write_then_expire)
+    approval = command(service, record)
+    service.handle(approval)
+    assert latest(service).phase == "expired"
+    assert service.handle(approval).replayed
+    assert service.reconcile_external_actions() == ()
+    assert platform.submissions == []
+    assert platform.observations == []
+
+
+def test_exact_retry_sends_once_after_an_unsent_marker_is_recovered(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, worker, platform = setup
+    record = propose(service, worker)
+    approval = command(service, record)
+    write = service._record_event
+
+    def write_then_change_policy(kind: EventKind, payload: dict[str, JsonValue]) -> SessionEvent:
+        event = write(kind, payload)
+        state = payload.get("record")
+        if isinstance(state, dict) and state.get("phase") == "submitting":
+            platform.policy_sha256 = "0" * 64
+        return event
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_record_event", write_then_change_policy)
+        with pytest.raises(SessionRecoveryError, match="before dispatch"):
+            service.handle(approval)
+    assert latest(service).phase == "authorized"
+    assert service.reconcile_external_actions() == ()
+    assert not platform.submissions
+    platform.policy_sha256 = record.proposal.service_policy_sha256
+    assert service.handle(approval).replayed
+    assert latest(service).phase == "observed"
+    assert service.handle(approval).replayed
+    assert len(platform.submissions) == 1
+    assert service.store.unresolved_command_ids() == ()
+
+
 def test_rechecks_fence_after_slow_policy_callback(setup: Setup) -> None:
     service, worker, platform = setup
     record = propose(service, worker)
@@ -723,6 +780,7 @@ def test_operation_fields_are_bound_and_absent_ones_keep_the_recorded_digest(
     assert proposal.sha256 == hashlib.sha256(content.encode()).hexdigest()
     estimate = ExternalOperationEstimate(state="not-offered")
     variants = [
+        proposal.request.model_copy(update={"endpoint_sha256": "a" * 64}),
         proposal.request.model_copy(update={"project_context_id": "launch-synthetic-1"}),
         proposal.request.model_copy(
             update={"operation": ExternalOperationReview(kind="submit", estimate=estimate)}
@@ -954,6 +1012,34 @@ def test_result_uncertain_delivery_is_never_repeated(setup: Setup, tmp_path: Pat
         assert result_latest(restored).phase == "unknown"
     finally:
         restored.close()
+
+
+def test_result_authority_is_rechecked_after_journaling_delivery(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, worker, platform = setup
+    record = result_proposal(service, worker)
+    original = service.store.commit_event
+
+    def commit(event: SessionEvent, audit: AuditEvent) -> None:
+        original(event, audit)
+        payload = event.payload.get("record")
+        if (
+            event.kind == EventKind.EXTERNAL_RESULT_RECORDED
+            and isinstance(payload, dict)
+            and payload["phase"] == "submitting"
+        ):
+            platform.release_authorized = False
+
+    monkeypatch.setattr(service.store, "commit_event", commit)
+    approval = command(service, record)
+    with pytest.raises(SessionRecoveryError, match="authority changed before delivery"):
+        service.handle(approval)
+    assert worker.contexts == []
+    assert result_latest(service).phase == "authorized"
+    assert service.store.unresolved_command_ids() == (approval.command_id,)
+    service.handle(command(service, record, approved=False))
+    assert result_latest(service).phase == "withdrawn"
 
 
 @pytest.mark.parametrize("fail_phase", ["submitting", "submitted"])
@@ -1463,6 +1549,28 @@ def interrupted_authorization(
     with pytest.raises(CheckpointEvidenceUnavailableError):
         service.handle(approved)
     return record, approved, len(platform.submissions)
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_retained_approval_expiring_during_policy_check_completes_its_receipt(
+    setup: Setup, evidence: tuple[SessionCheckpointEvidence, MemoryS3], refuse: bool
+) -> None:
+    service, _, platform = setup
+    _, client = evidence
+    record, approved, _ = interrupted_authorization(setup, client, False)
+    client.unavailable = False
+
+    def cross_deadline() -> None:
+        service.clock = record.proposal.expires_at.isoformat
+        if refuse:
+            raise ExternalActionError("policy refused")
+
+    platform.check_hook = cross_deadline
+    assert service.handle(approved).replayed
+    assert latest(service).phase == "expired"
+    assert service.store.unresolved_command_ids() == ()
+    assert service.handle(approved).replayed
+    assert not platform.submissions
 
 
 def phase_of(service: SessionService, release: bool) -> str:

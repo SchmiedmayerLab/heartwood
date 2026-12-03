@@ -511,6 +511,8 @@ class SessionGateway:
         mcp_destinations: Sequence[McpDestination] | None = None,
         service_tokens: ServiceTokens | None = None,
         sign_in_revision: Callable[[], int] | None = None,
+        service_sign_in_binding: Callable[[], object | None] | None = None,
+        bound_service_tokens: Callable[[str, str], tuple[str, object] | None] | None = None,
         platform_planning: PlatformPlanningBinding | None = None,
         subscription_provider: SubscriptionProvider | None = None,
         workspace_inspector: WorkspaceInspector | None = None,
@@ -688,8 +690,11 @@ class SessionGateway:
             config_store=self.config_store,
             credential_store=self.credential_store,
             destinations=() if mcp_destinations is None else mcp_destinations,
+            deployment_current=self._mcp_deployment_current,
             service_tokens=service_tokens,
             sign_in_revision=sign_in_revision,
+            sign_in_binding=service_sign_in_binding,
+            bound_service_tokens=bound_service_tokens,
             # A command-line gateway manages the servers of a deployment whose sessions run
             # in workers; it binds tools to sessions only with a worker of its own.
             worker_available=worker_plan_factory is not None
@@ -935,6 +940,7 @@ class SessionGateway:
                             else service.handle(
                                 command,
                                 unavailable_reason=unavailable_reason,
+                                retained_dispatch_refusal=self._deployment_refusal,
                                 reconcile_before_command=not state_reconciled,
                             )
                         )
@@ -1078,7 +1084,10 @@ class SessionGateway:
                 service.handle(command, reconcile_before_command=True)
                 if unavailable_reason is None
                 else service.handle(
-                    command, unavailable_reason=unavailable_reason, reconcile_before_command=True
+                    command,
+                    unavailable_reason=unavailable_reason,
+                    retained_dispatch_refusal=unavailable_reason,
+                    reconcile_before_command=True,
                 )
             )
             if not result.replayed:
@@ -2739,6 +2748,7 @@ class SessionGateway:
             session_id=session_id,
             backend=backend,
             policy_profile=configuration.policy_profile,
+            live_policy=self._policy_profile,
             model_data_handling=configuration.data_handling,
             env=self.env,
             worker_project_id=self.project.project_id,
@@ -3229,6 +3239,18 @@ class SessionGateway:
 
     def _policy_profile(self) -> PolicyProfile:
         return self.config_store.load().policy
+
+    def _mcp_deployment_current(self) -> bool:
+        """Check the active manifest without taking the gateway lock during observation."""
+        deployment = self._deployment
+        if self._deployment_refusal is not None:
+            return False
+        if deployment is None or deployment.manifest is None:
+            return True
+        try:
+            return read_manifest_sha256(deployment.manifest) == deployment.manifest_sha256
+        except DeploymentError:
+            return False
 
     @_serialized_state
     def _deployment_change_refusal(self) -> str | None:

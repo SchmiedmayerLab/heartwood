@@ -385,6 +385,7 @@ def test_other_manifest_changes_stop_dispatch_until_restart(tmp_path: Path, chan
     )
     try:
         gateway.handle(_command(CommandKind.CHAT, {"prompt": "Start."}))
+        assert gateway._mcp_deployment_current()
         if change == "wider":
             _write(manifest, record)
         elif change == "binding":
@@ -401,6 +402,7 @@ def test_other_manifest_changes_stop_dispatch_until_restart(tmp_path: Path, chan
             )
         else:
             manifest.unlink()
+        assert not gateway._mcp_deployment_current()
         result = gateway.handle(_command(CommandKind.CHAT, {"prompt": "Continue."}))
         reasons = [str(event.payload.get("reason")) for event in result.events]
         code = "HW-DEPLOY-001" if change == "unreadable" else "HW-DEPLOY-004"

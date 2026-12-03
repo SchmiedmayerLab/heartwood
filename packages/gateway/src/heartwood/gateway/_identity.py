@@ -25,7 +25,7 @@ import time
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock, RLock
 from typing import Any, Literal, Self
@@ -193,6 +193,8 @@ class _Bearer:
 
     access_token: str
     expires_at: float
+    session_id: str | None = None
+    binding: object = field(default_factory=object)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -329,7 +331,15 @@ class IdentityAccess:
             self._purge()
             signed_in = self._signed_in_locked()
             if self._bearer is None or self._bearer.expires_at < expires_at:
-                self._bearer = _Bearer(token.strip(), expires_at)
+                sid = claims.get("sid")
+                session_id = sid if isinstance(sid, str) and sid else None
+                previous = self._bearer
+                binding = (
+                    previous.binding
+                    if previous is not None and session_id and session_id == previous.session_id
+                    else object()
+                )
+                self._bearer = _Bearer(token.strip(), expires_at, session_id, binding)
             if not signed_in:
                 self._sign_in_revision += 1
         return self._actor
@@ -401,10 +411,22 @@ class IdentityAccess:
         with self._lock:
             return self._sign_in_revision
 
+    def service_sign_in_binding(self) -> object | None:
+        """Return the current token exchange's sign-in identity without exposing credentials."""
+        with self._lock:
+            self._purge()
+            if self._logins:
+                return next(reversed(self._logins.values()))
+            return None if self._bearer is None else self._bearer.binding
+
     def _signed_in_locked(self) -> bool:
         return bool(self._logins) or self._bearer is not None
 
     def service_token(self, scope: str, audience: str) -> str | None:
+        bound = self.bound_service_token(scope, audience)
+        return None if bound is None else bound[0]
+
+    def bound_service_token(self, scope: str, audience: str) -> tuple[str, object] | None:
         """Return a token for one platform service, exchanged for the researcher's token.
 
         The scope and audience come from the deployment manifest. The token is kept in
@@ -418,6 +440,7 @@ class IdentityAccess:
             if subject is None:
                 return None
             sign_in, subject_token = subject
+            binding = sign_in if isinstance(sign_in, _Login) else sign_in.binding
             with self._lock:
                 cached = self._exchanged.get((scope, audience))
                 if (
@@ -425,7 +448,7 @@ class IdentityAccess:
                     and cached.sign_in is sign_in
                     and cached.expires_at - self._clock() > _REFRESH_MARGIN_SECONDS
                 ):
-                    return cached.token
+                    return cached.token, binding
             try:
                 payload = self._token_request(
                     {
@@ -456,7 +479,7 @@ class IdentityAccess:
                     min(self._clock() + lifetime, expires_at, sign_in.expires_at),
                     sign_in,
                 )
-            return token
+            return token, binding
 
     def _exchanged_expiry(self, token: str, audience: str) -> float:
         """Check that an exchanged token names only its service and return its expiry.

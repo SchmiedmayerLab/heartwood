@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Literal, Protocol, Self, cast
 from uuid import UUID
@@ -187,6 +187,7 @@ class ExternalActionRequest(_Record):
     summary: str = Field(min_length=1, max_length=512)
     request_json: str = Field(max_length=_MAX_REQUEST_BYTES)
     inputs: tuple[ExternalInputReference, ...] = Field(default=(), max_length=16)
+    endpoint_sha256: Digest | None = Field(default=None, exclude_if=_absent)
     # The platform project context the operation runs in; its observations must carry it.
     project_context_id: Reference | None = Field(default=None, exclude_if=_absent)
     # The earlier operation a cancellation names, checked against this session's records.
@@ -405,6 +406,13 @@ def validate_external_transition(
             raise ExternalActionError(
                 "authorized operation requires its original dispatch decision"
             )
+    elif (
+        previous.phase == "submitting"
+        and current.phase in {"authorized", "expired"}
+        and current.decision == previous.decision
+    ):
+        # The send boundary established that the operation never reached the adapter transport.
+        return
     elif current.phase not in {"unknown", "observed"} or current.decision != previous.decision:
         raise ExternalActionError("outside operation cannot reuse or change its decision")
 
@@ -431,6 +439,16 @@ def validate_withdrawal(
 def reserved_external_identity(value: str | None) -> bool:
     """Prevent worker events from selecting a gateway-owned operation identity."""
     return value is not None and value.startswith(_OUTSIDE_PREFIX)
+
+
+class BeforeExternalSend(Protocol):
+    """Journal the dispatch and revalidate the open connection before handing off the call."""
+
+    def __call__(
+        self, verify_destination: Callable[[], Callable[[], None]] | None = None, /
+    ) -> None:
+        """Verify the destination after journaling and check its source just before dispatch."""
+        ...
 
 
 class ExternalActionAdapter(Protocol):
@@ -470,8 +488,10 @@ class ExternalActionAdapter(Protocol):
         proposal: ExternalActionProposal,
         decision: ExternalActionDecision,
         inputs: tuple[bytes, ...],
+        *,
+        before_send: BeforeExternalSend,
     ) -> ExternalActionObservation:
-        """Submit once with independently enforced authority through the native service."""
+        """Call before_send after preflight and immediately before the first possible effect."""
         ...
 
     def observe(self, proposal: ExternalActionProposal) -> ExternalActionObservation:
@@ -494,6 +514,6 @@ class ExternalActionAdapter(Protocol):
         model_route_json: str,
         actor_id: str,
         now: datetime,
-    ) -> None:
-        """Independently authorize exact result disclosure to the reviewed model route."""
+    ) -> Callable[[], None] | None:
+        """Authorize disclosure and optionally return a final local credential check."""
         ...

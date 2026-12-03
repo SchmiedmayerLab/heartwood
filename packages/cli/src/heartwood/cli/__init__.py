@@ -1167,6 +1167,12 @@ def _handle_serve(
                     sign_in_revision=access.sign_in_revision
                     if isinstance(access, IdentityAccess)
                     else None,
+                    service_sign_in_binding=access.service_sign_in_binding
+                    if isinstance(access, IdentityAccess)
+                    else None,
+                    bound_service_tokens=access.bound_service_token
+                    if isinstance(access, IdentityAccess)
+                    else None,
                 )
                 if deployment is not None
                 else SessionGateway(project=project)

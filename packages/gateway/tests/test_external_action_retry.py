@@ -89,6 +89,26 @@ def test_gateway_retry_of_the_approval_dispatches_a_retained_authorization_once(
     assert review.outside.submissions == 1
 
 
+@pytest.mark.parametrize("reconcile_in_handle", [False, True])
+def test_manifest_refusal_preserves_retained_approval_for_withdrawal(
+    review: OutsideReview, monkeypatch: pytest.MonkeyPatch, reconcile_in_handle: bool
+) -> None:
+    approved = _interrupted_approval(review)
+    review.gateway._deployment_refusal = "deployment manifest changed"
+    if reconcile_in_handle:
+        monkeypatch.setattr(review.gateway, "_reconcile_before_lock", lambda _: None)
+        monkeypatch.setattr(review.gateway, "_read_under_lock", lambda _: False)
+
+    with pytest.raises(SessionRecoveryError, match="deployment manifest changed"):
+        review.gateway.handle(approved)
+    assert review.phase() == "authorized"
+    assert review.service.store.unresolved_command_ids() == (approved.command_id,)
+
+    review.gateway.handle(review.decision(approved=False))
+    assert review.phase() == "withdrawn"
+    assert review.outside.submissions == 0
+
+
 @pytest.mark.parametrize("fatal", [False, True])
 def test_rejecting_the_review_withdraws_a_retained_approval_through_the_gateway(
     review: OutsideReview, fatal: bool

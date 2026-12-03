@@ -484,7 +484,8 @@ While the journal phase is `submitting` or `unknown`, the gateway neither propos
 A matching observation changes the phase to `observed` and clears that operation's block, even when the service reports the status `unknown`.
 Immediately before submission the gateway rechecks the live worker attempt, project, policy, actor entitlement, validity and input contents, and submits the verified bytes without reopening worker paths.
 
-The decision and submission intent are journaled before the service is contacted; with managed evidence, the authorization is retained outside first, even in buffered mode.
+The approval is journaled before the final dispatch preflight. The submission marker is committed before the gateway hands off the mutating request.
+With managed evidence, the authorization is retained outside before handoff, even in buffered mode.
 An approved operation that could not be sent is sent only by an exact retry of its own approval command; status reads, reconciliation and automatic decisions never send it.
 Denial withdraws an authorization that has not been submitted; an undispatched authorization that reaches the end of its validity interval is recorded as expired and never sent.
 After a review expires, `propose_external_action` for the same worker proposal records the expiry and issues a new identifier and review.

@@ -2030,6 +2030,7 @@ def test_a_bearer_token_is_the_subject_token_only_without_a_browser_sign_in(
     revision = access.sign_in_revision()
     assert access.principal(_bearer(bearer)) == _ACTOR
     assert access.sign_in_revision() == revision + 1
+    bearer_binding = access.service_sign_in_binding()
     # A token that expires earlier does not replace the one already held.
     assert access.principal(_bearer(short)) == _ACTOR
     assert access.principal(_bearer(bearer)) == _ACTOR
@@ -2041,6 +2042,9 @@ def test_a_bearer_token_is_the_subject_token_only_without_a_browser_sign_in(
 
     # A browser sign-in takes over, and its own service token replaces the earlier one.
     _sign_in(access, provider)
+    browser_binding = access.service_sign_in_binding()
+    assert browser_binding is not None
+    assert browser_binding is not bearer_binding
     # Neither a browser sign-in nor another token while a token is live is a new sign-in.
     another = provider.token(exp=int(time.time()) + 200)
     assert access.principal(_bearer(another)) == _ACTOR
@@ -2049,6 +2053,9 @@ def test_a_bearer_token_is_the_subject_token_only_without_a_browser_sign_in(
     assert signed_in != bearer
     assert access.service_token("svc-data", "heartwood-data") != from_bearer
     assert provider.exchanges[-1]["subject_token"] == signed_in
+    _sign_in(access, provider)
+    assert access.service_sign_in_binding() is not browser_binding
+    assert access.sign_in_revision() == revision + 1
 
     # The bearer token is forgotten when it expires, whether or not a sign-in is live.
     clock.now += 301
@@ -2062,6 +2069,21 @@ def test_a_bearer_token_is_the_subject_token_only_without_a_browser_sign_in(
     for secret in (bearer, short, another):
         assert secret not in repr(access)
         assert secret not in repr(vars(access)["_bearer"])
+
+
+def test_service_sign_in_binding_tracks_verified_bearer_sessions(tmp_path: Path) -> None:
+    provider = _Provider()
+    access = _access(tmp_path, provider)
+    now = int(time.time())
+    assert access.principal(_bearer(provider.token(sid="session-one", exp=now + 200))) == _ACTOR
+    binding = access.service_sign_in_binding()
+    assert binding is not None
+    assert access.principal(_bearer(provider.token(sid="session-one", exp=now + 300))) == _ACTOR
+    assert access.service_sign_in_binding() is binding
+    assert access.principal(_bearer(provider.token(sid="session-two", exp=now + 400))) == _ACTOR
+    replacement = access.service_sign_in_binding()
+    assert replacement is not None
+    assert replacement is not binding
 
 
 def _listed_servers(gateway: SessionGateway) -> list[dict[str, Any]]:

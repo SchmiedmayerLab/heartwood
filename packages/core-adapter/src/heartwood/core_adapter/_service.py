@@ -261,6 +261,7 @@ class SessionService:
         platform_adapter: PlatformAdapter,
         backend: AgentBackend,
         policy_profile: PolicyProfile | None = None,
+        live_policy: Callable[[], PolicyProfile] | None = None,
         model_data_handling: ModelDataHandling | None = None,
         env: Mapping[str, str] | None = None,
         clock: Callable[[], str] | None = None,
@@ -278,6 +279,7 @@ class SessionService:
         self.platform_adapter = platform_adapter
         self.backend = backend
         self.policy_profile = policy_profile or platform_adapter.default_policy_profile()
+        self._live_policy = live_policy or (lambda: self.policy_profile)
         self.policy = ModelPolicyEngine(self.policy_profile)
         # The declared handling of the route this service's backend was built with.
         self.model_data_handling = model_data_handling
@@ -371,6 +373,7 @@ class SessionService:
         session_id: str = "session-main",
         backend: AgentBackend | None = None,
         policy_profile: PolicyProfile | None = None,
+        live_policy: Callable[[], PolicyProfile] | None = None,
         model_data_handling: ModelDataHandling | None = None,
         env: Mapping[str, str] | None = None,
         clock: Callable[[], str] | None = None,
@@ -398,6 +401,7 @@ class SessionService:
                 else backend
             ),
             policy_profile=policy_profile,
+            live_policy=live_policy,
             model_data_handling=model_data_handling,
             env=active_env,
             clock=clock,
@@ -416,6 +420,7 @@ class SessionService:
         command: SessionCommand,
         *,
         unavailable_reason: str | None = None,
+        retained_dispatch_refusal: str | None = None,
         reconcile_before_command: bool = True,
     ) -> SessionResult:
         """Handle one command, persist events, and append audit records."""
@@ -435,7 +440,12 @@ class SessionService:
             if self._closing:
                 raise RuntimeError("Session service is closed")
             if reconciling:
-                reconciled = (*observed, *self._recover_approval_commands_locked(command))
+                reconciled = (
+                    *observed,
+                    *self._recover_approval_commands_locked(
+                        command, dispatch_refusal=retained_dispatch_refusal
+                    ),
+                )
             elif command_kind == CommandKind.AUDIT_EXPORT.value:
                 reconciled = self._recover_approval_commands_locked(journal_only=True)
             elif (
@@ -444,7 +454,9 @@ class SessionService:
             ):
                 # An exact retry resumes its retained outside authorization even when the
                 # caller has already reconciled, because reads never dispatch it.
-                reconciled = self._recover_external_approvals_locked(command)
+                reconciled = self._recover_external_approvals_locked(
+                    command, dispatch_refusal=retained_dispatch_refusal
+                )
             else:
                 reconciled = ()
             if reconciled:
@@ -2470,7 +2482,7 @@ class SessionService:
         return False
 
     def _recover_external_approvals_locked(
-        self, command: SessionCommand | None = None
+        self, command: SessionCommand | None = None, *, dispatch_refusal: str | None = None
     ) -> tuple[SessionEvent, ...]:
         """Resume only proven pre-dispatch decisions; never repeat uncertain effects.
 
@@ -2517,6 +2529,8 @@ class SessionService:
                     or self._worker_admission_error_locked() is not None
                 ):
                     continue
+                if dispatch_refusal is not None:
+                    raise SessionRecoveryError(dispatch_refusal)
                 assert decided.decision is not None
                 decision = decided.decision
                 # The command receipt remains authoritative. This envelope is used only
@@ -2553,10 +2567,20 @@ class SessionService:
         return tuple(recovered)
 
     def _recover_approval_commands_locked(
-        self, command: SessionCommand | None = None, *, journal_only: bool = False
+        self,
+        command: SessionCommand | None = None,
+        *,
+        journal_only: bool = False,
+        dispatch_refusal: str | None = None,
     ) -> tuple[SessionEvent, ...]:
         """Finish approvals whose retained state makes recovery unambiguous."""
-        recovered = [] if journal_only else list(self._recover_external_approvals_locked(command))
+        recovered = (
+            []
+            if journal_only
+            else list(
+                self._recover_external_approvals_locked(command, dispatch_refusal=dispatch_refusal)
+            )
+        )
         self._known_source_event_ids_locked()
         for command_id in self.store.unresolved_command_ids():
             events = self.replay_events()

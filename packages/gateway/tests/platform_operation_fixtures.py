@@ -11,7 +11,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Never
@@ -221,14 +221,24 @@ class SignIn:
     issuer: FakeTokenIssuer | None = None
     attempts: int = 0
     revision: int = 0
+    binding: object = field(default_factory=object)
 
     def sign_in_again(self) -> None:
         """Sign in again after the sign-in ended: live, and a new sign-in revision."""
         self.state = "live"
         self.revision += 1
+        self.binding = object()
 
     def sign_in_revision(self) -> int:
         return self.revision
+
+    def sign_in_binding(self) -> object | None:
+        return self.binding if self.state == "live" else None
+
+    def bound_token(self, scope: str, audience: str) -> tuple[str, object] | None:
+        binding = self.binding
+        token = self(scope, audience)
+        return None if token is None else (token, binding)
 
     def __call__(self, scope: str, audience: str) -> str | None:
         del scope
@@ -305,6 +315,8 @@ def job_platform(
             platform_planning=binding,
             service_tokens=sign_in,
             sign_in_revision=None if sign_in is None else sign_in.sign_in_revision,
+            service_sign_in_binding=None if sign_in is None else sign_in.sign_in_binding,
+            bound_service_tokens=None if sign_in is None else sign_in.bound_token,
             env={},
         )
         profile = ModelProfile(

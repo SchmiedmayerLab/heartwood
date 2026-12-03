@@ -46,6 +46,10 @@ if TYPE_CHECKING:
     from heartwood.core_adapter._service import SessionService
 
 
+class _SubmissionExpiredError(ExternalActionError):
+    """The trusted clock reached the deadline before submission."""
+
+
 def propose_external_action_locked(
     service: SessionService, source_event_id: str
 ) -> tuple[SessionEvent, ...]:
@@ -243,6 +247,13 @@ def decide_external_action(
             decision=current.decision or decision,
         )
     except Exception as error:
+        if (
+            current.phase == "authorized"
+            and approved
+            and external_now(service.clock) >= proposal.expires_at
+        ):
+            boundary = close_external(service, current, "expired")
+            return (boundary, *service._checkpoint_boundary(boundary))
         # Only a refusal the adapter coded is shown with its detail; other text stays out.
         return (
             service._record_event(
@@ -265,15 +276,62 @@ def decide_external_action(
     assert adapter is not None
     assert intent.decision is not None
     decision = intent.decision
-    emitted.append(_record_external(service, intent.model_copy(update={"phase": "submitting"})))
-    try:
+    stage: Literal["preflight", "journaling", "expired", "dispatch"] = "preflight"
+
+    def before_send(verify_destination: Callable[[], Callable[[], None]] | None = None, /) -> None:
+        nonlocal stage
+        if stage != "preflight":
+            raise ExternalActionError("outside submission already started")
         _check_external_authority(service, proposal)
-        observation = adapter.submit(proposal, decision, tuple(inputs))
+        stage = "journaling"
+        marker_written = False
+        try:
+            emitted.append(
+                _record_external(service, intent.model_copy(update={"phase": "submitting"}))
+            )
+            marker_written = True
+            check_source = None if verify_destination is None else verify_destination()
+            _check_external_authority(service, proposal)
+            if check_source is not None:
+                check_source()
+                if external_now(service.clock) >= proposal.expires_at:
+                    raise _SubmissionExpiredError("outside approval expired before dispatch")
+        except _SubmissionExpiredError:
+            emitted.append(close_external(service, intent, "expired"))
+            stage = "expired"
+            raise
+        except Exception:
+            if marker_written:
+                if external_now(service.clock) >= proposal.expires_at:
+                    emitted.append(close_external(service, intent, "expired"))
+                    stage = "expired"
+                    raise
+                # No handoff occurred. Keep the approval withdrawable and the receipt unresolved.
+                emitted.append(_record_external(service, intent))
+                raise SessionRecoveryError("Outside authority changed before dispatch") from None
+            raise
+        stage = "dispatch"
+
+    try:
+        observation = adapter.submit(proposal, decision, tuple(inputs), before_send=before_send)
+        if stage != "dispatch":
+            raise ExternalActionError("outside adapter omitted the dispatch boundary")
         result = ExternalActionRecord(
             phase="observed", proposal=proposal, decision=decision, observation=observation
         )
         result = ExternalActionRecord.model_validate_json(result.model_dump_json())
     except Exception:
+        if stage == "expired":
+            return tuple(emitted)
+        if stage == "preflight":
+            if external_now(service.clock) >= proposal.expires_at:
+                emitted.append(close_external(service, intent, "expired"))
+                return tuple(emitted)
+            # Adapter errors may contain service credentials. Keep the authorization withdrawable.
+            raise SessionRecoveryError("Outside preflight failed before dispatch") from None
+        if stage != "dispatch":
+            # A journal failure must propagate.
+            raise
         result = ExternalActionRecord(phase="unknown", proposal=proposal, decision=decision)
     emitted.append(_record_external(service, result))
     return tuple(emitted)
@@ -345,10 +403,29 @@ def decide_external_result(
     assert intent.decision is not None
     decision = intent.decision
     emitted.append(_record_external(service, intent.model_copy(update={"phase": "submitting"})))
+    try:
+        assert adapter is not None
+        check_source = adapter.check_result_policy(
+            outside,
+            proposal.content_json,
+            proposal.model_route_json,
+            command.actor_id,
+            external_now(service.clock),
+        )
+        _check_result_authority(service, proposal)
+        if check_source is not None:
+            check_source()
+            if external_now(service.clock) >= proposal.expires_at:
+                raise ExternalActionError("outside result review expired before delivery")
+    except Exception:
+        if external_now(service.clock) >= proposal.expires_at:
+            emitted.append(close_external(service, intent, "expired"))
+            return tuple(emitted)
+        emitted.append(_record_external(service, intent))
+        raise SessionRecoveryError("Outside result authority changed before delivery") from None
     stream: tuple[BackendEvent, ...] = ()
     phase: Literal["unknown", "submitted"]
     try:
-        _check_result_authority(service, proposal)
         stream = service._worker_request(
             lambda: service.backend.submit_context(
                 session_id=command.session_id, content=proposal.message
@@ -541,7 +618,7 @@ def _authorized_adapter(
 ) -> ExternalActionAdapter | None:
     """Return the outside service only while the proposing worker and both policies still hold."""
     lease, adapter = service._worker_lease, service._external_actions
-    policy_sha256 = gateway_policy_sha256(service.policy_profile)
+    policy_sha256 = gateway_policy_sha256(service._live_policy())
     if (
         lease is None
         or adapter is None
@@ -557,13 +634,6 @@ def _authorized_adapter(
 
 
 def _check_external_authority(service: SessionService, proposal: ExternalActionProposal) -> None:
-    adapter = _authorized_adapter(service, proposal)
-    if (
-        adapter is None
-        or proposal.request.tool_name not in adapter.tool_names
-        or not proposal.created_at <= external_now(service.clock) < proposal.expires_at
-    ):
-        raise ExternalActionError("outside operation authority is stale or unavailable")
     # A lost reply or timeout may have caused an effect; reconcile it before another call.
     if any(
         item.proposal.operation_id != proposal.operation_id
@@ -574,6 +644,16 @@ def _check_external_authority(service: SessionService, proposal: ExternalActionP
         raise ExternalActionError(
             "an earlier operation on this service has an unknown outcome; reconcile it first"
         )
+    adapter = _authorized_adapter(service, proposal)
+    now = external_now(service.clock)
+    if now >= proposal.expires_at:
+        raise _SubmissionExpiredError("outside approval expired before dispatch")
+    if (
+        adapter is None
+        or proposal.request.tool_name not in adapter.tool_names
+        or now < proposal.created_at
+    ):
+        raise ExternalActionError("outside operation authority is stale or unavailable")
 
 
 def _check_target(request: ExternalActionRequest, target: ExternalActionRecord | None) -> None:
