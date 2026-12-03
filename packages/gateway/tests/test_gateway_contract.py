@@ -15,7 +15,7 @@ import os
 import shutil
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import UnixStreamServer
@@ -56,6 +56,7 @@ from heartwood.gateway import (
     LocalModelSelection,
     ModelArtifact,
     ModelArtifactCatalog,
+    ModelArtifactError,
     ModelCatalogService,
     ModelDownload,
     ModelProfile,
@@ -3383,6 +3384,76 @@ def test_user_selected_model_plan_persists_across_gateway_restart(
 
     assert restored == path
     assert restored.read_bytes() == b"content"
+
+
+def test_a_saved_short_window_selection_accepts_a_new_plan_for_the_same_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = ProjectContext(tmp_path)
+    path = project.models_dir / "hf-legacy-123456789abc" / "model.gguf"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"content")
+    legacy = LocalModelSelection(
+        artifact_id=path.parent.name,
+        path=str(path),
+        display_name="Research Model",
+        runtime="llama-cpp",
+        source_repository="example/research-model-gguf",
+        source_revision="1" * 40,
+        source_path=path.name,
+        size_bytes=7,
+        minimum_free_bytes=7,
+        license_posture="Source model card reports apache-2.0.",
+        artifact_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        context_window=18_432,
+        maximum_context_window=32_768,
+        minimum_resource_envelope="Estimated minimum resources",
+        recommended_resource_envelope="Recommended resources",
+        catalog_source="user-selected",
+    )
+    _gateway(tmp_path).config_store.select_local_model(legacy)
+    gateway = _gateway(tmp_path)
+    selection = gateway.config_store.load().local_model
+    assert selection is not None
+    monkeypatch.setattr(
+        gateway.local_models, "local_runtime_installed", lambda runtime: runtime == "llama-cpp"
+    )
+    models = cast(list[dict[str, object]], gateway.model_artifacts()["models"])
+    saved = next(model for model in models if model["model_id"] == legacy.artifact_id)
+    assert saved["selected"] is True
+    assert saved["available"] is False
+    assert "at least 32,768 tokens" in str(saved["availability_reason"])
+
+    updated = replace(legacy.to_choice(), context_window=32_768)
+    planned = replace(updated, artifact_sha256="0" * 64)
+    monkeypatch.setattr(
+        gateway.local_models.model_repository,
+        "plan",
+        lambda *_args, **_kwargs: LocalModelDownloadPlan(planned, "Selected automatically"),
+    )
+    with pytest.raises(ModelRepositoryError, match="managed model id collision"):
+        gateway.download_custom_local_model_now(updated.source_repository)
+    assert gateway.config_store.load().local_model == selection
+
+    planned = updated
+    monkeypatch.setattr(
+        "huggingface_hub.hf_hub_download",
+        lambda *_args, **_kwargs: pytest.fail("the pinned model must be verified from its cache"),
+    )
+    path.write_bytes(b"changed")
+    with pytest.raises(
+        ModelArtifactError, match="existing model artifact is incomplete or modified"
+    ):
+        gateway.download_custom_local_model_now(updated.source_repository)
+    assert gateway.config_store.load().local_model == selection
+
+    path.write_bytes(b"content")
+    assert gateway.download_custom_local_model_now(updated.source_repository) == path
+    selected = gateway.config_store.load().local_model
+    assert selected is not None
+    assert selected.artifact_id == legacy.artifact_id
+    assert selected.artifact_sha256 == legacy.artifact_sha256
+    assert selected.context_window == 32_768
 
 
 def test_gateway_downloads_recommended_artifacts_and_snapshots_through_one_interface(

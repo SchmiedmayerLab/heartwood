@@ -373,6 +373,23 @@ def test_a_deletion_that_keeps_conflicting_leaves_the_attempt_fenced(
     assert kubernetes.removed == ["sandbox-1"]
 
 
+def test_a_deletion_whose_deadline_has_elapsed_never_reaches_the_gateway(
+    kubernetes: _Kubernetes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = kubernetes.attempt.launch(kubernetes.intent)
+    requests = kubernetes.answer_deletions(monkeypatch)
+    readings = iter((0.0, float(worker_native._DELETION_SECONDS)))
+    monkeypatch.setattr(worker_native, "monotonic", lambda: next(readings))
+
+    with pytest.raises(WorkerAttemptError, match="deletion requires reconciliation"):
+        kubernetes.attempt.revoke(kubernetes.record("fenced", runtime))
+
+    assert requests == []
+    assert kubernetes.pauses == []
+    assert kubernetes.removed == []
+    assert kubernetes.sandboxes.running
+
+
 @pytest.mark.parametrize("expiration", ["oversleep", "slow-found", "slow-not-found"])
 def test_retries_stop_at_the_deletion_time_limit(
     kubernetes: _Kubernetes, monkeypatch: pytest.MonkeyPatch, expiration: str
