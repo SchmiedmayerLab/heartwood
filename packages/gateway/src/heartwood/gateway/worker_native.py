@@ -59,9 +59,9 @@ from heartwood.gateway.worker_volumes import (
     container_runtime_sha256,
 )
 
-# The pinned sandbox gateway returns these statuses for a creation request only before it
-# asks its compute driver, Docker or Kubernetes, to create the sandbox, and it maps every
-# driver creation error to another status; any other failure may still leave one created.
+# For Heartwood's creation request, which has no service exposures, the pinned gateway
+# returns these statuses before it asks its Docker or Kubernetes driver to create the sandbox.
+# The gateway maps driver creation errors to other statuses, which may leave a sandbox created.
 # A credential store can also answer with one of them after the gateway recorded the sandbox
 # and before it asks the driver; the gateway then removes that record or marks it deleting,
 # and revocation deletes whatever the gateway still reports. The request admission that the
@@ -83,6 +83,7 @@ _CREATION_REJECTED_GATEWAY = (
         "70bf2811f124c5cedb29a7b1add4ed69f513995ffbe455d09167d2c7f5ffde7d",
         "a2938af2d3f8b19ff85acd1c141eb7d709d15df0ac653a20656ef02e14e649a0",
         "96aad5e517f7337631ab815c7316cc7313d75106e2a3a3cc904206e17200b1f6",
+        "d7c2136f2844dce059661f8be1440efcc7a17376edd7b100a8f548d2038f0537",
     ),
 )
 
