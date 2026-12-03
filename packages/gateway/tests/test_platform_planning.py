@@ -416,7 +416,7 @@ def test_budget_change_with_conflicting_observations_at_one_instant(
             "platform_record_ref": "synthetic-budget:budget-compute:3",
         }
     )
-    observations = (baseline, drop)
+    observations: tuple[BudgetObservation, ...] = (baseline, drop)
     if has_later_observation:
         later = baseline.model_copy(
             update={"observed_at": estimate.created_at + timedelta(minutes=1)}
