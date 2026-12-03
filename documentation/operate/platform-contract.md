@@ -480,7 +480,8 @@ The adapter's contract:
 
 `SessionService.propose_external_action` turns a retained worker proposal into a review with a gateway-issued operation identifier, the complete request, input digests, destination, worker identity, policy revision and a five-minute validity interval.
 The approve and deny commands bind the full proposal digest.
-While another operation on the same service is being submitted or has an unknown outcome, the gateway neither proposes nor sends another one; reconciliation through `observe` comes first.
+While the journal phase is `submitting` or `unknown`, the gateway neither proposes nor sends another operation from that session to the same service.
+A matching observation changes the phase to `observed` and clears that operation's block, even when the service reports the status `unknown`.
 Immediately before submission the gateway rechecks the live worker attempt, project, policy, actor entitlement, validity and input contents, and submits the verified bytes without reopening worker paths.
 
 The decision and submission intent are journaled before the service is contacted; with managed evidence, the authorization is retained outside first, even in buffered mode.
@@ -626,7 +627,8 @@ The gateway does the following:
   A denial after the researcher approved shows the platform's report with HW-PLAN-006.
   A reported balance or estimate never guarantees admission, and an approval neither reserves funds nor raises a limit.
 - **Status:** a submitted or queued operation is shown as pending, then as running, completed, failed, cancelled or denied.
-  A lost reply or a timeout leaves the outcome unknown until the observation tool reports it, and until then nothing else is proposed to or sent to that service.
+  After a lost reply or a timeout, the gateway neither proposes nor sends another operation from that session to the same service until it records a matching observation.
+  If the platform reports `unknown` in that observation, the operation no longer blocks further submissions and the session still shows HW-OPS-003.
   An identifier the service never received is reported as failed and refused afterwards, so such an operation settles without a second submission.
 - **Cancellation:** the worker names an earlier operation by its identifier.
   The gateway proposes the cancellation only for an operation this session sent to the same service under the same launch context, shows that operation in the review, and sends `target_operation_id` from its own record.
@@ -878,7 +880,8 @@ Only an observation with the status `completed` carries a `result`.
 Every call needs an outside operation review and a separate result release review; no review mode decides either.
 Disabling or disconnecting a server, changing its tools, or an expired token refuses pending calls, and completed remote work is not undone.
 A call whose reply is lost or times out is recorded with an unknown outcome.
-The gateway reconciles it through the observation tool, and until then it neither opens review of another call to the same service nor sends one already reviewed.
+Until the gateway records a matching observation, it neither opens a new outside operation review nor sends an already reviewed call for that session and service.
+A matching reply from the observation tool clears the block for that operation even if the service reports `unknown`.
 An operation reported as submitted, queued or running is observed again until it finishes, and its result release is offered on the next check after that.
 
 Denying a review sends nothing.

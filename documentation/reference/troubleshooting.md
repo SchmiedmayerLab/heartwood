@@ -521,11 +521,12 @@ Read the platform record, revise the job, and let the agent propose it again; He
 
 ### `HW-OPS-003`: A Platform Operation Has an Unknown Outcome
 
-The reply to a submission or cancellation was lost or did not arrive within the destination's time limit, so the platform may or may not have received it.
-Heartwood asks the service's status tool about the same operation identifier until the platform reports it, and proposes or sends nothing else to that service meanwhile.
+After a lost reply or a timeout, Heartwood asks the service's status tool about the same submission or cancellation.
+Until Heartwood records a matching observation, it neither proposes nor sends another operation from this session to the same service.
+If the platform reports `unknown` in a matching observation, that operation no longer blocks submissions and HW-OPS-003 remains visible.
 An operation the platform never received is reported as failed.
 When the condition persists, check that the job service is reachable and that the token for it is valid.
-While the outcome stays unknown, no other job on that service can be submitted or cancelled from this session; use the platform's own tools for running jobs meanwhile.
+While waiting for a matching observation, use the platform's own tools for running jobs.
 Operations from a session whose platform launch context has since changed cannot be reconciled from a new launch context.
 That service then stays blocked for the rest of the session; start a new session to submit jobs to it again.
 
