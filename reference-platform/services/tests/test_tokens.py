@@ -127,6 +127,22 @@ def test_rotated_key_is_fetched(key: SigningKey) -> None:
     assert tokens.verify(current.token()).subject == "researcher-1"
 
 
+def test_retired_cached_key_is_refused_after_refresh(key: SigningKey) -> None:
+    now = [0.0]
+    current = key
+    tokens = ResearcherTokens(ISSUER, AUDIENCE, lambda: current.key_set(), clock=lambda: now[0])
+    token = key.token()
+    assert tokens.verify(token).project == "demo"
+
+    current = SigningKey(key_id="rotated")
+    now[0] = 30.0
+    with pytest.raises(AuthenticationError, match="unknown signing key"):
+        tokens.verify(token)
+
+    assert tokens.verify(current.token()).project == "demo"
+    assert current.fetches == 1
+
+
 def test_listed_service_account_is_accepted() -> None:
     reviews = TokenReviews()
     services = ServiceTokens(reviews.review, AUDIENCE, frozenset({HUB}))
@@ -152,15 +168,22 @@ def test_other_service_account_tokens_are_refused(status: dict[str, Any]) -> Non
         services.verify("token")
 
 
-def test_failed_key_fetch_is_retried_by_the_next_token(key: SigningKey) -> None:
-    failing = [True]
+@pytest.mark.parametrize("warm_cache", [False, True], ids=["first-fetch", "stale-cache"])
+def test_failed_key_fetch_is_retried_by_the_next_token(key: SigningKey, warm_cache: bool) -> None:
+    now = [0.0]
+    failing = [False]
 
     def fetch() -> dict[str, Any]:
         if failing[0]:
             raise ConnectionError
         return key.key_set()
 
-    tokens = ResearcherTokens(ISSUER, AUDIENCE, fetch, clock=lambda: 0.0)
+    tokens = ResearcherTokens(ISSUER, AUDIENCE, fetch, clock=lambda: now[0])
+    if warm_cache:
+        tokens.verify(key.token())
+        now[0] = 30.0
+
+    failing[0] = True
     with pytest.raises(ConnectionError):
         tokens.verify(key.token())
 

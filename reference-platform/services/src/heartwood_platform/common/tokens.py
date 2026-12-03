@@ -26,7 +26,7 @@ import jwt
 _LOGGER = logging.getLogger(__name__)
 _PROJECT_CLIENT = re.compile(r"hw-proj-([a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)")
 _REQUIRED_CLAIMS = ["exp", "iat", "iss", "aud", "sub", "azp"]
-# Lower bound between two key fetches, so unknown key identifiers cannot flood Keycloak.
+# Lifetime of a fetched key set, including when a token names a key it contains.
 _KEY_REFRESH_SECONDS = 30.0
 
 
@@ -69,9 +69,8 @@ class ResearcherTokens:
         with self._lock:
             now = self._clock()
             stale = self._fetched_at is None or now - self._fetched_at >= _KEY_REFRESH_SECONDS
-            if key_id not in self._keys and stale:
-                # A failed fetch raises and leaves the time unset, so the next token
-                # fetches again.
+            if stale:
+                # A failed fetch leaves the cache stale, so the next token fetches again.
                 keys = jwt.PyJWKSet.from_dict(self._fetch_keys()).keys
                 self._keys = {key.key_id: key for key in keys if key.key_id is not None}
                 self._fetched_at = now
