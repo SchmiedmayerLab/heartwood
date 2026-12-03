@@ -90,8 +90,8 @@ class SessionInference(Protocol):
         repeated call returns the same amount.
         """
 
-    def settled(self, session: str) -> bool:
-        """Return whether a session's inference is settled."""
+    def launch_closed(self, session: str) -> bool:
+        """Return whether a session has started closing and cannot launch."""
 
     def forget(self, session: str) -> None:
         """Remove what is kept about a deleted session's inference."""
@@ -286,8 +286,7 @@ class LaunchService:
             subject, project, create=True, selection=self._dataset_selection(project)
         )
         assert session is not None
-        if self._inference is not None and self._inference.settled(session.id):
-            # A deletion settled the session and did not finish; it must be completed first.
+        if self._inference is not None and self._inference.launch_closed(session.id):
             raise SessionError("the session is being deleted")
         # Admission: a session runs only with a reservation, which it keeps until it is
         # deleted. A relaunch keeps the reservation of the first launch, and a refused

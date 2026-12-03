@@ -21,6 +21,7 @@ It is kept apart from the Heartwood application packages under `packages/`.
 | `chart/heartwood-platform/` | Helm chart of the platform; `values-kind.yaml` and `values-gke.yaml` hold the cluster-specific values |
 | `cluster/` | kind cluster fixture: configuration, creation and deletion scripts, the network policy controls and the chart installation script |
 | `images/funnel/` | Build of the Funnel image: `funnel.json` with the pinned source and its recorded patches, the patches and the `Dockerfile` |
+| `images/litellm/` | Docker build context for the platform proxy, based on the pinned non-root LiteLLM release |
 | `infrastructure/gke/` | OpenTofu configuration of the GKE cluster; see its [README](infrastructure/gke/README.md) |
 | `services/` | Python project `heartwood-reference-platform` with its own `pyproject.toml` and `uv.lock`; package `heartwood_platform` in `src/`, service and chart template tests in `tests/`, and the `Dockerfile` of the platform services image |
 | `tests/cluster/` | Tests that run against a cluster with the chart installed |
@@ -72,11 +73,12 @@ The platform is for synthetic and open data only, as [Permitted Data](#permitted
 | OpenShell objects | `files/openshell-session.json`, the objects of one session namespace |
 
 Every image in `values.yaml` is pinned by digest or has no default, and `values.schema.json` rejects an image reference without a digest.
+`images.litellm` requires the digest of the proxy built from `images/litellm/`.
 `images.platformServices` has no default and is set at installation to the image built from `services/Dockerfile`.
 `images.openshellGateway` and `images.hostedGateway` have no default either.
 `images.hostedGateway` is the `hosted-gateway-image` stage of `images/Dockerfile`, and `hub.worker.image` names the worker image by digest.
 `values-kind.yaml` sets `images.openshellGateway` to the published OpenShell 0.1.9 gateway, `sessions.stagingImages` and `hub.worker.image` to a pinned agnhost test image, and `hub.modelRoute.binaries` to that image's program `/agnhost`.
-These four values are stand-ins, used when the chart is rendered or installed without the images that the qualification builds; `images.platformServices` and `images.hostedGateway` are still set at installation.
+These four values let Helm render a test deployment without the built worker images. Supply the services, hosted gateway, and LiteLLM proxy images at installation.
 The [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) installs the chart with the gateway that `images/worker/candidate/gateway.json` builds with its recorded patches, the built hosted gateway image, the worker image of the qualification in `hub.worker.image`, and that worker image and the replacement worker image by digest in `sessions.stagingImages`.
 `images.openshellRepository` names a repository, such as a mirror, from which session pods pull the OpenShell supervisor and sandbox runtime images under their upstream names and digests; empty pulls them from `ghcr.io/nvidia/openshell`.
 Helm generates every credential at the first installation and keeps the existing value on an upgrade.
@@ -549,7 +551,7 @@ Attempt keys are generated for each worker attempt, so a new attempt never reuse
 
 ### Model Route
 
-Workers reach models only through LiteLLM, which the chart installs with `images.litellm`, the non-root image of the LiteLLM release, pinned by digest.
+Workers reach models only through LiteLLM, which the chart installs with `images.litellm`, the platform proxy image pinned by digest.
 LiteLLM serves only HTTPS on port 4000, with a certificate that the platform CA signs for the names of its Service, and keeps its keys in its own PostgreSQL database.
 It runs as one replica, because it counts the spending of keys in memory before it records it.
 Its administration interface is off, and only the control service holds its master key, which Helm generates into the Secret `litellm`.
@@ -600,7 +602,7 @@ The key lists the route's models and only the routes `/v1/chat/completions` and 
 Its budget is the session's reservation minus the largest cost of one request to any model of the route, because LiteLLM checks a key's spending before each request and the last admitted request can end above the budget.
 The key allows one request at a time, so only one request can be admitted below the budget and end above it.
 A session whose project has no more than that cost available is refused.
-The control service creates the provider `hub.modelRoute.provider` in the workspace `research` of the session's OpenShell gateway with the key, through the pinned OpenShell command-line tool in the platform services image, and keeps only the key's SHA-256 hash.
+The control service creates the provider `hub.modelRoute.provider` in the workspace `research` of the session's OpenShell gateway with the key, through the pinned OpenShell command-line tool in the platform services image, and records the key’s SHA-256 hash with the provider ID and resource version. On relaunch it verifies the recorded binding and the profile workspace before repairing a changed route profile.
 The provider's profile allows the key only in `POST` requests to LiteLLM's chat completions endpoint from `hub.modelRoute.binaries` of the worker image; a worker that attaches the provider sees a placeholder in `hub.modelRoute.placeholderEnv`.
 OpenShell identifies a program by the path that its links resolve to, so `hub.modelRoute.binaries` names the worker image's interpreter by that path, which depends on the architecture; `deploy/qualify-kubernetes-worker.py images` reports it as `worker_interpreter`, and the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) installs the chart with it.
 The value has no default, and the chart refuses to render without it, or with the stand-in program `/agnhost` of `values-kind.yaml` together with another `hub.worker.image`.
@@ -612,15 +614,14 @@ While the tool cannot connect to the session's OpenShell gateway, as right after
 
 LiteLLM refuses a request beyond a key's budget with HTTP 422 and the error type `budget_exceeded`, and a model outside the key's list with HTTP 403 and the error type `key_model_access_denied`.
 
-Deleting a session settles its key: the control service sets the key's budget to its recorded spending, which blocks it, waits `inference.settleWaitSeconds` for LiteLLM to record the spending of the last requests, reads the spending until it stops changing, records it with the spending of earlier keys of the session as what the session incurred, and deletes the keys.
-LiteLLM writes the spending every `inference.spendWriteSeconds` plus up to five seconds, and `inference.settleWaitSeconds` must exceed that.
-The same interval drives LiteLLM's other periodic database jobs, so a low value is meant for test clusters.
+Deleting a session closes worker-key admission. LiteLLM reports final spending after the ledger records the outcome of every admitted request. The control service adds spending from earlier keys and deletes the keys.
+Completing accounting for a worker chat response requires provider-reported input and output token counts and a known price. LiteLLM records partial charges while the outcome is unresolved.
+The control service waits up to `inference.settleWaitSeconds` for this evidence. If an outcome is still unresolved, the session remains closed to new launches, and the reservation stays held for the next deletion attempt.
 The recorded amount can exceed the key's budget by up to one request.
-When the spending does not stop changing, the deletion fails and is repeated.
-A session whose deletion settled its key and then failed is not launched again until the deletion completes.
 
 A platform operator rotates the worker key of a session with `POST /v1/researchers/{researcher}/projects/{project}/model-key`, accepted only from `control.operatorCallers`.
-The control service measures the old key's spending as at a deletion, creates a key with the remaining budget, replaces the provider's credential with it, deletes the old key and rewrites the gateway Secret.
+The control service drains the old key as it does during deletion, creates a key with the remaining budget, and replaces the provider's credential at the verified provider and profile revisions.
+It records the new binding before deleting the old key and rewriting the gateway Secret. A retry can replay the same mutation while the gateway retains its receipt.
 A worker attached to the old key fails at its next request, and the next worker uses the new key.
 
 ### Local Model
@@ -711,7 +712,7 @@ uv run python ../tools/render_openshell.py --check  # compares it with a fresh r
 
 ### Published Image Values
 
-`tools/publish_images.py values` writes `chart/heartwood-platform/values-published.yaml`, which pins the [published images](../documentation/operate/platform-requirements.md#published-images) of one main-branch commit by digest: `images.platformServices`, `images.openshellGateway`, `images.hostedGateway`, `images.modelRuntime`, `images.funnel`, `hub.worker.image`, `sessions.stagingImages` and the worker's interpreter in `hub.modelRoute.binaries`.
+`tools/publish_images.py values` writes `chart/heartwood-platform/values-published.yaml`, which pins the [published images](../documentation/operate/platform-requirements.md#published-images) of one main-branch commit by digest: `images.platformServices`, `images.openshellGateway`, `images.hostedGateway`, `images.modelRuntime`, `images.funnel`, `images.litellm`, `hub.worker.image`, `sessions.stagingImages` and the worker's interpreter in `hub.modelRoute.binaries`.
 Pass it after the cluster's values file, for example `--values values-gke.yaml --values values-published.yaml`.
 The file is written and changed only in a reviewed change after a Native Qualification run on the main branch published the images, within the 90 days for which the run keeps its record:
 
@@ -786,7 +787,8 @@ kind writes the cluster's credentials to the kubeconfig that `KUBECONFIG` select
 export KUBECONFIG="${TMPDIR:-/tmp}/heartwood-kubeconfig"
 bash reference-platform/cluster/create-cluster.sh heartwood
 bash reference-platform/cluster/network-policy-controls.sh heartwood test-results/kubernetes-qualification
-docker build --file reference-platform/services/Dockerfile --tag heartwood-platform-services:candidate .
+python3 deploy/build-worker-candidate.py --gateway --output test-results/gateway-candidate --cache test-results/gateway-cache
+python3 reference-platform/tools/publish_images.py build-services --gateway-artifacts test-results/gateway-candidate --tag heartwood-platform-services:candidate
 image="$(bash reference-platform/cluster/push-image.sh heartwood heartwood-platform-services:candidate)"
 docker build --file images/Dockerfile --target hosted-gateway-image --tag heartwood-hosted-gateway:candidate .
 hosted="$(bash reference-platform/cluster/push-image.sh heartwood heartwood-hosted-gateway:candidate)"
@@ -794,9 +796,11 @@ docker build --file images/Dockerfile --target runtime-image --tag heartwood-run
 runtime="$(bash reference-platform/cluster/push-image.sh heartwood heartwood-runtime:candidate)"
 python3 reference-platform/tools/prepare_funnel.py "$(mktemp -d)/funnel" --image heartwood-funnel:candidate
 funnel="$(bash reference-platform/cluster/push-image.sh heartwood heartwood-funnel:candidate)"
+docker build --tag heartwood-litellm:candidate reference-platform/images/litellm
+litellm="$(bash reference-platform/cluster/push-image.sh heartwood heartwood-litellm:candidate)"
 bash reference-platform/cluster/install-chart.sh heartwood --set "images.platformServices=${image}" \
   --set "images.hostedGateway=${hosted}" --set "images.modelRuntime=${runtime}" \
-  --set "images.funnel=${funnel}"
+  --set "images.funnel=${funnel}" --set "images.litellm=${litellm}"
 (cd reference-platform/services && uv run pytest -c pyproject.toml ../tests/cluster --cluster-context kind-heartwood \
   --ignore ../tests/cluster/test_hub_spawning.py --ignore ../tests/cluster/test_hosted_recovery.py \
   --ignore ../tests/cluster/test_hosted_worker.py --ignore ../tests/cluster/test_end_to_end.py)
@@ -862,7 +866,7 @@ interpreter="$(jq --compact-output '[.worker_interpreter]' test-results/kubernet
 hosted="$(bash reference-platform/cluster/push-image.sh heartwood heartwood-hosted-gateway:qualification)"
 runtime="$(bash reference-platform/cluster/push-image.sh heartwood heartwood-runtime:qualification)"
 bash reference-platform/cluster/install-chart.sh heartwood --set "images.platformServices=${image}" \
-  --set "images.modelRuntime=${runtime}" \
+  --set "images.modelRuntime=${runtime}" --set "images.litellm=${litellm}" \
   --set "images.openshellGateway=${gateway}" --set "images.openshellRepository=${openshell}" \
   --set "images.hostedGateway=${hosted}" --set "images.funnel=${funnel}" --set "hub.worker.image=${worker}" \
   --set-json "sessions.stagingImages=${staging}" --set-json "hub.modelRoute.binaries=${interpreter}"

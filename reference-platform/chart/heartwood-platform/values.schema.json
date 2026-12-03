@@ -81,7 +81,14 @@
           "$ref": "#/$defs/image"
         },
         "litellm": {
-          "$ref": "#/$defs/image"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/image"
+            },
+            {
+              "const": ""
+            }
+          ]
         },
         "modelRuntime": {
           "description": "The runtime image by digest; empty without a local model.",

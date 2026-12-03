@@ -31,6 +31,7 @@ def workloads(session: str) -> dict[str, tuple[str, str, str]]:
             "control",
         ),
         "funnel": ("hw-jobs-small", "heartwood.platform/role=funnel-server", "server"),
+        "litellm": ("heartwood-platform", "app.kubernetes.io/component=litellm", "litellm"),
         "runtime": (
             "heartwood-platform",
             "app.kubernetes.io/component=llama-server",
@@ -81,7 +82,7 @@ def verify(
     run: str,
     attempt: str,
 ) -> None:
-    """Check the commit, all six workload roles, requested references and running identities."""
+    """Check the commit and running image identities against the publication record."""
     if record["commit"] != commit or evidence["commit"] != commit:
         raise ValueError("image evidence belongs to another commit")
     if stage not in {"platform", "hosted", "worker"} or evidence["producer"] != {

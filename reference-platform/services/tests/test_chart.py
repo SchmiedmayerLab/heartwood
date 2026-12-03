@@ -30,6 +30,7 @@ _SERVICES = "images.platformServices=registry.example.test/services@sha256:" + "
 _GATEWAY = "images.openshellGateway=registry.example.test/gateway@sha256:" + "1" * 64
 _HOSTED = "images.hostedGateway=registry.example.test/hosted-gateway@sha256:" + "4" * 64
 _WORKER = "hub.worker.image=registry.example.test/worker@sha256:" + "5" * 64
+_LITELLM = "images.litellm=registry.example.test/litellm@sha256:" + "8" * 64
 # The model route, which has no default either.
 _MODELS = (
     'inference.models=[{"name":"synthetic-coder","maxInputTokens":32768,"maxOutputTokens":4096,'
@@ -41,6 +42,7 @@ _BINARIES = (
     '["/opt/heartwood/python/cpython-3.12.15-linux-x86_64-gnu/bin/python3.12"]'
 )
 _IMAGES = ["--set", _SERVICES, "--set", _GATEWAY, "--set", _HOSTED, "--set", _WORKER]
+_IMAGES += ["--set", _LITELLM]
 _RUNTIME = "images.modelRuntime=registry.example.test/runtime@sha256:" + "6" * 64
 _FUNNEL = "images.funnel=registry.example.test/funnel@sha256:" + "7" * 64
 _IMAGES += ["--set-json", _MODELS, "--set-json", _BINARIES, "--set", _RUNTIME, "--set", _FUNNEL]
@@ -684,7 +686,7 @@ def test_control_service_configuration_holds_the_registry(objects: list[dict[str
 
 def test_installation_needs_the_api_server_addresses() -> None:
     command = [*_BASE, "--set", _SERVICES, "--set", _GATEWAY, "--set", _HOSTED, "--set", _WORKER]
-    command += ["--set-json", _MODELS, "--set-json", _BINARIES, "--set", _FUNNEL]
+    command += ["--set-json", _MODELS, "--set-json", _BINARIES, "--set", _FUNNEL, "--set", _LITELLM]
     result = subprocess.run(command, capture_output=True, text=True)
     assert result.returncode != 0
     assert "sessions.apiServer is empty" in result.stderr
@@ -692,7 +694,8 @@ def test_installation_needs_the_api_server_addresses() -> None:
 
 def test_the_model_route_needs_the_programs_of_the_worker_image() -> None:
     command = [*_BASE, "--set", _SERVICES, "--set", _GATEWAY, "--set", _HOSTED, "--set", _WORKER]
-    command += ["--set-json", _MODELS, "--set", _RUNTIME, "--set", _FUNNEL, *_API_SERVER]
+    command += ["--set-json", _MODELS, "--set", _RUNTIME, "--set", _FUNNEL, "--set", _LITELLM]
+    command += _API_SERVER
     result = subprocess.run(command, capture_output=True, text=True)
     assert result.returncode != 0
     assert "hub.modelRoute.binaries must name the programs of hub.worker.image" in result.stderr
@@ -703,7 +706,8 @@ def test_the_model_route_needs_the_programs_of_the_worker_image() -> None:
     assert result.returncode != 0
     assert "names /agnhost, the program of the stand-in worker image" in result.stderr
     stand_in = [*_BASE, "--set", _SERVICES, "--set", _GATEWAY, "--set", _HOSTED]
-    stand_in += ["--set-json", _MODELS, "--set", _RUNTIME, "--set", _FUNNEL, *_API_SERVER]
+    stand_in += ["--set-json", _MODELS, "--set", _RUNTIME, "--set", _FUNNEL, "--set", _LITELLM]
+    stand_in += _API_SERVER
     stand_in += ["--values", str(_CHART / "values-kind.yaml")]
     assert subprocess.run(stand_in, capture_output=True, text=True).returncode == 0
 
@@ -860,12 +864,14 @@ def test_litellm_records_costs_from_the_price_sheet_and_trusts_the_platform_ca()
     assert "api_key" not in model["litellm_params"]
     assert config["litellm_settings"]["ssl_verify"] == "/etc/litellm/trust/ca.crt"
     assert config["general_settings"]["master_key"] == "os.environ/LITELLM_MASTER_KEY"
+    assert config["general_settings"]["use_spend_logs_ledger"] is True
     deployment = _named(objects, "Deployment", "litellm")["spec"]["template"]["spec"]
     (trust,) = deployment["initContainers"]
     assert trust["command"][-1] == "cat /etc/litellm/platform-ca/ca.crt > /etc/litellm/trust/ca.crt"
     (container,) = deployment["containers"]
     assert "--ssl_certfile_path" in container["args"]
-    assert container["image"].startswith("ghcr.io/berriai/litellm-non_root:v1.110.0@sha256:")
+    assert container["image"] == _LITELLM.split("=", 1)[1]
+    assert trust["image"] == container["image"]
     assert deployment["securityContext"]["runAsUser"] == 65534
     # The control service holds the master key; LiteLLM's pod mounts no service token.
     assert deployment["automountServiceAccountToken"] is False
@@ -876,7 +882,17 @@ def test_litellm_records_costs_from_the_price_sheet_and_trusts_the_platform_ca()
     } in control["volumes"]
 
 
-def test_a_settlement_waits_longer_than_litellm_writes_the_spending() -> None:
+def test_the_platform_requires_a_litellm_image() -> None:
+    result = subprocess.run(
+        [*_TEMPLATE, "--set", "images.litellm="],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "images.litellm must name the platform LiteLLM image by digest" in result.stderr
+
+
+def test_the_settlement_deadline_and_spend_write_interval_are_independent() -> None:
     def waits(values: str) -> tuple[int, float]:
         objects = _render(values)
         config = _named(objects, "ConfigMap", "heartwood-control")
@@ -888,27 +904,13 @@ def test_a_settlement_waits_longer_than_litellm_writes_the_spending() -> None:
 
     assert waits("values-gke.yaml") == (10, 25)
     assert waits("values-kind.yaml") == (1, 8)
-    result = subprocess.run(
-        [
-            *_TEMPLATE,
-            "--values",
-            str(_CHART / "values-kind.yaml"),
-            "--set",
-            "inference.settleWaitSeconds=6",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode != 0
-    assert "inference.settleWaitSeconds must exceed inference.spendWriteSeconds" in result.stderr
-    # The smallest wait above the bound renders.
     accepted = subprocess.run(
         [
             *_TEMPLATE,
             "--values",
             str(_CHART / "values-kind.yaml"),
             "--set-json",
-            "inference.settleWaitSeconds=6.5",
+            "inference.settleWaitSeconds=0.5",
         ],
         capture_output=True,
         text=True,

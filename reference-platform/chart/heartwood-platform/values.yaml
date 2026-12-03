@@ -29,8 +29,9 @@ images:
   # holds llama-server. It has no default: set it to a reference by digest when
   # inference.localModel.enabled is set.
   modelRuntime: ""
-  # The LiteLLM proxy, the non-root image of its release.
-  litellm: ghcr.io/berriai/litellm-non_root:v1.110.0@sha256:825dc1814bbdb30f8800ea5f5b8f405a265747c6f3feeb765f28dbcc60049196
+  # The platform's LiteLLM proxy image from reference-platform/images/litellm.
+  # It has no default: set it by digest.
+  litellm: ""
   # Image of the Funnel server and worker, built by reference-platform/tools/prepare_funnel.py
   # from the pinned source with the recorded patches. It has no default: set it by digest.
   funnel: ""
@@ -248,9 +249,8 @@ inference:
   # drives LiteLLM's other periodic database jobs, so a low value is meant for test
   # clusters.
   spendWriteSeconds: 10
-  # How long the control service waits for LiteLLM to record the spending of a key's
-  # last requests before it reads the spending to settle or rotate the key. It must
-  # exceed spendWriteSeconds by more than five seconds.
+  # How long a reservation settlement or key rotation waits for admitted requests
+  # and their accounting before returning a retryable error.
   settleWaitSeconds: 25
   # A deterministic model for tests, served by the platform services image.
   syntheticModel:

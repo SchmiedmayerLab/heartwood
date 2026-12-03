@@ -42,6 +42,14 @@ class ProviderError(Exception):
 
 
 @dataclass(frozen=True)
+class ProviderBinding:
+    """Identity and credential revision returned by a provider mutation."""
+
+    id: str
+    version: int
+
+
+@dataclass(frozen=True)
 class ProviderRoute:
     """The provider that a session's workers attach for the model route."""
 
@@ -61,11 +69,14 @@ class ProviderRoute:
         return {
             "id": self.name,
             "display_name": "Platform model route",
+            "description": "",
             "category": "inference",
             "inference_capable": True,
             "credentials": [
                 {
                     "name": "api_key",
+                    "description": "",
+                    "query_param": "",
                     "env_vars": [self.placeholder_env],
                     "required": True,
                     "auth_style": "bearer",
@@ -114,6 +125,7 @@ class OpenShellProviders:
         run: Runner = _run,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         """Run ``cli`` with registrations in temporary directories under ``scratch``."""
         self._cli = cli
@@ -122,6 +134,13 @@ class OpenShellProviders:
         self._runner = run
         self._sleep = sleep
         self._clock = clock
+        self._wall_clock = wall_clock
+
+    @property
+    def mutation_scope(self) -> str:
+        """Return the configured workspace, provider name and credential field."""
+        route = self._route
+        return json.dumps((route.workspace, route.name, route.placeholder_env))
 
     def _call(
         self, arguments: Sequence[str], environment: dict[str, str], timeout: float
@@ -165,55 +184,95 @@ class OpenShellProviders:
         _require(added, "register the session's OpenShell gateway")
         return run
 
-    def apply(self, endpoint: str, client: dict[str, str], key: str, *, replace: bool) -> None:
-        """Give the session's workers the model route with ``key``.
+    def prepare_mutation(
+        self, endpoint: str, client: dict[str, str], expected: ProviderBinding | None
+    ) -> str:
+        """Verify the profile and return the binding to persist before submitting a mutation."""
+        with TemporaryDirectory(dir=self._scratch, prefix="openshell-") as name:
+            directory = Path(name)
+            run = self._session(directory, endpoint, client)
+            return self._prepare_mutation(run, directory, expected)
 
-        The workspace, the profile and the provider are created when missing. An existing
-        provider keeps its credential unless ``replace`` is set, which is how a rotated key
-        reaches the session.
-        """
+    def _prepare_mutation(
+        self,
+        run: Callable[..., subprocess.CompletedProcess[str]],
+        directory: Path,
+        expected: ProviderBinding | None,
+    ) -> str:
+        route = self._route
+        found = self._connected(run, "workspace", "get", route.workspace, workspace=False)
+        if _unreachable(found):
+            _require(found, "reach the session's OpenShell gateway")
+        if _missing(found, "workspace"):
+            _require(
+                run("workspace", "create", "--name", route.workspace, workspace=False),
+                "create the workspace",
+            )
+        else:
+            _require(found, "look up the workspace")
+        profile_binding = self._reconcile_binding(run, directory, expected, provision=True)
+        if profile_binding is None:
+            raise ProviderError("the gateway did not confirm the workspace profile binding")
+        return profile_binding
+
+    def apply(
+        self,
+        endpoint: str,
+        client: dict[str, str],
+        key: str,
+        expected: ProviderBinding | None,
+        *,
+        request_id: str | None = None,
+        profile_binding: str | None = None,
+    ) -> ProviderBinding:
+        """Apply the provider CAS, reusing the original arguments on a durable replay."""
+        if request_id is not None and (not request_id or not profile_binding):
+            raise ProviderError(
+                "a replayable provider mutation requires its original profile binding"
+            )
         with TemporaryDirectory(dir=self._scratch, prefix="openshell-") as name:
             directory = Path(name)
             run = self._session(directory, endpoint, client)
             route = self._route
-            found = self._connected(run, "workspace", "get", route.workspace, workspace=False)
-            if _unreachable(found):
-                _require(found, "reach the session's OpenShell gateway")
-            if found.returncode != 0:
-                _require(
-                    run("workspace", "create", "--name", route.workspace, workspace=False),
-                    "create the workspace",
-                )
-            if run("profile", "describe", route.name).returncode != 0:
-                profile = directory / "profile.json"
-                profile.write_text(json.dumps(route.profile()), encoding="utf-8")
-                _require(
-                    run("profile", "import", "--file", str(profile)), "import the provider profile"
-                )
-            credential = {route.placeholder_env: key}
-            if run("provider", "get", route.name).returncode != 0:
-                created = run(
-                    "provider",
-                    "create",
-                    "--name",
-                    route.name,
-                    "--type",
-                    route.name,
-                    "--credential",
-                    route.placeholder_env,
-                    **credential,
-                )
-                _require(created, "create the provider")
-            elif replace:
-                updated = run(
-                    "provider",
+            if profile_binding is None:
+                profile_binding = self._prepare_mutation(run, directory, expected)
+            receipt = directory / "provider.json"
+            if expected is None:
+                mutation = ["create", "--name", route.name, "--type", route.name]
+            else:
+                mutation = [
                     "update",
                     route.name,
-                    "--credential",
-                    route.placeholder_env,
-                    **credential,
-                )
-                _require(updated, "update the provider")
+                    "--expected-id",
+                    expected.id,
+                    "--expected-resource-version",
+                    str(expected.version),
+                ]
+            if request_id is not None:
+                mutation += ["--request-id", request_id]
+            result = run(
+                "provider",
+                *mutation,
+                "--binding-file",
+                str(receipt),
+                "--expected-profile-binding",
+                profile_binding,
+                "--credential",
+                route.placeholder_env,
+                **{route.placeholder_env: key},
+            )
+            _require(result, f"{mutation[0]} the provider")
+            try:
+                document = json.loads(receipt.read_bytes())
+            except (ValueError, OSError):
+                raise ProviderError("the gateway did not confirm the provider mutation") from None
+            observed = self._identity(document)
+            revision = 1 if expected is None else expected.version + 1
+            if observed.version != revision or (
+                expected is not None and observed.id != expected.id
+            ):
+                raise ProviderError("the gateway returned a different provider revision")
+            return observed
 
     def _connected(
         self,
@@ -237,23 +296,178 @@ class OpenShellProviders:
             self._sleep(pause)
             pause = min(pause * 2, _CONNECT_LONGEST_PAUSE_SECONDS)
 
-    def exists(self, endpoint: str, client: dict[str, str]) -> bool:
-        """Return whether the session's OpenShell gateway holds the provider.
+    def _binding(
+        self, run: Callable[..., subprocess.CompletedProcess[str]]
+    ) -> ProviderBinding | None:
+        route = self._route
+        found = self._connected(run, "provider", "get", route.name)
+        if _unreachable(found):
+            raise _error(found, "reach the session's OpenShell gateway")
+        if _missing(found, "provider") or _missing(found, f"workspace '{route.workspace}'"):
+            return None
+        _require(found, "look up the provider")
 
-        Only the gateway's answer that the provider is not found means that it lost the
-        provider. A gateway that cannot be reached, for example while it restarts, or any
-        other failure raises ``ProviderError``, so that a running session keeps its key.
-        """
+        # The named get reports absence. The paginated list has structured identity and type.
+        page: list[str] = []
+        seen: set[str] = set()
+        while True:
+            result = run("provider", "list", "--output", "json", *page)
+            document = _json_output(result, "list providers")
+            if not isinstance(document, dict):
+                raise ProviderError("the gateway returned an invalid provider list")
+            providers = document.get("providers")
+            if not isinstance(providers, list):
+                raise ProviderError("the gateway returned an invalid provider list")
+            for provider in providers:
+                if not isinstance(provider, dict) or provider.get("name") != route.name:
+                    continue
+                return self._identity(provider)
+            token = document.get("next_page_token")
+            if not isinstance(token, str) or not token or token in seen:
+                raise ProviderError("the named provider could not be verified")
+            seen.add(token)
+            page = ["--page-token", token]
+
+    def _identity(self, provider: object) -> ProviderBinding:
+        route = self._route
+        if not isinstance(provider, dict) or provider.get("name") != route.name:
+            raise ProviderError("the gateway returned a different provider")
+        if (
+            provider.get("workspace") != route.workspace
+            or provider.get("profile_workspace") != route.workspace
+            or provider.get("type") != route.name
+            or provider.get("credential_keys") != [route.placeholder_env]
+        ):
+            raise ProviderError("the provider is not bound to the session's route profile")
+        if provider.get("config_keys", []) != []:
+            raise ProviderError("the session provider has unexpected configuration")
+        expirations = provider.get("credential_expires_at_ms", {})
+        if not isinstance(expirations, dict) or expirations.keys() - {route.placeholder_env}:
+            raise ProviderError("the provider has invalid credential expiration metadata")
+        if route.placeholder_env in expirations:
+            expires_at_ms = expirations[route.placeholder_env]
+            if type(expires_at_ms) is not int:
+                raise ProviderError("the provider has invalid credential expiration metadata")
+            if expires_at_ms <= self._wall_clock() * 1000:
+                raise ProviderError("the session provider's worker credential has expired")
+        identifier = provider.get("id")
+        version = provider.get("resource_version")
+        if (
+            not isinstance(identifier, str)
+            or not identifier
+            or type(version) is not int
+            or version <= 0
+        ):
+            raise ProviderError("the provider has no identity")
+        return ProviderBinding(identifier, version)
+
+    def _reconcile_profile(
+        self,
+        run: Callable[..., subprocess.CompletedProcess[str]],
+        directory: Path,
+        binding: ProviderBinding | None,
+    ) -> str:
+        route = self._route
+        desired = route.profile()
+
+        def export() -> subprocess.CompletedProcess[str]:
+            return run(
+                "profile", "export", route.name, "--output", "json", "--include-workspace-binding"
+            )
+
+        def read(result: subprocess.CompletedProcess[str]) -> tuple[int, str, dict[str, Any]]:
+            profile = _json_output(result, "export the provider profile")
+            if not isinstance(profile, dict):
+                raise ProviderError("the gateway returned an invalid provider profile")
+            workspace_binding = profile.pop("workspace_binding", None)
+            # Compare the catalog and export before updating this scoped profile.
+            catalog = _json_output(run("profile", "list", "--output", "json"), "list profiles")
+            if not isinstance(catalog, list) or not all(isinstance(item, dict) for item in catalog):
+                raise ProviderError("the gateway returned an invalid profile catalog")
+            if [item for item in catalog if item.get("id") == route.name] != [profile]:
+                raise ProviderError("the session profile is ambiguous or changed during export")
+            version = profile.pop("resource_version", None)
+            if (
+                profile.get("id") != route.name
+                or profile.pop("source", None) != "user"
+                or profile.pop("scope", None) != "workspace"
+                or type(version) is not int
+                or version <= 0
+                or not isinstance(workspace_binding, str)
+                or not workspace_binding
+            ):
+                raise ProviderError("the gateway did not export a versioned session profile")
+            return version, workspace_binding, profile
+
+        result = export()
+        path = directory / "profile.json"
+        if binding is None and _missing(result, "provider profile"):
+            path.write_text(json.dumps(desired), encoding="utf-8")
+            _require(run("profile", "import", "--file", str(path)), "import the provider profile")
+        else:
+            version, workspace_binding, profile = read(result)
+            if profile == desired:
+                return workspace_binding
+            path.write_text(json.dumps({**desired, "resource_version": version}), encoding="utf-8")
+            _require(
+                run(
+                    "profile",
+                    "update",
+                    route.name,
+                    "--file",
+                    str(path),
+                    "--expected-profile-binding",
+                    workspace_binding,
+                ),
+                "update the provider profile",
+            )
+        _, workspace_binding, verified = read(export())
+        if verified != desired:
+            raise ProviderError("the updated provider profile differs from the session route")
+        return workspace_binding
+
+    def _reconcile_binding(
+        self,
+        run: Callable[..., subprocess.CompletedProcess[str]],
+        directory: Path,
+        expected: ProviderBinding | None,
+        *,
+        provision: bool,
+    ) -> str | None:
+        binding = self._binding(run)
+        if binding is None and not provision:
+            return None
+        if binding != expected:
+            raise ProviderError("the provider differs from the session's recorded binding")
+        profile_binding = self._reconcile_profile(run, directory, binding)
+        if self._binding(run) != binding:
+            raise ProviderError("the session provider changed during profile reconciliation")
+        return profile_binding
+
+    def reconcile(
+        self, endpoint: str, client: dict[str, str], expected: ProviderBinding | None
+    ) -> bool:
+        """Repair the bound profile, returning false only when the provider is absent."""
         with TemporaryDirectory(dir=self._scratch, prefix="openshell-") as name:
-            run = self._session(Path(name), endpoint, client)
-            found = self._connected(run, "provider", "get", self._route.name)
-            if found.returncode == 0:
-                return True
-            if _unreachable(found):
-                raise _error(found, "reach the session's OpenShell gateway")
-            if "not found" in found.stderr:
-                return False
-            raise _error(found, "look up the provider")
+            directory = Path(name)
+            run = self._session(directory, endpoint, client)
+            return self._reconcile_binding(run, directory, expected, provision=False) is not None
+
+
+def _missing(result: subprocess.CompletedProcess[str], entity: str) -> bool:
+    diagnostic = " ".join(result.stderr.replace("│", " ").split())
+    expected = "code: 'Some requested entity was not found', message: " + json.dumps(
+        f"{entity} not found"
+    )
+    return result.returncode != 0 and expected in diagnostic
+
+
+def _json_output(result: subprocess.CompletedProcess[str], action: str) -> object:
+    _require(result, action)
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise ProviderError(f"could not {action}: invalid JSON") from None
 
 
 def _unreachable(result: subprocess.CompletedProcess[str]) -> bool:

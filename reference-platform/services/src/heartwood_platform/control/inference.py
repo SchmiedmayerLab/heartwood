@@ -21,13 +21,14 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 from pathlib import Path
+from uuid import uuid4
 
-from heartwood_platform.control.litellm import InferenceGatewayError, KeyInfo, LiteLLM, key_hash
-from heartwood_platform.control.openshell import OpenShellProviders
+from heartwood_platform.control.litellm import InferenceGatewayError, LiteLLM, key_hash
+from heartwood_platform.control.openshell import OpenShellProviders, ProviderBinding
 from heartwood_platform.control.prices import PriceSheet
 
 # The routes of a worker key: requests and the model list.
@@ -36,6 +37,9 @@ DISCOVERY_ROUTES = ("/v1/models",)
 # The discovery key cannot call a model; its budget is the smallest amount nonetheless.
 _DISCOVERY_BUDGET = Decimal("0.000001")
 _PRECISION = 60
+# OpenShell retains successful mutation receipts for 24 hours. Stop retrying
+# before the server could accept the same request ID as a new mutation.
+_ROTATION_REPLAY_WINDOW = timedelta(hours=23)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS session_key (
@@ -47,6 +51,23 @@ CREATE TABLE IF NOT EXISTS session_key (
     carried TEXT NOT NULL,
     settled TEXT,
     created_at TEXT NOT NULL
+) STRICT
+"""
+
+_ROTATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS session_key_rotation (
+    session TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL,
+    old_token TEXT NOT NULL,
+    new_token TEXT NOT NULL,
+    expected_id TEXT,
+    expected_version TEXT,
+    mutation_scope TEXT NOT NULL,
+    measured TEXT,
+    profile_binding TEXT NOT NULL,
+    attempted_at TEXT,
+    installed INTEGER NOT NULL,
+    CHECK ((expected_id IS NULL) = (expected_version IS NULL))
 ) STRICT
 """
 
@@ -112,6 +133,20 @@ class _Keys:
     max_budget: Decimal
     carried: Decimal
     settled: Decimal | None
+    binding: ProviderBinding | None = None
+
+
+@dataclass(frozen=True)
+class _Rotation:
+    operation_id: str
+    old_token: str
+    new_token: str
+    expected: ProviderBinding | None
+    mutation_scope: str
+    profile_binding: str
+    measured: Decimal | None = None
+    attempted_at: datetime | None = None
+    installed: bool = False
 
 
 class ManagedInference:
@@ -127,15 +162,14 @@ class ManagedInference:
         *,
         settle_wait_seconds: float,
         poll_seconds: float = 5.0,
-        polls: int = 12,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         """Keep the key hashes in ``database`` and call the proxy and the OpenShell gateways.
 
-        A settlement or rotation blocks the key, waits ``settle_wait_seconds`` for the
-        proxy to record the spending of the last requests, and then reads the spending
-        every ``poll_seconds`` until it stops changing.
+        Settlement and rotation fence the key and poll for the proxy's final receipts
+        within ``settle_wait_seconds``.
         """
         self._database = database
         self._proxy = proxy
@@ -144,11 +178,20 @@ class ManagedInference:
         self.headroom = request_headroom(models, prices)
         self._settle_wait = settle_wait_seconds
         self._poll = poll_seconds
-        self._polls = polls
         self._sleep = sleep
         self._clock = clock
+        self._monotonic = monotonic
         with self._transaction() as connection:
             connection.execute(_SCHEMA)
+            connection.execute(_ROTATION_SCHEMA)
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS session_inference_close"
+                " (session TEXT PRIMARY KEY) STRICT"
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS session_provider (session TEXT PRIMARY KEY,"
+                " provider_id TEXT NOT NULL, resource_version TEXT NOT NULL) STRICT"
+            )
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -167,7 +210,10 @@ class ManagedInference:
     def _keys(self, session: str) -> _Keys | None:
         with self._transaction() as connection:
             row = connection.execute(
-                "SELECT token, discovery, retired, max_budget, carried, settled FROM session_key"
+                "SELECT token, discovery, retired, max_budget, carried, settled,"
+                " provider_id, resource_version"
+                " FROM session_key"
+                " LEFT JOIN session_provider USING(session)"
                 " WHERE session = ?",
                 (session,),
             ).fetchone()
@@ -180,9 +226,19 @@ class ManagedInference:
             Decimal(row[3]),
             Decimal(row[4]),
             None if row[5] is None else Decimal(row[5]),
+            None if row[6] is None else ProviderBinding(row[6], int(row[7])),
         )
 
-    def _store(self, session: str, keys: _Keys) -> None:
+    def _is_closing(self, session: str) -> bool:
+        with self._transaction() as connection:
+            return (
+                connection.execute(
+                    "SELECT 1 FROM session_inference_close WHERE session = ?", (session,)
+                ).fetchone()
+                is not None
+            )
+
+    def _store(self, session: str, keys: _Keys, *, installed_rotation: str | None = None) -> None:
         with self._transaction() as connection:
             connection.execute(
                 "INSERT INTO session_key VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
@@ -202,16 +258,115 @@ class ManagedInference:
                 ),
             )
 
-    def _generate(self, session: str, project: str, max_budget: Decimal) -> str:
+            if keys.binding is not None:
+                connection.execute(
+                    "INSERT INTO session_provider VALUES (?, ?, ?) ON CONFLICT(session) DO UPDATE"
+                    " SET provider_id = excluded.provider_id,"
+                    " resource_version = excluded.resource_version",
+                    (session, keys.binding.id, str(keys.binding.version)),
+                )
+            if installed_rotation is not None:
+                updated = connection.execute(
+                    "UPDATE session_key_rotation SET installed = 1"
+                    " WHERE session = ? AND operation_id = ? AND installed = 0",
+                    (session, installed_rotation),
+                ).rowcount
+                if updated != 1:
+                    raise InferenceSetupError("the installed key has no pending rotation")
+
+    def _rotation(self, session: str) -> _Rotation | None:
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT operation_id, old_token, new_token, expected_id, expected_version,"
+                " mutation_scope, measured, profile_binding, attempted_at, installed"
+                " FROM session_key_rotation WHERE session = ?",
+                (session,),
+            ).fetchone()
+        if row is None:
+            return None
+        return _Rotation(
+            row[0],
+            row[1],
+            row[2],
+            None if row[3] is None else ProviderBinding(row[3], int(row[4])),
+            row[5],
+            row[7],
+            None if row[6] is None else Decimal(row[6]),
+            None if row[8] is None else datetime.fromisoformat(row[8]),
+            bool(row[9]),
+        )
+
+    def _start_rotation(
+        self,
+        session: str,
+        token: str,
+        expected: ProviderBinding | None,
+        profile_binding: str,
+    ) -> _Rotation:
+        operation_id = str(uuid4())
+        new_token = key_hash(self._proxy.rotation_key(operation_id))
+        scope = self._providers.mutation_scope
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT INTO session_key_rotation VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, 0)",
+                (
+                    session,
+                    operation_id,
+                    token,
+                    new_token,
+                    None if expected is None else expected.id,
+                    None if expected is None else str(expected.version),
+                    scope,
+                    profile_binding,
+                ),
+            )
+        return _Rotation(operation_id, token, new_token, expected, scope, profile_binding)
+
+    def _save_rotation_progress(self, session: str, rotation: _Rotation) -> None:
+        with self._transaction() as connection:
+            updated = connection.execute(
+                "UPDATE session_key_rotation"
+                " SET measured = ?, attempted_at = ?"
+                " WHERE session = ? AND operation_id = ? AND installed = 0",
+                (
+                    None if rotation.measured is None else str(rotation.measured),
+                    None if rotation.attempted_at is None else rotation.attempted_at.isoformat(),
+                    session,
+                    rotation.operation_id,
+                ),
+            ).rowcount
+            if updated != 1:
+                raise InferenceSetupError("the pending key rotation changed")
+
+    def _remove_rotation(self, session: str, rotation: _Rotation) -> None:
+        with self._transaction() as connection:
+            connection.execute(
+                "DELETE FROM session_key_rotation WHERE session = ? AND operation_id = ?",
+                (session, rotation.operation_id),
+            )
+
+    def _retire_worker_key(self, token: str) -> None:
+        self._proxy.fence_key_creation(token)
+        self._proxy.delete_key(token)
+
+    def _generate(
+        self, session: str, project: str, max_budget: Decimal, *, requested_key: str | None = None
+    ) -> str:
         return self._proxy.generate_key(
             alias=f"hw-session-{session}-{secrets.token_hex(4)}",
             models=self._models,
             allowed_routes=WORKER_ROUTES,
             max_budget=max_budget,
-            metadata={"session": session, "project": project, "purpose": "worker"},
+            metadata={
+                "session": session,
+                "project": project,
+                "purpose": "worker",
+                "heartwood_accounting": "1",
+            },
             # One request at a time: the proxy checks the spending before a request and
             # counts its cost when it ends, so the budget leaves room for one request.
             max_parallel_requests=1,
+            requested_key=requested_key,
         )
 
     def prepare(
@@ -225,8 +380,8 @@ class ManagedInference:
         holds the files for the gateway's Secret.
         """
         keys = self._keys(session)
-        if keys is not None and keys.settled is not None:
-            raise InferenceSetupError("the session's inference is settled")
+        if self._is_closing(session) or (keys is not None and keys.settled is not None):
+            raise InferenceSetupError("the session's inference is closing or settled")
         if keys is None:
             # The budget leaves room for the request that ends above it.
             with localcontext(prec=_PRECISION):
@@ -234,11 +389,17 @@ class ManagedInference:
             key = self._generate(session, project, budget)
             keys = _Keys(key_hash(key), None, None, budget, Decimal(0), None)
             self._store(session, keys)
-            self._providers.apply(route.endpoint, route.client, key, replace=True)
+            binding = self._providers.apply(route.endpoint, route.client, key, None)
+            keys = replace(keys, binding=binding)
+            self._store(session, keys)
         else:
-            self._proxy.update_key(keys.token, models=self._models)
-            if not self._providers.exists(route.endpoint, route.client):
-                keys = self._rotate(session, project, keys, route)
+            if (rotation := self._rotation(session)) is not None:
+                keys = self._resume_rotation(session, project, keys, route, rotation)
+            present = self._providers.reconcile(route.endpoint, route.client, keys.binding)
+            if present:
+                self._proxy.update_key(keys.token, models=self._models)
+            else:
+                keys = self._rotate(session, project, keys, route, None)
         discovery = self._proxy.generate_key(
             alias=f"hw-discovery-{session}-{secrets.token_hex(4)}",
             models=self._models,
@@ -250,56 +411,93 @@ class ManagedInference:
         # it stops; the key before it is deleted.
         self._store(
             session,
-            _Keys(keys.token, key_hash(discovery), keys.discovery, *_rest(keys)),
+            replace(keys, discovery=key_hash(discovery), retired=keys.discovery),
         )
         if keys.retired is not None:
             self._proxy.delete_key(keys.retired)
         return {"model-discovery-key": discovery}
 
     def _measure(self, token: str) -> Decimal:
-        """Block a key, wait for its last requests to be recorded and return its spending."""
-        info = self._proxy.key_info(token)
-        if info is None:
-            raise InferenceGatewayError(
-                "the worker key is missing before its spending was recorded"
-            )
-        # The proxy refuses a request when the spending reaches the budget, and it counts
-        # spending in memory before it records it.
-        self._proxy.update_key(token, max_budget=info.spend)
-        self._sleep(self._settle_wait)
-        last: KeyInfo | None = None
-        for _ in range(self._polls):
-            current = self._proxy.key_info(token)
-            if current is None:
-                raise InferenceGatewayError("the key disappeared while its spending was read")
-            if last is not None and current.spend == last.spend:
-                return current.spend
-            last = current
-            self._sleep(self._poll)
-        # Recording a reading that still changes could record too little; the settlement
-        # or rotation is repeated instead.
-        raise InferenceGatewayError("the key's spending did not stop changing")
+        """Return the spend only after the proxy has accounted for every admission."""
+        deadline = self._monotonic() + self._settle_wait
+        while True:
+            spend = self._proxy.drain_key(token)
+            if spend is not None:
+                return spend
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
+                break
+            self._sleep(min(self._poll, remaining))
+        raise InferenceGatewayError("the worker key still has unaccounted requests")
 
-    def _rotate(self, session: str, project: str, keys: _Keys, route: SessionRoute) -> _Keys:
-        spend = self._measure(keys.token)
+    def _rotate(
+        self,
+        session: str,
+        project: str,
+        keys: _Keys,
+        route: SessionRoute,
+        expected: ProviderBinding | None,
+    ) -> _Keys:
+        profile_binding = self._providers.prepare_mutation(route.endpoint, route.client, expected)
+        rotation = self._start_rotation(session, keys.token, expected, profile_binding)
+        return self._resume_rotation(session, project, keys, route, rotation)
+
+    def _resume_rotation(
+        self,
+        session: str,
+        project: str,
+        keys: _Keys,
+        route: SessionRoute,
+        rotation: _Rotation,
+    ) -> _Keys:
+        if rotation.installed:
+            if keys.token != rotation.new_token:
+                raise InferenceSetupError("the installed rotation does not match the worker key")
+            self._retire_worker_key(rotation.old_token)
+            self._remove_rotation(session, rotation)
+            return keys
+        if keys.token != rotation.old_token:
+            raise InferenceSetupError("the pending rotation does not match the worker key")
+        if rotation.mutation_scope != self._providers.mutation_scope:
+            raise InferenceGatewayError("the provider configuration changed during key rotation")
+
+        spend = rotation.measured
+        if spend is None:
+            spend = self._measure(rotation.old_token)
+            rotation = replace(rotation, measured=spend)
+            self._save_rotation_progress(session, rotation)
         with localcontext(prec=_PRECISION):
             carried = keys.carried + spend
             budget = max(keys.max_budget - carried, Decimal(0))
-        key: str | None = None
-        try:
-            key = self._generate(session, project, budget)
-            self._providers.apply(route.endpoint, route.client, key, replace=True)
-        except BaseException:
-            # The provider keeps the previous key, which gets its budget back.
-            self._proxy.update_key(
-                keys.token, max_budget=max(keys.max_budget - keys.carried, Decimal(0))
-            )
-            if key is not None:
-                self._proxy.delete_key(key_hash(key))
-            raise
-        rotated = _Keys(key_hash(key), keys.discovery, keys.retired, keys.max_budget, carried, None)
-        self._store(session, rotated)
-        self._proxy.delete_key(keys.token)
+
+        key = self._proxy.rotation_key(rotation.operation_id)
+        if key_hash(key) != rotation.new_token:
+            raise InferenceSetupError("the proxy master key changed during the worker key rotation")
+        attempted = rotation.attempted_at
+        if attempted is not None and self._clock() - attempted >= _ROTATION_REPLAY_WINDOW:
+            raise InferenceSetupError("the provider's rotation receipt can no longer be replayed")
+        info = self._proxy.key_info(rotation.new_token)
+        if info is not None and info.status != "active":
+            raise InferenceGatewayError("the replacement worker key is no longer active")
+        if info is None:
+            if attempted is not None:
+                raise InferenceGatewayError("the replacement worker key is missing during rotation")
+            self._generate(session, project, budget, requested_key=key)
+        if attempted is None:
+            rotation = replace(rotation, attempted_at=self._clock())
+            self._save_rotation_progress(session, rotation)
+        binding = self._providers.apply(
+            route.endpoint,
+            route.client,
+            key,
+            rotation.expected,
+            request_id=rotation.operation_id,
+            profile_binding=rotation.profile_binding,
+        )
+        rotated = replace(keys, token=rotation.new_token, carried=carried, binding=binding)
+        self._store(session, rotated, installed_rotation=rotation.operation_id)
+        self._retire_worker_key(rotation.old_token)
+        self._remove_rotation(session, rotation)
         return rotated
 
     def rotate(self, session: str, project: str, route: SessionRoute) -> None:
@@ -308,29 +506,49 @@ class ManagedInference:
         Workers attached to the previous key fail; the next worker uses the new key.
         """
         keys = self._keys(session)
-        if keys is None or keys.settled is not None:
+        if keys is None or keys.settled is not None or self._is_closing(session):
             raise InferenceSetupError("the session has no key to rotate")
-        self._rotate(session, project, keys, route)
+        if (rotation := self._rotation(session)) is not None:
+            self._resume_rotation(session, project, keys, route, rotation)
+            return
+        present = self._providers.reconcile(route.endpoint, route.client, keys.binding)
+        self._rotate(session, project, keys, route, keys.binding if present else None)
 
     def settle(self, session: str) -> Decimal:
         """Stop a session's inference and return what all of its keys incurred.
 
         The amount is recorded before the keys are deleted, so a repeated call returns it.
         """
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO session_inference_close VALUES (?)", (session,)
+            )
         keys = self._keys(session)
         if keys is None:
             return Decimal(0)
+        rotation = self._rotation(session)
         if keys.settled is None:
-            spend = self._measure(keys.token)
+            if rotation is None or rotation.installed:
+                spend = self._measure(keys.token)
+            else:
+                current = rotation.measured
+                spend = self._measure(keys.token) if current is None else current
+                if rotation.attempted_at is not None:
+                    # A lost provider reply may mean the successor served requests.
+                    with localcontext(prec=_PRECISION):
+                        spend += self._measure(rotation.new_token)
             with localcontext(prec=_PRECISION):
                 settled = keys.carried + spend
-            keys = _Keys(
-                keys.token, keys.discovery, keys.retired, keys.max_budget, keys.carried, settled
-            )
+            keys = replace(keys, settled=settled)
             self._store(session, keys)
-        for token in (keys.token, keys.discovery, keys.retired):
+        self._retire_worker_key(keys.token)
+        for token in (keys.discovery, keys.retired):
             if token is not None:
                 self._proxy.delete_key(token)
+        if rotation is not None:
+            remaining = rotation.old_token if rotation.installed else rotation.new_token
+            self._retire_worker_key(remaining)
+            self._remove_rotation(session, rotation)
         assert keys.settled is not None
         return keys.settled
 
@@ -339,11 +557,14 @@ class ManagedInference:
         keys = self._keys(session)
         return keys is not None and keys.settled is not None
 
+    def launch_closed(self, session: str) -> bool:
+        """Return whether deletion has started, even before spending can be settled."""
+        return self._is_closing(session) or self.settled(session)
+
     def forget(self, session: str) -> None:
         """Remove the record of a deleted session's keys."""
         with self._transaction() as connection:
             connection.execute("DELETE FROM session_key WHERE session = ?", (session,))
-
-
-def _rest(keys: _Keys) -> tuple[Decimal, Decimal, Decimal | None]:
-    return keys.max_budget, keys.carried, keys.settled
+            connection.execute("DELETE FROM session_provider WHERE session = ?", (session,))
+            connection.execute("DELETE FROM session_key_rotation WHERE session = ?", (session,))
+            connection.execute("DELETE FROM session_inference_close WHERE session = ?", (session,))

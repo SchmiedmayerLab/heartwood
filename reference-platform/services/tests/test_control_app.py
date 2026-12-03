@@ -39,9 +39,11 @@ from heartwood_platform.control.__main__ import Settings
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
-from heartwood_platform.control.inference import SessionRoute
+from heartwood_platform.control.inference import ManagedInference, RouteModel, SessionRoute
 from heartwood_platform.control.keycloak import Keycloak
-from heartwood_platform.control.launch import LaunchService
+from heartwood_platform.control.launch import LaunchService, session_holder
+from heartwood_platform.control.litellm import LiteLLM
+from heartwood_platform.control.openshell import OpenShellProviders, ProviderRoute
 from heartwood_platform.control.prices import PriceSheet
 from heartwood_platform.control.project_data import MountedDataset, ProjectData, ProjectDataSettings
 from heartwood_platform.control.registry import NotAMemberError, Project, Registry, Session
@@ -105,7 +107,7 @@ class FakeInference:
         self.settlements.append(session)
         return self.incurred.get(session, Decimal(0))
 
-    def settled(self, session: str) -> bool:
+    def launch_closed(self, session: str) -> bool:
         return session in self.settlements and session not in self.forgotten
 
     def forget(self, session: str) -> None:
@@ -466,6 +468,49 @@ def test_deletion_removes_the_session_and_its_redirect_uri(platform: Platform) -
     assert f"/api/v1/namespaces/hw-s-{first['session']}" not in platform.kubernetes.objects
     assert f"/api/v1/namespaces/hw-s-{kept['session']}" in platform.kubernetes.objects
     assert platform.launch(_BOB, "demo")["session"] != first["session"]
+
+
+def test_deletion_before_key_creation_blocks_reservation_and_provisioning_on_relaunch(
+    platform: Platform, tmp_path: Path
+) -> None:
+    session = platform.launch(_BOB, "demo")["session"]
+    prices = PriceSheet.model_validate_json(json.dumps(SYNTHETIC_PRICES))
+    providers = OpenShellProviders(
+        tmp_path / "unused-openshell",
+        ProviderRoute(
+            "route", "research", "PLATFORM_KEY", "litellm.test", 443, "/v1/chat/completions", ()
+        ),
+        tmp_path,
+    )
+    proxy = LiteLLM(
+        httpx.Client(
+            base_url="https://litellm.test",
+            transport=httpx.MockTransport(lambda _: pytest.fail("relaunch contacted LiteLLM")),
+        ),
+        lambda: "test-master",
+    )
+    inference = ManagedInference(
+        tmp_path / "control.sqlite3",
+        proxy,
+        providers,
+        (RouteModel("synthetic-coder", 32, 16),),
+        prices,
+        settle_wait_seconds=0,
+    )
+    # Deletion finished settlement and released the reservation before it removed the session.
+    assert inference.settle(session) == Decimal(0)
+    holder = session_holder(session)
+    platform.ledger.settle(holder, Decimal(0))
+    platform.launches._inference = inference
+    kubernetes_calls = list(platform.kubernetes.calls)
+
+    response = platform.client.put(
+        f"/v1/researchers/{_id(_BOB)}/projects/demo/launch", headers=_HUB
+    )
+    assert response.status_code == 503
+    assert "the session is being deleted" in response.text
+    assert platform.ledger.held(holder) is None
+    assert platform.kubernetes.calls == kubernetes_calls
 
 
 def test_keycloak_failure_is_reported_as_an_unavailable_component(

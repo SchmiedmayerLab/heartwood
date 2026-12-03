@@ -1415,6 +1415,24 @@ def test_only_a_main_job_without_candidate_code_can_attest() -> None:
     assert attest["with"] == {"subject-path": "test-results/native-qualification/SHA256SUMS"}
 
 
+def test_pr_cluster_installs_the_built_proxy_by_registry_digest() -> None:
+    jobs = _workflow("kubernetes-qualification.yml")["jobs"]
+    images = {step["name"]: step for step in jobs["images"]["steps"]}
+    cluster = {step["name"]: step for step in jobs["cluster"]["steps"]}
+    tag = "heartwood-litellm:candidate"
+    build = images["Build the LiteLLM proxy image"]
+    save = images["Save the images"]
+    push = cluster["Push the LiteLLM proxy image to the cluster registry"]
+    install = cluster["Install the platform chart"]
+    for step in (build, save, cluster["Load the images"], push, install):
+        assert step["if"] == "${{ !inputs.published-images }}"
+    assert build["run"] == f"docker build --tag {tag} reference-platform/images/litellm"
+    assert tag in save["run"].split()
+    assert f'push-image.sh heartwood {tag})"' in push["run"]
+    assert 'echo "LITELLM_IMAGE=${image}" >> "${GITHUB_ENV}"' in push["run"]
+    assert '--set "images.litellm=${LITELLM_IMAGE}"' in install["run"]
+
+
 def test_published_images_are_attested_before_cluster_qualification() -> None:
     jobs = _workflow("native-qualification.yml")["jobs"]
     publish, attestation = jobs["publish-images"], jobs["image-attestation"]

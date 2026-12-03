@@ -8,7 +8,7 @@
 
 ``build`` builds the worker, runtime and hosted gateway images with
 ``images/worker/build-candidate-images.sh``, packages the sandbox gateway image from a
-verified gateway build, and builds the platform services and Funnel images, each as
+verified gateway build, and builds the platform services, Funnel and LiteLLM images, each as
 ``heartwood-<name>:publish``.
 It needs no registry credential.
 ``push`` pushes each image to ``REGISTRY/heartwood-<name>:sha-<commit>``, refuses to
@@ -45,6 +45,7 @@ IMAGES = (
     "sandbox-gateway",
     "platform-services",
     "funnel",
+    "litellm",
 )
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -141,6 +142,15 @@ def build_images(wheels: Path, artifacts: Path, commit: str, work: Path) -> None
             str(funnel),
             "--image",
             "heartwood-funnel:publish",
+        ]
+    )
+    _run(
+        [
+            "docker",
+            "build",
+            "--tag",
+            "heartwood-litellm:publish",
+            str(ROOT / "reference-platform/images/litellm"),
         ]
     )
 
@@ -317,6 +327,7 @@ def values(record: dict[str, Any]) -> str:
             f"  hostedGateway: {pinned['hosted-gateway']}",
             f"  modelRuntime: {pinned['runtime']}",
             f"  funnel: {pinned['funnel']}",
+            f"  litellm: {pinned['litellm']}",
             "hub:",
             "  worker:",
             f"    image: {pinned['worker']}",

@@ -17,7 +17,7 @@ on:
         value: ${{ jobs.cluster.outputs.platform }}:${{ jobs.cluster.outputs.hosted }}:${{ jobs.cluster.outputs.worker }}
     inputs:
       published-images:
-        description: Install the six published images for this commit by digest.
+        description: Install the published images for this commit by digest.
         type: boolean
         default: false
 
@@ -108,6 +108,9 @@ jobs:
         run: >-
           python3 reference-platform/tools/prepare_funnel.py "${RUNNER_TEMP}/funnel"
           --image heartwood-funnel:candidate
+      - name: Build the LiteLLM proxy image
+        if: ${{ !inputs.published-images }}
+        run: docker build --tag heartwood-litellm:candidate reference-platform/images/litellm
       - name: Save the images
         if: ${{ !inputs.published-images }}
         run: |
@@ -115,7 +118,7 @@ jobs:
           docker save --output "${RUNNER_TEMP}/cluster-images/images.tar" \
             heartwood-worker:qualification heartwood-runtime:qualification \
             heartwood-hosted-gateway:qualification heartwood-platform-services:candidate \
-            heartwood-funnel:candidate
+            heartwood-funnel:candidate heartwood-litellm:candidate
       - name: Retain the images for the cluster jobs
         if: ${{ !inputs.published-images }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -240,6 +243,11 @@ jobs:
         run: |
           image="$(bash reference-platform/cluster/push-image.sh heartwood heartwood-funnel:candidate)"
           echo "FUNNEL_IMAGE=${image}" >> "${GITHUB_ENV}"
+      - name: Push the LiteLLM proxy image to the cluster registry
+        if: ${{ !inputs.published-images }}
+        run: |
+          image="$(bash reference-platform/cluster/push-image.sh heartwood heartwood-litellm:candidate)"
+          echo "LITELLM_IMAGE=${image}" >> "${GITHUB_ENV}"
       - name: Push the hosted gateway image to the cluster registry
         if: ${{ !inputs.published-images }}
         run: |
@@ -322,6 +330,7 @@ jobs:
           --set "images.hostedGateway=${HOSTED_GATEWAY_IMAGE}"
           --set "images.modelRuntime=${MODEL_RUNTIME_IMAGE}"
           --set "images.funnel=${FUNNEL_IMAGE}"
+          --set "images.litellm=${LITELLM_IMAGE}"
           --set "hub.worker.image=${WORKER_IMAGE}"
           --set-json "sessions.stagingImages=${STAGING_IMAGES}"
           --set-json "hub.modelRoute.binaries=${WORKER_INTERPRETER}"

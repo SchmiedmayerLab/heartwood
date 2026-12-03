@@ -141,7 +141,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        subject: [worker, runtime, hosted-gateway, sandbox-gateway, platform-services, funnel, record]
+        subject: [worker, runtime, hosted-gateway, sandbox-gateway, platform-services, funnel, litellm, record]
     steps:
       - name: Attest the build provenance of the subject
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
