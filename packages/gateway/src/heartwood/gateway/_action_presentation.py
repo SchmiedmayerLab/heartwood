@@ -100,13 +100,13 @@ def action_state_label(state: str) -> str:
 
 
 def display_safe_text(value: object, *, preserve_newlines: bool = False) -> str:
-    """Render control and formatting characters visibly in presentation adapters."""
+    """Render controls, formatting characters, and Unicode separators visibly."""
     rendered: list[str] = []
     for character in str(value):
         if character == "\n" and preserve_newlines:
             rendered.append(character)
             continue
-        if unicodedata.category(character) not in {"Cc", "Cf", "Cs"}:
+        if unicodedata.category(character) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}:
             rendered.append(character)
             continue
         codepoint = ord(character)
