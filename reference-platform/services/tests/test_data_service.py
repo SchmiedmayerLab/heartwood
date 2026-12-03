@@ -42,21 +42,24 @@ def _object(name: str, content: bytes) -> dict[str, object]:
     }
 
 
-def _catalog() -> Catalog:
+def _catalog(
+    *, members: tuple[str, ...] = (_ALICE, _BOB), objects: dict[str, bytes] | None = None
+) -> Catalog:
     created = "2026-11-01T00:00:00+00:00"
+    objects = _CONTENT if objects is None else objects
     return Catalog.model_validate(
         {
             "projects": [
                 {
                     "id": "demo",
-                    "members": [_ALICE, _BOB],
+                    "members": members,
                     "datasets": [
                         {
                             "id": "synthetic-cohort",
                             "name": "Synthetic cohort",
                             "description": "A synthetic cohort.",
                             "created": created,
-                            "objects": [_object(n, c) for n, c in _CONTENT.items()],
+                            "objects": [_object(n, c) for n, c in objects.items()],
                         }
                     ],
                 },
@@ -79,7 +82,7 @@ def _catalog() -> Catalog:
 
 
 class Service:
-    def __init__(self) -> None:
+    def __init__(self, catalog: Catalog | None = None) -> None:
         self.key = SigningKey()
         self.reviews = TokenReviews()
         self.reviews.tokens["control-token"] = {
@@ -87,7 +90,7 @@ class Service:
             "audiences": [_AUDIENCE],
             "user": {"username": _CONTROL},
         }
-        self.catalog = _catalog()
+        self.catalog = _catalog() if catalog is None else catalog
         app = create_app(
             self.catalog,
             ResearcherTokens(ISSUER, _AUDIENCE, self.key.key_set),
@@ -285,6 +288,14 @@ def test_the_control_service_receives_the_access_plan_of_a_members_project(
     assert Plan.model_validate(plan).content_sha256 == plan["content_sha256"]
 
 
+@pytest.mark.parametrize("subject", ["synthetic@example.test", "a" * 255])
+def test_volume_plan_accepts_supported_oidc_subjects(subject: str) -> None:
+    service = Service(_catalog(members=(subject,)))
+
+    assert _plan(service, {"subject": subject, "project": "demo"}).status_code == 200
+    assert _plan(service, {"subject": subject, "project": "other"}).status_code == 403
+
+
 @pytest.mark.parametrize(
     ("token", "body", "status"),
     [
@@ -292,6 +303,9 @@ def test_the_control_service_receives_the_access_plan_of_a_members_project(
         ("control-token", {"subject": _BOB, "project": "missing"}, 403),
         ("control-token", {"subject": _BOB}, 400),
         ("control-token", {"subject": _BOB, "project": "demo", "extra": 1}, 400),
+        ("control-token", {"subject": " researcher-2", "project": "demo"}, 400),
+        ("control-token", {"subject": "researcher\u200b-2", "project": "demo"}, 400),
+        ("control-token", {"subject": "a" * 256, "project": "demo"}, 400),
         ("hub-token", {"subject": _BOB, "project": "demo"}, 401),
         ("unknown", {"subject": _BOB, "project": "demo"}, 401),
     ],
@@ -319,12 +333,9 @@ def test_a_large_plan_request_is_refused_before_authentication(service: Service)
 
 
 def _copy_plan(objects: dict[str, bytes]) -> Plan:
-    service = Service()
-    plan = _plan(service, {"subject": _BOB, "project": "demo"}).json()
-    plan["objects"] = [item for item in plan["objects"] if item["path"].split("/")[1] in objects]
-    entries = [e for e in service.catalog.entries("demo") if e.item.name in objects]
-    plan["content_sha256"] = content_sha256(entries)
-    return Plan.model_validate(plan)
+    service = Service(_catalog(objects=objects))
+    response = _plan(service, {"subject": _BOB, "project": "demo"})
+    return Plan.model_validate(response.json())
 
 
 def _store(objects: dict[str, bytes], status: int = 200) -> httpx.Client:
@@ -347,6 +358,28 @@ def test_copy_writes_verified_objects_readable_by_every_user(tmp_path: Path) -> 
     assert (tmp_path / "synthetic-cohort").stat().st_mode & 0o777 == 0o755
     assert sorted(path.name for path in tmp_path.iterdir()) == ["lost+found", "synthetic-cohort"]
     assert tmp_path.stat().st_mode & 0o777 == 0o777
+
+
+def test_copy_preserves_files_with_partial_suffixes(tmp_path: Path) -> None:
+    objects = {"report.csv.partial": b"draft\n", "report.csv": b"final\n"}
+
+    copy(_copy_plan(objects), _store(objects), tmp_path)
+
+    dataset = tmp_path / "synthetic-cohort"
+    assert {path.name: path.read_bytes() for path in dataset.iterdir()} == objects
+
+
+def test_copy_failure_keeps_verified_partial_suffixed_object(tmp_path: Path) -> None:
+    objects = {"report.csv.partial": b"draft\n", "report.csv": b"final\n"}
+    served = {**objects, "report.csv": b"wrong\n"}
+
+    with pytest.raises(CopyError, match="checksum"):
+        copy(_copy_plan(objects), _store(served), tmp_path)
+
+    dataset = tmp_path / "synthetic-cohort"
+    assert {path.name: path.read_bytes() for path in dataset.iterdir()} == {
+        "report.csv.partial": objects["report.csv.partial"]
+    }
 
 
 @pytest.mark.parametrize(

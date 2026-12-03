@@ -36,6 +36,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from heartwood_platform.common.subjects import Subject
 from heartwood_platform.common.tokens import AuthenticationError, ResearcherTokens, ServiceTokens
 from heartwood_platform.control.budgets import (
     EndedHolderError,
@@ -57,7 +58,7 @@ from heartwood_platform.control.planning import MCP_PATH, UNAVAILABLE, create_pl
 from heartwood_platform.control.prices import PriceSheet, UnpricedError, task_rate
 from heartwood_platform.control.project_data import DatasetDeniedError
 from heartwood_platform.control.registry import NotAMemberError
-from heartwood_platform.control.researchers import RESEARCHER_ID_PATTERN, Subject
+from heartwood_platform.control.researchers import RESEARCHER_ID_PATTERN
 from heartwood_platform.control.sessions import SessionError
 
 # Researcher identifiers and projects become part of redirect URIs and object names.

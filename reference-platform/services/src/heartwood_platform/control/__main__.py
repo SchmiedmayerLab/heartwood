@@ -23,6 +23,7 @@ from starlette.applications import Starlette
 
 from heartwood_platform.common.kubernetes import Kubernetes, in_cluster_client
 from heartwood_platform.common.serving import TlsSettings, serve
+from heartwood_platform.common.subjects import Subject
 from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
 from heartwood_platform.control.app import ProjectId, create_app
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
@@ -46,7 +47,7 @@ from heartwood_platform.control.openshell import OpenShellProviders, ProviderRou
 from heartwood_platform.control.prices import PriceSheet
 from heartwood_platform.control.project_data import ProjectData, ProjectDataSettings
 from heartwood_platform.control.registry import Project, Registry
-from heartwood_platform.control.researchers import Subject, read_key, researcher_id
+from heartwood_platform.control.researchers import read_key, researcher_id
 from heartwood_platform.control.sessions import ApiServerAddress, Sessions, SessionSettings
 
 # The form of the references in a launch context.

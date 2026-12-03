@@ -17,11 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import unicodedata
 from pathlib import Path
-from typing import Annotated
-
-from pydantic import AfterValidator, StringConstraints
 
 # ``r`` and 128 bits of the digest in lowercase hexadecimal, a valid Hub user name.
 RESEARCHER_ID_PATTERN = r"^r[0-9a-f]{32}$"
@@ -30,20 +26,6 @@ RESEARCHER_ID_PATTERN = r"^r[0-9a-f]{32}$"
 MINIMUM_KEY_BYTES = 32
 # The gateways read at most this many bytes of a key file, trailing newline included.
 MAXIMUM_KEY_FILE_BYTES = 4096
-
-
-def _plain_subject(value: str) -> str:
-    if value.strip() != value or any(
-        unicodedata.category(character) in {"Cc", "Cf", "Cs"} for character in value
-    ):
-        raise ValueError("a subject has no control or format characters or surrounding spaces")
-    return value
-
-
-# Any OpenID Connect subject, as the gateways accept it.
-type Subject = Annotated[
-    str, StringConstraints(min_length=1, max_length=255), AfterValidator(_plain_subject)
-]
 
 
 def researcher_id(issuer: str, subject: str, key: bytes) -> str:

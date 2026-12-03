@@ -16,17 +16,17 @@ as data, which the service checks against its own membership list.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Annotated
 
 import httpx
 from fastmcp.server.http import StarletteWithLifespan
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from heartwood_platform.common.subjects import Subject
 from heartwood_platform.common.tokens import (
     AuthenticationError,
     Researcher,
@@ -56,7 +56,7 @@ class VolumePlanRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    subject: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]{1,64}$")]
+    subject: Subject
     project: ProjectId
 
 
