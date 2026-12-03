@@ -636,6 +636,41 @@ def test_transport_failure_does_not_leak_details_or_retry_effect(setup: Setup) -
     assert len(platform.submissions) == 1
 
 
+def test_observed_unknown_status_allows_a_new_review(setup: Setup) -> None:
+    service, worker, platform = setup
+    first = propose(service, worker)
+
+    def disconnected() -> None:
+        raise ConnectionError("synthetic lost response")
+
+    platform.after_submit = disconnected
+    service.handle(command(service, first))
+    assert latest(service).phase == "unknown"
+    with pytest.raises(ExternalActionError, match="unknown outcome"):
+        propose(service, worker)
+
+    platform.status = "unknown"
+    service.reconcile_external_actions()
+    observed = latest(service)
+    assert observed.phase == "observed"
+    assert observed.observation is not None
+    assert observed.observation.operation.status == "unknown"
+    assert [item.operation_id for item in platform.observations] == [first.proposal.operation_id]
+    assert len(platform.submissions) == 1
+
+    next_review = propose(service, worker)
+    assert next_review.proposal.operation_id != first.proposal.operation_id
+    platform.after_submit = lambda: None
+    platform.status = "completed"
+    service.handle(command(service, next_review))
+    assert latest(service).terminal
+    assert len(platform.submissions) == 2
+    assert [item.operation_id for item in platform.observations] == [
+        first.proposal.operation_id,
+        next_review.proposal.operation_id,
+    ]
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
