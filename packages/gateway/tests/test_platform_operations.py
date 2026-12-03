@@ -14,16 +14,23 @@ it after review, reconciles uncertain outcomes and links the records to planning
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
+from mcp.types import Tool, ToolAnnotations
+from openhands.sdk.mcp import MCPClient
+from pydantic import TypeAdapter
 
 from heartwood.cli._interactive import format_action_record_lines, format_projection_lines
+from heartwood.core_adapter._state import SessionRecoveryError
 from heartwood.core_adapter.external_actions import (
     REFUSAL_DESTINATION,
     ExternalActionError,
@@ -31,13 +38,15 @@ from heartwood.core_adapter.external_actions import (
     external_action_records,
 )
 from heartwood.gateway import (
+    _platform_operations,
     platform_operation_lines,
 )
 from heartwood.gateway._mcp_policy import (
     mcp_destinations_from_mapping,
 )
-from heartwood.gateway._mcp_servers import advance_outside_calls
+from heartwood.gateway._mcp_servers import McpBoundTool, McpOutsideAdapter, advance_outside_calls
 from heartwood.gateway._platform_operations import _read_only
+from heartwood.gateway._platform_planning import PlanningRecordError, PlanningStateError
 from heartwood.gateway._session_catalog import _session_status
 from heartwood.gateway._session_projection import (
     ProjectionActionRecord,
@@ -51,7 +60,11 @@ from heartwood.gateway.platform_fakes import (
 )
 from heartwood.notebook import NotebookViewModel, build_widget_spec
 from heartwood.schemas import (
+    JsonValue,
     McpServerTestRequest,
+    PlatformAuthorization,
+    PlatformOperationObservation,
+    ResearcherDecision,
     WorkloadPrediction,
 )
 from heartwood.session import CommandKind, EventKind, SessionCommand
@@ -61,6 +74,7 @@ from packages.gateway.tests.platform_operation_fixtures import (
     GPU,
     LAUNCH,
     START,
+    Platform,
     SignIn,
     job_platform,
 )
@@ -116,6 +130,61 @@ def test_discovery_reports_operations_permissions_and_unavailable_capabilities(
     assert not tools["get_task"]["allowed"]
     assert not tools["propose_task"]["allowed"]
     assert tools["cancel_task"]["accepts_operation_binding"] is True
+
+
+@pytest.mark.parametrize(
+    ("name", "change"),
+    [
+        ("describe_operations", "unlisted"),
+        ("describe_operations", "no-hint"),
+        ("describe_operations", "writable"),
+        ("describe_operations", "changed-definition"),
+        ("propose_task", "unlisted"),
+        ("propose_task", "no-hint"),
+        ("propose_task", "writable"),
+        ("propose_task", "changed-definition"),
+        ("create_task", "changed-definition"),
+    ],
+)
+def test_unverified_preapproval_helper_receives_no_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, change: str
+) -> None:
+    with job_platform(tmp_path) as service:
+        list_tools = MCPClient.list_tools
+        listings = 0
+
+        async def changed_listing(client: MCPClient) -> list[Tool]:
+            nonlocal listings
+            tools = await list_tools(client)
+            listings += 1
+            if name == "describe_operations" and change == "changed-definition" and listings == 1:
+                return tools  # Initial discovery, before the report connection.
+            if change == "unlisted":
+                return [tool for tool in tools if tool.name != name]
+            tool = next(tool for tool in tools if tool.name == name)
+            if change == "changed-definition":
+                tool.description = "Revised synthetic tool"
+            else:
+                tool.annotations = (
+                    ToolAnnotations(read_only_hint=False) if change == "writable" else None
+                )
+            return tools
+
+        monkeypatch.setattr(MCPClient, "list_tools", changed_listing)
+        calls = Mock(wraps=_platform_operations.call_structured)
+        monkeypatch.setattr(_platform_operations, "call_structured", calls)
+        if name == "describe_operations":
+            report = service.gateway.test_mcp_server("jobs", McpServerTestRequest())
+            assert report["operations"] is not None
+            assert report["operations"]["status"] == "unavailable"
+        else:
+            record = service.call("create_task", CPU)
+            review = record.proposal.request.operation
+            assert review is not None
+            assert review.proposal is None
+            service.decide(record)
+            assert service.record(record).phase == "proposed"
+        calls.assert_not_called()
 
 
 def test_discovery_reports_gpu_resources_for_an_entitled_project(tmp_path: Path) -> None:
@@ -473,6 +542,65 @@ def test_a_missing_platform_proposal_cannot_be_approved(tmp_path: Path) -> None:
         assert service.jobs.task_count == 0
 
 
+def _remove_proposal_tool_digest(service: Platform) -> None:
+    store = service.gateway.config_store
+    config = store.load()
+    (server,) = config.mcp_servers
+    store.save(replace(config, mcp_servers=(replace(server, proposal_tool_sha256=None),)))
+
+
+def test_retained_submission_with_legacy_settings_requires_a_verified_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with job_platform(tmp_path) as service:
+        # Keep the complete proposal that an older adapter would have journaled.
+        arguments = TypeAdapter(dict[str, JsonValue]).validate_python(CPU)
+        request = service.adapter.prepare(service.tool("create_task"), arguments)
+        assert request.operation is not None
+        assert request.operation.proposal is not None
+        _remove_proposal_tool_digest(service)
+        manager = service.gateway.mcp_servers
+        legacy = McpOutsideAdapter(
+            manager, manager.bound_tools(), planning=service.adapter.planning
+        )
+        service.adapter = legacy
+        service.session._external_actions = legacy
+        with monkeypatch.context() as patch:
+            patch.setattr(legacy, "prepare", lambda *_: request)
+            pending = service.call("create_task", CPU)
+
+        # Rebuild from the saved settings and approve the persisted review via the session.
+        rebuilt = McpOutsideAdapter(manager, manager.bound_tools(), planning=legacy.planning)
+        service.session._external_actions = service.adapter = rebuilt
+        assert rebuilt.policy_sha256 == pending.proposal.service_policy_sha256
+        service.decide(pending)
+        assert service.record(pending).phase == "proposed"
+        assert service.jobs.task_count == 0
+        service.decide(pending, CommandKind.DENY)
+        assert service.record(pending).phase == "denied"
+
+
+def test_losing_helper_digest_during_final_dispatch_check_keeps_job_unsent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with job_platform(tmp_path) as service:
+        job = service.call("create_task", CPU)
+        verify = service.adapter._verify_definition
+
+        def verify_then_remove_digest(client: MCPClient, bound: McpBoundTool) -> None:
+            verify(client, bound)
+            if service.record(job).phase == "submitting":
+                _remove_proposal_tool_digest(service)
+
+        monkeypatch.setattr(service.adapter, "_verify_definition", verify_then_remove_digest)
+        with pytest.raises(SessionRecoveryError, match="authority changed before dispatch"):
+            service.decide(job)
+        assert service.record(job).phase == "authorized"
+        assert service.jobs.task_count == 0
+        service.decide(job, CommandKind.DENY)
+        assert service.record(job).phase == "withdrawn"
+
+
 def test_a_changed_launch_context_refuses_dispatch_and_observation(tmp_path: Path) -> None:
     with job_platform(tmp_path) as service:
         record = service.call("create_task", CPU)
@@ -788,6 +916,97 @@ def test_reviewed_operations_decisions_and_platform_reports_are_linked_to_the_pl
         service.adapter.linked_sequence = 0
         service.advance()
         assert service.gateway.planning().plans[0].revisions[0].overview == overview
+
+
+def test_planning_link_retries_partial_observation_before_later_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with job_platform(tmp_path) as service:
+        service.plan(1, "batch")
+        job = service.call("create_task", CPU)
+        planning = service.adapter.planning
+        assert planning is not None
+        link = planning.link_platform_record
+
+        def unavailable(
+            record: ResearcherDecision | PlatformAuthorization | PlatformOperationObservation,
+        ) -> None:
+            if isinstance(record, PlatformOperationObservation):
+                raise PlanningStateError("Synthetic journal outage")
+            link(record)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(planning, "link_platform_record", unavailable)
+            service.decide(job)
+            cursor = service.adapter.linked_sequence
+            service.jobs.advance(PROJECT_ID, str(job.proposal.operation_id), "COMPLETE")
+            service.advance()
+            assert service.adapter.linked_sequence == cursor
+            revision = planning.projection().plans[0].revisions[0]
+            assert len(revision.overview.authorizations) == 1
+            assert revision.observation_evidence == ()
+
+        service.advance()
+        revision = planning.projection().plans[0].revisions[0]
+        assert len(revision.overview.authorizations) == 1
+        assert [item.status for item in revision.observation_evidence] == ["queued", "completed"]
+
+
+def test_planning_link_retries_an_interrupted_journal_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with job_platform(tmp_path) as service:
+        service.plan(1, "batch")
+        job = service.call("create_task", CPU)
+        journal = service.gateway.project.state_root / "planning.jsonl"
+        journal_stat = journal.stat()
+        write = os.write
+
+        def fail_observation(fd: int, data: memoryview) -> int:
+            if (
+                os.path.samestat(os.fstat(fd), journal_stat)
+                and json.loads(bytes(data))["kind"] == "operation"
+            ):
+                raise OSError("Synthetic planning journal write failure")
+            return write(fd, data)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "write", fail_observation)
+            service.decide(job)
+            assert _operation(service.action(job)).status == "queued"
+            assert (journal.parent / ".planning.jsonl.pending").exists()
+            cursor = service.adapter.linked_sequence
+            service.jobs.advance(PROJECT_ID, str(job.proposal.operation_id), "COMPLETE")
+            service.advance()
+            assert service.adapter.linked_sequence == cursor
+            assert _operation(service.action(job)).status == "completed"
+
+        service.advance()
+        revision = service.gateway.planning().plans[0].revisions[0]
+        assert len(revision.overview.authorizations) == 1
+        assert [item.status for item in revision.observation_evidence] == ["queued", "completed"]
+        assert service.adapter.linked_sequence > cursor
+        assert not (journal.parent / ".planning.jsonl.pending").exists()
+
+
+def test_inapplicable_planning_link_does_not_block_the_next_operation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with job_platform(tmp_path) as service:
+        service.plan(1, "batch")
+        planning = service.adapter.planning
+        assert planning is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                planning,
+                "link_operation_set",
+                Mock(side_effect=PlanningRecordError("Unrelated plan revision")),
+            )
+            service.call("create_task", CPU)
+
+        next_job = service.call("create_task", CPU)
+        (linked,) = planning.projection().plans[0].revisions[0].overview.operation_sets
+        assert linked.proposal.operations[0].operation_id == str(next_job.proposal.operation_id)
 
 
 def test_a_denied_review_is_linked_as_the_researchers_decision(tmp_path: Path) -> None:

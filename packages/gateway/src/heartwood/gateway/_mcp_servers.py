@@ -24,7 +24,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -65,14 +65,15 @@ from heartwood.gateway._mcp_policy import (
     mcp_credential_binding,
     server_url,
     token_authentication,
-    tool_definition,
     url_origin,
     worker_parameters,
     worker_tool_name,
 )
 from heartwood.gateway._platform_operations import (
+    _read_only,
     call_structured,
     link_operations,
+    listed_definitions,
     operations_report,
     request_proposal,
 )
@@ -125,6 +126,11 @@ class McpBoundTool:
             "url": self.server.url,
             "tool": self.tool.name,
             "sha256": self.tool.sha256,
+            **(
+                {"proposal_tool_sha256": self.server.proposal_tool_sha256}
+                if self.server.proposal_tool_sha256
+                else {}
+            ),
             "destination": self.destination.model_dump(mode="json"),
         }
 
@@ -287,19 +293,8 @@ class McpServerManager:
         self, server: McpServerSetting, destination: McpDestination, token: str | None
     ) -> tuple[dict[str, str], Any]:
         with self.connect(server, destination, token=token) as client:
-            try:
-                tools = cast(
-                    list[Any],
-                    client.call_async_from_sync(
-                        client.list_tools, timeout=_DISCOVERY_TIMEOUT_SECONDS
-                    ),
-                )
-            except Exception:
-                raise McpServerError(
-                    "mcp-unavailable", "the research service did not list its tools"
-                ) from None
+            definitions = listed_definitions(client, timeout=_DISCOVERY_TIMEOUT_SECONDS)
             initialized = client.initialize_result
-        definitions = {str(tool.name): tool_definition(tool) for tool in tools}
         with self._lock:
             self._discovered[server.server_id] = definitions
         return definitions, None if initialized is None else initialized.capabilities
@@ -403,6 +398,12 @@ class McpServerManager:
             if name not in destination.tools:
                 raise McpServerError("mcp-binding", f"the deployment does not allow {name}")
         definitions = self._list_tools(server, destination, _entered(token))[0] if reviewed else {}
+        proposal_digest = None
+        if destination.operations and any(not destination.cancels(name) for name in names):
+            helper = definitions.get(destination.operations.proposal_tool)
+            if helper is None or _read_only(helper) is not True:
+                raise McpServerError("mcp-binding", "the proposal tool must be listed as read-only")
+            proposal_digest = definition_digest(helper)
         selections: list[McpToolSelection] = []
         for name, digest in reviewed:
             definition = definitions.get(name)
@@ -421,7 +422,9 @@ class McpServerManager:
         def select(current: McpServerSetting | None) -> McpServerSetting:
             if current is None or current.url != server.url:
                 raise McpServerError("mcp-unavailable", f"{server_id} changed meanwhile")
-            updated = replace(current, tools=tuple(selections))
+            updated = replace(
+                current, tools=tuple(selections), proposal_tool_sha256=proposal_digest
+            )
             try:
                 updated.validate()
             except ValueError as error:
@@ -589,7 +592,12 @@ class McpServerManager:
             return None
         destination = self._destination(server)
         tool = next((item for item in server.tools if item.name == bound.tool.name), None)
-        if tool is None or tool != bound.tool or destination != bound.destination:
+        if (
+            tool is None
+            or tool != bound.tool
+            or destination != bound.destination
+            or server.proposal_tool_sha256 != bound.server.proposal_tool_sha256
+        ):
             return None
         with self._lock:
             discovered = self._discovered.get(server.server_id)
@@ -821,7 +829,7 @@ class McpOutsideAdapter:
         self.last_reconciled = 0.0
         # The last identity refusal per service while describing a submission, when it
         # happened, and the sign-in it happened under.
-        self._identity_refusals: dict[str, tuple[float, int, McpServerError]] = {}
+        self._identity_refusals: dict[str, tuple[float, int, ExternalActionError]] = {}
         # The last session event whose platform operation records were linked to planning.
         self.linked_sequence = 0
 
@@ -1022,18 +1030,38 @@ class McpOutsideAdapter:
             and held[1] == revision
             and self.clock() - held[0] < _RECONCILE_INTERVAL_SECONDS
         ):
-            raise _outside_error(held[2])
+            raise ExternalActionError(held[2].detail, code=held[2].code)
         try:
-            with self._connect(bound) as client:
+            with self._manager.connect_bound(bound) as (client, check_connection):
+                self._identity_refusals.pop(service, None)
+                definitions = listed_definitions(
+                    client, timeout=bound.destination.call_timeout_seconds
+                )
+                assert bound.destination.operations is not None
+                helper = definitions.get(bound.destination.operations.proposal_tool)
+                if (
+                    helper is None
+                    or _read_only(helper) is not True
+                    or definition_digest(helper) != bound.server.proposal_tool_sha256
+                    or definitions.get(bound.tool.name) != bound.tool.definition
+                ):
+                    return None
+                check_connection()
                 return request_proposal(
                     client, bound.destination, bound.tool.name, project, arguments
                 )
-        except McpServerError as error:
+        except McpServerError:
+            return None
+        except ExternalActionError as error:
             # An identity refusal opens no review, so no review lacks a proposal that the
             # next sign-in could supply; a later read proposes the call again.
-            if error.code.startswith("HW-INGRESS-"):
-                self._identity_refusals[service] = (self.clock(), revision, error)
-                raise _outside_error(error) from None
+            if error.code is not None:
+                self._identity_refusals[service] = (
+                    self.clock(),
+                    revision,
+                    ExternalActionError(error.detail, code=error.code),
+                )
+                raise
             return None
 
     @contextmanager
@@ -1088,8 +1116,13 @@ class McpOutsideAdapter:
             raise ExternalActionError("outside proposal is expired")
         self._project(proposal)
         review = proposal.request.operation
-        if review is not None and review.kind == "submit" and review.proposal is None:
-            raise ExternalActionError("the platform returned no proposal for this operation")
+        if bound.destination.operations is not None and not bound.destination.cancels(
+            bound.tool.name
+        ):
+            if bound.server.proposal_tool_sha256 is None:
+                raise ExternalActionError("the submission requires a verified proposal tool")
+            if review is None or review.kind != "submit" or review.proposal is None:
+                raise ExternalActionError("the platform returned no proposal for this operation")
         try:
             with self._connect(bound) as client:
                 self._verify_definition(client, bound)
@@ -1275,12 +1308,8 @@ class McpOutsideAdapter:
 
     @staticmethod
     def _verify_definition(client: MCPClient, bound: McpBoundTool) -> None:
-        tools = cast(
-            list[Any],
-            client.call_async_from_sync(client.list_tools, timeout=_DISCOVERY_TIMEOUT_SECONDS),
-        )
-        current = next((tool for tool in tools if tool.name == bound.tool.name), None)
-        if current is None or definition_digest(tool_definition(current)) != bound.tool.sha256:
+        definitions = listed_definitions(client, timeout=_DISCOVERY_TIMEOUT_SECONDS)
+        if definitions.get(bound.tool.name) != bound.tool.definition:
             raise ExternalActionError("the research service tool changed after review")
 
     @staticmethod
