@@ -373,19 +373,37 @@ def test_a_deletion_that_keeps_conflicting_leaves_the_attempt_fenced(
     assert kubernetes.removed == ["sandbox-1"]
 
 
+@pytest.mark.parametrize("expiration", ["oversleep", "slow-found", "slow-not-found"])
 def test_retries_stop_at_the_deletion_time_limit(
-    kubernetes: _Kubernetes, monkeypatch: pytest.MonkeyPatch
+    kubernetes: _Kubernetes, monkeypatch: pytest.MonkeyPatch, expiration: str
 ) -> None:
     runtime = kubernetes.attempt.launch(kubernetes.intent)
-    requests = kubernetes.answer_deletions(
-        monkeypatch, *(kubernetes.error("INTERNAL", _CONFLICT) for _ in range(5))
-    )
-    clock = iter(range(0, 10_000, 44))
-    monkeypatch.setattr(worker_native, "monotonic", lambda: next(clock))
+    requests = kubernetes.answer_deletions(monkeypatch, kubernetes.error("INTERNAL", _CONFLICT))
+    now = [0.0]
+    retry_lookups: list[float] = []
+    get = kubernetes.sandboxes.get
+
+    def pause(seconds: float) -> None:
+        kubernetes.pauses.append(seconds)
+        now[0] = float(worker_native._DELETION_SECONDS) if expiration == "oversleep" else seconds
+
+    def observe(name: str, *, workspace: str) -> SimpleNamespace:
+        if kubernetes.pauses:
+            retry_lookups.append(now[0])
+            now[0] = float(worker_native._DELETION_SECONDS)
+            if expiration == "slow-not-found":
+                kubernetes.sandboxes.sandbox = None
+        return get(name, workspace=workspace)
+
+    monkeypatch.setattr(worker_native, "monotonic", lambda: now[0])
+    monkeypatch.setattr(worker_native, "sleep", pause)
+    monkeypatch.setattr(kubernetes.sandboxes, "get", observe)
     with pytest.raises(WorkerAttemptError, match="deletion requires reconciliation"):
         kubernetes.attempt.revoke(kubernetes.record("fenced", runtime))
-    assert len(requests) == 2
-    assert kubernetes.sandboxes.running
+    assert len(requests) == 1
+    assert kubernetes.pauses == [0.5]
+    assert retry_lookups == ([] if expiration == "oversleep" else [0.5])
+    assert kubernetes.removed == []
 
 
 @pytest.mark.parametrize(

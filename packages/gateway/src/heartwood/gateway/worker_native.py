@@ -283,11 +283,14 @@ def _delete_with_retry(control: NativeWorkerControl, volumes: _Volumes, sandbox_
     status = control.grpc.StatusCode
     deadline = monotonic() + _DELETION_SECONDS
     for pause in (*_DELETION_RETRY_PAUSES, None):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise WorkerAttemptError("native worker deletion requires reconciliation")
         try:
             control.client.delete(
                 volumes.worker_name,
                 workspace=control.settings.workspace,
-                timeout_seconds=max(1.0, deadline - monotonic()),
+                timeout_seconds=remaining,
             )
             return
         except control.grpc.RpcError as error:
@@ -301,8 +304,13 @@ def _delete_with_retry(control: NativeWorkerControl, volumes: _Volumes, sandbox_
             if not retried or pause is None or monotonic() + pause >= deadline:
                 raise WorkerAttemptError("native worker deletion requires reconciliation") from None
         sleep(pause)
+        if monotonic() >= deadline:
+            raise WorkerAttemptError("native worker deletion requires reconciliation")
         # The identity is read again before each retry, so a replacement found there stays.
-        if _owned_sandbox(control, volumes, sandbox_id) is None:
+        owned = _owned_sandbox(control, volumes, sandbox_id)
+        if monotonic() >= deadline:
+            raise WorkerAttemptError("native worker deletion requires reconciliation")
+        if owned is None:
             return
 
 
