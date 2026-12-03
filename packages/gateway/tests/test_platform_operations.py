@@ -848,7 +848,7 @@ def test_researcher_can_cancel_a_running_standalone_job_using_its_displayed_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with job_platform(tmp_path, planning=False) as service:
-        calls = Mock(wraps=_mcp_servers.call_structured)
+        calls = Mock(wraps=_platform_operations.call_structured)
         monkeypatch.setattr(_mcp_servers, "call_structured", calls)
         job = service.call("create_task", CPU)
         service.decide(job)

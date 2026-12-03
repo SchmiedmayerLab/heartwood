@@ -517,7 +517,7 @@ def patch_success_dispatch(core: Path) -> None:
     )
     source = replace_once(
         source,
-        '            additional_response_cost: Final[object] = self.model_call_details.get('
+        "            additional_response_cost: Final[object] = self.model_call_details.get("
         '"additional_response_cost")\n',
         """            if getattr(self, "_heartwood_accounting", None) is not None:
                 self._heartwood_original_quote = (result, response_cost)
@@ -528,7 +528,7 @@ def patch_success_dispatch(core: Path) -> None:
     )
     source = replace_once(
         source,
-        "        self.model_call_details.pop(\"response_cost_failure_debug_information\", None)\n\n"
+        '        self.model_call_details.pop("response_cost_failure_debug_information", None)\n\n'
         "        resolved_cache_hit: Final = ",
         """        self.model_call_details.pop("response_cost_failure_debug_information", None)
         self.__dict__.pop("_heartwood_original_quote", None)

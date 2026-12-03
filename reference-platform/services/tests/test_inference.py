@@ -121,7 +121,7 @@ class FakeProxy:
             return httpx.Response(200, json={"drained": True, "spend": float(entry["spend"])})
         if request.url.path == "/key/delete":
             for token in body["keys"]:
-                if entry := self.keys.pop(token, None):
+                if entry := self.keys.pop(token, {}):
                     self.archived[token] = entry
             return httpx.Response(200, json={"deleted_keys": body["keys"]})
         if request.url.path == "/heartwood/keys/fence-creation":

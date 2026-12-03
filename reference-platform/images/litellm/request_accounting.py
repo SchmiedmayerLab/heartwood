@@ -204,8 +204,15 @@ async def install(database: LedgerDatabase) -> None:
     """Install tracking before the proxy can admit a worker request."""
     async with database.tx(timeout=_TIMEOUT) as transaction:
         for statement in (
-            _SCHEMA, _REQUESTS, _REQUESTS_INDEX, _DELIVERIES, _DELIVERIES_INDEX,
-            _CREATION_FENCES, _CREATION_LOCK, _GUARD_CREATION, _CREATION_TRIGGER,
+            _SCHEMA,
+            _REQUESTS,
+            _REQUESTS_INDEX,
+            _DELIVERIES,
+            _DELIVERIES_INDEX,
+            _CREATION_FENCES,
+            _CREATION_LOCK,
+            _GUARD_CREATION,
+            _CREATION_TRIGGER,
         ):
             await transaction.execute_raw(statement)
 
