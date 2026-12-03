@@ -260,7 +260,9 @@ class ManagedInference:
         """Block a key, wait for its last requests to be recorded and return its spending."""
         info = self._proxy.key_info(token)
         if info is None:
-            return Decimal(0)
+            raise InferenceGatewayError(
+                "the worker key is missing before its spending was recorded"
+            )
         # The proxy refuses a request when the spending reaches the budget, and it counts
         # spending in memory before it records it.
         self._proxy.update_key(token, max_budget=info.spend)

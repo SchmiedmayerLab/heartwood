@@ -352,6 +352,20 @@ def test_settlement_reads_until_the_spending_stops_changing(route: Route) -> Non
     assert route.sleeps == [25, 5, 5]
 
 
+def test_settlement_keeps_the_record_of_an_unmeasured_missing_worker_key(route: Route) -> None:
+    route.inference.prepare("abc", "demo", Decimal("0.006"), _ROUTE)
+    token, _ = route.worker_key()
+    route.litellm.delete_key(token)
+
+    with pytest.raises(InferenceGatewayError, match="missing before its spending was recorded"):
+        route.inference.settle("abc")
+
+    reopened = route.configured(_MODELS)
+    assert not reopened.settled("abc")
+    with pytest.raises(InferenceGatewayError, match="missing before its spending was recorded"):
+        reopened.settle("abc")
+
+
 def test_rotation_carries_the_spending_and_replaces_the_provider_credential(route: Route) -> None:
     route.inference.prepare("abc", "demo", Decimal("0.006"), _ROUTE)
     old, _ = route.worker_key()
