@@ -162,6 +162,7 @@ describe("action presentation", () => {
     });
     expect(platformStatusLines(denied)).toEqual([
       "Platform status: Denied; platform reference op-1; platform record synthetic-audit:op-1",
+      "Operation ID: 3d3d34a7-5362-4708-b0d3-576f9eaf094d",
       "Platform report: Budget budget-compute has no availability",
       "Diagnostic: HW-PLAN-006: The platform denied an operation",
     ]);

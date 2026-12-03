@@ -39,6 +39,7 @@ from heartwood.core_adapter.external_actions import (
 )
 from heartwood.core_adapter.external_results import external_result_records
 from heartwood.gateway import (
+    _mcp_servers,
     _platform_operations,
     platform_operation_lines,
 )
@@ -843,14 +844,43 @@ def test_worker_can_name_a_running_planned_job_from_a_reviewed_overview(
         assert service.jobs.task_count == 1
 
 
-def test_cancellation_names_the_earlier_operation_from_the_gateways_record(
-    tmp_path: Path,
+def test_researcher_can_cancel_a_running_standalone_job_using_its_displayed_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with job_platform(tmp_path) as service:
+    with job_platform(tmp_path, planning=False) as service:
+        calls = Mock(wraps=_mcp_servers.call_structured)
+        monkeypatch.setattr(_mcp_servers, "call_structured", calls)
         job = service.call("create_task", CPU)
         service.decide(job)
-        operation_id = str(job.proposal.operation_id)
-        service.jobs.advance(PROJECT_ID, operation_id, "RUNNING")
+        service.jobs.advance(
+            str(service.gateway.project.project_id), str(job.proposal.operation_id), "RUNNING"
+        )
+        service.advance()
+
+        projection = project_session(
+            service.session.replay_events(), session_id=service.session.store.session_id
+        )
+        (operation,) = (
+            action.details.operation
+            for action in projection.actions
+            if isinstance(action.details, ProjectionOutsideOperationActionDetails)
+            and action.details.operation is not None
+            and action.details.operation.status == "running"
+        )
+        assert operation.operation_id == job.proposal.operation_id
+        (operation_id,) = (
+            line.strip().removeprefix("Operation ID: ")
+            for line in format_projection_lines(projection)
+            if line.strip().startswith("Operation ID: ")
+        )
+        assert operation_id == str(operation.operation_id)
+        notebook = [
+            line
+            for spec in build_widget_spec(NotebookViewModel(projection))
+            for item in spec.items
+            for line in item.splitlines()
+        ]
+        assert f"Operation ID: {operation_id}" in notebook
 
         cancel = service.call("cancel_task", {"target_operation_id": operation_id})
         assert cancel.proposal.request.target_operation_id == job.proposal.operation_id
@@ -861,7 +891,11 @@ def test_cancellation_names_the_earlier_operation_from_the_gateways_record(
             "(platform reference task-0001)"
         )
         assert "Cancellation does not undo completed work or incurred charges." in lines
+        assert not any(call.args[2] == "cancel_task" for call in calls.call_args_list)
+        assert _observed(service.record(job)) == "running"
         service.decide(cancel)
+        (sent,) = [call for call in calls.call_args_list if call.args[2] == "cancel_task"]
+        assert sent.args[3]["target_operation_id"] == operation_id
 
         observed = service.record(cancel)
         assert _observed(observed) == "completed"
@@ -1189,6 +1223,7 @@ def test_operation_lines_use_the_browser_wording() -> None:
                 "request": {"preview": "{}", "size_bytes": 2, "sha256": "a" * 64},
                 "operation": {
                     "kind": "submit",
+                    "operation_id": "3d3d34a7-5362-4708-b0d3-576f9eaf094d",
                     "proposal": {
                         "description": "Run task synthetic-analysis: python analysis.py",
                         "runtime_profile": "synthetic-batch-small",

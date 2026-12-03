@@ -216,7 +216,7 @@ export const platformStatusLines = (
       status += `; platform reference ${operation.backendOperationRef}`;
     if (operation.platformRecordRef)
       status += `; platform record ${operation.platformRecordRef}`;
-    lines.push(status);
+    lines.push(status, `Operation ID: ${operation.operationId}`);
     lines.push(
       ...operation.observedLimitations.map(
         (item) => `Platform report: ${item}`,

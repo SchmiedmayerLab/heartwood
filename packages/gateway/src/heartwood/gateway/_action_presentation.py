@@ -294,6 +294,7 @@ def platform_status_lines(action: ProjectionActionRecord) -> tuple[str, ...]:
         if operation.platform_record_ref:
             status += f"; platform record {operation.platform_record_ref}"
         lines.append(status)
+        lines.append(f"Operation ID: {operation.operation_id}")
         lines.extend(f"Platform report: {item}" for item in operation.observed_limitations)
     if operation.diagnostic:
         lines.append(f"Diagnostic: {operation.diagnostic}")

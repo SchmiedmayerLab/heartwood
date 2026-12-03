@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Annotated, ClassVar, Literal, cast
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
@@ -183,6 +184,7 @@ class ProjectionPlatformOperation(_ProjectionRecord):
     """
 
     kind: Literal["submit", "cancel"]
+    operation_id: UUID = Field(serialization_alias="operationId")
     proposal: ProjectionOperationProposal | None = None
     estimate: ProjectionOperationEstimate | None = None
     project_context_id: str | None = Field(default=None, serialization_alias="projectContextId")
@@ -1584,6 +1586,7 @@ def _platform_operation(
     platform = review.proposal
     return ProjectionPlatformOperation(
         kind=review.kind,
+        operation_id=record.proposal.operation_id,
         proposal=(
             None
             if platform is None

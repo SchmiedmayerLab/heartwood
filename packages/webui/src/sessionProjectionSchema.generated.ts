@@ -725,6 +725,7 @@ export const sessionProjectionJsonSchema = {
         },
         kind: { enum: ["submit", "cancel"], type: "string" },
         observedLimitations: { items: { type: "string" }, type: "array" },
+        operationId: { format: "uuid", type: "string" },
         platformRecordRef: { anyOf: [{ type: "string" }, { type: "null" }] },
         projectContextId: { anyOf: [{ type: "string" }, { type: "null" }] },
         proposal: {
@@ -756,6 +757,7 @@ export const sessionProjectionJsonSchema = {
       },
       required: [
         "kind",
+        "operationId",
         "proposal",
         "estimate",
         "projectContextId",

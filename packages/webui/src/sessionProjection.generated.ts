@@ -234,6 +234,7 @@ export interface ProjectionPlatformOperation {
   estimate: ProjectionOperationEstimate | null;
   kind: "submit" | "cancel";
   observedLimitations: string[];
+  operationId: string;
   platformRecordRef: string | null;
   projectContextId: string | null;
   proposal: ProjectionOperationProposal | null;

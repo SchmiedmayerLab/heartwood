@@ -185,6 +185,7 @@ export const syntheticPlatformJob = (
       serviceId: "synthetic-jobs",
       operation: {
         kind: "submit",
+        operationId: "3d3d34a7-5362-4708-b0d3-576f9eaf094d",
         proposal: {
           description: "Run task synthetic-analysis: python analysis.py",
           runtimeProfile: "synthetic-batch-small",
