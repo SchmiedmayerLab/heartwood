@@ -151,10 +151,10 @@ def handle_services(
             parser.error("choose a services command")
     except ValidationError as error:
         details = "; ".join(str(item["msg"]) for item in error.errors(include_url=False))
-        print(f"Research service request is invalid: {details}", file=sys.stderr)
+        print(f"Research service request is invalid: {display_safe_text(details)}", file=sys.stderr)
         return 1
     except (McpServerError, CredentialStoreError, ProjectConfigError) as error:
-        print(f"Research service unavailable: {error}", file=sys.stderr)
+        print(f"Research service unavailable: {display_safe_text(error)}", file=sys.stderr)
         return 1
     return 0
 
@@ -173,10 +173,10 @@ def format_mcp_servers(settings: McpServersResponse) -> str:
             + ("  private address permitted" if item["private_address"] else "")
         )
     if not settings["servers"]:
-        return "\n".join((*lines, "No research services configured."))
+        lines.append("No research services configured.")
     for server in settings["servers"]:
         lines.extend(("", *_server_lines(server)))
-    return "\n".join(lines)
+    return "\n".join(display_safe_text(line) for line in lines)
 
 
 def _server_lines(server: McpServerResponse) -> list[str]:
@@ -218,12 +218,12 @@ def format_mcp_test(result: McpServerTestResponse) -> str:
     for name, capability in (("resources", result["resources"]), ("prompts", result["prompts"])):
         if capability["advertised"]:
             lines.append(f"The server advertises {name}; Heartwood does not use them.")
-    lines.extend(display_safe_text(line) for line in _operation_lines(result))
-    return "\n".join(lines)
+    lines.extend(_operation_lines(result))
+    return "\n".join(display_safe_text(line) for line in lines)
 
 
 def _operation_lines(result: McpServerTestResponse) -> list[str]:
-    """Describe what a platform operation service declares; service text is escaped."""
+    """Describe what a platform operation service declares."""
     operations = result["operations"]
     lines: list[str] = []
     if operations is not None:

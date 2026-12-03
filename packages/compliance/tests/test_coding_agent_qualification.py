@@ -12,17 +12,18 @@ import importlib.util
 import json
 import sys
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
+import httpx
 import pytest
 
 from heartwood.audit import AuditLog
 from heartwood.cli._interactive import format_projection_lines
 from heartwood.gateway import project_session
-from heartwood.session import SessionEvent
+from heartwood.session import EventKind, SessionEvent
 
 
 def _root() -> Path:
@@ -83,6 +84,22 @@ def _acceptance_files(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
         ),
         _event(
             3,
+            "approval.recorded",
+            {
+                "group_id": "group-1",
+                "command_id": "approval-1",
+                "decision": "approved",
+                "tool_call_ids": ["tool-1"],
+                "dispatch_journaled": True,
+            },
+        ),
+        _event(
+            4,
+            EventKind.ACTION_DISPATCH_STARTED.value,
+            {"group_id": "group-1", "command_id": "approval-1", "tool_call_ids": ["tool-1"]},
+        ),
+        _event(
+            5,
             "confirmation.resolved",
             {
                 "group_id": "group-1",
@@ -91,7 +108,7 @@ def _acceptance_files(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
             },
         ),
         _event(
-            4,
+            6,
             "tool.execution.recorded",
             {
                 "tool_call_id": "tool-1",
@@ -102,12 +119,12 @@ def _acceptance_files(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
             },
         ),
         _event(
-            5,
+            7,
             "tool.execution.recorded",
             {"tool_name": "finish", "exit_code": 0},
         ),
         _event(
-            6,
+            8,
             "model_call.decision.recorded",
             {
                 "decision": {"decision": "allow"},
@@ -115,7 +132,7 @@ def _acceptance_files(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
             },
         ),
         _event(
-            7,
+            9,
             "tool_call.proposed",
             {
                 "tool_call_id": "tool-2",
@@ -126,7 +143,7 @@ def _acceptance_files(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
             },
         ),
         _event(
-            8,
+            10,
             "confirmation.requested",
             {
                 "request": {
@@ -137,7 +154,7 @@ def _acceptance_files(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
             },
         ),
         _event(
-            9,
+            11,
             "confirmation.resolved",
             {
                 "group_id": "group-2",
@@ -145,7 +162,7 @@ def _acceptance_files(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
                 "decision": "denied",
             },
         ),
-        _event(10, "audit.export.recorded", {"scrubbed": True}),
+        _event(12, "audit.export.recorded", {"scrubbed": True}),
     )
     events_path = tmp_path / "events.jsonl"
     events_path.write_text(
@@ -186,12 +203,37 @@ def _acceptance_files(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
         encoding="utf-8",
     )
     inference_path = tmp_path / "inference.json"
-    inference_path.write_text('{"content_nonempty": true}\n', encoding="utf-8")
+    inference_path.write_text(
+        json.dumps({"content_nonempty": True, "runtime_context_window": 32_768}) + "\n",
+        encoding="utf-8",
+    )
+    state = tmp_path / "openhands" / "conversation" / "base_state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        json.dumps(
+            {
+                "agent": {
+                    "llm": {
+                        "max_input_tokens": 28_672,
+                        "max_output_tokens": 4_096,
+                        "native_tool_calling": True,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     return events_path, audit_path, artifact_path, replay_path, inference_path
 
 
+@pytest.mark.parametrize(
+    ("native_tool_calling", "tool_mode"),
+    [(True, "openhands-native"), (False, "openhands-prompt-conversion")],
+)
 def test_coding_agent_qualification_verifies_complete_acceptance_evidence(
     tmp_path: Path,
+    native_tool_calling: bool,
+    tool_mode: str,
 ) -> None:
     module = _module(
         "verify_coding_agent_e2e",
@@ -199,6 +241,10 @@ def test_coding_agent_qualification_verifies_complete_acceptance_evidence(
     )
     verify = cast(Callable[..., dict[str, object]], module.verify_run)
     events, audit, artifact, replay, inference = _acceptance_files(tmp_path)
+    state_path = tmp_path / "openhands" / "conversation" / "base_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["agent"]["llm"]["native_tool_calling"] = native_tool_calling
+    state_path.write_text(json.dumps(state), encoding="utf-8")
 
     summary = verify(
         events_path=events,
@@ -209,9 +255,52 @@ def test_coding_agent_qualification_verifies_complete_acceptance_evidence(
     )
 
     assert summary["tool_execution_count"] == 2
+    assert summary["agent_tool_mode"] == tool_mode
     assert cast(dict[str, bool], summary["checks"])["audit_export_verified"] is True
     assert cast(dict[str, bool], summary["checks"])["exact_content_verified"] is True
     assert cast(dict[str, bool], summary["checks"])["grouped_rejection_recorded"] is True
+
+
+@pytest.mark.parametrize(
+    ("limits", "match"),
+    [
+        (None, "no configured runtime context"),
+        (
+            {
+                "runtime_context_window": 32_768,
+                "max_input_tokens": 16_384,
+                "max_output_tokens": 2_048,
+            },
+            "do not match the managed runtime budget",
+        ),
+    ],
+)
+def test_coding_agent_qualification_requires_the_managed_token_split(
+    tmp_path: Path, limits: object, match: str
+) -> None:
+    module = _module(
+        "verify_coding_agent_token_split",
+        _root() / "images/generic/scripts/verify_coding_agent_e2e.py",
+    )
+    events, audit, artifact, replay, inference = _acceptance_files(tmp_path)
+    inference.write_text(
+        json.dumps(
+            {"content_nonempty": True, "runtime_context_window": 32_768 if limits else None}
+        ),
+        encoding="utf-8",
+    )
+    if limits:
+        state = tmp_path / "openhands" / "conversation" / "base_state.json"
+        state.write_text(json.dumps({"agent": {"llm": limits}}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=match):
+        module.verify_run(
+            events_path=events,
+            audit_path=audit,
+            artifact_path=artifact,
+            replay_path=replay,
+            inference_path=inference,
+        )
 
 
 def test_coding_agent_qualification_rejects_inexact_or_rejected_output(
@@ -400,6 +489,7 @@ def test_gpu_qualification_configuration_resolves_runtime_and_model() -> None:
     )
 
     assert resolved["runtime"]["cuda_version"] == "12.9"
+    assert resolved["configuration"]["status"] == "unvalidated"
     assert resolved["configuration"]["tool_call_parser"] == "muse_glimmer"
     assert resolved["configuration"]["reasoning_parser"] == "muse_glimmer"
     assert resolved["configuration"]["agent_tool_mode"] == "openhands-native"
@@ -411,47 +501,16 @@ def test_gpu_qualification_configuration_resolves_runtime_and_model() -> None:
     )
 
 
-def test_terra_gpu_qualification_resolves_exact_validated_configuration() -> None:
+def test_gpu_qualification_cannot_select_a_historical_terra_configuration() -> None:
     module = _module(
         "terra_gpu_qualification_config",
         _root() / "images/gpu/qualification_config.py",
     )
-    load = cast(Callable[[Path, str], dict[str, Any]], module.load_configuration)
+    matrix = _root() / "images/gpu/compatibility.toml"
 
-    resolved = load(
-        _root() / "images/gpu/compatibility.toml",
-        "terra-2xt4-qwen3-coder-30b-awq",
-    )
-
-    assert resolved["runtime"]["vllm_version"] == "0.27.2rc1.dev77+gac7509e2b.cu129"
-    assert resolved["configuration"]["tool_call_parser"] == "qwen3_coder"
-    assert resolved["configuration"]["agent_tool_mode"] == "openhands-native"
-    assert resolved["configuration"]["context_window"] == 18_432
-    assert resolved["configuration"]["gpu_count"] == 2
-    assert resolved["configuration"]["tensor_parallel_size"] == 2
-    assert resolved["configuration"]["enforce_eager"] is True
-    assert resolved["configuration"]["model_revision"] == (
-        "e69e73813144d9b715648d8384b3f2c035397411"
-    )
-
-
-def test_gpu_qualification_catalog_lists_all_terra_profiles() -> None:
-    module = _module(
-        "gpu_qualification_config_list",
-        _root() / "images/gpu/qualification_config.py",
-    )
-
-    configurations = module.list_configurations(
-        _root() / "images/gpu/compatibility.toml",
-        platform="terra",
-    )
-
-    assert [configuration["configuration_id"] for configuration in configurations] == [
-        "terra-2xt4-qwen3-coder-30b-awq"
-    ]
-    assert configurations[0]["status"] == "qualified"
-    assert configurations[0]["evaluated_at"] == "2026-08-15"
-    assert configurations[0]["observed_driver_version"] == "535.154.05"
+    assert module.list_configurations(matrix, platform="terra") == []
+    with pytest.raises(ValueError, match="unknown GPU qualification configuration"):
+        module.load_configuration(matrix, "terra-2xt4-qwen3-coder-30b-awq")
 
 
 def test_gpu_qualification_catalog_rejects_malformed_entries(tmp_path: Path) -> None:
@@ -514,6 +573,108 @@ def test_gpu_qualification_report_uses_external_matrix(
     }
 
 
+@pytest.mark.parametrize("matching_alias", [True, False])
+def test_gpu_inference_probe_uses_the_served_window_for_the_selected_alias(
+    monkeypatch: pytest.MonkeyPatch, matching_alias: bool
+) -> None:
+    module = _module(
+        "verify_coding_agent_e2e_gpu_probe",
+        _root() / "images/generic/scripts/verify_coding_agent_e2e.py",
+    )
+    env = {
+        "HEARTWOOD_GPU_CONFIGURATION_ID": "gpu-profile",
+        "HEARTWOOD_MANAGED_MODEL_ALIAS": "selected",
+        "HEARTWOOD_LOCAL_MODEL_CONTEXT": "32768",
+    }
+    requests: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path == "/v1/models":
+            models = [{"id": "other", "max_model_len": 32_768}]
+            if matching_alias:
+                models.append({"id": "selected", "max_model_len": 65_536})
+            return httpx.Response(200, json={"data": models})
+        assert request.url.path == "/v1/chat/completions"
+        assert json.loads(request.content)["model"] == "selected"
+        return httpx.Response(
+            200, json={"model": "selected", "choices": [{"message": {"content": "Ready"}}]}
+        )
+
+    def private_client(socket_env: Mapping[str, str], *, timeout: float) -> httpx.Client:
+        assert socket_env == env
+        assert timeout > 0
+        return httpx.Client(
+            base_url="http://127.0.0.1:8765/v1", transport=httpx.MockTransport(handle)
+        )
+
+    monkeypatch.setattr(module, "managed_inference_client", private_client)
+    if matching_alias:
+        assert module.probe_runtime_inference(env)["runtime_context_window"] == 65_536
+        assert requests == ["/v1/models", "/v1/chat/completions"]
+    else:
+        with pytest.raises(ValueError, match="did not report a context window for selected"):
+            module.probe_runtime_inference(env)
+        assert requests == ["/v1/models"]
+
+
+@pytest.mark.parametrize("mismatch", [None, "missing", "count", "name", "memory", "context"])
+def test_gpu_qualification_report_requires_matching_observed_hardware(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str | None
+) -> None:
+    module = _module(
+        "verify_coding_agent_e2e_gpu_inventory",
+        _root() / "images/generic/scripts/verify_coding_agent_e2e.py",
+    )
+    configuration_id = "carina-2xl40s-muse-glimmer-30b-bf16"
+    monkeypatch.setenv("HEARTWOOD_GPU_CONFIGURATION_ID", configuration_id)
+    device: dict[str, object] = {
+        "name": "NVIDIA L40S",
+        "total_memory_bytes": 47_000_000_000,
+        "compute_capability": [8, 9],
+    }
+    devices = [device.copy(), device.copy()]
+    expected_error = None
+    if mismatch == "count":
+        devices.append(device.copy())
+        expected_error = "GPU count"
+    elif mismatch == "name":
+        devices[1]["name"] = "NVIDIA L40"
+        expected_error = "GPU name"
+    elif mismatch == "memory":
+        devices[1]["total_memory_bytes"] = 41_999_999_999
+        expected_error = "per-device GPU memory"
+    elif mismatch == "missing":
+        expected_error = "GPU count"
+    if mismatch != "missing":
+        metadata = tmp_path / "runtime.json"
+        metadata.write_text(
+            json.dumps({"visible_gpus": devices, "driver_version": "590.48.01"}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("HEARTWOOD_QUALIFICATION_RUNTIME_METADATA", str(metadata))
+    else:
+        monkeypatch.delenv("HEARTWOOD_QUALIFICATION_RUNTIME_METADATA", raising=False)
+    configuration = module._configuration(_root(), configuration_id)
+    summary = {
+        "agent_token_limits": {"runtime_context_window": configuration["context_window"]},
+        "agent_tool_mode": configuration["agent_tool_mode"],
+    }
+    if mismatch == "context":
+        summary["agent_token_limits"] = {"runtime_context_window": 65_536}
+        expected_error = "served runtime context differs"
+
+    if expected_error:
+        with pytest.raises(ValueError, match=expected_error):
+            module._report(summary, _root())
+    else:
+        report = module._report(summary, _root())
+        assert report["status"] == "passed"
+        assert report["evidence_scope"] == "hardware"
+        assert report["target_platform"] == "carina"
+        assert report["runtime"]["visible_gpus"] == devices
+
+
 def test_gpu_compatibility_records_rejected_terra_configuration() -> None:
     with (_root() / "images/gpu/compatibility.toml").open("rb") as file:
         matrix = tomllib.load(file)
@@ -551,9 +712,12 @@ def test_gpu_compatibility_retains_expired_qualifications_as_history() -> None:
         matrix = tomllib.load(file)
 
     historical = {entry["configuration_id"]: entry for entry in matrix["historical_configurations"]}
-    assert set(historical) == {"carina-l40s-qwen3-coder-30b-fp8"}
-    assert all(entry["vllm_version"] == "0.25.1+cu129" for entry in historical.values())
-    assert "current packaged runtime" in historical["carina-l40s-qwen3-coder-30b-fp8"]["reason"]
+    carina = historical["carina-l40s-qwen3-coder-30b-fp8"]
+    assert carina["vllm_version"] == "0.25.1+cu129"
+    assert "current packaged runtime" in carina["reason"]
+    terra = historical["terra-2xt4-qwen3-coder-30b-awq"]
+    assert terra["context_window"] == 18_432
+    assert "32,768-token minimum" in terra["reason"]
 
 
 @pytest.mark.parametrize(

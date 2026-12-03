@@ -22,6 +22,7 @@ import os
 import shutil
 import ssl
 import sys
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Annotated
 
@@ -80,23 +81,29 @@ def _clear(directory: Path) -> None:
 def _download(client: httpx.Client, planned: PlannedObject, target: Path) -> None:
     digest = hashlib.sha256()
     received = 0
-    partial = target.with_name(target.name + ".partial")
-    with client.stream("GET", planned.url) as response:
-        if response.status_code != httpx.codes.OK:
-            raise CopyError(
-                f"object {planned.id}: the object store answered {response.status_code}"
-            )
-        with partial.open("xb") as file:
+    # Catalog and plan filenames must start with an alphanumeric character.
+    partial = target.with_name(f".{target.name}.partial")
+    file = partial.open("xb")
+    try:
+        with file, client.stream("GET", planned.url) as response:
+            if response.status_code != httpx.codes.OK:
+                raise CopyError(
+                    f"object {planned.id}: the object store answered {response.status_code}"
+                )
             for chunk in response.iter_bytes(_CHUNK):
                 received += len(chunk)
                 if received > planned.size:
                     raise CopyError(f"object {planned.id}: more bytes than its size")
                 digest.update(chunk)
                 file.write(chunk)
-    if received != planned.size or digest.hexdigest() != planned.sha256:
-        raise CopyError(f"object {planned.id}: size or checksum differs from the catalog")
-    partial.chmod(_FILE_MODE)
-    partial.rename(target)
+        if received != planned.size or digest.hexdigest() != planned.sha256:
+            raise CopyError(f"object {planned.id}: size or checksum differs from the catalog")
+        partial.chmod(_FILE_MODE)
+        partial.rename(target)
+    except BaseException:
+        with suppress(OSError):
+            partial.unlink(missing_ok=True)
+        raise
 
 
 def copy(plan: Plan, client: httpx.Client, directory: Path) -> None:

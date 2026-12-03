@@ -92,7 +92,7 @@ def _status(port: int, ca: Path, method: str, path: str, key: str | None = None)
             "--header",
             "Content-Type: application/json",
             "--data",
-            json.dumps({"messages": [{"role": "user", "content": "Once"}]}),
+            json.dumps({"messages": [{"role": "user", "content": "Once"}], "max_tokens": 8}),
         ]
     if key is not None:
         # The key reaches curl through a file, never through its arguments.
@@ -147,7 +147,7 @@ def test_other_pods_cannot_reach_the_runtime(cluster: Cluster, probe_image: str)
 def test_a_key_reaches_the_local_model_through_litellm(proxy: Proxy) -> None:
     key = proxy.generate([LOCAL], WORKER_ROUTES, 1.0)
     try:
-        status, answer = proxy.chat(key, LOCAL)
+        status, answer = proxy.chat(key, LOCAL, max_tokens=8)
         assert status == 200, answer
         assert answer["choices"][0]["message"]["role"] == "assistant"
         assert answer["usage"]["completion_tokens"] > 0
@@ -265,7 +265,7 @@ def test_a_stopped_or_squatted_runtime_fails_the_request_and_receives_no_prompt(
     key = proxy.generate([LOCAL], WORKER_ROUTES, 1.0)
     try:
         _scale(cluster, 0)
-        status, answer = proxy.chat(key, LOCAL)
+        status, answer = proxy.chat(key, LOCAL, max_tokens=8)
         assert status >= 500, answer
         with TemporaryDirectory(prefix="squatter-") as name:
             cluster.apply(_squatter(cluster, probe_image, Path(name)))
@@ -277,7 +277,7 @@ def test_a_stopped_or_squatted_runtime_fails_the_request_and_receives_no_prompt(
             "--timeout=120s",
         )
         assert ready.returncode == 0, ready.stderr
-        status, answer = proxy.chat(key, LOCAL)
+        status, answer = proxy.chat(key, LOCAL, max_tokens=8)
         assert status >= 500, answer
         logs = cluster.kubectl("logs", f"--namespace={PLATFORM}", "pod/hw-squatter")
         output = logs.stdout + logs.stderr
@@ -290,5 +290,5 @@ def test_a_stopped_or_squatted_runtime_fails_the_request_and_receives_no_prompt(
         cluster.kubectl("delete", f"--namespace={PLATFORM}", "secret/hw-squatter-tls")
         _scale(cluster, 1)
         proxy.call(proxy.master, "POST", "/key/delete", {"keys": [key]})
-    status, _ = proxy.chat(key, LOCAL)
+    status, _ = proxy.chat(key, LOCAL, max_tokens=8)
     assert status == 401

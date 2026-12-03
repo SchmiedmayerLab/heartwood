@@ -16,8 +16,9 @@ import subprocess
 import sys
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -47,6 +48,7 @@ from heartwood.cli._models import _MODEL_PREPARATION_ACTIVITY, _wait_for_model_t
 from heartwood.cli._progress import _format_transfer_bytes, _run_with_progress
 from heartwood.cli._setup import _configure_local_model
 from heartwood.gateway import (
+    AuditCheckpointSettings,
     CheckpointSigner,
     CheckpointSignerProfile,
     CheckpointSignerRegistry,
@@ -77,6 +79,10 @@ from heartwood.gateway import (
 )
 from heartwood.gateway import (
     SessionGateway as RealSessionGateway,
+)
+from heartwood.gateway._managed_inference import (
+    MANAGED_RUNTIME_SOCKET_ENV,
+    managed_inference_socket,
 )
 from heartwood.gateway._project_activity import project_gateway_maintenance
 from heartwood.schemas import (
@@ -183,6 +189,18 @@ def _local_catalog(*, fail: bool = False) -> ModelCatalogService:
             True,
         ),
     )
+
+
+@pytest.fixture
+def managed_runtime_env(tmp_path: Path) -> Iterator[dict[str, str]]:
+    with managed_inference_socket(tmp_path) as path, socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        path.chmod(0o600)
+        listener.listen()
+        yield {
+            MANAGED_RUNTIME_SOCKET_ENV: str(path),
+            "HEARTWOOD_LOCAL_MODEL_CONTEXT": "32768",
+        }
 
 
 def _model_transfer_response(
@@ -358,11 +376,13 @@ def test_non_interactive_setup_persists_one_configuration_and_model(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    managed_runtime_env: dict[str, str],
 ) -> None:
     project = tmp_path / "analysis"
     _install_deterministic_gateway(
         monkeypatch,
         model_catalog_service=_local_catalog(),
+        env=managed_runtime_env,
     )
 
     code = _run(
@@ -394,6 +414,9 @@ def test_non_interactive_setup_persists_one_configuration_and_model(
     ).load()
     assert config.model_source == "heartwood"
     assert config.model_settings.active_profile == "heartwood"
+    profile = config.model_settings.profile()
+    assert profile.max_input_tokens == 28_672
+    assert profile.max_output_tokens == 4_096
     assert not any(
         (project / ".heartwood" / name).exists()
         for name in ("setup.json", "policy.json", "models.json", "actions.json")
@@ -438,7 +461,7 @@ def test_non_interactive_local_setup_accepts_one_hugging_face_identifier(
     ) -> Path:
         del progress_callback
         destination = cache_dir / artifact.artifact_id / artifact.source_path
-        destination.parent.mkdir(parents=True)
+        destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(b"content")
         return destination
 
@@ -467,6 +490,39 @@ def test_non_interactive_local_setup_accepts_one_hugging_face_identifier(
     assert config.local_model.source_repository == "example/research-model-gguf"
     assert "Heartwood model plan" in capsys.readouterr().out
 
+    from heartwood.gateway._mcp_policy import McpServerSetting
+
+    store = RealSessionGateway(project=ProjectContext(project), env={}).config_store
+    signer = AuditCheckpointSettings(signer_profile="research-audit")
+    servers = (McpServerSetting("catalog", "Catalog", "https://catalog.example.test/mcp"),)
+    old = replace(config.local_model, context_window=18_432)
+    store.update(
+        lambda current: replace(
+            current, local_model=old, audit_settings=signer, mcp_servers=servers
+        )
+    )
+    short_setup = list(setup)
+    short_setup[short_setup.index("--model-id") + 1] = old.artifact_id
+    assert _run(project, monkeypatch, [*short_setup, "--yes-download"]) == 1
+    assert "32,768" in capsys.readouterr().out
+    assert store.load().local_model == old
+    with monkeypatch.context() as input_patch:
+        input_patch.setattr("builtins.input", lambda _prompt: old.artifact_id)
+        assert _run(project, monkeypatch, ["setup", "--yes"]) == 1
+        output = capsys.readouterr().out
+        assert "32,768" in output
+        assert "Setup complete" not in output
+    assert store.load().local_model == old
+
+    assert _run(project, monkeypatch, [*setup, "--yes-download"]) == 0
+    recovered = store.load()
+    assert recovered.local_model is not None
+    assert recovered.local_model.context_window == 32_768
+    assert recovered.model_settings.profile().max_input_tokens == 28_672
+    assert recovered.model_settings.profile().max_output_tokens == 4_096
+    assert recovered.audit_settings == signer
+    assert recovered.mcp_servers == servers
+
     class InteractiveInput(io.StringIO):
         def isatty(self) -> bool:
             return True
@@ -487,6 +543,20 @@ def test_non_interactive_local_setup_accepts_one_hugging_face_identifier(
     output = capsys.readouterr().out
     assert "The selected Heartwood-managed model is ready to start" in output
     assert launches
+
+    # A launcher-bound prompt must refuse a runtime that stops answering after doctor.
+    with monkeypatch.context() as runtime:
+        runtime.setenv(MANAGED_RUNTIME_SOCKET_ENV, str(tmp_path / "model.sock"))
+        active = iter((True, False))
+        runtime.setattr(
+            "heartwood.gateway._readiness.managed_local_runtime_active",
+            lambda _selection, _env: next(active),
+        )
+        assert _run(project, runtime, ["doctor", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["state"] == "ready"
+        assert _run(project, runtime, ["--prompt", "Summarize the synthetic data"]) == 70
+        assert "launcher-owned Heartwood model runtime is unavailable" in capsys.readouterr().err
+        assert len(launches) == 1
 
     assert _run(project, monkeypatch, ["setup"]) == 0
     output = capsys.readouterr().out
@@ -798,9 +868,12 @@ def test_failed_reconfiguration_restores_previous_toml(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    managed_runtime_env: dict[str, str],
 ) -> None:
     project = tmp_path / "analysis"
-    _install_deterministic_gateway(monkeypatch, model_catalog_service=_local_catalog())
+    _install_deterministic_gateway(
+        monkeypatch, model_catalog_service=_local_catalog(), env=managed_runtime_env
+    )
     setup = [
         "setup",
         "--model-source",
@@ -817,6 +890,7 @@ def test_failed_reconfiguration_restores_previous_toml(
     _install_deterministic_gateway(
         monkeypatch,
         model_catalog_service=_local_catalog(fail=True),
+        env=managed_runtime_env,
     )
     assert _run(project, monkeypatch, setup) == 1
 
@@ -862,6 +936,7 @@ def test_unavailable_local_service_points_to_shared_model_setup(
 def test_local_setup_keeps_slash_model_ids_on_an_existing_service(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    managed_runtime_env: dict[str, str],
 ) -> None:
     project = tmp_path / "analysis"
     service_model = "Qwen/Qwen2.5-Coder-7B-Instruct"
@@ -877,6 +952,7 @@ def test_local_setup_keeps_slash_model_ids_on_an_existing_service(
     _install_deterministic_gateway(
         monkeypatch,
         model_catalog_service=service,
+        env=managed_runtime_env,
         model_repository=UnexpectedRepository(),
     )
 
@@ -1075,6 +1151,7 @@ def test_explicit_catalog_model_can_be_prepared_outside_its_gpu_allocation(
                 "models": [
                     {
                         "model_id": "synthetic-gpu-model",
+                        "context_window": 32_768,
                         "label": "Synthetic GPU Model",
                         "runtime": "vllm",
                         "available": False,
@@ -1515,6 +1592,7 @@ def test_cli_and_browser_gateway_observe_the_same_project_configuration(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    managed_runtime_env: dict[str, str],
 ) -> None:
     project = tmp_path / "analysis"
     catalog = _local_catalog()
@@ -1524,7 +1602,7 @@ def test_cli_and_browser_gateway_observe_the_same_project_configuration(
 
     gateway = RealSessionGateway(
         project=ProjectContext(project),
-        env={},
+        env=managed_runtime_env,
         backend_id="deterministic",
         model_catalog_service=catalog,
     )
@@ -1562,7 +1640,9 @@ def test_cli_and_browser_gateway_observe_the_same_project_configuration(
         == 200
     )
 
-    _install_deterministic_gateway(monkeypatch, model_catalog_service=catalog)
+    _install_deterministic_gateway(
+        monkeypatch, model_catalog_service=catalog, env=managed_runtime_env
+    )
     assert _run(project, monkeypatch, ["actions"]) == 0
     assert _run(project, monkeypatch, ["models", "list"]) == 0
     output = capsys.readouterr().out
@@ -1968,8 +2048,11 @@ def test_model_catalog_refresh_and_connect_use_shared_gateway_service(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    managed_runtime_env: dict[str, str],
 ) -> None:
-    _install_deterministic_gateway(monkeypatch, model_catalog_service=_local_catalog())
+    _install_deterministic_gateway(
+        monkeypatch, model_catalog_service=_local_catalog(), env=managed_runtime_env
+    )
 
     assert _run(tmp_path, monkeypatch, ["models", "refresh", "heartwood"]) == 0
     assert _run(tmp_path, monkeypatch, ["models", "connect", "heartwood", "local-model"]) == 0

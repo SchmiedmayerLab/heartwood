@@ -21,6 +21,8 @@ from threading import Event, Lock, RLock, Thread
 from typing import TYPE_CHECKING, Concatenate, Literal, Protocol, cast
 from uuid import uuid4
 
+import httpx
+
 from heartwood.adapters.platform import select_platform_adapter
 from heartwood.audit import (
     AuditCheckpointVerification,
@@ -85,12 +87,18 @@ from heartwood.gateway._lifecycle import GatewayClosedError, GatewayOperations, 
 from heartwood.gateway._local_model_contract import (
     managed_model_native_tool_calling,
     managed_model_request_body,
+    managed_model_token_budgets,
 )
 from heartwood.gateway._local_model_lifecycle import LocalModelLifecycle
 from heartwood.gateway._local_models import (
     HuggingFaceModelRepository,
 )
-from heartwood.gateway._mcp_policy import McpDestination
+from heartwood.gateway._managed_inference import (
+    managed_inference_client,
+    require_managed_base_url,
+    runtime_socket_path,
+)
+from heartwood.gateway._mcp_policy import McpDestination, McpServerError
 from heartwood.gateway._mcp_servers import (
     McpOutsideAdapter,
     McpServerManager,
@@ -264,6 +272,10 @@ if TYPE_CHECKING:
     from heartwood.gateway._specialists import SpecialistCatalog
 
 _RESERVED_MODEL_PROFILE_IDS = {"heartwood"}
+# The bundled llama.cpp chat template supports native tools for these Qwen2.5 Q4_K_M weights.
+_NATIVE_LLAMA_CPP_ARTIFACT_SHA256 = (
+    "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423"
+)
 # Decisions of one command, when its service is replaced before the command is accepted.
 _COMMAND_ATTEMPTS = 2
 # How long a command waits for its session's earlier worker service to finish closing.
@@ -498,6 +510,9 @@ class SessionGateway:
         external_actions_factory: Callable[[str], ExternalActionAdapter] | None = None,
         mcp_destinations: Sequence[McpDestination] | None = None,
         service_tokens: ServiceTokens | None = None,
+        sign_in_revision: Callable[[], int] | None = None,
+        service_sign_in_binding: Callable[[], object | None] | None = None,
+        bound_service_tokens: Callable[[str, str], tuple[str, object] | None] | None = None,
         platform_planning: PlatformPlanningBinding | None = None,
         subscription_provider: SubscriptionProvider | None = None,
         workspace_inspector: WorkspaceInspector | None = None,
@@ -571,11 +586,30 @@ class SessionGateway:
                 "Research MCP servers and another outside service cannot share a gateway"
             )
         self._external_actions_factory = external_actions_factory
+        # Worker sessions receive planning tools only when no other outside service shares
+        # the gateway, and the planning projection reports the same condition. Research
+        # services report their own availability from ``worker_available`` below.
+        planning_tools_unavailable: McpServerError | None = None
+        if worker_plan_factory is None:
+            planning_tools_unavailable = McpServerError(
+                "mcp-worker-required", "planning tools run only in isolated worker sessions"
+            )
+        elif external_actions_factory is not None:
+            planning_tools_unavailable = McpServerError(
+                "mcp-planning-outside-service",
+                "planning tools are not offered while the embedding supplies another outside "
+                "service",
+            )
+        self._agent_tool_sessions = planning_tools_unavailable is None
         if platform_planning is not None and self.project.protected_state is None:
             raise ValueError("Platform planning requires protected state")
         self._planning = (
             PlatformPlanning(
-                platform_planning, journal_path=self.project.state_root / "planning.jsonl"
+                platform_planning,
+                journal_path=self.project.state_root / "planning.jsonl",
+                contains_file=self.project.contains,
+                run_ids=lambda: {str(run.run_id) for run in self.experiment_records().runs},
+                agent_tools_unavailable=planning_tools_unavailable,
             )
             if platform_planning is not None
             else None
@@ -656,7 +690,11 @@ class SessionGateway:
             config_store=self.config_store,
             credential_store=self.credential_store,
             destinations=() if mcp_destinations is None else mcp_destinations,
+            deployment_current=self._mcp_deployment_current,
             service_tokens=service_tokens,
+            sign_in_revision=sign_in_revision,
+            sign_in_binding=service_sign_in_binding,
+            bound_service_tokens=bound_service_tokens,
             # A command-line gateway manages the servers of a deployment whose sessions run
             # in workers; it binds tools to sessions only with a worker of its own.
             worker_available=worker_plan_factory is not None
@@ -720,6 +758,7 @@ class SessionGateway:
         self._streaming_text: dict[str, str] = {}
         self._stream_revisions: dict[str, int] = {}
         self._streaming_active: set[str] = set()
+        self._streaming_boundary_sequences: dict[str, int] = {}
         self._published_stream_sequences: dict[str, int] = {}
         self._pending_stream_events: dict[str, dict[int, SessionEvent]] = {}
 
@@ -901,6 +940,7 @@ class SessionGateway:
                             else service.handle(
                                 command,
                                 unavailable_reason=unavailable_reason,
+                                retained_dispatch_refusal=self._deployment_refusal,
                                 reconcile_before_command=not state_reconciled,
                             )
                         )
@@ -1044,7 +1084,10 @@ class SessionGateway:
                 service.handle(command, reconcile_before_command=True)
                 if unavailable_reason is None
                 else service.handle(
-                    command, unavailable_reason=unavailable_reason, reconcile_before_command=True
+                    command,
+                    unavailable_reason=unavailable_reason,
+                    retained_dispatch_refusal=unavailable_reason,
+                    reconcile_before_command=True,
                 )
             )
             if not result.replayed:
@@ -1678,6 +1721,32 @@ class SessionGateway:
         )
 
     @gateway_operation
+    def settled_session_snapshot(
+        self, *, session_id: str, after_sequence: int | None = None
+    ) -> GatewaySessionSnapshot | None:
+        """Read the owning gateway's journal after command and final callback publication."""
+        with self._session_command_locks_lock:
+            command_lock = self._session_command_locks.get(session_id)
+        if command_lock is None:
+            raise SessionRecoveryError("No locally owned session run")
+        if not command_lock.acquire(blocking=False):
+            return None
+        try:
+            with self._state_lock:
+                service = self._services.get(session_id)
+                if service is None or not service.store.owns_writer:
+                    raise SessionRecoveryError("No locally owned session run")
+                if not service.wait_for_idle(0):
+                    return None
+                return self._snapshot_from_events_locked(
+                    session_id=session_id,
+                    all_events=service.replay_complete_reports(),
+                    after_sequence=after_sequence,
+                )
+        finally:
+            command_lock.release()
+
+    @gateway_operation
     def websocket(
         self,
         *,
@@ -2062,6 +2131,11 @@ class SessionGateway:
                 )
         entry = _catalog_entry(catalog, model_id)
         request_endpoint = connection.request_endpoint(entry.execution_model)
+        max_input_tokens = max_output_tokens = None
+        if connection.connection_id == "heartwood":
+            max_input_tokens, max_output_tokens = self._running_managed_model_budgets(
+                connection, entry.execution_model
+            )
         profile = ModelProfile(
             profile_id=connection.connection_id,
             model=entry.execution_model,
@@ -2078,6 +2152,8 @@ class SessionGateway:
             api_version=connection.api_version,
             aws_region_name=connection.aws_region_name,
             aws_profile_name=connection.aws_profile_name,
+            max_input_tokens=max_input_tokens,
+            max_output_tokens=max_output_tokens,
             description=f"{connection.label}: {entry.display_name}",
         )
         with self._state_lock:
@@ -2651,11 +2727,13 @@ class SessionGateway:
             return worker.context()
 
         mcp_adapter: McpOutsideAdapter | None = None
-        if self._worker_plan_factory is not None and self._external_actions_factory is None:
+        if self._agent_tool_sessions:
+            # Worker sessions receive research service tools, and planning tools when the
+            # deployment offers planning; both run through outside review.
             bound = self.mcp_servers.bound_tools()
             mcp_adapter = (
                 McpOutsideAdapter(self.mcp_servers, bound, planning=self._planning)
-                if bound
+                if bound or self._planning is not None
                 else None
             )
         backend = self._backend(
@@ -2670,6 +2748,7 @@ class SessionGateway:
             session_id=session_id,
             backend=backend,
             policy_profile=configuration.policy_profile,
+            live_policy=self._policy_profile,
             model_data_handling=configuration.data_handling,
             env=self.env,
             worker_project_id=self.project.project_id,
@@ -2695,6 +2774,7 @@ class SessionGateway:
             token_sink=lambda delta: self._publish_token_delta(
                 session_id=session_id,
                 delta=delta,
+                pending_progress=service.pending_progress_events,
             ),
         )
         if self._worker_plan_factory is not None:
@@ -2786,15 +2866,48 @@ class SessionGateway:
         except ModelSettingsError:
             return _UnconfiguredAgentBackend()
         selected_model = selected_model if profile.is_local else None
-        connection = matching_model_connection(profile, self._model_connections.values())
+        connection = (
+            self._model_connections.get("heartwood")
+            if managed_inference
+            else matching_model_connection(profile, self._model_connections.values())
+        )
         declared = None if connection is None else connection.declared_model(profile.model)
-        if declared is not None:
+        if managed_inference:
+            if connection is None:
+                raise SessionRecoveryError("The Heartwood-managed model connection is unavailable")
+            try:
+                require_managed_base_url(profile.base_url)
+                input_tokens, output_tokens = self._running_managed_model_budgets(
+                    connection, profile.model
+                )
+            except ValueError as error:
+                raise SessionRecoveryError(str(error)) from error
+            profile = replace(
+                profile, max_input_tokens=input_tokens, max_output_tokens=output_tokens
+            )
+        elif declared is not None:
             # Declared limits take precedence; OpenHands resolves any limit left unset.
             profile = replace(
                 profile,
                 max_input_tokens=declared_input_limit(declared) or profile.max_input_tokens,
                 max_output_tokens=declared.max_output_tokens or profile.max_output_tokens,
             )
+        tool_parser = self.env.get("HEARTWOOD_VLLM_TOOL_PARSER") if managed_inference else None
+        native_tool_calling = None if declared is None else declared.supports_tool_calls
+        if selected_model is not None:
+            if selected_model.resolved_runtime(self.project) == "llama-cpp":
+                native_tool_calling = (
+                    managed_inference
+                    and selected_model.artifact_sha256 == _NATIVE_LLAMA_CPP_ARTIFACT_SHA256
+                    and self.env.get("HEARTWOOD_LOCAL_RUNTIME_ARTIFACT_ID")
+                    == selected_model.artifact_id
+                )
+            else:
+                native_tool_calling = managed_model_native_tool_calling(
+                    selected_model.tool_call_parser
+                )
+        elif tool_parser:
+            native_tool_calling = managed_model_native_tool_calling(tool_parser)
         from heartwood.core_adapter.workflow_runtime import workflow_run
         from heartwood.gateway._openhands_sdk import OpenHandsSdkBackend
 
@@ -2817,13 +2930,7 @@ class SessionGateway:
             llm_extra_body=managed_model_request_body(
                 selected_model.model_type if selected_model is not None else None
             ),
-            native_tool_calling=(
-                managed_model_native_tool_calling(selected_model.tool_call_parser)
-                if selected_model is not None
-                else None
-                if declared is None
-                else declared.supports_tool_calls
-            ),
+            native_tool_calling=native_tool_calling,
             api_mode=None if declared is None else declared_api_mode(declared),
             structured_task_outcomes=(
                 workflow_run(FileSessionStore(self.sessions_root, session_id).replay_events())
@@ -2855,18 +2962,59 @@ class SessionGateway:
         """Publish events committed by the supervised OpenHands worker."""
         if not events:
             return
+        last_sequence = max(event.sequence for event in events)
+        with self._stream_lock:
+            watermark = self._published_stream_sequences.get(session_id, -1)
+        if last_sequence - watermark > sum(event.sequence > watermark for event in events):
+            # A final report can overtake a progress notification. Apply its committed
+            # lifecycle before a steered run can produce tokens.
+            journal = FileSessionStore(self.sessions_root, session_id).verified_events()
+            recovered = tuple(
+                event for event in journal if watermark < event.sequence < last_sequence
+            )
+            events = (*recovered, *events)
         self._publish_committed_events(session_id=session_id, events=events)
 
-    def _publish_token_delta(self, *, session_id: str, delta: str) -> None:
+    def _publish_token_delta(
+        self,
+        *,
+        session_id: str,
+        delta: str,
+        pending_progress: Callable[[], tuple[SessionEvent, ...]] | None = None,
+    ) -> None:
         """Update transient visible model text without writing the event log."""
         if not delta:
             return
         with self._stream_lock:
+            if pending_progress is not None:
+                self._apply_pending_streaming_boundaries(session_id, pending_progress())
             if session_id not in self._streaming_active:
                 return
             self._streaming_text[session_id] = self._streaming_text.get(session_id, "") + delta
             self._advance_stream_revision(session_id)
             self._streams.notify(session_id=session_id)
+
+    def _apply_pending_streaming_boundaries(
+        self, session_id: str, events: tuple[SessionEvent, ...]
+    ) -> None:
+        """Apply committed boundaries before carrying text across a delayed observer."""
+        if not events:
+            return
+        watermark = max(
+            self._published_stream_sequences.get(session_id, -1),
+            self._streaming_boundary_sequences.get(session_id, -1),
+        )
+        last_progress = max(event.sequence for event in events)
+        pending = self._pending_stream_events.get(session_id, {})
+        boundaries = {
+            event.sequence: event
+            for event in (*pending.values(), *events)
+            if watermark < event.sequence <= last_progress
+            and (_starts_streaming_text(event) or _clears_streaming_text(event))
+        }
+        for sequence in sorted(boundaries):
+            self._apply_streaming_boundary(session_id, boundaries[sequence])
+            self._streaming_boundary_sequences[session_id] = sequence
 
     def _session_snapshot(
         self,
@@ -3038,13 +3186,20 @@ class SessionGateway:
         session_id: str,
         events: tuple[SessionEvent, ...],
     ) -> None:
+        boundary_sequence = self._streaming_boundary_sequences.get(session_id, -1)
         for event in events:
-            if _starts_streaming_text(event):
-                self._streaming_active.add(session_id)
-            if _clears_streaming_text(event):
-                self._streaming_active.discard(session_id)
-                if self._streaming_text.pop(session_id, None) is not None:
-                    self._advance_stream_revision(session_id)
+            if event.sequence > boundary_sequence:
+                self._apply_streaming_boundary(session_id, event)
+        if events and events[-1].sequence >= boundary_sequence:
+            self._streaming_boundary_sequences.pop(session_id, None)
+
+    def _apply_streaming_boundary(self, session_id: str, event: SessionEvent) -> None:
+        if _starts_streaming_text(event):
+            self._streaming_active.add(session_id)
+        if _clears_streaming_text(event):
+            self._streaming_active.discard(session_id)
+            if self._streaming_text.pop(session_id, None) is not None:
+                self._advance_stream_revision(session_id)
 
     def _publish_committed_events(
         self,
@@ -3084,6 +3239,18 @@ class SessionGateway:
 
     def _policy_profile(self) -> PolicyProfile:
         return self.config_store.load().policy
+
+    def _mcp_deployment_current(self) -> bool:
+        """Check the active manifest without taking the gateway lock during observation."""
+        deployment = self._deployment
+        if self._deployment_refusal is not None:
+            return False
+        if deployment is None or deployment.manifest is None:
+            return True
+        try:
+            return read_manifest_sha256(deployment.manifest) == deployment.manifest_sha256
+        except DeploymentError:
+            return False
 
     @_serialized_state
     def _deployment_change_refusal(self) -> str | None:
@@ -3176,6 +3343,53 @@ class SessionGateway:
             self._model_connections[connection_id] = dynamic
             self.model_catalog_service.invalidate(connection_id)
         return dynamic
+
+    def _running_managed_model_budgets(
+        self, connection: ModelConnection, execution_model: str
+    ) -> tuple[int, int]:
+        """Resolve the full window of a launcher-owned model route."""
+        try:
+            runtime_socket_path(self.env)
+        except ValueError as error:
+            raise ModelCatalogError(str(error)) from error
+
+        declared = connection.declared_model(execution_model)
+        context = None if declared is None else declared.context_window_tokens
+        bound_context = self.env.get("HEARTWOOD_LOCAL_MODEL_CONTEXT")
+        if bound_context is not None:
+            try:
+                context = int(bound_context)
+            except ValueError:
+                raise ModelCatalogError(
+                    "HEARTWOOD_LOCAL_MODEL_CONTEXT is invalid. Enter a token count."
+                ) from None
+        if context is None:
+            context = self._served_managed_model_context(
+                connection, connection.provider_model_id(execution_model)
+            )
+        try:
+            return managed_model_token_budgets(context)
+        except ValueError as error:
+            raise ModelCatalogError(str(error)) from error
+
+    def _served_managed_model_context(self, connection: ModelConnection, model_id: str) -> int:
+        self._authorize_model_catalog(connection)
+        try:
+            with managed_inference_client(self.env) as client:
+                response = client.get("models")
+                response.raise_for_status()
+                payload = response.json()
+        except (httpx.HTTPError, OSError, ValueError) as error:
+            raise ModelCatalogError(
+                "could not read the managed runtime's served model metadata"
+            ) from error
+        context = _served_model_context(payload, model_id)
+        if context is None:
+            raise ModelCatalogError(
+                "managed runtime context is unknown; set HEARTWOOD_LOCAL_MODEL_CONTEXT "
+                "to the launcher-configured window"
+            )
+        return context
 
     def _declared_request_endpoint(self, profile: ModelProfile) -> ModelProfile:
         """Move a platform profile to the request path its model declaration selects."""
@@ -3662,6 +3876,21 @@ def _same_route_base(first: str, second: str) -> bool:
         return endpoint.removesuffix("/chat/completions").removesuffix("/responses")
 
     return base(first) == base(second)
+
+
+def _served_model_context(payload: object, model_id: str) -> int | None:
+    """Read vLLM's full served window for exactly one model alias."""
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        return None
+    # Catalog compatibility can expose an input limit with different semantics.
+    contexts = [
+        model.get("max_model_len")
+        for model in models
+        if isinstance(model, dict) and model.get("id") == model_id
+    ]
+    context = contexts[0] if len(contexts) == 1 else None
+    return context if type(context) is int else None
 
 
 def _catalog_entry(catalog: ModelCatalog, model_id: str) -> ModelCatalogEntry:

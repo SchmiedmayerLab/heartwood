@@ -211,6 +211,13 @@ _DIAGNOSTICS: dict[str, DiagnosticDefinition] = {
         "Keep the session history and start a new session, or use the original Heartwood version.",
         "/reference/troubleshooting/#hw-agent-013-session-runtime-is-incompatible",
     ),
+    "agent-model-input-window": DiagnosticDefinition(
+        "HW-AGENT-014",
+        "The model's input window is too small for this session's tools",
+        "Select a model with a larger input window or enable fewer research services, "
+        "then continue in a new session.",
+        "/reference/troubleshooting/#hw-agent-014-model-input-window-is-too-small",
+    ),
     "agent-unknown": DiagnosticDefinition(
         "HW-AGENT-999",
         "The agent runtime reported an error",
@@ -328,6 +335,13 @@ _DIAGNOSTICS: dict[str, DiagnosticDefinition] = {
         "Research service tool cannot be selected",
         "Select tools the deployment allows that accept a project and operation identifier.",
         "/reference/troubleshooting/#hw-mcp-006-research-service-tool-cannot-be-selected",
+    ),
+    "mcp-planning-outside-service": DiagnosticDefinition(
+        "HW-MCP-007",
+        "Planning tools are not offered with another outside service",
+        "No deployment manifest change enables the planning tools; use planning through "
+        "/plan, the browser or the notebook.",
+        "/reference/troubleshooting/#hw-mcp-007-planning-tools-are-not-offered-with-another-outside-service",
     ),
     "worker-gateway-capability": DiagnosticDefinition(
         "HW-WORKER-001",

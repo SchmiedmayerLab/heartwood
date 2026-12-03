@@ -14,6 +14,7 @@ from typing import Protocol, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from heartwood.core_adapter._facade import PendingActionGroup
+from heartwood.core_adapter.approval_evidence import approval_authorizes_action, refused_commands
 from heartwood.core_adapter.reproduction import ReproductionWitness
 from heartwood.core_adapter.research_workflows import workflow_reproduction_spec
 from heartwood.core_adapter.workflow_corrections import (
@@ -46,6 +47,7 @@ class JournaledReproduction(BaseModel):
     witness: ReproductionWitness
     group_id: str = Field(min_length=1)
     project_directory: str = Field(min_length=1)
+    approval_command_id: str | None = None
     preparation_event_id: str | None = None
     execution_event_id: str | None = None
 
@@ -68,6 +70,7 @@ def prepare_reproduction(
     session_id: str,
     group: PendingActionGroup,
     inspector: ReproductionInspector,
+    approval_command_id: str,
 ) -> JournaledReproduction | None:
     """Capture a separate exact proposal while protecting bound and accepted artifacts."""
     if run.phase != "running" or len(group.actions) != 1:
@@ -123,7 +126,10 @@ def prepare_reproduction(
     ):
         return None
     return JournaledReproduction(
-        witness=witness, group_id=group.group_id, project_directory=inspector.project_directory
+        witness=witness,
+        group_id=group.group_id,
+        project_directory=inspector.project_directory,
+        approval_command_id=approval_command_id,
     )
 
 
@@ -147,8 +153,23 @@ def reproduction_records(
             continue
         action_id = witness.tool_call_id
         if witness.status == "prepared":
-            if action_id in prepared:
-                raise ValueError("Reproduction preparation was repeated")
+            if (previous := latest.get(action_id)) is not None:
+                previous_event, previous_record = previous
+                if (
+                    previous_record.witness.status != "prepared"
+                    or previous_record.group_id != record.group_id
+                    or record.approval_command_id in {None, previous_record.approval_command_id}
+                    or previous_record.approval_command_id
+                    not in refused_commands(
+                        tuple(
+                            item
+                            for item in events
+                            if previous_event.sequence < item.sequence < event.sequence
+                        ),
+                        record.group_id,
+                    )
+                ):
+                    raise ValueError("Reproduction preparation was repeated")
             prepared[action_id] = (event, record)
         else:
             previous = prepared.get(action_id)
@@ -164,6 +185,7 @@ def reproduction_records(
                 or execution.payload.get("tool_call_id") != action_id
                 or execution.payload.get("tool_name") != "terminal"
                 or initial.group_id != record.group_id
+                or initial.approval_command_id != record.approval_command_id
                 or initial.project_directory != record.project_directory
                 or witness.spec != initial.witness.spec
                 or witness.protected != initial.witness.protected
@@ -174,11 +196,16 @@ def reproduction_records(
                 type(execution.payload.get("exit_code")) is not int
                 or execution.payload.get("exit_code") != 0
                 or execution.payload.get("working_directory") != record.project_directory
-                or not _approved(events, before, execution, record.group_id, action_id)
+                or not _approved(events, before, execution, record)
             ):
                 raise ValueError("Successful reproduction requires approved successful execution")
         latest[action_id] = (event, record)
-    return tuple(latest.values())
+    return tuple(
+        (event, record)
+        for event, record in latest.values()
+        if record.witness.status != "prepared"
+        or record.approval_command_id not in refused_commands(events, record.group_id)
+    )
 
 
 def observe_reproduction(
@@ -201,7 +228,7 @@ def observe_reproduction(
         observed = witness.observe(
             tool_call_id=witness.tool_call_id,
             approved=(
-                _approved(events, before, execution, record.group_id, witness.tool_call_id)
+                _approved(events, before, execution, record)
                 and execution.payload.get("working_directory") == record.project_directory
             ),
             exit_code=exit_code if type(exit_code) is int else 1,
@@ -212,6 +239,7 @@ def observe_reproduction(
             witness=observed,
             group_id=record.group_id,
             project_directory=record.project_directory,
+            approval_command_id=record.approval_command_id,
             preparation_event_id=before.event_id,
             execution_event_id=execution.event_id,
         )
@@ -222,18 +250,17 @@ def _approved(
     events: Sequence[SessionEvent],
     before: SessionEvent,
     execution: SessionEvent,
-    group_id: str,
-    tool_call_id: str,
+    prepared: JournaledReproduction,
 ) -> bool:
-    for event in reversed(events):
-        if (
-            event.kind == EventKind.APPROVAL_RECORDED
-            and event.session_id == before.session_id
+    return approval_authorizes_action(
+        tuple(
+            event
+            for event in events
+            if event.session_id == before.session_id
             and before.sequence < event.sequence < execution.sequence
-            and event.payload.get("group_id") == group_id
-        ):
-            return (
-                event.payload.get("tool_call_ids") == [tool_call_id]
-                and event.payload.get("decision") == "approved"
-            )
-    return False
+        ),
+        prepared.group_id,
+        prepared.witness.tool_call_id,
+        single_action=True,
+        expected_command_id=prepared.approval_command_id,
+    )

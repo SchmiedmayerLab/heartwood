@@ -31,6 +31,9 @@ from heartwood.core_adapter import (
     BackendErrorEvent,
     BackendEvent,
     BackendEventSink,
+    BackendSubagent,
+    BackendSubagentEvent,
+    BackendSubagentStatus,
     BackendTask,
     BackendTaskPlanEvent,
     BackendTaskStatus,
@@ -58,6 +61,7 @@ from heartwood.core_adapter._audit_projection import project_audit_payload
 from heartwood.core_adapter._state import _writer_owner_summary
 from heartwood.core_adapter.session_activity import session_activity
 from heartwood.schemas import AuditEvent, ModelDataHandling, PolicyProfile
+from heartwood.schemas.review import ReviewProposals
 from heartwood.session import (
     CommandKind,
     EventKind,
@@ -480,9 +484,11 @@ def test_command_identifier_reuse_with_different_content_is_rejected(tmp_path: P
 
 
 @pytest.mark.parametrize("decision", [CommandKind.APPROVE, CommandKind.DENY])
-@pytest.mark.parametrize("publication", ["absent", "partial", "changed"])
+@pytest.mark.parametrize(
+    "publication", ["absent", "partial", "changed", "argument-type", "duplicate-id"]
+)
 def test_decision_requires_complete_durable_proposal(
-    tmp_path: Path, decision: CommandKind, publication: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: CommandKind, publication: str
 ) -> None:
     actions = tuple(
         ProposedToolCall(
@@ -490,11 +496,14 @@ def test_decision_requires_complete_durable_proposal(
             action_id=f"action-{index}",
             tool_name="terminal",
             risk="medium",
-            summary="Write a synthetic result",
-            arguments={"command": f"printf synthetic-{index}"},
+            summary="Read a synthetic result",
+            arguments={"command": f"printf synthetic-{index}", "options": {"flag": True}},
+            review_class="read",
         )
         for index in range(2)
     )
+    if publication == "duplicate-id":
+        actions = (actions[0], actions[0])
     group = pending_action_group(actions)
     assert group is not None
     backend = _RecordingBackend(
@@ -522,17 +531,57 @@ def test_decision_requires_complete_durable_proposal(
         publish(actions[:1])
     elif publication == "changed":
         publish((actions[0], replace(actions[1], arguments={"command": "printf different"})))
+    elif publication == "duplicate-id":
+        with monkeypatch.context() as review:
+            review.setattr(service, "_review_mode_locked", lambda **_kwargs: "review-changes")
+            publish(actions[:1])
+            assert service._automatic_review_locked(group) is None
+    elif publication == "argument-type":
+        publish(actions)
+        action = actions[1]
+        mismatched = replace(action, arguments={**action.arguments, "options": {"flag": 1}})
+        with monkeypatch.context() as review:
+            review.setattr(service, "_review_mode_locked", lambda **_kwargs: "review-changes")
+            backend.event_sink(
+                (
+                    BackendConfirmationRequestEvent(
+                        tool_call=mismatched, action_group_id=group.group_id
+                    ),
+                )
+            )
     command = _command(decision, target_type="action-set", target_id=group.group_id)
     try:
+        assert backend.resolutions == []
         early = service.handle(command)
         assert early.events[-1].kind == EventKind.ERROR_RECORDED
         assert not any(event.kind == EventKind.APPROVAL_RECORDED for event in early.events)
         assert backend.resolutions == []
+        if publication == "duplicate-id":
+            assert not any(
+                event.kind in {EventKind.APPROVAL_RECORDED, EventKind.ACTION_DISPATCH_STARTED}
+                for event in service.replay_events()
+            )
+            return
 
         publish(actions)
+        if publication == "argument-type":
+            with monkeypatch.context() as review:
+                review.setattr(service, "_review_mode_locked", lambda **_kwargs: "review-changes")
+                assert service._automatic_review_locked(group) is not None
         assert service.handle(command).replayed
         assert backend.resolutions == []
         service.handle(command.model_copy(update={"command_id": "after-publication"}))
+        if publication == "changed":
+            # A proposal cannot be replaced under its identity; the session stops instead.
+            refusal = next(
+                event
+                for event in service.replay_events()
+                if event.kind == EventKind.ERROR_RECORDED
+                and event.payload.get("tool_call_id") == actions[1].tool_call_id
+            )
+            assert refusal.payload["code"] == BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value
+            assert backend.resolutions == []
+            return
         assert backend.resolutions == [(group.group_id, decision == CommandKind.APPROVE)]
         events = service.replay_events()
         approval = next(event for event in events if event.kind == EventKind.APPROVAL_RECORDED)
@@ -2037,11 +2086,485 @@ def test_failed_backend_decision_records_a_fatal_unknown_action_outcome(
     assert backend.resolutions == [(_action_group_id(action), True)]
 
 
+def test_later_reports_of_a_refused_action_identity_are_not_journaled(tmp_path: Path) -> None:
+    first = ProposedToolCall(
+        tool_call_id="synthetic-0",
+        action_id="action-1",
+        tool_name="terminal",
+        risk="medium",
+        summary="Run",
+    )
+    repeated = replace(first, action_id="action-2", tool_name="catalog__list_datasets")
+    backend = _RecordingBackend(endpoint="https://model.local.invalid/v1/chat/completions")
+    service = SessionService.local_default(tmp_path, backend=backend)
+    try:
+        backend.event_sink((BackendToolCallEvent(tool_call=first, source_event_id="first"),))
+        backend.event_sink((BackendToolCallEvent(tool_call=repeated, source_event_id="repeated"),))
+        # A backend without a worker lease keeps reporting the refused action.
+        backend.event_sink(
+            (
+                BackendConfirmationRequestEvent(
+                    tool_call=repeated, action_group_id="group-2", source_event_id="request"
+                ),
+                BackendToolExecutionEvent(
+                    tool_execution=ToolExecution(
+                        tool_call_id="synthetic-0",
+                        action_id="action-2",
+                        tool_name="catalog__list_datasets",
+                        exit_code=0,
+                        summary="Listed",
+                    ),
+                    source_event_id="execution",
+                ),
+            )
+        )
+        events = service.replay_events()
+        assert [event.kind for event in events] == [
+            EventKind.TOOL_CALL_PROPOSED,
+            EventKind.ERROR_RECORDED,
+        ]
+        assert events[-1].payload["code"] == BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value
+        assert session_activity(events).fatal
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_interrupted_action_rejects_late_reports_but_accepts_its_peer(
+    tmp_path: Path, restart: bool
+) -> None:
+    action = ProposedToolCall(
+        tool_call_id="call-1",
+        action_id="sdk-action-1",
+        tool_name="task",
+        kind="task",
+        risk="medium",
+        summary="Ask a specialist to review the analysis",
+    )
+    peer = replace(action, tool_call_id="call-2", action_id="sdk-action-2")
+    group_id = _action_group_id(action, peer)
+    interrupted = BackendErrorEvent(
+        error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN,
+        action_id=action.action_id,
+        source_event_id="sdk-interruption",
+    )
+
+    def execution(call: ProposedToolCall) -> BackendToolExecutionEvent:
+        return BackendToolExecutionEvent(
+            tool_execution=ToolExecution(
+                tool_call_id=call.tool_call_id,
+                action_id=call.action_id,
+                tool_name=call.tool_name,
+                exit_code=0,
+                summary="Review finished",
+            ),
+            source_event_id=f"{call.tool_call_id}:execution",
+        )
+
+    def specialist_report(
+        call: ProposedToolCall, status: BackendSubagentStatus
+    ) -> BackendSubagentEvent:
+        assert call.action_id is not None
+        return BackendSubagentEvent(
+            subagent=BackendSubagent(
+                invocation_id=call.tool_call_id,
+                task_id=f"task-{call.tool_call_id}",
+                agent_name=f"reviewer-{call.tool_call_id}",
+                role_label="Specialist",
+                status=status,
+                parent_session_id="session-synthetic-001",
+                parent_action_id=call.action_id,
+                review_proposals=(
+                    ReviewProposals(candidates=())
+                    if status == BackendSubagentStatus.COMPLETED
+                    else None
+                ),
+            ),
+        )
+
+    late_reports = (
+        BackendConfirmationRequestEvent(tool_call=action, action_group_id=group_id),
+        BackendConfirmationResolutionEvent(
+            tool_call=action, action_group_id=group_id, approved=True
+        ),
+        execution(action),
+        execution(replace(action, tool_call_id="late-alias")),
+        BackendTaskPlanEvent(
+            originating_action_id=action.action_id,
+            tasks=(BackendTask(title="Late update", status=BackendTaskStatus.DONE),),
+        ),
+        specialist_report(action, BackendSubagentStatus.COMPLETED),
+        BackendToolCallEvent(tool_call=replace(action, arguments={"command": "echo late"})),
+        execution(peer),
+        specialist_report(peer, BackendSubagentStatus.COMPLETED),
+    )
+    backend = _RecordingBackend(
+        endpoint="https://model.local.invalid/v1/chat/completions",
+        pending_actions=(action, peer),
+        resolution_response=(
+            BackendConfirmationResolutionEvent(
+                tool_call=peer, action_group_id=group_id, approved=True
+            ),
+            interrupted,
+            *(() if restart else late_reports),
+        ),
+    )
+    approval = _command(CommandKind.APPROVE, target_type="action-set", target_id=group_id)
+    service = SessionService.local_default(
+        tmp_path, backend=backend, session_id=approval.session_id
+    )
+    try:
+        for call in (action, peer):
+            backend.event_sink(
+                (
+                    BackendToolCallEvent(tool_call=call),
+                    BackendConfirmationRequestEvent(tool_call=call, action_group_id=group_id),
+                    specialist_report(call, BackendSubagentStatus.PROPOSED),
+                )
+            )
+        service.handle(approval)
+        if restart:
+            service.close()
+            backend = _RecordingBackend(endpoint="https://model.local.invalid/v1/chat/completions")
+            service = SessionService.local_default(
+                tmp_path, backend=backend, session_id=approval.session_id
+            )
+            backend.event_sink(late_reports)
+        backend.event_sink((interrupted,))
+
+        events = service.replay_events()
+        (error,) = [event for event in events if event.kind == EventKind.ERROR_RECORDED]
+        assert error.payload["code"] == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+        assert error.payload["tool_call_id"] == action.tool_call_id
+        assert error.payload["group_id"] == group_id
+        assert error.payload["command_id"] == approval.command_id
+        assert "tool_call_ids" not in error.payload
+        peer_execution, peer_review = events[error.sequence + 1 :]
+        assert peer_execution.kind == EventKind.TOOL_EXECUTION_RECORDED
+        assert peer_execution.payload["tool_call_id"] == peer.tool_call_id
+        assert peer_review.kind == EventKind.SUBAGENT_UPDATED
+        subagent = peer_review.payload["subagent"]
+        assert isinstance(subagent, dict)
+        assert subagent["parent_action_id"] == peer.action_id
+        assert subagent["status"] == BackendSubagentStatus.COMPLETED
+        assert subagent["review_proposals"] == {"candidates": []}
+        assert not service.store.unresolved_command_ids()
+        service.audit_log.verify()
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_group_dispatch_unknown_blocks_late_reports_after_the_receipt(
+    tmp_path: Path, restart: bool, lost_reply: bool
+) -> None:
+    action = ProposedToolCall(
+        tool_call_id="call-1",
+        action_id="sdk-action-1",
+        tool_name="task",
+        kind="task",
+        risk="medium",
+        summary="Review the synthetic analysis",
+    )
+    peer = replace(action, tool_call_id="call-2", action_id="sdk-action-2")
+    other = replace(action, tool_call_id="call-3", action_id="sdk-action-3")
+    group_id = _action_group_id(action, peer)
+    approval = _command(CommandKind.APPROVE, target_type="action-set", target_id=group_id)
+
+    def result(call: ProposedToolCall) -> BackendToolExecutionEvent:
+        return BackendToolExecutionEvent(
+            tool_execution=ToolExecution(
+                tool_call_id=call.tool_call_id,
+                action_id=call.action_id,
+                tool_name=call.tool_name,
+                exit_code=0,
+                summary="Review completed",
+            )
+        )
+
+    def completion(call: ProposedToolCall) -> BackendSubagentEvent:
+        assert call.action_id is not None
+        return BackendSubagentEvent(
+            subagent=BackendSubagent(
+                invocation_id=call.action_id,
+                task_id="shared-task",
+                agent_name="reviewer",
+                role_label="Specialist",
+                status=BackendSubagentStatus.COMPLETED,
+                parent_session_id=approval.session_id,
+                parent_action_id=call.action_id,
+                review_proposals=ReviewProposals(candidates=()),
+            ),
+        )
+
+    backend = _RecordingBackend(
+        endpoint="https://model.local.invalid/v1/chat/completions",
+        pending_actions=(action, peer),
+        resolution_response=(result(peer),),
+    )
+    service = SessionService.local_default(
+        tmp_path, backend=backend, session_id=approval.session_id
+    )
+    try:
+        # A result from before the confirmation request cannot settle the later dispatch.
+        backend.event_sink((BackendToolCallEvent(tool_call=action), result(action)))
+        assert service.replay_events()[-1].kind == EventKind.TOOL_EXECUTION_RECORDED
+        backend.event_sink(
+            (
+                BackendConfirmationRequestEvent(tool_call=action, action_group_id=group_id),
+                BackendToolCallEvent(tool_call=peer),
+                BackendConfirmationRequestEvent(tool_call=peer, action_group_id=group_id),
+                BackendToolCallEvent(tool_call=other),
+                completion(other),
+            )
+        )
+        if lost_reply:
+
+            def disconnect(**_kwargs: object) -> tuple[BackendEvent, ...]:
+                backend.resolutions.append((group_id, True))
+                backend.event_sink((result(peer),))
+                raise ConnectionError("approval reply lost")
+
+            backend.resolve_confirmation = disconnect  # type: ignore[method-assign]
+            with pytest.raises(ConnectionError, match="approval reply lost"):
+                service.handle(approval)
+            service.reconcile()
+        else:
+            service.handle(approval)
+
+        before = service.replay_events()
+        error = before[-1]
+        assert error.kind == EventKind.ERROR_RECORDED
+        assert error.payload["code"] == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+        assert error.payload["tool_call_ids"] == [action.tool_call_id, peer.tool_call_id]
+        assert "tool_call_id" not in error.payload
+        assert before[-2].kind == EventKind.TOOL_EXECUTION_RECORDED
+        assert before[-2].payload["tool_call_id"] == peer.tool_call_id
+        assert backend.resolutions == [(group_id, True)]
+
+        late_reports = (
+            BackendErrorEvent(
+                error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN, action_id=action.action_id
+            ),
+            BackendConfirmationResolutionEvent(
+                tool_call=action, action_group_id=group_id, approved=True
+            ),
+            result(action),
+            completion(action),
+            completion(peer),
+            result(other),
+        )
+        if restart:
+            service.close()
+            backend = _RecordingBackend(
+                endpoint="https://model.local.invalid/v1/chat/completions",
+                reconciled=late_reports,
+            )
+            service = SessionService.local_default(
+                tmp_path, backend=backend, session_id=approval.session_id
+            )
+        else:
+            backend.event_sink(late_reports)
+        replayed = service.handle(approval)
+        assert replayed.replayed
+        assert replayed.events[-1] == error
+        assert backend.resolutions == ([] if restart else [(group_id, True)])
+        assert not service.store.unresolved_command_ids()
+
+        events = service.replay_events()
+        assert events[: len(before)] == before
+        peer_completion, other_result = events[len(before) :]
+        assert peer_completion.kind == EventKind.SUBAGENT_UPDATED
+        subagent = peer_completion.payload["subagent"]
+        assert isinstance(subagent, dict)
+        assert subagent["parent_action_id"] == peer.action_id
+        assert other_result.kind == EventKind.TOOL_EXECUTION_RECORDED
+        assert other_result.payload["tool_call_id"] == other.tool_call_id
+        service.audit_log.verify()
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        "dispatch",
+        "members",
+        "command",
+        "proposal",
+        "argument-type",
+        "group",
+        "earlier-result",
+        "last-request",
+    ],
+)
+def test_group_unknown_requires_matching_evidence_at_its_journal_position(
+    tmp_path: Path, mismatch: str
+) -> None:
+    call = ProposedToolCall(
+        tool_call_id="call-1",
+        action_id="sdk-action-1",
+        tool_name="terminal",
+        kind="terminal",
+        risk="medium",
+        summary="Run the synthetic command",
+        arguments={"options": {"flag": True}},
+    )
+    group_id = _action_group_id(call)
+    dispatch: dict[str, JsonValue] = {
+        "command_id": "approved-command",
+        "group_id": group_id,
+        "tool_call_ids": [call.tool_call_id],
+    }
+    request = BackendConfirmationRequestEvent(tool_call=call, action_group_id=group_id)
+    backend = _RecordingBackend(endpoint="https://model.local.invalid/v1/chat/completions")
+    service = SessionService.local_default(tmp_path, backend=backend)
+    try:
+        backend.event_sink((BackendToolCallEvent(tool_call=call),))
+        if mismatch == "last-request":
+            backend.event_sink((request,))
+        if mismatch in {"proposal", "last-request"}:
+            reported = replace(request, tool_call=replace(call, action_id="unrelated-action"))
+        elif mismatch == "argument-type":
+            reported = replace(request, tool_call=replace(call, arguments={"options": {"flag": 1}}))
+        else:
+            reported = request
+        backend.event_sink((reported,))
+        service._record_event(
+            EventKind.APPROVAL_RECORDED,
+            {**dispatch, "decision": "approved", "dispatch_journaled": True},
+        )
+        if mismatch == "earlier-result":
+            # The wrong action list does not start the approved dispatch.
+            service._record_event(
+                EventKind.ACTION_DISPATCH_STARTED,
+                {**dispatch, "tool_call_ids": ["unrelated-call", call.tool_call_id]},
+            )
+            service._record_event(
+                EventKind.TOOL_EXECUTION_RECORDED,
+                {
+                    "tool_call_id": call.tool_call_id,
+                    "action_id": call.action_id,
+                    "tool_name": call.tool_name,
+                    "exit_code": 0,
+                    "summary": "Earlier completion",
+                },
+            )
+        if mismatch != "dispatch":
+            service._record_event(EventKind.ACTION_DISPATCH_STARTED, dispatch)
+        error: dict[str, JsonValue] = {
+            **dispatch,
+            "code": BackendErrorCode.ACTION_OUTCOME_UNKNOWN.value,
+        }
+        if mismatch == "members":
+            error["tool_call_ids"] = [call.tool_call_id, "unrelated-call"]
+        elif mismatch == "command":
+            error["command_id"] = "different-command"
+        elif mismatch == "group":
+            error["group_id"] = "unrelated-group"
+        diagnostic = service._record_event(EventKind.ERROR_RECORDED, error)
+        if mismatch == "dispatch":
+            # A later dispatch cannot prove the earlier reported uncertainty.
+            service._record_event(EventKind.ACTION_DISPATCH_STARTED, dispatch)
+        elif mismatch == "proposal":
+            backend.event_sink((request,))
+
+        backend.event_sink(
+            (
+                BackendToolExecutionEvent(
+                    tool_execution=ToolExecution(
+                        tool_call_id=call.tool_call_id,
+                        action_id=call.action_id,
+                        tool_name=call.tool_name,
+                        exit_code=0,
+                        summary="Completed",
+                    )
+                ),
+            )
+        )
+        last = service.replay_events()[-1]
+        if mismatch == "earlier-result":
+            assert last == diagnostic
+        else:
+            assert last.kind == EventKind.TOOL_EXECUTION_RECORDED
+        service.audit_log.verify()
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    "code", [BackendErrorCode.ACTION_OUTCOME_UNKNOWN, BackendErrorCode.ACTION_FAILED]
+)
+def test_backend_error_without_dispatch_stays_unattributed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: BackendErrorCode
+) -> None:
+    action = ProposedToolCall(
+        tool_call_id="journal-call",
+        action_id="sdk-action",
+        tool_name="terminal",
+        risk="medium",
+        summary="Run a command",
+    )
+    group_id = _action_group_id(action)
+    backend = _RecordingBackend(
+        endpoint="https://model.local.invalid/v1/chat/completions", pending_actions=(action,)
+    )
+    approval = _command(CommandKind.APPROVE, target_type="action-set", target_id=group_id)
+    service = SessionService.local_default(
+        tmp_path, backend=backend, session_id=approval.session_id
+    )
+
+    def interrupt_checkpoint(*_args: object, **_kwargs: object) -> None:
+        raise OSError("interrupted before dispatch")
+
+    try:
+        backend.event_sink(
+            (
+                BackendToolCallEvent(tool_call=action),
+                BackendConfirmationRequestEvent(tool_call=action, action_group_id=group_id),
+            )
+        )
+        with monkeypatch.context() as checkpoint:
+            checkpoint.setattr(service, "_checkpoint_boundary", interrupt_checkpoint)
+            with pytest.raises(OSError, match="interrupted before dispatch"):
+                service.handle(approval)
+        backend.event_sink(
+            (
+                BackendErrorEvent(
+                    error_code=code, action_id=action.action_id, source_event_id="error"
+                ),
+            )
+        )
+
+        events = service.replay_events()
+        assert backend.resolutions == []
+        assert EventKind.APPROVAL_RECORDED in {event.kind for event in events}
+        assert not {
+            EventKind.ACTION_DISPATCH_STARTED,
+            EventKind.CONFIRMATION_RESOLVED,
+            EventKind.TOOL_EXECUTION_RECORDED,
+        }.intersection(event.kind for event in events)
+        (error,) = [event for event in events if event.kind == EventKind.ERROR_RECORDED]
+        assert error.payload["source_event_id"] == "error"
+        assert error.payload["code"] == code
+        assert {"tool_call_id", "group_id", "command_id"}.isdisjoint(error.payload)
+        assert session_activity(events).fatal == (code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN)
+        if code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN:
+            refused = service.handle(_command(CommandKind.CHAT, prompt="Do not start another turn"))
+            assert refused.events[-1].kind == EventKind.ERROR_RECORDED
+            assert not backend.prompts
+            assert not backend.resolutions
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize(
     ("code", "reason"),
     [
         (BackendErrorCode.ACTION_OUTCOME_UNKNOWN, "unknown execution outcome"),
         (BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE, "original agent runtime"),
+        (BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL, "larger input window"),
     ],
 )
 def test_reconciled_fatal_outcome_blocks_a_new_command_before_backend_work(

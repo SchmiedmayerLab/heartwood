@@ -14,9 +14,11 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
-from openhands.sdk.conversation import RemoteConversation
+from openhands.sdk.conversation import ConversationExecutionStatus, RemoteConversation
 from openhands.sdk.conversation.request import StartConversationRequest
-from openhands.sdk.event import StreamingDeltaEvent
+from openhands.sdk.event import Event as OpenHandsEvent
+from openhands.sdk.event import MessageEvent, StreamingDeltaEvent, SystemPromptEvent
+from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.security import AlwaysConfirm
 from openhands.sdk.skills import Skill
 from openhands.sdk.tool.client_tool import ClientToolSpec
@@ -25,6 +27,7 @@ from openhands.sdk.workspace import LocalWorkspace
 from pydantic import SecretStr
 
 import heartwood.gateway._openhands_sdk as adapter
+from heartwood.core_adapter import BackendErrorCode
 from heartwood.core_adapter.worker_attempts import WorkerAttemptError, WorkerAttemptLease
 from heartwood.gateway._model_settings import ModelProfile
 from heartwood.gateway._openhands_sdk import (
@@ -62,6 +65,7 @@ def _backend(
     *,
     specialist_catalog: SpecialistCatalog | None = None,
     structured_task_outcomes: bool = False,
+    max_input_tokens: int | None = None,
 ) -> OpenHandsSdkBackend:
     profile = ModelProfile(
         profile_id="synthetic",
@@ -70,6 +74,7 @@ def _backend(
         policy_endpoint="https://model.test/v1/chat/completions",
         credential_kind="environment",
         api_key_env="REAL_PROVIDER_KEY",
+        max_input_tokens=max_input_tokens,
     )
     return OpenHandsSdkBackend(
         profile=profile,
@@ -144,6 +149,57 @@ def test_remote_request_reuses_agent_contract_without_resolving_host_credentials
     with pytest.raises(WorkerAttemptError):
         callbacks[0](StreamingDeltaEvent(content="stale delta"))
     assert deltas == ["synthetic delta"]
+    backend.close()
+
+
+@pytest.mark.parametrize(
+    ("prompt_words", "expected"),
+    [
+        (100, None),
+        (20_000, BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL),
+        (None, BackendErrorCode.INVALID_STATE),
+    ],
+)
+def test_worker_fixed_prompt_is_counted_with_the_worker_model(
+    tmp_path: Path,
+    context: WorkerConversationContext,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_words: int | None,
+    expected: BackendErrorCode | None,
+) -> None:
+    requests: list[StartConversationRequest] = []
+    remote = cast(RemoteConversation, MagicMock(spec=RemoteConversation))
+
+    def create(
+        _workspace: AdmittedWorkerWorkspace, request: StartConversationRequest, **_kwargs: object
+    ) -> RemoteConversation:
+        requests.append(request)
+        return remote
+
+    monkeypatch.setattr(RemoteConversation, "create", create)
+    backend = _backend(tmp_path, context, max_input_tokens=32_768)
+    assert backend._get_conversation() is remote
+    # The worker builds the prompt; the gateway counts it with the model it sent.
+    assert backend._worker_llm == requests[0].agent.llm
+    first = MessageEvent(
+        source="user", llm_message=Message(role="user", content=[TextContent(text="Begin.")])
+    )
+    branch: tuple[OpenHandsEvent, ...] = (first,)
+    if prompt_words is not None:
+        prompt = SystemPromptEvent(
+            source="agent",
+            system_prompt=TextContent(text="synthetic " * prompt_words),
+            tools=[],
+        )
+        branch = (prompt, first)
+    monkeypatch.setattr(
+        backend,
+        "_read",
+        lambda _conversation: adapter._ConversationRead(
+            branch, ConversationExecutionStatus.IDLE, ()
+        ),
+    )
+    assert backend._fixed_prompt_error(remote) == expected
     backend.close()
 
 

@@ -121,7 +121,7 @@ def _record(tmp_path: Path, base_url: str) -> dict[str, object]:
                     "model_id": "synthetic-alias",
                     "protocols": ["chat"],
                     "context_window_tokens": 32_768,
-                    "max_input_tokens": 24_576,
+                    "max_input_tokens": 31_744,
                     "max_output_tokens": 1_024,
                     "supports_tool_calls": False,
                 },
@@ -221,7 +221,7 @@ def test_declared_model_runs_a_turn_with_its_declared_protocol_and_limits(
     assert llm.model == "openai/synthetic-alias"
     assert llm.api_mode == "chat"
     assert llm.native_tool_calling is False
-    assert (llm.max_input_tokens, llm.max_output_tokens) == (24_576, 1_024)
+    assert (llm.max_input_tokens, llm.max_output_tokens) == (31_744, 1_024)
     service = SessionService.local_default(
         tmp_path / "sessions",
         session_id="declared-model",

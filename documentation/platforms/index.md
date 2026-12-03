@@ -28,10 +28,10 @@ Terra images are AMD64 single-platform Docker manifests because Terra image auto
 
 | Platform | What the release establishes |
 |---|---|
-| Containers | Images built and smoke-tested in CI on AMD64 and ARM64, including offline and no-network checks; the CPU model `qwen25-7b-instruct-q4_k_m` is qualified for coding-agent use on this platform |
+| Containers | Images built and smoke-tested in CI on AMD64 and ARM64, including offline and no-network checks |
 | Native Linux | Installer built and installed from an empty Ubuntu 24.04 AMD64 container in CI |
-| Terra | Images built from the Terra base and tested in CI for Jupyter inheritance, proxy routing and persistence; one GPU model configuration was qualified live in a Terra workspace |
-| Stanford Carina | Installer layout tested in CI; one GPU model configuration was qualified live on Carina |
+| Terra | Images built from the Terra base and tested in CI for Jupyter inheritance, proxy routing and persistence; the GPU compatibility matrix records a historical live Terra qualification |
+| Stanford Carina | Installer layout and launch tested in CI with simulated Slurm. Historical GPU runs were performed on Carina. |
 
 Each platform adapter reports its validation level as `ci`.
 The live model qualifications are listed with their dates and drivers in [GPU Compatibility](../reference/gpu-compatibility.md); they qualify that model configuration, not a deployment for research data.

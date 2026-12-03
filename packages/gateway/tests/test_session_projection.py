@@ -390,6 +390,11 @@ def test_duplicate_action_proposal_fails_closed_without_replacing_identity() -> 
         (
             _event(
                 0,
+                EventKind.COMMAND_RECEIVED,
+                {"command_id": "command-1", "command_kind": "chat"},
+            ),
+            _event(
+                1,
                 EventKind.TOOL_CALL_PROPOSED,
                 {
                     "tool_call_id": "call-1",
@@ -401,7 +406,7 @@ def test_duplicate_action_proposal_fails_closed_without_replacing_identity() -> 
                 },
             ),
             _event(
-                1,
+                2,
                 EventKind.TOOL_CALL_PROPOSED,
                 {
                     "tool_call_id": "call-1",
@@ -422,6 +427,50 @@ def test_duplicate_action_proposal_fails_closed_without_replacing_identity() -> 
     assert projection.actions[0].state == "outcome-unknown"
     assert projection.lifecycle.status == SessionLifecycle.ERROR
     assert projection.available_commands == ()
+    # A journal that is already contradictory still names a stable diagnostic.
+    code = BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value
+    assert projection.last_command_outcome is not None
+    assert projection.last_command_outcome.status == "rejected"
+    assert projection.last_command_outcome.error_code == code
+    assert projection.researcher_notice is not None
+    assert projection.researcher_notice.detail.startswith(f"{code}: ")
+    assert any(
+        message.content == "Session history failed an integrity check"
+        and (message.detail or "").startswith(f"{code}: ")
+        for message in projection.conversation
+    )
+
+
+@pytest.mark.parametrize(("kind", "status"), [("chat", "rejected"), ("audit.export", "accepted")])
+def test_integrity_diagnostic_stays_visible_after_the_failure(kind: str, status: str) -> None:
+    proposal: dict[str, JsonValue] = {
+        "tool_call_id": "call-1",
+        "tool_name": "terminal",
+        "kind": "terminal",
+        "risk": "medium",
+        "arguments": {"command": "printf first"},
+    }
+    projection = project_session(
+        (
+            _event(0, EventKind.TOOL_CALL_PROPOSED, {**proposal, "action_id": "action-1"}),
+            _event(1, EventKind.TOOL_CALL_PROPOSED, {**proposal, "action_id": "action-2"}),
+            _event(
+                2,
+                EventKind.COMMAND_RECEIVED,
+                {"command_id": "command-2", "command_kind": kind},
+            ),
+        ),
+        session_id="session-1",
+    )
+
+    assert projection.lifecycle.status == SessionLifecycle.ERROR
+    assert projection.last_command_outcome is not None
+    assert projection.last_command_outcome.command_id == "command-2"
+    assert projection.last_command_outcome.status == status
+    code = BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value
+    assert projection.last_command_outcome.error_code == (code if status == "rejected" else None)
+    assert projection.researcher_notice is not None
+    assert projection.researcher_notice.detail.startswith(f"{code}: ")
 
 
 @pytest.mark.parametrize("approved_first", [False, True])
@@ -708,6 +757,145 @@ def test_a_withdrawn_gateway_decision_returns_the_action_set_to_the_researcher()
     assert withdrawn.actions[0].automatic_rule is None
     assert withdrawn.lifecycle.status == SessionLifecycle.WAITING_FOR_CONFIRMATION
     assert project_session(reviewed, session_id="session-1").pending_approval is None
+
+
+@pytest.mark.parametrize(("code", "recoverable"), [("HW-AGENT-011", True), ("HW-AGENT-014", False)])
+def test_a_preflight_refusal_projects_an_unexecuted_action(code: str, recoverable: bool) -> None:
+    reviewed = _reviewed_events({"actor_id": "human", "command_id": "approve-1"})[:3]
+    projection = project_session(
+        (
+            *reviewed,
+            _event(
+                3,
+                EventKind.ERROR_RECORDED,
+                {
+                    "code": code,
+                    "command_id": "approve-1",
+                    "group_id": "set-1",
+                    "approval_preflight_refused": True,
+                },
+            ),
+        ),
+        session_id="session-1",
+    )
+
+    assert projection.actions[0].state == "awaiting-review"
+    assert projection.actions[0].decision is None
+    if recoverable:
+        assert projection.pending_approval is not None
+        assert projection.pending_approval.group_id == "set-1"
+        assert projection.lifecycle.status == SessionLifecycle.WAITING_FOR_CONFIRMATION
+    else:
+        assert projection.pending_approval is None
+        assert projection.lifecycle.status == SessionLifecycle.ERROR
+
+
+@pytest.mark.parametrize("refused_command", ["old", "current"])
+def test_preflight_refusal_and_results_are_bound_to_the_latest_dispatch(
+    refused_command: str,
+) -> None:
+    approval: dict[str, JsonValue] = {
+        "group_id": "set-1",
+        "decision": "approved",
+        "tool_call_ids": ["call-1"],
+        "dispatch_journaled": True,
+    }
+    proposal, request = _reviewed_events({})[:2]
+    projection = project_session(
+        (
+            proposal,
+            request,
+            _event(2, EventKind.APPROVAL_RECORDED, {**approval, "command_id": "old"}),
+            _event(
+                3, EventKind.COMMAND_RECEIVED, {"command_id": "current", "command_kind": "approve"}
+            ),
+            _event(4, EventKind.APPROVAL_RECORDED, {**approval, "command_id": "current"}),
+            _event(
+                5,
+                EventKind.ACTION_DISPATCH_STARTED,
+                {
+                    "group_id": "set-1",
+                    "command_id": "current",
+                    "tool_call_ids": ["call-1"],
+                },
+            ),
+            _event(
+                6,
+                EventKind.ERROR_RECORDED,
+                {
+                    "code": "HW-AGENT-011",
+                    "group_id": "set-1",
+                    "command_id": refused_command,
+                    "approval_preflight_refused": True,
+                },
+            ),
+            _event(
+                7,
+                EventKind.TOOL_EXECUTION_RECORDED,
+                {
+                    "tool_call_id": "call-1",
+                    "tool_name": "file_editor",
+                    "exit_code": 0,
+                },
+            ),
+        ),
+        session_id="session-1",
+    )
+
+    (action,) = projection.actions
+    assert projection.last_command_outcome is not None
+    if refused_command == "old":
+        assert action.state == "succeeded"
+        assert action.outcome is not None
+        assert projection.last_command_outcome.status == "accepted"
+    else:
+        assert action.state == "outcome-unknown"
+        assert action.outcome is None
+        assert projection.last_command_outcome.status == "rejected"
+
+
+def test_specialist_denied_before_review_projects_as_rejected() -> None:
+    projection = project_session(
+        (
+            _event(
+                0,
+                EventKind.TOOL_CALL_PROPOSED,
+                {
+                    "tool_call_id": "call-1",
+                    "action_id": "action-1",
+                    "tool_name": "task",
+                    "kind": "task",
+                },
+            ),
+            _event(
+                1,
+                EventKind.SUBAGENT_UPDATED,
+                {
+                    "subagent": {
+                        "invocation_id": "action-1",
+                        "agent_name": "research-planner",
+                        "status": "proposed",
+                        "parent_session_id": "session-1",
+                        "parent_action_id": "action-1",
+                    }
+                },
+            ),
+            _event(
+                2,
+                EventKind.CONFIRMATION_RESOLVED,
+                {
+                    "group_id": "rejected-specialist",
+                    "tool_call_id": "call-1",
+                    "decision": "denied",
+                },
+            ),
+        ),
+        session_id="session-1",
+    )
+
+    assert projection.pending_approval is None
+    assert projection.actions[0].state == "rejected"
+    assert projection.subagents[0].status == "rejected"
 
 
 def test_gateway_decisions_are_distinct_from_researcher_approvals() -> None:
@@ -1239,10 +1427,10 @@ def test_projection_correlates_typed_action_review_execution_and_paths() -> None
             _confirmation_event(1, "group-1", "call-1", "file_editor"),
             _event(
                 2,
-                EventKind.CONFIRMATION_RESOLVED,
+                EventKind.APPROVAL_RECORDED,
                 {
                     "group_id": "group-1",
-                    "tool_call_id": "call-1",
+                    "tool_call_ids": ["call-1"],
                     "decision": "approved",
                 },
             ),
@@ -1403,10 +1591,10 @@ def test_projection_derives_every_recoverable_action_state_from_events() -> None
     awaiting = _confirmation_event(1, "group-1", "call-1", "terminal")
     approved = _event(
         2,
-        EventKind.CONFIRMATION_RESOLVED,
+        EventKind.APPROVAL_RECORDED,
         {
             "group_id": "group-1",
-            "tool_call_id": "call-1",
+            "tool_call_ids": ["call-1"],
             "decision": "approved",
         },
     )
@@ -1942,7 +2130,7 @@ def test_an_unrecoverable_session_advertises_no_decision_on_an_open_review(cause
     )
 
     # The gateway refuses every decision once the session cannot continue.
-    assert projection.pending_approval is not None
+    assert projection.pending_approval is None
     assert projection.lifecycle.status == SessionLifecycle.ERROR
     assert not projection.lifecycle.can_steer
     assert projection.researcher_status.code == "terminal-failure"

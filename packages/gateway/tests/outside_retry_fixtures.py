@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -100,9 +100,12 @@ class OutsideService:
         proposal: ExternalActionProposal,
         decision: ExternalActionDecision,
         inputs: tuple[bytes, ...],
+        *,
+        before_send: Callable[[], None],
     ) -> ExternalActionObservation:
         assert decision.proposal_sha256 == proposal.sha256
         assert inputs == (_INPUT,)
+        before_send()
         self.submissions += 1
         return self.observe(proposal)
 

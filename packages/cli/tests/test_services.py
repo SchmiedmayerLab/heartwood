@@ -189,6 +189,20 @@ def test_services_without_a_deployment_allow_no_destination(
     assert "HW-MCP-001" in capsys.readouterr().err
 
 
+def test_service_errors_escape_terminal_characters(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gateway = _gateway(tmp_path)
+    try:
+        assert _run(gateway, "test", "missing\x1fserver\u2029") == 1
+        error = capsys.readouterr().err
+        assert r"missing\x1fserver\u2029" in error
+        assert "\x1f" not in error
+        assert "\u2029" not in error
+    finally:
+        gateway.stop()
+
+
 def test_test_output_marks_listing_as_not_authorization() -> None:
     annotations = {"read_only": True, "destructive": False, "idempotent": True, "open_world": False}
     result = api_response(
@@ -209,7 +223,7 @@ def test_test_output_marks_listing_as_not_authorization() -> None:
             "tools": [
                 {
                     "name": "find_records",
-                    "description": "Find synthetic records.",
+                    "description": "Find synthetic records.\x1f\n\u2028\u2029More details.",
                     "sha256": "a" * 64,
                     "parameters": '{"properties":{"term":{"type":"string"}}}',
                     "definition": '{"name":"find_records"}',
@@ -252,6 +266,8 @@ def test_test_output_marks_listing_as_not_authorization() -> None:
     assert "  dataset-attachment: unavailable" in output
     # Service text is escaped before it reaches the terminal.
     assert "\x1b" not in output
+    assert "\x1f" not in output
+    assert r"Find synthetic records.\x1f\x0a\u2028\u2029More details." in output
     assert "not authorized by listing" in output
     assert f"select as find_records={'a' * 64}" in output
     assert '"term"' in output

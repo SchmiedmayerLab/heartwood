@@ -14,9 +14,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Annotated, ClassVar, Literal, cast
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
+from heartwood.core_adapter import BackendErrorCode, backend_error_is_fatal, backend_error_message
 from heartwood.core_adapter.action_review import AUTOMATIC_REVIEW_ACTOR
 from heartwood.core_adapter.external_actions import ExternalActionRecord
 from heartwood.core_adapter.external_results import (
@@ -182,6 +184,7 @@ class ProjectionPlatformOperation(_ProjectionRecord):
     """
 
     kind: Literal["submit", "cancel"]
+    operation_id: UUID = Field(serialization_alias="operationId")
     proposal: ProjectionOperationProposal | None = None
     estimate: ProjectionOperationEstimate | None = None
     project_context_id: str | None = Field(default=None, serialization_alias="projectContextId")
@@ -577,6 +580,8 @@ class _SessionReduction:
     context: ProjectionModelContext = field(default_factory=ProjectionModelContext)
     lifecycle_sequence: int = -1
     integrity_failed: bool = False
+    integrity_message: str | None = None
+    withdrawn_command_id: str | None = None
     command_outcome: ProjectionCommandOutcome | None = None
     tasks: tuple[ProjectionTask, ...] = ()
     usage: ProjectionUsage | None = None
@@ -609,12 +614,29 @@ def project_session(
         if reduce_event is not None:
             reduce_event(reduction, event)
     activity = reduction.session.activity()
+    if (
+        reduction.integrity_message is not None
+        and reduction.command_outcome is not None
+        and reduction.command_outcome.command_kind != CommandKind.AUDIT_EXPORT
+        and reduction.command_outcome.command_id != reduction.withdrawn_command_id
+    ):
+        # A contradictory history leaves the latest command's outcome unknown, as a fatal
+        # recorded error would, also for commands received after the failure.
+        reduction.command_outcome = reduction.command_outcome.model_copy(
+            update={
+                "status": "rejected",
+                "error_code": BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value,
+                "message": reduction.integrity_message,
+            }
+        )
     lifecycle_error_recoverable = not (activity.fatal or reduction.integrity_failed)
     run_status = _run_lifecycle(activity, recoverable=lifecycle_error_recoverable)
     _settle_actions(reduction, activity, run_status)
 
     actions = reduction.actions
-    pending_approval = _pending_approval(actions, reduction.session, activity)
+    pending_approval = _pending_approval(
+        actions, reduction.session, activity, can_review=lifecycle_error_recoverable
+    )
     # An open review is decided first: it is the only thing the gateway accepts until then.
     # Without one, nothing waits for a review, whatever the backend last reported.
     lifecycle_status = (
@@ -686,6 +708,7 @@ def project_session(
         ),
         researcher_notice=_researcher_notice(
             reduction.command_outcome,
+            integrity_message=reduction.integrity_message,
             replacement_blocker=(
                 worker_replacement_blocker(events) if reduction.worker_revoked else None
             ),
@@ -775,6 +798,12 @@ def _reduce_outside_record(reduction: _SessionReduction, event: SessionEvent) ->
         )
     if outside.phase == "authorized":
         state = "approved"
+    if (
+        outside.withdrawal is not None
+        and reduction.command_outcome is not None
+        and outside.withdrawal.command_id == reduction.command_outcome.command_id
+    ):
+        reduction.withdrawn_command_id = outside.withdrawal.command_id
     if outside.phase in {"expired", "withdrawn"}:
         # Closed before dispatch: neither awaiting review nor an uncertain effect.
         state = "failed"
@@ -901,6 +930,18 @@ def _reduce_tool_execution(reduction: _SessionReduction, event: SessionEvent) ->
             detail="A rejected action has a recorded execution.",
         )
         return
+    if (
+        action is not None
+        and action.group_id is not None
+        and not reduction.session.review_authorizes(action.group_id, tool_call_id)
+    ):
+        _fail_integrity(
+            reduction,
+            event,
+            tool_call_ids=(tool_call_id,),
+            detail="A reviewed action has an execution without an authorized dispatch.",
+        )
+        return
     if action is None:
         reduction.actions[tool_call_id] = _action_record(
             event,
@@ -1022,10 +1063,44 @@ def _reduce_confirmation_resolved(reduction: _SessionReduction, event: SessionEv
     )
     approval_decision = _approval_decision(event.payload.get("decision"))
     current_actions = reduction.session.review_groups.get(group_id)
-    if current_actions is None or approval_decision is None:
+    if approval_decision is None:
+        return
+    action = reduction.actions.get(tool_call_id)
+    if current_actions is None:
+        # The runtime may refuse an invalid specialist request before soliciting approval.
+        if action is not None and action.group_id is None and approval_decision == "denied":
+            reduction.actions[tool_call_id] = _resolved_action(
+                action, group_id=group_id, decision=approval_decision, sequence=event.sequence
+            )
+            for key, subagent in reduction.subagents.items():
+                if (
+                    action.action_id is not None
+                    and action.action_id == subagent.parent_action_id
+                    and subagent.status == "proposed"
+                ):
+                    reduction.subagents[key] = subagent.model_copy(
+                        update={"status": "rejected", "status_label": "Rejected"}
+                    )
+        return
+    if tool_call_id not in current_actions:
+        _fail_integrity(
+            reduction,
+            event,
+            tool_call_ids=(tool_call_id,),
+            detail="An action-set resolution names an action outside its group.",
+        )
         return
     group_decision = reduction.session.review_decisions.get(group_id)
-    if group_decision is not None and group_decision != approval_decision:
+    if (group_decision is not None and group_decision != approval_decision) or (
+        group_id in reduction.session.review_commands
+        and (
+            group_decision is None
+            or (
+                approval_decision == "approved"
+                and not reduction.session.review_authorizes(group_id, tool_call_id)
+            )
+        )
+    ):
         _fail_integrity(
             reduction,
             event,
@@ -1033,7 +1108,6 @@ def _reduce_confirmation_resolved(reduction: _SessionReduction, event: SessionEv
             detail="An action-set resolution contradicts its recorded decision.",
         )
         return
-    action = reduction.actions.get(tool_call_id)
     if action is not None:
         reduction.actions[tool_call_id] = _resolved_action(
             action,
@@ -1066,7 +1140,9 @@ def _reduce_run_report(reduction: _SessionReduction, event: SessionEvent) -> Non
 
 
 def _reduce_task_plan(reduction: _SessionReduction, event: SessionEvent) -> None:
-    reduction.tasks = tuple(_task(item) for item in _sequence(event.payload.get("tasks")))
+    action_id = _string(event.payload.get("originating_action_id"))
+    if not _action_update_rejected(reduction, action_id):
+        reduction.tasks = tuple(_task(item) for item in _sequence(event.payload.get("tasks")))
 
 
 def _reduce_model_usage(reduction: _SessionReduction, event: SessionEvent) -> None:
@@ -1116,8 +1192,31 @@ def _replace_worker_usage(reduction: _SessionReduction) -> None:
 
 def _reduce_subagent(reduction: _SessionReduction, event: SessionEvent) -> None:
     subagent = _subagent(_mapping(event.payload.get("subagent")))
-    if subagent.invocation_id:
+    if subagent.invocation_id and not _action_update_rejected(
+        reduction,
+        subagent.parent_action_id or "",
+        require_approval=subagent.status != "proposed",
+    ):
         reduction.subagents[subagent.invocation_id] = subagent
+
+
+def _action_update_rejected(
+    reduction: _SessionReduction, action_id: str, *, require_approval: bool = True
+) -> bool:
+    if not action_id:
+        return False
+    return any(
+        action_id in {action.action_id, action.tool_call_id}
+        and (
+            action.tool_call_id in reduction.integrity_failed_action_ids
+            or (
+                require_approval
+                and action.group_id is not None
+                and not reduction.session.review_authorizes(action.group_id, action.tool_call_id)
+            )
+        )
+        for action in reduction.actions.values()
+    )
 
 
 def _reduce_worker_attempt(reduction: _SessionReduction, event: SessionEvent) -> None:
@@ -1150,23 +1249,63 @@ def _reduce_worker_attempt(reduction: _SessionReduction, event: SessionEvent) ->
 
 
 def _reduce_error_recorded(reduction: _SessionReduction, event: SessionEvent) -> None:
-    if event.payload.get("automatic_review") == "not-applied":
-        _reduce_automatic_review_not_applied(reduction, event)
+    if (
+        event.payload.get("automatic_review") == "not-applied"
+        and reduction.session.review_refusal_event_id == event.event_id
+    ):
+        _restore_review_group(reduction, event)
+        _append_message(
+            reduction.conversation,
+            event,
+            role="trace",
+            label="Approval",
+            content="Automatic review was not applied",
+            detail="The action set waits for your decision.",
+        )
         return
+    if reduction.session.review_refusal_event_id == event.event_id:
+        _restore_review_group(reduction, event)
     error_code = _string(event.payload.get("code"))
     error_message = _error_detail(
         reason=_string(event.payload.get("reason")),
         code=error_code,
+    )
+    if error_code == BackendErrorCode.AGENT_OUTCOME_UNKNOWN and (
+        event.payload.get("worker_history_integrity") is True
+        or isinstance(event.payload.get("tool_call_id"), str)
+    ):
+        reduction.integrity_message = reduction.integrity_message or error_message
+        if tool_call_id := _string(event.payload.get("tool_call_id")):
+            reduction.integrity_failed_action_ids.add(tool_call_id)
+    # A worker call that no review could open for yet; it answers no command.
+    pending_call = "pending_call" in event.payload
+    refusal = event.payload.get("approval_preflight_refused") is True
+    stale_refusal = (
+        refusal
+        and reduction.session.review_refusal_event_id != event.event_id
+        and not backend_error_is_fatal(error_code)
     )
     _append_message(
         reduction.conversation,
         event,
         role="trace",
         label="System",
-        content="The task could not be completed",
+        content=(
+            "A research service call cannot be reviewed yet"
+            if pending_call
+            else "The task could not be completed"
+        ),
         detail=error_message,
     )
-    if reduction.command_outcome is not None:
+    if (
+        reduction.command_outcome is not None
+        and not pending_call
+        and (
+            not refusal
+            or event.payload.get("command_id") == reduction.command_outcome.command_id
+            or backend_error_is_fatal(error_code)
+        )
+    ):
         reduction.command_outcome = reduction.command_outcome.model_copy(
             update={
                 "status": "rejected",
@@ -1174,12 +1313,11 @@ def _reduce_error_recorded(reduction: _SessionReduction, event: SessionEvent) ->
                 "message": error_message,
             }
         )
-    if event.payload.get("affects_lifecycle") is not False:
+    if event.payload.get("affects_lifecycle") is not False and not stale_refusal:
         reduction.lifecycle_sequence = event.sequence
 
 
-def _reduce_automatic_review_not_applied(reduction: _SessionReduction, event: SessionEvent) -> None:
-    # A withdrawn gateway decision returns its action set to the researcher.
+def _restore_review_group(reduction: _SessionReduction, event: SessionEvent) -> None:
     group_id = _string(event.payload.get("group_id"))
     reduction.reported_resolutions.discard(group_id)
     for tool_call_id in reduction.session.review_groups.get(group_id, ()):
@@ -1192,14 +1330,6 @@ def _reduce_automatic_review_not_applied(reduction: _SessionReduction, event: Se
                     "updated_sequence": event.sequence,
                 }
             )
-    _append_message(
-        reduction.conversation,
-        event,
-        role="trace",
-        label="Approval",
-        content="Automatic review was not applied",
-        detail="The action set waits for your decision.",
-    )
 
 
 _EVENT_REDUCERS: dict[str, Callable[[_SessionReduction, SessionEvent], None]] = {
@@ -1456,6 +1586,7 @@ def _platform_operation(
     platform = review.proposal
     return ProjectionPlatformOperation(
         kind=review.kind,
+        operation_id=record.proposal.operation_id,
         proposal=(
             None
             if platform is None
@@ -1641,22 +1772,27 @@ def _fail_integrity(
                     "updated_sequence": event.sequence,
                 }
             )
+    code = BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+    message = _error_detail(reason=f"{detail} {backend_error_message(code)}.", code=code.value)
     _append_message(
         reduction.conversation,
         event,
         role="trace",
         label="System",
         content="Session history failed an integrity check",
-        detail=detail,
+        detail=message,
     )
     reduction.lifecycle_sequence = event.sequence
     reduction.integrity_failed = True
+    reduction.integrity_message = reduction.integrity_message or message
 
 
 def _pending_approval(
     actions: dict[str, ProjectionActionRecord],
     session: SessionActivityReducer,
     activity: SessionActivity,
+    *,
+    can_review: bool,
 ) -> ProjectionApprovalGroup | None:
     def group(group_id: str) -> tuple[ProjectionActionRecord, ...]:
         return tuple(
@@ -1671,6 +1807,8 @@ def _pending_approval(
         return ProjectionApprovalGroup(
             group_id=group_id, actions=group(group_id), decision="approved"
         )
+    if not can_review:
+        return None
     for group_id in reversed(activity.open_reviews):
         if group_actions := group(group_id):
             return ProjectionApprovalGroup(group_id=group_id, actions=group_actions)
@@ -2003,7 +2141,16 @@ def _researcher_notice(
     command_outcome: ProjectionCommandOutcome | None,
     *,
     replacement_blocker: str | None,
+    integrity_message: str | None = None,
 ) -> ProjectionResearcherNotice | None:
+    if integrity_message is not None:
+        return ProjectionResearcherNotice(
+            notice_id="session-history-integrity",
+            code="request-not-applied",
+            label="Session History Failed an Integrity Check",
+            detail=integrity_message,
+            tone="attention",
+        )
     if replacement_blocker is not None:
         return ProjectionResearcherNotice(
             notice_id="worker-replacement-unavailable",

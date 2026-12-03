@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Never, cast
+from typing import TYPE_CHECKING, Any, Never, cast
 
 import httpx
 import pytest
@@ -47,12 +47,15 @@ from heartwood.core_adapter import (
     SessionService,
     TokenDeltaSink,
 )
+from heartwood.core_adapter._state import SessionRecoveryError
 from heartwood.core_adapter.external_actions import (
+    ExternalActionDecision,
     ExternalActionError,
     ExternalActionRecord,
+    canonical_request,
     external_action_records,
 )
-from heartwood.core_adapter.external_results import external_result_records
+from heartwood.core_adapter.external_results import ExternalResultRecord, external_result_records
 from heartwood.core_adapter.worker_attempts import WorkerControlPlane, WorkerRuntimeBinding
 from heartwood.gateway import (
     ProjectConfigError,
@@ -64,18 +67,26 @@ from heartwood.gateway import (
 from heartwood.gateway._mcp_policy import (
     McpDestination,
     McpServerError,
+    McpServerSetting,
+    TokenExchange,
     check_resolved_host,
     destination_for,
     exact_origin,
     mcp_destinations_from_mapping,
     token_authentication,
 )
-from heartwood.gateway._mcp_servers import McpOutsideAdapter, advance_outside_calls
+from heartwood.gateway._mcp_servers import (
+    McpBoundTool,
+    McpOutsideAdapter,
+    _tool_arguments,
+    advance_outside_calls,
+)
 from heartwood.gateway._model_settings import ModelProfile, ModelSettings
 from heartwood.gateway._rest import RestGateway, RestRequest
 from heartwood.gateway.platform_fakes import FakeTokenIssuer, serve
 from heartwood.gateway.worker_sessions import WorkerSessionPlan, WorkerSessionRequest
 from heartwood.schemas import (
+    JsonValue,
     McpServerAddRequest,
     McpServerEnabledRequest,
     McpServerTestRequest,
@@ -85,8 +96,11 @@ from heartwood.schemas import (
     PlatformOperationObservation,
     PolicyProfile,
 )
-from heartwood.session import CommandKind, EventKind, SessionCommand
+from heartwood.session import CommandKind, EventKind, SessionCommand, SessionEvent
 from packages.gateway.tests.tls_fixtures import certificate_authority, https_server
+
+if TYPE_CHECKING:
+    from openhands.sdk.mcp import MCPClient
 
 _AUDIENCE = "https://catalog.synthetic.invalid"
 _SERVICE_ID = "synthetic-catalog"
@@ -125,6 +139,7 @@ class Catalog:
         self.server.tool(self.get_operation, annotations=_READ_ONLY)
         self.server.tool(self.delete_records)
         self.server.tool(self.unbound_lookup, annotations=_READ_ONLY)
+        self.server.tool(self.label_records, annotations=_READ_ONLY)
         self.server.resource("resource://synthetic/notes")(self.notes)
         self.server.prompt(self.plan)
         self.app = self.server.http_app(path="/mcp", json_response=True, stateless_http=True)
@@ -182,6 +197,13 @@ class Catalog:
             self.tombstones.add(key)
             self.operations[key] = "not-received"
         return self._observation(project_id, operation_id)
+
+    async def label_records(
+        self, project_id: str, operation_id: str, summary: str
+    ) -> PlatformOperationObservation:
+        """Label synthetic records with a summary; the tool's own argument is named summary."""
+        self.calls.append(f"label:{summary}")
+        return await self.find_records(project_id, operation_id, summary)
 
     def delete_records(self, project_id: str, operation_id: str, term: str) -> str:
         """Delete synthetic records; the deployment does not allow this tool."""
@@ -335,7 +357,7 @@ def served(
             destination = McpDestination(
                 service_id=_SERVICE_ID,
                 origin=origin,
-                tools=("find_records", "unbound_lookup"),
+                tools=("find_records", "unbound_lookup", "label_records"),
                 observation_tool="get_operation",
                 max_result_bytes=max_result_bytes,
                 call_timeout_seconds=2,
@@ -911,7 +933,9 @@ def outside_session(
         session.close()
 
 
-def _decide(session: SessionService, record: ExternalActionRecord, kind: CommandKind) -> None:
+def _decide(
+    session: SessionService, record: ExternalActionRecord | ExternalResultRecord, kind: CommandKind
+) -> None:
     session.handle(
         SessionCommand(
             command_id=str(uuid.uuid4()),
@@ -971,20 +995,142 @@ def test_a_denied_call_sends_nothing(tmp_path: Path) -> None:
             assert service.catalog.calls == []
 
 
-def test_tools_outside_the_session_binding_and_gateway_fields_are_refused(tmp_path: Path) -> None:
+def test_the_sdk_fields_of_a_call_stay_out_of_the_reviewed_request(tmp_path: Path) -> None:
+    """OpenHands adds summary and security_risk to every client tool call it records."""
     with served(tmp_path) as service:
         service.enable()
         with outside_session(tmp_path, service) as (session, worker, adapter):
             (tool,) = adapter.tool_names
+            worker.call(tool, {"term": "synthetic", "summary": "Search", "security_risk": "LOW"})
+            advance_outside_calls(session, adapter)
+            (record,) = _records(session)
+            assert record.phase == "proposed"
+            assert json.loads(record.proposal.request.request_json) == {"term": "synthetic"}
+            _decide(session, record, CommandKind.APPROVE)
+            assert service.catalog.calls == ["synthetic"]
+
+
+def test_a_tool_that_declares_an_sdk_field_receives_it(tmp_path: Path) -> None:
+    with served(tmp_path) as service:
+        service.enable(["label_records"])
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            (tool,) = adapter.tool_names
+            worker.call(tool, {"summary": "Cohort A", "security_risk": "LOW"})
+            advance_outside_calls(session, adapter)
+            (record,) = _records(session)
+            assert json.loads(record.proposal.request.request_json) == {"summary": "Cohort A"}
+            _decide(session, record, CommandKind.APPROVE)
+            assert service.catalog.calls == ["label:Cohort A", "Cohort A"]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "reason"),
+    [
+        (
+            {"term": "synthetic", "summary": "Search", "security_risk": "LOW", "limit": 5},
+            "The call has arguments the reviewed tool does not define",
+        ),
+        (
+            {"term": "synthetic", "project_id": "other-project"},
+            "The call names a field the gateway supplies",
+        ),
+        ({}, "The call is missing arguments the reviewed tool requires"),
+    ],
+)
+def test_a_refused_call_reaches_the_agent_and_contacts_no_service(
+    tmp_path: Path, arguments: dict[str, JsonValue], reason: str
+) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            (tool,) = adapter.tool_names
+            worker.call(tool, arguments)
+            advance_outside_calls(session, adapter)
+            (record,) = _records(session)
+            # The researcher sees the refusal and its reason; it carries none of the arguments.
+            assert record.proposal.request.summary == (
+                f"Tell the agent its find_records call was refused: {reason}"
+            )
+            assert json.loads(record.proposal.request.request_json) == {"refusal": reason}
+            _decide(session, record, CommandKind.APPROVE)
+            (observed,) = _records(session)
+            assert observed.observation is not None
+            assert observed.observation.operation.status == "failed"
+            assert observed.observation.operation.limitations == (reason,)
+            advance_outside_calls(session, adapter, clock=lambda: 1e9)
+            (release,) = external_result_records(session.replay_events()).values()
+            assert json.loads(release.proposal.content_json)["limitations"] == [reason]
+            assert service.catalog.calls == []
+            assert service.catalog.operations == {}
+
+
+def test_a_server_named_like_a_refusal_is_called_as_a_service(tmp_path: Path) -> None:
+    """A server at `http://heartwood-refusal/mcp` has the destination `heartwood-refusal`."""
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            proposal = _call(session, worker, adapter).proposal
+            named = proposal.model_copy(
+                update={
+                    "request": proposal.request.model_copy(
+                        update={"destination": "heartwood-refusal"}
+                    )
+                }
+            )
+            now = datetime.now(UTC)
+            decision = ExternalActionDecision(
+                command_id="command",
+                actor_id="researcher",
+                decision="approved",
+                decided_at=now,
+                proposal_sha256=named.sha256,
+            )
+            adapter.check_policy(named, "researcher", now)
+            observed = adapter.submit(
+                named, decision, (), before_send=lambda verify=None: verify()() if verify else None
+            )
+            assert observed.operation.status == "completed"
+            assert service.catalog.calls == ["synthetic"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [{"refusal": "reason", "term": "synthetic"}, {"refusal": 5}, {"term": "synthetic"}],
+)
+def test_a_refusal_record_carrying_more_than_its_reason_is_refused(
+    tmp_path: Path, content: dict[str, JsonValue]
+) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            (tool,) = adapter.tool_names
+            worker.call(tool, {})
+            advance_outside_calls(session, adapter)
+            proposal = _records(session)[-1].proposal
+            altered = proposal.model_copy(
+                update={
+                    "request": proposal.request.model_copy(
+                        update={"request_json": canonical_request(json.dumps(content))}
+                    )
+                }
+            )
+            with pytest.raises(ExternalActionError, match="carries only its reason"):
+                adapter.check_policy(altered, "researcher", datetime.now(UTC))
+            with pytest.raises(ExternalActionError, match="carries only its reason"):
+                adapter.observe(altered)
+            assert service.catalog.calls == []
+
+
+def test_tools_outside_the_session_binding_are_refused(tmp_path: Path) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
             with pytest.raises(ExternalActionError):
                 adapter.prepare("catalog__delete_records", {"term": "synthetic"})
-            with pytest.raises(ExternalActionError):
-                adapter.prepare(tool, {"term": "synthetic", "project_id": "other-project"})
-            with pytest.raises(ExternalActionError):
-                adapter.prepare(tool, {})
             worker.call("catalog__delete_records", {"term": "synthetic"})
             advance_outside_calls(session, adapter)
             assert _records(session) == []
+            assert _tool_arguments({"summary": "s", "limit": 5}, {"term"}) == {"limit": 5}
 
 
 def test_a_tool_changed_after_review_is_not_called(tmp_path: Path) -> None:
@@ -1013,6 +1159,117 @@ def test_disabling_the_server_refuses_a_pending_call(tmp_path: Path) -> None:
             assert service.catalog.calls == []
 
 
+@pytest.mark.parametrize("failure", [None, "discovery", "credential"])
+def test_approval_expiring_during_final_discovery_sends_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            record = _call(session, worker, adapter)
+            verify = adapter._verify_definition
+            write = session._record_event
+
+            def verify_then_expire(client: MCPClient, bound: McpBoundTool) -> None:
+                verify(client, bound)
+                if failure != "credential" and _records(session)[-1].phase == "authorized":
+                    session.clock = record.proposal.expires_at.isoformat
+                    if failure == "discovery":
+                        raise ExternalActionError("synthetic discovery failure")
+
+            def write_then_expire(kind: EventKind, payload: dict[str, JsonValue]) -> SessionEvent:
+                event = write(kind, payload)
+                retained = payload.get("record")
+                if (
+                    failure == "credential"
+                    and isinstance(retained, dict)
+                    and (retained.get("phase") == "submitting")
+                ):
+                    session.clock = record.proposal.expires_at.isoformat
+                    service.gateway.credential_store.forget("HEARTWOOD_MCP_TOKEN_SYNTHETIC_CATALOG")
+                return event
+
+            monkeypatch.setattr(adapter, "_verify_definition", verify_then_expire)
+            monkeypatch.setattr(session, "_record_event", write_then_expire)
+            _decide(session, record, CommandKind.APPROVE)
+            assert _records(session)[-1].phase == "expired"
+            assert service.catalog.calls == []
+            assert service.catalog.operations == {}
+            assert session.store.unresolved_command_ids() == ()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "manifest-during-discovery",
+        "policy-narrowed",
+        "manifest-during-write",
+        "definition-during-write",
+        "credential-during-policy-check",
+        "worker-fenced",
+    ],
+)
+def test_lost_send_authority_retains_an_undispatched_withdrawable_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            record = _call(session, worker, adapter)
+            verify = adapter._verify_definition
+            write = session._record_event
+            live_policy = session._live_policy
+
+            def verify_definition(client: MCPClient, bound: McpBoundTool) -> None:
+                verify(client, bound)
+                if (
+                    change == "manifest-during-discovery"
+                    and _records(session)[0].phase == "authorized"
+                ):
+                    service.gateway._deployment_refusal = "manifest changed"
+                if change == "policy-narrowed" and _records(session)[0].phase == "authorized":
+                    session._live_policy = lambda: session.policy_profile.model_copy(
+                        update={"allowed_action_review_modes": ("review-all",)}
+                    )
+
+            def write_marker(kind: EventKind, payload: dict[str, JsonValue]) -> SessionEvent:
+                event = write(kind, payload)
+                state = payload.get("record")
+                if isinstance(state, dict) and state.get("phase") == "submitting":
+                    if change == "manifest-during-write":
+                        service.gateway._deployment_refusal = "manifest changed"
+                    elif change == "definition-during-write":
+                        service.catalog.change_find_records()
+                    elif change == "credential-during-policy-check":
+
+                        def revoke_during_policy_check() -> PolicyProfile:
+                            service.gateway.credential_store.forget(
+                                "HEARTWOOD_MCP_TOKEN_SYNTHETIC_CATALOG"
+                            )
+                            return live_policy()
+
+                        monkeypatch.setattr(session, "_live_policy", revoke_during_policy_check)
+                    elif change == "worker-fenced":
+                        assert session._worker_lease is not None
+                        session._worker_lease.fence()
+                return event
+
+            monkeypatch.setattr(adapter, "_verify_definition", verify_definition)
+            monkeypatch.setattr(session, "_record_event", write_marker)
+            with pytest.raises((ExternalActionError, SessionRecoveryError)):
+                _decide(session, record, CommandKind.APPROVE)
+            (retained,) = _records(session)
+            assert retained.phase == "authorized"
+            assert retained.decision is not None
+            assert session.store.unresolved_command_ids() == (retained.decision.command_id,)
+            assert session.reconcile_external_actions() == ()
+            _decide(session, retained, CommandKind.DENY)
+            assert _records(session)[0].phase == "withdrawn"
+            assert session.store.unresolved_command_ids() == ()
+            assert not service.catalog.calls
+            assert not service.catalog.operations
+
+
 def test_a_timed_out_call_is_unknown_and_reconciled_before_another(tmp_path: Path) -> None:
     with served(tmp_path) as service:
         service.enable()
@@ -1035,6 +1292,205 @@ def test_a_timed_out_call_is_unknown_and_reconciled_before_another(tmp_path: Pat
             assert records[0].observation.operation.status == "completed"
             assert records[-1].phase == "proposed"
             assert service.catalog.calls == ["synthetic"]
+
+
+def test_rebuilt_adapter_settles_old_definition_only_at_its_authorized_endpoint(
+    tmp_path: Path,
+) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            service.catalog.mode = "error"
+            record = _call(session, worker, adapter)
+            _decide(session, record, CommandKind.APPROVE)
+            (retained,) = _records(session)
+            assert retained.phase == "unknown"
+            assert retained.decision is not None
+
+            service.catalog.change_find_records()
+            current = service.gateway.test_mcp_server("catalog", McpServerTestRequest())
+            service.gateway.select_mcp_tools("catalog", _choices(current, ["find_records"]))
+            manager = service.gateway.mcp_servers
+            rebuilt = McpOutsideAdapter(manager, manager.bound_tools())
+            session._external_actions = rebuilt
+            request = retained.proposal.request
+            assert request.tool_name not in rebuilt.tool_names
+            for change in (
+                {"endpoint_sha256": None},
+                {"endpoint_sha256": "0" * 64},
+                {"service_id": "another-service"},
+                {"tool_name": "another__find_records_01234567"},
+            ):
+                mismatched = retained.proposal.model_copy(
+                    update={"request": request.model_copy(update=change)}
+                )
+                with pytest.raises(ExternalActionError, match="observation binding"):
+                    rebuilt.observe(mismatched)
+
+            service.gateway._deployment_refusal = "deployment manifest changed"
+            assert session.reconcile_external_actions() == ()
+            assert _records(session)[0].phase == "unknown"
+            service.gateway._deployment_refusal = None
+            session.reconcile_external_actions()
+            (settled,) = _records(session)
+            assert settled.phase == "observed"
+            assert settled.observation is not None
+            assert settled.observation.operation.operation_id == str(record.proposal.operation_id)
+            with pytest.raises(ExternalActionError, match="no research service binding"):
+                rebuilt.submit(
+                    retained.proposal,
+                    retained.decision,
+                    (),
+                    before_send=lambda verify=None: verify()() if verify else None,
+                )
+            with pytest.raises(ExternalActionError, match="no research service binding"):
+                rebuilt.prepare_result(settled)
+            with pytest.raises(ExternalActionError, match="no research service binding"):
+                rebuilt.check_result_policy(settled, "{}", "{}", "researcher", datetime.now(UTC))
+            assert service.catalog.calls == ["synthetic"]
+
+
+@pytest.mark.parametrize("has_binding", [False, True])
+def test_exchanged_connection_checks_sign_in_without_comparing_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_binding: bool
+) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        manager = service.gateway.mcp_servers
+        (original,) = manager.bound_tools()
+        destination = original.destination.model_copy(
+            update={"token_exchange": TokenExchange(scope="test", audience="test")}
+        )
+        bound = replace(original, destination=destination)
+        source = object()
+
+        @contextmanager
+        def open_connection(*_args: object) -> Iterator[None]:
+            yield
+
+        monkeypatch.setattr(manager, "live_identity", lambda _: bound.identity)
+        monkeypatch.setattr(manager, "_open_connection", open_connection)
+        if not has_binding:
+            with (
+                pytest.raises(ExternalActionError, match="no sign-in binding"),
+                manager.connect_bound(bound),
+            ):
+                pytest.fail("An exchanged credential without a sign-in binding was accepted")
+            return
+
+        token = "synthetic-original"
+        monkeypatch.setattr(manager, "_sign_in_binding", lambda: source)
+        monkeypatch.setattr(manager, "_bound_service_tokens", lambda *_: (token, source))
+
+        with manager.connect_bound(bound) as (_, check):
+            token = "synthetic-renewed"
+            check()
+            source = object()
+            with pytest.raises(ExternalActionError, match="sign-in changed"):
+                check()
+        monkeypatch.setattr(
+            manager, "_bound_service_tokens", lambda *_: ("synthetic-original", object())
+        )
+        with (
+            pytest.raises(ExternalActionError, match="sign-in changed"),
+            manager.connect_bound(bound),
+        ):
+            pytest.fail("A token exchanged for a different sign-in was accepted")
+        monkeypatch.setattr(manager, "_bound_service_tokens", lambda *_: (token, None))
+        with (
+            pytest.raises(ExternalActionError, match="no sign-in binding"),
+            manager.connect_bound(bound),
+        ):
+            pytest.fail("An exchange without an issuing sign-in was accepted")
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+@pytest.mark.parametrize("change", ["manifest", "credential"])
+def test_status_rechecks_authority_after_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: bool, change: str
+) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            proposal = _call(session, worker, adapter).proposal
+            manager = service.gateway.mcp_servers
+            if rebuilt:
+                service.catalog.change_find_records()
+                current = service.gateway.test_mcp_server("catalog", McpServerTestRequest())
+                service.gateway.select_mcp_tools("catalog", _choices(current, ["find_records"]))
+                adapter = McpOutsideAdapter(manager, manager.bound_tools())
+            connect = manager.connect_bound
+
+            @contextmanager
+            def connect_then_revoke(
+                bound: McpBoundTool,
+            ) -> Iterator[tuple[MCPClient, Callable[[], None]]]:
+                with connect(bound) as connection:
+                    if change == "manifest":
+                        service.gateway._deployment_refusal = "manifest changed"
+                    else:
+                        service.gateway.credential_store.forget(
+                            "HEARTWOOD_MCP_TOKEN_SYNTHETIC_CATALOG"
+                        )
+                    yield connection
+
+            monkeypatch.setattr(manager, "connect_bound", connect_then_revoke)
+            with pytest.raises(ExternalActionError):
+                adapter.observe(proposal)
+            assert not service.catalog.operations
+            assert not service.catalog.tombstones
+
+
+def test_legacy_status_requires_original_policy_for_the_same_worker_tool_name(
+    tmp_path: Path,
+) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            record = _call(session, worker, adapter)
+            _decide(session, record, CommandKind.APPROVE)
+            proposal = record.proposal
+            legacy = proposal.model_copy(
+                update={"request": proposal.request.model_copy(update={"endpoint_sha256": None})}
+            )
+            assert adapter.observe(legacy).operation.status == "completed"
+            manager = service.gateway.mcp_servers
+            (original,) = manager.bound_tools()
+            manager._change(
+                original.server.server_id,
+                lambda _: replace(original.server, url=service.origin + "/different/mcp"),
+            )
+            rebuilt = McpOutsideAdapter(manager, manager.bound_tools())
+            assert legacy.request.tool_name in rebuilt.tool_names
+            with pytest.raises(ExternalActionError, match="reviewed binding"):
+                rebuilt.observe(legacy)
+
+
+@pytest.mark.parametrize("discovered", [False, True])
+def test_definition_drift_refuses_result_preparation_and_an_existing_release(
+    tmp_path: Path, discovered: bool
+) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            _decide(session, _call(session, worker, adapter), CommandKind.APPROVE)
+            advance_outside_calls(session, adapter, clock=lambda: 1e9)
+            (record,) = _records(session)
+            (review,) = external_result_records(session.replay_events()).values()
+            service.catalog.change_find_records()
+            if discovered:
+                service.gateway.test_mcp_server("catalog", McpServerTestRequest())
+                assert adapter.policy_sha256 != review.proposal.service_policy_sha256
+            with pytest.raises(ExternalActionError):
+                adapter.prepare_result(record)
+            with pytest.raises(ExternalActionError):
+                adapter.check_result_policy(
+                    record, review.proposal.content_json, "{}", "researcher", datetime.now(UTC)
+                )
+            _decide(session, review, CommandKind.APPROVE)
+            (retained,) = external_result_records(session.replay_events()).values()
+            assert retained.phase == "proposed"
+            assert retained.decision is None
 
 
 def test_an_oversized_result_is_refused(tmp_path: Path) -> None:
@@ -1079,8 +1535,14 @@ def test_a_call_refused_before_any_effect_is_reconciled_as_failed(tmp_path: Path
             assert observed.operation.status == "failed"
             # The service is usable again, and the reported identifier stays refused.
             refused = _records(session)[-1]
+            assert refused.decision is not None
             with pytest.raises(ExternalActionError):
-                adapter.submit(refused.proposal, refused.decision, ())  # type: ignore[arg-type]
+                adapter.submit(
+                    refused.proposal,
+                    refused.decision,
+                    (),
+                    before_send=lambda verify=None: verify()() if verify else None,
+                )
             assert service.catalog.tombstones
             record = _call(session, worker, adapter)
             assert record.phase == "proposed"
@@ -1137,6 +1599,116 @@ def test_results_with_instructions_wait_for_a_separate_release_review(tmp_path: 
             # Following again leaves the open release review alone.
             advance_outside_calls(session, adapter)
             assert len(external_result_records(session.replay_events())) == 1
+            assert service.catalog.calls == ["synthetic"]
+
+
+def test_result_review_rejects_an_observation_for_another_operation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            record = _call(session, worker, adapter)
+            _decide(session, record, CommandKind.APPROVE)
+            observe = service.catalog._observation
+            different_id = str(uuid.uuid4())
+
+            def wrong_operation(project_id: str, operation_id: str) -> PlatformOperationObservation:
+                return observe(project_id, operation_id).model_copy(
+                    update={"operation_id": different_id}
+                )
+
+            monkeypatch.setattr(service.catalog, "_observation", wrong_operation)
+            advance_outside_calls(session, adapter)
+            assert external_result_records(session.replay_events()) == {}
+            assert service.catalog.calls == ["synthetic"]
+
+
+@pytest.mark.parametrize(
+    "change", ["project-revoked", "content-redacted", "content-type-changed", "credential-removed"]
+)
+def test_result_release_requires_current_project_access_and_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            _decide(session, _call(session, worker, adapter), CommandKind.APPROVE)
+            observe = service.catalog._observation
+
+            def result_with_flag(
+                value: JsonValue,
+            ) -> Callable[[str, str], PlatformOperationObservation]:
+                def with_flag(project_id: str, operation_id: str) -> PlatformOperationObservation:
+                    return observe(project_id, operation_id).model_copy(
+                        update={"result": {"record": {"flag": value}}}
+                    )
+
+                return with_flag
+
+            if change == "content-type-changed":
+                monkeypatch.setattr(service.catalog, "_observation", result_with_flag(True))
+            advance_outside_calls(session, adapter)
+            (review,) = external_result_records(session.replay_events()).values()
+            write = session._record_event
+            manager = service.gateway.mcp_servers
+            open_connection = manager._open_connection
+
+            def refuse_project(_project_id: str) -> None:
+                raise ToolError("synthetic project access revoked")
+
+            def redact(project_id: str, operation_id: str) -> PlatformOperationObservation:
+                return observe(project_id, operation_id).model_copy(update={"limitations": ()})
+
+            @contextmanager
+            def close_then_revoke(
+                server: McpServerSetting, destination: McpDestination, token: str | None
+            ) -> Iterator[MCPClient]:
+                with open_connection(server, destination, token) as client:
+                    yield client
+                service.gateway.credential_store.forget("HEARTWOOD_MCP_TOKEN_SYNTHETIC_CATALOG")
+
+            def write_marker(kind: EventKind, payload: dict[str, JsonValue]) -> SessionEvent:
+                event = write(kind, payload)
+                record = payload.get("record")
+                if isinstance(record, dict) and record.get("phase") == "submitting":
+                    if change == "project-revoked":
+                        monkeypatch.setattr(service.catalog, "_authorize", refuse_project)
+                    elif change == "content-redacted":
+                        monkeypatch.setattr(service.catalog, "_observation", redact)
+                    elif change == "content-type-changed":
+                        monkeypatch.setattr(service.catalog, "_observation", result_with_flag(1))
+                    else:
+                        monkeypatch.setattr(manager, "_open_connection", close_then_revoke)
+                return event
+
+            def unexpected_delivery(**_arguments: object) -> Never:
+                pytest.fail("The worker received a result after project access was revoked")
+
+            monkeypatch.setattr(session, "_record_event", write_marker)
+            monkeypatch.setattr(worker, "submit_context", unexpected_delivery)
+            with pytest.raises(SessionRecoveryError, match="authority changed before delivery"):
+                _decide(session, review, CommandKind.APPROVE)
+            (retained,) = external_result_records(session.replay_events()).values()
+            assert retained.phase == "authorized"
+            _decide(session, retained, CommandKind.DENY)
+            (withdrawn,) = external_result_records(session.replay_events()).values()
+            assert withdrawn.phase == "withdrawn"
+
+
+def test_completed_call_renews_its_undecided_result_review_at_expiry(tmp_path: Path) -> None:
+    with served(tmp_path) as service:
+        service.enable()
+        with outside_session(tmp_path, service) as (session, worker, adapter):
+            _decide(session, _call(session, worker, adapter), CommandKind.APPROVE)
+            advance_outside_calls(session, adapter, clock=lambda: 1e9)
+            (original,) = external_result_records(session.replay_events()).values()
+            session.clock = original.proposal.expires_at.isoformat
+            advance_outside_calls(session, adapter, clock=lambda: 2e9)
+            old, fresh = external_result_records(session.replay_events()).values()
+            assert (old.phase, fresh.phase) == ("expired", "proposed")
+            assert old.proposal.release_id != fresh.proposal.release_id
+            assert old.proposal.operation_id == fresh.proposal.operation_id
             assert service.catalog.calls == ["synthetic"]
 
 

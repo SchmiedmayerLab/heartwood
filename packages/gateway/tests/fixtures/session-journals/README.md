@@ -21,5 +21,5 @@ The 0.5.0 service reduction had no `open_reviews` or `retained_approvals`; the t
 | `review-rejected-during-pause` | Projection `idle`, not paused, only `chat`; the service still paused | Paused with `chat`, `resume`: a rejection does not continue the agent, so the earlier pause stays in effect |
 | `refused-chat-during-pause` | Projection paused; the service no longer paused | The service stays paused too: a refused command does not continue the agent, so automatic review stays held and replacement blocked |
 | `policy-change-before-refused-turn` | Projection `error` with only `chat`; the service no longer paused | Paused with `chat`, `resume` in the projection and the service: a policy change recorded before a refused turn does not continue the agent |
-| `unrecoverable-open-review` | Waiting for review with `approve`, `deny` | `error` with no command: the gateway refuses every decision once the session cannot continue |
+| `unrecoverable-open-review` | Waiting for review with `approve`, `deny` | `error` with no pending approval or commands. The journal retains the open review. |
 | `retained-outside-approval` | Running with `chat`, `pause` and no review | Waiting for review with the retained approval (`decision: "approved"`) and only `deny`, whatever the backend reports: the approval was recorded but not sent, and can only be resent or rejected |

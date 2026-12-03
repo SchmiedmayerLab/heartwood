@@ -27,8 +27,11 @@ with the fixed text.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import hmac
 import json
+import logging
 import re
 import sys
 from collections.abc import AsyncIterator
@@ -50,6 +53,8 @@ INTERRUPT = "synthetic:interrupt"
 SCRIPT = "synthetic:script"
 USAGE = {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500}
 _MAX_BODY = 4 * 1024 * 1024
+_SETTLEMENT_PROBE = re.compile(r"synthetic:settlement:(hold|release|drop-usage):([a-f0-9]{32})")
+_LOGGER = logging.getLogger(__name__)
 
 
 class Settings(BaseModel):
@@ -147,13 +152,18 @@ def _call(messages: list[Any], name: str, arguments: object) -> dict[str, Any]:
     return {"role": "assistant", "content": "", "tool_calls": [call]}
 
 
-def _interrupted(messages: list[Any]) -> bool:
-    return any(
-        isinstance(message, dict)
-        and message.get("role") == "user"
-        and INTERRUPT in json.dumps(message.get("content"))
-        for message in messages
-    )
+def _interruption(messages: list[Any]) -> str | None:
+    """Identify a deliberate truncation without including message content in the error."""
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        text = _text(message.get("content"))
+        if INTERRUPT in text:
+            marker = re.search(r"synthetic:interrupt:([a-f0-9]{32})\b", text)
+            if marker:
+                return "interrupt-" + hashlib.sha256(marker[1].encode("ascii")).hexdigest()
+            return ""
+    return None
 
 
 def answer(body: dict[str, Any]) -> dict[str, Any]:
@@ -187,6 +197,7 @@ def answer(body: dict[str, Any]) -> dict[str, Any]:
 def create_app(settings: Settings) -> Starlette:
     """Build the application of the synthetic model."""
     key = settings.api_key_file.read_text(encoding="utf-8").strip()
+    held_streams: dict[str, asyncio.Event] = {}
 
     def authorized(request: Request) -> bool:
         scheme, _, given = request.headers.get("Authorization", "").partition(" ")
@@ -221,12 +232,26 @@ def create_app(settings: Settings) -> Starlette:
             body = json.loads(raw)
         except ValueError:
             body = None
+        messages = body.get("messages") if isinstance(body, dict) else None
+        interrupted = _interruption(messages) if isinstance(messages, list) else None
+        if interrupted:
+            _LOGGER.warning("Received synthetic probe %s", interrupted)
         if not isinstance(body, dict) or body.get("model") not in settings.models:
             return JSONResponse({"error": {"message": "unknown model"}}, status_code=404)
+        settlement_probe = None
+        if isinstance(messages, list) and messages:
+            last_message = messages[-1]
+            if isinstance(last_message, dict) and last_message.get("role") == "user":
+                settlement_probe = _SETTLEMENT_PROBE.fullmatch(_text(last_message.get("content")))
+        if (
+            settlement_probe is not None
+            and settlement_probe[1] == "release"
+            and (gate := held_streams.get(settlement_probe[2])) is not None
+        ):
+            gate.set()
         message = answer(body)
         common = {"id": "synthetic", "created": 0, "model": body["model"]}
         reason = "tool_calls" if message.get("tool_calls") else "stop"
-        interrupted = _interrupted(body["messages"])
         if not body.get("stream"):
             document = json.dumps(
                 {
@@ -236,12 +261,12 @@ def create_app(settings: Settings) -> Starlette:
                     "usage": USAGE,
                 }
             )
-            if not interrupted:
+            if interrupted is None:
                 return Response(document, media_type="application/json")
 
             async def partial() -> AsyncIterator[str]:
                 yield document[: len(document) // 2]
-                raise _InterruptedAnswerError
+                raise _InterruptedAnswerError(interrupted)
 
             return StreamingResponse(partial(), media_type="application/json")
 
@@ -254,15 +279,32 @@ def create_app(settings: Settings) -> Starlette:
                 "object": "chat.completion.chunk",
                 "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
             }
-            yield f"data: {json.dumps(first)}\n\n"
-            if interrupted:
-                raise _InterruptedAnswerError
+            if settlement_probe is not None and settlement_probe[1] == "hold":
+                marker = settlement_probe[2]
+                gate = asyncio.Event()
+                if marker in held_streams:
+                    raise ValueError("a settlement probe already holds this stream")
+                held_streams[marker] = gate
+                try:
+                    _LOGGER.warning("Synthetic settlement probe is holding %s", marker)
+                    yield f"data: {json.dumps(first)}\n\n"
+                    await asyncio.wait_for(gate.wait(), timeout=60)
+                finally:
+                    held_streams.pop(marker, None)
+            else:
+                yield f"data: {json.dumps(first)}\n\n"
+            if interrupted is not None:
+                raise _InterruptedAnswerError(interrupted)
             last = {
                 **common,
                 "object": "chat.completion.chunk",
                 "choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
                 "usage": USAGE,
             }
+            if settlement_probe is not None and settlement_probe[1] == "drop-usage":
+                del last["usage"]
+                yield f"data: {json.dumps(last)}\n\n"
+                raise _InterruptedAnswerError("synthetic settlement stream lost its usage chunk")
             yield f"data: {json.dumps(last)}\n\ndata: [DONE]\n\n"
 
         return StreamingResponse(chunks(), media_type="text/event-stream")

@@ -59,9 +59,9 @@ from heartwood.gateway.worker_volumes import (
     container_runtime_sha256,
 )
 
-# The pinned sandbox gateway returns these statuses for a creation request only before it
-# asks its compute driver, Docker or Kubernetes, to create the sandbox, and it maps every
-# driver creation error to another status; any other failure may still leave one created.
+# For Heartwood's creation request, which has no service exposures, the pinned gateway
+# returns these statuses before it asks its Docker or Kubernetes driver to create the sandbox.
+# The gateway maps driver creation errors to other statuses, which may leave a sandbox created.
 # A credential store can also answer with one of them after the gateway recorded the sandbox
 # and before it asks the driver; the gateway then removes that record or marks it deleting,
 # and revocation deletes whatever the gateway still reports. The request admission that the
@@ -81,6 +81,9 @@ _CREATION_REJECTED_GATEWAY = (
         "a9319c79ffbb8d4ad93575bdc0d54df1a070d0083e18a29ba31a378c6532ed3b",
         "5cf974a3e13b892367adf3ab531780852f7a200b08bd947801de980ae7561e37",
         "70bf2811f124c5cedb29a7b1add4ed69f513995ffbe455d09167d2c7f5ffde7d",
+        "a2938af2d3f8b19ff85acd1c141eb7d709d15df0ac653a20656ef02e14e649a0",
+        "96aad5e517f7337631ab815c7316cc7313d75106e2a3a3cc904206e17200b1f6",
+        "d7c2136f2844dce059661f8be1440efcc7a17376edd7b100a8f548d2038f0537",
     ),
 )
 
@@ -281,11 +284,14 @@ def _delete_with_retry(control: NativeWorkerControl, volumes: _Volumes, sandbox_
     status = control.grpc.StatusCode
     deadline = monotonic() + _DELETION_SECONDS
     for pause in (*_DELETION_RETRY_PAUSES, None):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise WorkerAttemptError("native worker deletion requires reconciliation")
         try:
             control.client.delete(
                 volumes.worker_name,
                 workspace=control.settings.workspace,
-                timeout_seconds=max(1.0, deadline - monotonic()),
+                timeout_seconds=remaining,
             )
             return
         except control.grpc.RpcError as error:
@@ -299,8 +305,13 @@ def _delete_with_retry(control: NativeWorkerControl, volumes: _Volumes, sandbox_
             if not retried or pause is None or monotonic() + pause >= deadline:
                 raise WorkerAttemptError("native worker deletion requires reconciliation") from None
         sleep(pause)
+        if monotonic() >= deadline:
+            raise WorkerAttemptError("native worker deletion requires reconciliation")
         # The identity is read again before each retry, so a replacement found there stays.
-        if _owned_sandbox(control, volumes, sandbox_id) is None:
+        owned = _owned_sandbox(control, volumes, sandbox_id)
+        if monotonic() >= deadline:
+            raise WorkerAttemptError("native worker deletion requires reconciliation")
+        if owned is None:
             return
 
 

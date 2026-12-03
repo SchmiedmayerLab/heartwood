@@ -21,10 +21,13 @@ from heartwood.core_adapter import (
     BackendAgentMessageEvent,
     BackendConfirmationRequestEvent,
     BackendConfirmationResolutionEvent,
+    BackendErrorCode,
     BackendEvent,
+    BackendEventPublisher,
     BackendEventSink,
     BackendLifecycle,
     BackendLifecycleEvent,
+    BackendToolCallEvent,
     DeterministicAgentBackend,
     ProposedToolCall,
     SessionService,
@@ -264,6 +267,14 @@ def test_old_callbacks_cannot_reacquire_authority(
     tokens: list[str] = []
     service._token_sink = tokens.append
     lease = _activate(service)
+    unbound, _ = backend.bindings[0]
+    assert isinstance(unbound, BackendEventPublisher)
+    before = service.replay_events()
+    assert not unbound.try_publish_progress(
+        (BackendAgentMessageEvent(message="Unbound", source_event_id="unbound"),)
+    )
+    assert service.replay_events() == before
+
     event_sink, token_sink = backend.bindings[-1]
     event_sink((BackendAgentMessageEvent(message="accepted", source_event_id="before"),))
     token_sink("accepted")
@@ -280,12 +291,38 @@ def test_old_callbacks_cannot_reacquire_authority(
         service.fence_worker_attempt(attempt_id=lease.intent.attempt_id)
     count = len(service.replay_events())
     # Includes callbacks captured before the worker was bound.
-    for events, token in backend.bindings:
-        events((BackendAgentMessageEvent(message="stale", source_event_id=str(uuid4())),))
+    for publisher, token in backend.bindings:
+        assert isinstance(publisher, BackendEventPublisher)
+        stale = (BackendAgentMessageEvent(message="stale", source_event_id=str(uuid4())),)
+        publisher(stale)
+        assert not publisher.try_publish_progress(stale)
         token("stale")
     assert len(service.replay_events()) == count
     assert tokens == ["accepted"]
     assert not lease.active
+
+
+def test_worker_progress_defers_while_a_command_waits(service: SessionService) -> None:
+    backend = service.backend
+    assert isinstance(backend, RecordingBackend)
+    lease = _activate(service)
+    publisher, _ = backend.bindings[-1]
+    assert isinstance(publisher, BackendEventPublisher)
+    progress = (BackendAgentMessageEvent(message="Current", source_event_id="progress"),)
+
+    with service._command_lock, service._command_running():
+        deferred = service._worker_request(
+            lambda: publisher.try_publish_progress(progress), stale=None
+        )
+    assert deferred is False
+    assert publisher.try_publish_progress(progress)
+    assert service.replay_events()[-1].payload["worker_attempt_id"] == str(lease.intent.attempt_id)
+
+    service.fence_worker_attempt(attempt_id=lease.intent.attempt_id)
+    assert not publisher.try_publish_progress(
+        (BackendAgentMessageEvent(message="Stale", source_event_id="after-fence"),)
+    )
+    assert not any(event.payload.get("content") == "Stale" for event in service.replay_events())
 
 
 @pytest.mark.parametrize(
@@ -676,10 +713,23 @@ _REFUSED = (EventKind.ERROR_RECORDED, {"command": "chat", "reason": "prompt is r
         ),
         (
             (
+                (
+                    EventKind.CONFIRMATION_REQUESTED,
+                    {"request": {"group_id": "group-1", "tool_call_id": "call-1"}},
+                ),
+                (
+                    EventKind.CONFIRMATION_RESOLVED,
+                    {"group_id": "group-1", "tool_call_id": "call-1", "decision": "denied"},
+                ),
+            ),
+            False,
+        ),
+        (
+            (
                 (EventKind.CONFIRMATION_REQUESTED, {"request": {"tool_call_id": "call-1"}}),
                 (EventKind.CONFIRMATION_RESOLVED, {"tool_call_id": "call-1"}),
             ),
-            False,
+            True,
         ),
     ],
 )
@@ -743,6 +793,7 @@ def test_settled_review_and_run_allow_a_replacement(
     event_sink(
         (
             BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING, source_event_id="running"),
+            BackendToolCallEvent(tool_call=call, source_event_id="proposal"),
             BackendConfirmationRequestEvent(
                 tool_call=call, action_group_id="group-settled", source_event_id="request"
             ),
@@ -762,6 +813,67 @@ def test_settled_review_and_run_allow_a_replacement(
         assert _activate(restored).intent.conversation_id == lease.intent.conversation_id
     finally:
         restored.close()
+
+
+def test_a_repeated_action_identity_fences_the_worker_with_a_fatal_diagnostic(
+    service: SessionService,
+) -> None:
+    backend = service.backend
+    assert isinstance(backend, RecordingBackend)
+    lease = _activate(service)
+    event_sink, _token_sink = backend.bindings[-1]
+    first = ProposedToolCall(
+        tool_call_id="synthetic-0", tool_name="terminal", risk="medium", summary="First"
+    )
+    event_sink((BackendToolCallEvent(tool_call=first, source_event_id="first"),))
+    repeated = ProposedToolCall(
+        tool_call_id="synthetic-0",
+        tool_name="catalog__list_datasets",
+        risk="low",
+        summary="Repeated",
+    )
+    event_sink(
+        (
+            BackendToolCallEvent(tool_call=repeated, source_event_id="repeated"),
+            BackendConfirmationRequestEvent(
+                tool_call=repeated, action_group_id="group-repeated", source_event_id="request"
+            ),
+            BackendToolCallEvent(
+                tool_call=ProposedToolCall(
+                    tool_call_id="unrelated",
+                    tool_name="terminal",
+                    risk="medium",
+                    summary="Trailing",
+                ),
+                source_event_id="trailing",
+            ),
+        )
+    )
+
+    events = service.replay_events()
+    assert [
+        event.payload["tool_name"] for event in events if event.kind == EventKind.TOOL_CALL_PROPOSED
+    ] == ["terminal"]
+    assert EventKind.CONFIRMATION_REQUESTED not in [event.kind for event in events]
+    refusal = events[-1]
+    assert refusal.kind == EventKind.ERROR_RECORDED
+    assert refusal.payload["code"] == BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value
+    assert refusal.payload["tool_call_id"] == "synthetic-0"
+    assert session_activity(events).fatal
+    assert not lease.active
+
+
+def test_trusted_history_failure_survives_the_fence(service: SessionService) -> None:
+    lease = _activate(service)
+    lease.fence(history_integrity_failed=True)
+
+    service.fence_worker_attempt(attempt_id=lease.intent.attempt_id)
+    service.fence_worker_attempt(attempt_id=lease.intent.attempt_id)
+
+    errors = [event for event in service.replay_events() if event.kind == EventKind.ERROR_RECORDED]
+    assert [event.payload["code"] for event in errors] == [BackendErrorCode.AGENT_OUTCOME_UNKNOWN]
+    assert errors[0].payload["worker_history_integrity"] is True
+    assert session_activity(service.replay_events()).fatal
 
 
 def test_fencing_notifies_the_launcher_once_without_reopening_admission(

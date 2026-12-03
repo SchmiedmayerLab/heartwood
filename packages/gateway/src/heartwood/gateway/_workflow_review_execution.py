@@ -35,7 +35,7 @@ def bind_workflow_review_execution(backend: OpenHandsSdkBackend, service: Sessio
             tuple(
                 ReviewDispatchAction(
                     event_id=event.id,
-                    tool_call_id=event.tool_call_id,
+                    tool_call_id=event.id,
                     reviewer_id=event.action.subagent_type,
                     action_fingerprint=review_digest(event.action.model_dump(mode="json")),
                 )

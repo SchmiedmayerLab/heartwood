@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Literal, Protocol, Self, cast
 from uuid import UUID
@@ -32,10 +33,30 @@ from heartwood.session import EventKind, SessionEvent
 _MAX_REQUEST_BYTES = 64 * 1024
 _MAX_INPUT_BYTES = 16 * 1024 * 1024
 _OUTSIDE_PREFIX = "outside-operation-"
+# Only identity refusals are recorded with their code; the researcher resolves them.
+_CODE = re.compile(r"HW-INGRESS-\d{3}")
+_MAX_DETAIL_CHARACTERS = 512
 
 
 class ExternalActionError(ValueError):
-    """An outside operation cannot be admitted or its outcome cannot be established."""
+    """An outside operation cannot be admitted or its outcome cannot be established.
+
+    A trusted adapter sets ``code`` to an identity refusal code (``HW-INGRESS-*``) when
+    the researcher resolves the refusal by signing in; the session then records that code
+    with ``detail``. Other codes are refused, so an adapter cannot record a code that
+    stops the session, such as an unknown agent outcome.
+    """
+
+    def __init__(self, detail: str, *, code: str | None = None) -> None:
+        """Keep the detail apart from its optional identity refusal code."""
+        if code is not None:
+            if _CODE.fullmatch(code) is None:
+                raise ValueError("outside operation diagnostic code is not an identity refusal")
+            if not detail.isprintable() or not 0 < len(detail) <= _MAX_DETAIL_CHARACTERS:
+                raise ValueError("outside operation diagnostic detail is not one bounded line")
+        self.detail = detail
+        self.code = code
+        super().__init__(detail if code is None else f"{code}: {detail}")
 
 
 class _Record(BaseModel):
@@ -147,6 +168,12 @@ class ExternalOperationReview(_Record):
         return self
 
 
+# The destination of a call the gateway refused before contacting any service. A
+# service's destination is its URL's host, which `urlsplit` always renders in lower case,
+# so no configured service can name this marker.
+REFUSAL_DESTINATION = "Heartwood-Refusal"
+
+
 class ExternalActionRequest(_Record):
     """Native operation content resolved from trusted service configuration.
 
@@ -160,6 +187,7 @@ class ExternalActionRequest(_Record):
     summary: str = Field(min_length=1, max_length=512)
     request_json: str = Field(max_length=_MAX_REQUEST_BYTES)
     inputs: tuple[ExternalInputReference, ...] = Field(default=(), max_length=16)
+    endpoint_sha256: Digest | None = Field(default=None, exclude_if=_absent)
     # The platform project context the operation runs in; its observations must carry it.
     project_context_id: Reference | None = Field(default=None, exclude_if=_absent)
     # The earlier operation a cancellation names, checked against this session's records.
@@ -378,6 +406,13 @@ def validate_external_transition(
             raise ExternalActionError(
                 "authorized operation requires its original dispatch decision"
             )
+    elif (
+        previous.phase == "submitting"
+        and current.phase in {"authorized", "expired"}
+        and current.decision == previous.decision
+    ):
+        # The send boundary established that the operation never reached the adapter transport.
+        return
     elif current.phase not in {"unknown", "observed"} or current.decision != previous.decision:
         raise ExternalActionError("outside operation cannot reuse or change its decision")
 
@@ -404,6 +439,16 @@ def validate_withdrawal(
 def reserved_external_identity(value: str | None) -> bool:
     """Prevent worker events from selecting a gateway-owned operation identity."""
     return value is not None and value.startswith(_OUTSIDE_PREFIX)
+
+
+class BeforeExternalSend(Protocol):
+    """Journal the dispatch and revalidate the open connection before handing off the call."""
+
+    def __call__(
+        self, verify_destination: Callable[[], Callable[[], None]] | None = None, /
+    ) -> None:
+        """Verify the destination after journaling and check its source just before dispatch."""
+        ...
 
 
 class ExternalActionAdapter(Protocol):
@@ -443,8 +488,10 @@ class ExternalActionAdapter(Protocol):
         proposal: ExternalActionProposal,
         decision: ExternalActionDecision,
         inputs: tuple[bytes, ...],
+        *,
+        before_send: BeforeExternalSend,
     ) -> ExternalActionObservation:
-        """Submit once with independently enforced authority through the native service."""
+        """Call before_send after preflight and immediately before the first possible effect."""
         ...
 
     def observe(self, proposal: ExternalActionProposal) -> ExternalActionObservation:
@@ -467,6 +514,6 @@ class ExternalActionAdapter(Protocol):
         model_route_json: str,
         actor_id: str,
         now: datetime,
-    ) -> None:
-        """Independently authorize exact result disclosure to the reviewed model route."""
+    ) -> Callable[[], None] | None:
+        """Authorize disclosure and optionally return a final local credential check."""
         ...

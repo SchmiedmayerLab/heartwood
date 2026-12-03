@@ -3700,6 +3700,41 @@ describe("App", () => {
     );
   });
 
+  it("shows the running standalone job's gateway operation ID in action history", async () => {
+    const client = new FakeClient();
+    const operationId = "e448aef6-5175-4fdc-85dc-b64af87fc394";
+    const action = syntheticPlatformJob({
+      operationId,
+      projectContextId: null,
+      estimate: null,
+      status: "running",
+      backendOperationRef: "task-0001",
+    });
+    client.projections.set(
+      "session-test",
+      syntheticProjection({
+        actions: [{ ...action, state: "approved", decision: "approved" }],
+        pendingApproval: null,
+      }),
+    );
+    render(<App client={client} initialSessionId="session-test" />);
+
+    const history = await screen.findByRole("region", {
+      name: "Agent actions",
+    });
+    fireEvent.click(
+      within(history).getByText(action.summary, { exact: false }),
+    );
+    expect(
+      within(history).getByText(`Operation ID: ${operationId}`),
+    ).toBeVisible();
+    expect(
+      within(history).getByText(
+        "Platform status: Running; platform reference task-0001",
+      ),
+    ).toBeVisible();
+  });
+
   it("shows a platform job's limits, estimate and admission notice before approval", async () => {
     const client = new OutsidePendingClient(syntheticPlatformJob());
     render(<App client={client} initialSessionId="session-test" />);

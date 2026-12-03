@@ -88,7 +88,7 @@ docker run --rm -it \
 
 Choose **Run with Heartwood** and a vLLM-compatible model.
 Heartwood inspects the GPU model, memory and driver, selects a conservative context size, and starts the CUDA 12.9 vLLM runtime once the model is ready.
-No GPU model configuration is qualified for a generic workstation; the [GPU compatibility matrix](../reference/gpu-compatibility.md) lists the qualified Terra and Carina configurations.
+The [GPU compatibility matrix](../reference/gpu-compatibility.md) records historical GPU runs on Carina and Terra.
 
 ## Image Tags
 

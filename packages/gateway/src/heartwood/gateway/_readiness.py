@@ -653,14 +653,13 @@ def persist_deployment_profile(
         )
         # Selecting a model source never lifts an existing data-destination restriction.
         restriction = current.policy.allowed_data_destinations or policy.allowed_data_destinations
-        return ProjectConfig(
+        return replace(
+            current,
             platform_id=adapter.adapter_id,
             model_source=model_source,
-            action_settings=current.action_settings,
             model_settings=model_settings,
             additional_connections=additional_connections,
             policy=policy.model_copy(update={"allowed_data_destinations": restriction}),
-            local_model=current.local_model,
         )
 
     store.update(apply)

@@ -1,0 +1,1489 @@
+diff --git a/crates/openshell-cli/src/commands/provider.rs b/crates/openshell-cli/src/commands/provider.rs
+index efc3d1b..dd23c8b 100644
+--- a/crates/openshell-cli/src/commands/provider.rs
++++ b/crates/openshell-cli/src/commands/provider.rs
+@@ -40,6 +40,9 @@ use std::io::IsTerminal;
+ use std::path::{Path, PathBuf};
+ use tonic::{Code, Status};
+ 
++const EXPECTED_PROFILE_BINDING: &str = "heartwood.expected-profile-binding";
++const PROFILE_BINDING_HEADER: &str = "x-heartwood-profile-binding";
++
+ fn provider_mutation_is_uncertain(status: &Status) -> bool {
+     // Only a validated gateway ErrorInfo identifies a possibly saved mutation.
+     // Message text, metadata, foreign domains, and malformed details are untrusted.
+@@ -1101,6 +1104,16 @@ pub enum ProviderCreateCredentialSource {
+ }
+ 
+ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) -> Result<()> {
++    provider_create_recording_binding(options, None, None, None).await
++}
++
++/// Optionally save the redacted create response for subsequent conditional updates.
++pub async fn provider_create_recording_binding(
++    options: ProviderCreateOptions<'_>,
++    binding_file: Option<&Path>,
++    expected_profile_binding: Option<&str>,
++    request_id: Option<&str>,
++) -> Result<()> {
+     let ProviderCreateOptions {
+         server,
+         name,
+@@ -1138,19 +1151,35 @@ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) ->
+     }
+ 
+     let mut client = grpc_client(server, tls).await?;
++    if binding_file.is_some() || expected_profile_binding.is_some() || request_id.is_some() {
++        require_matching_provider_gateway(&mut client, expected_profile_binding.is_some()).await?;
++    }
+ 
+     let profile_id = provider_type.trim();
+     if profile_id.is_empty() {
+         return Err(miette::miette!("provider type is required"));
+     }
+-    // Lookup already distinguishes absent profiles from permission and transport
+-    // failures; those failures do not establish that the profile is unsupported.
+-    let provider_profile =
+-        fetch_provider_profile(&mut client, profile_id, profile_workspace).await?;
+-    let provider_type = provider_profile.id.clone();
++    let provider_profile = if let Some(binding) = expected_profile_binding {
++        if bound_profile_id(binding)? != profile_id
++            || credential_source != ProviderCreateCredentialSource::ExplicitCredentials
++        {
++            return Err(miette!(
++                "a bound provider create requires its profile and explicit credentials"
++            ));
++        }
++        None
++    } else {
++        Some(fetch_provider_profile(&mut client, profile_id, profile_workspace).await?)
++    };
++    let provider_type = provider_profile
++        .as_ref()
++        .map_or(profile_id, |profile| profile.id.as_str())
++        .to_string();
+ 
+     let adc_credential_key = if from_gcloud_adc {
+-        let profile = ProviderTypeProfile::from_proto(&provider_profile);
++        let profile = ProviderTypeProfile::from_proto(
++            provider_profile.as_ref().expect("ADC requires a profile"),
++        );
+         let adc_cred = profile.adc_credential().ok_or_else(|| {
+             miette::miette!(
+                 "--from-gcloud-adc is not supported for '{provider_type}' providers \
+@@ -1172,14 +1201,8 @@ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) ->
+         None
+     };
+ 
+-    let oidc_profile = if from_oidc_token {
+-        Some(provider_profile.clone())
+-    } else {
+-        None
+-    };
+-
+     let (mut credential_map, oidc_credential_expires_at_ms) = if from_oidc_token {
+-        provider_credential_from_oidc_token(credentials, oidc_profile.as_ref(), tls).await?
++        provider_credential_from_oidc_token(credentials, provider_profile.as_ref(), tls).await?
+     } else {
+         (parse_credential_pairs(credentials)?, HashMap::new())
+     };
+@@ -1203,15 +1226,18 @@ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) ->
+     }
+ 
+     if credential_map.is_empty() {
++        let Some(profile) = provider_profile.as_ref() else {
++            return Err(missing_credentials_error(&provider_type));
++        };
+         if from_existing {
+             return Err(missing_credentials_error(&provider_type));
+         }
+-        if runtime_credentials && !provider_profile_allows_runtime_credentials(&provider_profile) {
++        if runtime_credentials && !provider_profile_allows_runtime_credentials(profile) {
+             return Err(miette::miette!(
+                 "--runtime-credentials is only valid for provider profiles whose required credentials are resolved at runtime"
+             ));
+         }
+-        if !provider_profile_allows_empty_credentials(&provider_profile) {
++        if !provider_profile_allows_empty_credentials(profile) {
+             return Err(missing_credentials_error(&provider_type));
+         }
+     }
+@@ -1229,7 +1255,7 @@ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) ->
+ 
+     let response = client
+         .create_provider(CreateProviderRequest {
+-            request_id: String::new(),
++            request_id: request_id.unwrap_or_default().to_string(),
+             provider: Some(Provider {
+                 metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                     id: String::new(),
+@@ -1237,7 +1263,7 @@ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) ->
+                     created_time: None,
+                     labels,
+                     resource_version: 0,
+-                    annotations: HashMap::new(),
++                    annotations: profile_binding_annotations(expected_profile_binding),
+                     workspace: workspace.to_string(),
+                     deletion_time: None,
+                 }),
+@@ -1266,6 +1292,9 @@ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) ->
+         .into_inner()
+         .provider
+         .ok_or_else(|| miette::miette!("provider missing from response"))?;
++    if binding_file.is_some() || request_id.is_some() {
++        validate_provider_mutation_revision(&provider, None, Some(1))?;
++    }
+     let provider_name = provider.object_name().to_string();
+ 
+     if let Some((adc_credential_key, client_id, client_secret, refresh_token)) =
+@@ -1331,6 +1360,61 @@ pub async fn provider_create_with_options(options: ProviderCreateOptions<'_>) ->
+     }
+ 
+     println!("{} Created provider {}", "✓".green().bold(), provider_name);
++    write_provider_binding(binding_file, &provider)
++}
++
++async fn require_matching_provider_gateway(
++    client: &mut crate::tls::GrpcClient,
++    require_profile_binding: bool,
++) -> Result<()> {
++    let health = client
++        .health(openshell_core::proto::HealthRequest {})
++        .await
++        .into_diagnostic()?;
++    if health.get_ref().version != openshell_core::VERSION {
++        return Err(miette!("conditional provider mutations require the matching gateway build"));
++    }
++    if require_profile_binding && !health.metadata().contains_key(PROFILE_BINDING_HEADER) {
++        return Err(miette!("gateway does not support workspace provider profile bindings"));
++    }
++    Ok(())
++}
++
++fn bound_profile_id(binding: &str) -> Result<&str> {
++    binding
++        .split_once(':')
++        .map(|(id, _)| id)
++        .filter(|id| !id.is_empty())
++        .ok_or_else(|| miette!("invalid workspace profile binding"))
++}
++
++fn profile_binding_annotations(binding: Option<&str>) -> HashMap<String, String> {
++    binding
++        .map(|value| (EXPECTED_PROFILE_BINDING.to_string(), value.to_string()))
++        .into_iter()
++        .collect()
++}
++
++fn validate_provider_mutation_revision(
++    provider: &Provider,
++    expected_id: Option<&str>,
++    expected_revision: Option<u64>,
++) -> Result<()> {
++    if provider.metadata.as_ref().is_none_or(|meta| {
++        meta.id.is_empty()
++            || expected_id.is_some_and(|id| id != meta.id.as_str())
++            || Some(meta.resource_version) != expected_revision
++    }) {
++        return Err(miette!("gateway returned a different provider revision"));
++    }
++    Ok(())
++}
++
++fn write_provider_binding(path: Option<&Path>, provider: &Provider) -> Result<()> {
++    if let Some(path) = path {
++        let binding = serde_json::to_vec(&provider_to_json(provider)).into_diagnostic()?;
++        std::fs::write(path, binding).into_diagnostic()?;
++    }
+     Ok(())
+ }
+ 
+@@ -1427,6 +1511,10 @@ fn provider_to_json(provider: &Provider) -> serde_json::Value {
+         "workspace".to_string(),
+         serde_json::json!(provider.object_workspace()),
+     );
++    obj.insert(
++        "profile_workspace".to_string(),
++        serde_json::json!(provider.profile_workspace),
++    );
+     obj.insert("type".to_string(), serde_json::json!(provider.r#type));
+ 
+     // Credential keys (NEVER values - security)
+@@ -1701,7 +1789,19 @@ pub async fn provider_profile_export(
+     workspace: &str,
+     tls: &TlsOptions,
+ ) -> Result<()> {
+-    let rendered = provider_profile_export_text(server, id, output, workspace, tls).await?;
++    provider_profile_export_with_binding(server, id, output, workspace, tls, false).await
++}
++
++pub async fn provider_profile_export_with_binding(
++    server: &str,
++    id: &str,
++    output: &str,
++    workspace: &str,
++    tls: &TlsOptions,
++    include_workspace_binding: bool,
++) -> Result<()> {
++    let rendered =
++        render_profile_export(server, id, output, workspace, tls, include_workspace_binding).await?;
+     if output == "json" {
+         println!("{rendered}");
+     } else {
+@@ -1717,14 +1817,35 @@ pub async fn provider_profile_export_text(
+     workspace: &str,
+     tls: &TlsOptions,
+ ) -> Result<String> {
++    render_profile_export(server, id, output, workspace, tls, false).await
++}
++
++async fn render_profile_export(
++    server: &str,
++    id: &str,
++    output: &str,
++    workspace: &str,
++    tls: &TlsOptions,
++    include_workspace_binding: bool,
++) -> Result<String> {
++    if include_workspace_binding && output != "json" {
++        return Err(miette!("--include-workspace-binding requires JSON output"));
++    }
+     let mut client = grpc_client(server, tls).await?;
+-    let response = client
+-        .get_provider_profile(GetProviderProfileRequest {
+-            id: id.to_string(),
+-            workspace_scope: provider_profile_workspace_scope(workspace),
+-        })
+-        .await
+-        .into_diagnostic()?;
++    let mut request = tonic::Request::new(GetProviderProfileRequest {
++        id: id.to_string(),
++        workspace_scope: provider_profile_workspace_scope(workspace),
++    });
++    if include_workspace_binding {
++        request
++            .metadata_mut()
++            .insert(
++                PROFILE_BINDING_HEADER,
++                tonic::metadata::MetadataValue::from_static("1"),
++            );
++    }
++    let response = client.get_provider_profile(request).await.into_diagnostic()?;
++    let binding = response.metadata().get(PROFILE_BINDING_HEADER).cloned();
+     let profile = response
+         .into_inner()
+         .profile
+@@ -1732,7 +1853,19 @@ pub async fn provider_profile_export_text(
+     let profile = ProviderTypeProfile::from_proto(&profile);
+ 
+     match output {
+-        "json" => profile_to_json(&profile).into_diagnostic(),
++        "json" => {
++            let json = profile_to_json(&profile).into_diagnostic()?;
++            let Some(binding) = binding else {
++                return Ok(json);
++            };
++            let mut document: serde_json::Map<String, serde_json::Value> =
++                serde_json::from_str(&json).into_diagnostic()?;
++            document.insert(
++                "workspace_binding".to_string(),
++                binding.to_str().into_diagnostic()?.into(),
++            );
++            serde_json::to_string_pretty(&document).into_diagnostic()
++        }
+         "yaml" => profile_to_yaml(&profile).into_diagnostic(),
+         "table" => Err(miette!(
+             "profile export supports '-o yaml' and '-o json'; table output is not supported"
+@@ -1797,6 +1930,17 @@ pub async fn provider_profile_update(
+     file: &Path,
+     workspace: &str,
+     tls: &TlsOptions,
++) -> Result<()> {
++    provider_profile_update_with_binding(server, id, file, workspace, tls, None).await
++}
++
++pub async fn provider_profile_update_with_binding(
++    server: &str,
++    id: &str,
++    file: &Path,
++    workspace: &str,
++    tls: &TlsOptions,
++    expected_profile_binding: Option<&str>,
+ ) -> Result<()> {
+     let (mut items, mut diagnostics) = load_profile_import_items(Some(file), None)?;
+     if items.is_empty() && diagnostics.is_empty() {
+@@ -1808,7 +1952,10 @@ pub async fn provider_profile_update(
+     }
+ 
+     let mut client = grpc_client(server, tls).await?;
+-    if let Some(item) = items.pop() {
++    if expected_profile_binding.is_some() {
++        require_matching_provider_gateway(&mut client, true).await?;
++    }
++    if let Some(mut item) = items.pop() {
+         if profiles_require_stable_placeholders(std::slice::from_ref(&item)) {
+             lint_profile_items(&mut client, vec![item.clone()], workspace).await?;
+         }
+@@ -1816,6 +1963,15 @@ pub async fn provider_profile_update(
+             .profile
+             .as_ref()
+             .map_or(0, |profile| profile.resource_version);
++        if let Some(binding) = expected_profile_binding {
++            let profile = item
++                .profile
++                .as_mut()
++                .ok_or_else(|| miette!("missing workspace provider profile"))?;
++            profile
++                .annotations
++                .insert(EXPECTED_PROFILE_BINDING.to_string(), binding.to_string());
++        }
+         let response = client
+             .update_provider_profiles(UpdateProviderProfilesRequest {
+                 request_id: String::new(),
+@@ -2737,6 +2893,17 @@ pub struct ProviderUpdateOptions<'a> {
+ 
+ /// Update provider credentials and report each selected sandbox independently.
+ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
++    provider_update_with_precondition(options, None, None, None, None).await
++}
++
++/// Apply the caller's observed revision and retain the existing readiness contract.
++pub async fn provider_update_with_precondition(
++    options: ProviderUpdateOptions<'_>,
++    expected: Option<(&str, u64)>,
++    binding_file: Option<&Path>,
++    expected_profile_binding: Option<&str>,
++    request_id: Option<&str>,
++) -> Result<()> {
+     let ProviderUpdateOptions {
+         server,
+         name,
+@@ -2763,39 +2930,76 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
+     }
+ 
+     let mut client = grpc_client(server, tls).await?;
+-
+-    // Look up the stored provider so the update can carry its type and profile
+-    // workspace. Policy interceptors evaluate the request before the gateway
+-    // merges it with stored state, so an update that omits them cannot be
+-    // authorized against the profile that owns the provider.
+-    //
+-    // The read is best-effort. A caller holding `provider:write` without
+-    // `provider:read` must still be able to rotate credentials, so a denied
+-    // read keeps the previous behavior of sending empty metadata rather than
+-    // failing the update. `--from-existing` and `--from-oidc-token` need the
+-    // stored type, so they surface the error instead.
+-    let existing = match client
+-        .get_provider(GetProviderRequest {
+-            name: name.to_string(),
+-            workspace_scope: Some(openshell_core::proto::workspace_selector(
+-                (workspace).to_string(),
+-            )),
+-        })
+-        .await
++    if expected.is_some()
++        || binding_file.is_some()
++        || expected_profile_binding.is_some()
++        || request_id.is_some()
+     {
+-        Ok(response) => response.into_inner().provider,
+-        Err(status)
+-            if status.code() == Code::PermissionDenied && !from_existing && !from_oidc_token =>
++        require_matching_provider_gateway(&mut client, expected_profile_binding.is_some()).await?;
++    }
++
++    let bound_type = expected_profile_binding.map(bound_profile_id).transpose()?;
++    if bound_type.is_some() && (from_existing || from_oidc_token) {
++        return Err(miette!("a bound provider update requires explicit credentials"));
++    }
++
++    // Bound updates reuse their original type, scope and CAS arguments so a
++    // lost response can be replayed even if the provider has already advanced.
++    // Unbound updates carry the stored type and profile scope for interceptors.
++    let existing = if bound_type.is_some() {
++        None
++    } else {
++        match client
++            .get_provider(GetProviderRequest {
++                name: name.to_string(),
++                workspace_scope: Some(openshell_core::proto::workspace_selector(
++                    (workspace).to_string(),
++                )),
++            })
++            .await
+         {
+-            None
++            Ok(response) => response.into_inner().provider,
++            Err(status)
++                if status.code() == Code::PermissionDenied && !from_existing && !from_oidc_token =>
++            {
++                None
++            }
++            Err(status) => return Err(miette!("provider update lookup failed ({})", status.code())),
+         }
+-        Err(status) => return Err(miette!("provider update lookup failed ({})", status.code())),
+     };
+ 
+     if existing.is_none() && (from_existing || from_oidc_token) {
+         return Err(miette::miette!("provider '{name}' not found"));
+     }
+ 
++    let observed = existing
++        .as_ref()
++        .and_then(|provider| provider.metadata.as_ref())
++        .map(|meta| (meta.id.as_str(), meta.resource_version));
++    // Preserve ordinary name-only updates, including when the caller cannot read.
++    // Recording an exact receipt requires the revision used for the write.
++    let precondition = if expected_profile_binding.is_some() {
++        Some(expected.ok_or_else(|| {
++            miette!("bound provider update requires an expected id and resource version")
++        })?)
++    } else if binding_file.is_some() {
++        Some(expected.or(observed).ok_or_else(|| {
++            miette!("recording a provider binding requires an observed id and resource version")
++        })?)
++    } else {
++        expected
++    };
++    let (id, version) = precondition.unwrap_or_default();
++    let next_version = precondition
++        .map(|(id, version)| {
++            if id.is_empty() || version == 0 {
++                return Err(miette!("provider update requires a valid id and resource version"));
++            }
++            version
++                .checked_add(1)
++                .ok_or_else(|| miette!("provider resource version cannot advance"))
++        })
++        .transpose()?;
+     let oidc_profile = if from_oidc_token {
+         let existing = existing.as_ref().expect("checked above");
+         Some(
+@@ -2814,10 +3018,11 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
+     let mut config_map = parse_key_value_pairs(config, "--config")?;
+     let mut credential_expires_at_ms = parse_credential_expiry_pairs(credential_expires_at)?;
+     credential_expires_at_ms.extend(oidc_credential_expires_at_ms);
+-    let clear_credential_expiration_keys = credential_expires_at_ms
++    let mut clear_credential_expiration_keys = credential_expires_at_ms
+         .iter()
+         .filter_map(|(key, expires_at_ms)| (*expires_at_ms == 0).then_some(key.clone()))
+         .collect::<Vec<_>>();
++    clear_credential_expiration_keys.sort_unstable();
+     credential_expires_at_ms.retain(|_, expires_at_ms| *expires_at_ms != 0);
+ 
+     if from_existing {
+@@ -2842,29 +3047,33 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
+ 
+     let response = client
+         .update_provider(UpdateProviderRequest {
+-            request_id: String::new(),
++            request_id: request_id.unwrap_or_default().to_string(),
+             provider: Some(Provider {
+                 metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+-                    id: String::new(),
++                    id: id.to_string(),
+                     name: name.to_string(),
+                     created_time: openshell_core::time::timestamp_from_millis(0).ok(),
+                     labels: HashMap::new(),
+-                    resource_version: 0,
+-                    annotations: HashMap::new(),
++                    resource_version: version,
++                    annotations: profile_binding_annotations(expected_profile_binding),
+                     workspace: workspace.to_string(),
+                     deletion_time: None,
+                 }),
+-                r#type: existing
+-                    .as_ref()
+-                    .map(|provider| provider.r#type.clone())
+-                    .unwrap_or_default(),
++                r#type: bound_type
++                    .or_else(|| existing.as_ref().map(|provider| provider.r#type.as_str()))
++                    .unwrap_or_default()
++                    .to_string(),
+                 credentials: credential_map,
+                 config: config_map,
+                 credential_expiration_times: HashMap::new(),
+-                profile_workspace: existing
+-                    .as_ref()
+-                    .map(|provider| provider.profile_workspace.clone())
+-                    .unwrap_or_default(),
++                profile_workspace: if bound_type.is_some() {
++                    workspace.to_string()
++                } else {
++                    existing
++                        .as_ref()
++                        .map(|provider| provider.profile_workspace.clone())
++                        .unwrap_or_default()
++                },
+                 credential_handles: HashMap::new(),
+             }),
+             credential_expiration_times: credential_expires_at_ms
+@@ -2889,6 +3098,11 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
+             "gateway did not return a provider mutation receipt; saved credentials cannot establish readiness"
+         ));
+     }
++    let provider = response.provider.as_ref();
++    if let Some(next_version) = next_version {
++        let provider = provider.ok_or_else(|| miette!("missing updated provider"))?;
++        validate_provider_mutation_revision(provider, Some(id), Some(next_version))?;
++    }
+     finish_provider_mutation(
+         &client,
+         &response.mutation_id,
+@@ -2898,11 +3112,16 @@ pub async fn provider_update(options: ProviderUpdateOptions<'_>) -> Result<()> {
+             provider_name: name,
+             kind: ProviderMutationKind::Update,
+             sandbox: None,
+-            provider: response.provider.as_ref(),
++            provider,
+         },
+         readiness,
+     )
+-    .await
++    .await?;
++    if binding_file.is_some() {
++        let provider = provider.ok_or_else(|| miette!("missing updated provider"))?;
++        write_provider_binding(binding_file, provider)?;
++    }
++    Ok(())
+ }
+ 
+ pub async fn provider_delete(
+@@ -3729,6 +3948,29 @@ binaries: [/usr/bin/curl]
+         );
+     }
+ 
++    #[test]
++    fn provider_mutation_requires_the_exact_receipt_revision() {
++        let mut provider = Provider {
++            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
++                id: "provider-id".to_string(),
++                resource_version: 1,
++                ..Default::default()
++            }),
++            ..Default::default()
++        };
++        assert!(validate_provider_mutation_revision(&provider, None, Some(1)).is_ok());
++        provider.metadata.as_mut().unwrap().resource_version = 2;
++        assert!(validate_provider_mutation_revision(&provider, None, Some(1)).is_err());
++        assert!(
++            validate_provider_mutation_revision(&provider, Some("provider-id"), Some(2)).is_ok()
++        );
++        assert!(validate_provider_mutation_revision(&provider, Some("other-id"), Some(2)).is_err());
++        provider.metadata.as_mut().unwrap().resource_version = 3;
++        assert!(
++            validate_provider_mutation_revision(&provider, Some("provider-id"), Some(2)).is_err()
++        );
++    }
++
+     #[test]
+     fn provider_to_json_includes_core_fields() {
+         let metadata = ObjectMeta {
+@@ -3743,7 +3985,7 @@ binaries: [/usr/bin/curl]
+             credentials: HashMap::new(),
+             config: HashMap::new(),
+             credential_expiration_times: HashMap::new(),
+-            profile_workspace: String::new(),
++            profile_workspace: "research".to_string(),
+             credential_handles: HashMap::new(),
+         };
+ 
+@@ -3752,6 +3994,7 @@ binaries: [/usr/bin/curl]
+         assert_eq!(json["id"], "prov-123");
+         assert_eq!(json["name"], "test-provider");
+         assert_eq!(json["workspace"], "");
++        assert_eq!(json["profile_workspace"], "research");
+         assert_eq!(json["type"], "anthropic");
+     }
+ 
+diff --git a/crates/openshell-cli/src/main.rs b/crates/openshell-cli/src/main.rs
+index bb55bd7..dffeae9 100644
+--- a/crates/openshell-cli/src/main.rs
++++ b/crates/openshell-cli/src/main.rs
+@@ -858,6 +858,18 @@ enum ProviderCommands {
+         #[arg(long)]
+         name: String,
+ 
++        /// Write redacted provider metadata from the create response as JSON.
++        #[arg(long, conflicts_with = "from_gcloud_adc")]
++        binding_file: Option<PathBuf>,
++
++        /// Require the workspace profile binding from a verified profile export.
++        #[arg(long, requires = "binding_file", conflicts_with = "global_profile")]
++        expected_profile_binding: Option<String>,
++
++        /// Stable UUID to replay a create whose response was lost.
++        #[arg(long, conflicts_with = "from_gcloud_adc", value_parser = clap::builder::NonEmptyStringValueParser::new())]
++        request_id: Option<String>,
++
+         /// Provider type.
+         #[arg(long = "type")]
+         provider_type: String,
+@@ -965,6 +977,26 @@ enum ProviderCommands {
+         #[arg(add = ArgValueCompleter::new(completers::complete_provider_names))]
+         name: String,
+ 
++        /// Immutable ID observed by the caller.
++        #[arg(long, requires = "expected_resource_version")]
++        expected_id: Option<String>,
++
++        /// Provider revision observed by the caller.
++        #[arg(long, requires = "expected_id", value_parser = clap::value_parser!(u64).range(1..))]
++        expected_resource_version: Option<u64>,
++
++        /// Write redacted provider metadata after validating mutation receipts.
++        #[arg(long)]
++        binding_file: Option<PathBuf>,
++
++        /// Require the workspace profile binding from a verified profile export.
++        #[arg(long, requires_all = ["binding_file", "expected_id"])]
++        expected_profile_binding: Option<String>,
++
++        /// Stable UUID to replay an update with its original arguments.
++        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
++        request_id: Option<String>,
++
+         /// Re-discover credentials from existing local state (e.g. env vars, config files).
+         #[arg(long, conflicts_with_all = ["credentials", "from_oidc_token"])]
+         from_existing: bool,
+@@ -1131,6 +1163,10 @@ enum ProfileCommands {
+         /// Target platform-scoped profiles (ignores --workspace).
+         #[arg(long)]
+         global: bool,
++
++        /// Include the workspace profile binding in JSON output.
++        #[arg(long, conflicts_with = "global")]
++        include_workspace_binding: bool,
+     },
+ 
+     /// Import provider profiles from a file, directory, or HTTP URL.
+@@ -1166,6 +1202,10 @@ enum ProfileCommands {
+         /// Target platform-scoped profile (ignores --workspace).
+         #[arg(long)]
+         global: bool,
++
++        /// Require the storage binding from the original workspace profile export.
++        #[arg(long, conflicts_with = "global")]
++        expected_profile_binding: Option<String>,
+     },
+ 
+     /// Validate provider profile files without registering them.
+@@ -1235,13 +1275,19 @@ impl ProfileCommands {
+                 )
+                 .await?;
+             }
+-            Self::Export { id, output, global } => {
+-                run::provider_profile_export(
++            Self::Export {
++                id,
++                output,
++                global,
++                include_workspace_binding,
++            } => {
++                run::provider_profile_export_with_binding(
+                     endpoint,
+                     &id,
+                     output.as_str(),
+                     profile_workspace(global),
+                     tls,
++                    include_workspace_binding,
+                 )
+                 .await?;
+             }
+@@ -1261,9 +1307,21 @@ impl ProfileCommands {
+                 )
+                 .await?;
+             }
+-            Self::Update { id, file, global } => {
+-                run::provider_profile_update(endpoint, &id, &file, profile_workspace(global), tls)
+-                    .await?;
++            Self::Update {
++                id,
++                file,
++                global,
++                expected_profile_binding,
++            } => {
++                run::provider_profile_update_with_binding(
++                    endpoint,
++                    &id,
++                    &file,
++                    profile_workspace(global),
++                    tls,
++                    expected_profile_binding.as_deref(),
++                )
++                .await?;
+             }
+             Self::Lint {
+                 file,
+@@ -3962,6 +4020,9 @@ async fn run_async() -> Result<()> {
+                     runtime_credentials,
+                     config,
+                     global_profile,
++                    binding_file,
++                    expected_profile_binding,
++                    request_id,
+                 } => {
+                     let profile_ws = if global_profile { "" } else { &cli.workspace };
+                     let credential_source = if from_existing {
+@@ -3975,18 +4036,23 @@ async fn run_async() -> Result<()> {
+                     } else {
+                         run::ProviderCreateCredentialSource::ExplicitCredentials
+                     };
+-                    run::provider_create_with_options(run::ProviderCreateOptions {
+-                        server: endpoint,
+-                        name: &name,
+-                        provider_type: provider_type.as_str(),
+-                        labels: &labels,
+-                        credentials: &credentials,
+-                        credential_source,
+-                        config: &config,
+-                        workspace: &cli.workspace,
+-                        profile_workspace: profile_ws,
+-                        tls: &tls,
+-                    })
++                    run::provider_create_recording_binding(
++                        run::ProviderCreateOptions {
++                            server: endpoint,
++                            name: &name,
++                            provider_type: provider_type.as_str(),
++                            labels: &labels,
++                            credentials: &credentials,
++                            credential_source,
++                            config: &config,
++                            workspace: &cli.workspace,
++                            profile_workspace: profile_ws,
++                            tls: &tls,
++                        },
++                        binding_file.as_deref(),
++                        expected_profile_binding.as_deref(),
++                        request_id.as_deref(),
++                    )
+                     .await?;
+                 }
+                 ProviderCommands::Refresh(command) => match command {
+@@ -4101,19 +4167,30 @@ async fn run_async() -> Result<()> {
+                     config,
+                     credential_expires_at,
+                     readiness,
++                    expected_id,
++                    expected_resource_version,
++                    binding_file,
++                    expected_profile_binding,
++                    request_id,
+                 } => {
+-                    run::provider_update(run::ProviderUpdateOptions {
+-                        server: endpoint,
+-                        name: &name,
+-                        from_existing,
+-                        from_oidc_token,
+-                        credentials: &credentials,
+-                        config: &config,
+-                        credential_expires_at: &credential_expires_at,
+-                        workspace: &cli.workspace,
+-                        tls: &tls,
+-                        readiness: readiness.options(),
+-                    })
++                    run::provider_update_with_precondition(
++                        run::ProviderUpdateOptions {
++                            server: endpoint,
++                            name: &name,
++                            from_existing,
++                            from_oidc_token,
++                            credentials: &credentials,
++                            config: &config,
++                            credential_expires_at: &credential_expires_at,
++                            workspace: &cli.workspace,
++                            tls: &tls,
++                            readiness: readiness.options(),
++                        },
++                        expected_id.as_deref().zip(expected_resource_version),
++                        binding_file.as_deref(),
++                        expected_profile_binding.as_deref(),
++                        request_id.as_deref(),
++                    )
+                     .await?;
+                 }
+                 ProviderCommands::Delete { names } => {
+@@ -5225,7 +5302,7 @@ mod tests {
+         let export = Cli::try_parse_from(["openshell", "profile", "export", "custom-api"])
+             .expect("profile export");
+         assert!(matches!(export.command, Some(Commands::Profile {
+-            command: Some(ProfileCommands::Export {id, output: OutputFormat::Yaml, global: false})
++            command: Some(ProfileCommands::Export {id, output: OutputFormat::Yaml, global: false, include_workspace_binding: false})
+         }) if id == "custom-api"));
+         let update = Cli::try_parse_from([
+             "openshell",
+@@ -5238,7 +5315,7 @@ mod tests {
+         ])
+         .expect("profile update");
+         assert!(matches!(update.command, Some(Commands::Profile {
+-            command: Some(ProfileCommands::Update {id, file, global: true})
++            command: Some(ProfileCommands::Update {id, file, global: true, expected_profile_binding: None})
+         }) if id == "custom-api" && file == std::path::Path::new("custom-api.yaml")));
+         let delete = Cli::try_parse_from([
+             "openshell",
+@@ -6069,6 +6146,21 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn provider_update_requires_both_preconditions() {
++        let args = ["openshell", "provider", "update", "test"];
++        for partial in [
++            vec!["--expected-id", "abc"],
++            vec!["--expected-resource-version", "1"],
++            vec!["--expected-id", "abc", "--expected-resource-version", "0"],
++        ] {
++            assert!(Cli::try_parse_from(args.into_iter().chain(partial)).is_err());
++        }
++        assert!(Cli::try_parse_from(args.into_iter().chain([
++            "--expected-id", "abc", "--expected-resource-version", "1", "--binding-file", "binding.json",
++        ])).is_ok());
++    }
++
+     #[test]
+     fn provider_update_accepts_credential_expiry() {
+         let cli = Cli::try_parse_from([
+diff --git a/crates/openshell-cli/src/run.rs b/crates/openshell-cli/src/run.rs
+index c13671c..691e754 100644
+--- a/crates/openshell-cli/src/run.rs
++++ b/crates/openshell-cli/src/run.rs
+@@ -25,12 +25,14 @@ use crate::commands::provider::fetch_provider_profile_catalog;
+ pub use crate::commands::provider::{
+     ProviderCreateCredentialSource, ProviderCreateOptions, ProviderRefreshConfigInput,
+     ProviderUpdateOptions, ensure_required_providers, provider_create,
+-    provider_create_with_options, provider_delete, provider_get, provider_list,
++    provider_create_recording_binding, provider_create_with_options, provider_delete, provider_get, provider_list,
+     provider_list_profiles, provider_list_profiles_text, provider_profile_delete,
+     provider_profile_describe, provider_profile_describe_text, provider_profile_export,
+-    provider_profile_export_text, provider_profile_import, provider_profile_lint,
+-    provider_profile_update, provider_refresh_config, provider_refresh_delete,
+-    provider_refresh_status, provider_rotate, provider_update, sandbox_provider_attach,
++    provider_profile_export_text, provider_profile_export_with_binding, provider_profile_import,
++    provider_profile_lint,
++    provider_profile_update, provider_profile_update_with_binding, provider_refresh_config,
++    provider_refresh_delete,
++    provider_refresh_status, provider_rotate, provider_update, provider_update_with_precondition, sandbox_provider_attach,
+     sandbox_provider_detach, sandbox_provider_list,
+ };
+ pub use crate::commands::provider_readiness::{ProviderWaitOptions, sandbox_provider_status};
+diff --git a/crates/openshell-cli/tests/provider_commands_integration.rs b/crates/openshell-cli/tests/provider_commands_integration.rs
+index 89247ba..f64869b 100644
+--- a/crates/openshell-cli/tests/provider_commands_integration.rs
++++ b/crates/openshell-cli/tests/provider_commands_integration.rs
+@@ -3512,6 +3512,9 @@ async fn provider_cli_run_functions_support_full_crud_flow() {
+     let request = requests.last().expect("provider update request");
+     assert!(request.r#type.is_empty());
+     assert!(request.profile_workspace.is_empty());
++    let metadata = request.metadata.as_ref().expect("name-only provider metadata");
++    assert!(metadata.id.is_empty());
++    assert_eq!(metadata.resource_version, 0);
+     drop(requests);
+ 
+     run::provider_delete(&ts.endpoint, &["my-claude".to_string()], "default", &ts.tls)
+diff --git a/crates/openshell-server/src/grpc/mod.rs b/crates/openshell-server/src/grpc/mod.rs
+index 8d76d5a..5df65b5 100644
+--- a/crates/openshell-server/src/grpc/mod.rs
++++ b/crates/openshell-server/src/grpc/mod.rs
+@@ -267,10 +267,15 @@ impl OpenShell for OpenShellService {
+         &self,
+         _request: Request<HealthRequest>,
+     ) -> Result<Response<HealthResponse>, Status> {
+-        Ok(Response::new(HealthResponse {
++        let mut response = Response::new(HealthResponse {
+             status: ServiceStatus::Healthy.into(),
+             version: openshell_core::VERSION.to_string(),
+-        }))
++        });
++        response.metadata_mut().insert(
++            provider::PROFILE_BINDING_HEADER,
++            tonic::metadata::MetadataValue::from_static("1"),
++        );
++        Ok(response)
+     }
+ 
+     async fn get_current_user(
+diff --git a/crates/openshell-server/src/grpc/provider.rs b/crates/openshell-server/src/grpc/provider.rs
+index 6ef3c3b..8ae5bbb 100644
+--- a/crates/openshell-server/src/grpc/provider.rs
++++ b/crates/openshell-server/src/grpc/provider.rs
+@@ -45,6 +45,9 @@ use super::validation::{validate_provider_fields, validate_provider_mutable_fiel
+ use super::{MAX_MAP_KEY_LEN, MAX_MAP_VALUE_LEN, MAX_PROVIDER_CONFIG_ENTRIES};
+ 
+ const GATEWAY_SPIFFE_WORKLOAD_API_SOCKET: &str = "OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET";
++// The precondition travels in the request body so it participates in replay identity.
++const EXPECTED_PROFILE_BINDING: &str = "heartwood.expected-profile-binding";
++pub(super) const PROFILE_BINDING_HEADER: &str = "x-heartwood-profile-binding";
+ const EXTERNAL_STABLE_PLACEHOLDER_EPOCH: &str = "external-stable-placeholder-v1";
+ 
+ // ---------------------------------------------------------------------------
+@@ -398,6 +401,19 @@ async fn update_provider_record_validating(
+     // Extract expected version from provider metadata
+     let expected_resource_version = provider.metadata.as_ref().map_or(0, |m| m.resource_version);
+ 
++    let expected_profile_binding = provider
++        .metadata
++        .as_ref()
++        .and_then(|metadata| metadata.annotations.get(EXPECTED_PROFILE_BINDING))
++        .map(String::as_str);
++    if expected_profile_binding.is_some()
++        && (provider.object_id().is_empty() || expected_resource_version == 0)
++    {
++        return Err(Status::invalid_argument(
++            "bound provider update requires id and resource_version",
++        ));
++    }
++
+     // Resolve provider ID from name for CAS update
+     let existing = store
+         .get_message_by_name::<Provider>(workspace, provider.object_name())
+@@ -408,6 +424,24 @@ async fn update_provider_record_validating(
+         return Err(Status::not_found("provider not found"));
+     };
+ 
++    if !provider.object_id().is_empty() && provider.object_id() != existing.object_id() {
++        return Err(Status::aborted("provider identity changed"));
++    }
++    if expected_resource_version != 0
++        && existing.metadata.as_ref().map(|m| m.resource_version) != Some(expected_resource_version)
++    {
++        return Err(Status::aborted("provider resource_version changed"));
++    }
++
++    require_workspace_profile_binding(
++        store,
++        catalog,
++        workspace,
++        &existing,
++        expected_profile_binding,
++    )
++    .await?;
++
+     // Provider type is immutable after creation. Reject if the caller
+     // sends a non-empty type that differs from the existing one.
+     let incoming_type = provider.r#type.trim();
+@@ -2857,6 +2891,18 @@ pub(super) async fn handle_create_provider(
+         .provider_profile_sources
+         .snapshot_catalog(state.store.as_ref(), &workspace)
+         .await?;
++    let expected_profile_binding = provider
++        .metadata
++        .as_mut()
++        .and_then(|metadata| metadata.annotations.remove(EXPECTED_PROFILE_BINDING));
++    require_workspace_profile_binding(
++        state.store.as_ref(),
++        &catalog,
++        &workspace,
++        &provider,
++        expected_profile_binding.as_deref(),
++    )
++    .await?;
+     let profile = resolve_provider_create_profile(&catalog, &mut provider)?;
+     validate_provider_create_credentials(&profile, &provider)?;
+     if state.credentials.stores_provider_credentials() && !provider.credentials.is_empty() {
+@@ -3046,6 +3092,7 @@ pub(super) async fn handle_get_provider_profile(
+     request: Request<GetProviderProfileRequest>,
+ ) -> Result<Response<ProviderProfileResponse>, Status> {
+     let principal = super::extract_principal(&request)?;
++    let include_binding = request.metadata().contains_key(PROFILE_BINDING_HEADER);
+     let req = request.into_inner();
+     let workspace = authorize_and_resolve_profile_workspace(
+         state,
+@@ -3055,8 +3102,21 @@ pub(super) async fn handle_get_provider_profile(
+     )
+     .await?
+     .name;
+-    let id = req.id;
+-    let id = normalize_profile_id_request(&id)?;
++    let id = normalize_profile_id_request(&req.id)?;
++    // Pair the exported profile and its storage identity under the profile mutation lock.
++    let _mutation_guard = if include_binding {
++        Some(
++            state
++                .compute
++                .mutation_guard(MutationScope::profiles(&workspace))
++                .await
++                .map_err(|err| {
++                    super::persistence_error_to_status(err, "acquire provider profile lock")
++                })?,
++        )
++    } else {
++        None
++    };
+     let catalog = state
+         .provider_profile_sources
+         .snapshot_catalog(state.store.as_ref(), &workspace)
+@@ -3065,9 +3125,69 @@ pub(super) async fn handle_get_provider_profile(
+         .get_profile(&id)
+         .ok_or_else(|| Status::not_found("provider profile not found"))?;
+ 
+-    Ok(Response::new(ProviderProfileResponse {
++    let binding = if include_binding {
++        workspace_profile_binding(state.store.as_ref(), &workspace, &profile).await?
++    } else {
++        None
++    };
++    let mut response = Response::new(ProviderProfileResponse {
+         profile: Some(profile),
+-    }))
++    });
++    if let Some(binding) = binding {
++        response.metadata_mut().insert(
++            PROFILE_BINDING_HEADER,
++            binding
++                .parse()
++                .map_err(|_| Status::internal("invalid provider profile binding"))?,
++        );
++    }
++    Ok(response)
++}
++
++// The workspace/profile mutation lock must cover both the catalog snapshot and this read.
++async fn workspace_profile_binding(
++    store: &Store,
++    workspace: &str,
++    profile: &ProviderProfile,
++) -> Result<Option<String>, Status> {
++    if workspace.is_empty() || profile.scope != "workspace" || profile.source != "user" {
++        return Ok(None);
++    }
++    let stored = store
++        .get_message_by_name::<StoredProviderProfile>(workspace, &profile.id)
++        .await
++        .map_err(|err| super::persistence_error_to_status(err, "fetch provider profile"))?;
++    Ok(stored
++        .filter(|stored| stored_profile_resource_version(stored) == profile.resource_version)
++        .and_then(|stored| stored_workspace_profile_binding(&stored)))
++}
++
++fn stored_workspace_profile_binding(stored: &StoredProviderProfile) -> Option<String> {
++    let version = stored_profile_resource_version(stored);
++    (!stored.object_id().is_empty() && version != 0)
++        .then(|| format!("{}:{}:{version}", stored.object_name(), stored.object_id()))
++}
++
++async fn require_workspace_profile_binding(
++    store: &Store,
++    catalog: &EffectiveProviderProfileCatalog,
++    workspace: &str,
++    provider: &Provider,
++    expected: Option<&str>,
++) -> Result<(), Status> {
++    let Some(expected) = expected else {
++        return Ok(());
++    };
++    let changed = || Status::aborted("workspace provider profile binding changed");
++    if provider.profile_workspace != workspace || workspace.is_empty() {
++        return Err(changed());
++    }
++    let profile = catalog.get_profile(&provider.r#type).ok_or_else(changed)?;
++    let actual = workspace_profile_binding(store, workspace, &profile).await?;
++    if actual.as_deref() != Some(expected) {
++        return Err(changed());
++    }
++    Ok(())
+ }
+ 
+ pub(super) async fn handle_import_provider_profiles(
+@@ -3171,7 +3291,7 @@ pub(super) async fn handle_update_provider_profiles(
+ ) -> Result<Response<UpdateProviderProfilesResponse>, Status> {
+     let principal = super::extract_principal(&request)?;
+     let replay_facts = super::mutation_replay::ordinary::Facts::from_request(&request);
+-    let request = request.into_inner();
++    let mut request = request.into_inner();
+     let workspace = authorize_and_resolve_profile_workspace(
+         state,
+         &principal,
+@@ -3180,6 +3300,11 @@ pub(super) async fn handle_update_provider_profiles(
+     )
+     .await?
+     .ensure_active()?;
++    let expected_profile_binding = request
++        .profile
++        .as_mut()
++        .and_then(|item| item.profile.as_mut())
++        .and_then(|profile| profile.annotations.remove(EXPECTED_PROFILE_BINDING));
+     let items = request.profile.into_iter().collect::<Vec<_>>();
+     let (profiles, mut diagnostics) = profiles_from_import_items(&items);
+     add_empty_profile_set_diagnostic(&profiles, &mut diagnostics);
+@@ -3258,6 +3383,12 @@ pub(super) async fn handle_update_provider_profiles(
+         .metadata
+         .as_ref()
+         .map_or(0, |metadata| metadata.resource_version);
++    if let Some(expected) = expected_profile_binding
++        && (workspace.is_empty()
++            || stored_workspace_profile_binding(&stored).as_deref() != Some(expected.as_str()))
++    {
++        return Err(Status::aborted("workspace provider profile binding changed"));
++    }
+     if current_version != expected_resource_version {
+         return Err(Status::aborted(format!(
+             "provider profile was modified concurrently (current resource_version: {current_version})"
+@@ -9972,6 +10103,225 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn bound_profile_repair_refuses_a_replacement_at_the_same_revision() {
++        let state = test_server_state().await;
++        let original = stored_provider_profile(custom_profile("worker-route"));
++        state.store.put_message(&original).await.unwrap();
++        let original = state
++            .store
++            .get_message_by_name::<StoredProviderProfile>("default", "worker-route")
++            .await
++            .unwrap()
++            .unwrap();
++        let binding = stored_workspace_profile_binding(&original).unwrap();
++
++        state
++            .store
++            .delete(StoredProviderProfile::object_type(), original.object_id())
++            .await
++            .unwrap();
++        let mut replacement_profile = custom_profile("worker-route");
++        replacement_profile.description = "Replacement".into();
++        let replacement = stored_provider_profile(replacement_profile.clone());
++        state.store.put_message(&replacement).await.unwrap();
++
++        let mut desired = custom_profile("worker-route");
++        desired.description = "Repaired".into();
++        desired
++            .annotations
++            .insert(EXPECTED_PROFILE_BINDING.to_string(), binding);
++        let err = handle_update_provider_profiles(
++            &state,
++            authed_request(UpdateProviderProfilesRequest {
++                id: "worker-route".into(),
++                expected_resource_version: stored_profile_resource_version(&original),
++                profile: Some(ProviderProfileImportItem {
++                    profile: Some(desired),
++                    source: "repair.json".into(),
++                }),
++                workspace_scope: Some(default_workspace_selector()),
++                ..Default::default()
++            }),
++        )
++        .await
++        .unwrap_err();
++        assert_eq!(err.code(), Code::Aborted);
++
++        let unchanged = state
++            .store
++            .get_message_by_name::<StoredProviderProfile>("default", "worker-route")
++            .await
++            .unwrap()
++            .unwrap();
++        assert_eq!(unchanged.object_id(), replacement.object_id());
++        assert_eq!(
++            stored_profile_resource_version(&unchanged),
++            stored_profile_resource_version(&original)
++        );
++        assert_eq!(unchanged.profile, Some(replacement_profile));
++    }
++
++    #[tokio::test]
++    async fn ordinary_provider_update_accepts_name_only_metadata() {
++        let state = test_server_state().await;
++        let original = create_openai_provider(&state, "write-only").await;
++        let mut update = provider_with_credential_value(
++            "write-only",
++            "",
++            "OPENAI_API_KEY",
++            "sk-rotated",
++        );
++        update.metadata = Some(openshell_core::proto::datamodel::v1::ObjectMeta {
++            name: "write-only".into(),
++            ..Default::default()
++        });
++        update.profile_workspace.clear();
++        let response = handle_update_provider(
++            &state,
++            authed_request(UpdateProviderRequest {
++                provider: Some(update),
++                workspace_scope: Some(default_workspace_selector()),
++                ..Default::default()
++            }),
++        )
++        .await
++        .unwrap()
++        .into_inner();
++        assert!(!response.mutation_id.is_empty());
++        let persisted = response.provider.unwrap();
++        assert_eq!(persisted.object_id(), original.object_id());
++        assert_eq!(
++            persisted.metadata.unwrap().resource_version,
++            original.metadata.unwrap().resource_version + 1
++        );
++    }
++
++    #[tokio::test]
++    async fn bound_provider_mutations_require_the_exported_workspace_profile() {
++        let state = test_server_state().await;
++        let mut stored = stored_provider_profile(custom_profile("worker-route"));
++        state.store.put_message(&stored).await.unwrap();
++        let mut export = authed_request(GetProviderProfileRequest {
++            id: "worker-route".to_string(),
++            workspace_scope: Some(default_workspace_selector()),
++        });
++        export.metadata_mut().insert(
++            PROFILE_BINDING_HEADER,
++            tonic::metadata::MetadataValue::from_static("1"),
++        );
++        let exported = handle_get_provider_profile(&state, export).await.unwrap();
++        let binding = exported
++            .metadata()
++            .get(PROFILE_BINDING_HEADER)
++            .unwrap()
++            .to_str()
++            .unwrap()
++            .to_string();
++
++        let mut provider = provider_with_values("worker", "worker-route");
++        provider.credentials.clear();
++        provider.config.clear();
++        let annotations = &mut provider.metadata.as_mut().unwrap().annotations;
++        annotations.insert(EXPECTED_PROFILE_BINDING.to_string(), binding.clone());
++        let request = || {
++            authed_request(CreateProviderRequest {
++                request_id: String::new(),
++                provider: Some(provider.clone()),
++                workspace_scope: Some(default_workspace_selector()),
++            })
++        };
++        let created = handle_create_provider(&state, request())
++            .await
++            .unwrap()
++            .into_inner()
++            .provider
++            .unwrap();
++        assert!(created.metadata.as_ref().unwrap().annotations.is_empty());
++
++        for (id, version) in [("", 1), (created.object_id(), 0)] {
++            let mut update = provider_config_update(&created);
++            let metadata = update
++                .get_mut()
++                .provider
++                .as_mut()
++                .unwrap()
++                .metadata
++                .as_mut()
++                .unwrap();
++            metadata.id = id.into();
++            metadata.resource_version = version;
++            metadata
++                .annotations
++                .insert(EXPECTED_PROFILE_BINDING.to_string(), binding.clone());
++            let err = handle_update_provider(&state, update).await.unwrap_err();
++            assert_eq!(err.code(), Code::InvalidArgument);
++        }
++
++        // A new revision of the same scoped profile cannot authorize publication.
++        stored.profile.as_mut().unwrap().description = "Changed profile".into();
++        state
++            .store
++            .put_if(
++                StoredProviderProfile::object_type(),
++                stored.object_id(),
++                stored.object_name(),
++                "default",
++                &stored.encode_to_vec(),
++                None,
++                WriteCondition::MatchResourceVersion(1),
++            )
++            .await
++            .unwrap();
++        let mut update = provider_config_update(&created);
++        update
++            .get_mut()
++            .provider
++            .as_mut()
++            .unwrap()
++            .metadata
++            .as_mut()
++            .unwrap()
++            .annotations
++            .insert(EXPECTED_PROFILE_BINDING.to_string(), binding);
++        let error = handle_update_provider(&state, update).await.unwrap_err();
++        assert_eq!(error.code(), Code::Aborted);
++        let unchanged = get_provider_record(state.store.as_ref(), "default", "worker")
++            .await
++            .unwrap();
++        assert_eq!(unchanged.metadata.unwrap().resource_version, 1);
++        assert!(unchanged.config.is_empty());
++
++        // A platform fallback cannot authorize a bound create after deletion.
++        state
++            .store
++            .delete(StoredProviderProfile::object_type(), stored.object_id())
++            .await
++            .unwrap();
++        let fallback = stored_provider_profile_for_workspace(custom_profile("worker-route"), "");
++        state.store.put_message(&fallback).await.unwrap();
++        let mut create = request();
++        create
++            .get_mut()
++            .provider
++            .as_mut()
++            .unwrap()
++            .metadata
++            .as_mut()
++            .unwrap()
++            .name = "another-worker".into();
++        let error = handle_create_provider(&state, create).await.unwrap_err();
++        assert_eq!(error.code(), Code::Aborted);
++        assert!(
++            state
++                .store
++                .get_message_by_name::<Provider>("default", "another-worker")
++                .await
++                .unwrap()
++                .is_none()
++        );
++    }
++
+     fn default_workspace_selector() -> openshell_core::proto::WorkspaceSelector {
+         openshell_core::proto::workspace_selector("default".to_string())
+     }
+@@ -10636,7 +10986,7 @@ mod tests {
+     #[tokio::test]
+     async fn update_provider_receipts_freeze_targets_before_credential_publication() {
+         let state = test_server_state().await;
+-        handle_create_provider(
++        let created = handle_create_provider(
+             &state,
+             authed_request(CreateProviderRequest {
+                 request_id: String::new(),
+@@ -10652,6 +11002,9 @@ mod tests {
+             }),
+         )
+         .await
++        .unwrap()
++        .into_inner()
++        .provider
+         .unwrap();
+         for name in ["first", "second", "late"] {
+             state
+@@ -10682,12 +11035,11 @@ mod tests {
+             &state,
+             authed_request(UpdateProviderRequest {
+                 request_id: String::new(),
+-                provider: Some(provider_with_credential_value(
+-                    "openai-local",
+-                    "openai",
+-                    "OPENAI_API_KEY",
+-                    "sk-second",
+-                )),
++                provider: Some(Provider {
++                    metadata: created.metadata.clone(),
++                    credentials: HashMap::from([("OPENAI_API_KEY".into(), "sk-second".into())]),
++                    ..Default::default()
++                }),
+                 credential_expiration_times: HashMap::new(),
+                 clear_credential_expiration_keys: Vec::new(),
+                 workspace_scope: Some(openshell_core::proto::workspace_selector(
+@@ -10798,12 +11150,11 @@ mod tests {
+             &state,
+             authed_request(UpdateProviderRequest {
+                 request_id: String::new(),
+-                provider: Some(provider_with_credential_value(
+-                    "openai-local",
+-                    "openai",
+-                    "OPENAI_API_KEY",
+-                    "sk-second",
+-                )),
++                provider: Some(Provider {
++                    metadata: initial.metadata.clone(),
++                    credentials: HashMap::from([("OPENAI_API_KEY".into(), "sk-second".into())]),
++                    ..Default::default()
++                }),
+                 credential_expiration_times: HashMap::new(),
+                 clear_credential_expiration_keys: Vec::new(),
+                 workspace_scope: Some(openshell_core::proto::workspace_selector(
+@@ -11422,7 +11773,7 @@ mod tests {
+     #[tokio::test]
+     async fn handle_update_provider_rejects_user_supplied_credential_handles() {
+         let state = test_server_state().await;
+-        create_provider_record(
++        let created = create_provider_record(
+             state.store.as_ref(),
+             "default",
+             provider_with_values("openai-local", "openai"),
+@@ -11430,15 +11781,13 @@ mod tests {
+         .await
+         .unwrap();
+ 
++        let mut update = provider_with_credential_handle("openai-local", "openai", "OPENAI_API_KEY");
++        update.metadata = created.metadata;
+         let err = handle_update_provider(
+             &state,
+             authed_request(UpdateProviderRequest {
+                 request_id: String::new(),
+-                provider: Some(provider_with_credential_handle(
+-                    "openai-local",
+-                    "openai",
+-                    "OPENAI_API_KEY",
+-                )),
++                provider: Some(update),
+                 credential_expiration_times: HashMap::new(),
+                 clear_credential_expiration_keys: Vec::new(),
+                 workspace_scope: Some(openshell_core::proto::workspace_selector(
+@@ -12693,10 +13042,7 @@ mod tests {
+                 authed_request(UpdateProviderRequest {
+                     request_id: String::new(),
+                     provider: Some(Provider {
+-                        metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+-                            name: "stable-refresh".to_string(),
+-                            ..Default::default()
+-                        }),
++                        metadata: provider.metadata.clone(),
+                         credentials: HashMap::from([(
+                             "ACCESS_TOKEN".to_string(),
+                             value.to_string(),
+@@ -14820,6 +15166,20 @@ mod tests {
+             .insert("NEW_CONFIG".to_string(), "new-value".to_string());
+         updated_provider.metadata.as_mut().unwrap().resource_version = current_version;
+ 
++        let mut wrong = updated_provider.clone();
++        wrong.metadata.as_mut().unwrap().id = "replacement-id".into();
++        let error = handle_update_provider(
++            &state,
++            authed_request(UpdateProviderRequest {
++                provider: Some(wrong),
++                workspace_scope: Some(default_workspace_selector()),
++                ..Default::default()
++            }),
++        )
++        .await
++        .unwrap_err();
++        assert_eq!(error.code(), Code::Aborted);
++
+         // Update should succeed
+         let response = handle_update_provider(
+             &state,
+@@ -15511,10 +15871,7 @@ mod tests {
+                     authed_request(UpdateProviderRequest {
+                         request_id: String::new(),
+                         provider: Some(Provider {
+-                            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+-                                name: "aws-update-guard".to_string(),
+-                                ..Default::default()
+-                            }),
++                            metadata: provider.metadata.clone(),
+                             credentials: HashMap::from([(key.to_string(), value.to_string())]),
+                             ..Default::default()
+                         }),
+diff --git a/crates/openshell-server/src/grpc/provider_readiness_tests.rs b/crates/openshell-server/src/grpc/provider_readiness_tests.rs
+index bfe729c..fb2e932 100644
+--- a/crates/openshell-server/src/grpc/provider_readiness_tests.rs
++++ b/crates/openshell-server/src/grpc/provider_readiness_tests.rs
+@@ -834,7 +834,8 @@ async fn attach_waiting_for_update_captures_published_revision_and_becomes_ready
+     // mutation guard while the attach request reaches that same guard.
+     let (store_hit, release_store) = state.credentials.gate_next_store();
+     let update_state = Arc::clone(&state);
+-    let replacement = provider("synthetic-second");
++    let mut replacement = provider("synthetic-second");
++    replacement.metadata.clone_from(&initial.metadata);
+     let update = tokio::spawn(async move {
+         super::super::provider::handle_update_provider(
+             &update_state,

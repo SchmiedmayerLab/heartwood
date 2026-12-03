@@ -25,7 +25,7 @@ from heartwood.core_adapter.external_actions import (
     ExternalActionProposal,
     ExternalActionRecord,
 )
-from heartwood.gateway._mcp_policy import McpDestination
+from heartwood.gateway._mcp_policy import McpDestination, McpServerError, tool_definition
 from heartwood.gateway._platform_planning import (
     PlanningRecordError,
     PlanningStateError,
@@ -55,6 +55,18 @@ _REQUEST_PROTOCOL = "mcp-tools-call"
 # Statuses that show the platform's admission decision. A failed operation may never have
 # reached the platform, and an unknown one has no answer, so neither records an admission.
 _ADMISSION = frozenset({"submitted", "queued", "running", "completed", "cancelled", "denied"})
+
+
+def listed_definitions(client: MCPClient, *, timeout: float) -> dict[str, str]:
+    """Read the current definitions on the connection that will use them."""
+    try:
+        tools = cast(list[Any], client.call_async_from_sync(client.list_tools, timeout=timeout))
+        definitions = {str(tool.name): tool_definition(tool) for tool in tools}
+        if len(definitions) == len(tools):
+            return definitions
+    except Exception:
+        pass
+    raise McpServerError("mcp-unavailable", "the research service did not list unique tools")
 
 
 def call_structured(
@@ -119,6 +131,12 @@ def operations_report(
     declared: PlatformOperationCapabilities | None = None
     if client is not None and project_id is not None:
         try:
+            name = destination.operations.capabilities_tool
+            current = listed_definitions(client, timeout=destination.call_timeout_seconds).get(name)
+            if _read_only(current) is not True or current != definitions.get(name):
+                raise ExternalActionError(
+                    "the capabilities tool has no matching read-only definition"
+                )
             declared = PlatformOperationCapabilities.model_validate_json(
                 json.dumps(
                     call_structured(
@@ -253,7 +271,7 @@ def link_operations(
     each researcher decision on it becomes a researcher decision record with the session
     event as audit reference; each observation is linked, and the first one that shows
     whether the platform admitted the work is recorded as its admission decision. Returns
-    the last sequence read.
+    the last processed sequence so a planning state failure is retried.
     """
     events = service.replay_events()
     if not events or events[-1].sequence <= after_sequence:
@@ -274,13 +292,14 @@ def link_operations(
             admitted.add(operation_id)
         if event.sequence <= after_sequence:
             continue
-        last = event.sequence
         try:
             _link_record(planning, record, event.event_id, admission=admission)
-        except (PlanningRecordError, PlanningStateError):
-            # The planning projection reports a damaged journal; a link that does not fit
-            # its plan revision is left out.
-            continue
+        except (PlanningStateError, OSError):
+            break
+        except PlanningRecordError:
+            # A record that does not fit its plan revision is permanently inapplicable.
+            pass
+        last = event.sequence
     return last
 
 

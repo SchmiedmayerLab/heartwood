@@ -63,6 +63,7 @@ class BackendErrorCode(StrEnum):
     MODEL_CONFIGURATION_INVALID = "HW-AGENT-011"
     PROVIDER_UNAVAILABLE = "HW-AGENT-012"
     SESSION_RUNTIME_INCOMPATIBLE = "HW-AGENT-013"
+    MODEL_INPUT_WINDOW_TOO_SMALL = "HW-AGENT-014"
     UNKNOWN = "HW-AGENT-999"
     WORKER_GATEWAY_INCAPABLE = "HW-WORKER-001"
 
@@ -72,6 +73,7 @@ _FATAL_BACKEND_ERROR_CODES = frozenset(
         BackendErrorCode.ACTION_OUTCOME_UNKNOWN.value,
         BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value,
         BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE.value,
+        BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL.value,
     }
 )
 
@@ -113,6 +115,11 @@ def backend_error_message(code: BackendErrorCode) -> str:
         BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE: (
             "This session was saved by a different agent runtime; keep its history "
             "and start a new session, or reopen it with the original Heartwood version"
+        ),
+        BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL: (
+            "The model's input window is too small for this session's tools; select a "
+            "model with a larger input window or enable fewer research services, and "
+            "continue in a new session"
         ),
         BackendErrorCode.UNKNOWN: "The agent runtime reported an error",
         BackendErrorCode.WORKER_GATEWAY_INCAPABLE: (
@@ -343,6 +350,7 @@ class BackendExecutionSettledEvent(_BackendEvent):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BackendTaskPlanEvent(_BackendEvent):
     tasks: tuple[BackendTask, ...]
+    originating_action_id: str | None = None
     kind: Literal[BackendEventKind.TASK_PLAN] = field(
         default=BackendEventKind.TASK_PLAN,
         init=False,
@@ -370,6 +378,8 @@ class BackendSubagentEvent(_BackendEvent):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BackendErrorEvent(_BackendEvent):
     error_code: BackendErrorCode
+    approval_preflight_refused: bool = False
+    action_id: str | None = None
     kind: Literal[BackendEventKind.ERROR] = field(
         default=BackendEventKind.ERROR,
         init=False,
@@ -393,6 +403,17 @@ type BackendEvent = (
 
 BackendEventSink = Callable[[tuple[BackendEvent, ...]], None]
 TokenDeltaSink = Callable[[str], None]
+
+
+@dataclass(frozen=True)
+class BackendEventPublisher:
+    """Deliver final events and try to publish progress between session commands."""
+
+    publish: BackendEventSink
+    try_publish_progress: Callable[[tuple[BackendEvent, ...]], bool]
+
+    def __call__(self, events: tuple[BackendEvent, ...]) -> None:
+        self.publish(events)
 
 
 class AgentBackend(Protocol):

@@ -91,28 +91,17 @@ cp "${runtime_root}/fixtures/synthetic/omop-like/"*.csv "${project}/input/"
 cd "${project}"
 
 echo "Checking direct model inference..."
-"${heartwood_python}" - "${inference}" <<'PY'
+"${heartwood_python}" - "${inference}" "${script_dir}" <<'PY'
 import json
 import os
 import sys
-from heartwood.gateway._managed_inference import managed_inference_client
 
-payload = {
-        "model": os.environ["HEARTWOOD_MANAGED_MODEL_ALIAS"],
-        "messages": [{"role": "user", "content": "Reply briefly that inference is ready."}],
-        "max_tokens": 256,
-        "temperature": 0,
-    }
-with managed_inference_client(os.environ, timeout=300) as client:
-    response = client.post("chat/completions", json=payload)
-    response.raise_for_status()
-    result = response.json()
-message = result["choices"][0]["message"]
-content = message.get("content") or message.get("reasoning_content")
-if not isinstance(content, str) or not content.strip():
-    raise SystemExit("direct model inference returned no content")
+sys.path.insert(0, sys.argv[2])
+from verify_coding_agent_e2e import probe_runtime_inference
+
+evidence = probe_runtime_inference(os.environ)
 with open(sys.argv[1], "w", encoding="utf-8") as file:
-    json.dump({"content_nonempty": True, "model": result.get("model")}, file)
+    json.dump(evidence, file)
     file.write("\n")
 PY
 
@@ -143,7 +132,7 @@ PY
 }
 
 run_heartwood models refresh heartwood | tee -a "${transcript}"
-run_heartwood models connect heartwood heartwood-managed-runtime | tee -a "${transcript}"
+run_heartwood models connect heartwood "${HEARTWOOD_MANAGED_MODEL_ALIAS}" | tee -a "${transcript}"
 run_heartwood models validate heartwood | tee -a "${transcript}"
 run_heartwood actions | tee -a "${transcript}"
 run_heartwood --session-id "${session_id}" \

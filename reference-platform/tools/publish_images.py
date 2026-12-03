@@ -8,7 +8,7 @@
 
 ``build`` builds the worker, runtime and hosted gateway images with
 ``images/worker/build-candidate-images.sh``, packages the sandbox gateway image from a
-verified gateway build, and builds the platform services and Funnel images, each as
+verified gateway build, and builds the platform services, Funnel and LiteLLM images, each as
 ``heartwood-<name>:publish``.
 It needs no registry credential.
 ``push`` pushes each image to ``REGISTRY/heartwood-<name>:sha-<commit>``, refuses to
@@ -45,6 +45,7 @@ IMAGES = (
     "sandbox-gateway",
     "platform-services",
     "funnel",
+    "litellm",
 )
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -91,6 +92,32 @@ def _native() -> Any:  # noqa: ANN401
     return module
 
 
+def _services_image(artifacts: Path, record: dict[str, Any], tag: str) -> None:
+    _run(
+        [
+            "docker",
+            "build",
+            "--platform",
+            f"linux/{record['architecture']}",
+            "--build-context",
+            f"openshell-cli={artifacts.resolve() / 'bin'}",
+            "--build-arg",
+            f"OPENSHELL_CLI_SHA256={record['binaries']['openshell']}",
+            "--file",
+            str(ROOT / "reference-platform/services/Dockerfile"),
+            "--tag",
+            tag,
+            str(ROOT),
+        ]
+    )
+
+
+def build_services(arguments: argparse.Namespace) -> None:
+    """Build the services image with the CLI from a verified gateway candidate."""
+    _, record = _native().verified_gateway(arguments.gateway_artifacts)
+    _services_image(arguments.gateway_artifacts, record, arguments.tag)
+
+
 def build_images(wheels: Path, artifacts: Path, commit: str, work: Path) -> None:
     """Build every image of the commit as heartwood-<name>:publish."""
     _run(
@@ -106,17 +133,7 @@ def build_images(wheels: Path, artifacts: Path, commit: str, work: Path) -> None
     manifest, record = native.verified_gateway(artifacts.resolve())
     gateway = native.gateway_image(artifacts.resolve(), manifest, record, work)
     _run(["docker", "tag", gateway, "heartwood-sandbox-gateway:publish"])
-    _run(
-        [
-            "docker",
-            "build",
-            "--file",
-            str(ROOT / "reference-platform/services/Dockerfile"),
-            "--tag",
-            "heartwood-platform-services:publish",
-            str(ROOT),
-        ]
-    )
+    _services_image(artifacts, record, "heartwood-platform-services:publish")
     funnel = work / "funnel"
     _run(
         [
@@ -125,6 +142,15 @@ def build_images(wheels: Path, artifacts: Path, commit: str, work: Path) -> None
             str(funnel),
             "--image",
             "heartwood-funnel:publish",
+        ]
+    )
+    _run(
+        [
+            "docker",
+            "build",
+            "--tag",
+            "heartwood-litellm:publish",
+            str(ROOT / "reference-platform/images/litellm"),
         ]
     )
 
@@ -301,6 +327,7 @@ def values(record: dict[str, Any]) -> str:
             f"  hostedGateway: {pinned['hosted-gateway']}",
             f"  modelRuntime: {pinned['runtime']}",
             f"  funnel: {pinned['funnel']}",
+            f"  litellm: {pinned['litellm']}",
             "hub:",
             "  worker:",
             f"    image: {pinned['worker']}",
@@ -338,6 +365,9 @@ def main() -> int:
     """Run the command named on the command line."""
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
+    services = commands.add_parser("build-services", help=build_services.__doc__)
+    services.add_argument("--gateway-artifacts", required=True, type=Path)
+    services.add_argument("--tag", required=True)
     built = commands.add_parser("build", help=build.__doc__)
     built.add_argument("--commit", required=True)
     built.add_argument("--wheels", required=True, type=Path)
@@ -353,7 +383,9 @@ def main() -> int:
     pinned.add_argument("--repository", default="SchmiedmayerLab/heartwood")
     arguments = parser.parse_args()
     try:
-        {"build": build, "push": publish, "values": pin}[arguments.command](arguments)
+        {"build": build, "build-services": build_services, "push": publish, "values": pin}[
+            arguments.command
+        ](arguments)
     except (RecordError, ValueError, subprocess.CalledProcessError) as error:
         print(f"publish_images: {error}", file=sys.stderr)
         return 1

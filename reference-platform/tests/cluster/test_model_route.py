@@ -18,9 +18,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import secrets
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from identity import (
@@ -41,6 +44,8 @@ SYNTHETIC = "synthetic-coder"
 # The probe stands where a Heartwood gateway pod would, which LiteLLM admits.
 GATEWAY_ROLE = {"heartwood.platform/role": "hosted-gateway"}
 WORKER_ROUTES = ["/v1/chat/completions", "/v1/models"]
+_DRAIN = "/heartwood/keys/drain"
+_FENCE_CREATION = "/heartwood/keys/fence-creation"
 
 
 class Proxy:
@@ -56,20 +61,32 @@ class Proxy:
     ) -> tuple[int, Any]:
         return request(self.cluster, self.pod, method, f"{LITELLM}{path}", key, body)
 
-    def generate(self, models: list[str], routes: list[str], budget: float) -> str:
+    def generate(
+        self, models: list[str], routes: list[str], budget: float, *, worker: bool = False
+    ) -> str:
+        body: dict[str, Any] = {"models": models, "allowed_routes": routes, "max_budget": budget}
+        if worker:
+            body["metadata"] = {"purpose": "worker", "heartwood_accounting": "1"}
         status, answer = self.call(
             self.master,
             "POST",
             "/key/generate",
-            {"models": models, "allowed_routes": routes, "max_budget": budget},
+            body,
         )
         assert status == 200, answer
         key = answer["key"]
         assert isinstance(key, str)
         return key
 
-    def chat(self, key: str, model: str = SYNTHETIC) -> tuple[int, Any]:
-        body = {"model": model, "messages": [{"role": "user", "content": "Say hello."}]}
+    def chat(
+        self, key: str, model: str = SYNTHETIC, *, max_tokens: int | None = None
+    ) -> tuple[int, Any]:
+        body: dict[str, object] = {
+            "model": model,
+            "messages": [{"role": "user", "content": "Say hello."}],
+        }
+        if max_tokens is not None:
+            body["max_tokens"] = max_tokens
         return self.call(key, "POST", "/v1/chat/completions", body)
 
 
@@ -214,6 +231,136 @@ def test_a_key_beyond_its_budget_is_refused_and_its_spending_is_recorded(proxy: 
         status, _ = proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})
     assert status == 200
     assert proxy.chat(key)[0] == 401
+
+
+def test_worker_key_drain_waits_for_an_admitted_stream(proxy: Proxy) -> None:
+    worker = proxy.generate([SYNTHETIC], WORKER_ROUTES, 1.0, worker=True)
+    release_key = proxy.generate([SYNTHETIC], WORKER_ROUTES, 1.0, worker=True)
+    marker = uuid4().hex
+    key = {"key": _hash(worker)}
+    route = "/v1/chat/completions"
+
+    def completion(action: str, *, stream: bool = False) -> dict[str, Any]:
+        return {
+            "model": SYNTHETIC,
+            "messages": [{"role": "user", "content": f"synthetic:settlement:{action}:{marker}"}],
+            "stream": stream,
+        }
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            stream = pool.submit(proxy.call, worker, "POST", route, completion("hold", stream=True))
+            try:
+                deadline = time.monotonic() + 25
+                while time.monotonic() < deadline:
+                    assert not stream.done(), "The stream ended before the admission fence"
+                    logs = proxy.cluster.kubectl(
+                        "logs", f"--namespace={PLATFORM}", "deployment/synthetic-model"
+                    )
+                    if f"Synthetic settlement probe is holding {marker}" in logs.stdout:
+                        break
+                    time.sleep(0.5)
+                else:
+                    pytest.fail("The synthetic provider did not admit the stream")
+
+                status, _ = proxy.call(worker, "POST", _DRAIN, key)
+                assert status in {401, 403}
+                pending = proxy.call(proxy.master, "POST", _DRAIN, key)
+                assert pending == (200, {"drained": False})
+                status, _ = proxy.chat(worker)
+                assert status in {401, 403}
+                pending = proxy.call(proxy.master, "POST", _DRAIN, key)
+                assert pending == (200, {"drained": False})
+            finally:
+                status, _ = proxy.call(release_key, "POST", route, completion("release"))
+                assert status == 200
+
+            status, body = stream.result()
+            assert status == 200
+            assert isinstance(body, str)
+            assert "data: [DONE]" in body
+
+        _expect_recorded_spend(proxy, _hash(worker), 0.00125)
+        _expect_recorded_spend(proxy, _hash(release_key), 0.00125)
+    finally:
+        keys = [_hash(worker), _hash(release_key)]
+        proxy.call(proxy.master, "POST", "/key/delete", {"keys": keys})
+
+
+def _expect_recorded_spend(proxy: Proxy, token: str, amount: float) -> None:
+    key = {"key": token}
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        status, receipt = proxy.call(proxy.master, "POST", _DRAIN, key)
+        assert status == 200
+        if receipt["drained"]:
+            assert receipt["spend"] == pytest.approx(amount)
+            replay = proxy.call(proxy.master, "POST", _DRAIN, key)
+            assert replay == (200, receipt)
+            return
+        time.sleep(1)
+    pytest.fail("The worker key did not drain after its request completed")
+
+
+def test_creation_fence_refuses_a_never_issued_worker_key(proxy: Proxy) -> None:
+    initial = "sk-" + secrets.token_hex(32)
+    pending = "sk-" + secrets.token_hex(32)
+    pending_hash = _hash(pending)
+    key = {"key": pending_hash}
+    generation: dict[str, Any] = {
+        "models": [SYNTHETIC],
+        "allowed_routes": WORKER_ROUTES,
+        "max_budget": 1.0,
+        "metadata": {"purpose": "worker", "heartwood_accounting": "1"},
+    }
+    status, _ = proxy.call(proxy.master, "POST", "/key/generate", {**generation, "key": initial})
+    assert status == 200
+    try:
+        status, _ = proxy.call(initial, "POST", _FENCE_CREATION, key)
+        assert status in {401, 403}
+        status, _ = proxy.call(proxy.master, "GET", f"/key/info?key={pending_hash}")
+        assert status == 404
+        fenced = proxy.call(proxy.master, "POST", _FENCE_CREATION, key)
+        assert fenced == (200, {"fenced": True})
+        replay = proxy.call(proxy.master, "POST", _FENCE_CREATION, key)
+        assert replay == fenced
+        status, _ = proxy.call(
+            proxy.master, "POST", "/key/generate", {**generation, "key": pending}
+        )
+        assert status >= 400
+        status, _ = proxy.call(proxy.master, "GET", f"/key/info?key={pending_hash}")
+        assert status == 404
+    finally:
+        keys = [_hash(initial), pending_hash]
+        proxy.call(proxy.master, "POST", "/key/delete", {"keys": keys})
+
+
+def test_finish_without_terminal_usage_keeps_worker_spend_pending(proxy: Proxy) -> None:
+    worker = proxy.generate([SYNTHETIC], WORKER_ROUTES, 1.0, worker=True)
+    token = _hash(worker)
+    body = {
+        "model": SYNTHETIC,
+        "messages": [{"role": "user", "content": f"synthetic:settlement:drop-usage:{uuid4().hex}"}],
+        "stream": True,
+    }
+    try:
+        status, reply = proxy.call(worker, "POST", "/v1/chat/completions", body)
+        assert status == 200
+        assert isinstance(reply, str)
+        assert '"finish_reason":"stop"' in reply.replace(" ", "")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            status, info = proxy.call(proxy.master, "GET", f"/key/info?key={token}")
+            assert status == 200
+            if info["info"]["spend"] > 0:
+                break
+            time.sleep(1)
+        else:
+            pytest.fail("The proxy did not apply the estimated spend for the interrupted response")
+        pending = proxy.call(proxy.master, "POST", _DRAIN, {"key": token})
+        assert pending == (200, {"drained": False})
+    finally:
+        proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})
 
 
 def _launch(proxy: Proxy) -> dict[str, Any]:

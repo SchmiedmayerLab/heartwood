@@ -70,30 +70,6 @@ if any(source.get(key) != value for key, value in expected.items()):
 verify_model_snapshot(root)
 PY
 
-"${heartwood_python}" - "${configuration}" <<'PY'
-import json
-import os
-import sys
-
-from heartwood.gateway import inspect_gpu_environment
-from heartwood.gateway import minimum_compute_capability_for_model
-
-payload = json.loads(sys.argv[1])
-configuration = payload["configuration"]
-environment = inspect_gpu_environment(os.environ.get("HEARTWOOD_PLATFORM", "generic"), os.environ)
-compatible, reason = environment.assess(
-    gpu_count=configuration["gpu_count"],
-    gpu_memory_bytes=configuration["minimum_gpu_memory_bytes"],
-    minimum_compute_capability=minimum_compute_capability_for_model(
-        model_id=configuration["model_snapshot"],
-        precision=configuration["precision"],
-    ),
-)
-print(reason)
-if not compatible or not environment.visible_devices:
-    raise SystemExit("the requested qualification requires compatible GPUs visible in this process")
-PY
-
 HEARTWOOD_VLLM_ROOT="${vllm_root}" \
 HEARTWOOD_VLLM_PYTHON="${vllm_python}" \
 HEARTWOOD_VLLM_EXECUTABLE="${vllm_executable}" \
@@ -101,31 +77,49 @@ HEARTWOOD_VLLM_EXECUTABLE="${vllm_executable}" \
 "${vllm_executable}" --version >/dev/null
 "${vllm_python}" - "${runtime_metadata}" <<'PY'
 import json
-import subprocess
 import sys
 from importlib.metadata import version
 
+import pynvml
 import torch
 
-query = subprocess.run(
-    [
-        "nvidia-smi",
-        "--query-gpu=index,name,memory.total,driver_version,compute_cap",
-        "--format=csv,noheader,nounits",
-    ],
-    check=True,
-    capture_output=True,
-    text=True,
-)
+# CUDA ordinals in this interpreter use the same visibility mask as vLLM.
+devices = []
+for ordinal in range(torch.cuda.device_count()):
+    device = torch.cuda.get_device_properties(ordinal)
+    devices.append({
+        "name": device.name,
+        "total_memory_bytes": device.total_memory,
+        "compute_capability": [device.major, device.minor],
+    })
+pynvml.nvmlInit()
+try:
+    driver_version = pynvml.nvmlSystemGetDriverVersion()
+finally:
+    pynvml.nvmlShutdown()
+
 payload = {
     "vllm_version": version("vllm"),
     "pytorch_version": version("torch"),
     "cuda_version": torch.version.cuda,
-    "visible_gpus": [line.strip() for line in query.stdout.splitlines() if line.strip()],
+    "driver_version": driver_version,
+    "visible_gpus": devices,
 }
 with open(sys.argv[1], "w", encoding="utf-8") as file:
     json.dump(payload, file, indent=2, sort_keys=True)
     file.write("\n")
+PY
+"${heartwood_python}" - "${runtime_root}" "${configuration}" "${runtime_metadata}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv[1]) / "images/generic/scripts"))
+from verify_coding_agent_e2e import verify_gpu_inventory
+
+configuration = json.loads(sys.argv[2])["configuration"]
+runtime = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+verify_gpu_inventory(configuration, runtime)
 PY
 
 export HEARTWOOD_LOCAL_RUNTIME_PROFILE="vllm-cuda"

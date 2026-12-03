@@ -49,6 +49,9 @@ from heartwood.gateway._project_file_editor import PROJECT_FILE_EDITOR_SPEC
 from heartwood.schemas.evaluation import EvaluationConfiguration
 from heartwood.schemas.execution import ExecutionBudget
 
+_TEST_CONTEXT_TOKENS = 32_768
+_TEST_OUTPUT_TOKENS = 4_096
+
 
 @pytest.mark.parametrize(
     ("is_input", "reset", "eligible"),
@@ -111,8 +114,8 @@ def _configuration() -> EvaluationConfiguration:
         runtime="TestLLM",
         openhands_version=version("openhands-sdk"),
         precision="not-applicable",
-        context_tokens=32768,
-        output_tokens=4096,
+        context_tokens=_TEST_CONTEXT_TOKENS,
+        output_tokens=_TEST_OUTPUT_TOKENS,
         tool_parser="native",
         skill_tree_digest="b" * 64,
         harness_revision="c" * 64,
@@ -190,6 +193,9 @@ def _gateway(
     *,
     backend_type: type[OpenHandsSdkBackend] = OpenHandsSdkBackend,
 ) -> SessionGateway:
+    llm.max_input_tokens = _TEST_CONTEXT_TOKENS
+    llm.max_output_tokens = _TEST_OUTPUT_TOKENS
+
     def service_factory(sessions_root: Path, session_id: str) -> SessionService:
         persistence = sessions_root / session_id / "openhands"
 
@@ -331,7 +337,9 @@ class _MeteredTestLLM(TestLLM):
             call_context,
             **kwargs,
         )
-        self.metrics.add_token_usage(80, 20, 0, 0, 32768, f"measured-{self.call_count}")
+        self.metrics.add_token_usage(
+            80, 20, 0, 0, _TEST_CONTEXT_TOKENS, f"measured-{self.call_count}"
+        )
         self.metrics.add_cost(0.01)
         return response.model_copy(update={"metrics": self.metrics.get_snapshot()})
 
@@ -692,7 +700,7 @@ def test_baseline_uses_reviewed_tools_and_a_separate_process_to_reproduce_and_re
             budget=ExecutionBudget(maximum_seconds=20),
         )
         assert verified.stop == "finished"
-        assert all(check.status == "passed" for check in verified.record.checks)
+        assert [check for check in verified.record.checks if check.status != "passed"] == []
         assert verification_llm.call_count == 3
     finally:
         verification_gateway.stop()

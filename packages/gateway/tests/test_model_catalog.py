@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
+import httpx
 import pytest
 
 from heartwood.gateway import (
@@ -26,13 +27,16 @@ from heartwood.gateway import (
     ProjectContext,
     ProviderModel,
     SessionGateway,
+    SessionRecoveryError,
     SubscriptionDeviceLogin,
     SubscriptionError,
     custom_model_connection,
     model_connections_from_mapping,
+    model_profile_from_preset,
 )
 from heartwood.gateway._model_catalog import _model_compatibility, active_model_connections
-from heartwood.schemas import PolicyProfile
+from heartwood.gateway._openhands_sdk import OpenHandsSdkBackend
+from heartwood.schemas import PlatformModelMetadata, PolicyProfile
 
 
 class _SubscriptionProvider:
@@ -566,6 +570,112 @@ def test_gateway_discovers_all_platform_models_and_materializes_one_profile(
     assert profile["credential_kind"] == "managed-identity"
     assert profile["aws_region_name"] == "us-west-2"
     assert profile["aws_profile_name"] == "research-runtime"
+
+
+@pytest.mark.parametrize("entry_point", ["connect", "bind"])
+@pytest.mark.parametrize(
+    ("binding", "declared_window", "served_fields", "budget", "error"),
+    [
+        ("32768", 65_536, {}, (28_672, 4_096), None),
+        (None, 32_768, {}, (28_672, 4_096), None),
+        (None, None, {"max_model_len": 65_536}, (61_440, 4_096), None),
+        (None, None, {"max_input_tokens": 32_768}, None, "managed runtime context is unknown"),
+        (None, None, {"max_model_len": 18_432}, None, "managed agent context window"),
+        ("invalid", None, {"max_model_len": 65_536}, None, "invalid"),
+    ],
+)
+def test_managed_model_budget_uses_the_running_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: str,
+    binding: str | None,
+    declared_window: int | None,
+    served_fields: dict[str, int],
+    budget: tuple[int, int] | None,
+    error: str | None,
+) -> None:
+    model_id = "heartwood-managed-runtime"
+    env = {"HEARTWOOD_LOCAL_RUNTIME_SOCKET": str(tmp_path / "private" / "model.sock")}
+    if binding is not None:
+        env["HEARTWOOD_LOCAL_MODEL_CONTEXT"] = binding
+    requested: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "other-model", "max_model_len": 131_072},
+                    {"id": model_id, **served_fields},
+                ]
+            },
+        )
+
+    def private_client(socket_env: Mapping[str, str]) -> httpx.Client:
+        assert socket_env["HEARTWOOD_LOCAL_RUNTIME_SOCKET"] == env["HEARTWOOD_LOCAL_RUNTIME_SOCKET"]
+        return httpx.Client(
+            base_url="http://127.0.0.1:8765/v1", transport=httpx.MockTransport(handle)
+        )
+
+    monkeypatch.setattr("heartwood.gateway._gateway.managed_inference_client", private_client)
+    connection = next(c for c in BUILT_IN_MODEL_CONNECTIONS if c.connection_id == "heartwood")
+    if declared_window is not None:
+        connection = replace(
+            connection,
+            model_metadata=(
+                PlatformModelMetadata(
+                    connection_id="heartwood",
+                    model_id=model_id,
+                    protocols=("chat",),
+                    context_window_tokens=declared_window,
+                    max_input_tokens=16_384,
+                    max_output_tokens=2_048,
+                ),
+            ),
+        )
+    gateway = SessionGateway(
+        project=_project(tmp_path / "project"),
+        env=env,
+        model_connections=(connection,),
+        model_catalog_service=ModelCatalogService(
+            openai_lister=lambda _connection, _key: (ProviderModel(model_id),),
+            compatibility=lambda _connection, _model: ("available", "verified", 50_000, True),
+        ),
+    )
+    try:
+        if entry_point == "connect":
+            if error is None:
+                gateway.connect_model("heartwood", model_id)
+                profile = gateway.config_store.load().model_settings.profile()
+                assert (profile.max_input_tokens, profile.max_output_tokens) == budget
+            else:
+                with pytest.raises(ModelCatalogError, match=error):
+                    gateway.connect_model("heartwood", model_id)
+                assert not gateway.config_store.load().model_settings.profiles
+        else:
+            saved = replace(
+                model_profile_from_preset("heartwood-managed", model_id),
+                profile_id="heartwood",
+                max_input_tokens=16_384,
+                max_output_tokens=2_048,
+            )
+            gateway.settings_store.save(gateway.settings_store.load().with_profile(saved))
+            gateway.select_model_profile("heartwood")
+            if error is None:
+                backend = gateway._service("managed-budget-test").backend
+                assert isinstance(backend, OpenHandsSdkBackend)
+                assert (
+                    backend.profile.max_input_tokens,
+                    backend.profile.max_output_tokens,
+                ) == budget
+            else:
+                with pytest.raises(SessionRecoveryError, match=error):
+                    gateway._service("managed-budget-test")
+            assert gateway.settings_store.load().profile() == saved
+        assert requested == (["/v1/models"] if binding is None and declared_window is None else [])
+    finally:
+        gateway.stop()
 
 
 def test_gateway_authorizes_discovery_before_retaining_transient_token(

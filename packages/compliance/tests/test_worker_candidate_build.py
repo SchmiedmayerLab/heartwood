@@ -347,7 +347,7 @@ def test_generated_revision_archives_are_pinned_by_content() -> None:
     sources = [
         gateway["source"],
         *gateway["cmake"].values(),
-        *gateway["cli"].values(),
+        *gateway["hosted_cli"].values(),
         *json.loads((candidate / "sources.json").read_text())["sources"].values(),
         *json.loads((candidate / "records.json").read_text())["sources"].values(),
     ]
@@ -357,6 +357,26 @@ def test_generated_revision_archives_are_pinned_by_content() -> None:
         if generated:
             assert source["url"].endswith("/tar.gz/" + source["revision"])
             assert "directory" not in source
+
+
+def test_openshell_inputs_name_the_canonical_repository() -> None:
+    gateway = json.loads((_ROOT / "images/worker/candidate/gateway.json").read_text())
+    assert gateway["source"]["url"].startswith(
+        "https://codeload.github.com/ai-openshell/openshell/"
+    )
+    releases = "https://github.com/ai-openshell/openshell/releases/download/"
+    cli = gateway["hosted_cli"]
+    assert all(item["url"].startswith(releases) for item in cli.values())
+    content = (_ROOT / "images/Dockerfile").read_text()
+    for arch in ("amd64", "arm64"):
+        stage = f"hosted-openshell-cli-{arch}"
+        pins = re.findall(
+            rf"^FROM scratch AS {stage}\n"
+            r"ADD --checksum=sha256:([0-9a-f]{64}) \\\n\s+(\S+) /openshell\.tar\.gz$",
+            content,
+            re.MULTILINE,
+        )
+        assert pins == [(cli[arch]["sha256"], cli[arch]["url"])], stage
 
 
 @pytest.fixture
@@ -492,22 +512,42 @@ def test_changed_archive_cannot_execute_build_code(
     assert not (tmp_path / "wheels/build-record.json").exists()
 
 
-@pytest.mark.parametrize("condition", ["valid", "missing-license", "duplicate-identity"])
+@pytest.mark.parametrize(
+    ("condition", "declared", "files"),
+    [
+        ("valid", ["LICENSE"], {"LICENSE": "Synthetic test license"}),
+        ("valid", ["LICENSE.md"], {"LICENSE.md": "Synthetic test license"}),
+        ("valid", ["LICENSE", "NOTICE"], {"LICENSE": "License", "NOTICE": "Notice"}),
+        ("refused", ["LICENSE"], {}),
+        ("refused", ["LICENSE"], {"LICENSE": ""}),
+        ("refused", ["LICENSE"], {"LICENSE": " \n\t"}),
+        ("refused", [], {"LICENSE": "Synthetic test license"}),
+        ("refused", ["LICENSE", "COPYING"], {"LICENSE": "Synthetic test license"}),
+        ("refused", ["NOTICE"], {"NOTICE": "Synthetic test notice"}),
+        ("duplicate-identity", ["LICENSE"], {"LICENSE": "Synthetic test license"}),
+    ],
+)
 def test_wheel_identity_requires_preserved_license_and_unambiguous_metadata(
-    builder: ModuleType, tmp_path: Path, condition: str
+    builder: ModuleType,
+    tmp_path: Path,
+    condition: str,
+    declared: list[str],
+    files: dict[str, str],
 ) -> None:
     wheel = tmp_path / "synthetic.whl"
     metadata = "Name: synthetic\nVersion: 1.0+heartwood.1\n"
+    metadata += "".join(f"License-File: {name}\n" for name in declared)
     if condition == "duplicate-identity":
         metadata += "Name: substituted\n"
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr("synthetic.dist-info/METADATA", metadata)
-        if condition != "missing-license":
-            archive.writestr("synthetic.dist-info/licenses/LICENSE", "Synthetic test license")
+        for name, content in files.items():
+            archive.writestr(f"synthetic.dist-info/licenses/{name}", content)
     if condition == "valid":
         assert builder._wheel_identity(wheel) == ("synthetic", "1.0+heartwood.1")
     else:
-        with pytest.raises(ValueError, match="Candidate wheel"):
+        match = "identity" if condition == "duplicate-identity" else "upstream license"
+        with pytest.raises(ValueError, match=match):
             builder._wheel_identity(wheel)
 
 
@@ -616,7 +656,17 @@ def test_gateway_tests_require_positive_results_and_preserve_build_limits(
     assert command[command.index("--config") + 1] == (
         "profile.release.package.openshell-server.opt-level=0"
     )
-    assert command[-3:] == ["delete", "--", "--test-threads=1"]
+    assert command[-9:] == [
+        "delete",
+        "--",
+        "--test-threads=1",
+        "mutation_replay",
+        "image_update_tests",
+        "update_provider_client_driven_cas",
+        "update_provider_stale_version_does_not_overwrite_stored_credential",
+        "update_provider_receipts_freeze_targets_before_credential_publication",
+        "update_provider_retirement_failure_preserves_publication_and_receipts",
+    ]
     assert json.loads((tmp_path / "gateway-test-command.json").read_text()) == command
 
 
@@ -634,7 +684,6 @@ def test_gateway_regression_failure_prevents_binary_build(
         "source": {},
         "patches": [],
         "cmake": {"amd64": {}},
-        "cli": {"amd64": {}},
         "images": {"rust": "rust@sha256:" + "a" * 64},
     }
     monkeypatch.setattr(builder, "_gateway_configuration", lambda: (manifest, b"manifest"))
@@ -668,7 +717,6 @@ def test_gateway_objects_are_not_reused_across_manifests(
         "source": {},
         "patches": [],
         "cmake": {"amd64": {}},
-        "cli": {"amd64": {}},
         "images": {"rust": "rust@sha256:" + "a" * 64},
     }
 
@@ -709,7 +757,6 @@ def test_gateway_build_enables_and_records_both_compute_drivers(
         "source": {"revision": "reviewed"},
         "patches": [],
         "cmake": {"amd64": {}},
-        "cli": {"amd64": {}},
         "images": {"rust": "rust@sha256:" + "a" * 64, "gateway_base": "base@sha256:" + "b" * 64},
     }
 
@@ -732,10 +779,13 @@ def test_gateway_build_enables_and_records_both_compute_drivers(
             binary = Path(target.split("src=")[1].split(",dst=")[0]) / "release/openshell-gateway"
             binary.parent.mkdir(parents=True)
             binary.write_text("synthetic gateway")
+            binary.with_name("openshell").write_text("synthetic patched CLI")
         else:
             Path(command[command.index("--iidfile") + 1]).write_text("sha256:" + "c" * 64)
 
     def check_output(command: list[str], **_kwargs: object) -> str:
+        if "/target/release/openshell" in command:
+            return "openshell 0.1.9+heartwood.1"
         return "linux/amd64" if "info" in command else "openshell-gateway 0.1.9+heartwood.1"
 
     monkeypatch.setattr(builder, "_gateway_configuration", lambda: (manifest, b"manifest"))
@@ -746,6 +796,9 @@ def test_gateway_build_enables_and_records_both_compute_drivers(
     builder.build_gateway(output, tmp_path / "cache")
     features = ["telemetry", "compute-driver-docker", "compute-driver-kubernetes", "vendored-z3"]
     build, package = commands
+    assert "openshell-cli" in build
+    assert "openshell" in build
+    assert (output / "bin/openshell").read_text() == "synthetic patched CLI"
     assert build[build.index("--features") + 1] == ",".join(features)
     assert "--no-default-features" in build
     # The image comes from the upstream Dockerfile of the pinned source.
@@ -857,4 +910,5 @@ def test_candidate_application_install_keeps_bundled_skills_verifiable(tmp_path:
         "aggregate-export",
         "baseline-model",
         "omop-cohort-summary",
+        "workload-prediction",
     }

@@ -178,7 +178,7 @@ def validate_result_transition(
         return
     if (
         previous.phase == "submitting"
-        and current.phase in {"unknown", "submitted"}
+        and current.phase in {"authorized", "expired", "unknown", "submitted"}
         and current.decision == previous.decision
     ):
         return

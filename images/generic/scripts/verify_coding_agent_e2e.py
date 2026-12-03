@@ -12,11 +12,19 @@ import argparse
 import json
 import os
 import tomllib
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
 from heartwood.audit import AuditLog
+from heartwood.gateway import (
+    GpuDevice,
+    managed_inference_client,
+    managed_model_token_budgets,
+    minimum_compute_capability_for_model,
+)
+from heartwood.gateway._gateway import _served_model_context
 from heartwood.session import SessionEvent
 
 _TEST_ID = "heartwood.coding-agent-e2e.v1"
@@ -27,6 +35,40 @@ _REQUIRED_EVENT_KINDS = {
     "tool.execution.recorded",
     "tool_call.proposed",
 }
+
+
+def probe_runtime_inference(env: Mapping[str, str]) -> dict[str, object]:
+    """Check short inference and record the window exposed by the GPU server."""
+    model_id = env["HEARTWOOD_MANAGED_MODEL_ALIAS"]
+    with managed_inference_client(env, timeout=300) as client:
+        if "HEARTWOOD_GPU_CONFIGURATION_ID" in env:
+            response = client.get("models")
+            response.raise_for_status()
+            context = _served_model_context(response.json(), model_id)
+            if context is None:
+                raise ValueError(f"GPU runtime did not report a context window for {model_id}")
+        else:
+            context = int(env["HEARTWOOD_LOCAL_MODEL_CONTEXT"])
+        response = client.post(
+            "chat/completions",
+            json={
+                "model": model_id,
+                "messages": [{"role": "user", "content": "Reply briefly that inference is ready."}],
+                "max_tokens": 256,
+                "temperature": 0,
+            },
+        )
+        response.raise_for_status()
+        result = response.json()
+    message = result["choices"][0]["message"]
+    content = message.get("content") or message.get("reasoning_content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("direct model inference returned no content")
+    return {
+        "content_nonempty": True,
+        "model": result.get("model"),
+        "runtime_context_window": context,
+    }
 
 
 def verify_run(
@@ -153,6 +195,23 @@ def verify_run(
     inference = json.loads(inference_path.read_text(encoding="utf-8"))
     if inference.get("content_nonempty") is not True:
         raise ValueError("direct model inference did not return content")
+    context = inference.get("runtime_context_window")
+    if type(context) is not int:
+        raise ValueError("qualification has no configured runtime context")
+    expected_input, expected_output = managed_model_token_budgets(context)
+    agent_states = list(events_path.parent.glob("openhands/*/base_state.json"))
+    if len(agent_states) != 1:
+        raise ValueError("qualification requires one persisted OpenHands agent for the session")
+    state = _mapping(json.loads(agent_states[0].read_text(encoding="utf-8")))
+    llm = _mapping(_mapping(state.get("agent")).get("llm"))
+    if (llm.get("max_input_tokens"), llm.get("max_output_tokens")) != (
+        expected_input,
+        expected_output,
+    ):
+        raise ValueError("effective agent token limits do not match the managed runtime budget")
+    native_tool_calling = llm.get("native_tool_calling")
+    if type(native_tool_calling) is not bool:
+        raise ValueError("qualification has no effective agent tool mode")
 
     replay = replay_path.read_text(encoding="utf-8")
     replay_markers = {
@@ -192,6 +251,14 @@ def verify_run(
         "event_count": len(events),
         "audit_event_count": len(audit_events),
         "tool_execution_count": len(tool_executions),
+        "agent_token_limits": {
+            "runtime_context_window": context,
+            "max_input_tokens": expected_input,
+            "max_output_tokens": expected_output,
+        },
+        "agent_tool_mode": (
+            "openhands-native" if native_tool_calling else "openhands-prompt-conversion"
+        ),
         "checks": {
             "model_loaded_and_inferred": True,
             "tool_call_proposed": True,
@@ -224,21 +291,70 @@ def _configuration(root: Path, configuration_id: str) -> dict[str, Any]:
     raise ValueError(f"unknown GPU qualification configuration: {configuration_id}")
 
 
+def verify_gpu_inventory(configuration: dict[str, Any], runtime: dict[str, Any]) -> None:
+    """Check the exact CUDA-visible devices against the requested hardware row."""
+    devices = runtime.get("visible_gpus")
+    if not isinstance(devices, list) or len(devices) != configuration["gpu_count"]:
+        raise ValueError("observed CUDA-visible GPU count differs from the qualification row")
+    expected_name = configuration["gpu_model"].casefold().removeprefix("nvidia ")
+    minimum_memory = configuration["minimum_gpu_memory_bytes"]
+    minimum_capability = minimum_compute_capability_for_model(
+        model_id=configuration["model_snapshot"], precision=configuration["precision"]
+    )
+    for ordinal, raw_device in enumerate(devices):
+        device = _mapping(raw_device)
+        name = device.get("name")
+        memory = device.get("total_memory_bytes")
+        capability = device.get("compute_capability")
+        if not isinstance(name, str) or name.casefold().removeprefix("nvidia ") != expected_name:
+            raise ValueError("observed CUDA-visible GPU name differs from the qualification row")
+        if type(memory) is not int or memory < minimum_memory:
+            raise ValueError("observed per-device GPU memory is below the qualification minimum")
+        if (
+            not isinstance(capability, list)
+            or len(capability) != 2
+            or any(type(part) is not int for part in capability)
+        ):
+            raise ValueError("qualification requires an observed GPU compute capability")
+        major, minor = capability
+        observed = GpuDevice(
+            index=ordinal,
+            name=name,
+            total_memory_bytes=memory,
+            free_memory_bytes=0,
+            driver_version=str(runtime.get("driver_version", "")),
+            compute_capability=(major, minor),
+        )
+        if issue := observed.modern_vllm_issue:
+            raise ValueError(issue)
+        if minimum_capability is not None and (major, minor) < minimum_capability:
+            raise ValueError("observed GPU compute capability is below the model minimum")
+
+
 def _report(summary: dict[str, object], root: Path) -> dict[str, object]:
     configuration_id = os.environ.get("HEARTWOOD_GPU_CONFIGURATION_ID")
     configuration = _configuration(root, configuration_id) if configuration_id is not None else None
+    limits = _mapping(summary.get("agent_token_limits"))
+    if configuration is not None:
+        if limits.get("runtime_context_window") != configuration.get("context_window"):
+            raise ValueError("served runtime context differs from the GPU qualification row")
+        if summary.get("agent_tool_mode") != configuration.get("agent_tool_mode"):
+            raise ValueError("effective agent tool mode differs from the GPU qualification row")
     runtime_metadata_path = os.environ.get("HEARTWOOD_QUALIFICATION_RUNTIME_METADATA")
     runtime_metadata = (
         json.loads(Path(runtime_metadata_path).read_text(encoding="utf-8"))
         if runtime_metadata_path
         else {}
     )
+    if configuration is not None:
+        verify_gpu_inventory(configuration, _mapping(runtime_metadata))
     return {
         "schema_version": "heartwood.coding-agent-qualification.v1",
         "qualification_test": _TEST_ID,
         "status": "passed",
         "recorded_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
-        "platform": os.environ.get("HEARTWOOD_PLATFORM", "generic"),
+        "evidence_scope": "hardware" if configuration is not None else "runtime",
+        "target_platform": None if configuration is None else configuration.get("platform"),
         "configuration_id": configuration_id,
         "configuration": configuration,
         "runtime": runtime_metadata,

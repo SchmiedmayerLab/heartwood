@@ -13,12 +13,13 @@ from typing import Literal
 
 DEFAULT_LOCAL_CONTEXT_WINDOW = 32_768
 MINIMUM_LOCAL_CONTEXT_WINDOW = 2_048
-MINIMUM_AGENT_CONTEXT_WINDOW = 16_384
-MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW = 18_432
+# The smallest runtime window whose OpenHands input holds the session's fixed prompt and
+# leaves condensation room for the researcher's latest message.
+MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW = 32_768
+MINIMUM_AGENT_CONTEXT_WINDOW = 28_672
 MAXIMUM_LOCAL_CONTEXT_WINDOW = 1_048_576
 LOCAL_CONTEXT_WINDOW_TIERS = (
     MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW,
-    32_768,
     65_536,
     131_072,
     262_144,
@@ -62,7 +63,7 @@ def plan_local_context_window(
     if not MINIMUM_LOCAL_CONTEXT_WINDOW <= model_limit <= MAXIMUM_LOCAL_CONTEXT_WINDOW:
         raise ValueError(
             f"model context limit must be between {MINIMUM_LOCAL_CONTEXT_WINDOW} and "
-            f"{MAXIMUM_LOCAL_CONTEXT_WINDOW} tokens"
+            f"{MAXIMUM_LOCAL_CONTEXT_WINDOW:,} tokens"
         )
     if model_limit < MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW:
         raise ValueError(
@@ -163,8 +164,8 @@ def managed_model_token_budgets(context_window: int) -> tuple[int, int]:
     if not MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW <= context_window <= MAXIMUM_LOCAL_CONTEXT_WINDOW:
         raise ValueError(
             f"managed agent context window must be between "
-            f"{MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW} and "
-            f"{MAXIMUM_LOCAL_CONTEXT_WINDOW} tokens"
+            f"{MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW:,} and "
+            f"{MAXIMUM_LOCAL_CONTEXT_WINDOW:,} tokens"
         )
     output_budget = min(4096, max(512, context_window // 8))
     output_budget = min(output_budget, context_window - MINIMUM_AGENT_CONTEXT_WINDOW)

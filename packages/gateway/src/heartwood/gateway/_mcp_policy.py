@@ -62,12 +62,17 @@ type McpAuthenticationStatus = Literal["missing", "valid", "expired", "unknown-e
 
 
 class McpServerError(ValueError):
-    """A refused research service operation, reported with its stable diagnostic code."""
+    """A refused research service operation or unavailable agent planning tools.
 
-    def __init__(self, check_id: str, message: str) -> None:
-        self.code = diagnostic_for(check_id).code
-        self.detail = message
-        super().__init__(f"{self.code}: {message}")
+    Either is reported with its stable diagnostic code.
+    """
+
+    def __init__(self, check_id: str, message: str | None = None) -> None:
+        """Without a message, the refusal shows the diagnostic's recovery step."""
+        diagnostic = diagnostic_for(check_id)
+        self.code = diagnostic.code
+        self.detail = diagnostic.next_action if message is None else message
+        super().__init__(f"{self.code}: {self.detail}")
 
 
 class McpOperationProfile(BaseModel):
@@ -440,6 +445,7 @@ class McpServerSetting:
     url: str
     enabled: bool = False
     tools: tuple[McpToolSelection, ...] = ()
+    proposal_tool_sha256: str | None = None
 
     def validate(self) -> None:
         """Validate identity, endpoint syntax and tool selections."""
@@ -453,6 +459,11 @@ class McpServerSetting:
             server_url(self.url)
         except McpServerError as error:
             raise ValueError(error.detail) from None
+        if (
+            self.proposal_tool_sha256 is not None
+            and re.fullmatch(r"[a-f0-9]{64}", self.proposal_tool_sha256) is None
+        ):
+            raise ValueError("invalid MCP proposal tool digest")
         names = [tool.name for tool in self.tools]
         if len(names) != len(set(names)):
             raise ValueError("MCP tool selections must be unique")
@@ -484,6 +495,7 @@ def mcp_server_from_mapping(value: object) -> McpServerSetting:
         "url",
         "enabled",
         "tools",
+        "proposal_tool_sha256",
     }:
         raise ValueError("mcp_servers entries contain unsupported fields")
     tools = value.get("tools", [])
@@ -497,11 +509,15 @@ def mcp_server_from_mapping(value: object) -> McpServerSetting:
     for key in ("server_id", "label", "url"):
         if not isinstance(value.get(key), str):
             raise ValueError(f"mcp_servers {key} must be a string")
+    proposal_digest = value.get("proposal_tool_sha256")
+    if "proposal_tool_sha256" in value and not isinstance(proposal_digest, str):
+        raise ValueError("mcp_servers proposal_tool_sha256 must be a string")
     setting = McpServerSetting(
         server_id=value["server_id"],
         label=value["label"],
         url=value["url"],
         enabled=enabled,
+        proposal_tool_sha256=proposal_digest,
         tools=tuple(
             McpToolSelection(name=str(item["name"]), definition=str(item["definition"]))
             for item in tools
@@ -518,6 +534,11 @@ def mcp_server_mapping(setting: McpServerSetting) -> dict[str, object]:
         "label": setting.label,
         "url": setting.url,
         "enabled": setting.enabled,
+        **(
+            {"proposal_tool_sha256": setting.proposal_tool_sha256}
+            if setting.proposal_tool_sha256
+            else {}
+        ),
         "tools": [{"name": tool.name, "definition": tool.definition} for tool in setting.tools],
     }
 

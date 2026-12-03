@@ -471,7 +471,12 @@ def test_responses_api_restart_preserves_matched_tool_history(
         first.handle(_responses_command(command_id="responses-start"))
         original_group = _wait_for_pending_action_group(first)
 
-        assert tuple(action.tool_call_id for action in original_group.actions) == call_ids
+        action_ids = tuple(action.tool_call_id for action in original_group.actions)
+        assert len(set(action_ids)) == len(calls)
+        assert set(action_ids).isdisjoint(call_ids)
+        assert tuple(action.arguments["command"] for action in original_group.actions) == tuple(
+            command for _call_id, command, _filename, _content in calls
+        )
         assert len(mock_provider.state.requests) == 1
         assert not any(
             (tmp_path / "project" / filename).exists()
@@ -509,6 +514,11 @@ def test_responses_api_restart_preserves_matched_tool_history(
         assert _event_count(events, EventKind.APPROVAL_RECORDED) == 1
         assert _event_count(events, EventKind.CONFIRMATION_RESOLVED) == len(calls)
         assert _event_count(events, EventKind.TOOL_EXECUTION_RECORDED) == len(calls)
+        assert {
+            event.payload["tool_call_id"]
+            for event in events
+            if event.kind == EventKind.TOOL_EXECUTION_RECORDED
+        } == set(action_ids)
         assert _agent_messages(events) == ["The synthetic files were created once."]
         assert not _error_events(events)
 
@@ -592,7 +602,7 @@ def _service(
         base_url=provider.base_url,
         credential_kind="environment",
         api_key_env=_API_KEY_NAME,
-        max_input_tokens=16_384,
+        max_input_tokens=32_768,
         max_output_tokens=256,
     )
     return _service_for_profile(
@@ -613,7 +623,7 @@ def _responses_service(
         base_url=provider.base_url,
         credential_kind="environment",
         api_key_env=_API_KEY_NAME,
-        max_input_tokens=16_384,
+        max_input_tokens=32_768,
         max_output_tokens=256,
     )
     return _service_for_profile(

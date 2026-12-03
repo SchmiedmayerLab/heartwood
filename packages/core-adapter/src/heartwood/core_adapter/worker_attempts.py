@@ -245,6 +245,7 @@ class WorkerAttemptLease:
         self._runtime = record.runtime
         self._owns_writer = owns_writer
         self._fenced = False
+        self._history_integrity_failed = False
         self._on_fenced: Callable[[], None] | None = None
         self._runtime_observer: Callable[[WorkerRuntimeBinding], None] | None = None
         self._runtime_observed: float | None = None
@@ -302,11 +303,18 @@ class WorkerAttemptLease:
             self._runtime_observer = observer
         self.ensure_active()
 
-    def fence(self) -> None:
+    @property
+    def history_integrity_failed(self) -> bool:
+        """Report a contradiction detected by the trusted worker reader."""
+        with self._lock:
+            return self._history_integrity_failed
+
+    def fence(self, *, history_integrity_failed: bool = False) -> None:
         """Permanently close this capability without claiming infrastructure revocation."""
         with self._lock:
             notify = None if self._fenced else self._on_fenced
             self._fenced = True
+            self._history_integrity_failed |= history_integrity_failed
         if notify is not None:
             notify()
 

@@ -42,9 +42,13 @@ Precision, tool parser, context, tensor parallelism and pinned revision are show
 
 | Tier | Model Configuration | Qualified On | Download | GPU Memory | Recommended RAM | Recommended Free Disk | Default Context | Estimated Runtime Startup |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| Standard | Qwen2.5 7B Instruct Q4_K_M, CPU | Generic platform (containers) | 4.36 GiB | None | 32 GB | 50 GB | 32,768 | Hardware dependent |
-| Powerful | Qwen3 Coder 30B W4A16 AWQ | Terra, 2 x T4 | 16.81 GiB | 2 x 16 GB | 120 GB | 50 GB | 18,432 | 2-15 minutes |
-| Maximum capability | Muse Glimmer 30B BF16 | Carina, 2 x L40S | 55.49 GiB | 2 x 48 GB | 128 GB | 96 GB | 32,768 | 5-20 minutes |
+| Standard | Qwen2.5 7B Instruct Q4_K_M, CPU | Historical container run | 4.36 GiB | None | 32 GB | 50 GB | 32,768 | Hardware dependent |
+| Powerful | Qwen3 Coder 30B W4A16 AWQ | Not qualified at 32,768 tokens; see [GPU Compatibility](../reference/gpu-compatibility.md#historical-qualifications) | 16.81 GiB | 2 x 20 GB | 120 GB | 50 GB | 32,768 | 2-15 minutes |
+| Maximum capability | Muse Glimmer 30B BF16 | Historical Carina run on 2 x L40S | 55.49 GiB | 2 x 48 GB | 128 GB | 96 GB | 32,768 | 5-20 minutes |
+
+The July 20, 2026 container acceptance recorded in Heartwood PR #69 exercised Qwen2.5 7B Instruct Q4_K_M on the CPU runtime.
+The run predates verification of the current 28,672-token input and 4,096-token output budgets.
+The selector lists this configuration for explicit evaluation.
 
 These values are planning estimates; the selection screen reports the exact values from the release catalog before making changes.
 Startup time is measured once the model is in the project cache, and later starts reuse the verified snapshot.

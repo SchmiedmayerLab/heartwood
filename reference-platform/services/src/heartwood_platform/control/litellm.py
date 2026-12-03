@@ -15,11 +15,12 @@ place of the key, so no key is stored.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -39,6 +40,7 @@ class KeyInfo:
 
     spend: Decimal
     max_budget: Decimal | None
+    status: Literal["active", "expired", "revoked", "deleted"]
 
 
 def _amount(value: object) -> Decimal:
@@ -63,6 +65,12 @@ class LiteLLM:
         self._client = client
         self._master_key = master_key
 
+    def rotation_key(self, request_id: str) -> str:
+        """Reproduce one successor credential without persisting the secret."""
+        message = f"heartwood worker key rotation v1\0{request_id}".encode()
+        value = hmac.digest(self._master_key().encode(), message, "sha256")
+        return f"sk-{value.hex()}"
+
     def _call(self, method: str, path: str, **arguments: Any) -> dict[str, Any]:  # noqa: ANN401
         response = self._client.request(
             method, path, headers={"Authorization": f"Bearer {self._master_key()}"}, **arguments
@@ -84,6 +92,7 @@ class LiteLLM:
         max_budget: Decimal,
         metadata: dict[str, str],
         max_parallel_requests: int | None = None,
+        requested_key: str | None = None,
     ) -> str:
         """Create a key for listed models and routes, with a budget, and return it.
 
@@ -101,6 +110,7 @@ class LiteLLM:
                 "allowed_routes": list(allowed_routes),
                 "max_budget": _budget(max_budget),
                 "metadata": metadata,
+                **({"key": requested_key} if requested_key is not None else {}),
                 **(
                     {}
                     if max_parallel_requests is None
@@ -111,6 +121,8 @@ class LiteLLM:
         key = document.get("key")
         if not isinstance(key, str) or not key.startswith("sk-"):
             raise InferenceGatewayError("the proxy returned no key")
+        if requested_key is not None and key != requested_key:
+            raise InferenceGatewayError("the proxy returned a different key")
         return key
 
     def update_key(
@@ -131,7 +143,7 @@ class LiteLLM:
         self._call("POST", "/key/update", json=fields)
 
     def key_info(self, token: str) -> KeyInfo | None:
-        """Return the spending and budget of the key with a hash, or None if it is gone."""
+        """Return a live or archived key record, or None when the hash is unknown."""
         response = self._client.get(
             "/key/info",
             params={"key": token},
@@ -145,11 +157,22 @@ class LiteLLM:
         info = document.get("info") if isinstance(document, dict) else None
         if not isinstance(info, dict):
             raise InferenceGatewayError("the proxy answered /key/info without the key")
+        spend = _amount(info.get("spend", 0))
         budget = info.get("max_budget")
+        status = info.get("status")
+        if status not in ("active", "expired", "revoked", "deleted"):
+            raise InferenceGatewayError("the proxy returned an unknown key status")
         return KeyInfo(
-            spend=_amount(info.get("spend", 0)),
+            spend=spend,
             max_budget=None if budget is None else _amount(budget),
+            status=status,
         )
+
+    def fence_key_creation(self, token: str) -> None:
+        """Prevent a late generation request from recreating a retired key."""
+        reply = self._call("POST", "/heartwood/keys/fence-creation", json={"key": token})
+        if reply.get("fenced") is not True:
+            raise InferenceGatewayError("the proxy did not fence worker key creation")
 
     def delete_key(self, token: str) -> None:
         """Delete the key with a hash, whether or not it exists."""
@@ -162,3 +185,12 @@ class LiteLLM:
             raise InferenceGatewayError(
                 f"the proxy answered /key/delete with {response.status_code}"
             )
+
+    def drain_key(self, token: str) -> Decimal | None:
+        """Close admission and return the recorded spend once admitted calls are accounted for."""
+        reply = self._call("POST", "/heartwood/keys/drain", json={"key": token})
+        if reply.get("drained") is False and reply.get("spend") is None:
+            return None
+        if reply.get("drained") is True:
+            return _amount(reply.get("spend"))
+        raise InferenceGatewayError("the proxy returned an invalid key drain result")

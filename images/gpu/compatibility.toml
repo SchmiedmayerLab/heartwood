@@ -23,10 +23,7 @@ cuda_13_qualified = false
 
 [[configurations]]
 configuration_id = "carina-2xl40s-muse-glimmer-30b-bf16"
-status = "qualified"
-evaluated_at = "2026-08-14"
-observed_driver_version = "590.48.01"
-evidence = "https://github.com/SchmiedmayerLab/heartwood/pull/119"
+status = "unvalidated"
 platform = "carina"
 gpu_model = "NVIDIA L40S"
 gpu_count = 2
@@ -48,32 +45,23 @@ qualification_test = "heartwood.coding-agent-e2e.v1"
 startup_seconds_min = 300
 startup_seconds_max = 1200
 
-[[configurations]]
-configuration_id = "terra-2xt4-qwen3-coder-30b-awq"
-status = "qualified"
-evaluated_at = "2026-08-15"
-observed_driver_version = "535.154.05"
-evidence = "https://github.com/SchmiedmayerLab/heartwood/pull/119"
-platform = "terra"
-gpu_model = "NVIDIA T4"
+[[historical_configurations]]
+configuration_id = "carina-2xl40s-muse-glimmer-30b-bf16-2026-08-14"
+platform = "carina"
+gpu_model = "NVIDIA L40S"
 gpu_count = 2
-minimum_gpu_memory_bytes = 15000000000
-model_snapshot = "qwen3-coder-30b-a3b-instruct-w4a16-awq-vllm"
-model_repository = "YCWTG/Qwen3-Coder-30B-A3B-Instruct-W4A16-mixed-AWQ"
-model_revision = "e69e73813144d9b715648d8384b3f2c035397411"
-precision = "W4A16 AWQ"
-context_window = 18432
+model_repository = "meta-models/Muse-Glimmer-30B"
+model_revision = "a4e59da52a7bc87ae7251dd5545c0dd437c44b68"
+precision = "BF16"
+context_window = 32768
 tensor_parallel_size = 2
-tool_call_parser = "qwen3_coder"
-agent_tool_mode = "openhands-native"
-enforce_eager = true
+tool_call_parser = "muse_glimmer"
+reasoning_parser = "muse_glimmer"
 vllm_version = "0.27.2rc1.dev77+gac7509e2b.cu129"
-pytorch_version = "2.13.0+cu129"
-cuda_version = "12.9"
-minimum_driver_version = "525.60.13"
-qualification_test = "heartwood.coding-agent-e2e.v1"
-startup_seconds_min = 120
-startup_seconds_max = 900
+evaluated_at = "2026-08-14"
+observed_driver_version = "590.48.01"
+evidence = "https://github.com/SchmiedmayerLab/heartwood/pull/119"
+reason = "This run used a 32,768-token vLLM context. It did not verify the current managed-agent input and output budgets."
 
 [[historical_configurations]]
 configuration_id = "carina-l40s-qwen3-coder-30b-fp8"
@@ -90,6 +78,25 @@ evaluated_at = "2026-07-21"
 observed_driver_version = "590.48.01"
 evidence = "https://github.com/SchmiedmayerLab/heartwood/pull/72"
 reason = "This configuration passed Heartwood qualification on vLLM 0.25.1, but that evidence does not qualify the current packaged runtime."
+
+[[historical_configurations]]
+configuration_id = "terra-2xt4-qwen3-coder-30b-awq"
+platform = "terra"
+gpu_model = "NVIDIA T4"
+gpu_count = 2
+model_repository = "YCWTG/Qwen3-Coder-30B-A3B-Instruct-W4A16-mixed-AWQ"
+model_revision = "e69e73813144d9b715648d8384b3f2c035397411"
+precision = "W4A16 AWQ"
+context_window = 18432
+tensor_parallel_size = 2
+tool_call_parser = "qwen3_coder"
+agent_tool_mode = "openhands-native"
+enforce_eager = true
+vllm_version = "0.27.2rc1.dev77+gac7509e2b.cu129"
+evaluated_at = "2026-08-15"
+observed_driver_version = "535.154.05"
+evidence = "https://github.com/SchmiedmayerLab/heartwood/pull/119"
+reason = "This configuration passed Heartwood qualification at an 18,432-token context, which is below the 32,768-token minimum agent context."
 
 [[unsupported_configurations]]
 configuration_id = "terra-t4-qwen25-coder-7b-awq"

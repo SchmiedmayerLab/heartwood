@@ -17,7 +17,7 @@ Review the price Terra shows before creating the environment, and use synthetic 
 
 The Terra images are built from the Terra Jupyter base and tested in CI for Jupyter inheritance, the prefixed internal gateway route, persistence and the Docker manifest shape Terra requires.
 The Terra adapter reports validation level `ci`; CI does not start a live Terra workspace.
-The two-T4 Qwen3 Coder 30B AWQ configuration completed Heartwood's coding-agent qualification in a Terra workspace on 2026-08-15 with the pinned vLLM runtime listed in [GPU Compatibility](../reference/gpu-compatibility.md).
+The two-T4 Qwen3 Coder 30B AWQ configuration completed Heartwood's coding-agent qualification in a Terra workspace on 2026-08-15 at an 18,432-token context, which is below the 32,768-token minimum agent context, so it is listed as a [historical qualification](../reference/gpu-compatibility.md#historical-qualifications) and is not recommended.
 A Terra launch is a local launch with `.heartwood/` state on the persistent disk; the isolated worker deployment is not qualified on Terra.
 Operators preparing Terra for a group should also [record a standard environment](../operate/index.md#record-a-standard-environment).
 
@@ -46,11 +46,12 @@ Changing the CPU choice can reset the image or GPU selection, which is why the i
 | Model Route | Image | Starting Point |
 |---|---|---|
 | Stanford AI API Gateway or a hosted service | `ghcr.io/schmiedmayerlab/heartwood:0.5.1-terra` | 8 CPUs, 30 GB RAM, 50 GB persistent disk |
-| Run with Heartwood: Qwen3 Coder 30B AWQ | `ghcr.io/schmiedmayerlab/heartwood:0.5.1-terra-gpu-nvidia` | 32 CPUs, 120 GB RAM, two T4 GPUs with 16 GB each, 200 GB persistent disk |
+| GPU model evaluation | `ghcr.io/schmiedmayerlab/heartwood:0.5.1-terra-gpu-nvidia` | Choose resources from the model catalog |
 
 A hosted model is the shortest first run.
 For a Heartwood-managed CPU model, whose catalog recommendation is 32 GB RAM, use 16 CPUs and 60 GB RAM instead.
-The GPU qualification applies to two T4 GPUs at an 18,432-token context; one- and four-T4 results are separate records and do not carry over.
+The 0.5.1 GPU image predates the 32,768-token minimum and still recommends the two-T4 configuration at 18,432 tokens.
+That result is historical under the current model catalog. One- and four-T4 results are separate records.
 Heartwood stops before starting vLLM on P4, P100 or V100 GPUs, whose compute capability is below the supported floor.
 
 For the first model download, verification and startup, set auto-pause to at least 120 minutes; the pinned model is about 17 GiB, and the first run can stay active well beyond 15 minutes while Heartwood reports each stage.
@@ -97,7 +98,7 @@ Heartwood confirms the project and asks where the model runs:
 - **Sign in with ChatGPT**, **OpenAI API**, **Anthropic** or **Other compatible service**, only when that service is authorized for the intended data; or
 - **Run with Heartwood**, to download and serve model weights inside the Terra environment.
 
-On two T4 GPUs, Heartwood recommends **Qwen3 Coder 30B AWQ** and shows its resources, license and download size before asking.
+The catalog lists **Qwen3 Coder 30B AWQ** as an unvalidated evaluation option with at least 20 GB of memory per GPU across two GPUs. Heartwood shows its resources, license and download size before asking.
 Other catalog entries and **Other Hugging Face model** are available for explicit evaluation; Heartwood reports an unsupported-model error when the runtime cannot serve a choice.
 
 Download progress appears in the terminal, and files persist under `.heartwood/models/`.

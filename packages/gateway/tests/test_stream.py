@@ -12,7 +12,9 @@ import asyncio
 from pathlib import Path
 from threading import Event, Thread
 
-from heartwood.core_adapter import BackendLifecycle, BackendLifecycleEvent
+import pytest
+
+from heartwood.core_adapter import BackendAgentMessageEvent, BackendLifecycle, BackendLifecycleEvent
 from heartwood.gateway import GatewayEventStream, ProjectContext, SessionGateway
 from heartwood.gateway._stream import EventStreamHub
 from heartwood.session import EventKind, SessionEvent
@@ -237,6 +239,58 @@ def test_delayed_completion_cannot_clear_a_newer_run_stream(
     assert current.lifecycle.status == "running"
     assert current.streaming_text == "new partial"
     gateway.stop()
+
+
+@pytest.mark.parametrize("publish_idle", [False, True])
+def test_delayed_progress_keeps_the_follow_up_token_prefix(
+    tmp_path: Path, *, publish_idle: bool
+) -> None:
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={}, backend_id="deterministic")
+    session_id = "session-1"
+    stream = gateway.websocket(session_id=session_id)
+    service = gateway._service(session_id)
+    original_sink = service._event_sink
+    progress_waiting, release_progress, follow_up_delivered = Event(), Event(), Event()
+    follow_up_sequence = 3 if publish_idle else 2
+
+    def delayed_sink(events: tuple[SessionEvent, ...]) -> None:
+        if any(event.payload.get("content") == "Prior progress." for event in events):
+            progress_waiting.set()
+            assert release_progress.wait(5)
+        original_sink(events)
+        if any(event.sequence == follow_up_sequence for event in events):
+            follow_up_delivered.set()
+
+    service._event_sink = delayed_sink
+    try:
+        service._accept_backend_events(
+            (BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING, source_event_id="first"),)
+        )
+        service._token_sink("old text")
+        assert service._accept_backend_events(
+            (BackendAgentMessageEvent(message="Prior progress.", source_event_id="progress"),),
+            progress=True,
+        )
+        assert progress_waiting.wait(2)
+        if publish_idle:
+            service._accept_backend_events(
+                (BackendLifecycleEvent(lifecycle=BackendLifecycle.IDLE, source_event_id="idle"),)
+            )
+        assert service._accept_backend_events(
+            (BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING, source_event_id="second"),),
+            progress=True,
+        )
+        service._token_sink("follow-up prefix")
+
+        release_progress.set()
+        assert follow_up_delivered.wait(2)
+        assert gateway.persisted_session_projection(session_id=session_id).streaming_text == (
+            "follow-up prefix"
+        )
+        assert [event.sequence for event in stream.receive()] == list(range(follow_up_sequence + 1))
+    finally:
+        release_progress.set()
+        gateway.stop()
 
 
 def test_out_of_order_sink_callbacks_publish_one_contiguous_sequence(

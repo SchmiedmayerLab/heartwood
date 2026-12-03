@@ -56,10 +56,7 @@
       "paused": false,
       "researcher_status": "terminal-failure",
       "available_commands": [],
-      "pending_approval": {
-        "group_id": "group-1",
-        "decision": null
-      }
+      "pending_approval": null
     },
     "service": {
       "status": "waiting-for-confirmation",

@@ -125,6 +125,57 @@ def test_an_unreadable_registry_stops_the_publication(monkeypatch: pytest.Monkey
         assert publish_images._registry_digest("ghcr.io/o/r:tag") is None
 
 
+def test_services_build_consumes_the_verified_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    checked: list[Path] = []
+    native = publish_images._native()
+
+    def verify(artifacts: Path) -> tuple[dict[str, object], dict[str, object]]:
+        checked.append(artifacts)
+        return {}, {"architecture": "arm64", "binaries": {"openshell": "c" * 64}}
+
+    monkeypatch.setattr(native, "verified_gateway", verify)
+    monkeypatch.setattr(publish_images, "_native", lambda: native)
+    monkeypatch.setattr(publish_images, "_run", calls.append)
+    publish_images.build_services(
+        argparse.Namespace(gateway_artifacts=tmp_path, tag="services:test")
+    )
+    assert checked == [tmp_path]
+    [build] = calls
+    assert build[build.index("--build-context") + 1] == f"openshell-cli={tmp_path / 'bin'}"
+    assert build[build.index("--build-arg") + 1] == "OPENSHELL_CLI_SHA256=" + "c" * 64
+    assert build[build.index("--platform") + 1] == "linux/arm64"
+    dockerfile = Path(build[build.index("--file") + 1]).read_text()
+    assert (
+        "COPY --from=openshell-cli --chmod=0555 /openshell /usr/local/bin/openshell" in dockerfile
+    )
+    assert "sha256sum --check --strict" in dockerfile
+
+
+def test_main_build_uses_the_proxy_dockerfile_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+    native = publish_images._native()
+    record = {"architecture": "amd64", "binaries": {"openshell": "c" * 64}}
+    monkeypatch.setattr(native, "verified_gateway", lambda _: ({}, record))
+    monkeypatch.setattr(native, "gateway_image", lambda *_: "verified-gateway")
+    monkeypatch.setattr(publish_images, "_native", lambda: native)
+    monkeypatch.setattr(publish_images, "_run", commands.append)
+
+    publish_images.build_images(tmp_path / "wheels", tmp_path / "artifacts", _COMMIT, tmp_path)
+
+    assert [
+        "docker",
+        "build",
+        "--tag",
+        "heartwood-litellm:publish",
+        str(_TOOLS.parent / "images/litellm"),
+    ] in commands
+
+
 def test_the_gateway_packaging_of_the_qualification_loads() -> None:
     native = publish_images._native()
 
@@ -138,6 +189,7 @@ def test_the_gateway_packaging_of_the_qualification_loads() -> None:
         lambda record: record.pop("worker_interpreter"),
         lambda record: record.update(commit="main"),
         lambda record: record["images"].pop("funnel"),
+        lambda record: record["images"].pop("litellm"),
         lambda record: record["images"]["worker"].update(digest="sha256:short"),
         lambda record: record["images"]["worker"].update(tag="latest"),
         lambda record: record["images"]["worker"].update(
@@ -176,7 +228,7 @@ def test_values_are_written_only_after_every_attestation_verifies(tmp_path: Path
 
     def verify(subject: str, repository: str, commit: str) -> None:
         verified.append((subject, repository, commit))
-        if subject.endswith(_digest(6)):
+        if subject.startswith(f"oci://{_REGISTRY}/heartwood-litellm@"):
             raise subprocess.CalledProcessError(1, "gh")
 
     with pytest.raises(subprocess.CalledProcessError):
@@ -261,7 +313,7 @@ def test_the_chart_runs_the_pinned_images(tmp_path: Path) -> None:
         if item is not None and item["kind"] in {"Deployment", "StatefulSet", "Job"}
         for container in item["spec"]["template"]["spec"]["containers"]
     }
-    for name in ("platform-services", "funnel"):
+    for name in ("platform-services", "funnel", "litellm"):
         image = _record()["images"][name]
         assert f"{image['repository']}@{image['digest']}" in rendered, name
     # The Hub starts the hosted gateway, the worker and the sandbox gateway from its settings.

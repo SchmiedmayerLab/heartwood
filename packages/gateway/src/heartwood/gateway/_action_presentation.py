@@ -100,13 +100,13 @@ def action_state_label(state: str) -> str:
 
 
 def display_safe_text(value: object, *, preserve_newlines: bool = False) -> str:
-    """Render control and formatting characters visibly in presentation adapters."""
+    """Render controls, formatting characters, and Unicode separators visibly."""
     rendered: list[str] = []
     for character in str(value):
         if character == "\n" and preserve_newlines:
             rendered.append(character)
             continue
-        if unicodedata.category(character) not in {"Cc", "Cf", "Cs"}:
+        if unicodedata.category(character) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}:
             rendered.append(character)
             continue
         codepoint = ord(character)
@@ -294,6 +294,7 @@ def platform_status_lines(action: ProjectionActionRecord) -> tuple[str, ...]:
         if operation.platform_record_ref:
             status += f"; platform record {operation.platform_record_ref}"
         lines.append(status)
+        lines.append(f"Operation ID: {operation.operation_id}")
         lines.extend(f"Platform report: {item}" for item in operation.observed_limitations)
     if operation.diagnostic:
         lines.append(f"Diagnostic: {operation.diagnostic}")

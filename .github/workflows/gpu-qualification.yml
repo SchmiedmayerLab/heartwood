@@ -16,7 +16,6 @@ on:
         type: choice
         options:
           - carina-2xl40s-muse-glimmer-30b-bf16
-          - terra-2xt4-qwen3-coder-30b-awq
 
 permissions:
   contents: read
@@ -59,7 +58,6 @@ jobs:
         run: |
           payload="$(python3 images/gpu/qualification_config.py "${CONFIGURATION_ID}")"
           echo "snapshot=$(jq -r '.configuration.model_snapshot' <<<"${payload}")" >> "${GITHUB_OUTPUT}"
-          echo "platform=$(jq -r '.configuration.platform' <<<"${payload}")" >> "${GITHUB_OUTPUT}"
       - name: Download and verify the pinned model
         env:
           SNAPSHOT: ${{ steps.model.outputs.snapshot }}
@@ -71,7 +69,6 @@ jobs:
       - name: Run GPU coding-agent qualification without network
         env:
           CONFIGURATION_ID: ${{ inputs.qualification_configuration }}
-          PLATFORM_ID: ${{ steps.model.outputs.platform }}
           SNAPSHOT: ${{ steps.model.outputs.snapshot }}
         run: >-
           docker run --rm --gpus all --network none --read-only --shm-size=16g
@@ -81,10 +78,10 @@ jobs:
           --tmpfs /home/heartwood/.openhands:rw,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=0700
           --volume "${RUNNER_TEMP}/heartwood-gpu-model/.heartwood/models/${SNAPSHOT}:/models/${SNAPSHOT}:ro"
           --volume "${RUNNER_TEMP}/heartwood-gpu-project:/workspace"
+          --env CUDA_VISIBLE_DEVICES
           --env HEARTWOOD_CAPABLE_PROJECT=/workspace
           --env HEARTWOOD_GPU_CONFIGURATION_ID="${CONFIGURATION_ID}"
           --env HEARTWOOD_LOCAL_MODEL_PATH="/models/${SNAPSHOT}"
-          --env HEARTWOOD_PLATFORM="${PLATFORM_ID}"
           heartwood-gpu-qualification:local
           bash /opt/heartwood/images/gpu/coding_agent_e2e.sh
       - name: Prepare GPU qualification evidence

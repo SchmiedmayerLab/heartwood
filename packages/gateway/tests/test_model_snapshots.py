@@ -54,7 +54,7 @@ def test_repository_snapshot_catalog_retains_unvalidated_gpu_model_variant() -> 
     assert snapshot.recommended is False
 
 
-def test_repository_snapshot_catalog_pins_qualified_terra_configuration() -> None:
+def test_repository_snapshot_catalog_keeps_terra_configuration_unvalidated() -> None:
     catalog = load_model_snapshot_catalog(
         _repo_root() / "images" / "generic" / "local-runtime" / "snapshots.toml"
     )
@@ -65,21 +65,19 @@ def test_repository_snapshot_catalog_pins_qualified_terra_configuration() -> Non
     assert snapshot.source_revision == "e69e73813144d9b715648d8384b3f2c035397411"
     assert snapshot.precision == "W4A16 AWQ"
     assert snapshot.minimum_gpu_count == 2
-    assert snapshot.context_window == 18_432
+    assert snapshot.context_window == 32_768
     assert snapshot.tool_call_parser == "qwen3_coder"
-    assert snapshot.qualification == "qualified"
-    assert snapshot.validated_platforms == ("terra",)
-    assert snapshot.qualification_test == "heartwood.coding-agent-e2e.v1"
-    assert snapshot.qualification_date == "2026-08-15"
-    assert snapshot.qualification_evidence == (
-        "https://github.com/SchmiedmayerLab/heartwood/pull/119"
-    )
+    assert snapshot.qualification == "unvalidated"
+    assert snapshot.validated_platforms == ()
+    assert snapshot.qualification_test is None
+    assert snapshot.qualification_date is None
+    assert snapshot.qualification_evidence is None
     assert snapshot.recommended_cpu_count == 32
     assert snapshot.recommended_ram_bytes == 120 * 1024**3
-    assert snapshot.recommended is True
+    assert snapshot.recommended is False
 
 
-def test_repository_snapshot_catalog_pins_qualified_muse_configuration() -> None:
+def test_repository_snapshot_catalog_pins_muse_for_explicit_evaluation() -> None:
     catalog = load_model_snapshot_catalog(
         _repo_root() / "images" / "generic" / "local-runtime" / "snapshots.toml"
     )
@@ -94,14 +92,12 @@ def test_repository_snapshot_catalog_pins_qualified_muse_configuration() -> None
     assert snapshot.maximum_context_window == 131_072
     assert snapshot.tool_call_parser == "muse_glimmer"
     assert snapshot.reasoning_parser == "muse_glimmer"
-    assert snapshot.qualification == "qualified"
-    assert snapshot.validated_platforms == ("carina",)
-    assert snapshot.qualification_test == "heartwood.coding-agent-e2e.v1"
-    assert snapshot.qualification_date == "2026-08-14"
-    assert snapshot.qualification_evidence == (
-        "https://github.com/SchmiedmayerLab/heartwood/pull/119"
-    )
-    assert snapshot.recommended is True
+    assert snapshot.qualification == "unvalidated"
+    assert snapshot.validated_platforms == ()
+    assert snapshot.qualification_test is None
+    assert snapshot.qualification_date is None
+    assert snapshot.qualification_evidence is None
+    assert snapshot.recommended is False
 
 
 @pytest.mark.parametrize(
@@ -200,14 +196,17 @@ def test_catalog_recommends_only_qualified_models_with_compatible_resources() ->
             gpu_memory_bytes=16_000_000_000,
             maximum_tier="maximum",
         )
-        == terra_model
+        is None
     )
-    assert source.recommend(
-        platform_id="carina",
-        gpu_count=2,
-        gpu_memory_bytes=48_000_000_000,
-        maximum_tier="maximum",
-    ) == source.snapshot("muse-glimmer-30b-bf16-vllm")
+    assert (
+        source.recommend(
+            platform_id="carina",
+            gpu_count=2,
+            gpu_memory_bytes=48_000_000_000,
+            maximum_tier="maximum",
+        )
+        is None
+    )
 
     assert (
         catalog.recommend_for_capacities(
@@ -223,7 +222,7 @@ def test_catalog_recommends_only_qualified_models_with_compatible_resources() ->
             capacities=((1, 16_000_000_000), (2, 16_000_000_000)),
             maximum_tier="maximum",
         )
-        == terra_model
+        is None
     )
     assert (
         catalog.recommend_for_capacities(

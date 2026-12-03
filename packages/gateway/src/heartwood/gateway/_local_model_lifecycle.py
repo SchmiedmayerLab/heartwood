@@ -569,10 +569,7 @@ class LocalModelLifecycle:
         selected: LocalModelSelection,
         path: Path,
     ) -> None:
-        runtime = selected.runtime
-        if runtime == "auto":
-            runtime = "llama-cpp" if path.suffix.casefold() == ".gguf" else "vllm"
-        if runtime != "llama-cpp":
+        if selected.resolved_runtime(self.project) != "llama-cpp":
             return
         if selected.size_bytes is None or selected.artifact_sha256 is None:
             raise ModelArtifactError(
@@ -689,7 +686,26 @@ class LocalModelLifecycle:
             choice = self._repository_plan(repository, revision=revision).model
         existing = self._local_model_choices.get(choice.model_id)
         if existing is not None and existing != choice:
-            raise ModelRepositoryError(f"Heartwood-managed model id collision: {choice.model_id}")
+            # The artifact ID identifies pinned model bytes, not the runtime window.
+            # An old user selection may plan the same artifact at the current floor.
+            provenance = (
+                "runtime",
+                "source_repository",
+                "source_revision",
+                "source_path",
+                "size_bytes",
+                "artifact_sha256",
+            )
+            if not (
+                existing.catalog_source == choice.catalog_source == "user-selected"
+                and existing.context_window
+                < MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW
+                <= choice.context_window
+                and all(getattr(existing, name) == getattr(choice, name) for name in provenance)
+            ):
+                raise ModelRepositoryError(
+                    f"Heartwood-managed model id collision: {choice.model_id}"
+                )
         self._local_model_choices[choice.model_id] = choice
         self._downloadable_local_model_choices[choice.model_id] = choice
         return choice
@@ -721,6 +737,13 @@ class LocalModelLifecycle:
                     model_id=choice.source_repository,
                     precision=choice.precision,
                 ),
+            )
+        if choice.context_window < MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW:
+            available = False
+            qualification = "unvalidated"
+            resource_reason = (
+                "Agent sessions require a context window of at least "
+                f"{MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW:,} tokens"
             )
         if qualification != "qualified":
             candidate_reason = "No completed Heartwood qualification exists for this platform"

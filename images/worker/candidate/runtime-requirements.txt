@@ -2435,17 +2435,17 @@ openapi-pydantic==0.6.0 \
     --hash=sha256:11f3ac6ad41521fc156381ec587246b0c0ecea523bd9565ed74d3e7fac9d91cd \
     --hash=sha256:8bd6d548a250da37db96f461bcd52b3468e8834ad7d6db14b00a6b2ebbd163a3
     # via fastmcp-slim
-openhands-agent-server==1.62.0+heartwood.3 \
-    --hash=sha256:6aa09b754ee07ae63cdb274eafc8b8bd73585f545ed65954b8f9c9bf0e2ba792
+openhands-agent-server==1.62.0+heartwood.6 \
+    --hash=sha256:161648af1d3df20d55c326f5892aa565428180daa008ecc35294ed682910c9f6
     # via -r images/worker/candidate/runtime.in
-openhands-sdk==1.62.0+heartwood.3 \
-    --hash=sha256:926a57328eb4d526ce7edce5b97a889bcf0b01b40b91cf97da5eabadd29c86f5
+openhands-sdk==1.62.0+heartwood.6 \
+    --hash=sha256:944f88d35d5198a30a1533810d513969aa79c1c23303c5eaa14607e5605cf932
     # via
     #   -r images/worker/candidate/runtime.in
     #   openhands-agent-server
     #   openhands-tools
-openhands-tools==1.62.0+heartwood.3 \
-    --hash=sha256:240742f7ed97ee02ac1baf25fa400ca8fd81f642c7dc41da9586a067f93b8697
+openhands-tools==1.62.0+heartwood.6 \
+    --hash=sha256:eb280558f6d646e7d99bccb988a1006c8cfefaf0b78135057c31eba64d1e3db9
     # via
     #   -r images/worker/candidate/runtime.in
     #   openhands-agent-server

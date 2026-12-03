@@ -193,6 +193,8 @@ Inspect the project files and Activity & audit, then continue in a new session o
 ### `HW-AGENT-007`: An Agent Turn Has an Unknown Outcome
 
 Heartwood stopped during a model turn before OpenHands recorded a stable completion boundary.
+Heartwood reports the same code when the session history contradicts itself, for example when the agent proposes a second action under an identity it already used.
+Heartwood refuses such a proposal, and the session accepts no further commands.
 Do not repeat the task blindly because the provider may already have processed the request.
 Inspect the session replay and Activity & audit, then continue in a new session.
 
@@ -205,6 +207,7 @@ Otherwise open model settings, update the credential through the supported secre
 ### `HW-AGENT-009`: Model Provider Quota Exhausted
 
 The provider reported that the configured quota, credit, or budget is exhausted.
+For a platform connection, the deployment sets the budget; ask the operator to raise it.
 Review the approved provider account or select another approved model connection before continuing.
 
 ### `HW-AGENT-010`: Model Provider Rate Limited
@@ -215,8 +218,11 @@ Wait briefly and retry the task without repeating any action whose outcome is un
 ### `HW-AGENT-011`: Model Configuration Is Invalid
 
 The selected model, endpoint, or provider configuration cannot serve the requested task.
+A task reports it when the provider no longer allows the connection's credential to use the selected model.
 Model setup reports the same code when the model is no longer in the connection's model list or the deployment declares no protocol Heartwood supports for it.
 A withdrawn model stays selected until you choose another; Heartwood does not replace it.
+A model whose context limit cannot be resolved needs an explicit input limit in its profile.
+A worker model route that discovers its context limit at run time also needs that value in its deployment profile so the gateway can check it before sending the request.
 Open model settings, choose or correct the connection, and validate it before retrying.
 
 ### `HW-AGENT-012`: Model Provider Is Unavailable
@@ -226,10 +232,20 @@ Check the connection and provider status, then retry the task.
 
 ### `HW-AGENT-013`: Session Runtime Is Incompatible
 
-The session was saved by a different OpenHands SDK version and cannot be resumed without a supported migration.
+The session was saved by a different OpenHands SDK version or uses an older action binding. Its history and audit export remain available.
 Keep its history and start a new session in the same project to continue working with the updated runtime.
 To resume the original conversation, use the Heartwood version that created it.
 Do not edit or delete the persistence marker to bypass this check; pending actions must not be replayed against an unqualified runtime.
+
+### `HW-AGENT-014`: Model Input Window Is Too Small
+
+The session's fixed prompt leaves too little of the model's input window for the conversation.
+The fixed prompt is the system prompt together with the schemas of every tool the session offers, including the tools of enabled research services.
+With an explicit input limit, Heartwood configures OpenHands to condense at three quarters of that limit. Otherwise OpenHands uses the resolved input limit.
+The condenser targets half of its limit and protects the fixed prefix, including the first message. Before a model run, Heartwood refuses to proceed if that prefix and a reserve of 2,048 tokens do not fit.
+Without this check, every condensation would drop the latest message and the agent would answer an earlier request.
+A latest message longer than the reserve can still be dropped by condensation.
+Select a model with a larger input window or enable fewer research services, then continue in a new session.
 
 ### `HW-AGENT-999`: The Agent Runtime Reported an Error
 
@@ -320,7 +336,9 @@ Test the server, compare the listed tools, and select them again.
 ### `HW-MCP-004`: Research Services Require an Isolated Worker
 
 Research service calls run only in sessions with an isolated worker, because each call needs outside review.
-Start the gateway with a deployment manifest that configures an isolated worker and lists MCP destinations.
+The planning projection reports the agent planning tools as unavailable with this code, because their calls need the same review.
+Start the gateway with a deployment manifest that configures an isolated worker.
+Research services also need the manifest to list MCP destinations; planning tools need only the worker.
 `heartwood services` can still manage the servers of such a deployment.
 
 ### `HW-MCP-005`: Research Service Is Unavailable or Refused the Request
@@ -334,6 +352,13 @@ The MCP client reports a refused credential and an unavailable service the same 
 The deployment does not list the tool for the server's origin, or the tool does not accept a `project_id` and an `operation_id`.
 Heartwood supplies both values so the service can scope the call and recognize a repeated operation.
 Tools without them cannot be selected.
+
+### `HW-MCP-007`: Planning Tools Are Not Offered With Another Outside Service
+
+The gateway runs in an embedding that supplies its own outside service, so worker sessions receive no agent planning tools.
+The planning projection reports them as unavailable with this code.
+No deployment manifest change enables them.
+Researchers can still use planning through `/plan`, the browser or the notebook.
 
 ## Deployment Manifests
 
@@ -428,6 +453,17 @@ Inspect its record and continue in a new session.
 These conditions appear in the planning overview of the terminal, browser and notebook.
 The platform owns budgets, prices and admission; see [Launch Context, Budgets and Estimates](../operate/platform-contract.md#launch-context-budgets-and-estimates).
 
+### Earlier Planning Evidence References
+
+A journal containing a version 1 prediction with a free-text evidence reference such as `sample.csv` cannot be opened by the current planning reader.
+The gateway identifies the earlier format and leaves the journal in place.
+Because the protected project journal can hold several launch contexts, starting a fresh journal affects planning history for all of them.
+Stop all gateways using that protected project state and archive `planning.jsonl` and any `.planning.jsonl.pending` file under the same access controls.
+Verify the archived bytes. If an append is pending, complete recovery with the matching reader and archive the recovered journal as well.
+With all writers stopped, move the recovered journal to a distinct, unused backup name.
+Restart the gateway with the original journal path vacant to start fresh planning state.
+To inspect the historical evidence, use the matching earlier reader on an isolated copy of the archive.
+
 ### `HW-PLAN-001`: Platform Planning Information Is Unavailable
 
 The platform's planning service could not be reached, did not accept the gateway's credential, or returned a response that did not match the contract or the launch context.
@@ -485,11 +521,12 @@ Read the platform record, revise the job, and let the agent propose it again; He
 
 ### `HW-OPS-003`: A Platform Operation Has an Unknown Outcome
 
-The reply to a submission or cancellation was lost or did not arrive within the destination's time limit, so the platform may or may not have received it.
-Heartwood asks the service's status tool about the same operation identifier until the platform reports it, and proposes or sends nothing else to that service meanwhile.
+After a lost reply or a timeout, Heartwood asks the service's status tool about the same submission or cancellation.
+Until Heartwood records a matching observation, it neither proposes nor sends another operation from this session to the same service.
+If the platform reports `unknown` in a matching observation, that operation no longer blocks submissions and HW-OPS-003 remains visible.
 An operation the platform never received is reported as failed.
 When the condition persists, check that the job service is reachable and that the token for it is valid.
-While the outcome stays unknown, no other job on that service can be submitted or cancelled from this session; use the platform's own tools for running jobs meanwhile.
+While waiting for a matching observation, use the platform's own tools for running jobs.
 Operations from a session whose platform launch context has since changed cannot be reconciled from a new launch context.
 That service then stays blocked for the rest of the session; start a new session to submit jobs to it again.
 
@@ -592,13 +629,27 @@ An access token signed with an algorithm other than RS256 or ES256, or without a
 Operators compare the manifest's [`[identity]` table](configuration.md#identity) with the provider's client: issuer, client identifier, secret, subject and the redirect URI `<public origin><base path>/oauth_callback`.
 
 A research service that takes an exchanged token reports this code while no sign-in is live, and when the provider refuses a token for that service.
-Sign in at the gateway again; operators compare the destination's `token_exchange` scope and audience with the scopes the provider grants the gateway's client.
+Test and add such a service in the signed-in browser; `heartwood services` has no sign-in and reports this code for every such service.
+When this code refuses an approval of one of the service's operations, the terminal, browser and notebook show it and the review stays open.
+Sign in at the gateway again and approve the operation again.
+A review is valid for five minutes.
+While the service refuses with this code, an expired review of a submission is not replaced and no review opens for a new submission to the service.
+The terminal, browser and notebook show **A research service call cannot be reviewed yet** with this code once for each such call, and the agent continues without the call's result.
+To describe calls that have no review, the gateway asks the provider at most every ten seconds for each service while the sign-in is unchanged; a sign-in after none was live or a connection to the service, such as an approved operation, ends that wait.
+The first session read after the next sign-in opens a review with the platform's description, and the new review needs its own approval.
+Operators compare the destination's `token_exchange` scope and audience with the scopes the provider grants the gateway's client.
 
 ### `HW-INGRESS-005`: Identity Provider Is Unavailable
 
 The gateway could not reach the identity provider, or the provider answered with a document the gateway cannot use.
 Status `503` means the request to the provider failed or timed out; status `502` means the provider answered with an error or an unusable document.
 Retry when the provider is reachable.
+A research service that takes an exchanged token reports this code when the gateway cannot obtain its token, and an approval of one of its operations is refused with it in the terminal, browser and notebook.
+The review stays open; approve it again once the provider is reachable.
+While the provider stays unavailable, an expired review of a submission is not replaced and no review opens for a new submission to the service.
+The terminal, browser and notebook show **A research service call cannot be reviewed yet** with this code once for each such call, and the agent continues without the call's result.
+To describe calls that have no review, the gateway asks the provider at most every ten seconds for each service while the sign-in is unchanged.
+The first session read after the provider is reachable again and that interval has passed opens a review with the platform's description, and the new review needs its own approval.
 
 Operators check that `provider_url` is reachable from the gateway, that `ca_file` holds the authority of the provider's certificate, and that the discovery document's `issuer` equals the configured `issuer`.
 The discovery document's authorization, token and key endpoints must lie on the origin of `issuer` or of `provider_url`.

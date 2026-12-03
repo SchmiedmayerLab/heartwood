@@ -87,7 +87,7 @@ def test_context_planner_uses_stable_model_and_memory_bounded_tiers() -> None:
     assert "full" in larger_gpu.reason
     assert long_context_gpu.effective_window == 262_144
     assert "headroom" in long_context_gpu.reason
-    assert unknown.effective_window == 18_432
+    assert unknown.effective_window == 32_768
     assert "minimum" in unknown.reason
 
 
@@ -138,11 +138,10 @@ def test_context_planner_honors_a_qualified_gpu_memory_requirement() -> None:
 
 
 def test_managed_model_budgets_reserve_output_inside_the_runtime_window() -> None:
-    assert managed_model_token_budgets(18_432) == (16_384, 2_048)
     assert managed_model_token_budgets(32_768) == (28_672, 4_096)
 
     with pytest.raises(ValueError, match="managed agent context window"):
-        managed_model_token_budgets(16_384)
+        managed_model_token_budgets(18_432)
 
 
 def test_managed_model_native_tool_calling_uses_supported_runtime_parsers() -> None:
@@ -163,14 +162,14 @@ def test_managed_model_parser_contract_derives_muse_reasoning() -> None:
 
 
 def test_context_planner_rejects_short_models_and_insufficient_memory() -> None:
-    with pytest.raises(ValueError, match="at least 18,432 tokens"):
+    with pytest.raises(ValueError, match="at least 32,768 tokens"):
         plan_local_context_window(
             model_limit=4_096,
             model_size_bytes=1024,
             runtime="llama-cpp",
             available_memory_bytes=64 * 1024**3,
         )
-    with pytest.raises(ValueError, match="cannot support the minimum 18,432-token"):
+    with pytest.raises(ValueError, match="cannot support the minimum 32,768-token"):
         plan_local_context_window(
             model_limit=32_768,
             model_size_bytes=5 * 1024**3,
@@ -252,7 +251,7 @@ def test_repository_plan_rejects_models_too_short_for_an_agent_session() -> None
         context_window=4_096,
     )
 
-    with pytest.raises(ModelRepositoryError, match="at least 18,432 tokens"):
+    with pytest.raises(ModelRepositoryError, match="at least 32,768 tokens"):
         repository.plan(
             "example/short-context-model",
             cpu_available=True,
@@ -543,13 +542,11 @@ def test_central_catalog_exposes_only_recommended_models() -> None:
         recommended_only=False,
     )
 
-    assert {choice.model_id for choice in choices} == {
-        "qwen25-7b-instruct-q4_k_m",
-        "muse-glimmer-30b-bf16-vllm",
-        "qwen3-coder-30b-a3b-instruct-w4a16-awq-vllm",
-    }
-    assert all(choice.recommended_resource_envelope for choice in choices)
-    assert {choice.context_window for choice in choices} == {18_432, 32_768}
+    assert not choices
+    cpu = next(choice for choice in downloadable if choice.model_id == "qwen25-7b-instruct-q4_k_m")
+    assert cpu.context_window == 32_768
+    assert cpu.recommended_resource_envelope
+    assert cpu.qualification_for("generic") == "unvalidated"
     assert "llama-cpp-stories260k-ci" in {choice.model_id for choice in downloadable}
     assert "qwen25-coder-7b-instruct-q4_k_m" in {choice.model_id for choice in downloadable}
     assert {choice.model_id for choice in downloadable if choice.runtime == "vllm"} == {
@@ -559,14 +556,8 @@ def test_central_catalog_exposes_only_recommended_models() -> None:
     }
     assert all(choice.catalog_source == "catalog" for choice in downloadable)
     gpu_choices = {choice.model_id: choice for choice in downloadable if choice.runtime == "vllm"}
-    assert {
-        model_id for model_id, choice in gpu_choices.items() if choice.qualification == "qualified"
-    } == {
-        "muse-glimmer-30b-bf16-vllm",
-        "qwen3-coder-30b-a3b-instruct-w4a16-awq-vllm",
-    }
+    assert all(choice.qualification == "unvalidated" for choice in gpu_choices.values())
     muse = gpu_choices["muse-glimmer-30b-bf16-vllm"]
-    assert muse.qualification == "qualified"
     assert muse.tool_call_parser == "muse_glimmer"
     assert muse.reasoning_parser == "muse_glimmer"
 
@@ -591,36 +582,20 @@ def test_catalog_qualification_is_scoped_to_the_validated_platform() -> None:
     artifacts = load_model_artifact_catalog(
         root / "images" / "generic" / "local-runtime" / "model-catalog.toml"
     )
-    snapshots = load_model_snapshot_catalog(
-        root / "images" / "generic" / "local-runtime" / "snapshots.toml"
+    artifact = replace(
+        artifacts.artifact("qwen25-7b-instruct-q4_k_m"),
+        qualification="qualified",
+        validated_platforms=("generic",),
+        qualification_test="synthetic-test",
+        qualification_date="2026-12-01",
+        qualification_evidence="https://example.invalid/evidence",
+        recommended=True,
     )
-    cpu = catalog_model_choices(artifacts.artifacts, snapshots.snapshots)[0]
-    qualified_carina_gpu = next(
-        choice
-        for choice in catalog_model_choices(
-            artifacts.artifacts,
-            snapshots.snapshots,
-            recommended_only=False,
-        )
-        if choice.model_id == "muse-glimmer-30b-bf16-vllm"
-    )
-    qualified_terra_gpu = next(
-        choice
-        for choice in catalog_model_choices(
-            artifacts.artifacts,
-            snapshots.snapshots,
-            recommended_only=False,
-        )
-        if choice.model_id == "qwen3-coder-30b-a3b-instruct-w4a16-awq-vllm"
-    )
+    (cpu,) = catalog_model_choices((artifact,), ())
 
     assert cpu.qualification_for("generic") == "qualified"
     assert cpu.qualification_for("terra") == "unvalidated"
     assert cpu.qualification_for("carina") == "unvalidated"
-    assert qualified_carina_gpu.qualification_for("carina") == "qualified"
-    assert qualified_carina_gpu.qualification_for("terra") == "unvalidated"
-    assert qualified_terra_gpu.qualification_for("terra") == "qualified"
-    assert qualified_terra_gpu.qualification_for("carina") == "unvalidated"
 
 
 def _repository(

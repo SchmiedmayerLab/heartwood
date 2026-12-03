@@ -32,6 +32,7 @@ export HEARTWOOD_RUNTIME_ROOT="${runtime_root}"
 export HEARTWOOD_UNUSED_MODEL_API_KEY="synthetic-unused-model-key"
 export LITELLM_LOCAL_MODEL_COST_MAP="True"
 export OPENHANDS_SUPPRESS_BANNER="1"
+export HEARTWOOD_LOCAL_MODEL_CONTEXT=32768
 
 if [[ -z "${HEARTWOOD_LOCAL_RUNTIME_SOCKET:-}" ]]; then
   mkdir -p "${project}"
@@ -104,7 +105,7 @@ try:
     names = {skill.name for skill in load_verified_skills(selected)}
 finally:
     gateway.stop()
-expected = {"aggregate-export", "baseline-model", "omop-cohort-summary"}
+expected = {"aggregate-export", "baseline-model", "omop-cohort-summary", "workload-prediction"}
 if names != expected:
     raise SystemExit(f"verified Skills were not selected for OpenHands: {sorted(names)}")
 PY

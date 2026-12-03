@@ -22,12 +22,19 @@ from typing import Any, cast
 import httpx
 import pytest
 from openhands.sdk import Agent, RemoteConversation
+from openhands.sdk.context.condenser.utils import get_total_token_count
 from openhands.sdk.conversation import ConversationExecutionStatus
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.impl.remote_conversation import RemoteEventsList
 from openhands.sdk.conversation.request import StartConversationRequest
 from openhands.sdk.conversation.state import ConversationState
-from openhands.sdk.event import ActionEvent, MessageEvent, ObservationEvent, StreamingDeltaEvent
+from openhands.sdk.event import (
+    ActionEvent,
+    MessageEvent,
+    ObservationEvent,
+    StreamingDeltaEvent,
+    SystemPromptEvent,
+)
 from openhands.sdk.event import Event as OpenHandsEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
@@ -35,6 +42,7 @@ from openhands.sdk.security import SecurityRisk
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool.builtins.think import ThinkAction, ThinkExecutor, ThinkObservation
+from openhands.sdk.tool.client_tool import ClientToolSpec
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.terminal import TerminalAction
 
@@ -246,7 +254,7 @@ def test_first_read_is_one_snapshot_and_later_reads_transfer_only_new_events(
         assert worker.requests == [("snapshot", None)]
         assert any(isinstance(event, BackendToolCallEvent) for event in events)
         requests = [event for event in events if isinstance(event, BackendConfirmationRequestEvent)]
-        assert [request.tool_call.tool_call_id for request in requests] == ["pending-call"]
+        assert [request.tool_call.tool_call_id for request in requests] == ["pending-action"]
         known = frozenset(event.source_event_id for event in events if event.source_event_id)
 
         # Nothing new: the status and one page holding the admitted leaf and a logged
@@ -284,7 +292,7 @@ def test_status_is_read_from_the_worker_not_from_the_sdk_cache(tmp_path: Path) -
         worker.append(_action("pending-action", "pending-call"))
         group = backend.pending_action_group(session_id="session-1")
         assert group is not None
-        assert [action.tool_call_id for action in group.actions] == ["pending-call"]
+        assert [action.tool_call_id for action in group.actions] == ["pending-action"]
     finally:
         backend.close()
 
@@ -763,6 +771,40 @@ def test_pinned_agent_server_branch_extends_by_its_parent_links(
     assert [event.id for event in later] == _snapshot_ids(agent_server, identity)
 
 
+def test_pinned_agent_server_records_the_fixed_prompt_with_the_first_message(
+    agent_server: httpx.Client, tmp_path: Path
+) -> None:
+    # The gateway counts this prompt, with the research-service schemas the worker adds,
+    # before it starts the first run.
+    service = ClientToolSpec(
+        name="catalog__list_datasets",
+        description="List the synthetic datasets of the project.",
+        parameters={"type": "object", "properties": {}},
+    )
+    llm = TestLLM(model="test-model")
+    request = StartConversationRequest(
+        agent=Agent(llm=llm, tools=[]),
+        workspace=LocalWorkspace(working_dir=tmp_path / "worker-workspace"),
+        client_tools=[service],
+        autotitle=False,
+    )
+    identity = _create(agent_server, request)
+    branch, _paths = _admitted_branch(agent_server, request, identity)
+    assert not any(isinstance(event, SystemPromptEvent) for event in branch.read().events)
+
+    sent = agent_server.post(
+        f"/api/conversations/{identity}/events",
+        json={"role": "user", "content": [{"type": "text", "text": "Begin."}], "run": False},
+    )
+    assert sent.status_code == 200
+    prompt = next(event for event in branch.read().events if isinstance(event, SystemPromptEvent))
+    assert service.name in {tool.name for tool in prompt.tools}
+    without_service = prompt.model_copy(
+        update={"tools": [tool for tool in prompt.tools if tool.name != service.name]}
+    )
+    assert get_total_token_count([prompt], llm) > get_total_token_count([without_service], llm)
+
+
 def _tool_call(call_id: str, name: str, arguments: dict[str, str]) -> MessageToolCall:
     return MessageToolCall(
         id=call_id, name=name, arguments=json.dumps(arguments), origin="completion"
@@ -926,8 +968,8 @@ def test_pinned_agent_server_approved_action_is_not_read_as_pending_during_its_s
     try:
         assert agent_server.post(f"/api/conversations/{identity}/run").status_code == 200
         assert executing.wait(10)
-        # The status the worker reports is still the one it saved before the step.
-        assert reported() == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION.value
+        # Approval leaves the confirmation state before execution starts.
+        assert reported() == ConversationExecutionStatus.RUNNING.value
         during = branch.read()
         assert during.execution_status == ConversationExecutionStatus.RUNNING
         assert ConversationState.get_unmatched_actions(during.events)

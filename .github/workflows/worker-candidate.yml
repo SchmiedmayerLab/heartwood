@@ -74,7 +74,8 @@ jobs:
           path: test-results/gateway-cache
           key: >-
             gateway-linux-amd64-${{ hashFiles('images/worker/candidate/gateway.json',
-            'images/worker/candidate/*.patch', 'deploy/build-worker-candidate.py') }}
+            'deploy/build-worker-candidate.py') }}
+          restore-keys: gateway-linux-amd64-
       - name: Build from verified upstream inputs
         run: >-
           uv run --no-project --python 3.12.15 deploy/build-worker-candidate.py

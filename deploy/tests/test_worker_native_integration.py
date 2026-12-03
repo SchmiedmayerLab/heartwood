@@ -23,7 +23,7 @@ from uuid import UUID, uuid4
 import pytest
 from openhands.sdk.tool.client_tool import ClientToolSpec
 from pydantic import JsonValue
-from worker_native_fixture import PYTHON, NativeFixture, command
+from worker_native_fixture import PYTHON, SYNTHETIC_MODEL_INPUT_TOKENS, NativeFixture, command
 
 from deploy.tests.checkpoint_records_integration import run as qualify_records_service
 from deploy.tests.checkpoint_transport_integration import run as qualify_records_transport
@@ -34,7 +34,7 @@ from heartwood.audit import (
 )
 from heartwood.audit._continuity import RetainedCheckpoint, verify_checkpoint_extension
 from heartwood.compliance.replay_evidence import replay_evidence
-from heartwood.core_adapter import SessionService
+from heartwood.core_adapter import SessionResult, SessionService
 from heartwood.core_adapter.checkpoint_evidence import CheckpointEvidenceUnavailableError
 from heartwood.core_adapter.external_actions import ExternalActionAdapter
 from heartwood.core_adapter.worker_attempts import WorkerAttemptIntent, WorkerRuntimeBinding
@@ -250,7 +250,9 @@ def _application(
         profile_id=settings.profile_id,
         model=settings.model,
         base_url=fixture.base_url,
-        max_input_tokens=fixture.model_profile.max_input_tokens if fixture.model_profile else None,
+        max_input_tokens=fixture.model_profile.max_input_tokens
+        if fixture.model_profile
+        else SYNTHETIC_MODEL_INPUT_TOKENS,
         max_output_tokens=fixture.model_profile.max_output_tokens
         if fixture.model_profile
         else None,
@@ -279,8 +281,10 @@ def _application(
     return application
 
 
-def _submit(application: SessionGateway, kind: CommandKind, payload: dict[str, JsonValue]) -> None:
-    application.handle(
+def _submit(
+    application: SessionGateway, kind: CommandKind, payload: dict[str, JsonValue]
+) -> SessionResult:
+    return application.handle(
         SessionCommand(
             command_id=str(uuid4()),
             session_id="composition",

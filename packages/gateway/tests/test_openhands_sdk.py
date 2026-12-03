@@ -13,18 +13,19 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
-from threading import Barrier, Event, Lock, Thread
+from threading import Barrier, Event, Lock, Thread, current_thread
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from litellm.types.utils import Delta, StreamingChoices
+from litellm.types.utils import Delta, ModelResponse, StreamingChoices
 from openhands.sdk import LLM, Agent, LLMStreamChunk, LocalConversation, Tool
 from openhands.sdk.agent import base as agent_base
+from openhands.sdk.context.condenser.utils import get_total_token_count
 from openhands.sdk.conversation import (
     BaseConversation,
     ConversationExecutionStatus,
@@ -34,9 +35,11 @@ from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    LLMConvertibleEvent,
     MessageEvent,
     ObservationEvent,
     PauseEvent,
+    SystemPromptEvent,
     UserRejectObservation,
 )
 from openhands.sdk.event import (
@@ -51,6 +54,7 @@ from openhands.sdk.llm import (
     MessageToolCall,
     Metrics,
     TextContent,
+    content_to_str,
 )
 from openhands.sdk.llm.streaming import AnyTokenCallbackType, TokenCallbackType
 from openhands.sdk.security import (
@@ -71,11 +75,12 @@ from openhands.sdk.subagent import (
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import ToolDefinition
 from openhands.sdk.tool.builtins.finish import FinishAction, FinishObservation, FinishTool
+from openhands.sdk.tool.client_tool import ClientToolSpec
 from openhands.sdk.tool.schema import Action, Observation
 from openhands.tools import TaskTrackerTool, TerminalTool
 from openhands.tools.file_editor import FileEditorAction
 from openhands.tools.task import TaskAction, TaskObservation
-from openhands.tools.task_tracker import TaskTrackerObservation
+from openhands.tools.task_tracker import TaskTrackerAction, TaskTrackerObservation
 from openhands.tools.task_tracker.definition import TaskItem
 from openhands.tools.terminal import TerminalAction, TerminalObservation
 
@@ -88,6 +93,7 @@ from heartwood.core_adapter import (
     BackendErrorEvent,
     BackendEvent,
     BackendEventKind,
+    BackendEventPublisher,
     BackendExecutionSettledEvent,
     BackendLifecycle,
     BackendLifecycleEvent,
@@ -102,6 +108,7 @@ from heartwood.core_adapter import (
     SessionOwnershipError,
     SessionService,
 )
+from heartwood.core_adapter.session_activity import session_activity
 from heartwood.gateway import (
     ModelProfile,
     OpenHandsSdkBackend,
@@ -143,7 +150,7 @@ from heartwood.gateway._specialists import (
     load_specialist_catalog,
 )
 from heartwood.schemas.parallel_reviews import ParallelReviewPlan
-from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand
+from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand, SessionEvent
 
 
 @pytest.fixture(autouse=True)
@@ -194,6 +201,7 @@ def test_verified_skills_load_through_openhands_native_loader() -> None:
         "aggregate-export",
         "baseline-model",
         "omop-cohort-summary",
+        "workload-prediction",
     }
 
 
@@ -545,6 +553,7 @@ def test_openhands_llm_and_condenser_settings_follow_the_profile_budget() -> Non
         max_tokens=21_504,
         max_size=240,
         keep_first=2,
+        retained_tail_reserve=2_048,
     )
 
 
@@ -797,17 +806,35 @@ def test_typed_event_translation_covers_messages_tools_tasks_and_errors(
         action_id=action.id,
         observation=TerminalObservation(command="pwd", exit_code=0),
     )
+    tracker = TaskTrackerAction(
+        command="plan",
+        task_list=[
+            TaskItem(title="Inspect inputs", notes="", status="done"),
+            TaskItem(title="Run analysis", notes="", status="in_progress"),
+        ],
+    )
+    task_action = ActionEvent(
+        id="task-plan-action",
+        thought=[],
+        action=tracker,
+        tool_name=TaskTrackerTool.name,
+        tool_call_id="task-plan-call",
+        tool_call=MessageToolCall(
+            id="task-plan-call",
+            name=TaskTrackerTool.name,
+            arguments=tracker.model_dump_json(),
+            origin="completion",
+        ),
+        llm_response_id="task-plan-response",
+    )
     task_plan = ObservationEvent(
         id="task-plan-1",
-        tool_name="task_tracker",
-        tool_call_id="task-plan-call",
-        action_id="task-plan-action",
+        tool_name=task_action.tool_name,
+        tool_call_id=task_action.tool_call_id,
+        action_id=task_action.id,
         observation=TaskTrackerObservation(
-            command="plan",
-            task_list=[
-                TaskItem(title="Inspect inputs", notes="", status="done"),
-                TaskItem(title="Run analysis", notes="", status="in_progress"),
-            ],
+            command=tracker.command,
+            task_list=tracker.task_list,
         ),
     )
     subagent_action = _subagent_action_event()
@@ -828,7 +855,9 @@ def test_typed_event_translation_covers_messages_tools_tasks_and_errors(
         *backend._translate_event(message, session_id="session-1"),
         *backend._translate_event(action, session_id="session-1"),
         *backend._translate_event(observation, session_id="session-1"),
-        *backend._translate_event(task_plan, session_id="session-1"),
+        *backend._translate_event(
+            task_plan, session_id="session-1", actions_by_id={task_action.id: task_action}
+        ),
         *backend._translate_event(subagent_action, session_id="session-1"),
         *backend._translate_event(subagent_observation, session_id="session-1"),
         *backend._translate_event(
@@ -839,7 +868,7 @@ def test_typed_event_translation_covers_messages_tools_tasks_and_errors(
                 error="provider-specific detail",
             ),
             session_id="session-1",
-            actions_by_id={action.id: action},
+            failed_action=action,
         ),
     )
 
@@ -850,6 +879,7 @@ def test_typed_event_translation_covers_messages_tools_tasks_and_errors(
     assert isinstance(translated[2], BackendToolExecutionEvent)
     assert translated[2].tool_execution.exit_code == 0
     task_event = next(event for event in translated if isinstance(event, BackendTaskPlanEvent))
+    assert task_event.originating_action_id == task_plan.action_id
     assert [task.status for task in task_event.tasks] == [
         BackendTaskStatus.DONE,
         BackendTaskStatus.IN_PROGRESS,
@@ -868,7 +898,7 @@ def test_typed_event_translation_covers_messages_tools_tasks_and_errors(
         event.tool_execution for event in translated if isinstance(event, BackendToolExecutionEvent)
     ]
     failed = executions[-1]
-    assert failed.tool_call_id == "call-1"
+    assert failed.tool_call_id == action.id
     assert failed.action_id == action.id
     assert failed.tool_name == "terminal"
     assert failed.exit_code == 1
@@ -925,12 +955,12 @@ def test_persisted_observations_reconstruct_one_grouped_approval_without_duplica
     ]
 
     assert len(resolutions) == 2
-    assert {event.tool_call.tool_call_id for event in resolutions} == {"call-1", "call-2"}
+    assert {event.tool_call.tool_call_id for event in resolutions} == {first.id, second.id}
     assert len({event.action_group_id for event in resolutions}) == 1
     assert all(event.approved for event in resolutions)
     assert {(event.action_id, event.tool_call_id) for event in executions} == {
-        ("action-1", "call-1"),
-        ("action-2", "call-2"),
+        ("action-1", "action-1"),
+        ("action-2", "action-2"),
     }
     backend.close()
 
@@ -992,10 +1022,287 @@ def test_approval_reconstruction_does_not_group_reused_response_ids_across_turns
     ]
 
     groups = {event.tool_call.tool_call_id: event.action_group_id for event in resolutions}
-    assert groups["call-1"] == groups["call-2"]
-    assert groups["call-3"] != groups["call-1"]
+    assert groups[first.id] == groups[second.id]
+    assert groups[later.id] != groups[first.id]
     assert len(resolutions) == 3
     backend.close()
+
+
+def _step_once(
+    conversation: LocalConversation,
+    callback: Callable[[OpenHandsEvent], None],
+    *,
+    asynchronous: bool,
+) -> None:
+    if asynchronous:
+        asyncio.run(conversation.agent.astep(conversation, callback))
+    else:
+        conversation.agent.step(conversation, callback)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_duplicate_ids_in_original_response_are_refused_before_actions(
+    tmp_path: Path, asynchronous: bool
+) -> None:
+    from openhands.sdk.context.view.observation_disposition import ActionOutcomeIntegrityError
+
+    response = _tool_message(("reused", "first"), ("reused", "second"))
+    assert response.tool_calls is not None
+    # An unknown tool would otherwise emit its own action and error during parsing.
+    response.tool_calls[0] = response.tool_calls[0].model_copy(update={"name": "missing_tool"})
+    llm = TestLLM.from_messages([response])
+    conversation = cast(
+        LocalConversation,
+        _conversation_factory(tmp_path, llm, tools=[])(lambda _: None, lambda _: None),
+    )
+    try:
+        cast(BaseConversation, conversation).send_message("Inspect synthetic data")
+        emitted: list[OpenHandsEvent] = []
+        with pytest.raises(ActionOutcomeIntegrityError):
+            _step_once(conversation, emitted.append, asynchronous=asynchronous)
+        assert emitted == []
+        assert llm.call_count == 1
+    finally:
+        conversation.close()
+
+
+def test_prompt_mock_refuses_duplicate_provider_ids_before_rewriting_calls() -> None:
+    from openhands.sdk.context.view.observation_disposition import ActionOutcomeIntegrityError
+
+    response = ModelResponse(
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "<function=inspect></function>",
+                    "tool_calls": [
+                        {
+                            "id": "same",
+                            "type": "function",
+                            "function": {"name": name, "arguments": "{}"},
+                        }
+                        for name in ("first", "second")
+                    ],
+                }
+            }
+        ]
+    )
+    llm = LLM(model="openai/synthetic")
+    with pytest.raises(ActionOutcomeIntegrityError):
+        llm._validate_chat_response(
+            response,
+            use_mock_tools=True,
+            formatted_messages=[],
+            cc_tools=[{"type": "function", "function": {"name": "inspect"}}],
+            add_security_risk_prediction=False,
+        )
+
+
+def test_inline_tool_errors_allow_label_reuse_in_new_responses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(LLMResponse, "id", property(lambda _: "same-provider-response-id"))
+    llm = TestLLM.from_messages(
+        [
+            _tool_message(("call-1", "first"), ("call-2", "second")),
+            _tool_message(("call-1", "third")),
+        ]
+    )
+    conversation = cast(
+        LocalConversation,
+        _conversation_factory(tmp_path, llm, tools=[])(lambda _: None, lambda _: None),
+    )
+    try:
+        cast(BaseConversation, conversation).send_message("Inspect synthetic data")
+        for _ in range(2):
+            conversation.agent.step(conversation, conversation._on_event)
+        branch = conversation.state.active_branch()
+        actions = [e for e in branch if isinstance(e, ActionEvent)]
+        assert [e.starts_response for e in actions] == [True, False, True]
+        assert len([e for e in branch if isinstance(e, AgentErrorEvent)]) == 3
+        assert ConversationState.get_unmatched_actions(branch) == []
+    finally:
+        conversation.close()
+
+
+def test_persisted_batch_with_duplicate_ids_cannot_resume_pending_tools() -> None:
+    from openhands.sdk.context.view.observation_disposition import ActionOutcomeIntegrityError
+
+    first = _terminal_action_event("first", "reused", "first")
+    second = _terminal_action_event("second", "reused", "second").model_copy(
+        update={"llm_response_id": first.llm_response_id}
+    )
+    with pytest.raises(ActionOutcomeIntegrityError):
+        ConversationState.get_unmatched_actions([first, second])
+    invalid = first.model_copy(update={"action": None})
+    parse_error = AgentErrorEvent(
+        action_id=invalid.id,
+        tool_name=invalid.tool_name,
+        tool_call_id=invalid.tool_call_id,
+        error="Invalid tool arguments",
+    )
+    with pytest.raises(ActionOutcomeIntegrityError):
+        ConversationState.get_unmatched_actions([invalid, parse_error, second])
+    # A provider can reuse both identifiers. A recorded response boundary proves
+    # this is a fresh call even after an inline argument error.
+    fresh = second.model_copy(update={"starts_response": True})
+    assert ConversationState.get_unmatched_actions([invalid, parse_error, fresh]) == [fresh]
+
+
+def test_interrupted_orphan_has_unknown_effect_and_skipped_tool_keeps_its_outcome(
+    tmp_path: Path,
+) -> None:
+    from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
+
+    llm = TestLLM.from_messages([])
+    backend = _backend(tmp_path, _conversation_factory(tmp_path, llm, tools=[]))
+    try:
+        conversation = cast(LocalConversation, backend._get_conversation())
+        cast(BaseConversation, conversation).send_message("Inspect synthetic data")
+        first = _terminal_action_event("skipped", "first", "first")
+        second = _terminal_action_event("in-flight", "second", "second")
+        with conversation.state:
+            conversation._on_event(first)
+            conversation._on_event(second)
+            for event in ParallelToolExecutor._cancelled_error(first):
+                conversation._on_event(event)
+        inferred = backend.reconcile(session_id="session-1", known_source_event_ids=frozenset())
+        inferred_error = next(
+            event
+            for event in inferred
+            if isinstance(event, BackendErrorEvent)
+            and event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+        )
+        assert inferred_error.action_id == second.id
+        with conversation.state:
+            conversation._emit_orphaned_action_errors()
+        native = [e for e in conversation.state.active_branch() if isinstance(e, AgentErrorEvent)]
+        assert [(e.action_id, e.recovery_reason) for e in native] == [
+            (first.id, None),
+            (second.id, "interrupted"),
+        ]
+        assert native[0].classification is not None
+        assert native[0].classification.retryable
+        assert native[1].classification == ErrorClassification(
+            kind=FailureKind.INTERNAL, retryable=False
+        )
+        events = backend.reconcile(session_id="session-1", known_source_event_ids=frozenset())
+        assert [
+            e
+            for e in events
+            if isinstance(e, BackendErrorEvent)
+            and e.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+        ] == [inferred_error]
+        known = frozenset(e.source_event_id for e in inferred if e.source_event_id is not None)
+        assert not any(
+            isinstance(e, BackendErrorEvent)
+            for e in backend.reconcile(session_id="session-1", known_source_event_ids=known)
+        )
+        assert [
+            e.tool_execution.action_id for e in events if isinstance(e, BackendToolExecutionEvent)
+        ] == [first.id]
+        refusal = backend.resume(session_id="session-1")[0]
+        assert isinstance(refusal, BackendErrorEvent)
+        assert refusal.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+        assert llm.call_count == 0
+    finally:
+        backend.close()
+
+
+def test_reopened_duplicate_response_refuses_submit_and_resume(tmp_path: Path) -> None:
+    first = _terminal_action_event("first", "same", "pwd")
+    second = _terminal_action_event("second", "same", "pwd").model_copy(
+        update={"llm_response_id": first.llm_response_id}
+    )
+    conversation = _ControlledConversation()
+    state = _BranchState(conversation.id)
+    state.events = (first, second)
+    state.execution_status = ConversationExecutionStatus.PAUSED
+    conversation.state = state
+    backend = _backend(tmp_path, cast(ConversationFactory, lambda *_: conversation))
+    try:
+        refused = (BackendErrorEvent(error_code=BackendErrorCode.AGENT_OUTCOME_UNKNOWN),)
+        assert backend.resume(session_id="session-1") == refused
+        assert backend.submit_turn(session_id="session-1", prompt="Continue") == refused
+        assert conversation.messages == []
+        assert not conversation.started.is_set()
+    finally:
+        backend.close()
+
+
+def test_strict_binding_rejects_disagreement_between_stored_wire_ids() -> None:
+    from openhands.sdk.context.view.observation_disposition import ActionOutcomeIntegrityError
+
+    action = _terminal_action_event("action-1", "assistant-id", "pwd")
+    action = action.model_copy(update={"tool_call_id": "result-id"})
+    outcome = ObservationEvent(
+        action_id=action.id,
+        tool_name=action.tool_name,
+        tool_call_id=action.tool_call_id,
+        observation=TerminalObservation(command="pwd", exit_code=0),
+    )
+    with pytest.raises(ActionOutcomeIntegrityError):
+        ConversationState.get_unmatched_actions([action, outcome])
+
+
+@pytest.mark.parametrize("forged_tracker_payload", [False, True])
+def test_task_plan_from_terminal_action_reports_history_integrity(
+    tmp_path: Path, forged_tracker_payload: bool
+) -> None:
+    action = _terminal_action_event("action-1", "call-1", "pwd")
+    if forged_tracker_payload:
+        action = action.model_copy(
+            update={"action": TaskTrackerAction(command="view", task_list=[])}
+        )
+    outcome = ObservationEvent(
+        action_id=action.id,
+        tool_call_id=action.tool_call_id,
+        tool_name=action.tool_name,
+        observation=TaskTrackerObservation(command="view", task_list=[]),
+    )
+    conversation = _ControlledConversation()
+    state = _BranchState(conversation.id)
+    state.events = (action, outcome)
+    conversation.state = state
+    backend = _backend(tmp_path, cast(ConversationFactory, lambda *_: conversation))
+    try:
+        events = backend.reconcile(session_id="session-1", known_source_event_ids=frozenset())
+        assert len(events) == 1
+        assert isinstance(events[0], BackendErrorEvent)
+        assert events[0].error_code == BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+        assert backend.submit_turn(session_id="session-1", prompt="Continue") == (
+            BackendErrorEvent(error_code=BackendErrorCode.AGENT_OUTCOME_UNKNOWN),
+        )
+        assert backend.resume(session_id="session-1") == (
+            BackendErrorEvent(error_code=BackendErrorCode.AGENT_OUTCOME_UNKNOWN),
+        )
+        assert not conversation.started.is_set()
+    finally:
+        backend.close()
+
+
+def test_late_error_with_reused_label_does_not_settle_the_new_action() -> None:
+    from openhands.sdk.context.view.observation_disposition import ActionOutcomeIntegrityError
+
+    first = _terminal_action_event("action-1", "toolu_01", "printf first")
+    second = _terminal_action_event("action-2", "toolu_01", "printf second")
+    result = ObservationEvent(
+        tool_name=first.tool_name,
+        tool_call_id=first.tool_call_id,
+        action_id=first.id,
+        observation=TerminalObservation(command="printf first", exit_code=0),
+    )
+    late_error = AgentErrorEvent(
+        tool_name=first.tool_name,
+        tool_call_id=first.tool_call_id,
+        action_id=first.id,
+        error="Late outcome for the first action",
+    )
+
+    assert ConversationState.get_unmatched_actions([first, result, second, late_error]) == [second]
+    legacy_error = late_error.model_copy(update={"action_id": None})
+    with pytest.raises(ActionOutcomeIntegrityError):
+        ConversationState.get_unmatched_actions([first, result, second, legacy_error])
 
 
 def test_persisted_user_rejection_reconstructs_denied_confirmation(
@@ -1030,7 +1337,7 @@ def test_persisted_user_rejection_reconstructs_denied_confirmation(
     ]
 
     assert len(resolutions) == 1
-    assert resolutions[0].tool_call.tool_call_id == "call-1"
+    assert resolutions[0].tool_call.tool_call_id == action.id
     assert not resolutions[0].approved
     backend.close()
 
@@ -1069,8 +1376,8 @@ def test_confirmation_groups_are_published_only_after_native_execution_settles(
         assert len(requests) == 2
         assert len({event.action_group_id for event in requests}) == 1
         assert {event.tool_call.tool_call_id for event in requests} == {
-            first.tool_call_id,
-            second.tool_call_id,
+            first.id,
+            second.id,
         }
     finally:
         backend._execution_active = False
@@ -1163,18 +1470,53 @@ def test_public_conversation_state_projects_a_content_safe_error(
     backend.close()
 
 
+@pytest.mark.parametrize(
+    ("code", "detail", "expected"),
+    [
+        (
+            "OpenAIError",
+            "Incorrect API key provided",
+            BackendErrorCode.PROVIDER_AUTHENTICATION_FAILED,
+        ),
+        (
+            "LLMBadRequestError",
+            "Budget has been exceeded",
+            BackendErrorCode.PROVIDER_QUOTA_EXHAUSTED,
+        ),
+        (
+            "APIError",
+            "Key not allowed to access model",
+            BackendErrorCode.MODEL_CONFIGURATION_INVALID,
+        ),
+        (
+            "APIError",
+            "The requested model 'model-b' is not available for this API key, or the model name "
+            "is invalid. Check the models available to you and try again.",
+            BackendErrorCode.MODEL_CONFIGURATION_INVALID,
+        ),
+        (
+            "APIError",
+            """Error code: 403 - {"error":{"type":"key_model_access_denied","code":"403"}}""",
+            BackendErrorCode.MODEL_CONFIGURATION_INVALID,
+        ),
+        ("LLMBadRequestError", "Invalid parameter", BackendErrorCode.MODEL_CONFIGURATION_INVALID),
+    ],
+)
 def test_typed_conversation_error_replaces_generic_stopped_state(
     tmp_path: Path,
+    code: str,
+    detail: str,
+    expected: BackendErrorCode,
 ) -> None:
     conversation = _ControlledConversation()
     state = _BranchState(conversation.id)
     state.execution_status = ConversationExecutionStatus.ERROR
     state.events = (
         ConversationErrorEvent(
-            id="provider-authentication-error",
+            id="provider-error",
             source="environment",
-            code="OpenAIError",
-            detail="Incorrect API key provided: private-provider-detail",
+            code=code,
+            detail=f"{detail}: private-provider-detail",
         ),
     )
     conversation.state = state
@@ -1192,9 +1534,7 @@ def test_typed_conversation_error_replaces_generic_stopped_state(
     )
 
     errors = [event for event in events if isinstance(event, BackendErrorEvent)]
-    assert [event.error_code for event in errors] == [
-        BackendErrorCode.PROVIDER_AUTHENTICATION_FAILED
-    ]
+    assert [event.error_code for event in errors] == [expected]
     assert "private-provider-detail" not in repr(events)
     backend.close()
 
@@ -1265,8 +1605,9 @@ def test_inactive_conversation_with_unmatched_actions_has_unknown_outcome(
     backend.close()
 
 
-def test_cancelled_unmatched_action_is_safe_only_at_an_intentional_pause(
+def test_pause_with_unmatched_action_refuses_resume_and_redispatch(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     conversation = _ControlledConversation()
     conversation.state = _BranchState(conversation.id)
@@ -1283,32 +1624,60 @@ def test_cancelled_unmatched_action_is_safe_only_at_an_intentional_pause(
     )
     backend._run_cancelled.set()
 
+    def unexpected_run(**_kwargs: object) -> bool:
+        pytest.fail("An action with unknown outcome must not be redispatched")
+
+    monkeypatch.setattr(backend, "_start_run", unexpected_run)
     paused_events = backend.reconcile(
         session_id="session-1",
         known_source_event_ids=frozenset(),
     )
 
-    assert not any(
-        isinstance(event, BackendErrorEvent)
-        and event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+    assert any(
+        isinstance(event, BackendLifecycleEvent) and event.lifecycle == BackendLifecycle.ERROR
         for event in paused_events
     )
-    assert backend._interrupted_outcome_error(cast(BaseConversation, conversation)) is None
+    assert [event for event in paused_events if isinstance(event, BackendErrorEvent)] == [
+        BackendErrorEvent(
+            error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN,
+            action_id="paused-action",
+            source_event_id="openhands-state:paused-action:interrupted-action",
+        )
+    ]
+    refusal = (BackendErrorEvent(error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN),)
+    assert backend.resume(session_id="session-1") == refusal
+    assert backend.resume(session_id="session-1") == refusal
+    assert backend.submit_turn(session_id="session-1", prompt="Do not continue") == refusal
+    assert conversation.messages == []
+    backend.close()
 
-    conversation.state.execution_status = ConversationExecutionStatus.FINISHED
-    finished_events = backend.reconcile(
-        session_id="session-1",
-        known_source_event_ids=frozenset(),
-    )
-    blocked_turn = backend.submit_turn(session_id="session-1", prompt="Do not continue")
 
-    assert any(
-        isinstance(event, BackendErrorEvent)
-        and event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
-        for event in finished_events
+def test_interrupted_finish_keeps_generic_unknown_outcome(tmp_path: Path) -> None:
+    conversation = _ControlledConversation()
+    conversation.state = _BranchState(conversation.id)
+    conversation.state.execution_status = ConversationExecutionStatus.PAUSED
+    action, _ = _finish_event_pair()
+    conversation.state.events = (
+        action,
+        AgentErrorEvent(
+            action_id=action.id,
+            tool_name=action.tool_name,
+            tool_call_id=action.tool_call_id,
+            recovery_reason="interrupted",
+            error="Synthetic interruption",
+        ),
     )
-    assert isinstance(blocked_turn[0], BackendErrorEvent)
-    assert blocked_turn[0].error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+    backend = _backend(
+        tmp_path,
+        cast(ConversationFactory, lambda _event_callback, _token_callback: conversation),
+    )
+
+    events = backend.reconcile(session_id="session-1", known_source_event_ids=frozenset())
+
+    errors = [event for event in events if isinstance(event, BackendErrorEvent)]
+    assert len(errors) == 1
+    assert errors[0].error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+    assert errors[0].action_id is None
     backend.close()
 
 
@@ -1361,6 +1730,103 @@ def test_real_sdk_test_llm_turn_runs_in_background_and_reconciles_once(
     backend.close()
 
 
+@pytest.mark.parametrize(
+    ("max_input_tokens", "sdk_limit", "admitted"),
+    [
+        (16_384, None, False),
+        (24_576, None, False),
+        (32_768, None, True),
+        (None, 16_384, False),
+        (None, 32_768, True),
+        (None, None, False),
+    ],
+)
+def test_a_fixed_prompt_above_half_the_condenser_limit_is_refused_before_any_request(
+    tmp_path: Path, max_input_tokens: int | None, sdk_limit: int | None, admitted: bool
+) -> None:
+    # Heartwood's own tools and research services make the fixed prompt; condensation keeps
+    # it and fills the rest of half its limit with the newest events.
+    services = [
+        ClientToolSpec(
+            name=f"catalog__synthetic_{index}",
+            description="Return one synthetic catalog record. " * 40,
+            parameters={
+                "type": "object",
+                "properties": {"identifier": {"type": "string", "description": "Record."}},
+                "required": ["identifier"],
+            },
+        )
+        for index in range(6)
+    ]
+    llm = TestLLM.from_messages(
+        [_assistant_message("Analysis complete.")], max_input_tokens=sdk_limit
+    )
+    profile = _local_profile(max_input_tokens=max_input_tokens, max_output_tokens=1_024)
+
+    def factory(
+        callback: Callable[[OpenHandsEvent], None],
+        token_callback: Callable[[LLMStreamChunk], None],
+    ) -> BaseConversation:
+        workspace = tmp_path / "workspace"
+        return LocalConversation(
+            agent=backend._build_agent(llm, skills=[], workspace=workspace),
+            workspace=workspace,
+            persistence_dir=tmp_path / "openhands",
+            client_tools=services,
+            callbacks=[callback],
+            token_callbacks=[token_callback],
+            visualizer=None,
+            delete_on_close=False,
+        )
+
+    backend = OpenHandsSdkBackend(
+        profile=profile,
+        workspace=tmp_path / "workspace",
+        persistence_dir=tmp_path / "openhands",
+        conversation_key="fixed-prompt",
+        env={},
+        conversation_factory=factory,
+    )
+    try:
+        conversation = backend._get_conversation()
+        immediate = backend.submit_turn(session_id="session-1", prompt="Analyze synthetic data")
+        # Condensation keeps the system prompt with its tool schemas and the first message.
+        kept = [
+            event
+            for event in cast(LocalConversation, conversation).state.events
+            if isinstance(event, LLMConvertibleEvent)
+        ][:2]
+        assert [type(event) for event in kept] == [SystemPromptEvent, MessageEvent]
+        fixed = get_total_token_count(kept, llm)
+        limit = _context_condenser_settings(profile).max_tokens
+        if max_input_tokens is None:
+            assert limit is None
+            assert llm.effective_max_input_tokens == sdk_limit
+            limit = sdk_limit
+        else:
+            assert limit == max_input_tokens * 3 // 4
+        assert (limit is not None and fixed + 2_048 <= limit // 2) is admitted
+        if not admitted:
+            error = (
+                BackendErrorCode.MODEL_CONFIGURATION_INVALID
+                if limit is None
+                else BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL
+            )
+            assert immediate == (BackendErrorEvent(error_code=error),)
+            assert llm.call_count == 0
+            assert not backend._run_active()
+            # The session stays refused; a later message starts no run either.
+            assert backend.submit_turn(session_id="session-1", prompt="Try again") == immediate
+            assert backend.resume(session_id="session-1") == immediate
+            assert llm.call_count == 0
+            return
+        assert isinstance(immediate[0], BackendLifecycleEvent)
+        _wait_for_lifecycle(backend, BackendLifecycle.FINISHED)
+        assert llm.call_count == 1
+    finally:
+        backend.close()
+
+
 def test_child_completion_during_usage_projection_uses_one_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1385,6 +1851,98 @@ def test_child_completion_during_usage_projection_uses_one_snapshot(
     assert second["total"].prompt_tokens == 111
     assert second["total"].completion_tokens == 27
     assert second["total"].call_count == 2
+
+
+def test_admitted_session_checks_a_smaller_sdk_limit_before_model_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = TestLLM.from_messages([_assistant_message("The model must not be called.")])
+    input_limit = 32_768
+
+    async def resolve_smaller_limit(_current: TestLLM) -> None:
+        nonlocal input_limit
+        input_limit = 2_048
+
+    monkeypatch.setattr(TestLLM, "effective_max_input_tokens", property(lambda _: input_limit))
+    monkeypatch.setattr(TestLLM, "aresolve_runtime_metadata", resolve_smaller_limit)
+
+    def factory(
+        callback: Callable[[OpenHandsEvent], None],
+        tokens: Callable[[LLMStreamChunk], None],
+    ) -> BaseConversation:
+        workspace = tmp_path / "workspace"
+        return LocalConversation(
+            agent=backend._build_agent(llm, skills=[], workspace=workspace),
+            workspace=workspace,
+            callbacks=[callback],
+            token_callbacks=[tokens],
+            visualizer=None,
+        )
+
+    backend = _backend(tmp_path, factory)
+    try:
+        immediate = backend.submit_turn(session_id="session-1", prompt="Review the evidence.")
+        assert isinstance(immediate[0], BackendLifecycleEvent)
+        assert backend.wait_for_idle(10)
+        observed = backend.reconcile(session_id="session-1", known_source_event_ids=frozenset())
+        assert any(
+            isinstance(event, BackendErrorEvent)
+            and event.error_code == BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL
+            for event in observed
+        )
+        assert llm.call_count == 0
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("responses_api", [False, True])
+def test_request_rechecks_prefix_after_final_route_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asynchronous: bool, responses_api: bool
+) -> None:
+    from openhands.sdk.context.condenser.llm_summarizing_condenser import (
+        LLMSummarizingCondenser,
+        RetainedContextBudgetError,
+    )
+
+    llm = LLM(model="openai/synthetic", api_mode="responses" if responses_api else "chat")
+    refreshes = 0
+
+    def refresh(current: LLM) -> None:
+        nonlocal refreshes
+        refreshes += 1
+        current._effective_max_input_tokens = 32_768 if refreshes == 1 else 2_048
+
+    async def arefresh(current: LLM) -> None:
+        refresh(current)
+
+    def unexpected_request(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("The SDK prepared a provider request with an insufficient input window")
+
+    monkeypatch.setattr(LLM, "resolve_runtime_metadata", refresh)
+    monkeypatch.setattr(LLM, "aresolve_runtime_metadata", arefresh)
+    monkeypatch.setattr(LLM, "get_token_count", lambda *_args, **_kwargs: 256)
+    monkeypatch.setattr(LLM, "_prepare_completion_params", unexpected_request)
+    monkeypatch.setattr(LLM, "_aprepare_completion_params", unexpected_request)
+    monkeypatch.setattr(LLM, "_prepare_responses_params", unexpected_request)
+    monkeypatch.setattr(LLM, "_aprepare_responses_params", unexpected_request)
+
+    conversation = LocalConversation(
+        agent=Agent(
+            llm=llm,
+            tools=[],
+            condenser=LLMSummarizingCondenser(llm=llm, retained_tail_reserve=2_048),
+        ),
+        workspace=tmp_path,
+        visualizer=None,
+    )
+    try:
+        cast(BaseConversation, conversation).send_message("Review the evidence")
+        with pytest.raises(RetainedContextBudgetError):
+            _step_once(conversation, conversation._on_event, asynchronous=asynchronous)
+        assert refreshes == 2
+    finally:
+        conversation.close()
 
 
 def test_usage_is_reported_as_total_agent_and_condenser_metrics() -> None:
@@ -1622,6 +2180,31 @@ def test_restart_reconciliation_does_not_repeat_the_model_call(tmp_path: Path) -
         event.source_event_id for event in first_events
     ]
     restored.close()
+
+
+def test_legacy_action_binding_reports_one_incompatibility_without_opening_a_worker(
+    tmp_path: Path,
+) -> None:
+    def unexpected_conversation(
+        _event_callback: object, _token_callback: object
+    ) -> BaseConversation:
+        pytest.fail("Legacy approval identity must be refused before opening the worker")
+
+    backend = _backend(tmp_path, unexpected_conversation)
+    try:
+        known = frozenset({"openhands:legacy-action:proposal"})
+        (diagnostic,) = backend.reconcile(session_id="session-1", known_source_event_ids=known)
+        assert isinstance(diagnostic, BackendErrorEvent)
+        assert diagnostic.error_code == BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE
+        assert diagnostic.source_event_id is not None
+        assert (
+            backend.reconcile(
+                session_id="session-1", known_source_event_ids=known | {diagnostic.source_event_id}
+            )
+            == ()
+        )
+    finally:
+        backend.close()
 
 
 def test_corrupted_openhands_event_store_fails_closed_without_model_work(
@@ -1903,8 +2486,7 @@ def _copy_state_during_step(
 def test_a_stop_during_an_approved_step_never_runs_the_set_again(
     tmp_path: Path, approval_journaled: bool
 ) -> None:
-    # The SDK saves conversation state only when a step releases its lock, so a conversation
-    # reloaded after a stop during the step reports the approved set as pending again.
+    # On restart the SDK reports the in-flight action as interrupted.
     conversation_id = uuid.uuid4()
     live, stopped = tmp_path / "live", tmp_path / "stopped"
     workspace = tmp_path / "workspace"
@@ -1960,9 +2542,8 @@ def test_a_stop_during_an_approved_step_never_runs_the_set_again(
     )
     try:
         restored.reconcile()
-        restored_group = restored.backend.pending_action_group(session_id="session-1")
-        assert restored_group is not None
-        assert restored_group.group_id == group.group_id
+        restored.reconcile()
+        assert restored.backend.pending_action_group(session_id="session-1") is None
         refused = [
             restored.handle(
                 _session_command(
@@ -1987,6 +2568,9 @@ def test_a_stop_during_an_approved_step_never_runs_the_set_again(
         ]
         assert len(unknown) == 1
         assert unknown[0].payload["group_id"] == group.group_id
+        assert unknown[0].payload["command_id"] == approve.command_id
+        assert unknown[0].payload["tool_call_id"] == group.actions[0].tool_call_id
+        assert "tool_call_ids" not in unknown[0].payload
         assert [
             event.payload["decision"]
             for event in events
@@ -2235,6 +2819,104 @@ def test_real_sdk_grouped_approval_executes_every_action_once(tmp_path: Path) ->
     backend.close()
 
 
+@pytest.mark.parametrize("reopen", [False, True])
+def test_real_sdk_reused_model_tool_id_keeps_approvals_and_results_separate(
+    tmp_path: Path,
+    reopen: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = TestLLM.from_messages(
+        [
+            _tool_message(("toolu_01", "printf first")),
+            _tool_message(("toolu_01", "printf second")),
+            _assistant_message("Completed both actions."),
+        ]
+    )
+    conversation_id = uuid.uuid4()
+    tools = [Tool(name=TerminalTool.name)]
+    backend = _backend(
+        tmp_path,
+        _conversation_factory(tmp_path, llm, tools=tools, conversation_id=conversation_id),
+    )
+    try:
+        backend.submit_turn(session_id="session-1", prompt="Run both synthetic commands")
+        first = _wait_for_pending_group(backend)
+        backend.resolve_confirmation(
+            session_id="session-1", action_group_id=first.group_id, approved=True
+        )
+        assert backend.wait_for_idle(10)
+        second = _wait_for_pending_group(backend)
+        assert first.group_id != second.group_id
+        assert first.actions[0].tool_call_id != second.actions[0].tool_call_id
+        second_result = backend.resolve_confirmation(
+            session_id="session-1", action_group_id=second.group_id, approved=True
+        )
+        assert isinstance(second_result[0], BackendConfirmationResolutionEvent)
+        events = _wait_for_lifecycle(backend, BackendLifecycle.FINISHED)
+        actions = (first.actions[0], second.actions[0])
+        assert all(action.tool_call_id == action.action_id for action in actions)
+        executions = [
+            event.tool_execution for event in events if isinstance(event, BackendToolExecutionEvent)
+        ]
+        assert [execution.tool_call_id for execution in executions] == [
+            action.tool_call_id for action in actions
+        ]
+    finally:
+        backend.close()
+
+    if reopen:
+        offline = TestLLM.from_messages([_assistant_message("Both results are still visible.")])
+        requests: list[list[Message]] = []
+        original_completion = TestLLM.completion
+
+        def capture_completion(
+            llm: TestLLM,
+            messages: list[Message],
+            tools: Sequence[ToolDefinition[Action, Observation]] | None = None,
+            add_security_risk_prediction: bool = False,
+            on_token: TokenCallbackType | None = None,
+            call_context: LLMCallContext | None = None,
+            **kwargs: object,
+        ) -> LLMResponse:
+            requests.append(messages)
+            return original_completion(
+                llm, messages, tools, add_security_risk_prediction, on_token, call_context, **kwargs
+            )
+
+        monkeypatch.setattr(TestLLM, "completion", capture_completion)
+        restored = _backend(
+            tmp_path,
+            _conversation_factory(tmp_path, offline, tools=tools, conversation_id=conversation_id),
+        )
+        try:
+            conversation = cast(LocalConversation, restored._get_conversation())
+            observations = [
+                (event.action_id, event.tool_call_id, event.observation.text)
+                for event in conversation.state.view.events
+                if isinstance(event, ObservationEvent) and event.tool_call_id == "toolu_01"
+            ]
+            assert [action_id for action_id, _, _ in observations] == [
+                actions[0].action_id,
+                actions[1].action_id,
+            ]
+            assert "first" in observations[0][2]
+            assert "second" in observations[1][2]
+            assert offline.call_count == 0
+            restored.submit_turn(session_id="session-1", prompt="Recall both results.")
+            _wait_for_lifecycle(restored, BackendLifecycle.FINISHED)
+            assert offline.call_count == len(requests) == 1
+            results = [
+                "".join(content_to_str(message.content))
+                for message in requests[0]
+                if message.role == "tool" and message.tool_call_id == "toolu_01"
+            ]
+            assert len(results) == 2
+            assert "first" in results[0]
+            assert "second" in results[1]
+        finally:
+            restored.close()
+
+
 def test_real_sdk_grouped_rejection_executes_nothing_and_does_not_continue(
     tmp_path: Path,
 ) -> None:
@@ -2295,10 +2977,20 @@ def test_active_run_can_be_steered_paused_and_resumed(tmp_path: Path) -> None:
 
     active_state = _BranchState(conversation.id)
     active_state.execution_status = ConversationExecutionStatus.RUNNING
-    active_state.events = (_terminal_action_event("active-action", "active-call", "printf safe"),)
+    action = _terminal_action_event("active-action", "active-call", "printf safe")
+    active_state.events = (action,)
     conversation.state = active_state
     assert backend.pending_action_group(session_id="session-1") is None
     assert backend.submit_turn(session_id="session-1", prompt="Steer") == ()
+    active_state.events = (
+        action,
+        ObservationEvent(
+            action_id=action.id,
+            tool_name=action.tool_name,
+            tool_call_id=action.tool_call_id,
+            observation=TerminalObservation(command="printf safe", exit_code=0),
+        ),
+    )
     paused_directly = backend.pause(session_id="session-1")
     assert conversation.stopped.wait(timeout=2)
     paused = (
@@ -2318,6 +3010,542 @@ def test_active_run_can_be_steered_paused_and_resumed(tmp_path: Path) -> None:
     assert isinstance(resumed[0], BackendLifecycleEvent)
     assert resumed[0].lifecycle == BackendLifecycle.RUNNING
     backend.close()
+
+
+@pytest.mark.parametrize("sender", ["heartwood-user", "outside-result"])
+@pytest.mark.parametrize(
+    ("stopped_status", "error"),
+    [
+        (ConversationExecutionStatus.PAUSED, BackendErrorCode.ACTION_OUTCOME_UNKNOWN),
+        (ConversationExecutionStatus.WAITING_FOR_CONFIRMATION, BackendErrorCode.INVALID_STATE),
+    ],
+)
+def test_submit_rechecks_state_when_run_stops_during_send_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sender: str,
+    stopped_status: ConversationExecutionStatus,
+    error: BackendErrorCode,
+) -> None:
+    conversation = _ControlledConversation()
+    state = _BranchState(conversation.id)
+    conversation.state = state
+    backend = _backend(
+        tmp_path,
+        cast(ConversationFactory, lambda _event_callback, _token_callback: conversation),
+    )
+    run = conversation.arun
+    send = conversation.send_message
+    publishing, release = Event(), Event()
+    runs = 0
+
+    async def stop_with_action() -> None:
+        nonlocal runs
+        runs += 1
+        await run()
+        state.events = (_terminal_action_event("stopped-action", "stopped-call", "true"),)
+        state.execution_status = stopped_status
+
+    def publish(events: tuple[BackendEvent, ...]) -> None:
+        if isinstance(events[-1], BackendExecutionSettledEvent):
+            publishing.set()
+            assert release.wait(5)
+
+    def send_at_stop(message: str, sender: str | None = None) -> None:
+        conversation.release.set()
+        assert publishing.wait(5)
+        send(message, sender)
+        state.events = (
+            *state.events,
+            MessageEvent(
+                source="user",
+                sender=sender,
+                llm_message=Message(role="user", content=[TextContent(text=message)]),
+            ),
+        )
+
+    monkeypatch.setattr(conversation, "arun", stop_with_action)
+    backend.bind_runtime(event_sink=publish, token_sink=lambda _: None)
+    try:
+        backend.submit_turn(session_id="session-1", prompt="Start")
+        assert conversation.started.wait(5)
+        monkeypatch.setattr(conversation, "send_message", send_at_stop)
+        if sender == "outside-result":
+            events = backend.submit_context(session_id="session-1", content="Follow up")
+        else:
+            events = backend.submit_turn(session_id="session-1", prompt="Follow up")
+        assert events == (BackendErrorEvent(error_code=error),)
+        release.set()
+        assert backend.wait_for_idle(5)
+        assert runs == 1
+    finally:
+        release.set()
+        conversation.release.set()
+        backend.close()
+
+
+@pytest.mark.parametrize("interval", ["native_return", "final_publication"])
+@pytest.mark.parametrize("sender", ["heartwood-user", "outside-result"])
+def test_settled_worker_hands_off_only_after_its_session_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interval: str, sender: str
+) -> None:
+    llm = TestLLM.from_messages(
+        [_assistant_message("First answer."), _assistant_message("Follow-up answer.")]
+    )
+    service = _restartable_sdk_service(tmp_path, tmp_path / "state", llm, uuid.uuid4())
+    backend = cast(OpenHandsSdkBackend, service.backend)
+    stopped, release = Event(), Event()
+    run = backend._run_until_stable
+    sink = backend._event_sink
+    settlements = 0
+    prior_settlements: list[int] = []
+
+    async def run_to_boundary(*, session_id: str, conversation: BaseConversation) -> frozenset[str]:
+        prior_settlements.append(settlements)
+        known = await run(session_id=session_id, conversation=conversation)
+        if interval == "native_return" and settlements == 0:
+            stopped.set()
+            assert release.wait(5)
+        return known
+
+    def publish(events: tuple[BackendEvent, ...]) -> None:
+        nonlocal settlements
+        settled = isinstance(events[-1], BackendExecutionSettledEvent)
+        if interval == "final_publication" and settled and settlements == 0:
+            stopped.set()
+            assert release.wait(5)
+        sink(events)
+        if settled:
+            settlements += 1
+
+    monkeypatch.setattr(backend, "_run_until_stable", run_to_boundary)
+    monkeypatch.setattr(backend, "_event_sink", publish)
+    try:
+        service.handle(_session_command("start", CommandKind.CHAT, prompt="Start"))
+        assert stopped.wait(5)
+        if sender == "outside-result":
+            assert backend.submit_context(session_id="session-1", content="Follow up") == ()
+        else:
+            service.handle(_session_command("follow-up", CommandKind.CHAT, prompt="Follow up"))
+        assert llm.call_count == 1
+        assert settlements == 0
+        release.set()
+        assert backend.wait_for_idle(5)
+        assert prior_settlements == [0, 1]
+        assert settlements == llm.call_count == 2
+        events = service.replay_events()
+        assert not any(e.kind == EventKind.ERROR_RECORDED for e in events)
+        assert [
+            e.payload["content"] for e in events if e.kind == EventKind.AGENT_MESSAGE_EMITTED
+        ] == ["First answer.", "Follow-up answer."]
+        lifecycles = [
+            e.payload["status"] for e in events if e.kind == EventKind.AGENT_LIFECYCLE_UPDATED
+        ]
+        # Sending after FINISHED moves the SDK to IDLE. A sink already holding its
+        # terminal snapshot still publishes FINISHED before the continuation starts.
+        terminal = "finished" if interval == "final_publication" else "idle"
+        boundary = lifecycles.index(terminal, lifecycles.index("running") + 1)
+        assert lifecycles[boundary + 1 :] == ["running", "finished"]
+        messages = [
+            event.sender
+            for event in backend._get_conversation().state.events
+            if isinstance(event, MessageEvent) and event.source == "user"
+        ]
+        assert messages == ["heartwood-user", sender]
+    finally:
+        release.set()
+        service.close()
+
+
+@pytest.mark.parametrize(
+    "status",
+    [ConversationExecutionStatus.IDLE, ConversationExecutionStatus.WAITING_FOR_CONFIRMATION],
+)
+def test_pending_steering_never_dispatches_a_settled_unmatched_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: ConversationExecutionStatus
+) -> None:
+    conversation = _ControlledConversation()
+    state = _BranchState(conversation.id)
+    conversation.state = state
+    action = _terminal_action_event("unfinished", "call", "true")
+    backend = _backend(tmp_path, cast(ConversationFactory, lambda _callback, _tokens: conversation))
+    emitted: list[BackendEvent] = []
+    runs = 0
+
+    def send(message: str, sender: str | None = None) -> None:
+        state.events = (
+            *state.events,
+            MessageEvent(
+                source="user",
+                sender=sender,
+                llm_message=Message(role="user", content=[TextContent(text=message)]),
+            ),
+        )
+
+    async def run() -> None:
+        nonlocal runs
+        runs += 1
+        state.execution_status = ConversationExecutionStatus.RUNNING
+        state.events = (*state.events, action)
+        conversation.started.set()
+        assert conversation.release.wait(5)
+        state.execution_status = status
+
+    monkeypatch.setattr(conversation, "send_message", send)
+    monkeypatch.setattr(conversation, "arun", run)
+    backend.bind_runtime(event_sink=emitted.extend, token_sink=lambda _: None)
+    try:
+        backend.submit_turn(session_id="session-1", prompt="Start")
+        assert conversation.started.wait(5)
+        assert backend.submit_turn(session_id="session-1", prompt="Follow up") == ()
+        conversation.release.set()
+        assert backend.wait_for_idle(5)
+        assert runs == 1
+        if status == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION:
+            assert any(isinstance(e, BackendConfirmationRequestEvent) for e in emitted)
+        else:
+            assert any(
+                isinstance(e, BackendErrorEvent)
+                and e.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+                for e in emitted
+            )
+    finally:
+        conversation.release.set()
+        backend.close()
+
+
+def test_deferred_pause_remains_visible_after_terminal_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = TestLLM.from_messages([_assistant_message("Finished once.")])
+    service = _restartable_sdk_service(tmp_path, tmp_path / "state", llm, uuid.uuid4())
+    backend = cast(OpenHandsSdkBackend, service.backend)
+    sink = backend._event_sink
+    publishing, release = Event(), Event()
+    settlements = 0
+
+    def publish(events: tuple[BackendEvent, ...]) -> None:
+        nonlocal settlements
+        if isinstance(events[-1], BackendExecutionSettledEvent):
+            settlements += 1
+            publishing.set()
+            assert release.wait(5)
+        sink(events)
+
+    monkeypatch.setattr(backend, "_event_sink", publish)
+    try:
+        service.handle(_session_command("start", CommandKind.CHAT, prompt="Start"))
+        assert publishing.wait(5)
+        service.handle(_session_command("follow-up", CommandKind.CHAT, prompt="Follow up"))
+        service.handle(_session_command("pause", CommandKind.PAUSE))
+        release.set()
+        assert backend.wait_for_idle(5)
+        events = service.replay_events()
+        statuses = [
+            e.payload["status"] for e in events if e.kind == EventKind.AGENT_LIFECYCLE_UPDATED
+        ]
+        assert statuses[-2:] == ["paused", "finished"]
+        assert session_activity(events).paused
+        projection = project_session(events, session_id="session-1")
+        assert projection.lifecycle.status == "paused"
+        assert projection.lifecycle.can_resume
+        assert "resume" in projection.available_commands
+        assert settlements == llm.call_count == 1
+    finally:
+        release.set()
+        service.close()
+
+
+@pytest.mark.parametrize("operation", ["close", "read_failure"])
+def test_pending_message_cannot_start_after_cancellation_or_failed_state_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    llm = TestLLM.from_messages([_assistant_message("Finished once.")])
+    backend = _backend(tmp_path, _conversation_factory(tmp_path, llm, tools=[]))
+    publishing, release, interrupted = Event(), Event(), Event()
+    diagnostics: list[BackendErrorEvent] = []
+    close_thread: Thread | None = None
+    settlements = 0
+
+    def publish(events: tuple[BackendEvent, ...]) -> None:
+        nonlocal settlements
+        if isinstance(events[-1], BackendExecutionSettledEvent):
+            settlements += 1
+            publishing.set()
+            assert release.wait(5)
+        for event in events:
+            if isinstance(event, BackendErrorEvent):
+                assert backend._message_lock.acquire(blocking=False)
+                backend._message_lock.release()
+                diagnostics.append(event)
+
+    def unreadable(_conversation: BaseConversation) -> openhands_sdk_module._ConversationRead:
+        raise RuntimeError("synthetic private state detail")
+
+    interrupt = LocalConversation.interrupt
+
+    def observe_interrupt(conversation: LocalConversation) -> None:
+        interrupt(conversation)
+        interrupted.set()
+
+    backend.bind_runtime(event_sink=publish, token_sink=lambda _: None)
+    try:
+        backend.submit_turn(session_id="session-1", prompt="Start")
+        assert publishing.wait(5)
+        assert backend.submit_turn(session_id="session-1", prompt="Follow up") == ()
+        if operation == "close":
+            monkeypatch.setattr(LocalConversation, "interrupt", observe_interrupt)
+            close_thread = Thread(target=backend.close)
+            close_thread.start()
+            assert interrupted.wait(5)
+        else:
+            monkeypatch.setattr(backend, "_read", unreadable)
+        release.set()
+        assert backend.wait_for_idle(5)
+        assert llm.call_count == settlements == 1
+        if operation == "read_failure":
+            assert len(diagnostics) == 1
+            assert diagnostics[0].error_code == BackendErrorCode.WORKER_STOPPED
+            assert diagnostics[0].source_event_id is not None
+            assert "synthetic private state detail" not in repr(diagnostics[0])
+        else:
+            assert diagnostics == []
+    finally:
+        release.set()
+        if close_thread is not None:
+            close_thread.join(5)
+            assert not close_thread.is_alive()
+        backend.close()
+
+
+@pytest.mark.parametrize(
+    ("iteration_limit", "answer_before_send_returns"),
+    [(1, False), (1, True), (2, True)],
+)
+def test_message_during_provider_call_continues_only_if_native_run_leaves_it_idle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    iteration_limit: int,
+    answer_before_send_returns: bool,
+) -> None:
+    llm = TestLLM.from_messages(
+        [_assistant_message("Original answer."), _assistant_message("Follow-up answer.")]
+    )
+    backend = _backend(tmp_path, _conversation_factory(tmp_path, llm, tools=[]))
+    conversation = cast(LocalConversation, backend._get_conversation())
+    conversation.max_iteration_per_run = iteration_limit
+    in_provider, release, native_done = Event(), Event(), Event()
+    complete = TestLLM.completion
+    send = cast(
+        Callable[[LocalConversation, str | Message, str | None], None],
+        LocalConversation.send_message,
+    )
+    run = cast(Callable[[LocalConversation], Awaitable[None]], LocalConversation.arun)
+    saw_follow_up: list[bool] = []
+    stops: list[ConversationExecutionStatus] = []
+
+    def reply(
+        model: TestLLM,
+        messages: list[Message],
+        tools: Sequence[ToolDefinition[Action, Observation]] | None = None,
+        add_security_risk_prediction: bool = False,
+        on_token: TokenCallbackType | None = None,
+        call_context: LLMCallContext | None = None,
+        **kwargs: object,
+    ) -> LLMResponse:
+        saw_follow_up.append(any("Follow up" in content_to_str(m.content) for m in messages))
+        if len(saw_follow_up) == 1:
+            in_provider.set()
+            assert release.wait(5)
+        return complete(
+            model, messages, tools, add_security_risk_prediction, on_token, call_context, **kwargs
+        )
+
+    async def record_stop(current: LocalConversation) -> None:
+        await run(current)
+        stops.append(current.state.execution_status)
+        native_done.set()
+
+    def steer(current: LocalConversation, message: str, sender: str | None = None) -> None:
+        send(current, message, sender)
+        if message == "Follow up" and answer_before_send_returns:
+            release.set()
+            assert native_done.wait(5)
+            leaf = current.state.active_branch()[-1]
+            assert isinstance(leaf, MessageEvent)
+            assert leaf.source == "agent"
+
+    monkeypatch.setattr(TestLLM, "completion", reply)
+    monkeypatch.setattr(LocalConversation, "arun", record_stop)
+    monkeypatch.setattr(LocalConversation, "send_message", steer)
+    try:
+        backend.submit_turn(session_id="session-1", prompt="Original task")
+        assert in_provider.wait(5)
+        assert backend.submit_turn(session_id="session-1", prompt="Follow up") == ()
+        release.set()
+        assert backend.wait_for_idle(5)
+        assert saw_follow_up == [False, True]
+        if iteration_limit == 1:
+            assert stops == [ConversationExecutionStatus.IDLE, ConversationExecutionStatus.FINISHED]
+        else:
+            assert stops == [ConversationExecutionStatus.FINISHED]
+    finally:
+        release.set()
+        backend.close()
+
+
+@pytest.mark.parametrize("during_pre_send_read", [False, True])
+def test_final_read_failure_blocks_submission_before_native_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_pre_send_read: bool
+) -> None:
+    llm = TestLLM.from_messages([_assistant_message("Finished once.")])
+    backend = _backend(tmp_path, _conversation_factory(tmp_path, llm, tools=[]))
+    read = backend._read
+    run_until_stable = backend._run_until_stable
+    publishing, release = Event(), Event()
+    native_finished, submission_reading = Event(), Event()
+    submitter = current_thread()
+    failed = False
+    published: list[BackendEvent] = []
+
+    def fail_final_read(conversation: BaseConversation) -> openhands_sdk_module._ConversationRead:
+        nonlocal failed
+        if not failed and llm.call_count and not backend._execution_in_flight():
+            failed = True
+            raise RuntimeError("synthetic state read failure")
+        if during_pre_send_read and current_thread() is submitter and native_finished.is_set():
+            submission_reading.set()
+            assert publishing.wait(5)
+        return read(conversation)
+
+    async def hold_finalization(
+        *, session_id: str, conversation: BaseConversation
+    ) -> frozenset[str]:
+        events = await run_until_stable(session_id=session_id, conversation=conversation)
+        native_finished.set()
+        assert await asyncio.to_thread(submission_reading.wait, 5)
+        return events
+
+    def publish(events: tuple[BackendEvent, ...]) -> None:
+        published.extend(events)
+        if isinstance(events[-1], BackendExecutionSettledEvent):
+            publishing.set()
+            assert release.wait(5)
+
+    backend.bind_runtime(event_sink=publish, token_sink=lambda _: None)
+    monkeypatch.setattr(backend, "_read", fail_final_read)
+    if during_pre_send_read:
+        monkeypatch.setattr(backend, "_run_until_stable", hold_finalization)
+    try:
+        backend.submit_turn(session_id="session-1", prompt="Start")
+        assert (native_finished if during_pre_send_read else publishing).wait(5)
+        assert backend.submit_turn(session_id="session-1", prompt="Follow up") == (
+            BackendErrorEvent(error_code=BackendErrorCode.WORKER_STOPPED),
+        )
+        assert failed
+        release.set()
+        assert backend.wait_for_idle(5)
+        conversation = cast(LocalConversation, backend._get_conversation())
+        history = conversation.state.active_branch()
+        assert sum(isinstance(e, MessageEvent) and e.source == "user" for e in history) == 1
+        assert llm.call_count == 1
+        assert [e.error_code for e in published if isinstance(e, BackendErrorEvent)] == [
+            BackendErrorCode.WORKER_STOPPED
+        ]
+    finally:
+        submission_reading.set()
+        release.set()
+        backend.close()
+
+
+def test_deferred_start_survives_session_deduplication_of_running_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = TestLLM.from_messages([_assistant_message("First."), _assistant_message("Second.")])
+    service = _restartable_sdk_service(tmp_path, tmp_path / "state", llm, uuid.uuid4())
+    backend = cast(OpenHandsSdkBackend, service.backend)
+    conversation = cast(LocalConversation, backend._get_conversation())
+    native_run = cast(Callable[[LocalConversation], Awaitable[None]], LocalConversation.arun)
+    sink = backend._event_sink
+    native_done, prior_snapshot, next_snapshot = Event(), Event(), Event()
+    runs = 0
+
+    async def wait_for_progress(current: LocalConversation) -> None:
+        nonlocal runs
+        runs += 1
+        if runs == 2:
+            # No native event has been appended since the previous worker's last read.
+            assert await asyncio.to_thread(next_snapshot.wait, 5)
+        await native_run(current)
+        if runs == 1:
+            native_done.set()
+            assert await asyncio.to_thread(prior_snapshot.wait, 5)
+
+    def publish(events: tuple[BackendEvent, ...]) -> None:
+        sink(events)
+        leaf = conversation.state.active_branch()[-1]
+        if isinstance(leaf, MessageEvent) and leaf.sender == "outside-result":
+            source_id = f"openhands-state:{leaf.id}:running:lifecycle"
+            if any(e.source_event_id == source_id for e in events):
+                (prior_snapshot if runs == 1 else next_snapshot).set()
+
+    monkeypatch.setattr(LocalConversation, "arun", wait_for_progress)
+    monkeypatch.setattr(backend, "_event_sink", publish)
+    try:
+        service.handle(_session_command("start", CommandKind.CHAT, prompt="Start"))
+        assert native_done.wait(5)
+        assert backend.submit_context(session_id="session-1", content="Follow up") == ()
+        assert backend.wait_for_idle(10)
+        assert prior_snapshot.is_set()
+        assert next_snapshot.is_set()
+        assert runs == llm.call_count == 2
+        lifecycle = [
+            e.payload
+            for e in service.replay_events()
+            if e.kind == EventKind.AGENT_LIFECYCLE_UPDATED
+        ]
+        assert [e["status"] for e in lifecycle[-3:]] == ["idle", "running", "finished"]
+        starts = [
+            source
+            for e in lifecycle
+            if isinstance(source := e.get("source_event_id"), str)
+            and source.startswith("heartwood-run:")
+        ]
+        assert len(set(starts)) == len(starts) == 2
+        assert lifecycle[-2]["source_event_id"] == starts[-1]
+    finally:
+        prior_snapshot.set()
+        next_snapshot.set()
+        service.close()
+
+
+def test_live_run_consumes_steering_without_a_second_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm = TestLLM.from_messages([_assistant_message("Both messages received.")])
+    backend = _backend(tmp_path, _conversation_factory(tmp_path, llm, tools=[]))
+    started, release = Event(), Event()
+    arun = cast(Callable[[LocalConversation], Awaitable[None]], LocalConversation.arun)
+    runs = 0
+
+    async def run(conversation: LocalConversation) -> None:
+        nonlocal runs
+        runs += 1
+        started.set()
+        assert release.wait(5)
+        await arun(conversation)
+
+    monkeypatch.setattr(LocalConversation, "arun", run)
+    try:
+        backend.submit_turn(session_id="session-1", prompt="Start")
+        assert started.wait(5)
+        assert backend.submit_turn(session_id="session-1", prompt="Follow up") == ()
+        release.set()
+        assert backend.wait_for_idle(5)
+        assert runs == llm.call_count == 1
+    finally:
+        release.set()
+        backend.close()
 
 
 def test_resume_waits_for_an_interrupt_still_transitioning_to_paused(
@@ -2812,6 +4040,103 @@ def test_pause_acknowledges_stable_state_while_final_publication_waits(tmp_path:
         backend.close()
 
 
+@pytest.mark.parametrize(
+    ("journaled", "deferred_start"),
+    [(False, False), (False, True), (True, False)],
+    ids=["before-journal", "steered-before-journal", "after-journal"],
+)
+def test_pause_acknowledges_stable_state_while_progress_publication_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journaled: bool, deferred_start: bool
+) -> None:
+    conversation = _DelayedInterruptConversation()
+    state = _BranchState(conversation.id)
+    conversation.state = state
+    progress_ready, release_progress = Event(), Event()
+    backend = _backend(
+        tmp_path,
+        cast(ConversationFactory, lambda _event_callback, _token_callback: conversation),
+    )
+    service = SessionService.local_default(
+        tmp_path / "sessions", session_id="session-1", backend=backend, env={}
+    )
+    monkeypatch.setattr(openhands_sdk_module, "_AGENT_WORKER_TRANSITION_TIMEOUT_SECONDS", 0.5)
+    test_thread = current_thread()
+    original_reconcile = backend._reconcile_conversation
+    original_interrupt = conversation.interrupt
+    publisher = backend._event_sink
+    assert isinstance(publisher, BackendEventPublisher)
+
+    def reconcile(
+        native: BaseConversation, *, session_id: str, known_source_event_ids: frozenset[str]
+    ) -> tuple[BackendEvent, ...]:
+        if current_thread() is not test_thread and not state.events:
+            backend._announce_running = deferred_start
+            state.events = (
+                MessageEvent(source="agent", llm_message=_assistant_message("Progress retained.")),
+            )
+        return original_reconcile(
+            native, session_id=session_id, known_source_event_ids=known_source_event_ids
+        )
+
+    def offer_progress(events: tuple[BackendEvent, ...]) -> bool:
+        if not journaled:
+            progress_ready.set()
+            assert release_progress.wait(timeout=5)
+        return publisher.try_publish_progress(events)
+
+    def interrupt() -> None:
+        if not journaled:
+            release_progress.set()
+        original_interrupt()
+
+    def publish(events: tuple[SessionEvent, ...]) -> None:
+        if journaled and any(event.kind == EventKind.AGENT_MESSAGE_EMITTED for event in events):
+            progress_ready.set()
+            assert release_progress.wait(timeout=5)
+
+    monkeypatch.setattr(backend, "_reconcile_conversation", reconcile)
+    monkeypatch.setattr(backend, "_event_sink", BackendEventPublisher(publisher, offer_progress))
+    monkeypatch.setattr(conversation, "interrupt", interrupt)
+    monkeypatch.setattr(service, "_event_sink", publish)
+    try:
+        service.handle(_session_command("start", CommandKind.CHAT, prompt="Start"))
+        assert progress_ready.wait(2)
+        paused = service.handle(
+            _session_command("pause", CommandKind.PAUSE), reconcile_before_command=False
+        )
+        assert conversation.stopped.is_set()
+        assert any(event.kind == EventKind.SESSION_PAUSED for event in paused.events)
+        late_progress = (BackendAgentMessageEvent(message="Late", source_event_id="late"),)
+        assert backend._publish_progress(late_progress) == ()
+        journal = service.replay_events()
+        assert not any(event.kind == EventKind.ERROR_RECORDED for event in journal)
+        assert [
+            event.payload["content"]
+            for event in journal
+            if event.kind == EventKind.AGENT_MESSAGE_EMITTED
+        ] == ["Progress retained."]
+        lifecycle = [event for event in journal if event.kind == EventKind.AGENT_LIFECYCLE_UPDATED]
+        assert lifecycle[-1].payload["status"] == "paused"
+        if journaled:
+            resumed = service.handle(
+                _session_command("resume", CommandKind.RESUME), reconcile_before_command=False
+            )
+            assert any(event.kind == EventKind.SESSION_RESUMED for event in resumed.events)
+            assert not release_progress.is_set()
+            release_progress.set()
+        assert backend.wait_for_idle(2)
+        if not journaled:
+            final = service.replay_events()
+            lifecycle = [
+                event for event in final if event.kind == EventKind.AGENT_LIFECYCLE_UPDATED
+            ]
+            assert lifecycle[-1].payload["status"] == "paused"
+    finally:
+        release_progress.set()
+        conversation.release.set()
+        service.close()
+
+
 def test_real_sdk_continues_at_settled_boundary_without_overlapping_native_runs(
     tmp_path: Path,
 ) -> None:
@@ -2829,9 +4154,10 @@ def test_real_sdk_continues_at_settled_boundary_without_overlapping_native_runs(
         if isinstance(events[-1], BackendExecutionSettledEvent):
             boundaries.append((backend._execution_in_flight(), backend.wait_for_idle(0)))
             if len(boundaries) == 1:
-                continuations.append(
-                    backend.submit_turn(session_id="session-1", prompt="Second authorized turn")
-                )
+                for _ in range(2):
+                    continuations.append(
+                        backend.submit_turn(session_id="session-1", prompt="Second authorized turn")
+                    )
             else:
                 finished.set()
 
@@ -2841,11 +4167,7 @@ def test_real_sdk_continues_at_settled_boundary_without_overlapping_native_runs(
         assert finished.wait(5)
         assert backend.wait_for_idle(5)
         assert boundaries == [(False, False), (False, False)]
-        assert len(continuations) == 1
-        assert any(
-            isinstance(event, BackendLifecycleEvent) and event.lifecycle == BackendLifecycle.RUNNING
-            for event in continuations[0]
-        )
+        assert continuations == [(), ()]
         assert llm.call_count == 2
         assert not any(isinstance(event, BackendErrorEvent) for event in emitted)
         messages: dict[str, BackendAgentMessageEvent] = {}
@@ -3223,7 +4545,7 @@ def test_sequential_specialized_agent_workflow_exposes_parent_lineage(
         BackendSubagentStatus.RUNNING,
         BackendSubagentStatus.COMPLETED,
     }
-    assert {item.invocation_id for item in subagents} == {"task-call-1"}
+    assert {item.invocation_id for item in subagents} == {group.actions[0].action_id}
     task_ids = {item.task_id for item in subagents if item.task_id is not None}
     assert len(task_ids) == 1
     assert None in {item.task_id for item in subagents}
@@ -3444,9 +4766,15 @@ def test_specialist_resume_fails_closed_until_lineage_is_restart_durable(
     assert not backend._run_active()
     assert backend.pending_action_group(session_id="session-1") is None
     assert llm.call_count == 2
+    conversation = cast(LocalConversation, backend._get_conversation())
+    resumed_action = next(
+        event
+        for event in conversation.state.events
+        if isinstance(event, ActionEvent) and event.tool_call_id == "resumed-review-call"
+    )
     assert any(
         isinstance(event, BackendConfirmationResolutionEvent)
-        and event.tool_call.tool_call_id == "resumed-review-call"
+        and event.tool_call.tool_call_id == resumed_action.id
         and not event.approved
         for event in events
     )
@@ -3458,7 +4786,7 @@ def test_specialist_resume_fails_closed_until_lineage_is_restart_durable(
     )
     assert all(
         not isinstance(event, BackendSubagentEvent)
-        or event.subagent.invocation_id != "resumed-review-call"
+        or event.subagent.invocation_id != resumed_action.id
         or event.subagent.status != BackendSubagentStatus.COMPLETED
         for event in events
     )
@@ -3566,27 +4894,42 @@ def test_completed_specialist_workflow_replays_without_model_calls(
     )
     first._register_specialized_agents()
     if structured_reviews:
-        from heartwood.gateway import ProjectContext, SessionGateway
-
         (tmp_path / "workspace").mkdir(exist_ok=True)
         review_gateway = SessionGateway(project=ProjectContext(tmp_path / "workspace"), env={})
         (tmp_path / "workspace/analysis.py").write_text("def incomplete(\n")
         review_snapshot = review_gateway.prepare_research_review({"program": "analysis.py"})
-    first.submit_turn(session_id="session-1", prompt="Review cohort timing")
-    group = _wait_for_pending_group(first)
-    first.resolve_confirmation(
-        session_id="session-1",
-        action_group_id=group.group_id,
-        approved=True,
+
+    def run_review(
+        journal: SessionService, backend: OpenHandsSdkBackend, review_id: str, prompt: str
+    ) -> tuple[BackendEvent, ...]:
+        journal.handle(_session_command(review_id, CommandKind.CHAT, prompt=prompt))
+        group = _wait_for_pending_group(backend)
+        assert backend.wait_for_idle(10)
+        journal.handle(
+            _session_command(
+                f"approve-{review_id}",
+                CommandKind.APPROVE,
+                target_type="action-set",
+                target_id=group.group_id,
+            )
+        )
+        assert backend.wait_for_idle(10)
+        return _wait_for_lifecycle(backend, BackendLifecycle.FINISHED)
+
+    journal_root = tmp_path / "review-journal"
+    first_journal = SessionService.local_default(
+        journal_root, session_id="session-1", backend=first, env={}
     )
-    _wait_for_lifecycle(first, BackendLifecycle.FINISHED)
-    first_task_usage = {
-        key: value.model_dump(mode="json")
-        for key, value in first._get_conversation().conversation_stats.usage_to_metrics.items()
-        if key.startswith("task:")
-    }
-    assert len(first_task_usage) == 1
-    first.close()
+    try:
+        run_review(first_journal, first, "native-review", "Review cohort timing")
+        first_task_usage = {
+            key: value.model_dump(mode="json")
+            for key, value in first._get_conversation().conversation_stats.usage_to_metrics.items()
+            if key.startswith("task:")
+        }
+        assert len(first_task_usage) == 1
+    finally:
+        first_journal.close()
 
     restored_llm = TestLLM.from_messages(
         [
@@ -3618,6 +4961,10 @@ def test_completed_specialist_workflow_replays_without_model_calls(
         ),
     )
 
+    restored_journal = SessionService.local_default(
+        journal_root, session_id="session-1", backend=restored, env={}
+    )
+    restored_journal.reconcile()
     replayed = restored.reconcile(
         session_id="session-1",
         known_source_event_ids=frozenset(),
@@ -3634,29 +4981,20 @@ def test_completed_specialist_workflow_replays_without_model_calls(
     if structured_reviews:
         assert completed_review.review_proposals is not None
         assert completed_review.review_proposals.candidates[0].candidate_id == "syntax-1"
-        from heartwood.core_adapter import DeterministicAgentBackend, SessionService
         from heartwood.core_adapter.workflow_review import assess_workflow_review
         from heartwood.gateway._research_evaluation import ResearchStageEvaluator
         from heartwood.schemas.review import ResearchReviewRun
 
-        journal = SessionService.local_default(
-            tmp_path / "review-journal",
-            session_id="session-1",
-            backend=DeterministicAgentBackend(),
-            env={},
-        )
         try:
-            journal.reconcile()
             record = ResearchReviewRun(
                 review_id="native-review",
                 snapshot=review_snapshot,
                 reviewer_ids=("cohort-feature-reviewer",),
                 started_sequence=0,
             )
-            journal._translate_backend_events(replayed)
             assessed = assess_workflow_review(
                 record,
-                journal.replay_events(),
+                restored_journal.replay_events(),
                 ResearchStageEvaluator(review_gateway.workspace_inspector),
             )
             assert assessed.status == "assessed"
@@ -3664,7 +5002,6 @@ def test_completed_specialist_workflow_replays_without_model_calls(
             assert assessed.assessment.findings[0].verification == "verified"
             assert restored_llm.call_count == 0
         finally:
-            journal.close()
             review_gateway.stop()
     else:
         assert completed_review.review_proposals is None
@@ -3680,12 +5017,9 @@ def test_completed_specialist_workflow_replays_without_model_calls(
         and event.message == "The cohort review is complete."
         for event in replayed
     )
-    restored.submit_turn(session_id="session-1", prompt="Review the revised cohort")
-    second_group = _wait_for_pending_group(restored)
-    restored.resolve_confirmation(
-        session_id="session-1", action_group_id=second_group.group_id, approved=True
+    completed = run_review(
+        restored_journal, restored, "revised-review", "Review the revised cohort"
     )
-    completed = _wait_for_lifecycle(restored, BackendLifecycle.FINISHED)
     task_usage = {
         key: value.model_dump(mode="json")
         for key, value in restored._get_conversation().conversation_stats.usage_to_metrics.items()
@@ -3701,7 +5035,7 @@ def test_completed_specialist_workflow_replays_without_model_calls(
     }
     assert len(completed_tasks) == 2
     assert restored_llm.call_count == 2
-    restored.close()
+    restored_journal.close()
 
 
 @pytest.mark.parametrize("workers", [1, 2])
@@ -4060,8 +5394,25 @@ def test_parent_pause_interrupts_both_native_specialist_model_calls(
         events = backend.pause(session_id="session-1")
         assert both_stopped.wait(5)
         assert not backend._run_active()
+        state = cast(LocalConversation, backend._get_conversation()).state
+        assert state.execution_status == ConversationExecutionStatus.PAUSED
+        # The parent stopped before recording a result for its in-flight tasks.
+        interrupted = {
+            event.action_id
+            for event in state.active_branch()
+            if isinstance(event, AgentErrorEvent) and event.recovery_reason == "interrupted"
+        }
+        assert len(interrupted) >= 2
+        assert interrupted <= {action.action_id for action in group.actions}
+        assert {
+            event.action_id
+            for event in events
+            if isinstance(event, BackendErrorEvent)
+            and event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+            and event.action_id is not None
+        } == interrupted
         assert any(
-            isinstance(event, BackendLifecycleEvent) and event.lifecycle == BackendLifecycle.PAUSED
+            isinstance(event, BackendLifecycleEvent) and event.lifecycle == BackendLifecycle.ERROR
             for event in events
         )
         assert llm.call_count == 1
@@ -4086,11 +5437,54 @@ def test_parent_pause_interrupts_both_native_specialist_model_calls(
         ),
     )
     try:
-        restored.reconcile(session_id="session-1", known_source_event_ids=frozenset())
+        replayed = restored.reconcile(session_id="session-1", known_source_event_ids=frozenset())
+        assert {
+            event.action_id
+            for event in replayed
+            if isinstance(event, BackendErrorEvent)
+            and event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+            and event.action_id is not None
+        } == interrupted
+        assert restored.resume(session_id="session-1") == (
+            BackendErrorEvent(error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN),
+        )
         assert empty.call_count == 0
         assert started == stopped == 2
     finally:
         restored.close()
+
+
+@pytest.mark.parametrize(
+    ("input_limit", "condenser_limit", "diagnostic"),
+    [
+        (16_384, 4096, "HW-AGENT-014"),
+        (None, None, "HW-AGENT-011"),
+    ],
+)
+def test_specialist_refuses_a_fixed_prompt_without_a_sufficient_budget(
+    tmp_path: Path, input_limit: int | None, condenser_limit: int | None, diagnostic: str
+) -> None:
+    from openhands.sdk.context.condenser import default_condenser
+
+    from heartwood.gateway._specialist_task import _InterruptibleSpecialistConversation
+
+    llm = TestLLM.from_messages(
+        [_assistant_message("The child must not make a model request.")],
+        max_input_tokens=input_limit,
+    )
+    condenser = default_condenser(llm).model_copy(update={"max_tokens": condenser_limit})
+    child = _InterruptibleSpecialistConversation(
+        agent=Agent(llm=llm, tools=[], condenser=condenser),
+        workspace=tmp_path,
+        visualizer=None,
+    )
+    try:
+        cast(BaseConversation, child).send_message("Review the synthetic evidence.")
+        with pytest.raises(ValueError, match=diagnostic):
+            asyncio.run(child.arun())
+        assert llm.call_count == 0
+    finally:
+        child.close()
 
 
 @pytest.mark.parametrize("during_initialization", [False, True])
@@ -4205,7 +5599,7 @@ def test_translation_reports_analyzed_risk_and_nonzero_exit() -> None:
     assert tool_call.risk == "medium"
     assert _analyzed_risk(cast(SecurityAnalyzerBase, _FailingAnalyzer()), action) == "high"
     assert isinstance(translated, BackendToolExecutionEvent)
-    assert translated.tool_execution.tool_call_id == "call-1"
+    assert translated.tool_execution.tool_call_id == action.id
     assert translated.tool_execution.action_id == "action-1"
     assert translated.tool_execution.exit_code == 127
     assert translated.tool_execution.summary == "terminal failed"
@@ -4275,7 +5669,7 @@ def test_typed_action_evidence_uses_openhands_ids_and_only_structured_file_paths
     task_call = _tool_call(_subagent_action_event(), workspace=workspace)
 
     assert file_call.action_id == "action-file"
-    assert file_call.tool_call_id == "call-file"
+    assert file_call.tool_call_id == "action-file"
     assert file_call.kind == "file-editor"
     assert file_call.affected_paths == ("results/summary.py",)
     assert file_call.project_path == "results/summary.py"
@@ -4570,6 +5964,9 @@ def _conversation_factory(
     skills: list[Skill] | None = None,
     tool_concurrency_limit: int = 1,
 ) -> ConversationFactory:
+    if llm.max_input_tokens is None:
+        llm.max_input_tokens = 32_768
+
     def factory(
         callback: Callable[[OpenHandsEvent], None],
         token_callback: Callable[[LLMStreamChunk], None],
@@ -4995,6 +6392,7 @@ class _ControlledState:
     def __init__(self, conversation_id: uuid.UUID) -> None:
         self.id = conversation_id
         self.execution_status = ConversationExecutionStatus.IDLE
+        self.agent = SimpleNamespace(llm=None, condenser=None)
         self.view = SimpleNamespace(events=())
         self.stats: ConversationStats | SimpleNamespace = SimpleNamespace(
             usage_to_metrics={},

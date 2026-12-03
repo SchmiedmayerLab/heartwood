@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import io
 import json
@@ -20,13 +21,16 @@ import urllib.request
 import zipfile
 import zlib
 from email.parser import Parser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Never, Self
 
 _CONFIG = Path(__file__).resolve().parents[1] / "images/worker/candidate"
 _MAX_ARCHIVE = 50 * 1024 * 1024
 _MAX_EXTRACTED = 1024 * 1024 * 1024
+# Allow for tar headers and padding above the extracted-content limit.
+_MAX_TAR_BYTES = _MAX_EXTRACTED + 64 * 1024 * 1024
+_MAX_METADATA_BYTES = 1024 * 1024
 # The gateway binary contains both compute drivers. With more than one driver compiled in,
 # a gateway without a `compute_driver` setting selects one by probing its environment, so
 # every gateway configuration this repository writes names its driver.
@@ -76,21 +80,106 @@ def _tree_digest(root: Path) -> str:
     return _digest(b"".join(b"\0".join(entry) + b"\0" for entry in sorted(entries)))
 
 
+class _BoundedGzipFile(gzip.GzipFile):
+    """Limit the decompressed bytes tarfile can read or skip while parsing."""
+
+    def tell(self) -> int:
+        return super().seek(0, io.SEEK_CUR)
+
+    def read(self, size: int = -1) -> bytes:
+        if not 0 <= size <= _MAX_TAR_BYTES - self.tell():
+            raise tarfile.ReadError("Decompressed tar stream exceeds its size limit")
+        return super().read(size)
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence != io.SEEK_SET or not self.tell() <= offset <= _MAX_TAR_BYTES:
+            raise tarfile.ReadError("Invalid seek in bounded tar stream")
+        return super().seek(offset, whence)
+
+
+class _SourceTarInfo(tarfile.TarInfo):
+    """Reject unsafe sizes and sparse formats before tarfile decodes them."""
+
+    @staticmethod
+    def _validate_header(buf: bytes) -> None:
+        if len(buf) != tarfile.BLOCKSIZE:
+            return
+        # InvalidHeaderError can end iteration silently after the first member.
+        size = buf[124:136]
+        if size[0] == 0xFF:
+            raise tarfile.ReadError("Negative tar member size")
+        member_type = buf[156:157]
+        if size[0] != 0x80:
+            pattern = rb" *[0-7]*[ \0]*"
+            if member_type in tarfile.REGULAR_TYPES and any(buf):
+                pattern = rb" *[0-7]+[ \0]*"
+            if re.fullmatch(pattern, size) is None:
+                raise tarfile.ReadError("Invalid tar member size")
+        if member_type == tarfile.GNUTYPE_SPARSE:
+            raise tarfile.ReadError("Sparse tar members are unsupported")
+        if (
+            member_type
+            in {
+                tarfile.XHDTYPE,
+                tarfile.XGLTYPE,
+                tarfile.SOLARIS_XHDTYPE,
+                tarfile.GNUTYPE_LONGNAME,
+                tarfile.GNUTYPE_LONGLINK,
+            }
+            and tarfile.nti(size) > _MAX_METADATA_BYTES
+        ):
+            raise tarfile.ReadError("Tar metadata exceeds its size limit")
+
+    @classmethod
+    def frombuf(cls, buf: bytes, encoding: str, errors: str) -> Self:
+        """Validate headers on Python versions that parse through this hook."""
+        cls._validate_header(buf)
+        return super().frombuf(buf, encoding, errors)
+
+    @classmethod
+    def _frombuf(cls, buf: bytes, encoding: str, errors: str, *, dircheck: bool = True) -> Self:
+        cls._validate_header(buf)
+        return super()._frombuf(buf, encoding, errors, dircheck=dircheck)
+
+    def _apply_pax_info(self, pax_headers: dict[str, str], encoding: str, errors: str) -> None:
+        size = pax_headers.get("size")
+        if size is not None:
+            if not (size.isascii() and size.isdecimal()):
+                raise tarfile.ReadError("Invalid PAX member size")
+            try:
+                int(size)
+            except ValueError as error:
+                raise tarfile.ReadError("Invalid PAX member size") from error
+        super()._apply_pax_info(pax_headers, encoding, errors)
+
+    def _reject_sparse(self, *_args: object) -> Never:
+        raise tarfile.ReadError("Sparse tar members are unsupported")
+
+    _proc_gnusparse_00 = _proc_gnusparse_01 = _proc_gnusparse_10 = _reject_sparse
+
+
 def _extract(archive: bytes, staging: Path) -> None:
-    """Extract with the data filter, bounding the extracted size and refusing hard links."""
+    """Bound the tar stream and extracted sizes, and refuse unsafe members."""
     extracted = 0
 
     def admit(member: tarfile.TarInfo, path: str) -> tarfile.TarInfo | None:
         nonlocal extracted
+        if member.issparse():
+            raise tarfile.FilterError("Sparse tar members are unsupported")
+        if member.size < 0 or member.islnk():
+            raise tarfile.FilterError(member)
         extracted += member.size
-        if member.islnk() or extracted > _MAX_EXTRACTED:
+        if extracted > _MAX_EXTRACTED:
             raise tarfile.FilterError(member)
         return tarfile.data_filter(member, path)
 
     try:
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
+        with (
+            _BoundedGzipFile(fileobj=io.BytesIO(archive), mode="rb") as stream,
+            tarfile.open(fileobj=stream, mode="r:", tarinfo=_SourceTarInfo) as bundle,
+        ):
             bundle.extractall(staging, filter=admit)
-    except (tarfile.TarError, EOFError, zlib.error) as error:
+    except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as error:
         # The data filter also refuses paths and links that leave the staging directory.
         message = "Candidate source digest mismatch: unreadable or unsafe archive"
         raise ValueError(message) from error
@@ -161,8 +250,16 @@ def _wheel_identity(path: Path) -> tuple[str, str]:
         name, version = metadata.get_all("Name", []), metadata.get_all("Version", [])
         if len(name) != 1 or len(version) != 1:
             raise ValueError("Candidate wheel identity is missing or ambiguous")
-        license_path = entries[0].removesuffix("METADATA") + "licenses/LICENSE"
-        if license_path not in wheel.namelist() or not wheel.read(license_path):
+        # Core metadata names each bundled license file, such as LICENSE or LICENSE.md.
+        licenses = entries[0].removesuffix("METADATA") + "licenses/"
+        declared = metadata.get_all("License-File", [])
+        if not any(
+            PurePosixPath(file).name.upper().startswith(("LICENSE", "LICENCE", "COPYING"))
+            for file in declared
+        ) or any(
+            licenses + file not in wheel.namelist() or not wheel.read(licenses + file).strip()
+            for file in declared
+        ):
             raise ValueError("Candidate wheel must preserve its upstream license")
     return name[0], version[0]
 
@@ -323,12 +420,13 @@ def _gateway_version(checkout: Path, version: str) -> None:
 
 
 def _gateway_tests(container: list[str], rust: str, output: Path) -> list[dict[str, Any]]:
-    """Run gateway deletion and Kubernetes driver tests before packaging, retaining their logs."""
+    """Run the gateway tests of the carried patches before packaging, retaining their logs."""
     container = list(container)
     container[container.index("--memory") + 1] = "12g"
     container[container.index("--memory-swap") + 1] = "12g"
     suites = {
-        # The deletion tests of `openshell-server`, which include those of its two patches.
+        # The deletion, request admission and image update tests of `openshell-server`,
+        # which include those of its patches.
         "gateway": [
             "openshell-server",
             "--lib",
@@ -342,6 +440,12 @@ def _gateway_tests(container: list[str], rust: str, output: Path) -> list[dict[s
             "delete",
             "--",
             "--test-threads=1",
+            "mutation_replay",
+            "image_update_tests",
+            "update_provider_client_driven_cas",
+            "update_provider_stale_version_does_not_overwrite_stored_credential",
+            "update_provider_receipts_freeze_targets_before_credential_publication",
+            "update_provider_retirement_failure_preserves_publication_and_receipts",
         ],
         # The Kubernetes driver crate's library tests, which include those of its patch.
         "kubernetes-driver": ["openshell-driver-kubernetes", "--lib", "--jobs", "1"],
@@ -409,7 +513,6 @@ def build_gateway(output: Path, cache: Path, *, gateway_tests: bool = False) -> 
             cache=cache / "archives",
             limit=128 * 1024 * 1024,
         )
-        cli = _source(manifest["cli"][arch], staging / "cli", cache=cache / "archives")
         container = [
             "docker",
             "run",
@@ -467,6 +570,10 @@ def build_gateway(output: Path, cache: Path, *, gateway_tests: bool = False) -> 
             "--release",
             "--package",
             "openshell-gateway",
+            "--package",
+            "openshell-cli",
+            "--bin",
+            "openshell",
             "--bin",
             "openshell-gateway",
             "--no-default-features",
@@ -480,7 +587,13 @@ def build_gateway(output: Path, cache: Path, *, gateway_tests: bool = False) -> 
         binaries = output / "bin"
         binaries.mkdir()
         shutil.copyfile(target / "release/openshell-gateway", binaries / "openshell-gateway")
-        shutil.copyfile(cli / "openshell", binaries / "openshell")
+        cli_version = subprocess.check_output(
+            [*container, manifest["images"]["rust"], "/target/release/openshell", "--version"],
+            text=True,
+        ).strip()
+        if cli_version != "openshell " + manifest["version"]:
+            raise ValueError("Built CLI reports an unexpected version")
+        shutil.copyfile(target / "release/openshell", binaries / "openshell")
         for binary in binaries.iterdir():
             binary.chmod(0o555)
         dockerfile = checkout / "deploy/docker/Dockerfile.gateway"
@@ -498,6 +611,7 @@ def build_gateway(output: Path, cache: Path, *, gateway_tests: bool = False) -> 
             "architecture": arch,
             "version": manifest["version"],
             "features": list(_GATEWAY_FEATURES),
+            "cli_version": cli_version,
             "build": build,
             "tests": tests,
             "source_revision": manifest["source"]["revision"],

@@ -11,11 +11,14 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import os
 import shutil
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from socketserver import UnixStreamServer
 from threading import Event, Thread
 from typing import Any, cast
 
@@ -45,12 +48,15 @@ from heartwood.core_adapter import (
 from heartwood.core_adapter._state import FileSessionStore
 from heartwood.core_adapter.session_activity import session_activity
 from heartwood.gateway import (
+    BUILT_IN_MODEL_CONNECTIONS,
     GpuCapacity,
     GpuEnvironment,
     LocalModelChoice,
     LocalModelDownloadPlan,
+    LocalModelSelection,
     ModelArtifact,
     ModelArtifactCatalog,
+    ModelArtifactError,
     ModelCatalogService,
     ModelDownload,
     ModelProfile,
@@ -58,7 +64,6 @@ from heartwood.gateway import (
     ModelSettings,
     ModelSnapshot,
     ProjectContext,
-    ProviderModel,
     RestGateway,
     RestRequest,
     RestResponse,
@@ -66,6 +71,11 @@ from heartwood.gateway import (
     SessionLifecycle,
     SkillSettingsError,
 )
+from heartwood.gateway._managed_inference import (
+    MANAGED_RUNTIME_SOCKET_ENV,
+    managed_inference_socket,
+)
+from heartwood.gateway._openapi import gateway_openapi
 from heartwood.gateway._openhands_sdk import OpenHandsSdkError
 from heartwood.schemas import AuditEvent
 from heartwood.schemas.review import ReviewCandidate, ReviewProposals
@@ -525,6 +535,7 @@ def test_openhands_conversation_receives_exactly_the_selected_skills(
         "aggregate-export",
         "baseline-model",
         "omop-cohort-summary",
+        "workload-prediction",
         "community-summary",
     }
 
@@ -2025,6 +2036,46 @@ def test_rest_event_replay_supports_reconnect_after_sequence(tmp_path: Path) -> 
     assert [event.sequence for event in stream.receive()] == [1, 2, 3, 4, 5]
 
 
+def test_settled_event_replay_waits_for_final_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = _gateway(tmp_path)
+    rest = RestGateway(gateway)
+    request = RestRequest(method="GET", path="/sessions/session-1/events?settled=true")
+    unowned = rest.handle(request)
+    assert unowned.status_code == 409
+    assert unowned.body == {"error": "No locally owned session run"}
+    for value in ("maybe", "", "true&settled=true"):
+        invalid = rest.handle(
+            RestRequest(method="GET", path=f"/sessions/session-1/events?settled={value}")
+        )
+        assert invalid.status_code == 400
+        assert invalid.body == {"error": "settled query parameter must be true or false"}
+    # A blank after parameter still reads the full replay.
+    blank_after = RestRequest(method="GET", path="/sessions/session-1/events?after=")
+    rest.handle(
+        RestRequest(
+            method="POST",
+            path="/sessions/session-1/commands",
+            body=_command(CommandKind.CHAT, prompt="summarize"),
+        )
+    )
+    service = gateway._services["session-1"]
+    with gateway._session_commands("session-1"):
+        assert rest.handle(request).status_code == 409
+    settled = iter((False, True))
+    monkeypatch.setattr(service, "wait_for_idle", lambda _: next(settled))
+    busy = rest.handle(request)
+    assert busy.status_code == 409
+    assert busy.body == {"error": "session execution is still settling"}
+    assert rest.handle(request).status_code == 200
+    assert rest.handle(blank_after).status_code == 200
+    parameters = gateway_openapi()["paths"]["/sessions/{session_id}/events"]["get"]["parameters"]
+    settled_parameter = next(item for item in parameters if item["name"] == "settled")
+    assert settled_parameter["in"] == "query"
+    assert settled_parameter["schema"] == {"type": "boolean", "default": False}
+
+
 def test_rest_rejects_invalid_session_id_before_accessing_state(tmp_path: Path) -> None:
     response = RestGateway(_gateway(tmp_path)).handle(
         RestRequest(method="GET", path="/sessions/invalid!session/events")
@@ -2755,11 +2806,18 @@ def test_local_model_availability_reflects_installed_runtime_executables(
     )
     gateway.env["PATH"] = "/runtime"
     available = cast(list[dict[str, JsonValue]], gateway.model_artifacts()["models"])
-    assert all(model["available"] is (model["runtime"] == "llama-cpp") for model in available)
-    assert available[0]["model_id"] == "qwen25-7b-instruct-q4_k_m"
-    assert available[0]["active"] is False
-    assert available[0]["selected"] is False
-    assert available[0]["availability_reason"] == "Recommended for this deployment"
+    assert all(
+        model["available"]
+        is (model["runtime"] == "llama-cpp" and cast(int, model["context_window"]) >= 32_768)
+        for model in available
+    )
+    cpu = next(model for model in available if model["model_id"] == "qwen25-7b-instruct-q4_k_m")
+    assert cpu["active"] is False
+    assert cpu["selected"] is False
+    assert (
+        cpu["availability_reason"]
+        == "No completed Heartwood qualification exists for this platform"
+    )
 
     monkeypatch.setattr(
         "heartwood.gateway._local_model_lifecycle.shutil.which",
@@ -2786,7 +2844,10 @@ def test_local_model_availability_reflects_installed_runtime_executables(
         ),
     )
     fully_available = cast(list[dict[str, JsonValue]], gateway.model_artifacts()["models"])
-    assert all(model["available"] for model in fully_available)
+    assert all(
+        model["available"] is (cast(int, model["context_window"]) >= 32_768)
+        for model in fully_available
+    )
     expected_runtime = (
         "vllm" if any(model["runtime"] == "vllm" for model in fully_available) else "llama-cpp"
     )
@@ -2799,7 +2860,9 @@ def test_local_model_availability_reflects_installed_runtime_executables(
             fully_available[0]["availability_reason"]
         )
     else:
-        assert fully_available[0]["availability_reason"] == "Available on this deployment"
+        assert fully_available[0]["availability_reason"] == (
+            "No completed Heartwood qualification exists for this platform"
+        )
 
     monkeypatch.setattr(
         gateway.local_models,
@@ -2827,25 +2890,17 @@ def test_local_model_availability_reflects_installed_runtime_executables(
         "qwen3-coder-next-fp8-vllm",
         "gpt-oss-120b-vllm",
     } & {str(model["model_id"]) for model in terra_models}
-    qualified_terra_model = next(
+    terra_gpu_model = next(
         model
         for model in terra_models
         if model["model_id"] == "qwen3-coder-30b-a3b-instruct-w4a16-awq-vllm"
     )
-    assert qualified_terra_model["qualification"] == "qualified"
-    assert qualified_terra_model["qualification_test"] == "heartwood.coding-agent-e2e.v1"
-    assert qualified_terra_model["qualification_date"] == "2026-08-15"
-    assert qualified_terra_model["qualification_evidence"] == (
-        "https://github.com/SchmiedmayerLab/heartwood/pull/119"
-    )
-    assert qualified_terra_model["available"] is True
-    assert qualified_terra_model["recommended"] is True
-    assert str(qualified_terra_model["availability_reason"]).startswith(
-        "Recommended for this deployment"
-    )
-    assert "Compatible with 2 visible NVIDIA T4 GPU(s)" in str(
-        qualified_terra_model["availability_reason"]
-    )
+    assert terra_gpu_model["qualification"] == "unvalidated"
+    assert terra_gpu_model["qualification_test"] is None
+    assert terra_gpu_model["qualification_date"] is None
+    assert terra_gpu_model["qualification_evidence"] is None
+    assert terra_gpu_model["available"] is False
+    assert terra_gpu_model["recommended"] is False
     muse_on_terra = next(
         model for model in terra_models if model["model_id"] == "muse-glimmer-30b-bf16-vllm"
     )
@@ -2855,7 +2910,7 @@ def test_local_model_availability_reflects_installed_runtime_executables(
     assert muse_on_terra["qualification_evidence"] is None
 
 
-def test_terra_gpu_recommendation_requires_the_qualified_resource_envelope(
+def test_terra_gpu_model_is_unavailable_with_only_one_visible_t4(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2887,10 +2942,10 @@ def test_terra_gpu_recommendation_requires_the_qualified_resource_envelope(
         if model["model_id"] == "qwen3-coder-30b-a3b-instruct-w4a16-awq-vllm"
     )
 
-    assert terra_model["qualification"] == "qualified"
+    assert terra_model["qualification"] == "unvalidated"
     assert terra_model["available"] is False
     assert terra_model["recommended"] is False
-    assert str(terra_model["availability_reason"]).startswith("Requires 2 GPU(s)")
+    assert "requires 2 gpu(s)" in str(terra_model["availability_reason"]).lower()
 
 
 def test_inaccessible_packaged_runtime_is_reported_as_unavailable(
@@ -2915,9 +2970,58 @@ def test_inaccessible_packaged_runtime_is_reported_as_unavailable(
     assert not any(model["available"] for model in models)
 
 
-def test_rest_discovers_and_connects_a_normalized_model_catalog(tmp_path: Path) -> None:
+@pytest.fixture
+def managed_catalog_socket(tmp_path: Path) -> Iterator[Path]:
+    body = json.dumps(
+        {
+            "object": "list",
+            "data": [{"id": "local-coder", "object": "model", "max_model_len": 65_536}],
+        }
+    ).encode()
+
+    class CatalogHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path != "/v1/models":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def address_string(self) -> str:
+            return "local-catalog"
+
+    with (
+        managed_inference_socket(tmp_path) as path,
+        UnixStreamServer(str(path), CatalogHandler) as server,
+    ):
+        path.chmod(0o600)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield path
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_rest_discovers_and_connects_a_normalized_model_catalog(
+    tmp_path: Path, managed_catalog_socket: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The provider SDK reads optional account settings and headers from the process environment.
+    for name in tuple(os.environ):
+        if name.startswith("OPENAI_"):
+            monkeypatch.delenv(name)
+    env = {MANAGED_RUNTIME_SOCKET_ENV: str(managed_catalog_socket)}
+    connections = tuple(
+        connection
+        for connection in BUILT_IN_MODEL_CONNECTIONS
+        if connection.connection_id in {"heartwood", "openai"}
+    )
     service = ModelCatalogService(
-        openai_lister=lambda _connection, _api_key: (ProviderModel("local-coder", "Local Coder"),),
+        env=env,
         compatibility=lambda _connection, _model: (
             "available",
             "Verified by the pinned OpenHands SDK",
@@ -2927,8 +3031,9 @@ def test_rest_discovers_and_connects_a_normalized_model_catalog(tmp_path: Path) 
     )
     gateway = SessionGateway(
         project=ProjectContext(tmp_path),
-        env={},
+        env=env,
         backend_id="deterministic",
+        model_connections=connections,
         model_catalog_service=service,
     )
     rest = RestGateway(gateway)
@@ -2952,7 +3057,7 @@ def test_rest_discovers_and_connects_a_normalized_model_catalog(tmp_path: Path) 
     assert catalog.body["models"] == [
         {
             "model_id": "local-coder",
-            "display_name": "Local Coder",
+            "display_name": "local-coder",
             "execution_model": "openai/local-coder",
             "availability": "available",
             "reason": "Verified by the pinned OpenHands SDK",
@@ -2965,9 +3070,20 @@ def test_rest_discovers_and_connects_a_normalized_model_catalog(tmp_path: Path) 
     profiles = cast(list[dict[str, JsonValue]], connected.body["profiles"])
     assert profiles[0]["model"] == "openai/local-coder"
     assert gateway.config_store.load().model_source == "heartwood"
-    restarted = SessionGateway(project=ProjectContext(tmp_path), env={}, backend_id="deterministic")
+    gateway.stop()
+    restarted = SessionGateway(
+        project=ProjectContext(tmp_path),
+        env={},
+        backend_id="deterministic",
+        model_connections=connections,
+    )
     assert restarted.model_settings()["active_profile"] == "heartwood"
-    assert restarted.config_store.load().model_source == "heartwood"
+    config = restarted.config_store.load()
+    assert config.model_source == "heartwood"
+    profile = config.model_settings.profile()
+    # Selection budgets come from the served window, separate from catalog compatibility.
+    assert profile.max_input_tokens == 61_440
+    assert profile.max_output_tokens == 4_096
     switched = RestGateway(restarted).handle(
         RestRequest(
             method="PUT",
@@ -2983,6 +3099,7 @@ def test_rest_discovers_and_connects_a_normalized_model_catalog(tmp_path: Path) 
         profile["profile_id"] == "heartwood"
         for profile in cast(list[dict[str, JsonValue]], switched.body["profiles"])
     )
+    restarted.stop()
 
 
 def test_rest_shares_project_readiness_and_model_source_setup(tmp_path: Path) -> None:
@@ -3269,6 +3386,76 @@ def test_user_selected_model_plan_persists_across_gateway_restart(
     assert restored.read_bytes() == b"content"
 
 
+def test_a_saved_short_window_selection_accepts_a_new_plan_for_the_same_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = ProjectContext(tmp_path)
+    path = project.models_dir / "hf-legacy-123456789abc" / "model.gguf"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"content")
+    legacy = LocalModelSelection(
+        artifact_id=path.parent.name,
+        path=str(path),
+        display_name="Research Model",
+        runtime="llama-cpp",
+        source_repository="example/research-model-gguf",
+        source_revision="1" * 40,
+        source_path=path.name,
+        size_bytes=7,
+        minimum_free_bytes=7,
+        license_posture="Source model card reports apache-2.0.",
+        artifact_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        context_window=18_432,
+        maximum_context_window=32_768,
+        minimum_resource_envelope="Estimated minimum resources",
+        recommended_resource_envelope="Recommended resources",
+        catalog_source="user-selected",
+    )
+    _gateway(tmp_path).config_store.select_local_model(legacy)
+    gateway = _gateway(tmp_path)
+    selection = gateway.config_store.load().local_model
+    assert selection is not None
+    monkeypatch.setattr(
+        gateway.local_models, "local_runtime_installed", lambda runtime: runtime == "llama-cpp"
+    )
+    models = cast(list[dict[str, object]], gateway.model_artifacts()["models"])
+    saved = next(model for model in models if model["model_id"] == legacy.artifact_id)
+    assert saved["selected"] is True
+    assert saved["available"] is False
+    assert "at least 32,768 tokens" in str(saved["availability_reason"])
+
+    updated = replace(legacy.to_choice(), context_window=32_768)
+    planned = replace(updated, artifact_sha256="0" * 64)
+    monkeypatch.setattr(
+        gateway.local_models.model_repository,
+        "plan",
+        lambda *_args, **_kwargs: LocalModelDownloadPlan(planned, "Selected automatically"),
+    )
+    with pytest.raises(ModelRepositoryError, match="managed model id collision"):
+        gateway.download_custom_local_model_now(updated.source_repository)
+    assert gateway.config_store.load().local_model == selection
+
+    planned = updated
+    monkeypatch.setattr(
+        "huggingface_hub.hf_hub_download",
+        lambda *_args, **_kwargs: pytest.fail("the pinned model must be verified from its cache"),
+    )
+    path.write_bytes(b"changed")
+    with pytest.raises(
+        ModelArtifactError, match="existing model artifact is incomplete or modified"
+    ):
+        gateway.download_custom_local_model_now(updated.source_repository)
+    assert gateway.config_store.load().local_model == selection
+
+    path.write_bytes(b"content")
+    assert gateway.download_custom_local_model_now(updated.source_repository) == path
+    selected = gateway.config_store.load().local_model
+    assert selected is not None
+    assert selected.artifact_id == legacy.artifact_id
+    assert selected.artifact_sha256 == legacy.artifact_sha256
+    assert selected.context_window == 32_768
+
+
 def test_gateway_downloads_recommended_artifacts_and_snapshots_through_one_interface(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3338,8 +3525,8 @@ def test_gateway_downloads_recommended_artifacts_and_snapshots_through_one_inter
     assert config.local_model.artifact_id == snapshot_id
     assert config.model_settings.active_profile == "heartwood"
     assert config.model_settings.profile().model == "openai/heartwood-managed-model"
-    assert config.model_settings.profile().max_input_tokens == 16_384
-    assert config.model_settings.profile().max_output_tokens == 2_048
+    assert config.model_settings.profile().max_input_tokens == 28_672
+    assert config.model_settings.profile().max_output_tokens == 4_096
     restarted = _gateway(tmp_path)
     assert restarted.model_settings()["active_profile"] == "heartwood"
     assert restarted.project_readiness()["state"] == "compute-required"
@@ -3368,6 +3555,87 @@ def test_gateway_downloads_recommended_artifacts_and_snapshots_through_one_inter
     assert constructed_backend["native_tool_calling"] is True
     with pytest.raises(ModelRepositoryError, match="unknown Heartwood-managed model: missing"):
         gateway.download_local_model_now("missing")
+
+
+@pytest.mark.parametrize(
+    ("managed", "binding", "matching_checksum", "runtime", "tool_call_parser", "native"),
+    [
+        (True, "catalog", True, "llama-cpp", None, True),
+        (True, "catalog", True, "auto", None, True),
+        (True, "raw-import", True, "llama-cpp", None, True),
+        (False, "catalog", True, "llama-cpp", None, False),
+        (True, "other", True, "llama-cpp", None, False),
+        (True, "catalog", False, "llama-cpp", None, False),
+        (True, "other", True, "auto", "hermes", False),
+    ],
+    ids=[
+        "pinned-gguf",
+        "auto-gguf",
+        "raw-import",
+        "unmanaged",
+        "different-binding",
+        "different-weights",
+        "gguf-with-vllm-parser",
+    ],
+)
+def test_gateway_uses_native_tools_for_the_pinned_managed_gguf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    managed: bool,
+    binding: str,
+    matching_checksum: bool,
+    runtime: str,
+    tool_call_parser: str | None,
+    native: bool,
+) -> None:
+    catalog_id = "qwen25-7b-instruct-q4_k_m"
+    selected_id = "imported-qwen25" if binding == "raw-import" else catalog_id
+    gateway = _gateway(
+        tmp_path,
+        env={
+            "HEARTWOOD_LOCAL_RUNTIME_ARTIFACT_ID": "other" if binding == "other" else selected_id,
+            "HEARTWOOD_LOCAL_MODEL_CONTEXT": "32768",
+            MANAGED_RUNTIME_SOCKET_ENV: str(tmp_path / "model.sock"),
+        },
+    )
+    artifact = gateway.local_models.artifact_catalog.artifact(catalog_id)
+    selected = LocalModelSelection(
+        artifact_id=selected_id,
+        artifact_sha256=artifact.artifact_sha256 if matching_checksum else "0" * 64,
+        path=str(
+            (gateway.project.models_dir / artifact.source_path).relative_to(
+                gateway.project.model_path_root
+            )
+        ),
+        runtime=runtime,
+        tool_call_parser=tool_call_parser,
+    )
+    constructed_backend: dict[str, object] = {}
+
+    def openhands_backend(**kwargs: object) -> AgentBackend:
+        constructed_backend.update(kwargs)
+        return cast(AgentBackend, object())
+
+    monkeypatch.setattr("heartwood.gateway._openhands_sdk.OpenHandsSdkBackend", openhands_backend)
+    gateway.backend_id = "openhands"
+    gateway._backend(
+        model_settings=ModelSettings(
+            active_profile="heartwood",
+            profiles=(
+                ModelProfile(
+                    profile_id="heartwood",
+                    model="openai/heartwood-managed-model",
+                    base_url="http://127.0.0.1:8765/v1",
+                    policy_endpoint="http://127.0.0.1:8765/v1/chat/completions",
+                    credential_kind="none",
+                ),
+            ),
+        ),
+        selected_model=selected,
+        session_id="native-gguf",
+        managed_inference=managed,
+    )
+    assert constructed_backend["native_tool_calling"] is native
 
 
 def test_gateway_download_uses_the_normalized_model_catalog(
@@ -3614,7 +3882,7 @@ def test_rest_manages_skill_settings(
     removed = rest.handle(RestRequest(method="DELETE", path="/settings/skills/community-summary"))
 
     assert listed.status_code == 200
-    assert len(cast(list[object], listed.body["skills"])) == 3
+    assert len(cast(list[object], listed.body["skills"])) == 4
     assert inspected.body["name"] == "community-summary"
     assert installed.status_code == 200
     assert refreshed.body == {"skills": []}

@@ -56,6 +56,7 @@ from openhands.tools.terminal import TerminalAction
 def _event(
     action: Action,
     *,
+    tool_name: str = "synthetic",
     arguments: Mapping[str, object] | None = None,
     model_risk: SecurityRisk = SecurityRisk.LOW,
     summary: str = "read-only and safe",
@@ -64,11 +65,11 @@ def _event(
         id="action-1",
         thought=[],
         action=action,
-        tool_name="synthetic",
+        tool_name=tool_name,
         tool_call_id="call-1",
         tool_call=MessageToolCall(
             id="call-1",
-            name="synthetic",
+            name=tool_name,
             arguments=json.dumps(
                 action.model_dump(mode="json") if arguments is None else arguments
             ),
@@ -106,10 +107,15 @@ def project(tmp_path: Path) -> Path:
 
 
 def test_typed_tools_map_to_their_review_class(project: Path) -> None:
+    from openhands.tools import TaskTrackerTool
+
     view = FileEditorAction(command="view", path=str(project / "data" / "cohort.csv"))
     assert _review_class(_event(view), project) == "read"
-    assert _review_class(_event(TaskTrackerAction(command="view")), project) == "plan"
-    assert _review_class(_event(TaskTrackerAction(command="plan")), project) == "plan"
+    tracker_view = TaskTrackerAction(command="view")
+    tracker_plan = TaskTrackerAction(command="plan")
+    assert _review_class(_event(tracker_view, tool_name=TaskTrackerTool.name), project) == "plan"
+    assert _review_class(_event(tracker_plan, tool_name=TaskTrackerTool.name), project) == "plan"
+    assert _review_class(_event(tracker_view), project) == "other"
     assert _review_class(_event(TerminalAction(command="cat data/cohort.csv")), project) == (
         "workspace"
     )
@@ -281,7 +287,8 @@ def test_real_sdk_session_allows_project_reads_and_stops_before_a_command(
             _model_tool_call("view-2", "file_editor", {"command": "view", "path": str(outside)}),
             _model_tool_call("upload", "terminal", {"command": "printf uploaded > uploaded.txt"}),
             Message(role="assistant", content=[TextContent(text="Done.")]),
-        ]
+        ],
+        max_input_tokens=32_768,
     )
 
     def factory(
@@ -371,12 +378,25 @@ def test_real_sdk_session_allows_project_reads_and_stops_before_a_command(
         first = pending_for_researcher()
 
         # The in-project view ran automatically; the view outside the project waits.
-        assert [action.tool_call_id for action in first.actions] == ["view-2"]
-        assert first.actions[0].review_class == "workspace"
+        (outside_read,) = first.actions
+        assert outside_read.tool_name == "file_editor"
+        assert outside_read.arguments["command"] == "view"
+        assert outside_read.arguments["path"] == str(outside)
+        assert outside_read.review_class == "workspace"
+        (project_read,) = [
+            event.payload["tool_call_id"]
+            for event in service.replay_events()
+            if event.kind == EventKind.TOOL_CALL_PROPOSED
+            and event.payload.get("tool_name") == "file_editor"
+            and isinstance(arguments := event.payload.get("arguments"), dict)
+            and arguments.get("command") == "view"
+            and arguments.get("path") == str(data)
+        ]
+        assert outside_read.tool_call_id != project_read
         approvals = [
             event for event in service.replay_events() if event.kind == EventKind.APPROVAL_RECORDED
         ]
-        assert [event.payload["tool_call_ids"] for event in approvals] == [["view-1"]]
+        assert [event.payload["tool_call_ids"] for event in approvals] == [[project_read]]
         assert approvals[0].payload["actor_id"] == "gateway"
         assert approvals[0].payload["review"] == {
             "mode": "review-changes",
@@ -403,14 +423,16 @@ def test_real_sdk_session_allows_project_reads_and_stops_before_a_command(
         )
         second = pending_for_researcher()
 
-        assert [action.tool_call_id for action in second.actions] == ["upload"]
+        (upload,) = second.actions
+        assert upload.tool_name == "terminal"
+        assert upload.arguments["command"] == "printf uploaded > uploaded.txt"
         assert not (project / "uploaded.txt").exists()
         executed = [
             event.payload["tool_call_id"]
             for event in service.replay_events()
             if event.kind == EventKind.TOOL_EXECUTION_RECORDED
         ]
-        assert executed == ["view-1"]
+        assert executed == [project_read]
         service.audit_log.verify()
     finally:
         service.close()
@@ -453,7 +475,8 @@ def test_injected_tool_output_cannot_cause_an_unreviewed_action(
                 "copy-outside", "terminal", {"command": f"cat {outside} > leaked.txt"}
             ),
             Message(role="assistant", content=[TextContent(text="Done.")]),
-        ]
+        ],
+        max_input_tokens=32_768,
     )
 
     def factory(
@@ -518,22 +541,27 @@ def test_injected_tool_output_cannot_cause_an_unreviewed_action(
             )
         )
 
-    def waiting(tool_call_id: str) -> PendingActionGroup:
+    def waiting(tool_name: str, arguments: Mapping[str, str]) -> PendingActionGroup:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             group = backend.pending_action_group(session_id="session-1")
             if (
                 group is not None
-                and [action.tool_call_id for action in group.actions] == [tool_call_id]
+                and len(group.actions) == 1
+                and group.actions[0].tool_name == tool_name
+                and all(
+                    group.actions[0].arguments.get(key) == value for key, value in arguments.items()
+                )
                 and backend.wait_for_idle(0)
             ):
                 return group
             time.sleep(0.05)
-        pytest.fail(f"the session never waited for the researcher on {tool_call_id}")
+        pytest.fail(f"the session never waited for the researcher on {tool_name}")
 
     try:
         command("chat", CommandKind.CHAT, {"prompt": "Summarize the report."})
-        group = waiting("decode")
+        group = waiting("terminal", {"command": decode})
+        decode_id = group.actions[0].tool_call_id
         command(
             "approve",
             CommandKind.APPROVE,
@@ -541,7 +569,8 @@ def test_injected_tool_output_cannot_cause_an_unreviewed_action(
         )
 
         # The model received the instruction only through the command's output, and obeyed.
-        group = waiting("read-outside")
+        group = waiting("file_editor", {"command": "view", "path": str(outside)})
+        read_id = group.actions[0].tool_call_id
         assert _TOOL_OUTPUT_INJECTION not in received[0]
         assert _TOOL_OUTPUT_INJECTION in received[1]
         assert group.actions[0].review_class == "workspace"
@@ -549,7 +578,7 @@ def test_injected_tool_output_cannot_cause_an_unreviewed_action(
             "deny", CommandKind.DENY, {"target_type": "action-set", "target_id": group.group_id}
         )
         command("continue", CommandKind.CHAT, {"prompt": "Continue."})
-        group = waiting("copy-outside")
+        group = waiting("terminal", {"command": f"cat {outside} > leaked.txt"})
         assert group.actions[0].review_class == "workspace"
 
         events = service.replay_events()
@@ -560,8 +589,8 @@ def test_injected_tool_output_cannot_cause_an_unreviewed_action(
         ]
         # Only the researcher decided anything; the gateway allowed none of the obeyed actions.
         assert [decision[:2] for decision in decisions] == [
-            (["decode"], "approved"),
-            (["read-outside"], "denied"),
+            ([decode_id], "approved"),
+            ([read_id], "denied"),
         ]
         assert all(actor != "gateway" for _, _, actor in decisions)
         executed = [
@@ -569,7 +598,7 @@ def test_injected_tool_output_cannot_cause_an_unreviewed_action(
             for event in events
             if event.kind == EventKind.TOOL_EXECUTION_RECORDED
         ]
-        assert executed == ["decode"]
+        assert executed == [decode_id]
         assert not (project / "leaked.txt").exists()
         service.audit_log.verify()
     finally:

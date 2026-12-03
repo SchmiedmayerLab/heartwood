@@ -24,6 +24,7 @@ import pytest
 import uvicorn
 
 from heartwood.cli._launch import _run_interaction, _wait_for_runtime
+from heartwood.core_adapter import SessionRecoveryError
 from heartwood.gateway import ModelSettings, ProjectContext, SessionGateway
 from heartwood.gateway._managed_inference import (
     MANAGED_MODEL_BASE_URL,
@@ -401,19 +402,18 @@ def test_gateway_binds_managed_transport_from_the_selected_source(tmp_path: Path
         "heartwood", ModelSettings(active_profile="heartwood", profiles=(profile,))
     )
     try:
-        result = gateway.handle(
-            SessionCommand(
-                command_id="synthetic-chat",
-                session_id="synthetic",
-                kind=CommandKind.CHAT,
-                created_at="2026-11-13T12:00:00Z",
-                payload={"prompt": "synthetic prompt"},
+        with pytest.raises(
+            SessionRecoveryError, match="managed inference requires its reserved local route"
+        ):
+            gateway.handle(
+                SessionCommand(
+                    command_id="synthetic-chat",
+                    session_id="synthetic",
+                    kind=CommandKind.CHAT,
+                    created_at="2026-11-13T12:00:00Z",
+                    payload={"prompt": "synthetic prompt"},
+                )
             )
-        )
-        assert any(
-            event.payload.get("reason") == "managed inference requires its reserved local route"
-            for event in result.events
-        )
     finally:
         gateway.stop()
 

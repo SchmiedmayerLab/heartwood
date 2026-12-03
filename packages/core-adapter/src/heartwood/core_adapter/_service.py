@@ -15,7 +15,7 @@ import os
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -35,9 +35,11 @@ from heartwood.core_adapter._facade import (
     BackendErrorCode,
     BackendErrorEvent,
     BackendEvent,
+    BackendEventPublisher,
     BackendExecutionSettledEvent,
     BackendLifecycleEvent,
     BackendSubagentEvent,
+    BackendSubagentStatus,
     BackendTaskPlanEvent,
     BackendToolCallEvent,
     BackendToolExecutionEvent,
@@ -55,6 +57,7 @@ from heartwood.core_adapter.action_review import (
     automatic_review,
     effective_review_mode,
 )
+from heartwood.core_adapter.approval_evidence import approval_authorizes_action, refused_commands
 from heartwood.core_adapter.checkpoint_evidence import SessionCheckpointEvidence
 from heartwood.core_adapter.external_actions import (
     ExternalActionAdapter,
@@ -188,15 +191,17 @@ class _FairLock:
         self._depth = 0
         self._waiters: deque[tuple[int, Lock]] = deque()
 
-    def acquire(self) -> None:
+    def acquire(self, *, blocking: bool = True) -> bool:
         thread = get_ident()
         with self._state:
             if self._owner == thread:
                 self._depth += 1
-                return
+                return True
             if self._owner is None:
                 self._owner, self._depth = thread, 1
-                return
+                return True
+            if not blocking:
+                return False
             turn = Lock()
             turn.acquire()
             self._waiters.append((thread, turn))
@@ -210,6 +215,7 @@ class _FairLock:
                     raise
             self.release()
             raise
+        return True
 
     def release(self) -> None:
         with self._state:
@@ -255,6 +261,7 @@ class SessionService:
         platform_adapter: PlatformAdapter,
         backend: AgentBackend,
         policy_profile: PolicyProfile | None = None,
+        live_policy: Callable[[], PolicyProfile] | None = None,
         model_data_handling: ModelDataHandling | None = None,
         env: Mapping[str, str] | None = None,
         clock: Callable[[], str] | None = None,
@@ -272,6 +279,7 @@ class SessionService:
         self.platform_adapter = platform_adapter
         self.backend = backend
         self.policy_profile = policy_profile or platform_adapter.default_policy_profile()
+        self._live_policy = live_policy or (lambda: self.policy_profile)
         self.policy = ModelPolicyEngine(self.policy_profile)
         # The declared handling of the route this service's backend was built with.
         self.model_data_handling = model_data_handling
@@ -300,6 +308,10 @@ class SessionService:
         self._closing = False
         self._backend_opened = False
         self._event_sink = event_sink or (lambda _events: None)
+        self._progress_notification_lock = Lock()
+        self._progress_notifications: list[SessionEvent] = []
+        self._delivering_progress: tuple[SessionEvent, ...] = ()
+        self._notifying_progress = False
         self._token_sink = token_sink or (lambda _delta: None)
         self._known_source_event_ids: set[str] | None = None
         self._journal_writer_identity: str | None = None
@@ -320,7 +332,10 @@ class SessionService:
         # Sets a reloaded conversation could show again, read from the journal once.
         self._reappearance_candidates: frozenset[str] | None = None
         self.backend.bind_runtime(
-            event_sink=self._accept_unbound_backend_events,
+            event_sink=BackendEventPublisher(
+                self._accept_unbound_backend_events,
+                lambda events: self._accept_backend_events(events, progress=True),
+            ),
             token_sink=self._accept_unbound_backend_token,
         )
 
@@ -358,6 +373,7 @@ class SessionService:
         session_id: str = "session-main",
         backend: AgentBackend | None = None,
         policy_profile: PolicyProfile | None = None,
+        live_policy: Callable[[], PolicyProfile] | None = None,
         model_data_handling: ModelDataHandling | None = None,
         env: Mapping[str, str] | None = None,
         clock: Callable[[], str] | None = None,
@@ -385,6 +401,7 @@ class SessionService:
                 else backend
             ),
             policy_profile=policy_profile,
+            live_policy=live_policy,
             model_data_handling=model_data_handling,
             env=active_env,
             clock=clock,
@@ -403,6 +420,7 @@ class SessionService:
         command: SessionCommand,
         *,
         unavailable_reason: str | None = None,
+        retained_dispatch_refusal: str | None = None,
         reconcile_before_command: bool = True,
     ) -> SessionResult:
         """Handle one command, persist events, and append audit records."""
@@ -422,14 +440,23 @@ class SessionService:
             if self._closing:
                 raise RuntimeError("Session service is closed")
             if reconciling:
-                reconciled = (*observed, *self._recover_approval_commands_locked(command))
+                reconciled = (
+                    *observed,
+                    *self._recover_approval_commands_locked(
+                        command, dispatch_refusal=retained_dispatch_refusal
+                    ),
+                )
+            elif command_kind == CommandKind.AUDIT_EXPORT.value:
+                reconciled = self._recover_approval_commands_locked(journal_only=True)
             elif (
                 command_kind == CommandKind.APPROVE.value
                 and command.command_id in self.store.unresolved_command_ids()
             ):
                 # An exact retry resumes its retained outside authorization even when the
                 # caller has already reconciled, because reads never dispatch it.
-                reconciled = self._recover_external_approvals_locked(command)
+                reconciled = self._recover_external_approvals_locked(
+                    command, dispatch_refusal=retained_dispatch_refusal
+                )
             else:
                 reconciled = ()
             if reconciled:
@@ -481,11 +508,8 @@ class SessionService:
                 CommandKind.AUDIT_EXPORT.value,
             }:
                 unavailable_reason = unavailable_reason or self._worker_admission_error_locked()
-            if (
-                not withdrawal
-                and unavailable_reason is None
-                and command_kind != CommandKind.AUDIT_EXPORT.value
-            ):
+            fatal_code: str | None = None
+            if not withdrawal and command_kind != CommandKind.AUDIT_EXPORT.value:
                 fatal_error = next(
                     (
                         event
@@ -496,12 +520,16 @@ class SessionService:
                     None,
                 )
                 if fatal_error is not None:
-                    incompatible = BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE.value
-                    unavailable_reason = f"{command_kind} is unavailable because this session " + (
-                        "requires its original agent runtime"
-                        if fatal_error.payload.get("code") == incompatible
-                        else "has an unknown execution outcome"
-                    )
+                    fatal_code = str(fatal_error.payload["code"])
+                if fatal_code is not None and unavailable_reason is None:
+                    unavailable_reason = f"{command_kind} is unavailable because this session " + {
+                        BackendErrorCode.SESSION_RUNTIME_INCOMPATIBLE.value: (
+                            "requires its original agent runtime"
+                        ),
+                        BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL.value: (
+                            "needs a model with a larger input window"
+                        ),
+                    }.get(fatal_code, "has an unknown execution outcome")
             first_sequence = self.store.next_sequence()
             self.store.accept_command(
                 command_id=command.command_id,
@@ -511,6 +539,9 @@ class SessionService:
             result = self._handle_new_command(
                 command,
                 unavailable_reason=unavailable_reason,
+                unavailable_code=(
+                    fatal_code if fatal_code == BackendErrorCode.AGENT_OUTCOME_UNKNOWN else None
+                ),
             )
             self.store.complete_command(
                 command_id=command.command_id,
@@ -697,6 +728,7 @@ class SessionService:
         command: SessionCommand,
         *,
         unavailable_reason: str | None,
+        unavailable_code: str | None = None,
         automatic: bool = False,
     ) -> SessionResult:
         """Execute a command that has not previously been accepted."""
@@ -719,6 +751,7 @@ class SessionService:
                     {
                         "command": command_kind,
                         "reason": unavailable_reason,
+                        **({"code": unavailable_code} if unavailable_code is not None else {}),
                         "affects_lifecycle": False,
                     },
                 )
@@ -982,8 +1015,17 @@ class SessionService:
         """Prepare review of a retained worker proposal through a trusted service adapter."""
         with self._command_lock:
             self._await_command_locked()
-            events = propose_external_action_locked(self, source_event_id)
-        self._event_sink(events)
+            recorded = len(self.replay_events())
+            refusal: ValueError | None = None
+            try:
+                events = propose_external_action_locked(self, source_event_id)
+            except ValueError as error:
+                # A closed review and the reason for no new one still reach subscribers.
+                events, refusal = self.replay_events()[recorded:], error
+        if events:
+            self._event_sink(events)
+        if refusal is not None:
+            raise refusal
         return events[-1]
 
     def _undispatched_authorizations(self, events: tuple[SessionEvent, ...]) -> dict[str, str]:
@@ -1224,7 +1266,12 @@ class SessionService:
             self._worker_lease = lease
             try:
                 self.backend.bind_runtime(
-                    event_sink=lambda events: self._accept_worker_events(lease, events),
+                    event_sink=BackendEventPublisher(
+                        lambda events: self._accept_worker_events(lease, events),
+                        lambda events: self._accept_backend_events(
+                            events, progress=True, lease=lease
+                        ),
+                    ),
                     token_sink=lambda delta: self._accept_worker_token(lease, delta),
                 )
             except Exception:
@@ -1245,6 +1292,24 @@ class SessionService:
                 return
             if self._worker_lease is not None:
                 self._worker_lease.fence()
+            integrity_source = f"worker:{attempt_id}:history-integrity"
+            if (
+                lease is not None
+                and lease.intent.attempt_id == attempt_id
+                and lease.history_integrity_failed
+                and integrity_source not in self._known_source_event_ids_locked()
+            ):
+                code = BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+                self._record_event(
+                    EventKind.ERROR_RECORDED,
+                    {
+                        "backend_id": self.backend.backend_id,
+                        "code": code.value,
+                        "reason": f"Worker history changed. {backend_error_message(code)}",
+                        "worker_history_integrity": True,
+                        "source_event_id": integrity_source,
+                    },
+                )
             self._record_worker_transition_locked(
                 WorkerAttemptRecord(
                     schema_version=current.schema_version,
@@ -1716,6 +1781,7 @@ class SessionService:
                         session_id=command.session_id,
                         group=pending_group,
                         inspector=self._workflow_evaluator,
+                        approval_command_id=command.command_id,
                     )
                     if observation is not None:
                         events.append(self._record_reproduction(observation))
@@ -1751,12 +1817,21 @@ class SessionService:
             ),
             stale=_WORKER_STOPPED,
         )
-        events.extend(self._translate_backend_events(backend_events))
-        if not _backend_confirmation_resolved(
-            backend_events,
-            group_id=pending_group.group_id,
-            tool_call_ids=tuple(action.tool_call_id for action in pending_group.actions),
-            approved=approved,
+        refused, translated = self._translate_confirmation_result(
+            backend_events, command_id=command.command_id, group_id=pending_group.group_id
+        )
+        events.extend(translated)
+        if (
+            not refused
+            and not _backend_confirmation_resolved(
+                backend_events,
+                group_id=pending_group.group_id,
+                tool_call_ids=tuple(action.tool_call_id for action in pending_group.actions),
+                approved=approved,
+            )
+            and not _approval_failed(
+                self.replay_events(), command.command_id, pending_group.group_id
+            )
         ):
             events.append(
                 self._record_event(
@@ -1773,14 +1848,42 @@ class SessionService:
             )
         return tuple(events)
 
+    def _translate_confirmation_result(
+        self, stream: tuple[BackendEvent, ...], *, command_id: str, group_id: str
+    ) -> tuple[bool, list[SessionEvent]]:
+        if (
+            len(stream) == 1
+            and isinstance(stream[0], BackendErrorEvent)
+            and stream[0].approval_preflight_refused
+        ):
+            code = stream[0].error_code
+            return True, [
+                self._record_event(
+                    EventKind.ERROR_RECORDED,
+                    {
+                        "backend_id": self.backend.backend_id,
+                        "code": code.value,
+                        "reason": backend_error_message(code),
+                        "command_id": command_id,
+                        "group_id": group_id,
+                        "approval_preflight_refused": True,
+                    },
+                )
+            ]
+        return False, self._translate_backend_events(stream)
+
     def _pending_proposal_is_durable(self, group: PendingActionGroup) -> bool:
-        fields = ("tool_call_id", "action_id", "tool_name", "kind", "arguments")
         expected = {
-            action.tool_call_id: {field: getattr(action, field) for field in fields}
+            action.tool_call_id: (
+                action.kind,
+                _proposal_identity(action.action_id, action.tool_name, action.arguments),
+            )
             for action in group.actions
         }
-        proposals: dict[str, dict[str, JsonValue]] = {}
-        requests: dict[str, dict[str, JsonValue]] = {}
+        if len(expected) != len(group.actions):
+            return False
+        proposals: dict[str, tuple[JsonValue, str]] = {}
+        requests: dict[str, tuple[JsonValue, str]] = {}
         for event in self.replay_events():
             payload = event.payload
             if event.kind == EventKind.TOOL_CALL_PROPOSED:
@@ -1795,7 +1898,12 @@ class SessionService:
                 continue
             identity = payload.get("tool_call_id")
             if isinstance(identity, str) and identity in expected:
-                target[identity] = {field: payload.get(field) for field in fields}
+                target[identity] = (
+                    payload.get("kind"),
+                    _proposal_identity(
+                        payload.get("action_id"), payload.get("tool_name"), payload.get("arguments")
+                    ),
+                )
         return proposals == expected and requests == expected
 
     def _translate_backend_events(
@@ -1804,6 +1912,7 @@ class SessionService:
         translated: list[SessionEvent] = []
         execution_settled = False
         known_source_event_ids = self._known_source_event_ids_locked()
+        ledger: _ProposalLedger | None = None
         # A read of complete reports waits for these records, never for the settlements
         # below, which run the workflow evaluator.
         with self._report_lock:
@@ -1812,7 +1921,8 @@ class SessionService:
                     execution_settled = live
                     continue
                 if (
-                    event.source_event_id is not None
+                    not isinstance(event, BackendToolCallEvent)
+                    and event.source_event_id is not None
                     and event.source_event_id in known_source_event_ids
                 ):
                     continue
@@ -1851,6 +1961,54 @@ class SessionService:
                     )
                 elif isinstance(event, BackendToolCallEvent):
                     tool_call = event.tool_call
+                    ledger = ledger or self._proposal_ledger()
+                    if ledger.is_interrupted(tool_call.tool_call_id, tool_call.action_id):
+                        continue
+                    identity = _proposal_identity(
+                        tool_call.action_id, tool_call.tool_name, tool_call.arguments
+                    )
+                    recorded = ledger.proposals.get(tool_call.tool_call_id)
+                    if recorded == identity:
+                        continue  # A redelivery of the recorded proposal.
+                    if tool_call.tool_call_id in ledger.refused:
+                        break
+                    if recorded is not None:
+                        # A second proposal under a used identity contradicts the reviewed
+                        # history; the worker is not trusted further and the turn's outcome
+                        # is unknown.
+                        if self._worker_lease is not None:
+                            self._worker_lease.fence()
+                        ledger.refused.add(tool_call.tool_call_id)
+                        code = BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+                        translated.append(
+                            self._record_event(
+                                EventKind.ERROR_RECORDED,
+                                {
+                                    "backend_id": self.backend.backend_id,
+                                    "code": code.value,
+                                    "reason": (
+                                        "The agent proposed an action under an identity it "
+                                        f"already used. {backend_error_message(code)}"
+                                    ),
+                                    "tool_call_id": tool_call.tool_call_id,
+                                    **(
+                                        source_payload
+                                        if event.source_event_id not in known_source_event_ids
+                                        else {}
+                                    ),
+                                },
+                            )
+                        )
+                        break
+                    if event.source_event_id in known_source_event_ids:
+                        continue
+                    ledger.proposals[tool_call.tool_call_id] = identity
+                    ledger.action_fields[tool_call.tool_call_id] = (
+                        tool_call.action_id,
+                        tool_call.tool_name,
+                    )
+                    if tool_call.action_id is not None:
+                        ledger.call_by_action[tool_call.action_id] = tool_call.tool_call_id
                     translated.append(
                         self._record_event(
                             EventKind.TOOL_CALL_PROPOSED,
@@ -1872,23 +2030,40 @@ class SessionService:
                         )
                     )
                 elif isinstance(event, BackendConfirmationRequestEvent):
+                    tool_call = event.tool_call
+                    ledger = ledger or self._proposal_ledger()
+                    if ledger.blocks_reports(tool_call.tool_call_id, tool_call.action_id):
+                        continue
+                    ledger.groups[tool_call.tool_call_id] = event.action_group_id
                     translated.append(self._record_confirmation_request(event))
                 elif isinstance(event, BackendConfirmationResolutionEvent):
                     tool_call = event.tool_call
-                    if event.approved and not self._approval_recorded(event.action_group_id):
+                    ledger = ledger or self._proposal_ledger()
+                    if ledger.blocks_reports(tool_call.tool_call_id, tool_call.action_id):
+                        continue
+                    recorded_group = ledger.groups.get(tool_call.tool_call_id)
+                    if (
+                        ledger.proposals.get(tool_call.tool_call_id)
+                        != _proposal_identity(
+                            tool_call.action_id, tool_call.tool_name, tool_call.arguments
+                        )
+                        or (
+                            (event.approved or recorded_group is not None)
+                            and recorded_group != event.action_group_id
+                        )
+                        or (
+                            event.approved
+                            and not approval_authorizes_action(
+                                self.replay_events(), event.action_group_id, tool_call.tool_call_id
+                            )
+                        )
+                    ):
                         # Only a recorded decision approves an action; a backend that reports
                         # execution without one has left review and is not trusted further.
-                        if self._worker_lease is not None:
-                            self._worker_lease.fence()
+                        ledger.refused.add(tool_call.tool_call_id)
                         translated.append(
-                            self._record_event(
-                                EventKind.ERROR_RECORDED,
-                                {
-                                    "reason": "action executed without a recorded review decision",
-                                    "tool_call_id": tool_call.tool_call_id,
-                                    "group_id": event.action_group_id,
-                                    **source_payload,
-                                },
+                            self._record_unauthorized_action_report(
+                                tool_call.tool_call_id, event.action_group_id, source_payload
                             )
                         )
                         continue
@@ -1905,6 +2080,26 @@ class SessionService:
                     )
                 elif isinstance(event, BackendToolExecutionEvent):
                     execution = event.tool_execution
+                    ledger = ledger or self._proposal_ledger()
+                    if ledger.blocks_reports(execution.tool_call_id, execution.action_id):
+                        continue
+                    group_id = ledger.groups.get(execution.tool_call_id)
+                    fields = ledger.action_fields.get(execution.tool_call_id)
+                    if (
+                        fields is not None and fields != (execution.action_id, execution.tool_name)
+                    ) or (
+                        group_id is not None
+                        and not approval_authorizes_action(
+                            self.replay_events(), group_id, execution.tool_call_id
+                        )
+                    ):
+                        ledger.refused.add(execution.tool_call_id)
+                        translated.append(
+                            self._record_unauthorized_action_report(
+                                execution.tool_call_id, group_id, source_payload
+                            )
+                        )
+                        continue
                     translated.append(
                         self._record_event(
                             EventKind.TOOL_EXECUTION_RECORDED,
@@ -1941,6 +2136,9 @@ class SessionService:
                         )
                     )
                 elif isinstance(event, BackendTaskPlanEvent):
+                    ledger = ledger or self._proposal_ledger()
+                    if self._untrusted_action_update(ledger, event.originating_action_id):
+                        continue
                     translated.append(
                         self._record_event(
                             EventKind.TASK_PLAN_UPDATED,
@@ -1952,6 +2150,11 @@ class SessionService:
                                     }
                                     for task in event.tasks
                                 ],
+                                **(
+                                    {"originating_action_id": event.originating_action_id}
+                                    if event.originating_action_id
+                                    else {}
+                                ),
                                 **source_payload,
                             },
                         )
@@ -1980,6 +2183,13 @@ class SessionService:
                     )
                 elif isinstance(event, BackendSubagentEvent):
                     subagent = event.subagent
+                    ledger = ledger or self._proposal_ledger()
+                    if self._untrusted_action_update(
+                        ledger,
+                        subagent.parent_action_id,
+                        require_approval=subagent.status != BackendSubagentStatus.PROPOSED,
+                    ):
+                        continue
                     translated.append(
                         self._record_event(
                             EventKind.SUBAGENT_UPDATED,
@@ -2016,6 +2226,17 @@ class SessionService:
                         )
                     )
                 elif isinstance(event, BackendErrorEvent):
+                    approval: dict[str, JsonValue] = {}
+                    if (
+                        event.error_code == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+                        and event.action_id
+                        and not event.approval_preflight_refused
+                    ):
+                        ledger = ledger or self._proposal_ledger()
+                        if ledger.call_by_action.get(event.action_id) in ledger.interrupted:
+                            continue
+                        journal = self.replay_events()
+                        approval = _interrupted_action_approval(journal, event.action_id)
                     translated.append(
                         self._record_event(
                             EventKind.ERROR_RECORDED,
@@ -2023,10 +2244,13 @@ class SessionService:
                                 "backend_id": self.backend.backend_id,
                                 "code": event.error_code.value,
                                 "reason": backend_error_message(event.error_code),
+                                **approval,
                                 **source_payload,
                             },
                         )
                     )
+                    if ledger is not None and isinstance(call := approval.get("tool_call_id"), str):
+                        ledger.interrupted.add(call)
                 else:
                     assert_never(event)
         translated.extend(
@@ -2079,41 +2303,152 @@ class SessionService:
             },
         )
 
-    def _accept_backend_events(self, stream: tuple[BackendEvent, ...]) -> None:
-        """Persist final background events and publish their shared projection inputs."""
+    def _accept_backend_events(
+        self,
+        stream: tuple[BackendEvent, ...],
+        *,
+        progress: bool = False,
+        lease: WorkerAttemptLease | None = None,
+    ) -> bool:
+        """Persist backend events, deferring progress while a command owns the journal."""
         if not stream:
-            return
-        with self._command_lock:
+            return True
+        if not self._command_lock.acquire(blocking=not progress):
+            return False
+        try:
+            if progress:
+                if self._command_thread is not None:
+                    return False
+                if lease is None:
+                    if self._worker_attempt_created:
+                        return False
+                elif lease is not self._worker_lease or not lease.active:
+                    return False
             self._await_command_locked()
             if self._closed or (self._worker_lease is not None and not self._worker_lease.active):
-                return
+                return False
             self.store.acquire_writer()
             self._recover_pending_commit_locked()
             if self._worker_admission_error_locked() is not None or (
                 # A session with a worker record journals callbacks only under a live lease.
                 self._worker_record is not None and self._worker_lease is None
             ):
-                return
+                return False
             with self._command_running():
                 translated = self._translate_backend_events(stream)
                 events = (*translated, *self._review_automatically_locked(translated))
+        finally:
+            self._command_lock.release()
         if events:
-            self._event_sink(events)
+            if progress:
+                self._notify_progress(events)
+            else:
+                self._event_sink(events)
+        return True
 
-    def _approval_recorded(self, group_id: str) -> bool:
+    def pending_progress_events(self) -> tuple[SessionEvent, ...]:
+        """Return committed progress whose observer may not have received it yet."""
+        with self._progress_notification_lock:
+            return (*self._delivering_progress, *self._progress_notifications)
+
+    def _notify_progress(self, events: tuple[SessionEvent, ...]) -> None:
+        """Notify observers of committed events without delaying the native run."""
+        with self._progress_notification_lock:
+            self._progress_notifications.extend(events)
+            if not self._notifying_progress:
+                self._notifying_progress = True
+                notifier = Thread(
+                    target=self._deliver_progress_notifications,
+                    name="heartwood-progress-notifications",
+                    daemon=True,
+                )
+                try:
+                    notifier.start()
+                except BaseException:
+                    self._notifying_progress = False
+                    raise
+
+    def _deliver_progress_notifications(self) -> None:
+        while True:
+            with self._progress_notification_lock:
+                self._delivering_progress = ()
+                if not self._progress_notifications:
+                    self._notifying_progress = False
+                    return
+                events = tuple(self._progress_notifications)
+                self._progress_notifications.clear()
+                self._delivering_progress = events
+            # Events are already committed. A reader can recover them by replay.
+            with suppress(Exception):
+                self._event_sink(events)
+
+    def _proposal_ledger(self) -> _ProposalLedger:
+        """Return recorded proposals and the action identities closed to later reports."""
+        ledger = _ProposalLedger()
         events = self.replay_events()
-        withdrawn = {
-            event.payload.get("command_id")
-            for event in events
-            if event.kind == EventKind.ERROR_RECORDED
-            and event.payload.get("automatic_review") == _REVIEW_NOT_APPLIED
-        }
-        return any(
-            event.kind == EventKind.APPROVAL_RECORDED
-            and event.payload.get("group_id") == group_id
-            and event.payload.get("decision") == "approved"
-            and event.payload.get("command_id") not in withdrawn
-            for event in events
+        for index, event in enumerate(events):
+            payload = event.payload
+            if (
+                event.kind == EventKind.ERROR_RECORDED
+                and payload.get("code") == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+            ):
+                ledger.interrupted.update(_interrupted_approval_calls(events[:index], payload))
+            if event.kind == EventKind.CONFIRMATION_REQUESTED:
+                request = payload.get("request")
+                if (
+                    isinstance(request, dict)
+                    and isinstance((call := request.get("tool_call_id")), str)
+                    and isinstance((group := request.get("group_id")), str)
+                ):
+                    ledger.groups[call] = group
+            identity = payload.get("tool_call_id")
+            if not isinstance(identity, str):
+                continue
+            if event.kind == EventKind.TOOL_CALL_PROPOSED:
+                action_id = payload.get("action_id")
+                ledger.action_fields.setdefault(identity, (action_id, payload.get("tool_name")))
+                if isinstance(action_id, str):
+                    ledger.call_by_action.setdefault(action_id, identity)
+                ledger.proposals.setdefault(
+                    identity,
+                    _proposal_identity(
+                        payload.get("action_id"), payload.get("tool_name"), payload.get("arguments")
+                    ),
+                )
+            elif (
+                event.kind == EventKind.ERROR_RECORDED
+                and payload.get("code") == BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+            ):
+                ledger.refused.add(identity)
+        return ledger
+
+    def _untrusted_action_update(
+        self, ledger: _ProposalLedger, action_id: str | None, *, require_approval: bool = True
+    ) -> bool:
+        if action_id is None:
+            return False
+        call = ledger.call_by_action.get(action_id, action_id)
+        group = ledger.groups.get(call)
+        return ledger.blocks_reports(call) or (
+            require_approval
+            and group is not None
+            and not approval_authorizes_action(self.replay_events(), group, call)
+        )
+
+    def _record_unauthorized_action_report(
+        self, tool_call_id: str, group_id: str | None, source_payload: dict[str, JsonValue]
+    ) -> SessionEvent:
+        if self._worker_lease is not None:
+            self._worker_lease.fence()
+        return self._record_event(
+            EventKind.ERROR_RECORDED,
+            {
+                "code": BackendErrorCode.AGENT_OUTCOME_UNKNOWN.value,
+                "reason": "action execution conflicts with its recorded proposal or approval",
+                "tool_call_id": tool_call_id,
+                "group_id": group_id,
+                **source_payload,
+            },
         )
 
     def _known_source_event_ids_locked(self) -> set[str]:
@@ -2142,12 +2477,12 @@ class SessionService:
             if record is None:
                 raise SessionRecoveryError(f"missing command receipt for {command_id}")
             intent = _approval_intent(events, record)
-            if intent is not None and _approval_intent_failed(events, intent):
+            if intent is not None and _approval_failed(events, intent.command_id, intent.group_id):
                 return True
         return False
 
     def _recover_external_approvals_locked(
-        self, command: SessionCommand | None = None
+        self, command: SessionCommand | None = None, *, dispatch_refusal: str | None = None
     ) -> tuple[SessionEvent, ...]:
         """Resume only proven pre-dispatch decisions; never repeat uncertain effects.
 
@@ -2194,6 +2529,8 @@ class SessionService:
                     or self._worker_admission_error_locked() is not None
                 ):
                     continue
+                if dispatch_refusal is not None:
+                    raise SessionRecoveryError(dispatch_refusal)
                 assert decided.decision is not None
                 decision = decided.decision
                 # The command receipt remains authoritative. This envelope is used only
@@ -2230,12 +2567,21 @@ class SessionService:
         return tuple(recovered)
 
     def _recover_approval_commands_locked(
-        self, command: SessionCommand | None = None
+        self,
+        command: SessionCommand | None = None,
+        *,
+        journal_only: bool = False,
+        dispatch_refusal: str | None = None,
     ) -> tuple[SessionEvent, ...]:
         """Finish approvals whose retained state makes recovery unambiguous."""
-        recovered = list(self._recover_external_approvals_locked(command))
-        if self._worker_admission_error_locked() is not None:
-            return tuple(recovered)
+        recovered = (
+            []
+            if journal_only
+            else list(
+                self._recover_external_approvals_locked(command, dispatch_refusal=dispatch_refusal)
+            )
+        )
+        self._known_source_event_ids_locked()
         for command_id in self.store.unresolved_command_ids():
             events = self.replay_events()
             record = self.store.command_record(command_id)
@@ -2245,6 +2591,48 @@ class SessionService:
             if intent is None:
                 continue
             if not _approval_intent_finished(events, intent):
+                fatal_code = next(
+                    (
+                        code
+                        for event in reversed(events)
+                        if event.kind == EventKind.ERROR_RECORDED
+                        and isinstance((code := event.payload.get("code")), str)
+                        and backend_error_is_fatal(code)
+                    ),
+                    None,
+                )
+                worker_fenced = (
+                    self._worker_lease is not None and not self._worker_lease.active
+                ) or (
+                    self._worker_record is not None
+                    and self._worker_record.phase in {"fenced", "revoked"}
+                )
+                if fatal_code is not None or worker_fenced:
+                    if intent.approved and (
+                        not intent.dispatch_journaled
+                        or _dispatch_started(events, intent.command_id)
+                    ):
+                        recovered.append(self._record_unknown_approval_outcome(intent))
+                    else:
+                        _, refusal = self._translate_confirmation_result(
+                            (
+                                BackendErrorEvent(
+                                    error_code=(
+                                        BackendErrorCode(fatal_code)
+                                        if fatal_code is not None
+                                        else BackendErrorCode.WORKER_STOPPED
+                                    ),
+                                    approval_preflight_refused=True,
+                                ),
+                            ),
+                            command_id=intent.command_id,
+                            group_id=intent.group_id,
+                        )
+                        recovered.extend(refusal)
+                    events = self.replay_events()
+            if not _approval_intent_finished(events, intent):
+                if journal_only or self._worker_admission_error_locked() is not None:
+                    continue
                 pending_group = self._worker_request(
                     lambda: self.backend.pending_action_group(session_id=self.store.session_id),
                     stale=None,
@@ -2292,7 +2680,9 @@ class SessionService:
                         ),
                         stale=_WORKER_STOPPED,
                     )
-                    translated = self._translate_backend_events(backend_events)
+                    _, translated = self._translate_confirmation_result(
+                        backend_events, command_id=intent.command_id, group_id=intent.group_id
+                    )
                     recovered.extend(translated)
                 else:
                     recovered.append(self._record_unknown_approval_outcome(intent))
@@ -2313,7 +2703,7 @@ class SessionService:
                 first_sequence=first_sequence,
                 last_sequence=last_sequence,
             )
-        if not self._reappearance_checked:
+        if not journal_only and not self._reappearance_checked:
             recovered.extend(self._record_reappeared_approval_locked())
         return tuple(recovered)
 
@@ -2426,7 +2816,10 @@ class SessionService:
             ),
             stale=_WORKER_STOPPED,
         )
-        recovered.extend(self._translate_backend_events(backend_events))
+        _, translated = self._translate_confirmation_result(
+            backend_events, command_id=intent.command_id, group_id=intent.group_id
+        )
+        recovered.extend(translated)
 
     def _record_dispatch_started(
         self, command_id: str, group_id: str, tool_call_ids: tuple[str, ...]
@@ -2447,12 +2840,26 @@ class SessionService:
         """Return whether an approval of the set may already have reached the backend.
 
         A recorded approval counts even without a dispatch record, because a journal can
-        predate that record; only a withdrawn gateway decision provably never reached it.
+        predate that record. Withdrawn gateway decisions and explicit preflight refusals
+        leave the action set pending without admitting any execution.
         """
-        return self._approval_recorded(group_id) or any(
-            event.kind == EventKind.ACTION_DISPATCH_STARTED
-            and event.payload.get("group_id") == group_id
-            for event in self.replay_events()
+        events = self.replay_events()
+        refused = refused_commands(events, group_id)
+        known_unexecuted = refused_commands(events, group_id, include_withdrawals=False)
+        return any(
+            event.payload.get("group_id") == group_id
+            and (
+                (
+                    event.kind == EventKind.ACTION_DISPATCH_STARTED
+                    and event.payload.get("command_id") not in known_unexecuted
+                )
+                or (
+                    event.kind == EventKind.APPROVAL_RECORDED
+                    and event.payload.get("decision") == "approved"
+                    and event.payload.get("command_id") not in refused
+                )
+            )
+            for event in events
         )
 
     def _record_unknown_approval_outcome(self, intent: _ApprovalIntent) -> SessionEvent:
@@ -2691,12 +3098,211 @@ def _command_result_from_receipt(
     return SessionResult(events=selected, replayed=True)
 
 
+@dataclass(slots=True)
+class _ProposalLedger:
+    proposals: dict[str, str] = field(default_factory=dict)
+    refused: set[str] = field(default_factory=set)
+    interrupted: set[str] = field(default_factory=set)
+    action_fields: dict[str, tuple[JsonValue, JsonValue]] = field(default_factory=dict)
+    call_by_action: dict[str, str] = field(default_factory=dict)
+    groups: dict[str, str] = field(default_factory=dict)
+
+    def is_interrupted(self, tool_call_id: str, action_id: str | None = None) -> bool:
+        return tool_call_id in self.interrupted or (
+            action_id is not None and self.call_by_action.get(action_id) in self.interrupted
+        )
+
+    def blocks_reports(self, tool_call_id: str, action_id: str | None = None) -> bool:
+        return tool_call_id in self.refused or self.is_interrupted(tool_call_id, action_id)
+
+
+def _proposal_identity(action_id: object, tool_name: object, arguments: object) -> str:
+    """Return the stable identity a proposal under one `tool_call_id` must keep."""
+    return json.dumps([action_id, tool_name, arguments], sort_keys=True)
+
+
 def _source_event_ids(events: tuple[SessionEvent, ...]) -> frozenset[str]:
     return frozenset(
         source_event_id
         for event in events
         if isinstance((source_event_id := event.payload.get("source_event_id")), str)
         and source_event_id
+    )
+
+
+def _interrupted_action_approval(
+    events: Sequence[SessionEvent], action_id: str
+) -> dict[str, JsonValue]:
+    """Identify the dispatched command for this interrupted action, if the journal proves it."""
+    calls = {
+        call
+        for event in events
+        if event.kind == EventKind.TOOL_CALL_PROPOSED
+        and event.payload.get("action_id") == action_id
+        and isinstance((call := event.payload.get("tool_call_id")), str)
+    }
+    if len(calls) != 1:
+        return {}
+    (call,) = calls
+    groups = {
+        group
+        for event in events
+        if event.kind == EventKind.CONFIRMATION_REQUESTED
+        and isinstance((request := event.payload.get("request")), dict)
+        and request.get("tool_call_id") == call
+        and request.get("action_id") == action_id
+        and isinstance((group := request.get("group_id")), str)
+    }
+    if len(groups) != 1:
+        return {}
+    (group,) = groups
+    refused = refused_commands(events, group)
+    commands = [
+        command
+        for event in events
+        if event.kind == EventKind.APPROVAL_RECORDED
+        and event.payload.get("group_id") == group
+        and event.payload.get("decision") == "approved"
+        and isinstance((command := event.payload.get("command_id")), str)
+        and command not in refused
+    ]
+    if len(commands) != 1:
+        return {}
+    (command,) = commands
+    binding: dict[str, JsonValue] = {
+        "tool_call_id": call,
+        "group_id": group,
+        "command_id": command,
+    }
+    return binding if _interrupted_approval_calls(events, binding) else {}
+
+
+def _latest_group_approval(events: Sequence[SessionEvent], group_id: str) -> SessionEvent | None:
+    return next(
+        (
+            event
+            for event in reversed(events)
+            if event.kind == EventKind.APPROVAL_RECORDED
+            and event.payload.get("group_id") == group_id
+        ),
+        None,
+    )
+
+
+def _interrupted_approval_calls(
+    events: Sequence[SessionEvent], error: Mapping[str, JsonValue]
+) -> set[str]:
+    """Find dispatched members without a result in the journal before the error."""
+    group = error.get("group_id")
+    command = error.get("command_id")
+    if (
+        not isinstance(group, str)
+        or not group
+        or not isinstance(command, str)
+        or not command
+        or error.get("approval_preflight_refused") is True
+    ):
+        return set()
+    approval = _latest_group_approval(events, group)
+    if approval is None or approval.payload.get("dispatch_journaled") is not True:
+        return set()
+    members = approval.payload.get("tool_call_ids")
+    if (
+        not isinstance(members, list)
+        or not members
+        or any(not isinstance(member, str) or not member for member in members)
+    ):
+        return set()
+    calls = cast(list[str], members)
+    if len(set(calls)) != len(calls):
+        return set()
+    if "tool_call_id" in error:
+        call = error["tool_call_id"]
+        if not isinstance(call, str) or call not in calls or "tool_call_ids" in error:
+            return set()
+        calls = [call]
+    elif error.get("tool_call_ids") != calls:
+        return set()
+    if not approval_authorizes_action(events, group, calls[0], expected_command_id=command):
+        return set()
+    dispatch = next(
+        (
+            event
+            for event in events
+            if event.kind == EventKind.ACTION_DISPATCH_STARTED
+            and event.sequence > approval.sequence
+            and event.payload.get("command_id") == command
+            and event.payload.get("group_id") == group
+            and event.payload.get("tool_call_ids") == members
+        ),
+        None,
+    )
+    if dispatch is None:
+        return set()
+    return {
+        call
+        for call in calls
+        if _unresolved_dispatched_member(events, approval, dispatch, group, call)
+    }
+
+
+def _unresolved_dispatched_member(
+    events: Sequence[SessionEvent],
+    approval: SessionEvent,
+    dispatch: SessionEvent,
+    group: str,
+    call: str,
+) -> bool:
+    proposal = next(
+        (
+            event
+            for event in events
+            if event.sequence < approval.sequence
+            and event.kind == EventKind.TOOL_CALL_PROPOSED
+            and event.payload.get("tool_call_id") == call
+        ),
+        None,
+    )
+    if proposal is None:
+        return False
+    request = next(
+        (
+            payload
+            for event in reversed(events)
+            if event.sequence < approval.sequence
+            and event.kind == EventKind.CONFIRMATION_REQUESTED
+            and isinstance((payload := event.payload.get("request")), dict)
+            and payload.get("group_id") == group
+            and payload.get("tool_call_id") == call
+        ),
+        None,
+    )
+    action_id = proposal.payload.get("action_id")
+    tool_name = proposal.payload.get("tool_name")
+    if (
+        request is None
+        or request.get("kind") != proposal.payload.get("kind")
+        or _proposal_identity(
+            request.get("action_id"), request.get("tool_name"), request.get("arguments")
+        )
+        != _proposal_identity(action_id, tool_name, proposal.payload.get("arguments"))
+    ):
+        return False
+    return not any(
+        event.payload.get("tool_call_id") == call
+        and (
+            (
+                event.kind == EventKind.TOOL_EXECUTION_RECORDED
+                and event.sequence > dispatch.sequence
+                and event.payload.get("action_id") == action_id
+                and event.payload.get("tool_name") == tool_name
+            )
+            or (
+                event.kind == EventKind.ERROR_RECORDED
+                and event.payload.get("code") == BackendErrorCode.AGENT_OUTCOME_UNKNOWN
+            )
+        )
+        for event in events
     )
 
 
@@ -2770,15 +3376,15 @@ def _approval_intent_resolved(
     return resolved == set(intent.tool_call_ids)
 
 
-def _approval_intent_failed(
-    events: tuple[SessionEvent, ...],
-    intent: _ApprovalIntent,
-) -> bool:
+def _approval_failed(events: Sequence[SessionEvent], command_id: str, group_id: str) -> bool:
     return any(
         event.kind == EventKind.ERROR_RECORDED
-        and event.payload.get("code") == BackendErrorCode.ACTION_OUTCOME_UNKNOWN.value
-        and event.payload.get("command_id") == intent.command_id
-        and event.payload.get("group_id") == intent.group_id
+        and (
+            event.payload.get("approval_preflight_refused") is True
+            or event.payload.get("code") == BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+        )
+        and event.payload.get("command_id") == command_id
+        and event.payload.get("group_id") == group_id
         for event in events
     )
 
@@ -2797,7 +3403,7 @@ def _approval_intent_finished(
 ) -> bool:
     return (
         _approval_intent_resolved(events, intent)
-        or _approval_intent_failed(events, intent)
+        or _approval_failed(events, intent.command_id, intent.group_id)
         or any(
             event.kind == EventKind.ERROR_RECORDED
             and event.payload.get("automatic_review") == _REVIEW_NOT_APPLIED

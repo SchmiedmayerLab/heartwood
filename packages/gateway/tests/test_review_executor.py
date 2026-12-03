@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from openhands.sdk import Agent
+from openhands.sdk.context.view.observation_disposition import ActionOutcomeIntegrityError
 from openhands.sdk.conversation.cancellation import CancellationToken
 from openhands.sdk.event import ActionEvent, Event
 from openhands.sdk.llm import MessageToolCall
@@ -142,7 +143,7 @@ def test_other_tools_never_consume_parallel_authorization(asynchronous: bool, ki
     assert observed == [action.id for action in actions]
 
 
-@pytest.mark.parametrize("damage", ["role", "duplicate-role", "duplicate-id", "duplicate-call"])
+@pytest.mark.parametrize("damage", ["role", "duplicate-role", "duplicate-id"])
 def test_authorized_scope_cannot_be_substituted(
     parallel_review_plan: ParallelReviewPlan, damage: str
 ) -> None:
@@ -162,17 +163,73 @@ def test_authorized_scope_cannot_be_substituted(
             }
         )
     else:
-        field = "id" if damage == "duplicate-id" else "tool_call_id"
-        actions[0] = first.model_copy(update={field: getattr(actions[1], field)})
+        actions[0] = first.model_copy(update={"id": actions[1].id})
     calls: list[str] = []
 
     def run(action: ActionEvent) -> list[Event]:
         calls.append(action.id)
         return []
 
-    with pytest.raises(ValueError, match="differs from the authorized"):
+    error = ActionOutcomeIntegrityError if damage == "duplicate-id" else ValueError
+    message = (
+        "repeats a durable action ID" if damage == "duplicate-id" else "differs from the authorized"
+    )
+    with pytest.raises(error, match=message):
         _ReviewBatchExecutor(lambda _: parallel_review_plan).execute_batch(actions, run, _tools())
     assert calls == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize("single", [False, True])
+def test_invalid_wire_ids_are_refused_before_admitting_tasks(
+    asynchronous: bool, structured: bool, single: bool
+) -> None:
+    first, second = _actions()
+    if single:
+        actions = [first.model_copy(update={"tool_call_id": second.tool_call_id})]
+        message = "disagrees with its provider tool call ID"
+    else:
+        second = second.model_copy(
+            update={
+                "tool_call_id": first.tool_call_id,
+                "tool_call": second.tool_call.model_copy(update={"id": first.tool_call_id}),
+            }
+        )
+        actions = [first, second]
+        message = "same tool call ID"
+
+    def authorize(_actions: Sequence[ActionEvent]) -> ParallelReviewPlan | None:
+        pytest.fail("The malformed response reached review authorization")
+
+    def run(_action: ActionEvent) -> list[Event]:
+        pytest.fail("The malformed response reached a tool")
+
+    executor = _ReviewBatchExecutor(authorize)
+    tools = _tools(structured=structured)
+    if asynchronous:
+        with pytest.raises(ActionOutcomeIntegrityError, match=message):
+            asyncio.run(executor.aexecute_batch(actions, run, tools))
+    else:
+        with pytest.raises(ActionOutcomeIntegrityError, match=message):
+            executor.execute_batch(actions, run, tools)
+
+
+def test_reused_provider_ids_across_responses_keep_distinct_advisory_actions(
+    parallel_review_plan: ParallelReviewPlan,
+) -> None:
+    first, second = _actions()
+    second = second.model_copy(
+        update={
+            "tool_call_id": first.tool_call_id,
+            "tool_call": second.tool_call.model_copy(update={"id": first.tool_call_id}),
+            "starts_response": True,
+        }
+    )
+    results = _ReviewBatchExecutor(lambda _: parallel_review_plan).execute_batch(
+        [first, second], lambda action: [action], _tools()
+    )
+    assert results == [[first], [second]]
 
 
 def test_revocation_denies_dispatch_before_any_tool_runs() -> None:

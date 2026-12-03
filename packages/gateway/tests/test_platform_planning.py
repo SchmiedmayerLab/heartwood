@@ -15,6 +15,7 @@ import socket
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from threading import Thread
 from typing import Any, Literal, cast
@@ -40,6 +41,8 @@ from heartwood.gateway import (
 )
 from heartwood.gateway._access import AccessUnavailableError, TokenExchangeRefusedError
 from heartwood.gateway._deployment import ProjectDeployment, load_project_deployment
+from heartwood.gateway._experiment_store import ExperimentStore
+from heartwood.gateway._mcp_policy import McpServerError
 from heartwood.gateway._platform_planning import PlatformPlanningBinding
 from heartwood.gateway._project import ProjectStateError
 from heartwood.gateway._rest import RestGateway, RestRequest
@@ -64,6 +67,7 @@ from heartwood.schemas import (
     WorkloadPrediction,
 )
 from heartwood.schemas.planning import PlanningEstimateRequest, PlanningProjection
+from packages.gateway.tests.test_experiment_store import after, start
 from packages.gateway.tests.tls_fixtures import certificate_authority, serve_tls
 
 _EXAMPLES = Path(__file__).parents[3] / "fixtures/synthetic/platform-contract"
@@ -179,7 +183,11 @@ def test_complete_plan_and_element_estimates_stay_linked_without_double_counting
     assert set(whole.covered_element_ids) == {"exploration", "batch", "inference"}
     # Breakdowns are part of the total, so together they equal it.
     assert all(item.included_in_total for item in whole.element_estimates)
-    assert sum(float(item.cost.expected or 0) for item in whole.element_estimates) == 24.7
+    amounts = []
+    for item in whole.element_estimates:
+        assert item.cost.expected is not None
+        amounts.append(Decimal(item.cost.expected))
+    assert sum(amounts) == Decimal("24.7")
     assert (batch.scope, batch.covered_element_ids, batch.total.expected) == (
         "elements",
         ("batch",),
@@ -236,6 +244,7 @@ def test_expired_estimates_and_changed_budgets_ask_for_a_new_comparison(
     _estimate(gateway, 1)
 
     # Other work consumes the same allocation while the plan is being reviewed.
+    clock.now += timedelta(minutes=1)
     fakes.budgets.record_spending("budget-compute", "30")
     changed = gateway.refresh_planning()
     clock.now += timedelta(hours=2)
@@ -324,6 +333,159 @@ class _ScriptedClient:
         if self.answer is None:
             raise PlanningServiceError("unavailable")
         return self.answer
+
+
+@pytest.mark.parametrize(
+    "arrival_order",
+    [
+        ("baseline", "estimate", "drop"),
+        ("baseline", "drop", "estimate"),
+        ("drop", "estimate", "baseline"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("minutes_from_creation", "budget_changed"), [(-1, False), (0, False), (1, True)]
+)
+def test_budget_change_uses_observation_time(
+    tmp_path: Path,
+    clock: _Clock,
+    arrival_order: tuple[str, ...],
+    minutes_from_creation: int,
+    budget_changed: bool,
+) -> None:
+    example = PlanningProjection.model_validate_json(
+        (_EXAMPLES / "planning-projection.json").read_text("utf-8")
+    )
+    estimate = example.plans[0].revisions[0].overview.estimates[0]
+    baseline = example.budgets[0].model_copy(
+        update={
+            "observed_at": estimate.created_at - timedelta(minutes=2),
+            "spent": "0",
+            "available": "50",
+            "platform_record_ref": "synthetic-budget:budget-compute:1",
+        },
+    )
+    drop = example.budgets[0].model_copy(
+        update={"observed_at": estimate.created_at + timedelta(minutes=minutes_from_creation)},
+    )
+    observations = {"baseline": baseline, "drop": drop}
+    clock.now = estimate.created_at + timedelta(minutes=2)
+    client = _ScriptedClient(answer=estimate)
+    gateway = _gateway(tmp_path, PlatformPlanningBinding(_LAUNCH, client, clock))
+    try:
+        gateway.record_plan_prediction(_prediction(1))
+        for record in arrival_order:
+            if record == "estimate":
+                _estimate(gateway, 1)
+            else:
+                client.observations = (observations[record],)
+                gateway.refresh_planning()
+        projection = gateway.planning()
+    finally:
+        gateway.stop()
+
+    (state,) = projection.plans[0].revisions[0].estimates
+    assert projection.budgets == (drop,)
+    assert state.budget_changed == budget_changed
+    assert _codes(projection) == (["HW-PLAN-004"] if budget_changed else [])
+
+
+@pytest.mark.parametrize("reverse_delivery", [False, True])
+@pytest.mark.parametrize(
+    ("drop_minute", "has_later_observation"),
+    [(0, True), (1, True), (0, False)],
+    ids=["baseline-tie", "later-tie", "no-later-observation"],
+)
+def test_budget_change_with_conflicting_observations_at_one_instant(
+    tmp_path: Path,
+    clock: _Clock,
+    reverse_delivery: bool,
+    drop_minute: int,
+    has_later_observation: bool,
+) -> None:
+    example = PlanningProjection.model_validate_json(
+        (_EXAMPLES / "planning-projection.json").read_text("utf-8")
+    )
+    estimate = example.plans[0].revisions[0].overview.estimates[0]
+    baseline = example.budgets[0].model_copy(update={"observed_at": estimate.created_at})
+    drop = baseline.model_copy(
+        update={
+            "observed_at": estimate.created_at + timedelta(minutes=drop_minute),
+            "spent": "45",
+            "available": "5",
+            "platform_record_ref": "synthetic-budget:budget-compute:3",
+        }
+    )
+    observations: tuple[BudgetObservation, ...] = (baseline, drop)
+    if has_later_observation:
+        later = baseline.model_copy(
+            update={"observed_at": estimate.created_at + timedelta(minutes=1)}
+        )
+        observations += (later,)
+    clock.now = estimate.created_at + timedelta(minutes=2)
+    client = _ScriptedClient(answer=estimate)
+    gateway = _gateway(tmp_path, PlatformPlanningBinding(_LAUNCH, client, clock))
+    try:
+        gateway.record_plan_prediction(_prediction(1))
+        _estimate(gateway, 1)
+        for observation in reversed(observations) if reverse_delivery else observations:
+            client.observations = (observation,)
+            gateway.refresh_planning()
+        projection = gateway.planning()
+    finally:
+        gateway.stop()
+
+    (state,) = projection.plans[0].revisions[0].estimates
+    assert state.budget_changed == has_later_observation
+    assert _codes(projection) == (["HW-PLAN-004"] if has_later_observation else [])
+
+
+@pytest.mark.parametrize("reverse_delivery", [False, True])
+def test_newer_estimate_supersedes_budget_warning_in_either_delivery_order(
+    tmp_path: Path, clock: _Clock, reverse_delivery: bool
+) -> None:
+    example = PlanningProjection.model_validate_json(
+        (_EXAMPLES / "planning-projection.json").read_text("utf-8")
+    )
+    original = example.plans[0].revisions[0].overview.estimates[0]
+    renewed = original.model_copy(
+        update={
+            "estimate_id": "estimate-renewed",
+            "created_at": original.created_at + timedelta(minutes=2),
+        }
+    )
+    drop = example.budgets[0].model_copy(
+        update={"observed_at": original.created_at + timedelta(minutes=1)}
+    )
+    baseline = drop.model_copy(
+        update={
+            "observed_at": original.created_at - timedelta(minutes=1),
+            "spent": "0",
+            "available": "50",
+            "platform_record_ref": "synthetic-budget:budget-compute:1",
+        }
+    )
+    clock.now = original.created_at + timedelta(minutes=3)
+    client = _ScriptedClient(observations=(baseline,))
+    gateway = _gateway(tmp_path, PlatformPlanningBinding(_LAUNCH, client, clock))
+    try:
+        gateway.record_plan_prediction(_prediction(1))
+        gateway.refresh_planning()
+        client.observations = (drop,)
+        gateway.refresh_planning()
+        delivery = (renewed, original) if reverse_delivery else (original, renewed)
+        for estimate in delivery:
+            client.answer = estimate
+            _estimate(gateway, 1)
+        projection = gateway.planning()
+    finally:
+        gateway.stop()
+
+    assert {
+        state.estimate_id: state.budget_changed
+        for state in projection.plans[0].revisions[0].estimates
+    } == {original.estimate_id: True, renewed.estimate_id: False}
+    assert _codes(projection) == []
 
 
 def test_capabilities_that_are_not_offered_are_not_assumed(tmp_path: Path, clock: _Clock) -> None:
@@ -683,6 +845,7 @@ def _produce(
         clock.now += timedelta(hours=2)
         return gateway.planning()
     if code == "HW-PLAN-004":
+        clock.now += timedelta(minutes=1)
         fakes.budgets.set_allocation("budget-compute", "25")
         return gateway.refresh_planning()
     document = _proposal(estimate, {"op-batch": ("batch",)})
@@ -701,6 +864,9 @@ def _produce(
         )
     )
     return gateway.planning()
+
+
+_AGENT_TOOLS = "Agent planning tools: "
 
 
 @pytest.mark.parametrize(
@@ -722,8 +888,34 @@ def test_planning_outcomes_show_the_same_diagnostic_in_every_interface(
     ]
     shown = {"terminal": (terminal.message or "").splitlines(), "notebook": notebook.items}
     for interface, lines in shown.items():
-        assert set(re.findall(r"HW-[A-Z]+-\d{3}", "\n".join(lines))) == {state["code"]}, interface
+        outcomes = [item for item in lines if not item.startswith(_AGENT_TOOLS)]
+        assert set(re.findall(r"HW-[A-Z]+-\d{3}", "\n".join(outcomes))) == {state["code"]}, (
+            interface
+        )
         assert any(line.startswith(f"{state['diagnostic']} (") for line in lines), interface
+
+
+def test_every_interface_reports_planning_tools_unavailable_without_a_worker(
+    gateway: SessionGateway,
+) -> None:
+    # This gateway has no isolated worker, so no session's agent receives the planning tools.
+    expected = "HW-MCP-004: planning tools run only in isolated worker sessions"
+    browser = RestGateway(gateway).handle(RestRequest("GET", "/project/planning")).body
+    terminal = InteractiveSession(gateway, session_id="planning").submit("/plan")
+    notebook = build_planning_spec(NotebookSession(gateway=gateway).planning())
+
+    assert browser["agent_tools"] == {
+        "availability": "unavailable",
+        "unavailable_reason": "planning tools run only in isolated worker sessions",
+        "unavailable_code": "HW-MCP-004",
+    }
+    for interface, lines in {
+        "terminal": (terminal.message or "").splitlines(),
+        "notebook": notebook.items,
+    }.items():
+        assert [item for item in lines if item.startswith(_AGENT_TOOLS)] == [
+            _AGENT_TOOLS + expected
+        ], interface
 
 
 def test_terminal_plan_commands_record_estimate_and_hide_without_planning(
@@ -763,22 +955,25 @@ def test_terminal_plan_commands_record_estimate_and_hide_without_planning(
         plain.stop()
 
 
-def _browser_example(gateway: SessionGateway, fakes: RunningFakes) -> PlanningProjection:
+def _browser_example(
+    gateway: SessionGateway, fakes: RunningFakes, clock: _Clock
+) -> PlanningProjection:
     gateway.refresh_planning()
     gateway.record_plan_prediction(_prediction(1))
     _estimate(gateway, 1)
     _estimate(gateway, 1, "batch")
     gateway.record_plan_prediction(_prediction(2))
     _estimate(gateway, 2)
+    clock.now += timedelta(minutes=1)
     fakes.budgets.record_spending("budget-compute", "30")
     return gateway.refresh_planning()
 
 
 def test_browser_example_is_the_gateway_projection(
-    gateway: SessionGateway, fakes: RunningFakes
+    gateway: SessionGateway, fakes: RunningFakes, clock: _Clock
 ) -> None:
     # The browser tests render this file, so it must stay what the gateway produces.
-    projection = _browser_example(gateway, fakes)
+    projection = _browser_example(gateway, fakes, clock)
     example = json.loads((_EXAMPLES / "planning-projection.json").read_text("utf-8"))
 
     assert projection.model_dump(mode="json") == example
@@ -794,8 +989,14 @@ def _revised(prediction: WorkloadPrediction, revision: int) -> WorkloadPredictio
     )
 
 
-def _approve(gateway: SessionGateway, estimate: PlatformEstimate, **decision: object) -> str:
-    document = _proposal(estimate, {"op-explore": ("exploration",)})
+def _approve(
+    gateway: SessionGateway,
+    estimate: PlatformEstimate,
+    *,
+    operation_id: str = "op-explore",
+    **decision: object,
+) -> str:
+    document = _proposal(estimate, {operation_id: ("exploration",)})
     planning = gateway.platform_planning
     assert planning is not None
     planning.link_operation_set(document, reference="project://proposals/cohort.json")
@@ -806,7 +1007,10 @@ def _approve(gateway: SessionGateway, estimate: PlatformEstimate, **decision: ob
             **{
                 "project_context_id": _LAUNCH.project_context_id,
                 "decision_id": "decision-1",
-                "proposal": {"record_id": "cohort-proposal", "revision": 1},
+                "proposal": {
+                    "record_id": "cohort-proposal",
+                    "revision": estimate.prediction.revision,
+                },
                 "document_sha256": digest,
                 "decision": "approved",
                 "decided_at": "2026-07-01T00:05:00Z",
@@ -865,6 +1069,95 @@ def test_a_withdrawn_approval_requires_review_again(gateway: SessionGateway) -> 
     assert next(item for item in elements if item.element_id == "exploration").review == (
         "requires-review"
     )
+
+
+def test_withdrawing_a_revision_decision_blocks_inherited_approval(gateway: SessionGateway) -> None:
+    original = _prediction(1)
+    gateway.record_plan_prediction(original)
+    _approve(gateway, _estimate(gateway, 1).plans[0].revisions[0].overview.estimates[0])
+    second = _revised(original, 2)
+    gateway.record_plan_prediction(second)
+    estimate = _estimate(gateway, 2).plans[0].revisions[1].overview.estimates[0]
+    _approve(gateway, estimate, operation_id="second-op", decision_id="approved-second")
+    _approve(
+        gateway,
+        estimate,
+        operation_id="second-op",
+        decision_id="withdrawn-second",
+        decision="withdrawn",
+        decided_at="2026-07-01T00:07:00Z",
+    )
+    view = gateway.record_plan_prediction(_revised(second, 3))
+    reviews = [revision.elements[0] for revision in view.plans[0].revisions]
+    assert [item.review for item in reviews] == ["approved", "requires-review", "requires-review"]
+    assert [item.approved_in for item in reviews] == [original.prediction, None, None]
+
+
+def test_approval_follows_the_declared_prediction_predecessor(gateway: SessionGateway) -> None:
+    original = _prediction(1)
+    gateway.record_plan_prediction(original)
+    _approve(gateway, _estimate(gateway, 1).plans[0].revisions[0].overview.estimates[0])
+    root = original.model_copy(
+        update={"prediction": original.prediction.model_copy(update={"record_id": "independent"})}
+    )
+    gateway.record_plan_prediction(root)
+    changed = _revised(original, 2)
+    evidence = changed.evidence[0].model_copy(update={"description": "Corrected measurement"})
+    gateway.record_plan_prediction(
+        changed.model_copy(update={"evidence": (evidence, *changed.evidence[1:])})
+    )
+    view = gateway.record_plan_prediction(_revised(original, 3))
+    first, independent, changed_branch, sibling = view.plans[0].revisions
+    assert first.elements[0].review == "approved"
+    assert independent.elements[0].review == "requires-review"
+    assert changed_branch.elements[0].review == "requires-review"
+    assert sibling.elements[0].review == "unchanged-since-approval"
+    assert sibling.elements[0].approved_in == original.prediction
+
+
+def test_observation_replay_and_late_delivery_preserve_reports(gateway: SessionGateway) -> None:
+    original = _prediction(1)
+    gateway.record_plan_prediction(original)
+    _approve(gateway, _estimate(gateway, 1).plans[0].revisions[0].overview.estimates[0])
+    planning = gateway.platform_planning
+    assert planning is not None
+    completed = _record(
+        PlatformOperationObservation,
+        project_context_id=_LAUNCH.project_context_id,
+        operation_id="op-explore",
+        service_id="synthetic-jobs",
+        backend_operation_ref="run-2",
+        observed_at="2026-07-01T00:07:00Z",
+        status="completed",
+        platform_record_ref="report-7",
+    )
+    corrected = completed.model_copy(update={"platform_record_ref": "report-7-corrected"})
+    earlier = completed.model_copy(
+        update={
+            "observed_at": completed.observed_at - timedelta(minutes=1),
+            "status": "running",
+            "platform_record_ref": "report-6",
+        }
+    )
+    for report in (completed, corrected, earlier, completed):
+        planning.link_platform_record(report)
+    revision = gateway.planning().plans[0].revisions[0]
+    assert revision.overview.operations == (corrected,)
+    reports = revision.observation_evidence
+    assert [item.platform_record_ref for item in reports] == [
+        "report-7",
+        "report-7-corrected",
+        "report-6",
+    ]
+    assert len({item.reference for item in reports}) == 3
+    prediction = _revised(original, 2)
+    citation = prediction.evidence[0].model_copy(update={"reference": reports[0].reference})
+    view = gateway.record_plan_prediction(
+        prediction.model_copy(update={"evidence": (citation, *prediction.evidence[1:])})
+    )
+    assert view.plans[0].revisions[1].observation_evidence == (reports[0],)
+    with pytest.raises(PlanningRecordError):
+        planning.link_platform_record(earlier.model_copy(update={"service_id": "unrelated"}))
 
 
 def test_a_later_authorization_replaces_an_earlier_denial(gateway: SessionGateway) -> None:
@@ -1046,10 +1339,186 @@ def test_damaged_planning_records_need_recovery_in_every_interface(
     assert terminal.message == "Persisted planning record is invalid"
 
 
+def test_correction_rechecks_evidence_and_cites_one_historical_observation(
+    tmp_path: Path, clock: _Clock
+) -> None:
+    example = json.loads((_EXAMPLES / "planning-projection.json").read_text())
+    estimate = _record(
+        PlatformEstimate, **example["plans"][0]["revisions"][0]["overview"]["estimates"][0]
+    )
+    gateway = _gateway(
+        tmp_path, PlatformPlanningBinding(_LAUNCH, _ScriptedClient(answer=estimate), clock)
+    )
+    try:
+        original = _prediction(1)
+        gateway.record_plan_prediction(original)
+        _estimate(gateway, 1)
+        _approve(gateway, estimate)
+        planner = gateway.platform_planning
+        assert planner is not None
+        for status, minute in (("running", 6), ("completed", 7)):
+            planner.link_platform_record(
+                _record(
+                    PlatformOperationObservation,
+                    project_context_id=_LAUNCH.project_context_id,
+                    operation_id="op-explore",
+                    service_id="synthetic-jobs",
+                    backend_operation_ref="run-2",
+                    observed_at=f"2026-07-01T00:0{minute}:00Z",
+                    status=status,
+                    platform_record_ref=f"synthetic-audit:run-2/{minute}",
+                )
+            )
+        running, completed = gateway.planning().plans[0].revisions[0].observation_evidence
+        assert running.reference != completed.reference
+        revised = _revised(original, 2)
+        cited = revised.evidence[0].model_copy(
+            update={"kind": "correction", "reference": running.reference}
+        )
+        view = gateway.record_plan_prediction(
+            revised.model_copy(update={"evidence": (cited, *revised.evidence[1:])})
+        )
+        first, second = view.plans[0].revisions
+        assert first.elements[0].review == "approved"
+        assert first.overview.operations[0].status == "completed"
+        assert second.elements[0].review == "requires-review"
+        assert second.elements[0].approved_in is None
+        assert second.observation_evidence == (running,)
+        assert running.platform_record_ref == "synthetic-audit:run-2/6"
+        assert (running.service_id, running.backend_operation_ref) == ("synthetic-jobs", "run-2")
+        assert running.reference == second.overview.prediction.evidence[0].reference
+        assert build_planning_spec(view).items == planning_lines(view)
+
+        foreign = _LAUNCH.model_copy(update={"project_context_id": "other-context"})
+        other = PlatformPlanning(
+            PlatformPlanningBinding(foreign, _ScriptedClient(), clock),
+            journal_path=gateway.project.state_root / "planning.jsonl",
+            contains_file=gateway.project.contains,
+            run_ids=set,
+            agent_tools_unavailable=McpServerError("mcp-worker-required"),
+        )
+        evidence = tuple(
+            item.model_copy(update={"project_context_id": "other-context"})
+            for item in (cited, *original.evidence[1:])
+        )
+        with pytest.raises(PlanningRecordError, match="observation is not recorded"):
+            other.record_prediction(
+                original.model_copy(
+                    update={"project_context_id": "other-context", "evidence": evidence}
+                )
+            )
+    finally:
+        gateway.stop()
+
+
+@pytest.mark.parametrize("record_id", ["July pilot", "July @ pilot\n測定", "x" * 600])
+def test_every_recorded_prediction_id_can_be_cited(
+    tmp_path: Path, clock: _Clock, record_id: str
+) -> None:
+    gateway = _gateway(tmp_path, PlatformPlanningBinding(_LAUNCH, _ScriptedClient(), clock))
+    try:
+        wire = _prediction(1).model_dump(mode="json")
+        wire["prediction"]["record_id"] = record_id
+        first = _record(WorkloadPrediction, **wire)
+        gateway.record_plan_prediction(first)
+        correction = _revised(first, 2).model_dump(mode="json")
+        correction["evidence"][0].update(kind="correction", reference=f"prediction:{record_id}@1")
+        updated = gateway.record_plan_prediction(_record(WorkloadPrediction, **correction))
+        assert (
+            updated.plans[0].revisions[-1].overview.prediction.evidence[0].reference
+            == f"prediction:{record_id}@1"
+        )
+    finally:
+        gateway.stop()
+
+
+@pytest.mark.parametrize(
+    ("version", "damage", "message"),
+    [
+        ("v1", None, "earlier evidence references"),
+        ("v1", "plan", "Persisted planning record is invalid"),
+        ("v1", "evidence", "Persisted planning record is invalid"),
+        ("v1", "reference", "Persisted planning record is invalid"),
+        ("v1", "record", "Persisted planning record is invalid"),
+        ("v2", None, "Persisted planning record is invalid"),
+    ],
+)
+def test_legacy_reference_is_distinct_from_journal_corruption(
+    tmp_path: Path, clock: _Clock, version: str, damage: str | None, message: str
+) -> None:
+    gateway = _gateway(tmp_path, PlatformPlanningBinding(_LAUNCH, _ScriptedClient(), clock))
+    try:
+        gateway.record_plan_prediction(_prediction(1))
+        journal = gateway.project.state_root / "planning.jsonl"
+        entry = json.loads(journal.read_bytes())
+        entry["schema_version"] = f"heartwood.planning-entry.{version}"
+        entry["record"]["evidence"][0]["reference"] = "sample.csv"
+        if damage == "plan":
+            del entry["record"]["plan"]
+        elif damage == "evidence":
+            entry["record"]["evidence"] = {}
+        elif damage == "reference":
+            entry["record"]["evidence"][0]["reference"] = " "
+        elif damage == "record":
+            entry["record"] = [entry["record"]]
+        with journal.open("a") as file:
+            file.write(json.dumps(entry) + "\n")
+        before = journal.read_bytes()
+        with pytest.raises(PlanningStateError, match=message):
+            gateway.planning()
+        with pytest.raises(PlanningStateError, match=message):
+            gateway.record_plan_prediction(_prediction(2))
+        assert journal.read_bytes() == before
+    finally:
+        gateway.stop()
+
+
+def test_evidence_resolves_within_the_project(tmp_path: Path, clock: _Clock) -> None:
+    gateway = _gateway(tmp_path, PlatformPlanningBinding(_LAUNCH, _ScriptedClient(), clock))
+    try:
+        gateway.planning()
+        (gateway.project.root / "escape").symlink_to(tmp_path)
+        store = ExperimentStore(gateway.project.state_root / "experiments.jsonl")
+        event = start()
+        store.append(event)
+        store.append(after(event))
+        original = _prediction(1)
+        sample = original.evidence[-1]
+
+        def with_reference(reference: str) -> WorkloadPrediction:
+            evidence = (*original.evidence[:-1], sample.model_copy(update={"reference": reference}))
+            return original.model_copy(update={"evidence": evidence})
+
+        for reference in (
+            "project://escape/report",
+            f"experiment-run:{uuid4()}",
+            "prediction:missing@1",
+        ):
+            with pytest.raises(PlanningRecordError):
+                gateway.record_plan_prediction(with_reference(reference))
+        gateway.record_plan_prediction(with_reference(f"experiment-run:{event.run_id}"))
+        projection = gateway.record_plan_prediction(_prediction(2))
+        lines = planning_lines(projection)
+        assert any(f"experiment-run:{event.run_id}" in line for line in lines)
+        assert any("prediction:cohort-prediction@1" in line for line in lines)
+        assert build_planning_spec(projection).items == lines
+    finally:
+        gateway.stop()
+
+
 def test_concurrent_writers_record_one_version_of_a_revision(tmp_path: Path, clock: _Clock) -> None:
     path = tmp_path / "planning.jsonl"
     binding = PlatformPlanningBinding(_LAUNCH, _ScriptedClient(), clock)
-    writers = [PlatformPlanning(binding, journal_path=path) for _ in range(4)]
+    writers = [
+        PlatformPlanning(
+            binding,
+            journal_path=path,
+            contains_file=ProjectContext(tmp_path).contains,
+            run_ids=set,
+            agent_tools_unavailable=McpServerError("mcp-worker-required"),
+        )
+        for _ in range(4)
+    ]
     versions = [
         _prediction(1).model_copy(update={"uncertainty": f"Synthetic writer {index}."})
         for index in range(4)
@@ -1088,6 +1557,26 @@ def test_revisions_must_name_their_predecessor_and_keep_their_plan(
         gateway.record_plan_prediction(other_plan)
 
 
+def test_shared_comparison_identifies_alternatives_with_the_same_revision_and_profiles() -> None:
+    data = json.loads((_EXAMPLES / "planning-projection.json").read_text("utf-8"))
+    first, second = data["plans"][0]["comparison"]
+    second.update(
+        prediction={"record_id": "pilot", "revision": 1},
+        runtime_profile_refs=first["runtime_profile_refs"],
+    )
+    view = PlanningProjection.model_validate_json(json.dumps(data))
+    rows = [line for line in planning_lines(view) if line.startswith("  Compare")]
+    assert len(rows) == 2
+    assert rows[0].startswith(
+        "  Compare prediction cohort-prediction, revision 1, "
+        "estimate est-fd5a28fae8fd16a5: 24.7 USD"
+    )
+    assert rows[1].startswith(
+        "  Compare prediction pilot, revision 1, estimate est-b2c74310e784c1ab: 22.5 USD"
+    )
+    assert build_planning_spec(view).items == planning_lines(view)
+
+
 def test_shared_lines_repeat_what_each_revision_and_estimate_states() -> None:
     projection = PlanningProjection.model_validate_json(
         (_EXAMPLES / "planning-projection.json").read_text("utf-8")
@@ -1108,6 +1597,22 @@ def test_shared_lines_repeat_what_each_revision_and_estimate_states() -> None:
         )
         == 3
     )
+
+
+def test_shared_lines_show_component_cost_limitations(
+    gateway: SessionGateway, fakes: RunningFakes
+) -> None:
+    fakes.budgets.estimate_kinds = frozenset({"exploration", "batch"})
+    gateway.record_plan_prediction(_prediction(1))
+    projection = _estimate(gateway, 1)
+
+    lines = planning_lines(projection)
+
+    component = lines.index("      Part: inference: unknown cost")
+    limitation = "Limitation: The platform does not estimate inference work."
+    assert lines[component + 1] == f"        {limitation}"
+    assert f"      {limitation}" in lines
+    assert build_planning_spec(projection).items == lines
 
 
 def _hosted_deployment(

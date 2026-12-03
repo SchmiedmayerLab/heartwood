@@ -49,13 +49,15 @@ No static estimate covers every architecture, driver, concurrent workload or pla
 ## Context Window
 
 Heartwood records the model's declared limit and chooses a conservative operating tier that fits the available memory.
+When selecting an already-running model over its private socket, Heartwood requires the configured runtime window from the launcher, the deployment's model declaration, or the served model metadata.
 
 | Tier | OpenHands Input | Reserved for the Response |
 |---:|---:|---:|
-| 18,432 | 16,384 | 2,048 |
 | 32,768 | 28,672 | 4,096 |
+| 65,536 | 61,440 | 4,096 |
 
-18,432 tokens is the smallest agent-capable tier, and Heartwood uses it whenever model-size or memory information is unavailable.
+32,768 tokens is the smallest agent-capable tier, and Heartwood uses it whenever model-size or memory information is unavailable.
+A smaller window cannot hold the session's system prompt and tool schemas with room for condensation; see [`HW-AGENT-014`](../reference/troubleshooting.md#hw-agent-014-model-input-window-is-too-small).
 Larger tiers range from 65,536 up to the model limit and Heartwood's maximum of 1,048,576 tokens.
 Before history exceeds the input budget, OpenHands condenses it, keeping recent events and a summary.
 A larger window helps with broad repositories and long analyses but increases key/value-cache memory and latency, so prefer the largest window that fits with headroom over the value on a model card.

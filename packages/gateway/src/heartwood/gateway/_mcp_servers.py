@@ -22,13 +22,15 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from heartwood.core_adapter.external_actions import (
+    REFUSAL_DESTINATION,
+    BeforeExternalSend,
     ExternalActionDecision,
     ExternalActionError,
     ExternalActionObservation,
@@ -41,6 +43,7 @@ from heartwood.core_adapter.external_actions import (
     canonical_request,
     external_action_records,
 )
+from heartwood.core_adapter.external_decisions import external_now
 from heartwood.core_adapter.external_results import external_result_records
 from heartwood.gateway._access import (
     AccessUnavailableError,
@@ -62,18 +65,23 @@ from heartwood.gateway._mcp_policy import (
     mcp_credential_binding,
     server_url,
     token_authentication,
-    tool_definition,
     url_origin,
     worker_parameters,
     worker_tool_name,
 )
 from heartwood.gateway._platform_operations import (
+    _read_only,
     call_structured,
     link_operations,
+    listed_definitions,
     operations_report,
     request_proposal,
 )
-from heartwood.gateway._platform_planning import PlanningStateError
+from heartwood.gateway._platform_planning import (
+    AGENT_RESULT_BYTES,
+    PLANNING_SERVICE_ID,
+    PlanningStateError,
+)
 from heartwood.schemas import JsonValue, PlatformOperationObservation, PlatformOperationProposal
 from heartwood.session import EventKind
 
@@ -106,6 +114,11 @@ class McpBoundTool:
         return worker_tool_name(self.server.server_id, self.tool)
 
     @property
+    def endpoint_sha256(self) -> str:
+        """Bind the exact reviewed MCP URL, including its path."""
+        return hashlib.sha256(self.server.url.encode()).hexdigest()
+
+    @property
     def identity(self) -> dict[str, object]:
         """Return everything a researcher reviewed or the deployment allowed for this tool."""
         return {
@@ -113,6 +126,11 @@ class McpBoundTool:
             "url": self.server.url,
             "tool": self.tool.name,
             "sha256": self.tool.sha256,
+            **(
+                {"proposal_tool_sha256": self.server.proposal_tool_sha256}
+                if self.server.proposal_tool_sha256
+                else {}
+            ),
             "destination": self.destination.model_dump(mode="json"),
         }
 
@@ -142,9 +160,13 @@ class McpServerManager:
         config_store: ProjectConfigStore,
         credential_store: CredentialStore,
         destinations: Sequence[McpDestination],
+        deployment_current: Callable[[], bool] = lambda: True,
         worker_available: bool,
         project_id: str | None = None,
         service_tokens: ServiceTokens | None = None,
+        sign_in_revision: Callable[[], int] | None = None,
+        sign_in_binding: Callable[[], object | None] | None = None,
+        bound_service_tokens: Callable[[str, str], tuple[str, object] | None] | None = None,
     ) -> None:
         self._config_store = config_store
         # The project the gateway names to services: the platform project of the launch
@@ -152,7 +174,11 @@ class McpServerManager:
         self.project_id = project_id
         self._credentials = credential_store
         self._service_tokens = service_tokens
+        self._sign_in_revision = sign_in_revision
+        self._sign_in_binding = sign_in_binding
+        self._bound_service_tokens = bound_service_tokens
         self._destinations = tuple(destinations)
+        self._deployment_current = deployment_current
         self._worker_available = worker_available
         # Definitions from the latest test in this process, by server and tool name.
         self._discovered: dict[str, dict[str, str]] = {}
@@ -197,6 +223,10 @@ class McpServerManager:
 
         self._config_store.update(apply)
 
+    def sign_in_revision(self) -> int:
+        """Return a number that changes with each new researcher sign-in, if identity is used."""
+        return 0 if self._sign_in_revision is None else self._sign_in_revision()
+
     def token(self, destination: McpDestination) -> str | None:
         """Resolve a destination's bearer token in the gateway; never in project files.
 
@@ -206,15 +236,18 @@ class McpServerManager:
         exchange = destination.token_exchange
         if exchange is None:
             return self._credentials.resolve(mcp_credential_binding(destination.service_id))
-        if self._service_tokens is None:
+        return self._exchange(exchange.scope, exchange.audience, self._service_tokens)
+
+    @staticmethod
+    def _exchange[T](
+        scope: str, audience: str, provider: Callable[[str, str], T] | None
+    ) -> T | None:
+        if provider is None:
             return None
         try:
-            return self._service_tokens(exchange.scope, exchange.audience)
+            return provider(scope, audience)
         except AccessUnavailableError:
-            raise McpServerError(
-                "gateway-identity-provider",
-                "the identity provider is unavailable, so the research service has no token",
-            ) from None
+            raise McpServerError("gateway-identity-provider") from None
         except TokenExchangeRefusedError:
             raise McpServerError(
                 "gateway-identity",
@@ -260,19 +293,8 @@ class McpServerManager:
         self, server: McpServerSetting, destination: McpDestination, token: str | None
     ) -> tuple[dict[str, str], Any]:
         with self.connect(server, destination, token=token) as client:
-            try:
-                tools = cast(
-                    list[Any],
-                    client.call_async_from_sync(
-                        client.list_tools, timeout=_DISCOVERY_TIMEOUT_SECONDS
-                    ),
-                )
-            except Exception:
-                raise McpServerError(
-                    "mcp-unavailable", "the research service did not list its tools"
-                ) from None
+            definitions = listed_definitions(client, timeout=_DISCOVERY_TIMEOUT_SECONDS)
             initialized = client.initialize_result
-        definitions = {str(tool.name): tool_definition(tool) for tool in tools}
         with self._lock:
             self._discovered[server.server_id] = definitions
         return definitions, None if initialized is None else initialized.capabilities
@@ -376,6 +398,12 @@ class McpServerManager:
             if name not in destination.tools:
                 raise McpServerError("mcp-binding", f"the deployment does not allow {name}")
         definitions = self._list_tools(server, destination, _entered(token))[0] if reviewed else {}
+        proposal_digest = None
+        if destination.operations and any(not destination.cancels(name) for name in names):
+            helper = definitions.get(destination.operations.proposal_tool)
+            if helper is None or _read_only(helper) is not True:
+                raise McpServerError("mcp-binding", "the proposal tool must be listed as read-only")
+            proposal_digest = definition_digest(helper)
         selections: list[McpToolSelection] = []
         for name, digest in reviewed:
             definition = definitions.get(name)
@@ -394,7 +422,9 @@ class McpServerManager:
         def select(current: McpServerSetting | None) -> McpServerSetting:
             if current is None or current.url != server.url:
                 raise McpServerError("mcp-unavailable", f"{server_id} changed meanwhile")
-            updated = replace(current, tools=tuple(selections))
+            updated = replace(
+                current, tools=tuple(selections), proposal_tool_sha256=proposal_digest
+            )
             try:
                 updated.validate()
             except ValueError as error:
@@ -536,6 +566,21 @@ class McpServerManager:
             )
         return tuple(bound)
 
+    def observation_binding(self, request: ExternalActionRequest) -> McpBoundTool:
+        """Resolve a retained operation after a change to its reviewed tool definition."""
+        if request.endpoint_sha256 is not None:
+            tool_prefix = request.tool_name.rpartition("_")[0]
+            matches = [
+                bound
+                for bound in self.bound_tools()
+                if bound.worker_name.rpartition("_")[0] == tool_prefix
+                and bound.destination.service_id == request.service_id
+                and bound.endpoint_sha256 == request.endpoint_sha256
+            ]
+            if len(matches) == 1:
+                return matches[0]
+        raise ExternalActionError("the retained operation has no current observation binding")
+
     def live_identity(self, bound: McpBoundTool) -> dict[str, object] | None:
         """Return a bound tool's identity while its current settings still allow it."""
         if self.unavailable_reason() is not None:
@@ -547,32 +592,83 @@ class McpServerManager:
             return None
         destination = self._destination(server)
         tool = next((item for item in server.tools if item.name == bound.tool.name), None)
-        if destination != bound.destination or tool != bound.tool:
+        if (
+            tool is None
+            or tool != bound.tool
+            or destination != bound.destination
+            or server.proposal_tool_sha256 != bound.server.proposal_tool_sha256
+        ):
             return None
-        return bound.identity
+        with self._lock:
+            discovered = self._discovered.get(server.server_id)
+        return bound.identity if _tool_status(tool, destination, discovered) == "ready" else None
+
+    def require_current_deployment(self) -> None:
+        """Refuse service access when the active deployment no longer matches its manifest."""
+        if not self._deployment_current():
+            raise ExternalActionError("the research service deployment changed")
 
     def require_current(self, bound: McpBoundTool) -> None:
         """Refuse a call whose server, selection, destination or credential no longer holds."""
+        self._current_token(bound)
+
+    def _current_token(self, bound: McpBoundTool) -> str | None:
+        self.require_current_deployment()
         if self.live_identity(bound) is None:
             raise ExternalActionError("the research service tool is no longer enabled")
         try:
             token = self.token(bound.destination)
         except McpServerError as error:
-            # Identity refusals keep their stable code, so the researcher sees HW-INGRESS-004.
-            raise ExternalActionError(
-                str(error) if error.code.startswith("HW-INGRESS-") else error.detail
-            ) from None
+            raise _outside_error(error) from None
         if bound.destination.token_exchange is not None and token is None:
-            raise ExternalActionError(
-                str(
-                    McpServerError(
-                        "gateway-identity",
-                        "the research service waits until the researcher signs in at the gateway",
-                    )
-                )
-            )
+            raise _outside_error(McpServerError("gateway-identity"))
         if token_authentication(token).status == "expired":
             raise ExternalActionError("the research service credential is expired")
+        return token
+
+    @contextmanager
+    def connect_bound(self, bound: McpBoundTool) -> Iterator[tuple[MCPClient, Callable[[], None]]]:
+        """Check the same sign-in or stored credential again after opening a connection."""
+        exchange = bound.destination.token_exchange
+        binding_lookup = self._sign_in_binding
+        binding = None
+        token: str | None
+        if exchange is not None:
+            if binding_lookup is None or self._bound_service_tokens is None:
+                raise ExternalActionError("the research service token has no sign-in binding")
+            self.require_current_deployment()
+            if self.live_identity(bound) is None:
+                raise ExternalActionError("the research service tool is no longer enabled")
+            try:
+                issued = self._exchange(
+                    exchange.scope, exchange.audience, self._bound_service_tokens
+                )
+            except McpServerError as error:
+                raise _outside_error(error) from None
+            if issued is None:
+                raise _outside_error(McpServerError("gateway-identity"))
+            token, binding = issued
+            if binding is None:
+                raise ExternalActionError("the research service token has no sign-in binding")
+        else:
+            token = self._current_token(bound)
+
+        def check() -> None:
+            if binding is not None and binding_lookup is not None:
+                self.require_current_deployment()
+                if self.live_identity(bound) is None or binding_lookup() is not binding:
+                    raise ExternalActionError("the research service sign-in changed")
+            else:
+                current = self._current_token(bound)
+                if token != current:
+                    raise ExternalActionError("the research service credential changed")
+            if token_authentication(token).status == "expired":
+                raise ExternalActionError("the research service credential changed")
+
+        if binding is not None:
+            check()
+        with self._open_connection(bound.server, bound.destination, token) as client:
+            yield client, check
 
     @contextmanager
     def connect(
@@ -587,21 +683,26 @@ class McpServerManager:
         The address check runs before the connection, and the client resolves the name
         again; the platform's egress controls bound the connection itself.
         """
-        from fastmcp.client.auth.bearer import BearerAuth
-        from fastmcp.client.transports import StreamableHttpTransport
-        from openhands.sdk.mcp import MCPClient
-
         if destination.token_exchange is not None:
             self._refuse_entered(destination, token)
             token = self.token(destination)
             if token is None:
-                raise McpServerError(
-                    "gateway-identity",
-                    "the research service waits until the researcher signs in at the gateway",
-                )
+                raise McpServerError("gateway-identity")
         token = self.token(destination) if token is None else token
         if token_authentication(token).status == "expired":
             raise McpServerError("mcp-credential", "the research service token is expired")
+        with self._open_connection(server, destination, token) as client:
+            yield client
+
+    @staticmethod
+    @contextmanager
+    def _open_connection(
+        server: McpServerSetting, destination: McpDestination, token: str | None
+    ) -> Iterator[MCPClient]:
+        from fastmcp.client.auth.bearer import BearerAuth
+        from fastmcp.client.transports import StreamableHttpTransport
+        from openhands.sdk.mcp import MCPClient
+
         parsed = urlsplit(server.url)
         check_resolved_host(
             parsed.hostname or "",
@@ -637,6 +738,16 @@ class McpServerManager:
             yield client
         finally:
             client.sync_close()
+
+
+def _outside_error(error: McpServerError) -> ExternalActionError:
+    """Refuse an outside operation; identity refusals keep their stable ingress code.
+
+    The researcher resolves those by signing in at the gateway, so every interface shows
+    the code and recovery step that the gateway's own HTTP refusal carries.
+    """
+    code = error.code if error.code.startswith("HW-INGRESS-") else None
+    return ExternalActionError(error.detail, code=code)
 
 
 def _entered(token: str | None) -> str | None:
@@ -694,6 +805,10 @@ class McpOutsideAdapter:
     its project context. A destination with an operation profile also describes each
     submission before review, and a cancellation names an earlier operation of the
     session, which the gateway sends from its own record.
+
+    With planning, the session also offers the gateway's planning tools. Their calls
+    pass the same review and result release, and run in the gateway's planning state,
+    so every interface shows what the agent recorded.
     """
 
     def __init__(
@@ -702,11 +817,19 @@ class McpOutsideAdapter:
         bound: Sequence[McpBoundTool],
         *,
         planning: PlatformPlanning | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._manager = manager
         self._bound = {item.worker_name: item for item in bound}
         self._planning = planning
+        self._planning_tools = (
+            {} if planning is None else {item.name: item for item in planning.client_tools}
+        )
+        self.clock = clock
         self.last_reconciled = 0.0
+        # The last identity refusal per service while describing a submission, when it
+        # happened, and the sign-in it happened under.
+        self._identity_refusals: dict[str, tuple[float, int, ExternalActionError]] = {}
         # The last session event whose platform operation records were linked to planning.
         self.linked_sequence = 0
 
@@ -718,24 +841,45 @@ class McpOutsideAdapter:
     @property
     def client_tools(self) -> tuple[ClientToolSpec, ...]:
         """Return the fixed client tools the session's worker receives."""
-        return tuple(item.client_spec() for item in self._bound.values())
+        return (
+            *(item.client_spec() for item in self._bound.values()),
+            *self._planning_tools.values(),
+        )
 
     @property
     def tool_names(self) -> frozenset[str]:
-        """Client-tool names bound to research services for this session."""
-        return frozenset(self._bound)
+        """Client-tool names bound to research services and planning for this session."""
+        return frozenset(self._bound) | frozenset(self._planning_tools)
 
     @property
     def policy_sha256(self) -> str:
         """Change whenever a bound tool is disabled, changed, disconnected or disallowed."""
-        identities = [self._manager.live_identity(item) for _, item in sorted(self._bound.items())]
+        self._manager.require_current_deployment()
+        identities: list[object] = [
+            self._manager.live_identity(item) for _, item in sorted(self._bound.items())
+        ]
+        if self._planning is not None:
+            identities.append(
+                {
+                    "planning": self._planning.launch.model_dump(mode="json"),
+                    "tools": [
+                        item.model_dump(mode="json") for item in self._planning_tools.values()
+                    ],
+                }
+            )
         return hashlib.sha256(
             json.dumps(identities, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
 
     def service_id(self, tool_name: str) -> str:
         """Return the service a bound client tool calls."""
+        if tool_name in self._planning_tools:
+            return PLANNING_SERVICE_ID
         return self._tool(tool_name).destination.service_id
+
+    def _planner(self, tool_name: str) -> PlatformPlanning | None:
+        """Return the planning state when the tool is a planning tool."""
+        return self._planning if tool_name in self._planning_tools else None
 
     def _tool(self, tool_name: str) -> McpBoundTool:
         bound = self._bound.get(tool_name)
@@ -759,17 +903,50 @@ class McpOutsideAdapter:
         """Bind the worker's exact arguments to the server.
 
         A submission to an operation service also asks the service to describe it, which
-        has no effect at the service, and records the estimate it refers to.
+        has no effect at the service, and records the estimate it refers to. The fields
+        OpenHands adds to every call are left out unless the tool declares them. A planning
+        call is checked against the launch context and contacts nothing; a refused one
+        opens a review of its refusal.
         """
+        planning = self._planner(tool_name)
+        if planning is not None:
+            spec = self._planning_tools[tool_name]
+            summary, request_json = planning.agent_request(
+                tool_name, _tool_arguments(arguments, set(spec.parameters["properties"]))
+            )
+            return ExternalActionRequest(
+                service_id=PLANNING_SERVICE_ID,
+                tool_name=tool_name,
+                destination="heartwood-gateway",
+                summary=summary,
+                request_json=request_json,
+                project_context_id=planning.launch.project_context_id,
+            )
         bound = self._tool(tool_name)
         schema = worker_parameters(bound.tool.parsed)
         properties = set(schema["properties"])
-        if (
-            GATEWAY_FIELDS & set(arguments)
-            or not set(arguments) <= properties
-            or not set(schema["required"]) <= set(arguments)
-        ):
-            raise ExternalActionError("arguments do not match the reviewed tool definition")
+        arguments = _tool_arguments(arguments, properties)
+        reason = (
+            "The call names a field the gateway supplies"
+            if GATEWAY_FIELDS & set(arguments)
+            else "The call has arguments the reviewed tool does not define"
+            if not set(arguments) <= properties
+            else "The call is missing arguments the reviewed tool requires"
+            if not set(schema["required"]) <= set(arguments)
+            else None
+        )
+        if reason is None and bound.destination.cancels(bound.tool.name):
+            try:
+                _target(arguments.get(TARGET_FIELD))
+            except ExternalActionError:
+                reason = "A cancellation must name an operation identifier"
+        if reason is None:
+            try:
+                canonical_request(json.dumps(arguments))
+            except ExternalActionError:
+                reason = "The call is invalid or exceeds the request size limit"
+        if reason is not None:
+            return self._refusal(bound, tool_name, reason)
         parsed = urlsplit(bound.server.url)
         destination = (parsed.hostname or bound.server.server_id) + (
             f":{parsed.port}" if parsed.port is not None else ""
@@ -789,6 +966,7 @@ class McpOutsideAdapter:
             service_id=bound.destination.service_id,
             tool_name=tool_name,
             destination=destination,
+            endpoint_sha256=bound.endpoint_sha256,
             summary=(
                 f"Cancel operation {target} on {bound.server.label}"
                 if target is not None
@@ -798,6 +976,37 @@ class McpOutsideAdapter:
             project_context_id=self._context(),
             target_operation_id=target,
             operation=review,
+        )
+
+    def _refusal(self, bound: McpBoundTool, tool_name: str, reason: str) -> ExternalActionRequest:
+        """Describe a refused call; once released, the agent receives the reason.
+
+        The request names the gateway as its destination, which no worker can choose, so
+        dispatch only reports the refusal and never contacts the service.
+        """
+        return ExternalActionRequest(
+            service_id=bound.destination.service_id,
+            tool_name=tool_name,
+            destination=REFUSAL_DESTINATION,
+            summary=f"Tell the agent its {bound.tool.name} call was refused: {reason}"[:512],
+            request_json=canonical_request(json.dumps({"refusal": reason})),
+            project_context_id=self._context(),
+        )
+
+    def _refused(self, proposal: ExternalActionProposal, reason: str) -> ExternalActionObservation:
+        request = proposal.request
+        return ExternalActionObservation(
+            proposal_sha256=proposal.sha256,
+            operation=PlatformOperationObservation(
+                project_context_id=request.project_context_id or str(proposal.worker.project_id),
+                operation_id=str(proposal.operation_id),
+                service_id=request.service_id,
+                backend_operation_ref="refused",
+                observed_at=datetime.now(UTC),
+                status="failed",
+                platform_record_ref=f"refusal:{proposal.operation_id}",
+                limitations=(reason,),
+            ),
         )
 
     def _proposal(
@@ -810,13 +1019,57 @@ class McpOutsideAdapter:
         )
         if project is None:
             return None
+        service = bound.destination.service_id
+        held = self._identity_refusals.get(service)
+        revision = self._manager.sign_in_revision()
+        # Every read proposes pending calls; within an interval after an identity refusal,
+        # and while the sign-in is unchanged, the refusal is repeated without asking the
+        # identity provider again. A new sign-in ends the wait at once.
+        if (
+            held is not None
+            and held[1] == revision
+            and self.clock() - held[0] < _RECONCILE_INTERVAL_SECONDS
+        ):
+            raise ExternalActionError(held[2].detail, code=held[2].code)
         try:
-            with self._manager.connect(bound.server, bound.destination) as client:
+            with self._manager.connect_bound(bound) as (client, check_connection):
+                self._identity_refusals.pop(service, None)
+                definitions = listed_definitions(
+                    client, timeout=bound.destination.call_timeout_seconds
+                )
+                assert bound.destination.operations is not None
+                helper = definitions.get(bound.destination.operations.proposal_tool)
+                if (
+                    helper is None
+                    or _read_only(helper) is not True
+                    or definition_digest(helper) != bound.server.proposal_tool_sha256
+                    or definitions.get(bound.tool.name) != bound.tool.definition
+                ):
+                    return None
+                check_connection()
                 return request_proposal(
                     client, bound.destination, bound.tool.name, project, arguments
                 )
         except McpServerError:
             return None
+        except ExternalActionError as error:
+            # An identity refusal opens no review, so no review lacks a proposal that the
+            # next sign-in could supply; a later read proposes the call again.
+            if error.code is not None:
+                self._identity_refusals[service] = (
+                    self.clock(),
+                    revision,
+                    ExternalActionError(error.detail, code=error.code),
+                )
+                raise
+            return None
+
+    @contextmanager
+    def _connect(self, bound: McpBoundTool) -> Iterator[MCPClient]:
+        """Connect to a bound tool's server; a connection ends an earlier identity refusal."""
+        with self._manager.connect(bound.server, bound.destination) as client:
+            self._identity_refusals.pop(bound.destination.service_id, None)
+            yield client
 
     def _estimate(self, proposal: PlatformOperationProposal | None) -> ExternalOperationEstimate:
         if self._planning is None:
@@ -843,20 +1096,38 @@ class McpOutsideAdapter:
         A submission whose platform proposal is missing, or whose launch context changed,
         is refused too. Listing tools has no effect on the service; a refusal here keeps
         the review open and records no dispatch, so nothing is left with an unknown outcome.
+        A planning call must name this session's launch context.
         """
+        if self._planner(proposal.request.tool_name) is not None:
+            if not proposal.created_at <= now < proposal.expires_at:
+                raise ExternalActionError("outside proposal is expired")
+            if proposal.request.project_context_id is None:
+                raise ExternalActionError("a planning call names its launch context")
+            self._project(proposal)
+            return
+        if _refusal_reason(proposal.request) is not None:
+            if not proposal.created_at <= now < proposal.expires_at:
+                raise ExternalActionError("outside proposal is expired")
+            self._project(proposal)
+            return
         bound = self._tool(proposal.request.tool_name)
         self._manager.require_current(bound)
         if not proposal.created_at <= now < proposal.expires_at:
             raise ExternalActionError("outside proposal is expired")
         self._project(proposal)
         review = proposal.request.operation
-        if review is not None and review.kind == "submit" and review.proposal is None:
-            raise ExternalActionError("the platform returned no proposal for this operation")
+        if bound.destination.operations is not None and not bound.destination.cancels(
+            bound.tool.name
+        ):
+            if bound.server.proposal_tool_sha256 is None:
+                raise ExternalActionError("the submission requires a verified proposal tool")
+            if review is None or review.kind != "submit" or review.proposal is None:
+                raise ExternalActionError("the platform returned no proposal for this operation")
         try:
-            with self._manager.connect(bound.server, bound.destination) as client:
+            with self._connect(bound) as client:
                 self._verify_definition(client, bound)
         except McpServerError as error:
-            raise ExternalActionError(error.detail) from None
+            raise _outside_error(error) from None
 
     def read_input(self, reference: ExternalInputReference) -> bytes:  # noqa: ARG002
         """Research service calls carry no file inputs."""
@@ -867,46 +1138,145 @@ class McpOutsideAdapter:
         proposal: ExternalActionProposal,
         decision: ExternalActionDecision,  # noqa: ARG002
         inputs: tuple[bytes, ...],  # noqa: ARG002
+        *,
+        before_send: BeforeExternalSend,
     ) -> ExternalActionObservation:
-        """Verify the reviewed definition, then send the call once."""
+        """Verify the reviewed definition, then send the call once.
+
+        A planning call runs once in the gateway's planning state.
+        """
+        planning = self._planner(proposal.request.tool_name)
+        if planning is not None:
+            self._project(proposal)
+            before_send()
+            return ExternalActionObservation(
+                proposal_sha256=proposal.sha256,
+                operation=planning.agent_call(
+                    proposal.request.tool_name,
+                    proposal.request.request_json,
+                    operation_id=str(proposal.operation_id),
+                ),
+            )
+        if (reason := _refusal_reason(proposal.request)) is not None:
+            before_send()
+            return self._refused(proposal, reason)
         bound = self._tool(proposal.request.tool_name)
-        self._manager.require_current(bound)
         arguments = json.loads(proposal.request.request_json)
         target = proposal.request.target_operation_id
-        with self._manager.connect(bound.server, bound.destination) as client:
+        with self._manager.connect_bound(bound) as (client, check_connection):
+            self._identity_refusals.pop(bound.destination.service_id, None)
             self._verify_definition(client, bound)
-            operation = self._call(
-                client,
-                bound,
-                bound.tool.name,
-                {
-                    **arguments,
-                    **({} if target is None else {TARGET_FIELD: str(target)}),
-                    "project_id": self._project(proposal),
-                    "operation_id": str(proposal.operation_id),
-                },
+            arguments.update(
+                project_id=self._project(proposal), operation_id=str(proposal.operation_id)
             )
+            if target is not None:
+                arguments[TARGET_FIELD] = str(target)
+
+            def recheck_definition() -> Callable[[], None]:
+                check_connection()
+                self._verify_definition(client, bound)
+                return check_connection
+
+            before_send(recheck_definition)
+            operation = self._call(client, bound, bound.tool.name, arguments)
         return ExternalActionObservation(proposal_sha256=proposal.sha256, operation=operation)
 
     def observe(self, proposal: ExternalActionProposal) -> ExternalActionObservation:
-        """Ask the service's read-only status tool about the existing operation identifier."""
-        bound = self._tool(proposal.request.tool_name)
-        with self._manager.connect(bound.server, bound.destination) as client:
+        """Ask the service's read-only status tool about the existing operation identifier.
+
+        A planning call whose outcome was not recorded is not repeated; a prediction is
+        looked up in the journal, and the current planning overview is reported.
+        """
+        planning = self._planner(proposal.request.tool_name)
+        if planning is not None:
+            return ExternalActionObservation(
+                proposal_sha256=proposal.sha256,
+                operation=planning.agent_outcome(
+                    proposal.request.tool_name,
+                    proposal.request.request_json,
+                    operation_id=str(proposal.operation_id),
+                ),
+            )
+        if (reason := _refusal_reason(proposal.request)) is not None:
+            return self._refused(proposal, reason)
+        observation, check_source = self._read_operation(proposal, exact=False)
+        check_source()
+        return observation
+
+    def _observation_tool(self, proposal: ExternalActionProposal, *, exact: bool) -> McpBoundTool:
+        request = proposal.request
+        self._manager.require_current_deployment()
+        bound = self._bound.get(request.tool_name)
+        if not exact and (bound is None or self._manager.live_identity(bound) is None):
+            return self._manager.observation_binding(request)
+        bound = self._tool(request.tool_name)
+        if bound.destination.service_id != request.service_id or (
+            request.endpoint_sha256 is not None and bound.endpoint_sha256 != request.endpoint_sha256
+        ):
+            raise ExternalActionError("the retained operation belongs to another endpoint")
+        # A worker name carries only a prefix of the definition digest. The retained policy
+        # binds the complete definition and also proves the endpoint of a legacy proposal.
+        if (
+            exact or request.endpoint_sha256 is None
+        ) and self.policy_sha256 != proposal.service_policy_sha256:
+            raise ExternalActionError(
+                "the retained operation no longer matches its reviewed binding"
+            )
+        return bound
+
+    def _read_operation(
+        self, proposal: ExternalActionProposal, *, exact: bool
+    ) -> tuple[ExternalActionObservation, Callable[[], None]]:
+        bound = self._observation_tool(proposal, exact=exact)
+        project = self._project(proposal)
+        with self._manager.connect_bound(bound) as (client, check_connection):
+            self._identity_refusals.pop(bound.destination.service_id, None)
+            if exact:
+                self._verify_definition(client, bound)
+            check_connection()
+            if (
+                self._observation_tool(proposal, exact=exact) != bound
+                or self._project(proposal) != project
+            ):
+                raise ExternalActionError("the operation status binding changed")
             operation = self._call(
                 client,
                 bound,
                 bound.destination.observation_tool,
-                {
-                    "project_id": self._project(proposal),
-                    "operation_id": str(proposal.operation_id),
-                },
+                {"project_id": project, "operation_id": str(proposal.operation_id)},
             )
-        return ExternalActionObservation(proposal_sha256=proposal.sha256, operation=operation)
+        return (
+            ExternalActionObservation(proposal_sha256=proposal.sha256, operation=operation),
+            check_connection,
+        )
+
+    def _read_result_operation(
+        self, record: ExternalActionRecord
+    ) -> tuple[PlatformOperationObservation, Callable[[], None]]:
+        observed, check_source = self._read_operation(record.proposal, exact=True)
+        ExternalActionRecord(
+            phase="observed",
+            proposal=record.proposal,
+            decision=record.decision,
+            observation=observed,
+        )
+        return observed.operation, check_source
 
     def prepare_result(self, record: ExternalActionRecord) -> str:
-        """Read the operation's current observation for a reviewed release."""
-        observed = self.observe(record.proposal)
-        return canonical_request(observed.operation.model_dump_json())
+        """Read the operation's current observation for a reviewed release.
+
+        A planning call releases what it returned when it ran.
+        """
+        if self._planner(record.proposal.request.tool_name) is not None:
+            if record.observation is None:
+                raise ExternalActionError("the planning call has no result")
+            return canonical_request(record.observation.operation.model_dump_json())
+        if _refusal_reason(record.proposal.request) is not None and record.observation is not None:
+            return canonical_request(record.observation.operation.model_dump_json())
+        # A status-only binding cannot prepare a result for release.
+        operation, check_source = self._read_result_operation(record)
+        check_source()
+        return canonical_request(operation.model_dump_json())
 
     def check_result_policy(
         self,
@@ -915,22 +1285,31 @@ class McpOutsideAdapter:
         model_route_json: str,  # noqa: ARG002
         actor_id: str,  # noqa: ARG002
         now: datetime,  # noqa: ARG002
-    ) -> None:
+    ) -> Callable[[], None] | None:
         """Release only within the destination's size limit while the tool still holds."""
-        bound = self._tool(record.proposal.request.tool_name)
-        if self._manager.live_identity(bound) is None:
-            raise ExternalActionError("the research service tool is no longer enabled")
+        if self._planner(record.proposal.request.tool_name) is not None:
+            if len(content_json.encode()) > AGENT_RESULT_BYTES:
+                raise ExternalActionError("the planning result exceeds its size limit")
+            return None
+        if _refusal_reason(record.proposal.request) is not None:
+            return None
+        bound = self._observation_tool(record.proposal, exact=True)
         if len(content_json.encode()) > bound.destination.max_result_bytes:
             raise ExternalActionError("the research service result exceeds its size limit")
+        reviewed = PlatformOperationObservation.model_validate_json(content_json)
+        current, check_source = self._read_result_operation(record)
+        fields = {"observed_at"}
+        if canonical_request(current.model_dump_json(exclude=fields)) != canonical_request(
+            reviewed.model_dump_json(exclude=fields)
+        ):
+            raise ExternalActionError("the reviewed research service result is no longer available")
+        check_source()
+        return check_source
 
     @staticmethod
     def _verify_definition(client: MCPClient, bound: McpBoundTool) -> None:
-        tools = cast(
-            list[Any],
-            client.call_async_from_sync(client.list_tools, timeout=_DISCOVERY_TIMEOUT_SECONDS),
-        )
-        current = next((tool for tool in tools if tool.name == bound.tool.name), None)
-        if current is None or definition_digest(tool_definition(current)) != bound.tool.sha256:
+        definitions = listed_definitions(client, timeout=_DISCOVERY_TIMEOUT_SECONDS)
+        if definitions.get(bound.tool.name) != bound.tool.definition:
             raise ExternalActionError("the research service tool changed after review")
 
     @staticmethod
@@ -939,6 +1318,34 @@ class McpOutsideAdapter:
     ) -> PlatformOperationObservation:
         content = call_structured(client, bound.destination, name, arguments)
         return PlatformOperationObservation.model_validate_json(json.dumps(content))
+
+
+# Fields OpenHands adds to every client tool's schema and keeps in the call's arguments.
+_SDK_FIELDS = frozenset({"summary", "security_risk"})
+
+
+def _refusal_reason(request: ExternalActionRequest) -> str | None:
+    """Return the reason of a refusal record, or None for a call to a service.
+
+    A request naming the refusal marker must carry exactly the reason, or it is refused.
+    """
+    if request.destination != REFUSAL_DESTINATION:
+        return None
+    content = json.loads(request.request_json)
+    if (
+        not isinstance(content, dict)
+        or set(content) != {"refusal"}
+        or not isinstance(content["refusal"], str)
+    ):
+        raise ExternalActionError("a refusal record carries only its reason")
+    return content["refusal"]
+
+
+def _tool_arguments(arguments: dict[str, JsonValue], declared: set[str]) -> dict[str, JsonValue]:
+    """Return a call's arguments without the SDK's fields, unless the tool declares them."""
+    return {
+        key: value for key, value in arguments.items() if key in declared or key not in _SDK_FIELDS
+    }
 
 
 def _target(value: JsonValue | None) -> UUID:
@@ -955,7 +1362,7 @@ def advance_outside_calls(
     service: SessionService,
     adapter: McpOutsideAdapter,
     *,
-    clock: Callable[[], float] = time.monotonic,
+    clock: Callable[[], float] | None = None,
 ) -> None:
     """Open outside review for new worker calls and result review for finished ones.
 
@@ -965,7 +1372,8 @@ def advance_outside_calls(
     runs at most once per interval. A refusal leaves the session as it was; the next
     read tries again. With planning, the operation records are then linked to it.
     """
-    _advance(service, adapter, clock)
+    # The adapter's clock also times its identity refusal hold.
+    _advance(service, adapter, adapter.clock if clock is None else clock)
     if adapter.planning is not None:
         with suppress(ValueError):
             adapter.linked_sequence = link_operations(
@@ -986,11 +1394,7 @@ def _advance(
             or (record.observation is not None and not record.terminal)
             for record in records.values()
         )
-        released = {
-            release.proposal.operation_id
-            for release in external_result_records(service.replay_events()).values()
-            if release.phase != "expired"
-        }
+        released = _current_result_reviews(service)
         finished = [
             record.proposal.operation_id
             for record in records.values()
@@ -1005,11 +1409,7 @@ def _advance(
         if settling:
             service.reconcile_external_actions()
             _propose_calls(service, adapter)
-            released = {
-                release.proposal.operation_id
-                for release in external_result_records(service.replay_events()).values()
-                if release.phase != "expired"
-            }
+            released = _current_result_reviews(service)
             finished = [
                 record.proposal.operation_id
                 for record in external_action_records(service.replay_events()).values()
@@ -1024,6 +1424,17 @@ def _advance(
     except ValueError:
         # Outside records, a closing session and a replaced worker refuse with ValueError.
         return
+
+
+def _current_result_reviews(service: SessionService) -> set[UUID]:
+    """Return operations whose result review prevents a fresh proposal."""
+    now = external_now(service.clock)
+    return {
+        release.proposal.operation_id
+        for release in external_result_records(service.replay_events()).values()
+        if release.phase != "expired"
+        and not (release.phase == "proposed" and now >= release.proposal.expires_at)
+    }
 
 
 def _propose_calls(service: SessionService, adapter: McpOutsideAdapter) -> None:
@@ -1047,9 +1458,14 @@ def _propose_calls(service: SessionService, adapter: McpOutsideAdapter) -> None:
         ):
             continue
         existing = reviewed.get(event.event_id)
-        if (existing is not None and existing.phase != "proposed") or adapter.service_id(
-            str(event.payload.get("tool_name"))
-        ) in blocked:
+        # A review that expired before the platform could describe the call again has no
+        # replacement yet; an expired authorization is never proposed again.
+        replaceable = (
+            existing is None
+            or existing.phase == "proposed"
+            or (existing.phase == "expired" and existing.decision is None)
+        )
+        if not replaceable or adapter.service_id(str(event.payload.get("tool_name"))) in blocked:
             continue
         # An expired review is closed and replaced; an open one is left alone.
         with suppress(ValueError):

@@ -8,17 +8,265 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
+import runpy
+import signal
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
+import grpc  # type: ignore[import-untyped]  # The pinned grpcio wheel has no typing metadata.
 import pytest
+from openshell import DeletionOutcome, DeletionResult
+from openshell._proto import openshell_pb2
 
 _ROOT = Path(__file__).resolve().parents[3]
+_PROBE_ID = "accepted-probe"
+_PROBE_DIGEST = "2" * 64
+
+
+# Use the real gRPC base so the fake exercises the production exception handler.
+class _ProbeRpcError(grpc.RpcError):  # type: ignore[misc]
+    def __init__(self, status: grpc.StatusCode) -> None:
+        super().__init__(status.name)
+        self._status = status
+
+    def code(self) -> grpc.StatusCode:
+        return self._status
+
+
+@pytest.fixture
+def hosted_probe(tmp_path: Path) -> tuple[Mock, Path]:
+    gateway = tmp_path / "openshell/gateways/session"
+    gateway.mkdir(parents=True)
+    (gateway / "metadata.json").write_text('{"gateway_endpoint":"https://gateway.test"}')
+    (tmp_path / "worker-policy.json").write_text("{}")
+    manifest = tmp_path / "deployment.toml"
+    original = f"""[worker]
+gateway = "session"
+workspace = "research"
+policy_path = "worker-policy.json"
+policy_file_sha256 = "{hashlib.sha256(b"{}").hexdigest()}"
+sandbox_policy_sha256 = "{"0" * 64}"
+image_repository = "worker"
+image_digest = "sha256:{"1" * 64}"
+cpu = "1"
+memory = "1Gi"
+provider = "model"
+"""
+    manifest.write_text(original)
+    client = Mock()
+    client.create.return_value = SimpleNamespace(id=_PROBE_ID)
+    client.get.side_effect = lambda *_args, **_options: SimpleNamespace(
+        id=_PROBE_ID, labels=dict(client.create.call_args.kwargs["labels"])
+    )
+    client.wait_ready.return_value = SimpleNamespace(
+        id=_PROBE_ID,
+        status=SimpleNamespace(
+            configuration_admission=SimpleNamespace(
+                state=openshell_pb2.CONFIGURATION_ADMISSION_STATE_ACCEPTED,
+                policy_hash=_PROBE_DIGEST,
+            )
+        ),
+    )
+    client.delete.return_value = SimpleNamespace(sandbox_id=_PROBE_ID)
+    return client, manifest
+
+
+def _run_hosted_probe(client: Mock, manifest: Path) -> None:
+    script = _ROOT / "images/hosted/policy.py"
+    directory = str(manifest.parent)
+    with (
+        patch("openshell.SandboxClient", return_value=client),
+        patch.object(signal, "signal"),
+        patch.object(sys, "argv", [str(script), directory, directory]),
+    ):
+        runpy.run_path(str(script), run_name="__main__")
+
+
+def test_hosted_policy_probe_cleans_up_after_a_lost_create_reply(
+    hosted_probe: tuple[Mock, Path],
+) -> None:
+    client, manifest = hosted_probe
+    original = manifest.read_bytes()
+    lost = TimeoutError("create reply lost")
+    client.create.side_effect = lost
+    with pytest.raises(TimeoutError) as error:
+        _run_hosted_probe(client, manifest)
+
+    assert error.value is lost
+    create = client.create.call_args.kwargs
+    name = create["name"]
+    marker = create["labels"]["heartwood.attempt"]
+    assert marker != name
+    assert len(bytes.fromhex(marker)) == 16
+    assert create["spec"].template.labels["heartwood.attempt"] == marker
+    assert [call[0] for call in client.method_calls] == ["create", "get", "delete", "wait_deleted"]
+    client.get.assert_called_once_with(name, workspace="research")
+    client.delete.assert_called_once_with(
+        name, workspace="research", allow_missing=True, timeout_seconds=60
+    )
+    client.wait_deleted.assert_called_once_with(
+        name, workspace="research", expected_sandbox_id=_PROBE_ID, timeout_seconds=60
+    )
+    assert manifest.read_bytes() == original
+
+
+@pytest.mark.parametrize("lookup", ["already-exists", "name-only-match"])
+def test_hosted_policy_probe_does_not_delete_without_proof_of_ownership(
+    hosted_probe: tuple[Mock, Path], lookup: str
+) -> None:
+    client, manifest = hosted_probe
+    original = manifest.read_bytes()
+    failure: Exception = TimeoutError("create reply lost")
+    if lookup == "already-exists":
+        failure = _ProbeRpcError(grpc.StatusCode.ALREADY_EXISTS)
+    else:
+        client.get.side_effect = lambda name, **_options: SimpleNamespace(
+            id="unrelated-sandbox",
+            labels={"heartwood.project": "policy-probe", "heartwood.attempt": name},
+        )
+    client.create.side_effect = failure
+
+    with pytest.raises(type(failure)) as error:
+        _run_hosted_probe(client, manifest)
+
+    assert error.value is failure
+    if lookup == "already-exists":
+        client.get.assert_not_called()
+    else:
+        client.get.assert_called_once()
+    client.delete.assert_not_called()
+    client.wait_deleted.assert_not_called()
+    assert manifest.read_bytes() == original
+
+
+def test_hosted_policy_probe_fences_a_name_after_an_uncertain_create_and_absent_lookup(
+    hosted_probe: tuple[Mock, Path],
+) -> None:
+    client, manifest = hosted_probe
+    original = manifest.read_bytes()
+    lost = TimeoutError("create reply lost")
+    client.create.side_effect = lost
+    client.get.side_effect = _ProbeRpcError(grpc.StatusCode.NOT_FOUND)
+    fenced: set[tuple[str, str]] = set()
+
+    def delete(
+        name: str, *, workspace: str, allow_missing: bool, timeout_seconds: float
+    ) -> DeletionResult:
+        assert allow_missing
+        assert timeout_seconds == 60
+        fenced.add((workspace, name))
+        return DeletionResult(DeletionOutcome.ALREADY_ABSENT)
+
+    client.delete.side_effect = delete
+    with pytest.raises(TimeoutError) as error:
+        _run_hosted_probe(client, manifest)
+
+    assert error.value is lost
+    created = client.create.call_args.kwargs
+    assert fenced == {("research", created["name"])}
+    assert [call[0] for call in client.method_calls] == ["create", "get", "delete"]
+    assert manifest.read_bytes() == original
+
+
+def test_hosted_policy_probe_waits_if_deletion_finds_the_uncertain_create(
+    hosted_probe: tuple[Mock, Path],
+) -> None:
+    client, manifest = hosted_probe
+    lost = TimeoutError("create reply lost")
+    client.create.side_effect = lost
+    client.get.side_effect = _ProbeRpcError(grpc.StatusCode.NOT_FOUND)
+    client.delete.return_value = DeletionResult(DeletionOutcome.ACCEPTED, _PROBE_ID)
+    with pytest.raises(TimeoutError) as error:
+        _run_hosted_probe(client, manifest)
+
+    assert error.value is lost
+    name = client.create.call_args.kwargs["name"]
+    client.wait_deleted.assert_called_once_with(
+        name, workspace="research", expected_sandbox_id=_PROBE_ID, timeout_seconds=60
+    )
+
+
+def test_hosted_policy_probe_leaves_a_known_absent_probe_alone(
+    hosted_probe: tuple[Mock, Path],
+) -> None:
+    client, manifest = hosted_probe
+    client.get.side_effect = _ProbeRpcError(grpc.StatusCode.NOT_FOUND)
+
+    _run_hosted_probe(client, manifest)
+
+    client.get.assert_called_once()
+    client.delete.assert_not_called()
+    assert f'sandbox_policy_sha256 = "{_PROBE_DIGEST}"' in manifest.read_text()
+
+
+def test_hosted_policy_probe_does_not_delete_a_replacement_with_the_same_labels(
+    hosted_probe: tuple[Mock, Path],
+) -> None:
+    client, manifest = hosted_probe
+    original = manifest.read_bytes()
+    client.get.side_effect = lambda *_args, **_options: SimpleNamespace(
+        id="replacement", labels=dict(client.create.call_args.kwargs["labels"])
+    )
+
+    with pytest.raises(RuntimeError, match="does not match this policy probe"):
+        _run_hosted_probe(client, manifest)
+
+    client.get.assert_called_once()
+    client.delete.assert_not_called()
+    client.wait_deleted.assert_not_called()
+    assert manifest.read_bytes() == original
+
+
+@pytest.mark.parametrize("failure_at", ["create", "admission", "cleanup"])
+def test_hosted_policy_probe_preserves_the_first_failure(
+    hosted_probe: tuple[Mock, Path], failure_at: str
+) -> None:
+    client, manifest = hosted_probe
+    original = manifest.read_bytes()
+    interrupted = KeyboardInterrupt("synthetic cleanup interruption")
+    primary: BaseException = interrupted
+    if failure_at == "create":
+        primary = TimeoutError("create reply lost")
+        client.create.side_effect = primary
+    elif failure_at == "admission":
+        primary = SystemExit("synthetic admission failure")
+        client.wait_ready.side_effect = primary
+    client.delete.side_effect = interrupted
+
+    with pytest.raises(type(primary)) as error:
+        _run_hosted_probe(client, manifest)
+
+    assert error.value is primary
+    if failure_at != "cleanup":
+        assert error.value.__cause__ is interrupted
+    client.get.assert_called_once()
+    client.delete.assert_called_once()
+    client.wait_deleted.assert_not_called()
+    assert manifest.read_bytes() == original
+
+
+def test_hosted_policy_probe_records_the_digest_after_verified_cleanup(
+    hosted_probe: tuple[Mock, Path],
+) -> None:
+    client, manifest = hosted_probe
+
+    _run_hosted_probe(client, manifest)
+
+    assert [call[0] for call in client.method_calls] == [
+        "create",
+        "wait_ready",
+        "get",
+        "delete",
+        "wait_deleted",
+    ]
+    assert f'sandbox_policy_sha256 = "{_PROBE_DIGEST}"' in manifest.read_text()
 
 
 @pytest.fixture
