@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import io
 import json
@@ -19,12 +20,93 @@ import urllib.request
 import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Never, Self
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "images/worker/candidate/records.json"
 MAX_ARCHIVE = 50 * 1024 * 1024
 MAX_EXTRACTED = 1024 * 1024 * 1024
+# Allow for tar headers and padding above the extracted-content limit.
+MAX_TAR_BYTES = MAX_EXTRACTED + 64 * 1024 * 1024
+MAX_METADATA_BYTES = 1024 * 1024
+
+
+class _BoundedGzipFile(gzip.GzipFile):
+    """Limit the decompressed bytes tarfile can read or skip while parsing."""
+
+    def tell(self) -> int:
+        return super().seek(0, io.SEEK_CUR)
+
+    def read(self, size: int = -1) -> bytes:
+        if not 0 <= size <= MAX_TAR_BYTES - self.tell():
+            raise tarfile.ReadError("Decompressed tar stream exceeds its size limit")
+        return super().read(size)
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence != io.SEEK_SET or not self.tell() <= offset <= MAX_TAR_BYTES:
+            raise tarfile.ReadError("Invalid seek in bounded tar stream")
+        return super().seek(offset, whence)
+
+
+class _SourceTarInfo(tarfile.TarInfo):
+    """Reject unsafe sizes and sparse formats before tarfile decodes them."""
+
+    @staticmethod
+    def _validate_header(buf: bytes) -> None:
+        if len(buf) != tarfile.BLOCKSIZE:
+            return
+        # InvalidHeaderError can end iteration silently after the first member.
+        size = buf[124:136]
+        if size[0] == 0xFF:
+            raise tarfile.ReadError("Negative tar member size")
+        member_type = buf[156:157]
+        if size[0] != 0x80:
+            pattern = rb" *[0-7]*[ \0]*"
+            if member_type in tarfile.REGULAR_TYPES and any(buf):
+                pattern = rb" *[0-7]+[ \0]*"
+            if re.fullmatch(pattern, size) is None:
+                raise tarfile.ReadError("Invalid tar member size")
+        if member_type == tarfile.GNUTYPE_SPARSE:
+            raise tarfile.ReadError("Sparse tar members are unsupported")
+        if (
+            member_type
+            in {
+                tarfile.XHDTYPE,
+                tarfile.XGLTYPE,
+                tarfile.SOLARIS_XHDTYPE,
+                tarfile.GNUTYPE_LONGNAME,
+                tarfile.GNUTYPE_LONGLINK,
+            }
+            and tarfile.nti(size) > MAX_METADATA_BYTES
+        ):
+            raise tarfile.ReadError("Tar metadata exceeds its size limit")
+
+    @classmethod
+    def frombuf(cls, buf: bytes, encoding: str, errors: str) -> Self:
+        """Validate headers on Python versions that parse through this hook."""
+        cls._validate_header(buf)
+        return super().frombuf(buf, encoding, errors)
+
+    @classmethod
+    def _frombuf(cls, buf: bytes, encoding: str, errors: str, *, dircheck: bool = True) -> Self:
+        cls._validate_header(buf)
+        return super()._frombuf(buf, encoding, errors, dircheck=dircheck)
+
+    def _apply_pax_info(self, pax_headers: dict[str, str], encoding: str, errors: str) -> None:
+        size = pax_headers.get("size")
+        if size is not None:
+            if not (size.isascii() and size.isdecimal()):
+                raise tarfile.ReadError("Invalid PAX member size")
+            try:
+                int(size)
+            except ValueError as error:
+                raise tarfile.ReadError("Invalid PAX member size") from error
+        super()._apply_pax_info(pax_headers, encoding, errors)
+
+    def _reject_sparse(self, *_args: object) -> Never:
+        raise tarfile.ReadError("Sparse tar members are unsupported")
+
+    _proc_gnusparse_00 = _proc_gnusparse_01 = _proc_gnusparse_10 = _reject_sparse
 
 
 def digest(path: Path) -> str:
@@ -83,15 +165,22 @@ def source_checkout(source: dict[str, Any], staging: Path, cache: Path) -> tuple
 
     def admit(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo | None:
         nonlocal extracted
+        if member.issparse():
+            raise tarfile.FilterError("Sparse tar members are unsupported")
+        if member.size < 0 or member.islnk():
+            raise tarfile.FilterError(member)
         extracted += member.size
-        if member.islnk() or extracted > MAX_EXTRACTED:
+        if extracted > MAX_EXTRACTED:
             raise tarfile.FilterError(member)
         return tarfile.data_filter(member, destination)
 
     try:
-        with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as bundle:
+        with (
+            _BoundedGzipFile(fileobj=io.BytesIO(content), mode="rb") as stream,
+            tarfile.open(fileobj=stream, mode="r:", tarinfo=_SourceTarInfo) as bundle,
+        ):
             bundle.extractall(staging, filter=admit)
-    except (tarfile.TarError, EOFError, zlib.error) as error:
+    except (tarfile.TarError, gzip.BadGzipFile, EOFError, zlib.error) as error:
         # The data filter also refuses paths and links that leave the staging directory.
         raise ValueError("Records fixture source is unsafe or unreadable") from error
     # The root directory's name follows the repository name, which can change.
