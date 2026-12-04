@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import secrets
 import subprocess
 import sys
 from decimal import Decimal
@@ -23,7 +24,7 @@ import yaml
 
 _TOOLS = Path(__file__).resolve().parents[2] / "tools"
 _CHART = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
-_KEY = "sk-route-test-0123456789"
+_KEY = f"route-test-{secrets.token_hex(12)}"
 
 
 def _load() -> ModuleType:
