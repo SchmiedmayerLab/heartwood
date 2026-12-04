@@ -368,9 +368,10 @@ def output_limit(deployments: Iterable[Mapping[str, object]] | None) -> int:
 
 
 # The fields of a worker's chat request: what the Heartwood worker's OpenHands client
-# sends for its agent and condenser calls, sampling fields that do not change a
-# request's size, and the metadata the proxy adds. Any other field could reach the
-# provider unchecked, such as an extra_body with its own output limit.
+# sends for its agent and condenser calls, a few sampling and tool-choice fields, whose
+# answers the output limit still bounds, and the metadata the proxy adds. Any other
+# field could reach the provider unchecked, such as an extra_body with its own output
+# limit.
 WORKER_REQUEST_FIELDS = frozenset(
     {
         "model",
@@ -395,6 +396,21 @@ WORKER_REQUEST_FIELDS = frozenset(
 
 def _positive_at_most(value: object, limit: int) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= limit
+
+
+def worker_transport_refusal(query: str, headers: Iterable[str]) -> str | None:
+    """Say why a worker request's URL or headers are refused, or return None.
+
+    The proxy reads a model and an API version from the query string, after the body
+    is checked, and LiteLLM headers change how it handles a request. The worker sends
+    neither.
+    """
+    if query:
+        return "A worker request may not have a query string"
+    litellm_headers = sorted(name for name in headers if name.lower().startswith("x-litellm-"))
+    if litellm_headers:
+        return f"A worker request may not set {', '.join(litellm_headers)}"
+    return None
 
 
 def bound_worker_request(

@@ -539,7 +539,7 @@ def _request_rows(proxy: Proxy, token: str) -> int:
     return int(result.stdout.strip())
 
 
-def test_a_worker_request_carries_the_declared_output_limit(proxy: Proxy) -> None:
+def test_a_worker_request_carries_the_declared_output_limit_and_nothing_else(proxy: Proxy) -> None:
     worker = proxy.generate([SYNTHETIC], WORKER_ROUTES, 1.0, worker=True)
     token = _hash(worker)
     marker = uuid4().hex
@@ -569,6 +569,13 @@ def test_a_worker_request_carries_the_declared_output_limit(proxy: Proxy) -> Non
             }
             status, _ = proxy.call(worker, "POST", "/v1/chat/completions", body)
             assert status == 400, extra
+        # The proxy would take the model of a query string over the body's.
+        body = {
+            "model": SYNTHETIC,
+            "messages": [{"role": "user", "content": f"synthetic:settlement:limit:{refused}"}],
+        }
+        status, _ = proxy.call(worker, "POST", "/v1/chat/completions?model=local-model", body)
+        assert status == 400
         assert _request_rows(proxy, token) == 1
         logs = proxy.cluster.kubectl(
             "logs", f"--namespace={PLATFORM}", "deployment/synthetic-model"

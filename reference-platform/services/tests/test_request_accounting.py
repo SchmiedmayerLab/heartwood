@@ -867,3 +867,14 @@ def test_a_caller_that_goes_away_stops_waiting(database: Database) -> None:
         assert rows == []
 
     asyncio.run(scenario())
+
+
+def test_a_worker_request_has_no_query_string_or_proxy_headers() -> None:
+    # The headers that the worker's OpenHands client sends.
+    client = ["authorization", "content-type", "user-agent", "x-stainless-retry-count"]
+    assert accounting.worker_transport_refusal("", client) is None
+    assert "query string" in accounting.worker_transport_refusal("model=other", client)
+    assert "query string" in accounting.worker_transport_refusal("api-version=1", client)
+    refusal = accounting.worker_transport_refusal("", [*client, "X-LiteLLM-Tags"])
+    assert refusal is not None
+    assert "X-LiteLLM-Tags" in refusal

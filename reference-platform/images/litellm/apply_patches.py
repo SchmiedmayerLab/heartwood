@@ -137,7 +137,7 @@ def patch_worker_calls(proxy: Path) -> None:
         """
         from litellm.proxy.heartwood_request_accounting import (
             RequestAccounting, admit, bound_worker_request, fresh_call_id, is_worker,
-            output_limit, token_hash, worst_case_cost,
+            output_limit, token_hash, worker_transport_refusal, worst_case_cost,
         )
         from litellm.proxy.heartwood_proxy_routes import REQUEST_ACCOUNTING, start_deadline
 
@@ -173,7 +173,10 @@ def patch_worker_calls(proxy: Path) -> None:
             client = getattr(self, "_heartwood_client_body", None)
             if not isinstance(client, dict):
                 raise HTTPException(503, "Worker accounting is unavailable")
-            if (refusal := bound_worker_request(client, self.data, limit)) is not None:
+            refusal = worker_transport_refusal(
+                request.url.query, request.headers.keys()
+            ) or bound_worker_request(client, self.data, limit)
+            if refusal is not None:
                 raise HTTPException(400, refusal)
             admission, accounting = await admit(
                 prisma_client.writer_db,
