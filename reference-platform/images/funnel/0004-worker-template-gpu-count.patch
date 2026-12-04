@@ -1,0 +1,103 @@
+diff --git a/internal/compute/kubernetes/resources/job.go b/internal/compute/kubernetes/resources/job.go
+--- a/internal/compute/kubernetes/resources/job.go
++++ b/internal/compute/kubernetes/resources/job.go
+@@ -14,6 +14,7 @@
+ 	"github.com/calypr/funnel/internal/compute/kubernetes/storageplan"
+ 	"github.com/calypr/funnel/internal/events"
+ 	"github.com/calypr/funnel/internal/logger"
++	taskpolicy "github.com/calypr/funnel/internal/task"
+ 	v1 "k8s.io/api/batch/v1"
+ 	corev1 "k8s.io/api/core/v1"
+ 	"k8s.io/apimachinery/pkg/api/errors"
+@@ -79,6 +80,11 @@
+ 		}
+ 	}
+ 
++	gpuCount, err := taskpolicy.GPUCount(res)
++	if err != nil {
++		return nil, fmt.Errorf("%v", err)
++	}
++
+ 	templateData := map[string]interface{}{
+ 		"TaskId":             task.Id,
+ 		"TaskName":           task.Name,
+@@ -86,6 +92,7 @@
+ 		"Namespace":          conf.Kubernetes.Namespace,
+ 		"JobsNamespace":      conf.Kubernetes.JobsNamespace,
+ 		"Cpus":               res.GetCpuCores(),
++		"GPUCount":           int64(gpuCount),
+ 		"RamGb":              res.GetRamGb(),
+ 		"DiskGb":             res.GetDiskGb(),
+ 		"Image":              image,
+diff --git a/internal/compute/kubernetes/resources/worker_gpu_test.go b/internal/compute/kubernetes/resources/worker_gpu_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/compute/kubernetes/resources/worker_gpu_test.go
+@@ -0,0 +1,67 @@
++package resources
++
++import (
++	"context"
++	"testing"
++
++	"k8s.io/client-go/kubernetes/fake"
++
++	"github.com/calypr/funnel/api/config"
++	"github.com/calypr/funnel/api/tes"
++	appconfig "github.com/calypr/funnel/internal/config"
++	"github.com/calypr/funnel/internal/logger"
++)
++
++const workerGPUTemplate = `apiVersion: batch/v1
++kind: Job
++metadata:
++  name: {{.TaskId}}
++  namespace: {{.JobsNamespace}}
++  annotations:
++    gpu-count: "{{.GPUCount}}"
++spec:
++  template:
++    spec:
++      restartPolicy: OnFailure
++      containers:
++      - name: worker
++        image: {{.Image}}
++`
++
++func workerGPUConfig() *config.Config {
++	conf := appconfig.DefaultConfig()
++	conf.Kubernetes.Namespace = namespace
++	conf.Kubernetes.JobsNamespace = jobsNamespace
++	conf.Kubernetes.WorkerTemplate = workerGPUTemplate
++	conf.Kubernetes.WorkerImage = "funnel-worker:v2"
++	return conf
++}
++
++func TestCreateJobExposesTheTaskGPUCountToTheWorkerTemplate(t *testing.T) {
++	for _, tt := range []struct {
++		name       string
++		parameters map[string]string
++		want       string
++	}{
++		{name: "cpu", want: "0"},
++		{name: "gpu", parameters: map[string]string{"gpu_count": "2"}, want: "2"},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			task := &tes.Task{Id: testTaskID, Resources: &tes.Resources{BackendParameters: tt.parameters}}
++			job, err := CreateJob(context.Background(), task, workerGPUConfig(), fake.NewSimpleClientset(), logger.NewLogger("test", logger.DefaultConfig()), nil)
++			if err != nil {
++				t.Fatalf("CreateJob: %v", err)
++			}
++			if got := job.Annotations["gpu-count"]; got != tt.want {
++				t.Fatalf("worker template GPUCount = %q, want %q", got, tt.want)
++			}
++		})
++	}
++}
++
++func TestCreateJobRefusesAnInvalidGPUCount(t *testing.T) {
++	task := &tes.Task{Id: testTaskID, Resources: &tes.Resources{BackendParameters: map[string]string{"gpu_count": "x"}}}
++	if _, err := CreateJob(context.Background(), task, workerGPUConfig(), fake.NewSimpleClientset(), logger.NewLogger("test", logger.DefaultConfig()), nil); err == nil {
++		t.Fatal("CreateJob accepted an invalid GPU count")
++	}
++}

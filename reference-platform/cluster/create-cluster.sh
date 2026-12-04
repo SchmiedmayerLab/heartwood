@@ -9,11 +9,10 @@
 # hash-verified upstream manifests, and a local registry NAME-registry.internal for images that
 # are built for the cluster. Every kubectl call names the cluster's context, and kind
 # writes to the kubeconfig that KUBECONFIG selects.
-# With --gpu-node, the node also stands in for a GPU node: it carries the label
-# heartwood.platform/simulated-gpu=true and advertises one nvidia.com/gpu, but has no
-# GPU. It does not carry the GPU taint, because a task's Funnel worker, which does not
-# tolerate it, and its executor share the task's workspace claim, whose volume is bound
-# to the one node.
+# With --gpu-node, the cluster has a second node NAME-worker that stands in for a GPU
+# node: it carries the label heartwood.platform/simulated-gpu=true and the taint
+# nvidia.com/gpu=present:NoSchedule, and advertises one nvidia.com/gpu, but has no GPU.
+# The control plane node then carries no taint, so every other workload runs there.
 # Usage: create-cluster.sh NAME [--gpu-node]
 
 set -euo pipefail
@@ -54,8 +53,12 @@ fetch() {
 fetch calico.yaml "${calico_url}" "${calico_sha256}"
 fetch agent-sandbox.yaml "${agent_sandbox_url}" "${agent_sandbox_sha256}"
 
-kind create cluster --name "${name}" --image "${node_image}" \
-  --config "${cluster_dir}/kind-config.yaml" --wait 0s
+config="${cluster_dir}/kind-config.yaml"
+if [[ "${gpu_node}" == true ]]; then
+  config="${downloads}/kind-config.yaml"
+  { cat "${cluster_dir}/kind-config.yaml"; echo "  - role: worker"; } > "${config}"
+fi
+kind create cluster --name "${name}" --image "${node_image}" --config "${config}" --wait 0s
 
 # The registry serves only the kind network, where the nodes reach it by name without
 # TLS. push-image.sh pushes to it from a container on that network. Its name on the
@@ -67,7 +70,7 @@ for node in $(kind get nodes --name "${name}"); do
   # On hosts with DMI, the kind node bind-mounts files over its product name and UUID in
   # /sys. The kernel then refuses a new sysfs mount in a user namespace, so pods with
   # hostUsers: false, such as the Funnel workers and executors, cannot create their
-  # sandbox. The cluster has one node, which needs no UUID of its own.
+  # sandbox. No node of the cluster needs a UUID of its own.
   docker exec "${node}" bash -euc '
     while targets="$(findmnt --raw --noheadings --output TARGET | grep "^/sys/devices/virtual/dmi/id/")"; do
       for target in ${targets}; do umount "${target}"; done
@@ -84,8 +87,11 @@ kubectl --context "${context}" --namespace kube-system rollout status daemonset/
 kubectl --context "${context}" --namespace kube-system rollout status deployment/calico-kube-controllers --timeout 300s
 kubectl --context "${context}" wait --for condition=Ready node --all --timeout 180s
 if [[ "${gpu_node}" == true ]]; then
-  node="${name}-control-plane"
+  node="${name}-worker"
+  kubectl --context "${context}" taint node "${name}-control-plane" \
+    node-role.kubernetes.io/control-plane:NoSchedule-
   kubectl --context "${context}" label node "${node}" heartwood.platform/simulated-gpu=true
+  kubectl --context "${context}" taint node "${node}" nvidia.com/gpu=present:NoSchedule
   # Without a device plugin, the node advertises the extended resource through its
   # status, and the kubelet keeps it and derives the allocatable amount.
   kubectl --context "${context}" patch node "${node}" --subresource=status --type=json \
