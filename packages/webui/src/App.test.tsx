@@ -1529,7 +1529,7 @@ describe("App", () => {
     expect(client.workspaceChangeCalls).toBe(1);
     fireEvent.click(
       within(changes).getByRole("button", {
-        name: "analysis.py, Modified",
+        name: /^analysis\.py\s*Modified$/u,
       }),
     );
     expect(
@@ -1722,7 +1722,7 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "Synthetic analysis" });
     const replayCalls = client.replayCalls;
     const activeSession = screen.getByRole("button", {
-      name: /Synthetic analysis, Ready/u,
+      name: /^Synthetic analysis\b.*\bReady$/u,
     });
     expect(activeSession).toHaveAttribute("aria-current", "page");
 
@@ -2469,7 +2469,7 @@ describe("App", () => {
     };
     render(<App client={client} initialSessionId="session-test" />);
 
-    const allow = await screen.findByLabelText("Allow 1 action once");
+    const allow = await screen.findByLabelText("Allow Once (1 action)");
     const argumentsRegion = screen.getByLabelText(
       "Arguments for Terminal Command",
     );
@@ -2525,8 +2525,10 @@ describe("App", () => {
     );
     render(<App client={client} initialSessionId="session-test" />);
 
-    expect(await screen.findByLabelText("Allow 1 action once")).toBeDisabled();
-    expect(screen.getByLabelText("Reject 1 action")).toBeDisabled();
+    expect(
+      await screen.findByLabelText("Allow Once (1 action)"),
+    ).toBeDisabled();
+    expect(screen.getByLabelText("Reject (1 action)")).toBeDisabled();
   });
 
   it("disables approval-mode changes while session work is active", async () => {
@@ -2887,7 +2889,7 @@ describe("App", () => {
 
     await screen.findByRole("heading", { name: "Synthetic analysis" });
     const actionReview = await screen.findByLabelText(
-      "Open action review settings",
+      /open action review settings$/u,
     );
     await waitFor(() =>
       expect(actionReview).toHaveTextContent("Review Every Action"),
@@ -3541,7 +3543,7 @@ describe("App", () => {
 
     expect(
       await screen.findByRole("button", {
-        name: /Synthetic analysis, Recovery required/u,
+        name: /^Synthetic analysis\b.*\bRecovery required$/u,
       }),
     ).toBeInTheDocument();
   });
@@ -3555,7 +3557,7 @@ describe("App", () => {
     };
     render(<App client={client} initialSessionId="session-test" />);
 
-    fireEvent.click(await screen.findByLabelText("Reject 1 action"));
+    fireEvent.click(await screen.findByLabelText("Reject (1 action)"));
     await waitFor(() => expect(client.commands.at(-1)?.kind).toBe("deny"));
     act(() => {
       const current = client.projectionFor("session-test");
@@ -3627,8 +3629,8 @@ describe("App", () => {
     };
     render(<App client={client} initialSessionId="session-test" />);
 
-    const allow = await screen.findByLabelText("Allow 1 action once");
-    const reject = screen.getByLabelText("Reject 1 action");
+    const allow = await screen.findByLabelText("Allow Once (1 action)");
+    const reject = screen.getByLabelText("Reject (1 action)");
     expect(
       screen.getByText("Allow runs it once. Reject skips it."),
     ).toBeVisible();
@@ -3692,7 +3694,7 @@ describe("App", () => {
       ),
     ).toBeVisible();
 
-    fireEvent.click(screen.getByLabelText("Allow 1 action once"));
+    fireEvent.click(screen.getByLabelText("Allow Once (1 action)"));
     await waitFor(() =>
       expect(client.commands.map((command) => command.kind)).toEqual([
         "approve",
@@ -3868,7 +3870,7 @@ describe("App", () => {
     ).toBeVisible();
     expect(screen.getByText("Not Classified")).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Allow 2 actions once" }),
+      screen.getByRole("button", { name: "Allow All Once (2 actions)" }),
     ).toBeVisible();
 
     const argumentDisclosure = within(approval).getAllByText(
@@ -3888,7 +3890,7 @@ describe("App", () => {
     });
     expect(argumentDisclosure).toHaveFocus();
 
-    fireEvent.click(screen.getByLabelText("Open action review settings"));
+    fireEvent.click(screen.getByLabelText(/open action review settings$/u));
     expect(
       await screen.findByRole("radio", { name: /Review Every Action/u }),
     ).toBeChecked();
@@ -4006,7 +4008,7 @@ describe("App", () => {
     );
 
     expect(await screen.findByRole("alert")).toHaveTextContent(reason);
-    fireEvent.click(screen.getByLabelText("Open action review settings"));
+    fireEvent.click(screen.getByLabelText(/open action review settings$/u));
     expect(
       await screen.findByRole("radio", { name: /Review Every Action/u }),
     ).toBeInTheDocument();
@@ -4392,7 +4394,7 @@ describe("App error handling", () => {
     render(<App client={client} initialSessionId="session-test" />);
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Allow 1 action once" }),
+      await screen.findByRole("button", { name: "Allow Once (1 action)" }),
     );
     expect(
       await screen.findByText("records service unavailable"),
@@ -4403,10 +4405,10 @@ describe("App error handling", () => {
       name: "Approval not sent",
     });
     expect(
-      within(review).queryByRole("button", { name: "Allow 1 action once" }),
+      within(review).queryByRole("button", { name: "Allow Once (1 action)" }),
     ).not.toBeInTheDocument();
     expect(
-      within(review).getByRole("button", { name: "Reject 1 action" }),
+      within(review).getByRole("button", { name: "Reject (1 action)" }),
     ).toBeEnabled();
     fireEvent.click(
       within(review).getByRole("button", { name: "Retry request" }),
@@ -4422,7 +4424,7 @@ describe("App error handling", () => {
     render(<App client={client} initialSessionId="session-test" />);
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Allow 1 action once" }),
+      await screen.findByRole("button", { name: "Allow Once (1 action)" }),
     );
     expect(
       await screen.findByText("records service unavailable"),
@@ -4440,7 +4442,7 @@ describe("App error handling", () => {
       screen.queryByRole("button", { name: "Retry request" }),
     ).not.toBeInTheDocument();
     fireEvent.click(
-      within(review).getByRole("button", { name: "Reject 1 action" }),
+      within(review).getByRole("button", { name: "Reject (1 action)" }),
     );
 
     await waitFor(() => expect(client.commands).toHaveLength(2));
@@ -4460,7 +4462,7 @@ describe("App error handling", () => {
       within(review).getByRole("button", { name: "Retry request" }),
     ).toBeDisabled();
     fireEvent.click(
-      within(review).getByRole("button", { name: "Reject 1 action" }),
+      within(review).getByRole("button", { name: "Reject (1 action)" }),
     );
 
     await waitFor(() => expect(client.commands).toHaveLength(1));

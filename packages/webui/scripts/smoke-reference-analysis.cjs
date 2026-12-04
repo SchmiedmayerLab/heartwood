@@ -174,7 +174,7 @@ async function main() {
     );
     await closeSheet(page);
 
-    await page.getByLabel("Open action review settings").click();
+    await page.getByLabel(/open action review settings$/u).click();
     await expect(
       page.getByRole("tab", { name: "Action Review" }),
     ).toHaveAttribute("aria-selected", "true");
@@ -455,7 +455,9 @@ async function runApprovedTask(page, task, taskSpec) {
       await assertFullyVisible(page, approval, "complete action review");
       await assertFullyVisible(
         page,
-        approval.getByRole("button", { name: /^Allow \d+ actions? once$/u }),
+        approval.getByRole("button", {
+          name: /^Allow (All )?Once \(\d+ actions?\)$/u,
+        }),
         "action review decision controls",
       );
       await captureDesktopScreenshots(
@@ -465,7 +467,7 @@ async function runApprovedTask(page, task, taskSpec) {
       );
     }
     await approval
-      .getByRole("button", { name: /^Allow \d+ actions? once$/u })
+      .getByRole("button", { name: /^Allow (All )?Once \(\d+ actions?\)$/u })
       .click();
   }
   await expect(
@@ -586,7 +588,7 @@ async function inspectProjectEvidence(page) {
   await expect(changes).toBeVisible();
   await changes
     .getByRole("button", {
-      name: "cohort-summary.json, Added",
+      name: /^cohort-summary\.json\s*Added$/u,
       exact: true,
     })
     .click();

@@ -190,7 +190,7 @@ const ContextFact = ({
       <dd title={detail}>
         {onActivate ?
           <Button
-            aria-label={`Open ${label.toLowerCase()} settings`}
+            aria-label={`${value}, open ${label.toLowerCase()} settings`}
             className="context-fact-button"
             size="sm"
             variant="ghost"
