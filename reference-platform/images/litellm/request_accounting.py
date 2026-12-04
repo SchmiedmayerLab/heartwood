@@ -386,6 +386,9 @@ WORKER_REQUEST_FIELDS = frozenset(
         "n",
         "stop",
         "reasoning_effort",
+        # The client's conversation id as a provider cache hint: it can only make
+        # cached input cheaper.
+        "prompt_cache_key",
         "temperature",
         "top_p",
         "seed",
@@ -398,16 +401,28 @@ def _positive_at_most(value: object, limit: int) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= limit
 
 
+# The one LiteLLM header the worker's OpenHands client sends: the conversation's id,
+# which the proxy records as the request's session id for logs and spend records. In
+# the pinned proxy it otherwise feeds only features this deployment does not enable
+# (agent session rate limits, session deployment affinity, the auto and complexity
+# routers), so it cannot select a model, key, budget, route, retry, timeout or callback.
+WORKER_HEADERS = frozenset({"x-litellm-session-id"})
+
+
 def worker_transport_refusal(query: str, headers: Iterable[str]) -> str | None:
     """Say why a worker request's URL or headers are refused, or return None.
 
     The proxy reads a model and an API version from the query string, after the body
-    is checked, and LiteLLM headers change how it handles a request. The worker sends
-    neither.
+    is checked, and other LiteLLM headers change how it handles a request. The worker
+    sends no query string and of the LiteLLM headers only ``WORKER_HEADERS``.
     """
     if query:
         return "A worker request may not have a query string"
-    litellm_headers = sorted(name for name in headers if name.lower().startswith("x-litellm-"))
+    litellm_headers = sorted(
+        name
+        for name in headers
+        if name.lower().startswith("x-litellm-") and name.lower() not in WORKER_HEADERS
+    )
     if litellm_headers:
         return f"A worker request may not set {', '.join(litellm_headers)}"
     return None

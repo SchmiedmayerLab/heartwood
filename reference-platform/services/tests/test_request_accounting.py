@@ -733,6 +733,7 @@ def test_a_worker_request_is_bounded_by_the_declared_output() -> None:
         "stream_options": {"include_usage": True},
         "max_completion_tokens": 1024,
         "reasoning_effort": "high",
+        "prompt_cache_key": "conversation",
         "metadata": {},
     }
     forwarded: dict[str, object] = dict(agent)
@@ -870,11 +871,18 @@ def test_a_caller_that_goes_away_stops_waiting(database: Database) -> None:
 
 
 def test_a_worker_request_has_no_query_string_or_proxy_headers() -> None:
-    # The headers that the worker's OpenHands client sends.
-    client = ["authorization", "content-type", "user-agent", "x-stainless-retry-count"]
+    # The headers that the worker's OpenHands client sends in a conversation.
+    client = [
+        "authorization",
+        "content-type",
+        "user-agent",
+        "x-stainless-retry-count",
+        "X-LiteLLM-Session-Id",
+    ]
     assert accounting.worker_transport_refusal("", client) is None
     assert "query string" in accounting.worker_transport_refusal("model=other", client)
     assert "query string" in accounting.worker_transport_refusal("api-version=1", client)
-    refusal = accounting.worker_transport_refusal("", [*client, "X-LiteLLM-Tags"])
-    assert refusal is not None
-    assert "X-LiteLLM-Tags" in refusal
+    for header in ("X-LiteLLM-Tags", "x-litellm-trace-id", "x-litellm-timeout"):
+        refusal = accounting.worker_transport_refusal("", [*client, header])
+        assert refusal is not None
+        assert header in refusal

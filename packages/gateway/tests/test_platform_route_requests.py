@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 from openhands.sdk import LLM, Message, TextContent
+from openhands.sdk.llm.call_context import LLMCallContext, llm_call_context_scope
 from openhands.sdk.tool.builtins import FinishTool
 
 from heartwood.gateway import ModelProfile
@@ -38,17 +39,16 @@ _OVERLAY = (
 )
 
 
-def _accepted_fields() -> frozenset[str]:
-    """Read the proxy's accepted worker request fields without importing the proxy."""
+def _accepted(name: str) -> frozenset[str]:
+    """Read one of the proxy's accepted sets without importing the proxy."""
     for node in ast.parse(_OVERLAY.read_text(encoding="utf-8")).body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "WORKER_REQUEST_FIELDS"
-            for target in node.targets
+            isinstance(target, ast.Name) and target.id == name for target in node.targets
         ):
             call = node.value
             assert isinstance(call, ast.Call)
             return frozenset(ast.literal_eval(call.args[0]))
-    raise AssertionError("The proxy overlay names no worker request fields")
+    raise AssertionError(f"The proxy overlay names no {name}")
 
 
 @pytest.fixture
@@ -109,8 +109,8 @@ def recording_route() -> Iterator[tuple[str, list[dict[str, Any]]]]:
 
 
 @pytest.mark.parametrize("native_tool_calling", [True, False])
-# A reasoning model gets reasoning_effort from the client.
-@pytest.mark.parametrize("model", ["synthetic-coder", "gpt-5"])
+# The client sets reasoning_effort, thinking or a cache key by the model's name.
+@pytest.mark.parametrize("model", ["synthetic-coder", "gpt-5", "o3", "claude-sonnet-5-5"])
 def test_worker_requests_use_only_the_fields_the_platform_route_accepts(
     recording_route: tuple[str, list[dict[str, Any]]], native_tool_calling: bool, model: str
 ) -> None:
@@ -137,16 +137,33 @@ def test_worker_requests_use_only_the_fields_the_platform_route_accepts(
         Message(role="user", content=[TextContent(text="Say hello.")]),
     ]
     tools = list(FinishTool.create())
-    for call in ({"tools": tools}, {}, {"tools": tools, "on_token": lambda _: None}):
+    calls: list[dict[str, Any]] = [
+        {"tools": tools},
+        {},
+        {"tools": tools, "on_token": lambda _: None},
+    ]
+    # A worker conversation scopes its agent and condenser calls in a call context,
+    # which adds the conversation's id; the plain calls cover requests without one.
+    context = LLMCallContext().for_conversation("4b1f2c3d-0000-4000-8000-000000000001")
+    for call in calls:
         llm.completion(messages, **call)
+    with llm_call_context_scope(context):
+        for call in calls:
+            llm.completion(messages, **call)
+    llm.completion(messages, tools=tools, call_context=context)
 
-    accepted = _accepted_fields()
-    assert len(recorded) == 3
+    fields = _accepted("WORKER_REQUEST_FIELDS")
+    headers = _accepted("WORKER_HEADERS")
+    assert len(recorded) == 7
+    assert any("x-litellm-session-id" in map(str.lower, r["headers"]) for r in recorded)
     for request in recorded:
         body = request["body"]
         assert request["path"] == "/v1/chat/completions", "no query string"
-        assert not any(name.lower().startswith("x-litellm-") for name in request["headers"])
-        assert set(body) <= accepted, set(body) - accepted
+        litellm_headers = {
+            name.lower() for name in request["headers"] if name.lower().startswith("x-litellm-")
+        }
+        assert litellm_headers <= headers, litellm_headers - headers
+        assert set(body) <= fields, set(body) - fields
         assert body.get("n", 1) == 1
         assert set(body.get("stream_options", {})) <= {"include_usage"}
         limits = [body[field] for field in ("max_tokens", "max_completion_tokens") if field in body]
