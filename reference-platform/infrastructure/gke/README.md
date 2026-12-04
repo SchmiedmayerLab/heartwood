@@ -14,7 +14,8 @@ This OpenTofu configuration defines the Google Kubernetes Engine (GKE) cluster f
 It holds every cloud-specific setting of that deployment.
 
 This configuration has not been applied to a Google Cloud project.
-Continuous integration checks it offline with `tofu fmt -check` and `tofu validate`, which contact no cloud provider.
+Continuous integration checks it offline with `tofu fmt -check`, `tofu validate` and `tofu test`, which contact no cloud provider.
+The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool and the absence of service account keys.
 
 ## Resources
 

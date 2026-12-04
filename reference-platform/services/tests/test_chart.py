@@ -826,7 +826,7 @@ def test_control_service_configuration_holds_the_budgets() -> None:
     budgets = {project.id: project.budgets for project in settings.projects}
     assert budgets == {
         "demo": {"inference": "5", "compute": "50"},
-        "other": {"inference": "1.5"},
+        "other": {"inference": "1.5", "compute": "20"},
         "small": {"inference": "0.020192"},
     }
     assert settings.inference.session_reservation == "1"

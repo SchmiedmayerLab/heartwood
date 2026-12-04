@@ -31,6 +31,12 @@ spec:
           effect: {{printf "%q" .Effect}}
         {{- end}}
       {{- end}}
+      {{- if and .GPUCount .NodeSelector}}
+      nodeSelector:
+        {{- range $key, $value := .NodeSelector}}
+        {{printf "%q" $key}}: {{printf "%q" $value}}
+        {{- end}}
+      {{- end}}
       restartPolicy: Never
       serviceAccountName: funnel-executor
       automountServiceAccountToken: false

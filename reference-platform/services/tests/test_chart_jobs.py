@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 import yaml
 from heartwood_platform.jobs.__main__ import Settings
-from test_chart import _named, _render
+from test_chart import _CHART, _TEMPLATE, _named, _render
 
 _PROJECTS = ("demo", "other", "small")
 _SERVER_RULES = [
@@ -73,6 +73,7 @@ def _executor_job(
         "RamGb": 1,
         "GPUCount": count,
         "Tolerations": kubernetes.get("Tolerations", []),
+        "NodeSelector": kubernetes.get("NodeSelector", {}),
     }
     values = tmp_path / "task.json"
     values.write_text(json.dumps({"task": task}))
@@ -293,9 +294,9 @@ def test_workers_reach_the_object_store(objects: list[dict[str, Any]]) -> None:
 def test_gpus_are_bounded_by_the_quota_of_each_project(objects: list[dict[str, Any]]) -> None:
     for project in _PROJECTS:
         quota = _named(objects, "ResourceQuota", "jobs", f"hw-jobs-{project}")["spec"]["hard"]
-        # The kind values allow no GPU in a task, so even project other, which holds the
-        # GPU entitlement, has no GPU quota.
-        assert quota["requests.nvidia.com/gpu"] == "0"
+        # One GPU for each of the four active tasks, for project other alone, which holds
+        # the GPU entitlement.
+        assert quota["requests.nvidia.com/gpu"] == ("4" if project == "other" else "0")
         assert quota["count/jobs.batch"] == "40"
         labels = _named(objects, "Namespace", f"hw-jobs-{project}")["metadata"]["labels"]
         assert labels.get("heartwood.platform/gpu") == ("true" if project == "other" else None)
@@ -358,7 +359,7 @@ def test_worker_created_jobs_tolerate_only_the_gpu_taint_and_only_for_gpu_tasks(
 @pytest.mark.parametrize(
     ("project", "count"), [("demo", 0), ("demo", 2), ("other", 0), ("other", 2)]
 )
-def test_executor_template_gpu_toleration(
+def test_executor_template_places_only_gpu_tasks_on_the_gpu_nodes(
     objects: list[dict[str, Any]], tmp_path: Path, project: str, count: int
 ) -> None:
     kubernetes = _worker_config(objects, project)["Kubernetes"]
@@ -372,6 +373,99 @@ def test_executor_template_gpu_toleration(
                 "effect": "NoSchedule",
             }
         ]
+        assert pod["nodeSelector"] == {"heartwood.platform/simulated-gpu": "true"}
     else:
         assert "tolerations" not in pod
-    assert "Tolerations" not in _server_config(objects, project)["Kubernetes"]
+        assert "nodeSelector" not in pod
+    # The server's worker Jobs stay off the GPU nodes.
+    server = _server_config(objects, project)["Kubernetes"]
+    assert "Tolerations" not in server
+    assert "NodeSelector" not in server
+
+
+_GPU_PROJECT = (
+    'projects=[{"id":"synthetic","billingAttributionRef":"synthetic-grant",'
+    '"policyRef":"synthetic-policy","gpu":true}]'
+)
+_GKE_SELECTOR = {
+    "cloud.google.com/gke-accelerator": "nvidia-l4",
+    "cloud.google.com/gke-spot": "true",
+}
+
+
+def _render_gpu_project(*arguments: str) -> list[dict[str, Any]]:
+    """Render a project with the GPU entitlement and further values."""
+    output = subprocess.run(
+        [*_TEMPLATE, "--set-json", _GPU_PROJECT, *arguments],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return [item for item in yaml.safe_load_all(output) if item is not None]
+
+
+def _scheduling_rule(objects: list[dict[str, Any]]) -> str:
+    policy = _named(objects, "ValidatingAdmissionPolicy", "heartwood-funnel-worker-jobs")["spec"]
+    (rule,) = [
+        item["expression"]
+        for item in policy["validations"]
+        if item["message"]
+        == "worker-created Jobs must not choose their node, scheduling, runtime or host name"
+    ]
+    assert isinstance(rule, str)
+    return rule
+
+
+def test_gke_gpu_tasks_select_the_l4_spot_nodes(tmp_path: Path) -> None:
+    objects = _render_gpu_project("--values", str(_CHART / "values-gke.yaml"))
+    kubernetes = _worker_config(objects, "synthetic")["Kubernetes"]
+    assert kubernetes["NodeSelector"] == _GKE_SELECTOR
+    pod = _executor_job(kubernetes, tmp_path, "synthetic", 1)["spec"]["template"]["spec"]
+    assert pod["nodeSelector"] == _GKE_SELECTOR
+    assert pod["tolerations"][0]["key"] == "nvidia.com/gpu"
+    # The admission policy admits exactly this selector, and only for entitled GPU tasks.
+    assert (
+        "|| (variables.gpuEntitled && variables.gpuTask && variables.pod.nodeSelector == "
+        + json.dumps(_GKE_SELECTOR, separators=(",", ":"))
+        + ")"
+    ) in _scheduling_rule(objects)
+
+
+def test_without_a_gpu_node_selector_no_job_selects_nodes(tmp_path: Path) -> None:
+    objects = _render_gpu_project()
+    kubernetes = _worker_config(objects, "synthetic")["Kubernetes"]
+    assert "NodeSelector" not in kubernetes
+    pod = _executor_job(kubernetes, tmp_path, "synthetic", 1)["spec"]["template"]["spec"]
+    assert "nodeSelector" not in pod
+    rule = _scheduling_rule(objects)
+    assert "(!has(variables.pod.nodeSelector) || size(variables.pod.nodeSelector) == 0)" in rule
+    assert "variables.pod.nodeSelector ==" not in rule
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        # A value or a key outside label syntax would change the admission expression.
+        '{"cloud.google.com/gke-accelerator":"nvidia-l4\\" || true || \\""}',
+        '{"a\\" || true || \\"b":"x"}',
+        '{"cloud.google.com/gke-accelerator":"' + "a" * 64 + '"}',
+    ],
+)
+def test_schema_restricts_the_gpu_node_selector_to_labels(selector: str) -> None:
+    result = subprocess.run(
+        [*_TEMPLATE, "--set-json", f"gpu.nodeSelector={selector}"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "does not match pattern" in result.stderr
+
+
+def test_schema_refuses_gpu_tolerations() -> None:
+    result = subprocess.run(
+        [*_TEMPLATE, "--set-json", 'gpu.tolerations=[{"operator":"Exists"}]'],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "tolerations" in result.stderr

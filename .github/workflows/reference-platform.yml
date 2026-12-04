@@ -31,14 +31,16 @@ jobs:
         with:
           tofu_version: 1.13.9
           tofu_wrapper: false
-      # Offline checks only: the backend is skipped and no provider is configured,
-      # so no cloud credential is used or contacted.
+      # Offline checks only: the backend is skipped, and tofu test plans against a mock
+      # provider, so no cloud credential is used or contacted. init downloads the provider
+      # from the OpenTofu registry for its schema.
       - name: Check the GKE infrastructure code
         working-directory: reference-platform/infrastructure/gke
         run: |
           tofu fmt -check -recursive -diff
           tofu init -backend=false -input=false -lockfile=readonly
           tofu validate
+          tofu test
 
   services:
     name: Platform service tests
@@ -47,6 +49,12 @@ jobs:
     env:
       HELM_VERSION: v4.3.2
       HELM_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
+      KUBECONFORM_VERSION: v0.8.0
+      KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+      # The JSON schemas of the Kubernetes API at a fixed commit of
+      # yannh/kubernetes-json-schema; kubeconform reads one schema per resource kind.
+      KUBERNETES_SCHEMAS: >-
+        https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json
     defaults:
       run:
         working-directory: reference-platform/services
@@ -56,14 +64,19 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
-      - name: Install Helm
+      - name: Install Helm and kubeconform
         run: |
           curl --fail --silent --show-error --location --retry 3 --output "${RUNNER_TEMP}/helm.tar.gz" \
             "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
-          printf '%s  %s\n' "${HELM_SHA256}" "${RUNNER_TEMP}/helm.tar.gz" | sha256sum --check
+          curl --fail --silent --show-error --location --retry 3 --output "${RUNNER_TEMP}/kubeconform.tar.gz" \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          printf '%s  %s\n' "${HELM_SHA256}" "${RUNNER_TEMP}/helm.tar.gz" \
+            "${KUBECONFORM_SHA256}" "${RUNNER_TEMP}/kubeconform.tar.gz" | sha256sum --check
           mkdir -p "${RUNNER_TEMP}/bin"
           tar --extract --gzip --file "${RUNNER_TEMP}/helm.tar.gz" --directory "${RUNNER_TEMP}/bin" \
             --strip-components 1 linux-amd64/helm
+          tar --extract --gzip --file "${RUNNER_TEMP}/kubeconform.tar.gz" --directory "${RUNNER_TEMP}/bin" \
+            kubeconform
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
@@ -80,6 +93,29 @@ jobs:
         run: uv run mypy
       - name: Test
         run: uv run pytest
+      # The GKE values with stand-in images and one project with the GPU entitlement,
+      # checked against the API of Kubernetes 1.36, the control plane version of the GKE
+      # configuration. The chart renders only built-in kinds, so no kind is skipped.
+      - name: Validate the GKE chart render against the Kubernetes API
+        working-directory: reference-platform/chart/heartwood-platform
+        run: |
+          digest() { printf 'registry.example.test/%s@sha256:%064d' "$1" 0; }
+          helm template heartwood-platform . --namespace heartwood-platform --values values-gke.yaml \
+            --set "images.platformServices=$(digest services)" --set "images.openshellGateway=$(digest gateway)" \
+            --set "images.hostedGateway=$(digest hosted-gateway)" --set "images.modelRuntime=$(digest runtime)" \
+            --set "images.funnel=$(digest funnel)" --set "images.litellm=$(digest litellm)" \
+            --set "hub.worker.image=$(digest worker)" \
+            --set-json 'hub.modelRoute.binaries=["/opt/heartwood/python/bin/python3.12"]' \
+            --set-json 'sessions.apiServer=[{"cidr":"10.96.0.1/32","port":443}]' \
+            --set-json 'inference.models=[{"name":"synthetic-coder","maxInputTokens":32768,"maxOutputTokens":4096,
+              "litellmParams":{"model":"openai/synthetic-coder","api_base":"https://models.example.test/v1"}}]' \
+            --set-json 'projects=[{"id":"synthetic","billingAttributionRef":"synthetic-grant",
+              "policyRef":"synthetic-policy","members":["6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001"],
+              "budgets":{"inference":"5","compute":"50"},"gpu":true}]' \
+            --set-json 'researchers=[{"subject":"6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001","username":"researcher"}]' \
+            > "${RUNNER_TEMP}/gke.yaml"
+          kubeconform -strict -summary -kubernetes-version 1.36.0 -schema-location "${KUBERNETES_SCHEMAS}" \
+            "${RUNNER_TEMP}/gke.yaml"
       # Pulls the pinned OpenShell chart, verifies its digest and renders it again.
       - name: Compare the committed OpenShell objects with a fresh render
         run: uv run python ../tools/render_openshell.py --check

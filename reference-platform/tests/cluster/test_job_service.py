@@ -245,6 +245,126 @@ def test_the_service_refuses_other_projects_gpus_and_reserved_tags(
     assert unknown["status"] == "failed"
 
 
+# GPU tasks on the node that create-cluster.sh --gpu-node labels as a GPU node. It
+# advertises one nvidia.com/gpu without having a GPU, so an executor container runs there
+# as on any node. The node has no GPU taint, since a task's worker and executor share a
+# workspace volume bound to it; the admission tests below cover the GPU toleration.
+
+_SIMULATED_GPU = "heartwood.platform/simulated-gpu"
+_GPU_TOLERATION = {
+    "key": "nvidia.com/gpu",
+    "operator": "Equal",
+    "value": "present",
+    "effect": "NoSchedule",
+}
+
+
+@pytest.fixture(scope="module")
+def gpu_node(cluster: Cluster) -> str:
+    """The name of the simulated GPU node, with its one allocatable GPU."""
+    result = cluster.kubectl("get", "nodes", f"--selector={_SIMULATED_GPU}=true", "--output=json")
+    assert result.returncode == 0, result.stderr
+    nodes = json.loads(result.stdout)["items"]
+    assert len(nodes) == 1, "the cluster needs the node of create-cluster.sh --gpu-node"
+    (node,) = nodes
+    assert node["status"]["allocatable"]["nvidia.com/gpu"] == "1"
+    name = node["metadata"]["name"]
+    assert isinstance(name, str)
+    return name
+
+
+def _gpu_task(operation: str, command: list[str], gpus: int = 1) -> dict[str, Any]:
+    resources = {
+        "cpu_cores": 1,
+        "ram_gb": 0.25,
+        "disk_gb": 1,
+        "max_runtime_seconds": 300,
+        "gpu_count": gpus,
+    }
+    return _count_task(operation, command=command, resources=resources, inputs=[], outputs=[])
+
+
+def _executor_pod(cluster: Cluster, task: str) -> dict[str, Any]:
+    """The running executor pod of a task."""
+    deadline = time.monotonic() + 300
+    while True:
+        result = cluster.kubectl(
+            "get",
+            "--namespace=hw-jobs-other",
+            "pods",
+            "--output=json",
+            f"--selector=heartwood.platform/role=funnel-executor,heartwood.platform/task={task}",
+        )
+        assert result.returncode == 0, result.stderr
+        pods = json.loads(result.stdout)["items"]
+        if pods and pods[0]["status"].get("phase") == "Running":
+            pod = pods[0]
+            assert isinstance(pod, dict)
+            return pod
+        assert time.monotonic() < deadline, pods
+        time.sleep(3)
+
+
+def test_a_gpu_task_runs_on_the_gpu_node_until_it_is_cancelled(
+    cluster: Cluster, researcher: Researcher, gpu_node: str
+) -> None:
+    operation = str(uuid.uuid4())
+    submitted = researcher.observe("other", "create_task", _gpu_task(operation, ["sleep", "600"]))
+    assert submitted["status"] in {"queued", "running"}, submitted
+    assert researcher.wait("other", operation, {"running"})["status"] == "running"
+    task = submitted["backend_operation_ref"]
+
+    pod = _executor_pod(cluster, task)["spec"]
+    assert pod["nodeName"] == gpu_node
+    assert pod["nodeSelector"] == {_SIMULATED_GPU: "true"}
+    # The API server adds the tolerations of the not-ready and unreachable taints.
+    assert [item for item in pod["tolerations"] if item["key"] == "nvidia.com/gpu"] == [
+        _GPU_TOLERATION
+    ]
+    (container,) = pod["containers"]
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == "1"
+    assert container["resources"]["requests"]["nvidia.com/gpu"] == "1"
+
+    cancellation = str(uuid.uuid4())
+    observed = researcher.observe(
+        "other", "cancel_task", {"operation_id": cancellation, "target_operation_id": operation}
+    )
+    assert observed["status"] == "completed", observed
+    assert researcher.wait("other", operation, {"cancelled", "failed"})["status"] == "cancelled"
+    # Cancellation removes the task's Jobs and their pods, which frees the GPU.
+    for _ in range(60):
+        result = cluster.kubectl(
+            "get",
+            "--namespace=hw-jobs-other",
+            "jobs,pods",
+            "--output=name",
+            f"--selector=heartwood.platform/task={task}",
+        )
+        assert result.returncode == 0, result.stderr
+        if not result.stdout.strip():
+            break
+        time.sleep(3)
+    assert result.stdout.strip() == ""
+
+
+@pytest.mark.usefixtures("gpu_node")
+def test_a_gpu_task_completes(researcher: Researcher) -> None:
+    operation = str(uuid.uuid4())
+    submitted = researcher.observe("other", "create_task", _gpu_task(operation, ["true"]))
+    assert submitted["status"] in {"queued", "running"}, submitted
+    completed = researcher.wait("other", operation, {"completed", "failed", "cancelled"})
+    assert completed["status"] == "completed", completed
+
+
+def test_the_service_refuses_more_gpus_than_the_project_limit(researcher: Researcher) -> None:
+    # test_the_service_refuses_other_projects_gpus_and_reserved_tags shows that project demo,
+    # without the GPU entitlement, is refused any GPU.
+    task = _gpu_task(str(uuid.uuid4()), ["true"], gpus=2)
+    refused = researcher.observe("other", "create_task", task)
+    assert refused["status"] == "denied", refused
+    assert "limit of 1 GPUs" in refused["limitations"][0]
+
+
 def test_requests_without_a_job_service_token_are_refused(researcher: Researcher) -> None:
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     for token in (None, "not-a-token"):
@@ -640,9 +760,15 @@ _GPU_EQUAL = {
 
 
 def _gpu_job(
-    namespace: str, tolerations: list[dict[str, Any]], gpus: str | None = "1"
+    namespace: str,
+    tolerations: list[dict[str, Any]],
+    gpus: str | None = "1",
+    selector: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    job = _executor_job(namespace=namespace, pod={"tolerations": tolerations})
+    pod: dict[str, Any] = {"tolerations": tolerations}
+    if selector is not None:
+        pod["nodeSelector"] = selector
+    job = _executor_job(namespace=namespace, pod=pod)
     (container,) = job["spec"]["template"]["spec"]["containers"]
     if gpus is not None:
         container["resources"]["limits"]["nvidia.com/gpu"] = gpus
@@ -692,6 +818,47 @@ def test_a_project_without_the_gpu_entitlement_does_not_tolerate_the_gpu_taint(
 ) -> None:
     job = _gpu_job("hw-jobs-demo", [_GPU_EXISTS])
     assert "only GPU tasks" in _as_worker(cluster, worker_token[0], job)
+
+
+# gpu.nodeSelector of the kind values.
+_GPU_SELECTOR = {_SIMULATED_GPU: "true"}
+
+
+def test_a_gpu_task_of_an_entitled_project_selects_the_gpu_nodes(
+    cluster: Cluster, gpu_worker_token: tuple[str, str]
+) -> None:
+    job = _gpu_job("hw-jobs-other", [_GPU_TOLERATION], selector=_GPU_SELECTOR)
+    assert _as_worker(cluster, gpu_worker_token[0], job) == ""
+
+
+@pytest.mark.parametrize(
+    ("gpus", "selector"),
+    [
+        # A task without GPUs, also with a GPU count of zero.
+        (None, _GPU_SELECTOR),
+        ("0", _GPU_SELECTOR),
+        # Any other selector.
+        ("1", {**_GPU_SELECTOR, "kubernetes.io/hostname": "x"}),
+        ("1", {_SIMULATED_GPU: "false"}),
+        ("1", {"kubernetes.io/hostname": "x"}),
+    ],
+)
+def test_an_entitled_project_selects_no_other_nodes(
+    cluster: Cluster,
+    gpu_worker_token: tuple[str, str],
+    gpus: str | None,
+    selector: dict[str, str],
+) -> None:
+    tolerations = [_GPU_TOLERATION] if gpus == "1" else []
+    job = _gpu_job("hw-jobs-other", tolerations, gpus, selector)
+    assert "scheduling" in _as_worker(cluster, gpu_worker_token[0], job)
+
+
+def test_a_project_without_the_gpu_entitlement_does_not_select_the_gpu_nodes(
+    cluster: Cluster, worker_token: tuple[str, str]
+) -> None:
+    job = _gpu_job("hw-jobs-demo", [], selector=_GPU_SELECTOR)
+    assert "scheduling" in _as_worker(cluster, worker_token[0], job)
 
 
 def test_a_worker_may_not_choose_the_selector_of_its_job(

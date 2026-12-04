@@ -132,7 +132,8 @@ jobs:
 
   # Each stage runs on its own kind cluster with the same images and chart, so the
   # stages run in parallel. A cluster test module that is not named here runs in the
-  # platform stage. The end-to-end story runs a session worker and a batch task at once,
+  # platform stage, whose node also stands in for a GPU node for the job service
+  # tests. The end-to-end story runs a session worker and a batch task at once,
   # whose CPU requests exceed a four-CPU node, so it runs on the larger runner. Its
   # servers wait idle between its tests, so the stage does not cull them.
   cluster:
@@ -151,6 +152,7 @@ jobs:
         include:
           - stage: platform
             runner: ubuntu-24.04
+            cluster: --gpu-node
             tests: >-
               ../tests/cluster
               --ignore=../tests/cluster/test_hub_spawning.py
@@ -227,7 +229,9 @@ jobs:
           docker load --input "${RUNNER_TEMP}/cluster-images/images.tar"
           rm -rf "${RUNNER_TEMP}/cluster-images"
       - name: Create the kind cluster with Calico and Agent Sandbox
-        run: bash reference-platform/cluster/create-cluster.sh heartwood
+        env:
+          CLUSTER_OPTION: ${{ matrix.cluster }}
+        run: bash reference-platform/cluster/create-cluster.sh heartwood ${CLUSTER_OPTION:+"${CLUSTER_OPTION}"}
       - name: Require network policy enforcement
         run: >-
           bash reference-platform/cluster/network-policy-controls.sh heartwood

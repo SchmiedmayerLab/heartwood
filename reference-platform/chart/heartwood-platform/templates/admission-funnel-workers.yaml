@@ -13,9 +13,10 @@ executor template renders. The worker's identity is the ServiceAccount funnel-wo
 its jobs namespace, and its token is bound to its pod, whose name is the task's worker Job
 name, the task identifier, with a suffix. A Job of another task, or one that mounts any
 claim other than the task's workspace claim, is refused. Pod Security restricted covers
-host namespaces, capabilities and privilege escalation. The only scheduling choice is the
-toleration of the GPU nodes' taint nvidia.com/gpu=present:NoSchedule, for a Job whose
-container requests GPUs in the namespace of a project with the GPU entitlement.
+host namespaces, capabilities and privilege escalation. The only scheduling choices are the
+toleration of the GPU nodes' taint nvidia.com/gpu=present:NoSchedule and the node selector
+gpu.nodeSelector, for a Job whose container requests GPUs in the namespace of a project with
+the GPU entitlement.
 */ -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -119,10 +120,15 @@ spec:
     - expression: "variables.pod.containers.all(c, !has(c.envFrom) && (!has(c.env) || c.env.all(e, !has(e.valueFrom))))"
       message: worker-created Jobs must not reference Secrets or ConfigMaps in their environment
     # The API server sets the default scheduler before admission; an empty node selector
-    # chooses nothing.
+    # chooses nothing. A GPU task of a project with the GPU entitlement may select the GPU
+    # nodes by exactly gpu.nodeSelector, whose keys and values the schema restricts to
+    # label syntax.
     - expression: >-
         !has(variables.pod.nodeName)
-        && (!has(variables.pod.nodeSelector) || size(variables.pod.nodeSelector) == 0)
+        && (!has(variables.pod.nodeSelector) || size(variables.pod.nodeSelector) == 0
+        {{- with .Values.gpu.nodeSelector }}
+        || (variables.gpuEntitled && variables.gpuTask && variables.pod.nodeSelector == {{ toJson . }})
+        {{- end }})
         && !has(variables.pod.affinity)
         && !has(variables.pod.priorityClassName) && !has(variables.pod.runtimeClassName)
         && !has(variables.pod.schedulingGates) && !has(variables.pod.topologySpreadConstraints)

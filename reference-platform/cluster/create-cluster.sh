@@ -9,11 +9,24 @@
 # hash-verified upstream manifests, and a local registry NAME-registry.internal for images that
 # are built for the cluster. Every kubectl call names the cluster's context, and kind
 # writes to the kubeconfig that KUBECONFIG selects.
-# Usage: create-cluster.sh NAME
+# With --gpu-node, the node also stands in for a GPU node: it carries the label
+# heartwood.platform/simulated-gpu=true and advertises one nvidia.com/gpu, but has no
+# GPU. It does not carry the GPU taint, because a task's Funnel worker, which does not
+# tolerate it, and its executor share the task's workspace claim, whose volume is bound
+# to the one node.
+# Usage: create-cluster.sh NAME [--gpu-node]
 
 set -euo pipefail
 
 name="${1:?cluster name is required}"
+case "${2:-}" in
+  "") gpu_node=false ;;
+  --gpu-node) gpu_node=true ;;
+  *)
+    echo "Usage: create-cluster.sh NAME [--gpu-node]" >&2
+    exit 2
+    ;;
+esac
 cluster_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 context="kind-${name}"
 
@@ -70,6 +83,25 @@ kubectl --context "${context}" apply --filename "${downloads}/calico.yaml"
 kubectl --context "${context}" --namespace kube-system rollout status daemonset/calico-node --timeout 300s
 kubectl --context "${context}" --namespace kube-system rollout status deployment/calico-kube-controllers --timeout 300s
 kubectl --context "${context}" wait --for condition=Ready node --all --timeout 180s
+if [[ "${gpu_node}" == true ]]; then
+  node="${name}-control-plane"
+  kubectl --context "${context}" label node "${node}" heartwood.platform/simulated-gpu=true
+  # Without a device plugin, the node advertises the extended resource through its
+  # status, and the kubelet keeps it and derives the allocatable amount.
+  kubectl --context "${context}" patch node "${node}" --subresource=status --type=json \
+    --patch '[{"op": "add", "path": "/status/capacity/nvidia.com~1gpu", "value": "1"}]'
+  allocatable=""
+  for _ in $(seq 30); do
+    allocatable="$(kubectl --context "${context}" get node "${node}" \
+      --output 'jsonpath={.status.allocatable.nvidia\.com/gpu}')"
+    [[ "${allocatable}" == 1 ]] && break
+    sleep 2
+  done
+  if [[ "${allocatable}" != 1 ]]; then
+    echo "The node does not advertise an allocatable GPU" >&2
+    exit 1
+  fi
+fi
 
 # Resolve the synthetic project zone at the same public Service as the Hub.
 # Keep kind's existing DNS plugins and change only this new cluster's Corefile.
