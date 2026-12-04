@@ -531,8 +531,9 @@ def test_a_release_requires_evidence_for_every_supported_route(
         release.release_drills("0.5.1", _COMMIT, synthetic, [capable], [recorded, other])
     with pytest.raises(ValueError, match="missing capable-model drill evidence"):
         release.release_drills("0.5.1", _COMMIT, synthetic, (), [recorded])
-    with pytest.raises(ValueError, match="must declare"):
-        release.release_drills("0.5.1", _COMMIT, synthetic, (), [])
+    assert release.release_drills("0.5.1", _COMMIT, synthetic, (), [])["capable_model"] == []
+    with pytest.raises(ValueError, match="does not support"):
+        release.release_drills("0.5.1", _COMMIT, synthetic, [capable], [])
     with pytest.raises(ValueError, match="does not support"):
         release.release_drills("0.5.1", _COMMIT, synthetic, [capable], [other])
     with pytest.raises(ValueError, match="another release"):
@@ -1071,8 +1072,9 @@ def test_supported_routes_are_checked_in_route_names(release: ModuleType, tmp_pa
     routes = tmp_path / "routes.toml"
     routes.write_text('routes = ["openai/approved-model@approved-provider.example"]\n')
     assert release.supported_routes(routes) == ("openai/approved-model@approved-provider.example",)
+    routes.write_text("routes = []\n")
+    assert release.supported_routes(routes) == ()
     for invalid in (
-        "routes = []",
         'routes = "openai/approved-model@approved-provider.example"',
         "routes = ["
         '"openai/approved-model@approved-provider.example", '
@@ -1085,6 +1087,23 @@ def test_supported_routes_are_checked_in_route_names(release: ModuleType, tmp_pa
         routes.write_text(invalid + "\n")
         with pytest.raises(ValueError, match="MODEL@HOST"):
             release.supported_routes(routes)
+
+
+def test_supported_hosts_are_known_reference_hosts(release: ModuleType, tmp_path: Path) -> None:
+    hosts = tmp_path / "routes.toml"
+    for valid, expected in (("hosts = []", ()), ('hosts = ["gke"]', ("gke",))):
+        hosts.write_text(valid + "\n")
+        assert release.supported_hosts(hosts) == expected
+    for invalid in (
+        'hosts = "gke"',
+        'hosts = ["gke", "gke"]',
+        'hosts = ["eks"]',
+        "hosts = [1]",
+        "",
+    ):
+        hosts.write_text(invalid + "\n")
+        with pytest.raises(ValueError, match="unique hosts"):
+            release.supported_hosts(hosts)
 
 
 def _digest(path: Path) -> str:
@@ -1651,7 +1670,12 @@ def _host_suite(evidence: ModuleType, directory: Path, host: dict[str, Any]) -> 
     evidence.write_checksums(directory, evidence.KUBERNETES_RETAINED)
 
 
-def _release_workspace(evidence: ModuleType, tmp_path: Path) -> tuple[Path, dict[str, str]]:
+_MANIFEST = 'hosts = ["gke"]\nroutes = ["openai/approved-model@approved-provider.example"]\n'
+
+
+def _release_workspace(
+    evidence: ModuleType, tmp_path: Path, manifest: str = _MANIFEST
+) -> tuple[Path, dict[str, str]]:
     """Prepare a checkout and environment in which release steps run against stand-ins."""
     directory = tmp_path / "artifact"
     directory.mkdir()
@@ -1667,9 +1691,7 @@ def _release_workspace(evidence: ModuleType, tmp_path: Path) -> tuple[Path, dict
     deploy.mkdir()
     for script in ("qualification_evidence.py", "release_drills.py"):
         (deploy / script).symlink_to(_ROOT / "deploy" / script)
-    (deploy / "release-model-routes.toml").write_text(
-        'hosts = ["gke"]\nroutes = ["openai/approved-model@approved-provider.example"]\n'
-    )
+    (deploy / "release-model-routes.toml").write_text(manifest)
     chart = workspace / "reference-platform/chart/heartwood-platform/files/openshell-session.json"
     chart.parent.mkdir(parents=True)
     driver = "[openshell.drivers.kubernetes]\n" + "\n".join(
@@ -1876,6 +1898,88 @@ def test_release_states_drill_results_of_its_verified_evidence_per_model_route(
             "rejected_actions": 2,
         }
     ]
+
+
+_NO_RECORDS = {"DRILL_ARTIFACT": "", "DRILL_SHA256": ""}
+
+
+def test_release_without_declared_hosts_or_routes_needs_no_producer_artifact(
+    evidence: ModuleType, tmp_path: Path
+) -> None:
+    workspace, environment = _release_workspace(evidence, tmp_path, "hosts = []\nroutes = []\n")
+    completed = _run_release_steps(workspace, environment | _NO_RECORDS, _RELEASE_STEPS)
+
+    assert completed.returncode == 0, completed.stderr
+    statement = json.loads((workspace / "dist" / _DRILL_ASSET).read_text())
+    assert statement["schema_version"] == "heartwood.release-drills.v4"
+    assert statement["synthetic"]["cases"]
+    assert (statement["hosts"], statement["capable_model"], statement["producer"]) == ([], [], None)
+    assert "actions/artifacts" not in (tmp_path / "calls").read_text()
+
+
+@pytest.mark.parametrize(
+    ("manifest", "overrides", "reason"),
+    [
+        (_MANIFEST, _NO_RECORDS, "missing capable-model drill evidence"),
+        ('hosts = ["gke"]\nroutes = []\n', _NO_RECORDS, "artifact identity"),
+        ('hosts = []\nroutes = ["openai/model@route.example"]\n', _NO_RECORDS, "missing"),
+        (_MANIFEST, {"DRILL_SHA256": ""}, ""),
+        (_MANIFEST, {"DRILL_ARTIFACT": ""}, ""),
+        ("hosts = []\nroutes = []\n", {}, "does not support"),
+        ('hosts = ["eks"]\nroutes = []\n', _NO_RECORDS, "unique hosts"),
+    ],
+)
+def test_release_requires_the_producer_artifact_for_every_declared_host_or_route(
+    evidence: ModuleType,
+    tmp_path: Path,
+    manifest: str,
+    overrides: dict[str, str],
+    reason: str,
+) -> None:
+    workspace, environment = _release_workspace(evidence, tmp_path, manifest)
+    completed = _run_release_steps(workspace, environment | overrides, _RELEASE_STEPS)
+
+    assert completed.returncode != 0
+    assert reason in completed.stderr
+    assert not (workspace / "dist" / _DRILL_ASSET).exists()
+
+
+@pytest.mark.parametrize(
+    ("manifest", "record", "reason"),
+    [
+        (_MANIFEST, "gke.json", "missing GKE qualification"),
+        (_MANIFEST, "gke-native", "gke-native"),
+        (_MANIFEST, "managed", "missing capable-model drill evidence"),
+        ("hosts = []\nroutes = []\n", "managed", "declares no host or route"),
+    ],
+)
+def test_release_refuses_an_artifact_that_differs_from_the_manifest(
+    evidence: ModuleType, tmp_path: Path, manifest: str, record: str, reason: str
+) -> None:
+    workspace, environment = _release_workspace(evidence, tmp_path, manifest)
+    records = tmp_path / "records"
+    target = records / record
+    shutil.rmtree(target) if target.is_dir() else target.unlink()
+    archive = Path(shutil.make_archive(str(tmp_path / "managed-drills"), "zip", records))
+    digest = _digest(archive)
+    environment |= {"ARTIFACT_DIGEST": digest, "DRILL_SHA256": digest}
+    completed = _run_release_steps(workspace, environment, _RELEASE_STEPS)
+
+    assert completed.returncode != 0
+    assert reason in completed.stderr
+    assert not (workspace / "dist" / _DRILL_ASSET).exists()
+
+
+def test_release_refuses_host_records_the_manifest_does_not_declare(
+    evidence: ModuleType, tmp_path: Path
+) -> None:
+    manifest = 'hosts = []\nroutes = ["openai/approved-model@approved-provider.example"]\n'
+    workspace, environment = _release_workspace(evidence, tmp_path, manifest)
+    completed = _run_release_steps(workspace, environment, _RELEASE_STEPS)
+
+    assert completed.returncode != 0
+    assert "records a host the release does not declare" in completed.stderr
+    assert not (workspace / "dist" / _DRILL_ASSET).exists()
 
 
 @pytest.mark.parametrize(
