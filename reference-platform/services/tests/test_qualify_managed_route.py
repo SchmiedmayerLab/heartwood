@@ -230,15 +230,22 @@ def test_the_record_names_the_first_failed_step() -> None:
 
 
 def test_the_record_names_the_deployed_images() -> None:
-    values = {
+    values: dict[str, Any] = {
         "images": {"litellm": "registry.test/litellm@sha256:" + "1" * 64, "funnel": "f"},
         "hub": {"worker": {"image": "registry.test/worker@sha256:" + "2" * 64}},
     }
     assert qualifier.deployed_images(values) == {
+        "hub.modelRoute.binaries": "[]",
         "hub.worker.image": "registry.test/worker@sha256:" + "2" * 64,
         "images.funnel": "f",
         "images.litellm": "registry.test/litellm@sha256:" + "1" * 64,
+        "sessions.stagingImages": "[]",
     }
+    values["sessions"] = {"stagingImages": ["registry.test/worker@sha256:" + "2" * 64]}
+    values["hub"]["modelRoute"] = {"binaries": ["/opt/heartwood/bin/python"]}
+    images = qualifier.deployed_images(values)
+    assert json.loads(images["sessions.stagingImages"]) == values["sessions"]["stagingImages"]
+    assert json.loads(images["hub.modelRoute.binaries"]) == ["/opt/heartwood/bin/python"]
 
 
 def test_the_settled_spending_is_checked_against_the_priced_usage() -> None:
@@ -300,4 +307,11 @@ def test_a_cluster_with_other_images_or_another_commit_is_refused(
     upgraded = {"images": {"litellm": "registry.test/litellm@sha256:" + "2" * 64}}
     cluster = _cluster_with_record(monkeypatch, {"commit": commit, "images": images}, upgraded)
     with pytest.raises(SystemExit, match="installed images differ"):
+        qualifier.check_provenance(cluster, commit)
+    staged = {**values, "sessions": {"stagingImages": ["registry.test/other@sha256:" + "3" * 64]}}
+    cluster = _cluster_with_record(monkeypatch, {"commit": commit, "images": images}, staged)
+    with pytest.raises(SystemExit, match="installed images differ"):
+        qualifier.check_provenance(cluster, commit)
+    cluster = _cluster_with_record(monkeypatch, {}, values)
+    with pytest.raises(SystemExit, match="no build record"):
         qualifier.check_provenance(cluster, commit)

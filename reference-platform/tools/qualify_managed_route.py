@@ -321,9 +321,18 @@ def store_key(context: str, key: str) -> None:
 
 
 def deployed_images(values: dict[str, Any]) -> dict[str, str]:
-    """Return the image references of the installation's user-supplied values."""
+    """Return the image references of the installation's user-supplied values.
+
+    The lists of staging images and of the worker programs that may send the route's key
+    are written as JSON.
+    """
+    hub = values.get("hub", {})
     images = {f"images.{name}": str(value) for name, value in values.get("images", {}).items()}
-    images["hub.worker.image"] = str(values.get("hub", {}).get("worker", {}).get("image", ""))
+    images["hub.worker.image"] = str(hub.get("worker", {}).get("image", ""))
+    images["hub.modelRoute.binaries"] = json.dumps(hub.get("modelRoute", {}).get("binaries", []))
+    images["sessions.stagingImages"] = json.dumps(
+        values.get("sessions", {}).get("stagingImages", [])
+    )
     return dict(sorted(images.items()))
 
 
@@ -341,7 +350,11 @@ def check_provenance(cluster: Cluster, commit: str) -> None:
     built = cluster.kubectl(
         "get", f"--namespace={PLATFORM}", f"configmap/{BUILD_RECORD}", "--output=json"
     )
-    data = json.loads(built.stdout)["data"] if not built.returncode else {}
+    data = (json.loads(built.stdout).get("data") or {}) if not built.returncode else {}
+    if not data:
+        raise SystemExit(
+            f"The cluster has no build record {BUILD_RECORD}; run `platform` on a new cluster."
+        )
     if data.get("commit") != commit:
         raise SystemExit(
             f"The cluster's images were not built from {commit}; run `platform` on a new cluster."
