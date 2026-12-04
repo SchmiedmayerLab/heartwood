@@ -367,14 +367,13 @@
       "properties": {
         "nodeSelector": {
           "type": "object",
+          "propertyNames": {
+            "maxLength": 317,
+            "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$"
+          },
           "additionalProperties": {
-            "type": "string"
-          }
-        },
-        "tolerations": {
-          "type": "array",
-          "items": {
-            "type": "object"
+            "type": "string",
+            "pattern": "^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$"
           }
         }
       }

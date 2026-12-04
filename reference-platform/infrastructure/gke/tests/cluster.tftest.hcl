@@ -1,0 +1,104 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+# Plan-only checks of the cluster configuration. The mock provider answers in place of
+# Google Cloud, so the test needs no credential and contacts no cloud provider.
+
+mock_provider "google" {
+  # The provider validates IAM members, so the mock gives the node service account the
+  # form of a real one.
+  mock_resource "google_service_account" {
+    defaults = {
+      email  = "heartwood-reference-nodes@synthetic-project.iam.gserviceaccount.com"
+      member = "serviceAccount:heartwood-reference-nodes@synthetic-project.iam.gserviceaccount.com"
+    }
+  }
+}
+
+variables {
+  project_id = "synthetic-project"
+}
+
+run "cluster" {
+  command = plan
+
+  assert {
+    condition     = google_container_cluster.platform.datapath_provider == "ADVANCED_DATAPATH"
+    error_message = "The cluster must use Dataplane V2, which enforces NetworkPolicy."
+  }
+
+  assert {
+    condition     = google_container_cluster.platform.workload_identity_config[0].workload_pool == "synthetic-project.svc.id.goog"
+    error_message = "The cluster must use the Workload Identity pool of its project."
+  }
+
+  assert {
+    condition = alltrue([
+      for pool in [google_container_node_pool.system, google_container_node_pool.gpu] :
+      pool.node_config[0].workload_metadata_config[0].mode == "GKE_METADATA"
+    ])
+    error_message = "The system and GPU node pools must expose the GKE metadata server to pods."
+  }
+
+  assert {
+    condition     = google_project_iam_member.nodes.role == "roles/container.defaultNodeServiceAccount"
+    error_message = "The node service account must hold GKE's node role."
+  }
+
+  assert {
+    condition = (
+      google_project_iam_member.nodes.project == "synthetic-project"
+      && google_project_iam_member.nodes.member == google_service_account.nodes.member
+    )
+    error_message = "The node role must be granted to the node service account in the cluster's project."
+  }
+
+  assert {
+    condition = alltrue([
+      for pool in [google_container_node_pool.system, google_container_node_pool.gpu] :
+      pool.node_config[0].service_account == google_service_account.nodes.email
+    ])
+    error_message = "The system and GPU node pools must run as the dedicated node service account."
+  }
+
+  assert {
+    condition     = google_container_node_pool.gpu.node_config[0].spot && google_container_node_pool.gpu.autoscaling[0].min_node_count == 0
+    error_message = "The GPU pool must use spot nodes and scale from zero."
+  }
+
+  assert {
+    condition = (
+      google_container_node_pool.gpu.node_config[0].guest_accelerator[0].type == "nvidia-l4"
+      && google_container_node_pool.gpu.node_config[0].guest_accelerator[0].count == 1
+    )
+    error_message = "Each GPU node must carry one NVIDIA L4 GPU."
+  }
+
+  assert {
+    condition = [
+      for taint in google_container_node_pool.gpu.node_config[0].taint :
+      { key = taint.key, value = taint.value, effect = taint.effect }
+      ] == [
+      { key = "nvidia.com/gpu", value = "present", effect = "NO_SCHEDULE" }
+    ]
+    error_message = "The GPU pool must taint its nodes with exactly nvidia.com/gpu=present:NoSchedule."
+  }
+
+  assert {
+    condition     = length(google_container_node_pool.system.node_config[0].taint) == 0
+    error_message = "The system pool must not taint its nodes."
+  }
+
+  # The configuration is one module without child modules, so its files are the whole
+  # configuration.
+  assert {
+    condition = alltrue([
+      for file in setunion(fileset(path.module, "**/*.tf"), fileset(path.module, "**/*.tf.json")) :
+      length(regexall("google_service_account_key", file("${path.module}/${file}"))) == 0
+    ])
+    error_message = "The configuration must not create or read service account keys."
+  }
+}

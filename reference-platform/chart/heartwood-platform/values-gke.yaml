@@ -17,13 +17,9 @@ sessions:
     parameters:
       type: pd-balanced
 
-# Placement of GPU pods on the spot NVIDIA L4 node pool, whose nodes carry the taint
+# GPU tasks run on the spot NVIDIA L4 node pool, whose nodes carry the taint
 # nvidia.com/gpu=present:NoSchedule.
 gpu:
   nodeSelector:
     cloud.google.com/gke-accelerator: nvidia-l4
     cloud.google.com/gke-spot: "true"
-  tolerations:
-    - key: nvidia.com/gpu
-      operator: Exists
-      effect: NoSchedule
