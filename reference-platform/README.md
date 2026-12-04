@@ -963,7 +963,7 @@ The Keychain keeps the key out of the shell's environment and history, so it is 
 A key from the Keychain or the environment reaches only the standard input of the server-side `kubectl apply` that writes it to the Secret `managed-route-provider`, which LiteLLM reads.
 The run deletes that Secret at its end unless `--keep-provider-secret` is given; LiteLLM keeps the key until it restarts, and the next run writes the Secret again.
 
-`managed-route-qualification.json` in `--output` records the commit and the deployed image references, the route, the model's context window, the reservation, the settled spending and the reported usage at the given prices, the session's model usage, the counts of events, approvals, tool executions and audit records, the digests of the output file, the replayed events and the audit export, and the result of each step.
+`managed-route-qualification.json` in `--output` records the commit and the deployed image references, the route, the model's context window, the reservation, the settled spending with its part estimated at the worst case, the reported usage at the given prices, the session's model usage, the counts of events, approvals, tool executions and audit records, the digests of the output file, the replayed events and the audit export, and the result of each step.
 It holds no prompt, model output or credential.
 `--task synthetic-route` runs the procedure against the synthetic model of `values-kind.yaml`, whose fixed command writes the file that this task expects.
 

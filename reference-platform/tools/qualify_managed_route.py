@@ -434,11 +434,12 @@ class Steps:
         return all(result == "passed" for result in self.results.values())
 
 
-def _reservation(cluster: Cluster, session: str) -> tuple[str, str, str | None]:
+def _reservation(cluster: Cluster, session: str) -> tuple[str, str, str | None, str | None]:
+    """Return the state, amount, incurred and estimated amounts of a session's reservation."""
     query = (
         "import sqlite3,sys,json;"
         "c=sqlite3.connect('file:/var/lib/heartwood-control/control.sqlite3?mode=ro',uri=True);"
-        'print(json.dumps(c.execute("SELECT state, amount, incurred FROM reservation '
+        'print(json.dumps(c.execute("SELECT state, amount, incurred, estimated FROM reservation '
         'WHERE holder=?",(sys.argv[1],)).fetchall()))'
     )
     result = cluster.kubectl(
@@ -454,8 +455,13 @@ def _reservation(cluster: Cluster, session: str) -> tuple[str, str, str | None]:
     )
     if result.returncode:
         raise RuntimeError("Could not read the session's inference reservation")
-    ((state, amount, incurred),) = json.loads(result.stdout)
-    return str(state), str(amount), None if incurred is None else str(incurred)
+    ((state, amount, incurred, estimated),) = json.loads(result.stdout)
+    return (
+        str(state),
+        str(amount),
+        None if incurred is None else str(incurred),
+        None if estimated is None else str(estimated),
+    )
 
 
 def _settled(server: Server) -> list[dict[str, Any]] | None:
@@ -639,12 +645,12 @@ def _usage(projection: dict[str, Any]) -> dict[str, int]:
     }
 
 
-def _settle(cluster: Cluster, session: str, timeout: float = 300) -> tuple[str, str]:
+def _settle(cluster: Cluster, session: str, timeout: float = 300) -> tuple[str, str, str]:
     deadline = time.monotonic() + timeout
     while True:
-        state, amount, incurred = _reservation(cluster, session)
+        state, amount, incurred, estimated = _reservation(cluster, session)
         if state == "settled" and incurred is not None:
-            return amount, incurred
+            return amount, incurred, estimated or "0"
         if time.monotonic() > deadline:
             raise TimeoutError("The session's reservation was not settled")
         time.sleep(5)
@@ -772,8 +778,10 @@ def run(arguments: argparse.Namespace) -> None:
                 with steps.step("server_removed"):
                     server.remove()
                 with steps.step("spending_settled"):
-                    amount, incurred = _settle(cluster, session)
+                    amount, incurred, estimated = _settle(cluster, session)
                     record["budget"]["incurred"] = incurred
+                    # The part charged at the worst case for requests without provider usage.
+                    record["budget"]["estimated"] = estimated
                     if not Decimal(incurred) <= Decimal(amount) <= budget.run:
                         raise RuntimeError("The settled spending exceeds the run limit")
                     # The platform's charge must cover what the session reports.
@@ -817,7 +825,7 @@ def _session(
             raise RuntimeError("The route does not offer the model with tool calls")
         record["route"]["context_window"] = model["context_window"]
     with steps.step("budget_reserved"):
-        state, amount, _ = _reservation(cluster, server.session)
+        state, amount, _, _ = _reservation(cluster, server.session)
         if state != "held" or not Decimal(0) < Decimal(amount) <= budget.run:
             raise RuntimeError("The session holds no reservation within the run limit")
         record["budget"]["reserved"] = amount

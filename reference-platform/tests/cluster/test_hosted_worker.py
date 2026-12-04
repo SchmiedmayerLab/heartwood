@@ -845,15 +845,17 @@ def test_a_paused_hosted_turn_reports_usage_and_settles_its_abandoned_model_call
             2_000,
         )
     # Deleting the server settles only after the abandoned request finished accounting,
-    # and the settled spending includes it: five requests of 0.00125 each.
+    # and the settled spending includes it: five requests of 0.00125 each, all with the
+    # provider's usage, so nothing is estimated.
     deadline = time.monotonic() + 300
     rows = _reservation_rows(cluster, session)
     while "settled" not in rows and time.monotonic() < deadline:
         time.sleep(5)
         rows = _reservation_rows(cluster, session)
-    ((state, _, incurred),) = ast.literal_eval(rows)
+    ((state, _, incurred, estimated),) = ast.literal_eval(rows)
     assert state == "settled"
     assert float(incurred) == pytest.approx(0.00125 * 5)
+    assert Decimal(estimated) == 0
 
 
 def test_an_interrupted_hosted_answer_cannot_request_or_execute_a_tool(
