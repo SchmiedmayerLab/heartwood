@@ -1,6 +1,6 @@
 {
   "purpose": "maintained-dependencies",
-  "manifest_sha256": "dc08eaabcb9292ffbc72f9e349c0739f0dad4753e6b371b4efcdd73457675d80",
+  "manifest_sha256": "53461bb468a599297d7f754244fdc301c9026b11cdf6d68900e971a432170304",
   "python": "3.12.15",
   "uv": "0.13.7",
   "wheels": {
