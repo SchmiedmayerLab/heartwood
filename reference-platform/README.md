@@ -608,8 +608,10 @@ The models of a deployment and their data handling are the operator's choice; th
 At its first launch a session gets one virtual key for its workers.
 The key lists the route's models and only the routes `/v1/chat/completions` and `/v1/models`, so it cannot read other keys, the models' addresses or their health.
 Its budget is the session's reservation minus the largest cost of one request to any model of the route, because LiteLLM checks a key's spending before each request and the last admitted request can end above the budget.
-LiteLLM admits a worker request only while the key's recorded spending, its charges not yet recorded and the largest cost that its open requests can still be charged stay below that budget, so the requests of a session end within its reservation.
-This holds while each request's reported usage stays within its model's `maxInputTokens` and `maxOutputTokens`. LiteLLM gives a worker request without an output limit the model's `maxOutputTokens` and refuses one that asks for more with HTTP 400; the input limit rests on the provider's context window.
+The key allows one request at a time.
+LiteLLM also admits a worker request only while the key's recorded spending, its charges not yet recorded and the largest cost that its open requests can still be charged stay below that budget, so the requests of a session end within its reservation.
+This holds while each request's reported usage stays within its model's `maxInputTokens` and `maxOutputTokens`.
+LiteLLM gives a worker request without an output limit the model's `maxOutputTokens`, and refuses with HTTP 400 one that asks for more or for more than one choice; the input limit rests on the provider's context window.
 A session whose project has no more than that cost available is refused.
 The control service creates the provider `hub.modelRoute.provider` in the workspace `research` of the session's OpenShell gateway with the key, through the pinned OpenShell command-line tool in the platform services image, and records the key’s SHA-256 hash with the provider ID and resource version. On relaunch it verifies the recorded binding and the profile workspace before repairing a changed route profile.
 The provider's profile allows the key only in `POST` requests to LiteLLM's chat completions endpoint from `hub.modelRoute.binaries` of the worker image; a worker that attaches the provider sees a placeholder in `hub.modelRoute.placeholderEnv`.
@@ -628,10 +630,11 @@ Completing accounting for a worker chat response requires provider-reported inpu
 A request that ends without this evidence, such as a stream that ends without usage, a lost response or a client that disconnects, is charged the largest cost of one request to its model, from the model's `maxInputTokens` and `maxOutputTokens` and their prices, less what its partial charges already recorded.
 LiteLLM records this estimated charge when the request's response ends and nothing can still report its outcome, or 30 seconds after the response ends when a scheduled report has not arrived.
 The charge closes the request, so a report that arrives later is refused and the request is charged once.
-Requests of one key run concurrently while the budget allows it. Near the budget, one request of the key waits up to 35 seconds for an earlier request's open outcome.
+Near the budget, one request of the key waits up to 35 seconds for an earlier request's open outcome.
 A request beyond the budget is refused with HTTP 422 and the error type `budget_exceeded`; another waiting request, or one whose earlier request is still open after the wait, is refused with HTTP 429 and `Retry-After: 5`.
 A database that stalls for more than 30 seconds after a response can turn a completed request into a worst-case charge, since the scheduled report then arrives after the estimate.
-At its start LiteLLM charges every request that a stopped proxy left open the same way. This relies on the single LiteLLM replica that the chart runs and replaces only after it stopped; two overlapping proxies would charge each other's running requests their worst case, which over-charges and never charges twice.
+At its start LiteLLM charges every request that a stopped proxy left open the same way.
+This relies on the single LiteLLM replica that the chart runs and replaces only after it stopped; two overlapping proxies would charge each other's running requests their worst case, which over-charges and never charges twice.
 `inference.requestTimeoutSeconds`, 600 by default, bounds each worker request from its admission to the last byte of its response; LiteLLM ends a request that reaches it, and also uses the value as the timeout of its model calls.
 The control service waits up to `inference.settleWaitSeconds` for the outcomes. If one is still unresolved, the session remains closed to new launches, the reservation stays held, and a repeated deletion settles it once the outcome is recorded.
 The recorded amount can exceed the key's budget by up to one request.

@@ -370,9 +370,12 @@ def output_limit(deployments: Iterable[Mapping[str, object]] | None) -> int:
 def bound_output(data: dict[str, object], limit: int) -> bool:
     """Keep a worker request's output within its model's declared maximum.
 
-    A request that names no bound gets the maximum. One that asks for more is refused
-    with False, so no answer can exceed the declared worst case.
+    A request that names no bound gets the maximum. One that asks for more, or for more
+    than one choice, is refused with False, so no answer can exceed the declared worst
+    case.
     """
+    if data.get("n") not in (None, 1) or isinstance(data.get("n"), bool):
+        return False
     fields = ("max_tokens", "max_completion_tokens")
     values = [data.get(field) for field in fields if data.get(field) is not None]
     if not values:
@@ -476,6 +479,9 @@ async def admit(
     wake: Event | None = None
     try:
         while True:
+            if wake is not None:
+                # A seal during the next attempt then wakes the wait after it.
+                wake.clear()
             try:
                 with CancelScope(shield=True):
                     admission = await _try_admit(database, token, request_id, model, worst_case)
@@ -490,7 +496,7 @@ async def admit(
                 return "busy", accounting
             if wake is None:
                 wake = _WAITING[token] = Event()
-            wake.clear()
+                continue
             # Requests sealed by another process or the sweep wake no one, so poll too.
             with suppress(TimeoutError):
                 await wait_for(wake.wait(), min(remaining, 1.0))

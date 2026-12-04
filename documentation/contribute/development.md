@@ -103,7 +103,8 @@ python3 reference-platform/tools/check_cloud_boundary.py
 ```
 
 Run focused tests while iterating, then run the complete affected suites before review.
-The platform service tests of the LiteLLM overlay's request accounting run their SQL on PostgreSQL. They run when `HEARTWOOD_TEST_POSTGRESQL_URL` names a server where they may recreate their tables, such as a local `postgres:18.4` container, are skipped otherwise, and fail in CI without it.
+The platform service tests of the LiteLLM overlay's request accounting run their SQL on PostgreSQL.
+They run when `HEARTWOOD_TEST_POSTGRESQL_URL` names a server where they may recreate their tables, such as a local `postgres:18.4` container, are skipped otherwise, and fail in CI without it.
 Container, capable-model, and native worker checks need more resources and run through their workflows; see [Testing and Evidence](../architecture/testing.md).
 
 The curated Skill source must be initialized at the exact Git revision recorded by the superproject.

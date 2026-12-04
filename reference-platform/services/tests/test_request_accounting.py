@@ -727,12 +727,16 @@ def test_a_worker_request_is_bounded_by_the_declared_output() -> None:
     assert accounting.bound_output(unbounded, 1024)
     assert unbounded == {"max_tokens": 1024}
     assert accounting.bound_output({"max_completion_tokens": 1024}, 1024)
-    for refused in (
+    assert accounting.bound_output({"n": 1, "max_tokens": 10}, 1024)
+    refusals: list[dict[str, object]] = [
         {"max_tokens": 1025},
         {"max_tokens": 0},
         {"max_tokens": True},
         {"max_tokens": 1.5},
-    ):
+        {"n": 4, "max_tokens": 1024},
+        {"n": True},
+    ]
+    for refused in refusals:
         assert not accounting.bound_output(dict(refused), 1024)
 
 
