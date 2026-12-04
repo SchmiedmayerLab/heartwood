@@ -389,7 +389,6 @@ const SkillsContent = ({
         </span>
         <label className="checkbox-control">
           <Checkbox
-            aria-label="Approve this installation"
             checked={skillApproved}
             onCheckedChange={(checked) => onSetSkillApproved(checked === true)}
           />
@@ -1454,7 +1453,6 @@ const ModelTransferSetup = ({
               : null}
               <label className="checkbox-control">
                 <Checkbox
-                  aria-label="Approve the model bundle import"
                   checked={approved}
                   onCheckedChange={(checked) => setApproved(checked === true)}
                 />

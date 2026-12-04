@@ -279,7 +279,7 @@ test("keeps session navigation usable on a narrow notebook viewport", async ({
   await expect(page.getByRole("dialog")).toBeVisible();
   await expect(
     page.getByRole("button", {
-      name: /^Synthetic cohort analysis\b.*\bAction review needed$/u,
+      name: /^Synthetic cohort analysis .+, Action review needed$/u,
     }),
   ).toBeVisible();
   await expect(
@@ -332,7 +332,7 @@ test("keeps session navigation usable on a narrow notebook viewport", async ({
   const changes = page.getByRole("region", { name: "Project changes" });
   await expect(changes).toBeVisible();
   const changeEntry = changes.getByRole("button", {
-    name: /^analysis\.py\s*Modified$/u,
+    name: "analysis.py Modified",
   });
   await changeEntry.focus();
   await changeEntry.press("Enter");

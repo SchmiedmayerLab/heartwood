@@ -1529,7 +1529,7 @@ describe("App", () => {
     expect(client.workspaceChangeCalls).toBe(1);
     fireEvent.click(
       within(changes).getByRole("button", {
-        name: /^analysis\.py\s*Modified$/u,
+        name: "analysis.py Modified",
       }),
     );
     expect(
@@ -1722,7 +1722,7 @@ describe("App", () => {
     await screen.findByRole("heading", { name: "Synthetic analysis" });
     const replayCalls = client.replayCalls;
     const activeSession = screen.getByRole("button", {
-      name: /^Synthetic analysis\b.*\bReady$/u,
+      name: /^Synthetic analysis .+, Ready$/u,
     });
     expect(activeSession).toHaveAttribute("aria-current", "page");
 
@@ -3145,7 +3145,7 @@ describe("App", () => {
     ).toBeVisible();
     fireEvent.click(
       within(transferPanel).getByRole("checkbox", {
-        name: "Approve the model bundle import",
+        name: "I reviewed the model license and transfer source",
       }),
     );
     fireEvent.click(
@@ -3543,7 +3543,7 @@ describe("App", () => {
 
     expect(
       await screen.findByRole("button", {
-        name: /^Synthetic analysis\b.*\bRecovery required$/u,
+        name: /^Synthetic analysis .+, Recovery required$/u,
       }),
     ).toBeInTheDocument();
   });
@@ -3912,7 +3912,7 @@ describe("App", () => {
       screen.getByText("Data access: No row-level PHI access declared"),
     ).toBeVisible();
     expect(screen.getByText("Dataset types: omop-cdm")).toBeVisible();
-    fireEvent.click(screen.getByLabelText("Approve this installation"));
+    fireEvent.click(screen.getByLabelText("Approve this exact Skill revision"));
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
 
     await waitFor(() =>
@@ -3952,7 +3952,7 @@ describe("App", () => {
     );
     fireEvent.click(await screen.findByLabelText("Review cohort-review"));
     expect(await screen.findByText("Review installation")).toBeInTheDocument();
-    fireEvent.click(screen.getByLabelText("Approve this installation"));
+    fireEvent.click(screen.getByLabelText("Approve this exact Skill revision"));
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
 
     await waitFor(() => expect(client.installedSkill).toBe("cohort-review"));

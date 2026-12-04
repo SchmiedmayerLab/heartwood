@@ -95,9 +95,9 @@ export const SessionRailContent = ({
               <span className="session-list-copy">
                 <strong>{session.title}</strong>{" "}
                 <small>{sessionMeta(session)}</small>
-              </span>{" "}
+              </span>
               <span className="visually-hidden">
-                {sessionStatusLabel(session.status)}
+                , {sessionStatusLabel(session.status)}
               </span>
             </button>
           ))

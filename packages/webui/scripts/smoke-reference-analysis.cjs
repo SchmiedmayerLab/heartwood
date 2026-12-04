@@ -588,7 +588,7 @@ async function inspectProjectEvidence(page) {
   await expect(changes).toBeVisible();
   await changes
     .getByRole("button", {
-      name: /^cohort-summary\.json\s*Added$/u,
+      name: "cohort-summary.json Added",
       exact: true,
     })
     .click();
