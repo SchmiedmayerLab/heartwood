@@ -236,7 +236,7 @@ Each project has an `inference` and a `compute` budget; reservations and spendin
 A session reserves the configured inference amount at its first launch, or what is available when less is left, its key's budget stays below the reservation by one request's largest cost, and deletion settles the spending that LiteLLM recorded.
 LiteLLM charges a request that ends without provider-reported usage that largest cost, less its partial charges, and refuses any later report for it.
 Every admitted request therefore reaches a recorded outcome, and admission counts unrecorded and open charges against the key's budget.
-The spending stays within the reservation while each request's reported usage stays within its model's declared token limits; LiteLLM enforces the output limit, and the provider's context window bounds the input.
+The spending stays within the reservation while each request's reported usage stays within its model's declared token limits; LiteLLM enforces the output limit and refuses other request fields, and the provider's context window bounds the input.
 The budgets state the estimated part of the spent amount.
 Heartwood reads budgets with `get_budgets` and links them to its approval records, as [Planning Against Platform Budgets](../operate/platform-contract.md#planning-against-platform-budgets) describes; it keeps no ledger and enforces no budget.
 

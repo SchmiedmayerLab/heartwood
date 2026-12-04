@@ -367,24 +367,66 @@ def output_limit(deployments: Iterable[Mapping[str, object]] | None) -> int:
     return min(limits)
 
 
-def bound_output(data: dict[str, object], limit: int) -> bool:
-    """Keep a worker request's output within its model's declared maximum.
+# The fields of a worker's chat request: what the Heartwood worker's OpenHands client
+# sends for its agent and condenser calls, sampling fields that do not change a
+# request's size, and the metadata the proxy adds. Any other field could reach the
+# provider unchecked, such as an extra_body with its own output limit.
+WORKER_REQUEST_FIELDS = frozenset(
+    {
+        "model",
+        "messages",
+        "stream",
+        "stream_options",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "max_tokens",
+        "max_completion_tokens",
+        "n",
+        "stop",
+        "reasoning_effort",
+        "temperature",
+        "top_p",
+        "seed",
+        "metadata",
+    }
+)
 
-    A request that names no bound gets the maximum. One that asks for more, or for more
-    than one choice, is refused with False, so no answer can exceed the declared worst
-    case.
+
+def _positive_at_most(value: object, limit: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= limit
+
+
+def bound_worker_request(
+    client: Mapping[str, object], data: dict[str, object], limit: int
+) -> str | None:
+    """Keep a worker request within its model's declared output, or say why not.
+
+    ``client`` is the body as the worker sent it and ``data`` the request that the proxy
+    forwards. Only ``WORKER_REQUEST_FIELDS`` are accepted, one choice, and an output
+    limit up to the declared maximum. A request without an output limit gets the
+    maximum, so no answer can exceed the declared worst case.
     """
-    if data.get("n") not in (None, 1) or isinstance(data.get("n"), bool):
-        return False
-    fields = ("max_tokens", "max_completion_tokens")
-    values = [data.get(field) for field in fields if data.get(field) is not None]
-    if not values:
+    unknown = sorted(set(client) - WORKER_REQUEST_FIELDS)
+    if unknown:
+        return f"A worker request may not set {', '.join(unknown)}"
+    if client.get("n") is not None and not _positive_at_most(client.get("n"), 1):
+        return "A worker request may ask for one choice"
+    options = client.get("stream_options")
+    if options is not None and (
+        not isinstance(options, Mapping) or set(options) - {"include_usage"}
+    ):
+        return "A worker request may set only include_usage in stream_options"
+    limits = [
+        client.get(field)
+        for field in ("max_tokens", "max_completion_tokens")
+        if client.get(field) is not None
+    ]
+    if not all(_positive_at_most(value, limit) for value in limits):
+        return f"A worker request may ask for at most {limit} output tokens"
+    if not limits:
         data["max_tokens"] = limit
-        return True
-    return all(
-        isinstance(value, int) and not isinstance(value, bool) and 0 < value <= limit
-        for value in values
-    )
+    return None
 
 
 def request_timeout() -> float:

@@ -518,3 +518,61 @@ def test_a_deletion_settles_and_revokes_the_keys(proxy: Proxy, launched: dict[st
     # Deleting a key that is gone succeeds, so a repeated settlement completes.
     status, answer = proxy.call(proxy.master, "POST", "/key/delete", {"keys": [_hash(discovery)]})
     assert status in {200, 404}, answer
+
+
+def _request_rows(proxy: Proxy, token: str) -> int:
+    """Count the proxy's admission records of a key, read from its database."""
+    result = proxy.cluster.kubectl(
+        "exec",
+        f"--namespace={PLATFORM}",
+        "statefulset/postgresql",
+        "--",
+        "psql",
+        "--username=postgres",
+        "--dbname=litellm",
+        "--tuples-only",
+        "--no-align",
+        "--command",
+        f"SELECT count(*) FROM heartwood_inference.request WHERE token = '{token}'",
+    )
+    assert result.returncode == 0, "Could not read the proxy's admission records"
+    return int(result.stdout.strip())
+
+
+def test_a_worker_request_carries_the_declared_output_limit(proxy: Proxy) -> None:
+    worker = proxy.generate([SYNTHETIC], WORKER_ROUTES, 1.0, worker=True)
+    token = _hash(worker)
+    marker = uuid4().hex
+    content = f"synthetic:settlement:limit:{marker}"
+    try:
+        # Without a limit the proxy sends the model's maxOutputTokens from values-kind.yaml.
+        status, _ = proxy.call(
+            worker,
+            "POST",
+            "/v1/chat/completions",
+            {"model": SYNTHETIC, "messages": [{"role": "user", "content": content}]},
+        )
+        assert status == 200
+        logs = proxy.cluster.kubectl(
+            "logs", f"--namespace={PLATFORM}", "deployment/synthetic-model"
+        ).stdout
+        assert f"probe {marker} received max_tokens=1024 max_completion_tokens=None" in logs
+
+        # A larger limit, or a field outside the worker's request, is refused before
+        # admission, so it leaves no admission record and reaches no model.
+        refused = uuid4().hex
+        for extra in ({"max_tokens": 1025}, {"max_tokens": 1, "extra_body": {"max_tokens": 4096}}):
+            body = {
+                "model": SYNTHETIC,
+                "messages": [{"role": "user", "content": f"synthetic:settlement:limit:{refused}"}],
+                **extra,
+            }
+            status, _ = proxy.call(worker, "POST", "/v1/chat/completions", body)
+            assert status == 400, extra
+        assert _request_rows(proxy, token) == 1
+        logs = proxy.cluster.kubectl(
+            "logs", f"--namespace={PLATFORM}", "deployment/synthetic-model"
+        ).stdout
+        assert f"probe {refused} received" not in logs
+    finally:
+        proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})

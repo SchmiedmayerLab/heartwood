@@ -123,11 +123,21 @@ def patch_worker_calls(proxy: Path) -> None:
     processing = proxy / "common_request_processing.py"
     source = replace_once(
         processing.read_text(encoding="utf-8"),
+        "    def __init__(self, data: dict, served_model: str | None = None):\n"
+        "        self.data = data\n",
+        """    def __init__(self, data: dict, served_model: str | None = None):
+        self.data = data
+        # The fields the client sent, before the proxy adds its own.
+        self._heartwood_client_body = dict(data)
+""",
+    )
+    source = replace_once(
+        source,
         _CALL_ID,
         """
         from litellm.proxy.heartwood_request_accounting import (
-            RequestAccounting, admit, bound_output, fresh_call_id, is_worker, output_limit,
-            token_hash, worst_case_cost,
+            RequestAccounting, admit, bound_worker_request, fresh_call_id, is_worker,
+            output_limit, token_hash, worst_case_cost,
         )
         from litellm.proxy.heartwood_proxy_routes import REQUEST_ACCOUNTING, start_deadline
 
@@ -160,10 +170,11 @@ def patch_worker_calls(proxy: Path) -> None:
                 limit = output_limit(deployments)
             except ValueError as error:
                 raise HTTPException(503, "The worker model has no declared largest cost") from error
-            if not bound_output(self.data, limit):
-                raise HTTPException(
-                    400, f"A worker request may ask for at most {limit} output tokens"
-                )
+            client = getattr(self, "_heartwood_client_body", None)
+            if not isinstance(client, dict):
+                raise HTTPException(503, "Worker accounting is unavailable")
+            if (refusal := bound_worker_request(client, self.data, limit)) is not None:
+                raise HTTPException(400, refusal)
             admission, accounting = await admit(
                 prisma_client.writer_db,
                 token_hash(user_api_key_dict.api_key),

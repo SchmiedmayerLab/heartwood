@@ -723,21 +723,43 @@ def test_a_worker_request_is_bounded_by_the_declared_output() -> None:
     assert accounting.output_limit([_DEPLOYMENT]) == 1024
     with pytest.raises(ValueError, match="largest output"):
         accounting.output_limit([{"model_info": {**_INFO, "max_output_tokens": 0}}])
-    unbounded: dict[str, object] = {}
-    assert accounting.bound_output(unbounded, 1024)
-    assert unbounded == {"max_tokens": 1024}
-    assert accounting.bound_output({"max_completion_tokens": 1024}, 1024)
-    assert accounting.bound_output({"n": 1, "max_tokens": 10}, 1024)
+    # What the worker's OpenHands client sends for an agent call with native tools.
+    agent = {
+        "model": _MODEL,
+        "messages": [],
+        "tools": [],
+        "stop": ["</function"],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "max_completion_tokens": 1024,
+        "reasoning_effort": "high",
+        "metadata": {},
+    }
+    forwarded: dict[str, object] = dict(agent)
+    assert accounting.bound_worker_request(agent, forwarded, 1024) is None
+    assert forwarded == agent
+    unbounded: dict[str, object] = {"model": _MODEL, "messages": []}
+    assert accounting.bound_worker_request(dict(unbounded), unbounded, 1024) is None
+    assert unbounded["max_tokens"] == 1024
+    assert accounting.bound_worker_request({"n": 1, "max_tokens": 10}, {}, 1024) is None
     refusals: list[dict[str, object]] = [
         {"max_tokens": 1025},
         {"max_tokens": 0},
         {"max_tokens": True},
-        {"max_tokens": 1.5},
+        {"max_completion_tokens": 1.5},
         {"n": 4, "max_tokens": 1024},
         {"n": True},
+        {"max_tokens": 1, "extra_body": {"max_tokens": 100000, "n": 8}},
+        {"max_new_tokens": 100000},
+        {"num_predict": 100000},
+        {"candidate_count": 8},
+        {"stream_options": {"include_usage": True, "chunk_size": 1}},
+        {"stream_options": "include_usage"},
     ]
     for refused in refusals:
-        assert not accounting.bound_output(dict(refused), 1024)
+        data = dict(refused)
+        assert accounting.bound_worker_request(refused, data, 1024) is not None, refused
+        assert data == refused, "a refused request is left unchanged"
 
 
 def test_a_worker_key_without_a_budget_is_refused(database: Database) -> None:
