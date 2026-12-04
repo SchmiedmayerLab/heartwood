@@ -903,6 +903,19 @@ def test_one_value_bounds_worker_requests_and_litellm_model_calls() -> None:
     assert refused.returncode != 0
 
 
+def test_litellm_forwards_no_client_headers_to_models() -> None:
+    # The proxy passes a caller's headers, such as anthropic-beta, to a model only when
+    # forwarding is enabled for all models or for a model group.
+    for values in ("values-gke.yaml", "values-kind.yaml"):
+        config = _litellm(_render(values))
+        general = config["general_settings"]
+        assert general.get("forward_client_headers_to_llm_api", False) is False
+        assert general.get("forward_llm_provider_auth_headers", False) is False
+        settings = config["litellm_settings"]
+        assert "model_group_settings" not in settings
+        assert settings.get("forward_llm_provider_auth_headers", False) is False
+
+
 def test_the_platform_requires_a_litellm_image() -> None:
     result = subprocess.run(
         [*_TEMPLATE, "--set", "images.litellm="],

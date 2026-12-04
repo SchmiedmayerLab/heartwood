@@ -179,9 +179,10 @@ def test_worker_requests_use_only_the_fields_the_platform_route_accepts(
         # The worker's options set no cache retention or top_k, and the OpenAI-compatible
         # client drops the thinking budget that a manual-thinking Claude name asks for.
         assert not {"thinking", "prompt_cache_retention", "top_k"} & set(body)
-        # That name still sends Anthropic's interleaved-thinking beta header, which the
-        # proxy does not check: it enables no thinking without a budget, and Anthropic
-        # counts thinking within max_tokens, which the output limit bounds.
+        # That name still sends Anthropic's interleaved-thinking beta header. The proxy
+        # passes a caller's headers to a model only when header forwarding is enabled,
+        # which the chart leaves off (see test_litellm_forwards_no_client_headers_to_models
+        # in the platform service tests), so it never reaches a provider.
         sent = {name.lower(): value for name, value in request["headers"].items()}
         assert sent.get("anthropic-beta") in {None, "interleaved-thinking-2025-05-14"}
         assert body.get("n", 1) == 1
