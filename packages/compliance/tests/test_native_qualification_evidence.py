@@ -2152,6 +2152,32 @@ def test_gke_producer_requires_a_manifest_that_lists_the_gke_host(
         assert producer.declared_routes() == routes
 
 
+@pytest.mark.parametrize("profiles", ["", "{}", '{"openai/model@route.example": {}}'])
+def test_gke_managed_routes_run_nothing_without_declared_routes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, profiles: str
+) -> None:
+    monkeypatch.syspath_prepend(str(_ROOT / "deploy"))
+    producer = importlib.import_module("gke_qualification")
+    managed = importlib.import_module("gke_managed_routes")
+    manifest = tmp_path / "release-model-routes.toml"
+    manifest.write_text('hosts = ["gke"]\nroutes = []\n')
+    monkeypatch.setattr(producer, "ROUTES", manifest)
+    image = {"repository": "example.invalid/image", "digest": "sha256:" + "1" * 64}
+    producer.write(
+        tmp_path / "published-images.json", {"images": dict.fromkeys(("worker", "runtime"), image)}
+    )
+    monkeypatch.setenv("RUN_ROOT", str(tmp_path))
+    monkeypatch.setenv("ROUTE_PROFILES", profiles)
+    monkeypatch.setenv("ROUTE_CREDENTIALS", "")
+    monkeypatch.setattr(managed.subprocess, "run", lambda *_a, **_k: pytest.fail("ran a route"))
+    if profiles.startswith('{"'):
+        with pytest.raises(ValueError, match="declared inventory"):
+            managed.main()
+    else:
+        managed.main()
+    assert not (tmp_path / "observations").exists()
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -2643,6 +2669,7 @@ def test_gke_selects_candidate_publication_in_a_fresh_directory(
         "hosted-gateway",
         "platform-services",
         "funnel",
+        "litellm",
     )
     images = {
         name: {

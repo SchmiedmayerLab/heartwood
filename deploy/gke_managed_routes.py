@@ -19,8 +19,9 @@ from worker_model_profile import QualificationModelProfile
 def main() -> None:
     """Qualify each protected profile against the exact published images."""
     routes = declared_routes()
-    profiles = json.loads(os.environ["ROUTE_PROFILES"])
-    credentials = json.loads(os.environ.pop("ROUTE_CREDENTIALS"))
+    # Unset protected configuration arrives empty and declares no route.
+    profiles = json.loads(os.environ["ROUTE_PROFILES"] or "{}")
+    credentials = json.loads(os.environ.pop("ROUTE_CREDENTIALS") or "{}")
     if set(routes) != profiles.keys() or set(routes) != credentials.keys():
         raise ValueError("protected route configuration must match the declared inventory")
     root = Path(os.environ["RUN_ROOT"])
