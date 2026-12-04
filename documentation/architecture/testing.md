@@ -376,6 +376,18 @@ A run passes under the conditions of the Docker run that apply to it, and only w
 The evidence of this run is retained with the workflow run and is not attested.
 It describes one kind cluster with one node; it does not transfer to another cluster, network plugin or node image.
 
+### Capable Model Behind the Managed Route
+
+`reference-platform/tools/qualify_managed_route.py` runs one coding task with an OpenAI-compatible model behind the reference platform's LiteLLM route on a kind cluster, as a synthetic researcher through the Hub.
+It approves each proposed action set, verifies the task's output file in the worker, compares the events that a restarted gateway replays with the original, verifies the audit export, and checks that the settled spending covers the session's reported usage at the declared prices.
+The session reservation and the project allocation bound the platform's recorded spending; a spending limit on the provider's key bounds the provider's charges.
+Its record holds the commit, the deployed image references, digests, counts, usage and spending, and no prompt, model output or credential.
+The section Managed Route Qualification of `reference-platform/README.md` lists the commands.
+No credentialed run happens in CI.
+
+The hosted kind case `test_a_paused_hosted_turn_reports_usage_and_settles_its_abandoned_model_call` pauses a turn while its model request is in flight.
+The session records the pause and runs no tool, its usage counts the requests the worker received, and the settled spending also counts the abandoned request once the provider completes it.
+
 ## Agent Safety Drills
 
 Each qualification case that exercises a safety property records a drill identifier with a version in its evidence.

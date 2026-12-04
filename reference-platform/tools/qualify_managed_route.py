@@ -6,8 +6,9 @@
 
 """Run one coding task with a capable model behind the reference platform's model route.
 
-`platform` builds the images from the checkout, creates a kind cluster with them and
-installs the platform chart. It reuses a named cluster on which the chart is installed.
+`platform` builds the images from a clean checkout, creates a kind cluster with them,
+installs the platform chart and records the commit in the ConfigMap managed-route-build.
+It reuses a named cluster on which the chart is installed.
 
 `run` adds an OpenAI-compatible model to the route's LiteLLM proxy and runs one coding
 task as the first synthetic researcher, in project demo, through the Hub. Each action set
@@ -15,12 +16,14 @@ that the worker proposes is approved, the task's output file is verified in the 
 the session is replayed by a restarted gateway, and its audit export is verified. The
 route's price per token and two limits bound the spending: each session reserves at most
 the run limit, and the project's sessions together at most the project limit. The run
-writes a record without prompts, outputs or credentials to its output directory.
+writes a record without prompts, outputs or credentials to its output directory. It
+requires a clean checkout of the commit from which the cluster's images were built.
 
 The model's API key comes from an existing Secret of the platform namespace, from an
 environment variable, or from the macOS login Keychain. A key read from the environment
 or the Keychain reaches only the standard input of the kubectl command that stores it in
-the Secret managed-route-provider, which LiteLLM reads.
+the Secret managed-route-provider, which LiteLLM reads; the run deletes that Secret at
+its end unless --keep-provider-secret is given.
 """
 
 from __future__ import annotations
@@ -58,6 +61,8 @@ CONNECTION = "platform-route"
 PROJECT = "demo"
 PROVIDER_SECRET = "managed-route-provider"
 _PROBE = "hw-managed-route-qualification"
+# The ConfigMap in which `platform` records the commit that its images were built from.
+BUILD_RECORD = "managed-route-build"
 _PROBE_IMAGE = (
     "registry.k8s.io/e2e-test-images/agnhost:2.53"
     "@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85"
@@ -307,8 +312,18 @@ def store_key(context: str, key: str) -> None:
     )
 
 
-def configure_route(name: str, route: Route, budget: Budget) -> None:
-    """Upgrade the installed chart with the route model and the run's limits."""
+def deployed_images(values: dict[str, Any]) -> dict[str, str]:
+    """Return the image references of the installation's user-supplied values."""
+    images = {f"images.{name}": str(value) for name, value in values.get("images", {}).items()}
+    images["hub.worker.image"] = str(values.get("hub", {}).get("worker", {}).get("image", ""))
+    return dict(sorted(images.items()))
+
+
+def configure_route(name: str, route: Route, budget: Budget) -> dict[str, str]:
+    """Upgrade the installed chart with the route model and the run's limits.
+
+    Return the image references that the installation runs.
+    """
     context = f"kind-{name}"
     helm = ["helm", "--kube-context", context, "--namespace", PLATFORM]
     values = json.loads(_output([*helm, "get", "values", "heartwood-platform", "--output", "json"]))
@@ -324,6 +339,7 @@ def configure_route(name: str, route: Route, budget: Budget) -> None:
     kubectl = ["kubectl", "--context", context, f"--namespace={PLATFORM}"]
     _run([*kubectl, "rollout", "restart", "deployment/litellm"])
     _run([*kubectl, "rollout", "status", "deployment/litellm", "--timeout=5m"])
+    return deployed_images(values)
 
 
 def _digest(data: bytes) -> str:
@@ -339,12 +355,15 @@ class Steps:
 
     NAMES = (
         "route_configured",
+        "researcher_signed_in",
         "model_discovered",
         "budget_reserved",
         "task_approved_and_completed",
         "output_file_verified",
         "session_replayed",
         "audit_export_verified",
+        "usage_reported",
+        "server_removed",
         "spending_settled",
     )
 
@@ -560,6 +579,13 @@ def verify_audit(
     return {"records": len(records), "digest": _digest(content.encode()), "terminal": terminal}
 
 
+def priced(usage: dict[str, int], route: Route) -> Decimal:
+    """Return the cost of the session's reported usage at the route's prices, in USD."""
+    return (
+        usage["input_tokens"] * route.input_price + usage["output_tokens"] * route.output_price
+    ) / Decimal(1_000_000)
+
+
 def _usage(projection: dict[str, Any]) -> dict[str, int]:
     usage = projection.get("usage") or {}
     return {
@@ -638,7 +664,15 @@ def run(arguments: argparse.Namespace) -> None:
         raise SystemExit(f"Invalid route or limits: {error}.") from None
     # Read before any child process starts, so none inherits a key variable.
     key = read_key(arguments)
+    commit = _clean_checkout()
     cluster = Cluster(f"kind-{arguments.cluster}")
+    built = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", f"configmap/{BUILD_RECORD}", "--output=json"
+    )
+    if built.returncode or json.loads(built.stdout)["data"].get("commit") != commit:
+        raise SystemExit(
+            f"The cluster's images were not built from {commit}; run `platform` on a new cluster."
+        )
     if arguments.api_key_secret:
         found = cluster.kubectl("get", f"--namespace={PLATFORM}", f"secret/{secret_name}")
         if found.returncode:
@@ -646,10 +680,11 @@ def run(arguments: argparse.Namespace) -> None:
     output: Path = arguments.output
     output.mkdir(parents=True, exist_ok=False)
     steps = Steps()
+    key_stored = False
     record: dict[str, Any] = {
         "schema_version": SCHEMA,
         "qualification_test": "heartwood.managed-route-coding-task.v1",
-        "checkout_commit": _output(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).strip(),
+        "commit": commit,
         "cluster": cluster.context,
         "task": arguments.task,
         "route": {
@@ -676,28 +711,45 @@ def run(arguments: argparse.Namespace) -> None:
         with steps.step("route_configured"):
             if key is not None:
                 store_key(cluster.context, key)
+                key_stored = True
             del key
-            configure_route(arguments.cluster, route, budget)
-        load_researcher_identifiers(cluster)
+            record["images"] = configure_route(arguments.cluster, route, budget)
         with _probe_ca(cluster), probe(cluster, _PROBE, _PROBE_IMAGE) as pod:
-            browser = Browser(cluster, pod, "researcher-one")
-            browser.sign_in_to_hub()
-            server = Server(browser, FIRST, PROJECT)
-            status, user = browser.hub_api("GET", f"/users/{server.user}")
-            if status != 200 or PROJECT in user.get("servers", {}):
-                raise RuntimeError(f"The researcher's server of project {PROJECT} must not exist")
-            server.start()
+            with steps.step("researcher_signed_in"):
+                load_researcher_identifiers(cluster)
+                browser = Browser(cluster, pod, "researcher-one")
+                browser.sign_in_to_hub()
+                server = Server(browser, FIRST, PROJECT)
+                status, user = browser.hub_api("GET", f"/users/{server.user}")
+                if status != 200 or PROJECT in user.get("servers", {}):
+                    raise RuntimeError(f"The server of project {PROJECT} must not exist")
+                server.start()
             try:
                 _session(cluster, server, route, budget, task, steps, record, arguments)
             finally:
                 session = server.session
-                server.remove()
+                with steps.step("server_removed"):
+                    server.remove()
                 with steps.step("spending_settled"):
                     amount, incurred = _settle(cluster, session)
                     record["budget"]["incurred"] = incurred
                     if not Decimal(incurred) <= Decimal(amount) <= budget.run:
                         raise RuntimeError("The settled spending exceeds the run limit")
+                    # The platform's charge must cover what the session reports.
+                    if "usage" in record:
+                        cost = priced(record["usage"], route)
+                        record["budget"]["usage_priced"] = str(cost)
+                        if Decimal(incurred) < cost:
+                            raise RuntimeError("The settled spending is below the reported usage")
     finally:
+        if key_stored and not arguments.keep_provider_secret:
+            # LiteLLM keeps the key until it restarts; the next run writes the Secret again.
+            cluster.kubectl(
+                "delete",
+                f"--namespace={PLATFORM}",
+                f"secret/{PROVIDER_SECRET}",
+                "--ignore-not-found",
+            )
         record["steps"] = steps.results
         record["status"] = "passed" if steps.passed else "failed"
         if steps.failure:
@@ -736,7 +788,10 @@ def _session(
         replayed = replay(server)
     with steps.step("audit_export_verified"):
         audit = verify_audit(cluster, server, replayed["events"], task)
-    record["usage"] = _usage(replayed["projection"])
+    with steps.step("usage_reported"):
+        record["usage"] = _usage(replayed["projection"])
+        if not all(value > 0 for value in record["usage"].values()):
+            raise RuntimeError("The session reports no model calls or no tokens")
     record["counts"] = {
         **counts,
         "events": len(replayed["events"]),
@@ -891,6 +946,14 @@ def platform(arguments: argparse.Namespace) -> None:
             *(f"--set-json={key}={json.dumps(value)}" for key, value in lists.items()),
         ]
     )
+    Cluster(f"kind-{name}").apply(
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": BUILD_RECORD, "namespace": PLATFORM},
+            "data": {"commit": revision, "tag": tag},
+        }
+    )
     print(f"The cluster {name} runs the reference platform of {revision}.")
 
 
@@ -909,8 +972,12 @@ def main() -> None:
     execute.add_argument("--route-model", default="capable-model", help="Name on the route")
     execute.add_argument("--input-price", type=decimal, required=True, help="USD per 1M tokens")
     execute.add_argument("--output-price", type=decimal, required=True, help="USD per 1M tokens")
-    execute.add_argument("--max-input-tokens", type=int, default=32_768)
-    execute.add_argument("--max-output-tokens", type=int, default=4_096)
+    execute.add_argument(
+        "--max-input-tokens", type=int, required=True, help="At least the model's input limit"
+    )
+    execute.add_argument(
+        "--max-output-tokens", type=int, required=True, help="At least the model's output limit"
+    )
     execute.add_argument("--run-budget", type=decimal, default=Decimal(5), help="USD per run")
     execute.add_argument(
         "--project-budget", type=decimal, required=True, help="USD for all runs of the cluster"
@@ -922,6 +989,11 @@ def main() -> None:
     key.add_argument("--api-key-env", help="Environment variable that holds the key")
     key.add_argument("--keychain-service", help="macOS Keychain service of the key")
     execute.add_argument("--keychain-account", help="macOS Keychain account of the key")
+    execute.add_argument(
+        "--keep-provider-secret",
+        action="store_true",
+        help=f"Keep the Secret {PROVIDER_SECRET} that the run writes",
+    )
     for command in (build, execute):
         command.add_argument("--cluster", required=True, help="Name of the kind cluster")
     arguments = parser.parse_args()

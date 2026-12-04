@@ -224,3 +224,47 @@ def test_the_record_names_the_first_failed_step() -> None:
     assert steps.results["spending_settled"] == "not-run"
     assert steps.failure == "model_discovered: RuntimeError"
     assert not steps.passed
+
+
+def test_the_record_names_the_deployed_images() -> None:
+    values = {
+        "images": {"litellm": "registry.test/litellm@sha256:" + "1" * 64, "funnel": "f"},
+        "hub": {"worker": {"image": "registry.test/worker@sha256:" + "2" * 64}},
+    }
+    assert qualifier.deployed_images(values) == {
+        "hub.worker.image": "registry.test/worker@sha256:" + "2" * 64,
+        "images.funnel": "f",
+        "images.litellm": "registry.test/litellm@sha256:" + "1" * 64,
+    }
+
+
+def test_the_settled_spending_is_checked_against_the_priced_usage() -> None:
+    usage = {"model_calls": 2, "input_tokens": 2_000, "output_tokens": 1_000}
+    # 2000 input tokens at 3 and 1000 output tokens at 15 per million.
+    assert qualifier.priced(usage, _route()) == Decimal("0.021")
+
+
+@pytest.mark.parametrize("missing", ["--max-input-tokens", "--max-output-tokens"])
+def test_the_declared_token_limits_are_required(
+    missing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arguments = {
+        "--cluster": "test",
+        "--output": "/nonexistent/route",
+        "--base-url": "https://models.example.test/v1",
+        "--model-id": "model-1",
+        "--input-price": "3",
+        "--output-price": "15",
+        "--max-input-tokens": "32768",
+        "--max-output-tokens": "4096",
+        "--project-budget": "20",
+        "--api-key-secret": "provider/api-key",
+    }
+    del arguments[missing]
+    command = ["qualify_managed_route.py", "run"]
+    for name, value in arguments.items():
+        command += [name, value]
+    monkeypatch.setattr(qualifier.sys, "argv", command)
+    monkeypatch.setattr(qualifier, "run", lambda _: pytest.fail("the run started"))
+    with pytest.raises(SystemExit):
+        qualifier.main()
