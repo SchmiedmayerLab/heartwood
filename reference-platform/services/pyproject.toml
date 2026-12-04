@@ -17,7 +17,7 @@ license = "MIT"
 authors = [{ name = "Stanford University and the project authors" }]
 dependencies = [
     "heartwood-schemas",
-    "fastmcp==4.1.6",
+    "fastmcp==4.2.6",
     "mcp==2.3.0",
     "pydantic>=2.12",
     "httpx>=0.28.1",
@@ -42,11 +42,11 @@ heartwood-schemas = { path = "../../packages/schemas", editable = true }
 
 [dependency-groups]
 dev = [
-    "ruff>=0.16.1",
-    "mypy>=2.3.0",
-    "pytest>=9.1.1",
-    "pyyaml>=6.0.3",
-    "types-pyyaml>=6.0.12.20261111",
+    "ruff>=0.17.6",
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pyyaml>=6.0.4",
+    "types-pyyaml>=6.0.12.20261122",
     "psycopg[binary]>=3.3.9",
 ]
 

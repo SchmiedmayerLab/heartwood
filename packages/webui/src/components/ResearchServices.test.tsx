@@ -162,7 +162,7 @@ describe("ResearchServices", () => {
     expect(
       await screen.findByText(/Listing a tool does not authorize it/),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText("Select delete_records")).toBeDisabled();
+    expect(screen.getByLabelText(/^delete_records\b/u)).toBeDisabled();
     expect(
       screen.getAllByText("Complete definition reviewed by digest"),
     ).toHaveLength(2);
@@ -175,7 +175,7 @@ describe("ResearchServices", () => {
     expect(
       screen.getByText(/The server offers resources; Heartwood does not use/),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByLabelText("Select find_records"));
+    fireEvent.click(screen.getByLabelText(/^find_records\b/u));
     fireEvent.click(
       screen.getByRole("button", { name: "Save reviewed selection" }),
     );

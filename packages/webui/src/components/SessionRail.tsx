@@ -78,7 +78,6 @@ export const SessionRailContent = ({
           <p className="session-list-empty">No saved sessions</p>
         : sessions.map((session) => (
             <button
-              aria-label={`${session.title}, ${sessionStatusLabel(session.status)}, ${sessionMeta(session)}`}
               aria-current={
                 session.session_id === selectedSessionId ? "page" : undefined
               }
@@ -94,8 +93,11 @@ export const SessionRailContent = ({
                 status={sessionStatus(session.status)}
               />
               <span className="session-list-copy">
-                <strong>{session.title}</strong>
+                <strong>{session.title}</strong>{" "}
                 <small>{sessionMeta(session)}</small>
+              </span>
+              <span className="visually-hidden">
+                , {sessionStatusLabel(session.status)}
               </span>
             </button>
           ))

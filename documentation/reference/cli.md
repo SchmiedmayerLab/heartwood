@@ -324,7 +324,7 @@ These run from a repository checkout, not an installed release.
 
 | Command | Purpose |
 |---|---|
-| `uv run --no-project --python 3.12.15 deploy/build-worker-candidate.py --bootstrap` | Build or verify the maintained runtime wheels in `vendor/runtime-wheels/` |
+| `uv run --no-project --python 3.12.15 deploy/build-worker-candidate.py --bootstrap` | Verify the maintained runtime wheels in `vendor/runtime-wheels/`, or build them when the directory is absent |
 | `… deploy/build-worker-candidate.py --output DIR` | Build the maintained SDK wheels into a new directory |
 | `… deploy/build-worker-candidate.py --application --output DIR` | Build the committed Heartwood application wheels |
 | `… deploy/build-worker-candidate.py --gateway --cache DIR --output DIR [--gateway-tests]` | Build the pinned sandbox gateway; `--gateway-tests` first runs its deletion, request admission and image update tests and the Kubernetes driver's library tests and needs 12 GiB of container memory |

@@ -424,6 +424,7 @@ summary:focus-visible {
 }
 
 .session-list-item {
+  position: relative;
   display: grid;
   grid-template-columns: 8px minmax(0, 1fr);
   align-items: start;

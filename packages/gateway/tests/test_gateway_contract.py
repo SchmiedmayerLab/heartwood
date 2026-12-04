@@ -1822,10 +1822,10 @@ def test_rest_reports_unsupported_session_storage_without_server_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def native_lock_unavailable(_descriptor: int) -> bool:
+    def native_lock_unavailable(_descriptor: int, _operation: int) -> None:
         raise OSError(errno.ENOSYS, "synthetic unsupported filesystem")
 
-    monkeypatch.setattr("filelock._unix._lock_fd_nonblocking", native_lock_unavailable)
+    monkeypatch.setattr("fcntl.flock", native_lock_unavailable)
     rest = RestGateway(_gateway(tmp_path))
 
     response = rest.handle(
