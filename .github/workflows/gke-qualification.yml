@@ -91,7 +91,7 @@ jobs:
           : "${GATEWAY_NAMESPACE:?}" "${GATEWAY_POD:?}" "${GATEWAY_CONTAINER:?}"
           : "${CONTROLLER_NAMESPACE:?}" "${CONTROLLER_ACCOUNT:?}" "${CONTROLLER_IMAGE:?}"
           : "${CONTROLLER_POD:?}" "${CONTROLLER_CONTAINER:?}"
-          PYTHONPATH=deploy python3 -c 'from release_drills import ROUTES,supported_routes; supported_routes(ROUTES)'
+          PYTHONPATH=deploy python3 -c 'from gke_qualification import declared_routes; declared_routes()'
           gcloud container clusters get-credentials "$CLOUD_CLUSTER" --project "$CLOUD_PROJECT" --location "$CLOUD_LOCATION"
           python3 deploy/gke_qualification.py bind --directory "$RUN_ROOT"
           python3 deploy/gke_controller_records.py

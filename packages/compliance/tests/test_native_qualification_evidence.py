@@ -2129,6 +2129,30 @@ def test_release_requires_and_publishes_the_evidence_assets() -> None:
 
 
 @pytest.mark.parametrize(
+    ("manifest", "routes"),
+    [
+        ('hosts = ["gke"]\nroutes = []\n', ()),
+        (_MANIFEST, ("openai/approved-model@approved-provider.example",)),
+        ("hosts = []\nroutes = []\n", None),
+        ('hosts = []\nroutes = ["openai/approved-model@approved-provider.example"]\n', None),
+    ],
+)
+def test_gke_producer_requires_a_manifest_that_lists_the_gke_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, manifest: str, routes: tuple[str, ...] | None
+) -> None:
+    monkeypatch.syspath_prepend(str(_ROOT / "deploy"))
+    producer = importlib.import_module("gke_qualification")
+    path = tmp_path / "release-model-routes.toml"
+    path.write_text(manifest)
+    monkeypatch.setattr(producer, "ROUTES", path)
+    if routes is None:
+        with pytest.raises(ValueError, match="does not list the gke host"):
+            producer.declared_routes()
+    else:
+        assert producer.declared_routes() == routes
+
+
+@pytest.mark.parametrize(
     "change",
     [
         "complete",

@@ -463,7 +463,10 @@ The consumer checks the artifact ID, repository, workflow, candidate commit, com
 Release evidence requires a successful first attempt. Dispatch a fresh run after a failed attempt.
 The release statement retains the artifact ID and digest and the producing run ID and attempt.
 
-The manual GKE workflow uses an isolated Linux/amd64 runner in the protected `gke-qualification` environment.
+The manual GKE workflow `.github/workflows/gke-qualification.yml` produces this artifact.
+Its producer, collector and release consumer are tested against mocked cluster, registry and GitHub responses; the workflow has not run against a GKE cluster.
+It refuses to run unless the release manifest lists the `gke` host, and a release whose manifest lists no host or route needs no run.
+The workflow uses an isolated Linux/amd64 runner in the protected `gke-qualification` environment.
 The operator selects the cloud account, project, cluster and location, Kubernetes caller, research project, researcher issuer and subject, deployed gateway container and disposable session namespace.
 The workflow reads the gateway's mounted launch context, worker pin and node inventory and compares them with the inspected session.
 Configure the attended controller's namespace, pod, container, ServiceAccount and digest-pinned image separately.

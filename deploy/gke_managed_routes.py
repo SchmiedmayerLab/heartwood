@@ -11,14 +11,14 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from gke_qualification import read, write
-from release_drills import ROUTES, require_managed_cleanup, supported_routes
+from gke_qualification import declared_routes, read, write
+from release_drills import require_managed_cleanup
 from worker_model_profile import QualificationModelProfile
 
 
 def main() -> None:
     """Qualify each protected profile against the exact published images."""
-    routes = supported_routes(ROUTES)
+    routes = declared_routes()
     profiles = json.loads(os.environ["ROUTE_PROFILES"])
     credentials = json.loads(os.environ.pop("ROUTE_CREDENTIALS"))
     if set(routes) != profiles.keys() or set(routes) != credentials.keys():

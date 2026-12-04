@@ -35,12 +35,20 @@ from release_drills import (
     manifest_chain,
     native_host_cases,
     require_managed_cleanup,
+    supported_hosts,
     supported_routes,
 )
 from worker_model_profile import QualificationModelProfile
 
 BOUNDARY = "test_kubernetes_workflow_boundary_and_revocation/evidence.json"
 MODEL = "capable-model/model-qualification.json"
+
+
+def declared_routes() -> tuple[str, ...]:
+    """Read the managed routes of a release manifest that lists the GKE host."""
+    if "gke" not in supported_hosts(ROUTES):
+        raise ValueError(f"{ROUTES} does not list the gke host this workflow qualifies")
+    return supported_routes(ROUTES)
 
 
 def read(path: Path) -> dict[str, Any]:
@@ -227,8 +235,8 @@ def assemble(
     routes: tuple[str, ...],
 ) -> None:
     """Verify and atomically assemble all records for this release producer."""
-    if output.exists() or not routes or run < 1:
-        raise ValueError("require a fresh destination, a producer run and declared routes")
+    if output.exists() or run < 1:
+        raise ValueError("require a fresh destination and a producer run")
     native = source / "gke-native"
     manifest = read(native / MANIFEST)
     if problems := verify(native, commit):
@@ -375,5 +383,5 @@ if __name__ == "__main__":
             os.environ["GITHUB_SHA"],
             tomllib.loads(Path("VERSION.toml").read_text())["version"],
             int(os.environ["GITHUB_RUN_ID"]),
-            supported_routes(ROUTES),
+            declared_routes(),
         )
