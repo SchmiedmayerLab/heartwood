@@ -691,6 +691,34 @@ def verify_audit(
     return {"records": len(records), "digest": _digest(content.encode()), "terminal": terminal}
 
 
+# The proxy records spending as binary floating point, so a settled amount can differ from
+# the same usage priced in decimal by float noise. Amounts within this many USD count as
+# equal, and the record rounds them to it.
+AMOUNT_TOLERANCE = Decimal("1e-9")
+
+
+def amount_text(value: Decimal | str) -> str:
+    """Return an amount rounded to the tolerance, as a decimal string without exponent."""
+    rounded = Decimal(value).quantize(AMOUNT_TOLERANCE).normalize()
+    return format(rounded, "f")
+
+
+def settlement_problem(
+    amount: Decimal | str, incurred: Decimal | str, cost: Decimal | None, budget: Budget
+) -> str | None:
+    """Return why a settled reservation fails the run, or None.
+
+    The spending must stay within the reservation and the reservation within the run
+    limit, and the spending must cover the reported usage at the route's prices.
+    """
+    reserved, spent = Decimal(amount), Decimal(incurred)
+    if spent > reserved + AMOUNT_TOLERANCE or reserved > budget.run:
+        return "The settled spending exceeds the run limit"
+    if cost is not None and spent < cost - AMOUNT_TOLERANCE:
+        return "The settled spending is below the reported usage"
+    return None
+
+
 def priced(usage: dict[str, int], route: Route) -> Decimal:
     """Return the cost of the session's reported usage at the route's prices, in USD."""
     return (
@@ -841,17 +869,14 @@ def run(arguments: argparse.Namespace) -> None:
                     server.remove()
                 with steps.step("spending_settled"):
                     amount, incurred, estimated = _settle(cluster, session)
-                    record["budget"]["incurred"] = incurred
+                    record["budget"]["incurred"] = amount_text(incurred)
                     # The part charged at the worst case for requests without provider usage.
-                    record["budget"]["estimated"] = estimated
-                    if not Decimal(incurred) <= Decimal(amount) <= budget.run:
-                        raise RuntimeError("The settled spending exceeds the run limit")
-                    # The platform's charge must cover what the session reports.
-                    if "usage" in record:
-                        cost = priced(record["usage"], route)
-                        record["budget"]["usage_priced"] = str(cost)
-                        if Decimal(incurred) < cost:
-                            raise RuntimeError("The settled spending is below the reported usage")
+                    record["budget"]["estimated"] = amount_text(estimated)
+                    cost = priced(record["usage"], route) if "usage" in record else None
+                    if cost is not None:
+                        record["budget"]["usage_priced"] = amount_text(cost)
+                    if problem := settlement_problem(amount, incurred, cost, budget):
+                        raise RuntimeError(problem)
     finally:
         if key_stored and not arguments.keep_provider_secret:
             # LiteLLM keeps the key until it restarts; the next run writes the Secret again.
@@ -890,7 +915,7 @@ def _session(
         state, amount, _, _ = _reservation(cluster, server.session)
         if state != "held" or not Decimal(0) < Decimal(amount) <= budget.run:
             raise RuntimeError("The session holds no reservation within the run limit")
-        record["budget"]["reserved"] = amount
+        record["budget"]["reserved"] = amount_text(amount)
     with steps.step("task_approved_and_completed"):
         turn = run_task(server, task, arguments.task_timeout)
     record["terminal_exits"] = list(turn.terminal_exits)

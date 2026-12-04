@@ -967,6 +967,9 @@ The run deletes that Secret at its end unless `--keep-provider-secret` is given;
 
 `managed-route-qualification.json` in `--output` records the commit and the deployed image references, the route, the model's context window, the reservation, the settled spending with its part estimated at the worst case, the reported usage at the given prices, the session's model usage, the counts of events, approvals, tool executions and audit records, the exit code and duration of each terminal command in order, the digests of the output file, the replayed events and the audit export, and the result of each step.
 It holds no prompt, model output or credential.
+Amounts are rounded to 1e-9 USD, and the spending checks treat amounts within that tolerance as equal, because the proxy records spending as binary floating point.
+An exit code of -1 means the OpenHands terminal tool returned before it saw the command end: after 30 seconds without new terminal output, or when it could not read the exit status.
+The command may still run in the worker's terminal session, and the agent continues with its next step.
 `--task synthetic-route` runs the procedure against the synthetic model of `values-kind.yaml`, whose fixed command writes the file that this task expects.
 
 ```bash

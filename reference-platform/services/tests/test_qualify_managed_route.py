@@ -375,3 +375,44 @@ def test_a_step_decided_outside_a_block_names_the_first_failure() -> None:
     assert steps.results["task_approved_and_completed"] == "failed"
     assert steps.results["output_file_verified"] == "passed"
     assert steps.failure == "task_approved_and_completed: the last terminal command failed"
+
+
+@pytest.mark.parametrize(
+    "incurred",
+    # The proxy's binary floating point leaves noise below or above the decimal price.
+    ["0.06576599999999999", "0.06576600000000001", "0.065766"],
+)
+def test_float_noise_in_the_settled_amount_passes(incurred: str) -> None:
+    budget = qualifier.Budget(run=Decimal(5), project=Decimal(20))
+    cost = Decimal("0.065766")
+    assert qualifier.settlement_problem("5", incurred, cost, budget) is None
+    assert qualifier.amount_text(incurred) == "0.065766"
+
+
+def test_float_noise_at_the_reservation_passes() -> None:
+    budget = qualifier.Budget(run=Decimal(5), project=Decimal(20))
+    assert qualifier.settlement_problem("5", "5.000000000000001", None, budget) is None
+
+
+@pytest.mark.parametrize(
+    ("amount", "incurred", "cost", "problem"),
+    [
+        ("5", "5.00001", None, "exceeds the run limit"),
+        ("6", "1", None, "exceeds the run limit"),
+        ("5", "0.06", Decimal("0.065766"), "below the reported usage"),
+        ("5", "0.065765998", Decimal("0.065766"), "below the reported usage"),
+    ],
+)
+def test_real_differences_fail_the_settlement(
+    amount: str, incurred: str, cost: Decimal | None, problem: str
+) -> None:
+    budget = qualifier.Budget(run=Decimal(5), project=Decimal(20))
+    found = qualifier.settlement_problem(amount, incurred, cost, budget)
+    assert found is not None
+    assert problem in found
+
+
+def test_amounts_are_recorded_without_exponent() -> None:
+    assert qualifier.amount_text("0.0000025") == "0.0000025"
+    assert qualifier.amount_text(Decimal("5")) == "5"
+    assert qualifier.amount_text("0.0") == "0"
