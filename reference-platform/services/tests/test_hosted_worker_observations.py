@@ -118,6 +118,36 @@ def test_synthetic_probe_observes_a_request_even_when_its_model_is_refused(
     assert nonce not in caplog.text
 
 
+def test_a_released_settlement_marker_holds_no_later_answer(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    key_file = tmp_path / "api-key"
+    key_file.write_text("synthetic-key")
+    app = create_app(
+        Settings(
+            models=("synthetic-coder",),
+            api_key_file=key_file,
+            tls=TlsSettings(certificate_file=tmp_path / "cert", key_file=tmp_path / "key"),
+        )
+    )
+    marker = "4" * 32
+    headers = {"Authorization": "Bearer synthetic-key"}
+
+    def chat(content: str, *, stream: bool) -> str:
+        messages = [{"role": "user", "content": content}]
+        body = {"model": "synthetic-coder", "messages": messages, "stream": stream}
+        response = client.post("/v1/chat/completions", headers=headers, json=body)
+        assert response.status_code == 200
+        return response.text
+
+    with TestClient(app) as client:
+        chat(f"synthetic:settlement:release:{marker}", stream=False)
+        # A hosted worker repeats the earlier prompt in the same user message.
+        answer = chat(f"Record it. synthetic:settlement:hold:{marker} Continue.", stream=True)
+    assert answer.endswith("data: [DONE]\n\n")
+    assert "Synthetic settlement probe is holding" not in caplog.text
+
+
 def test_existing_named_server_is_preserved() -> None:
     server = Mock(spec=_CaseServer)
     server.registration.return_value = {"user_options": {}}
