@@ -315,11 +315,11 @@ def test_catalog_keeps_unsupported_session_storage_visible(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def native_lock_unavailable(_descriptor: int) -> bool:
+    def native_lock_unavailable(_descriptor: int, _operation: int) -> None:
         raise OSError(errno.ENOSYS, "synthetic unsupported filesystem")
 
     (tmp_path / "session-unsupported").mkdir()
-    monkeypatch.setattr("filelock._unix._lock_fd_nonblocking", native_lock_unavailable)
+    monkeypatch.setattr("fcntl.flock", native_lock_unavailable)
 
     summary = SessionCatalog(tmp_path).list()[0]
 
@@ -332,13 +332,13 @@ def test_catalog_keeps_corrupt_metadata_visible_when_native_locks_are_unavailabl
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def native_lock_unavailable(_descriptor: int) -> bool:
+    def native_lock_unavailable(_descriptor: int, _operation: int) -> None:
         raise OSError(errno.ENOSYS, "synthetic unsupported filesystem")
 
     session_dir = tmp_path / "session-corrupt"
     session_dir.mkdir()
     (session_dir / "metadata.json").write_text("{", encoding="utf-8")
-    monkeypatch.setattr("filelock._unix._lock_fd_nonblocking", native_lock_unavailable)
+    monkeypatch.setattr("fcntl.flock", native_lock_unavailable)
 
     summary = SessionCatalog(tmp_path).list()[0]
 
