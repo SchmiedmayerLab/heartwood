@@ -697,7 +697,7 @@ Both sides must preserve these properties:
 The contract bundle follows [Semantic Versioning 2.0.0](https://semver.org/) independently of the application; this release's bundle is `0.2.0`, recorded as `contract_version` in `contract.json`.
 
 - Compatibility covers message structure, validation rules and documented behavior.
-- Before `1.0.0`, a minor version may break compatibility and a patch preserves it; from `1.0.0`, incompatible changes increment the major version.
+- Before `1.0.0`, any version may break compatibility; from `1.0.0`, incompatible changes increment the major version.
 - Published versions are immutable.
 - An added field is not compatible with a consumer that rejects unknown fields.
 - Draft integrations pin the exact bundle version and reassess each change.
