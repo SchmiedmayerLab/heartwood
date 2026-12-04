@@ -4,7 +4,7 @@
   "python": "3.12.15",
   "uv": "0.13.7",
   "source_date_epoch": 1794539629,
-  "build_requirements_sha256": "5ecd9ac39df0b5f6204ee81c827ebca02682f43b619e80c2abfe04134876757d",
+  "build_requirements_sha256": "17bff8bb09c7e2366b03888ab7cc5ad3b7cace55b84bc0a665a6d0b413b0dcd3",
   "sources": {
     "openhands": {
       "repository": "OpenHands/software-agent-sdk",
@@ -99,7 +99,7 @@
   "application": {
     "version_suffix": "+heartwood.1",
     "dependency_replacements": {
-      "filelock==4.2.10": "filelock==4.2.10",
+      "filelock==4.3.1": "filelock==4.3.1",
       "openhands-sdk==1.62.0+heartwood.6": "openhands-sdk==1.62.0+heartwood.6",
       "openhands-tools==1.62.0+heartwood.6": "openhands-tools==1.62.0+heartwood.6"
     }

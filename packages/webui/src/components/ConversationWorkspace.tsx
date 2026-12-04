@@ -997,7 +997,7 @@ const ApprovalRequest = ({
       </div>
       <div className="approval-actions">
         <Button
-          aria-label={`Reject ${countLabel}`}
+          aria-label={`${rejectLabel} (${countLabel})`}
           disabled={busy || !canDeny}
           size="sm"
           variant="outline"
@@ -1016,7 +1016,7 @@ const ApprovalRequest = ({
             </Button>
           : null
         : <Button
-            aria-label={`Allow ${countLabel} once`}
+            aria-label={`${allowLabel} (${countLabel})`}
             disabled={busy || !canApprove}
             size="sm"
             onClick={() => onDecision("approve", approval)}

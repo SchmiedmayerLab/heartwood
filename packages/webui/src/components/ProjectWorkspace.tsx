@@ -211,15 +211,12 @@ export const ProjectWorkspace = ({
             : changes?.changes.map((change) => (
                 <li key={change.path}>
                   <button
-                    aria-label={`${change.path}, ${changeStatusLabel(
-                      change.status,
-                    )}`}
                     aria-current={selectedPath === change.path || undefined}
                     type="button"
                     onClick={() => selectPath(change.path)}
                   >
                     <FileDiff aria-hidden="true" size={15} />
-                    <span>{change.path}</span>
+                    <span>{change.path}</span>{" "}
                     <small>{changeStatusLabel(change.status)}</small>
                   </button>
                 </li>

@@ -2637,13 +2637,13 @@ def test_cli_reports_unsupported_session_storage_without_traceback(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def native_lock_unavailable(_descriptor: int) -> bool:
+    def native_lock_unavailable(_descriptor: int, _operation: int) -> None:
         raise OSError(errno.ENOSYS, "synthetic unsupported filesystem")
 
     project = tmp_path / "analysis"
     project.mkdir()
     _install_deterministic_gateway(monkeypatch)
-    monkeypatch.setattr("filelock._unix._lock_fd_nonblocking", native_lock_unavailable)
+    monkeypatch.setattr("fcntl.flock", native_lock_unavailable)
 
     assert _run(project, monkeypatch, ["--session-id", "review", "pause"]) == 75
 

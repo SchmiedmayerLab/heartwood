@@ -10,7 +10,7 @@
 # The target test runs the tests of the packages that the patches change.
 # The images are those of funnel.json.
 
-FROM golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS build
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS="-buildvcs=false -mod=readonly"
 WORKDIR /src
 COPY funnel/go.mod funnel/go.sum ./
@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 
 # The server runs as a non-root user and the worker as root in its own user namespace.
 # The pod templates set both.
-FROM gcr.io/distroless/static-debian13@sha256:1a64f46364620465ef9e9a8f5413757dfdf22695e050bbfd7303eeaf17a59383
+FROM gcr.io/distroless/static-debian13@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a
 COPY --from=build /out/funnel /app/funnel
 COPY funnel/License.txt /usr/share/doc/funnel/License.txt
 ENTRYPOINT ["/app/funnel"]

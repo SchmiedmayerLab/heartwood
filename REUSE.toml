@@ -74,6 +74,25 @@ precedence = "aggregate"
 SPDX-FileCopyrightText = ["2025-2026 NVIDIA CORPORATION & AFFILIATES", "2026 Stanford University and the project authors (see CONTRIBUTORS.md)"]
 SPDX-License-Identifier = "Apache-2.0"
 
+# Reproducible builds of the patched upstream SDKs, committed byte for byte.
+[[annotations]]
+path = ["vendor/runtime-wheels/openhands_*.whl"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2026 OpenHands contributors", "2026 Stanford University and the project authors (see CONTRIBUTORS.md)"]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["vendor/runtime-wheels/openshell-*.whl"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2025-2026 NVIDIA CORPORATION & AFFILIATES", "2026 Stanford University and the project authors (see CONTRIBUTORS.md)"]
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = ["vendor/runtime-wheels/build-record.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Stanford University and the project authors (see CONTRIBUTORS.md)"
+SPDX-License-Identifier = "MIT"
+
 [[annotations]]
 path = ["reference-platform/images/funnel/funnel.json"]
 precedence = "aggregate"

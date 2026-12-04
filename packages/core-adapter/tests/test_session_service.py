@@ -1616,10 +1616,10 @@ def test_session_locks_fail_closed_when_native_locking_is_unavailable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def native_lock_unavailable(_descriptor: int) -> bool:
+    def native_lock_unavailable(_descriptor: int, _operation: int) -> None:
         raise OSError(errno.ENOSYS, "synthetic unsupported filesystem")
 
-    monkeypatch.setattr("filelock._unix._lock_fd_nonblocking", native_lock_unavailable)
+    monkeypatch.setattr("fcntl.flock", native_lock_unavailable)
 
     writer_store = FileSessionStore(tmp_path / "writer", "session-synthetic-001")
     with pytest.raises(SessionStorageCapabilityError, match="required process locks"):

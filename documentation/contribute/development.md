@@ -23,11 +23,11 @@ npm ci --prefix packages/webui
 ```
 
 `--recurse-submodules` checks out the curated Skill source in `vendor/heartwood-skills`; in an existing clone run `git submodule update --init`.
-The bootstrap builds the maintained OpenHands and OpenShell wheels into `vendor/runtime-wheels/`, which the workspace lock resolves from, after verifying upstream source and patch hashes, preserved licenses, wheel digests, and the build record.
-A later bootstrap only verifies the existing wheels.
+The workspace lock resolves the maintained OpenHands and OpenShell wheels committed in `vendor/runtime-wheels/`, and the bootstrap verifies them and their build record against the reviewed digests in `sources.json`.
+When the directory is absent, the bootstrap rebuilds the wheels from source after verifying upstream source and patch hashes, preserved licenses, and wheel digests.
 If verification fails, keep the files for inspection and start from a clean checkout; never bypass hashes or override constraints.
 `--all-groups` adds the `dev`, `docs`, and `worker` dependency groups.
-Installing Heartwood packages from a package registry without these wheels is not supported; the native release archive and container images build them through the same bootstrap.
+Installing Heartwood packages from a package registry without these wheels is not supported; the native release archive and container images verify the committed wheels through the same bootstrap.
 
 Resolution ignores releases younger than seven days through uv's `exclude-newer`, npm's `min-release-age`, and the Dependabot cooldown; security updates are not delayed.
 Base images are pinned by digest.

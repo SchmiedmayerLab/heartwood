@@ -17,7 +17,7 @@ dependencies = [
     "heartwood-persistence",
     "heartwood-schemas",
     "pydantic",
-    "tuf==7.0.0",
+    "tuf==7.0.1",
 ]
 
 [build-system]

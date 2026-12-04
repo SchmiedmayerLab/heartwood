@@ -75,7 +75,7 @@ The protected self-hosted GPU workflow runs the same acceptance contract with ex
 
 ## Candidate Builds
 
-The default lock installs the patched SDK wheels from `vendor/runtime-wheels/`, which is not committed.
+The default lock installs the patched SDK wheels committed in `vendor/runtime-wheels/`.
 `deploy/build-worker-candidate.py` builds them from pinned upstream revisions and the patches in `images/worker/candidate/`, verifying source, patch, and build-tool hashes and using a fixed source timestamp.
 GitHub generates revision archives on request and does not keep their bytes stable, so each revision's `tree_sha256` is a SHA-256 digest of the extracted tree below the archive's single root directory.
 It covers every relative path, its kind (directory, file, executable file or symbolic link), each file's SHA-256 digest and each link's target; compression, timestamps, ownership, other mode bits and the root directory's name are not part of it.
@@ -122,7 +122,8 @@ uv run --no-project --python 3.12.15 deploy/build-worker-candidate.py --output t
 uv run --no-project --python 3.12.15 deploy/build-worker-candidate.py --application --output test-results/application-candidate
 ```
 
-`--bootstrap` builds the wheels into `vendor/runtime-wheels/` when the directory is absent, and otherwise verifies the wheels and their build record against `sources.json`.
+`--bootstrap` verifies the committed wheels and their build record against `sources.json`, and builds them into `vendor/runtime-wheels/` when the directory is absent.
+A change to the patch set first records the new versions and the wheel digests of an `--output` build in `sources.json`, then removes the directory, rebuilds it with `--bootstrap`, and commits the wheels, build record, `sources.json`, and lock together.
 The other commands require a new output directory; `--application` archives the current commit with its pinned Skill submodule and records both commits, wheel hashes, and a hash-pinned installation manifest.
 The worker candidate workflow builds each twice and requires identical build records, checks that `runtime.sh compile` reproduces the committed candidate lock, installs it with `runtime.sh install`, and runs the Python suite with isolated imports against the packaged application.
 

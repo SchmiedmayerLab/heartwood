@@ -53,7 +53,7 @@ jobs:
           docker buildx bake --file docker-bake.hcl --print
           runtime runtime-gpu-nvidia
       - name: Build the no-weight image
-        uses: docker/bake-action@018cb6412ab401ebaa809aa5f85966b74628600f # v7.4.0
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         env:
           DOCKER_BUILD_RECORD_UPLOAD: false
         with:
@@ -73,7 +73,7 @@ jobs:
           DOCKER_DEFAULT_PLATFORM: ${{ matrix.platform }}
         run: docker compose -f images/generic/compose.yaml run --rm heartwood
       - name: Build the worker image
-        uses: docker/bake-action@018cb6412ab401ebaa809aa5f85966b74628600f # v7.4.0
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         env:
           DOCKER_BUILD_RECORD_UPLOAD: false
         with:
