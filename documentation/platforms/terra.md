@@ -50,8 +50,8 @@ Changing the CPU choice can reset the image or GPU selection, which is why the i
 
 A hosted model is the shortest first run.
 For a Heartwood-managed CPU model, whose catalog recommendation is 32 GB RAM, use 16 CPUs and 60 GB RAM instead.
-The 0.5.1 GPU image predates the 32,768-token minimum and still recommends the two-T4 configuration at 18,432 tokens.
-That result is historical under the current model catalog. One- and four-T4 results are separate records.
+No Terra GPU configuration is qualified at the 32,768-token minimum agent context.
+The two-T4 configuration at 18,432 tokens is a [historical qualification](../reference/gpu-compatibility.md#historical-qualifications), and one- and four-T4 results are separate records.
 Heartwood stops before starting vLLM on P4, P100 or V100 GPUs, whose compute capability is below the supported floor.
 
 For the first model download, verification and startup, set auto-pause to at least 120 minutes; the pinned model is about 17 GiB, and the first run can stay active well beyond 15 minutes while Heartwood reports each stage.
