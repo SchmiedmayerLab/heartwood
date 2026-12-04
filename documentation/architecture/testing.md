@@ -83,7 +83,7 @@ The build extracts the archive into an empty directory with Python's `data` filt
 It also refuses hard links and more than 1 GiB of extracted content, and stops before any patch or build step when the digest differs.
 Release assets, such as the hosted gateway image’s OpenShell CLI and CMake, keep the archive digest `sha256`.
 When a pin moves, the mismatch error reports the digest of the tree it found.
-`images/worker/candidate/sources.json` records the SDK patches and `images/worker/candidate/gateway.json` the gateway patches, each with its SHA-256 digest and purpose.
+`images/worker/candidate/sources.json` records the OpenHands and OpenShell Python SDK patches and `images/worker/candidate/gateway.json` the gateway patches, each with its SHA-256 digest and purpose.
 Each carried patch stays until a pinned upstream release provides its behavior and native qualification passes without it:
 
 | Patch | Purpose | Related upstream work | Why it remains | Upstream change that allows removal |
