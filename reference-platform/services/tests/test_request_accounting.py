@@ -188,6 +188,34 @@ class FailingDatabase(Database):
             yield transaction
 
 
+class ScriptedDatabase(Database):
+    """Fails transactions in a scripted order: before start, or after commit."""
+
+    def __init__(self, url: str, *script: str) -> None:
+        super().__init__(url)
+        self.script = list(script)
+
+    @asynccontextmanager
+    async def tx(self, *, timeout: timedelta) -> AsyncIterator[Transaction]:
+        step = self.script.pop(0) if self.script else "ok"
+        if step == "before":
+            raise ConnectionError("the database is unavailable")
+        async with super().tx(timeout=timeout) as transaction:
+            yield transaction
+        if step == "after":
+            raise ConnectionError("the commit reply was lost")
+
+
+async def _set_budget(database: Database, budget: float | None) -> None:
+    async with database.tx(timeout=timedelta(seconds=10)) as transaction:
+        await transaction.execute_raw(
+            'UPDATE "LiteLLM_VerificationToken" SET max_budget = $2::double precision '
+            "WHERE token = $1",
+            _TOKEN,
+            budget,
+        )
+
+
 @pytest.fixture
 def database() -> Iterator[Database]:
     url = os.environ.get("HEARTWOOD_TEST_POSTGRESQL_URL")
@@ -207,8 +235,8 @@ def database() -> Iterator[Database]:
             ):
                 await transaction.execute_raw(statement)
             await transaction.execute_raw(
-                'INSERT INTO "LiteLLM_VerificationToken" (token, metadata, user_id) '
-                "VALUES ($1, $2::jsonb, 'researcher')",
+                'INSERT INTO "LiteLLM_VerificationToken" (token, max_budget, metadata, user_id) '
+                "VALUES ($1, 1, $2::jsonb, 'researcher')",
                 _TOKEN,
                 json.dumps({"purpose": "worker", "heartwood_accounting": "1"}),
             )
@@ -220,10 +248,17 @@ def database() -> Iterator[Database]:
 
 
 async def _admit(database: Database) -> Any:  # noqa: ANN401
-    call = accounting.RequestAccounting(database, accounting.fresh_call_id())
-    admission = await accounting.admit(database, _TOKEN, call.call_id, _MODEL, _WORST_CASE)
+    admission, call = await accounting.admit(
+        database, _TOKEN, accounting.fresh_call_id(), _MODEL, _WORST_CASE
+    )
     assert admission == "admitted"
     return call
+
+
+async def _try(database: Database, request_id: str) -> str:
+    """Return the outcome of one admission."""
+    admission, _ = await accounting.admit(database, _TOKEN, request_id, _MODEL, _WORST_CASE)
+    return str(admission)
 
 
 async def _deliver(database: Database, request_id: str, spend: float) -> str:
@@ -569,13 +604,13 @@ def test_enqueued_estimates_count_against_the_key_budget(database: Database) -> 
         await first.close_route()
 
         # The estimate is enqueued but not applied, so the proxy's spend counter lacks it.
-        refused = await accounting.admit(database, _TOKEN, "hw-next", _MODEL, _WORST_CASE)
+        refused = await _try(database, "hw-next")
         assert refused == "over-budget"
         await _apply(database)
-        refused = await accounting.admit(database, _TOKEN, "hw-next", _MODEL, _WORST_CASE)
+        refused = await _try(database, "hw-next")
         assert refused == "over-budget"
         assert await _drain(database) == pytest.approx((_WORST_CASE, _WORST_CASE))
-        closed = await accounting.admit(database, _TOKEN, "hw-next", _MODEL, _WORST_CASE)
+        closed = await _try(database, "hw-next")
         assert closed == "closed"
 
     asyncio.run(scenario())
@@ -603,14 +638,14 @@ def test_admission_waits_for_an_open_request_near_the_key_budget(
         await _deliver(database, reporting.call_id, 0.00125)
         reporting.success.deliveries += 1
         await reporting.finish_success()
-        assert await waiting == "admitted"
+        admission, silent = await waiting
+        assert admission == "admitted"
 
         # A request without an outcome is refused once its estimate is recorded.
         monkeypatch.setattr(accounting, "RECEIPT_GRACE_SECONDS", 0.2)
-        silent = accounting.RequestAccounting(database, "hw-next")
         silent.expect_success()
         await silent.close_route()
-        refused = await accounting.admit(database, _TOKEN, "hw-last", _MODEL, _WORST_CASE)
+        refused = await _try(database, "hw-last")
         assert refused == "over-budget"
         assert (await _request(database, "hw-next"))["estimated"] == pytest.approx(_WORST_CASE)
 
@@ -620,8 +655,7 @@ def test_admission_waits_for_an_open_request_near_the_key_budget(
 def test_a_key_whose_earlier_request_stays_open_is_busy(
     database: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Admission waits the grace period plus five seconds; this leaves half a second.
-    monkeypatch.setattr(accounting, "RECEIPT_GRACE_SECONDS", -4.5)
+    monkeypatch.setattr(accounting, "ADMISSION_WAIT_SECONDS", 0.5)
 
     async def scenario() -> None:
         async with database.tx(timeout=timedelta(seconds=10)) as transaction:
@@ -630,7 +664,7 @@ def test_a_key_whose_earlier_request_stays_open_is_busy(
                 _TOKEN,
             )
         streaming = await _admit(database)
-        busy = await accounting.admit(database, _TOKEN, "hw-next", _MODEL, _WORST_CASE)
+        busy = await _try(database, "hw-next")
         assert busy == "busy"
         assert not (await _request(database, streaming.call_id))["sealed"]
 
@@ -681,5 +715,129 @@ def test_a_failed_settlement_does_not_replace_the_callback_error(
 
         row = await _request(database, call.call_id)
         assert (row["sealed"], row["estimated"]) == (True, pytest.approx(_WORST_CASE))
+
+    asyncio.run(scenario())
+
+
+def test_a_worker_request_is_bounded_by_the_declared_output() -> None:
+    assert accounting.output_limit([_DEPLOYMENT]) == 1024
+    with pytest.raises(ValueError, match="largest output"):
+        accounting.output_limit([{"model_info": {**_INFO, "max_output_tokens": 0}}])
+    unbounded: dict[str, object] = {}
+    assert accounting.bound_output(unbounded, 1024)
+    assert unbounded == {"max_tokens": 1024}
+    assert accounting.bound_output({"max_completion_tokens": 1024}, 1024)
+    for refused in (
+        {"max_tokens": 1025},
+        {"max_tokens": 0},
+        {"max_tokens": True},
+        {"max_tokens": 1.5},
+    ):
+        assert not accounting.bound_output(dict(refused), 1024)
+
+
+def test_a_worker_key_without_a_budget_is_refused(database: Database) -> None:
+    asyncio.run(_set_budget(database, None))
+    assert asyncio.run(_try(database, "hw-next")) == "closed"
+
+
+def test_an_earlier_table_layout_refuses_to_start(database: Database) -> None:
+    async def scenario() -> None:
+        async with database.tx(timeout=timedelta(seconds=10)) as transaction:
+            await transaction.execute_raw(
+                "ALTER TABLE heartwood_inference.request DROP COLUMN estimated"
+            )
+        with pytest.raises(Exception, match="estimated"):
+            await accounting.install(database)
+
+    asyncio.run(scenario())
+
+
+def test_an_admission_whose_commit_reply_was_lost_is_settled_by_the_fallback(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(accounting, "RECEIPT_GRACE_SECONDS", 0.2)
+
+    async def scenario() -> None:
+        # The admission commits but its reply is lost, and the first settlement fails too.
+        lossy = ScriptedDatabase(database.url, "after", "before")
+        with pytest.raises(ConnectionError, match="commit reply"):
+            await accounting.admit(lossy, _TOKEN, "hw-lost", _MODEL, _WORST_CASE)
+        assert not (await _request(database, "hw-lost"))["sealed"]
+        await asyncio.sleep(0.5)
+
+        row = await _request(database, "hw-lost")
+        assert (row["sealed"], row["estimated"]) == (True, pytest.approx(_WORST_CASE))
+        # An admission that never committed leaves nothing to settle.
+        failed = ScriptedDatabase(database.url, "before")
+        with pytest.raises(ConnectionError, match="unavailable"):
+            await accounting.admit(failed, _TOKEN, "hw-never", _MODEL, _WORST_CASE)
+        async with database.tx(timeout=timedelta(seconds=10)) as transaction:
+            rows = await transaction.query_raw(
+                "SELECT id FROM heartwood_inference.request WHERE id = 'hw-never'"
+            )
+        assert rows == []
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_admissions_of_one_key_near_its_budget(database: Database) -> None:
+    async def scenario() -> None:
+        await _set_budget(database, 0.015)
+        first = await _admit(database)
+        waiting = asyncio.create_task(_try(database, "hw-second"))
+        await asyncio.sleep(0.3)
+        # Only one admission of a key waits; another is answered at once.
+        assert await _try(database, "hw-third") == "busy"
+        assert not waiting.done()
+
+        first.expect_success()
+        await _deliver(database, first.call_id, 0.00125)
+        first.success.deliveries += 1
+        await first.close_route()
+        await first.finish_success()
+        assert await asyncio.wait_for(waiting, 5) == "admitted"
+        assert accounting._WAITING == {}
+
+    asyncio.run(scenario())
+
+
+def test_admissions_far_below_the_budget_run_concurrently(database: Database) -> None:
+    async def scenario() -> None:
+        outcomes = await asyncio.gather(*(_try(database, f"hw-{index}") for index in range(5)))
+        assert outcomes == ["admitted"] * 5
+
+    asyncio.run(scenario())
+
+
+def test_a_drain_closes_a_waiting_admission(database: Database) -> None:
+    async def scenario() -> None:
+        await _set_budget(database, 0.015)
+        await _admit(database)
+        waiting = asyncio.create_task(_try(database, "hw-second"))
+        await asyncio.sleep(0.3)
+
+        assert await _drain(database) is None
+        assert await asyncio.wait_for(waiting, 5) == "closed"
+
+    asyncio.run(scenario())
+
+
+def test_a_caller_that_goes_away_stops_waiting(database: Database) -> None:
+    async def scenario() -> None:
+        await _set_budget(database, 0.015)
+        await _admit(database)
+        waiting = asyncio.create_task(_try(database, "hw-second"))
+        await asyncio.sleep(0.3)
+
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert accounting._WAITING == {}
+        async with database.tx(timeout=timedelta(seconds=10)) as transaction:
+            rows = await transaction.query_raw(
+                "SELECT id FROM heartwood_inference.request WHERE id = 'hw-second'"
+            )
+        assert rows == []
 
     asyncio.run(scenario())

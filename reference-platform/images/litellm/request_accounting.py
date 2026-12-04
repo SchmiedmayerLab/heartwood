@@ -21,14 +21,16 @@ from __future__ import annotations
 import json
 import logging
 import os
-from asyncio import Lock, Task, get_running_loop, sleep
+from asyncio import Event, Lock, Task, get_running_loop, wait_for
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from math import isfinite, nan
 from typing import Literal
 from uuid import uuid4
 
+from anyio import CancelScope
 from litellm.repositories.accounting_delivery_repository import LedgerDatabase, LedgerTransaction
 from litellm.types.utils import UnreportedUsage, Usage
 
@@ -38,9 +40,15 @@ REQUEST_TIMEOUT_VARIABLE = "HEARTWOOD_WORKER_REQUEST_TIMEOUT_SECONDS"
 # How long a closed route waits for its scheduled producers before the worst case is
 # charged. Producers write their ledger rows right after the response ends.
 RECEIPT_GRACE_SECONDS = 30.0
+# How long admission waits for an earlier request's open outcome near the key's budget:
+# the receipt grace period and time for the estimate's transaction.
+ADMISSION_WAIT_SECONDS = 35.0
 _LOGGER = logging.getLogger(__name__)
 # The event loop keeps only weak references to tasks.
 _FALLBACKS: set[Task[None]] = set()
+# The one admission of each key that waits for an open outcome, woken when a request of
+# this process seals. The proxy runs as one replica.
+_WAITING: dict[str, Event] = {}
 _SCHEMA = "CREATE SCHEMA IF NOT EXISTS heartwood_inference"
 _CREATION_FENCES = """
 CREATE TABLE IF NOT EXISTS heartwood_inference.key_creation_fence (
@@ -166,10 +174,11 @@ class AccountingProducer:
 class RequestAccounting:
     """Close a durable admission only after the route and its producers finish."""
 
-    def __init__(self, database: LedgerDatabase, call_id: str) -> None:
+    def __init__(self, database: LedgerDatabase, call_id: str, token: str = "") -> None:
         """Hold a request open while its route can schedule accounting work."""
         self.database = database
         self.call_id = call_id
+        self.token = token
         self.dispatched = False
         self._pending: set[AccountingProducer] = set()
         self.success: AccountingProducer | None = None
@@ -180,6 +189,7 @@ class RequestAccounting:
         self._unproven = False
         self._has_delivery = False
         self._sealed = False
+        self._sealed_event = Event()
         self._fallback: Task[None] | None = None
 
     def register(self) -> AccountingProducer:
@@ -236,7 +246,10 @@ class RequestAccounting:
 
     async def _charge_after_grace(self) -> None:
         while not self._sealed:
-            await sleep(RECEIPT_GRACE_SECONDS)
+            with suppress(TimeoutError):
+                await wait_for(self._sealed_event.wait(), RECEIPT_GRACE_SECONDS)
+            if self._sealed:
+                return
             try:
                 await self._try_seal(estimate=True)
             except Exception:
@@ -260,6 +273,9 @@ class RequestAccounting:
             else:
                 await charge_worst_case(self.database, self.call_id)
             self._sealed = True
+            self._sealed_event.set()
+            if (waiting := _WAITING.get(self.token)) is not None:
+                waiting.set()
 
 
 def fresh_call_id() -> str:
@@ -337,6 +353,37 @@ def worst_case_cost(deployments: Iterable[Mapping[str, object]] | None) -> float
     return _cost(max(costs))
 
 
+def output_limit(deployments: Iterable[Mapping[str, object]] | None) -> int:
+    """Return the largest output that every deployment of a model declares."""
+    limits = []
+    for deployment in deployments or ():
+        info = deployment.get("model_info")
+        limit = info.get("max_output_tokens") if isinstance(info, Mapping) else None
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("a worker model does not declare its largest output")
+        limits.append(limit)
+    if not limits:
+        raise ValueError("a worker model has no deployment")
+    return min(limits)
+
+
+def bound_output(data: dict[str, object], limit: int) -> bool:
+    """Keep a worker request's output within its model's declared maximum.
+
+    A request that names no bound gets the maximum. One that asks for more is refused
+    with False, so no answer can exceed the declared worst case.
+    """
+    fields = ("max_tokens", "max_completion_tokens")
+    values = [data.get(field) for field in fields if data.get(field) is not None]
+    if not values:
+        data["max_tokens"] = limit
+        return True
+    return all(
+        isinstance(value, int) and not isinstance(value, bool) and 0 < value <= limit
+        for value in values
+    )
+
+
 def request_timeout() -> float:
     """Return the configured bound of one worker request, refusing a missing value."""
     try:
@@ -352,7 +399,11 @@ async def install(database: LedgerDatabase) -> None:
     """Install tracking and settle requests that a stopped proxy left open.
 
     The proxy runs as one replica that is replaced only after the previous one stopped,
-    so no open request has an owner left when it starts.
+    so no open request has an owner left when it starts. If two proxies overlapped, the
+    sweep would charge the other's running requests their worst case and refuse their
+    real deliveries: an over-charge, never a double charge.
+
+    Tables of an earlier layout are refused here rather than at the first request.
     """
     request_timeout()
     async with database.tx(timeout=_TIMEOUT) as transaction:
@@ -369,6 +420,13 @@ async def install(database: LedgerDatabase) -> None:
             _CREATION_TRIGGER,
         ):
             await transaction.execute_raw(statement)
+        await transaction.query_raw(
+            "SELECT id, token, model, worst_case, charged, estimated, sealed, has_delivery "
+            "FROM heartwood_inference.request LIMIT 0"
+        )
+        await transaction.query_raw(
+            "SELECT id, request_id, amount FROM heartwood_inference.pending_delivery LIMIT 0"
+        )
     await sweep(database)
 
 
@@ -395,23 +453,50 @@ async def creation_fenced(database: LedgerDatabase, token: str) -> bool:
 
 async def admit(
     database: LedgerDatabase, token: str, request_id: str, model: str, worst_case: float
-) -> Literal["admitted", "closed", "over-budget", "busy"]:
+) -> tuple[Literal["admitted", "closed", "over-budget", "busy"], RequestAccounting]:
     """Record an authenticated request and its worst case before starting model work.
 
-    The key's recorded spend, its enqueued charges and the worst case that its open
-    requests can still be charged must be below its budget. The proxy's own budget check
-    counts only charges that its process made, so it misses estimated charges and a
-    request whose outcome is still open. While an earlier request's outcome is open,
-    which lasts at most the receipt grace period after its response, admission waits
-    for it; a request that is still open after that wait leaves the key busy.
+    The key needs a budget. Its recorded spend, its enqueued charges and the worst case
+    that its open requests can still be charged must be below it. The proxy's own budget
+    check counts only charges that its process made, so it misses estimated charges and
+    a request whose outcome is still open.
+
+    Near the budget, one admission of the key waits for an earlier request's open
+    outcome, up to ``ADMISSION_WAIT_SECONDS``; another admission, or one still blocked
+    after the wait, leaves the key busy. Only each database attempt is shielded, so a
+    caller that goes away stops waiting.
+
+    An attempt that fails after it may have committed hands the request to the route's
+    retrying settlement, which charges a committed admission its worst case.
     """
     worst_case = _cost(worst_case)
-    deadline = get_running_loop().time() + RECEIPT_GRACE_SECONDS + 5
-    while (admission := await _try_admit(database, token, request_id, model, worst_case)) is None:
-        if get_running_loop().time() >= deadline:
-            return "busy"
-        await sleep(0.1)
-    return admission
+    accounting = RequestAccounting(database, request_id, token)
+    loop = get_running_loop()
+    deadline = loop.time() + ADMISSION_WAIT_SECONDS
+    wake: Event | None = None
+    try:
+        while True:
+            try:
+                with CancelScope(shield=True):
+                    admission = await _try_admit(database, token, request_id, model, worst_case)
+            except Exception:
+                with CancelScope(shield=True), suppress(Exception):
+                    await accounting.close_route()
+                raise
+            if admission is not None:
+                return admission, accounting
+            remaining = deadline - loop.time()
+            if remaining <= 0 or (wake is None and token in _WAITING):
+                return "busy", accounting
+            if wake is None:
+                wake = _WAITING[token] = Event()
+            wake.clear()
+            # Requests sealed by another process or the sweep wake no one, so poll too.
+            with suppress(TimeoutError):
+                await wait_for(wake.wait(), min(remaining, 1.0))
+    finally:
+        if wake is not None and _WAITING.get(token) is wake:
+            del _WAITING[token]
 
 
 async def _try_admit(
@@ -422,16 +507,18 @@ async def _try_admit(
         if not keys or keys[0]["blocked"] is True:
             return "closed"
         budget = keys[0]["max_budget"]
-        if budget is not None:
-            ((pending, open_requests),) = [
-                (_cost(row["amount"]), _cost(row["open"]))
-                for row in await transaction.query_raw(_UNAPPLIED, token)
-            ]
-            committed = _cost(keys[0]["spend"]) + pending
-            if committed >= _cost(budget):
-                return "over-budget"
-            if committed + open_requests >= _cost(budget):
-                return None
+        if budget is None:
+            # A worker key without a budget could exceed any reservation.
+            return "closed"
+        ((pending, open_requests),) = [
+            (_cost(row["amount"]), _cost(row["open"]))
+            for row in await transaction.query_raw(_UNAPPLIED, token)
+        ]
+        committed = _cost(keys[0]["spend"]) + pending
+        if committed >= _cost(budget):
+            return "over-budget"
+        if committed + open_requests >= _cost(budget):
+            return None
         await transaction.execute_raw(
             "INSERT INTO heartwood_inference.request (id, token, model, worst_case) "
             "VALUES ($1, $2, $3, $4::double precision)",

@@ -1594,6 +1594,11 @@ def test_the_synthetic_model_accepts_only_its_key_and_models(synthetic: TestClie
         ),
         ({"drained": True, "spend": 0.00225}, InferenceGatewayError),
         ({"drained": True, "spend": 0.00225, "estimated": -1}, InferenceGatewayError),
+        ({"drained": True, "spend": 0.001, "estimated": 0.002}, InferenceGatewayError),
+        (
+            {"drained": True, "spend": 0.30000000000000004, "estimated": 0.30000000000000010},
+            Spend(Decimal("0.30000000000000004"), Decimal("0.3000000000000001")),
+        ),
     ],
 )
 def test_a_drain_reply_names_its_estimated_part(

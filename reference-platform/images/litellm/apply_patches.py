@@ -126,7 +126,8 @@ def patch_worker_calls(proxy: Path) -> None:
         _CALL_ID,
         """
         from litellm.proxy.heartwood_request_accounting import (
-            RequestAccounting, admit, fresh_call_id, is_worker, token_hash, worst_case_cost,
+            RequestAccounting, admit, bound_output, fresh_call_id, is_worker, output_limit,
+            token_hash, worst_case_cost,
         )
         from litellm.proxy.heartwood_proxy_routes import REQUEST_ACCOUNTING, start_deadline
 
@@ -153,43 +154,42 @@ def patch_worker_calls(proxy: Path) -> None:
                 raise HTTPException(503, "Worker accounting is unavailable")
             if llm_router is None or not isinstance(aliased_model, str):
                 raise HTTPException(503, "Worker accounting is unavailable")
+            deployments = llm_router.registry().deployments(aliased_model)
             try:
-                worst_case = worst_case_cost(llm_router.registry().deployments(aliased_model))
+                worst_case = worst_case_cost(deployments)
+                limit = output_limit(deployments)
             except ValueError as error:
                 raise HTTPException(503, "The worker model has no declared largest cost") from error
-            accounting = RequestAccounting(prisma_client.writer_db, litellm_call_id)
-            with anyio.CancelScope(shield=True):
-                try:
-                    admission = await admit(
-                        accounting.database,
-                        token_hash(user_api_key_dict.api_key),
-                        litellm_call_id,
-                        aliased_model,
-                        worst_case,
-                    )
-                except Exception:
-                    # The admission may have committed although its reply was lost.
-                    from litellm.proxy.heartwood_request_accounting import charge_worst_case
-
-                    try:
-                        await charge_worst_case(accounting.database, litellm_call_id)
-                    except Exception:
-                        pass  # The next start of the proxy settles the request.
-                    raise
-                if admission == "over-budget":
-                    raise ProxyException(
-                        message="ExceededBudget: the worker key's recorded and pending spending"
-                        " reached its budget",
-                        type=ProxyErrorTypes.budget_exceeded,
-                        param=None,
-                        code=litellm.budget_exceeded_status_code,
-                    )
-                if admission == "busy":
-                    raise HTTPException(429, "An earlier request of the worker key is open")
-                if admission != "admitted":
-                    raise HTTPException(403, "The worker key cannot admit new requests")
-                request.scope[REQUEST_ACCOUNTING] = accounting
-                start_deadline(request.scope)
+            if not bound_output(self.data, limit):
+                raise HTTPException(
+                    400, f"A worker request may ask for at most {limit} output tokens"
+                )
+            admission, accounting = await admit(
+                prisma_client.writer_db,
+                token_hash(user_api_key_dict.api_key),
+                litellm_call_id,
+                aliased_model,
+                worst_case,
+            )
+            if admission == "over-budget":
+                raise ProxyException(
+                    message="ExceededBudget: the worker key's recorded and pending spending"
+                    " reached its budget",
+                    type=ProxyErrorTypes.budget_exceeded,
+                    param=None,
+                    code=litellm.budget_exceeded_status_code,
+                )
+            if admission == "busy":
+                raise HTTPException(
+                    429,
+                    "An earlier request of the worker key is open",
+                    headers={"Retry-After": "5"},
+                )
+            if admission != "admitted":
+                raise HTTPException(403, "The worker key cannot admit new requests")
+            # No await separates the committed admission from its owner.
+            request.scope[REQUEST_ACCOUNTING] = accounting
+            start_deadline(request.scope)
         if isinstance(accounting, RequestAccounting):
             logging_obj._heartwood_accounting = accounting
 """

@@ -204,5 +204,9 @@ class LiteLLM:
         if reply.get("drained") is False and reply.get("spend") is None:
             return None
         if reply.get("drained") is True:
-            return Spend(_amount(reply.get("spend")), _amount(reply.get("estimated")))
+            spend = Spend(_amount(reply.get("spend")), _amount(reply.get("estimated")))
+            # Both sums are of the same floating-point charges, in different orders.
+            if spend.estimated > spend.amount * Decimal("1.000000001") + Decimal("1e-12"):
+                raise InferenceGatewayError("the proxy reported an estimate above the spend")
+            return spend
         raise InferenceGatewayError("the proxy returned an invalid key drain result")
