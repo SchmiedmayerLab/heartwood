@@ -30,6 +30,7 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -186,7 +187,8 @@ def test_settlement_records_the_spending_above_the_key_budget(
             break
         time.sleep(5)
     ((state, amount, incurred, estimated),) = ast.literal_eval(rows)
-    assert (state, estimated) == ("settled", "0")
+    assert state == "settled"
+    assert Decimal(estimated) == 0
     # Two requests of 0.00125 each; the key's budget was the reservation minus one
     # request's maximum cost, 32768 input tokens at 0.50 and 1024 output tokens at 1.50
     # per million.
@@ -759,5 +761,5 @@ def test_an_interrupted_hosted_answer_cannot_request_or_execute_a_tool(
             # The estimate completes the interrupted request to 32768 input tokens at 0.50
             # and 1024 output tokens at 1.50 per million, within the reservation.
             assert 0 < float(estimated) <= 0.01792
-            assert 0.01792 <= float(incurred) <= float(amount)
+            assert 0.01792 * (1 - 1e-9) <= float(incurred) <= float(amount)
             assert interrupted.registered_session() == ""

@@ -97,6 +97,7 @@ _PROXY_TABLES = """
 CREATE TABLE "LiteLLM_VerificationToken" (
     token text PRIMARY KEY,
     spend double precision NOT NULL DEFAULT 0,
+    max_budget double precision,
     blocked boolean,
     metadata jsonb NOT NULL DEFAULT '{}',
     user_id text,
@@ -171,6 +172,22 @@ class HeldDatabase(Database):
             await self.release.wait()
 
 
+class FailingDatabase(Database):
+    """Fails the next ``failures`` transactions before they start."""
+
+    def __init__(self, url: str) -> None:
+        super().__init__(url)
+        self.failures = 0
+
+    @asynccontextmanager
+    async def tx(self, *, timeout: timedelta) -> AsyncIterator[Transaction]:
+        if self.failures:
+            self.failures -= 1
+            raise ConnectionError("the database is unavailable")
+        async with super().tx(timeout=timeout) as transaction:
+            yield transaction
+
+
 @pytest.fixture
 def database() -> Iterator[Database]:
     url = os.environ.get("HEARTWOOD_TEST_POSTGRESQL_URL")
@@ -204,7 +221,8 @@ def database() -> Iterator[Database]:
 
 async def _admit(database: Database) -> Any:  # noqa: ANN401
     call = accounting.RequestAccounting(database, accounting.fresh_call_id())
-    assert await accounting.admit(database, _TOKEN, call.call_id, _MODEL, _WORST_CASE)
+    admission = await accounting.admit(database, _TOKEN, call.call_id, _MODEL, _WORST_CASE)
+    assert admission == "admitted"
     return call
 
 
@@ -538,3 +556,110 @@ def test_a_request_without_admission_has_no_deadline(database: Database) -> None
     del database
     with pytest.raises(RuntimeError, match="no deadline"):
         routes.start_deadline({"type": "http"})
+
+
+def test_enqueued_estimates_count_against_the_key_budget(database: Database) -> None:
+    async def scenario() -> None:
+        async with database.tx(timeout=timedelta(seconds=10)) as transaction:
+            await transaction.execute_raw(
+                'UPDATE "LiteLLM_VerificationToken" SET max_budget = 0.015 WHERE token = $1',
+                _TOKEN,
+            )
+        first = await _admit(database)
+        await first.close_route()
+
+        # The estimate is enqueued but not applied, so the proxy's spend counter lacks it.
+        refused = await accounting.admit(database, _TOKEN, "hw-next", _MODEL, _WORST_CASE)
+        assert refused == "over-budget"
+        await _apply(database)
+        refused = await accounting.admit(database, _TOKEN, "hw-next", _MODEL, _WORST_CASE)
+        assert refused == "over-budget"
+        assert await _drain(database) == pytest.approx((_WORST_CASE, _WORST_CASE))
+        closed = await accounting.admit(database, _TOKEN, "hw-next", _MODEL, _WORST_CASE)
+        assert closed == "closed"
+
+    asyncio.run(scenario())
+
+
+def test_admission_waits_for_an_open_request_near_the_key_budget(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        async with database.tx(timeout=timedelta(seconds=10)) as transaction:
+            await transaction.execute_raw(
+                'UPDATE "LiteLLM_VerificationToken" SET max_budget = 0.015 WHERE token = $1',
+                _TOKEN,
+            )
+        reporting = await _admit(database)
+        reporting.expect_success()
+        await reporting.close_route()
+
+        # The open request may still be charged its worst case, which would leave too little.
+        waiting = asyncio.create_task(
+            accounting.admit(database, _TOKEN, "hw-next", _MODEL, _WORST_CASE)
+        )
+        await asyncio.sleep(0.5)
+        assert not waiting.done()
+        await _deliver(database, reporting.call_id, 0.00125)
+        reporting.success.deliveries += 1
+        await reporting.finish_success()
+        assert await waiting == "admitted"
+
+        # A request without an outcome is refused once its estimate is recorded.
+        monkeypatch.setattr(accounting, "RECEIPT_GRACE_SECONDS", 0.2)
+        silent = accounting.RequestAccounting(database, "hw-next")
+        silent.expect_success()
+        await silent.close_route()
+        refused = await accounting.admit(database, _TOKEN, "hw-last", _MODEL, _WORST_CASE)
+        assert refused == "over-budget"
+        assert (await _request(database, "hw-next"))["estimated"] == pytest.approx(_WORST_CASE)
+
+    asyncio.run(scenario())
+
+
+def test_a_proven_outcome_whose_seal_failed_is_sealed_without_an_estimate(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(accounting, "RECEIPT_GRACE_SECONDS", 0.2)
+
+    async def scenario() -> None:
+        failing = FailingDatabase(database.url)
+        call = await _admit(failing)
+        call.expect_success()
+        await _deliver(database, call.call_id, 0.00125)
+        call.success.deliveries += 1
+        await call.close_route()
+
+        failing.failures = 1
+        with pytest.raises(ConnectionError):
+            await call.finish_success()
+        await asyncio.sleep(0.5)
+
+        row = await _request(database, call.call_id)
+        assert (row["sealed"], row["estimated"]) == (True, None)
+        await _apply(database)
+        assert await _drain(database) == pytest.approx((0.00125, 0))
+
+    asyncio.run(scenario())
+
+
+def test_a_failed_settlement_does_not_replace_the_callback_error(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(accounting, "RECEIPT_GRACE_SECONDS", 0.2)
+
+    async def scenario() -> None:
+        failing = FailingDatabase(database.url)
+        call = await _admit(failing)
+        producer = call.register()
+        await call.close_route()
+
+        failing.failures = 1
+        await accounting.release_producer(producer)
+        assert not (await _request(database, call.call_id))["sealed"]
+        await asyncio.sleep(0.5)
+
+        row = await _request(database, call.call_id)
+        assert (row["sealed"], row["estimated"]) == (True, pytest.approx(_WORST_CASE))
+
+    asyncio.run(scenario())

@@ -26,6 +26,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from math import isfinite, nan
+from typing import Literal
 from uuid import uuid4
 
 from litellm.repositories.accounting_delivery_repository import LedgerDatabase, LedgerTransaction
@@ -102,7 +103,8 @@ CREATE INDEX IF NOT EXISTS request_token ON heartwood_inference.request (token)
 _DELIVERIES = """
 CREATE TABLE IF NOT EXISTS heartwood_inference.pending_delivery (
     id text PRIMARY KEY,
-    request_id text NOT NULL REFERENCES heartwood_inference.request(id) ON DELETE CASCADE
+    request_id text NOT NULL REFERENCES heartwood_inference.request(id) ON DELETE CASCADE,
+    amount double precision NOT NULL
 )
 """
 _DELIVERIES_INDEX = """
@@ -110,7 +112,7 @@ CREATE INDEX IF NOT EXISTS pending_delivery_request
 ON heartwood_inference.pending_delivery (request_id)
 """
 _LOCK_KEY = """
-SELECT blocked, spend FROM "LiteLLM_VerificationToken"
+SELECT blocked, spend, max_budget FROM "LiteLLM_VerificationToken"
 WHERE token = $1 AND metadata->>'purpose' = 'worker' AND metadata->>'heartwood_accounting' = '1'
 FOR UPDATE
 """
@@ -122,6 +124,20 @@ FROM heartwood_inference.request AS request
 JOIN "LiteLLM_VerificationToken" AS worker_key ON worker_key.token = request.token
 WHERE request.id = $1 AND NOT request.sealed
 FOR UPDATE OF request
+"""
+# What the key's spend does not show yet: enqueued charges, and what open requests can
+# still be charged up to their worst case.
+_UNAPPLIED = """
+SELECT COALESCE((
+    SELECT SUM(pending.amount)
+    FROM heartwood_inference.pending_delivery AS pending
+    JOIN heartwood_inference.request AS request ON request.id = pending.request_id
+    WHERE request.token = $1
+), 0) AS amount, COALESCE((
+    SELECT SUM(GREATEST(worst_case - charged, 0))
+    FROM heartwood_inference.request
+    WHERE token = $1 AND NOT sealed
+), 0) AS open
 """
 _ORPHANS = "SELECT id FROM heartwood_inference.request WHERE NOT sealed ORDER BY id"
 _ENQUEUE_ESTIMATE = """
@@ -229,9 +245,14 @@ class RequestAccounting:
                 return
             if not estimate and self._pending:
                 return
-            if not estimate and self._saw_terminal_receipt and not self._unproven:
-                async with self.database.tx(timeout=_TIMEOUT) as transaction:
-                    await seal(transaction, self.call_id, no_charge=not self._has_delivery)
+            # A proven outcome is sealed as such, also when an earlier seal failed.
+            if self._saw_terminal_receipt and not self._unproven and not self._pending:
+                try:
+                    async with self.database.tx(timeout=_TIMEOUT) as transaction:
+                        await seal(transaction, self.call_id, no_charge=not self._has_delivery)
+                except ValueError:
+                    # The recorded deliveries contradict the outcome.
+                    await charge_worst_case(self.database, self.call_id)
             else:
                 await charge_worst_case(self.database, self.call_id)
             self._sealed = True
@@ -257,9 +278,16 @@ def is_worker(metadata: object) -> bool:
 
 
 async def release_producer(producer: object) -> None:
-    """End a producer handed to a callback once that callback returns or fails."""
+    """End a producer handed to a callback once that callback returns or fails.
+
+    A failed settlement is logged and left to the route's fallback or the next start,
+    so it does not replace the callback's own exception.
+    """
     if isinstance(producer, AccountingProducer):
-        await producer.request.release(producer)
+        try:
+            await producer.request.release(producer)
+        except Exception:
+            _LOGGER.exception("Could not settle worker request %s", producer.request.call_id)
 
 
 def mark_success(logging: object) -> None:
@@ -362,13 +390,43 @@ async def creation_fenced(database: LedgerDatabase, token: str) -> bool:
 
 async def admit(
     database: LedgerDatabase, token: str, request_id: str, model: str, worst_case: float
-) -> bool:
-    """Record an authenticated request and its worst case before starting model work."""
+) -> Literal["admitted", "closed", "over-budget"]:
+    """Record an authenticated request and its worst case before starting model work.
+
+    The key's recorded spend, its enqueued charges and the worst case that its open
+    requests can still be charged must be below its budget. The proxy's own budget check
+    counts only charges that its process made, so it misses estimated charges and a
+    request whose outcome is still open. While an earlier request's outcome is open,
+    which lasts at most the receipt grace period after its response, admission waits
+    for it before refusing.
+    """
     worst_case = _cost(worst_case)
+    deadline = get_running_loop().time() + RECEIPT_GRACE_SECONDS + 5
+    while (admission := await _try_admit(database, token, request_id, model, worst_case)) is None:
+        if get_running_loop().time() >= deadline:
+            return "over-budget"
+        await sleep(0.1)
+    return admission
+
+
+async def _try_admit(
+    database: LedgerDatabase, token: str, request_id: str, model: str, worst_case: float
+) -> Literal["admitted", "closed", "over-budget"] | None:
     async with database.tx(timeout=_TIMEOUT) as transaction:
         keys = await transaction.query_raw(_LOCK_KEY, token)
         if not keys or keys[0]["blocked"] is True:
-            return False
+            return "closed"
+        budget = keys[0]["max_budget"]
+        if budget is not None:
+            ((pending, open_requests),) = [
+                (_cost(row["amount"]), _cost(row["open"]))
+                for row in await transaction.query_raw(_UNAPPLIED, token)
+            ]
+            committed = _cost(keys[0]["spend"]) + pending
+            if committed >= _cost(budget):
+                return "over-budget"
+            if committed + open_requests >= _cost(budget):
+                return None
         await transaction.execute_raw(
             "INSERT INTO heartwood_inference.request (id, token, model, worst_case) "
             "VALUES ($1, $2, $3, $4::double precision)",
@@ -377,7 +435,7 @@ async def admit(
             model,
             worst_case,
         )
-        return True
+        return "admitted"
 
 
 async def expect_delivery(
@@ -398,9 +456,11 @@ async def expect_delivery(
     if updated != 1:
         raise ValueError("accounting delivery has no open inference request")
     await transaction.execute_raw(
-        "INSERT INTO heartwood_inference.pending_delivery (id, request_id) VALUES ($1, $2)",
+        "INSERT INTO heartwood_inference.pending_delivery (id, request_id, amount) "
+        "VALUES ($1, $2, $3::double precision)",
         delivery_id,
         request_id,
+        _cost(spend),
     )
 
 
@@ -476,9 +536,11 @@ async def charge_worst_case(database: LedgerDatabase, request_id: str) -> float 
                 json.dumps(_estimate_payload(request_id, row, amount)),
             )
             await transaction.execute_raw(
-                "INSERT INTO heartwood_inference.pending_delivery (id, request_id) VALUES ($1, $2)",
+                "INSERT INTO heartwood_inference.pending_delivery (id, request_id, amount) "
+                "VALUES ($1, $2, $3::double precision)",
                 delivery_id,
                 request_id,
+                amount,
             )
         await transaction.execute_raw(
             "UPDATE heartwood_inference.request SET sealed = true, "

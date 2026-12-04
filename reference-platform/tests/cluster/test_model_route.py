@@ -372,15 +372,16 @@ def test_finish_without_terminal_usage_is_charged_the_worst_case(proxy: Proxy) -
         proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})
 
 
-def test_a_held_stream_ends_at_the_request_deadline_and_is_charged_the_worst_case(
+def test_a_trickling_stream_ends_at_the_request_deadline_and_is_charged_the_worst_case(
     proxy: Proxy,
 ) -> None:
     worker = proxy.generate([SYNTHETIC], WORKER_ROUTES, 1.0, worker=True)
     token = _hash(worker)
-    # The synthetic model holds this stream for 60 seconds unless it is released.
+    # The synthetic model sends an empty chunk each second for five minutes, so only the
+    # proxy's deadline, not a read timeout, ends this stream.
     body = {
         "model": SYNTHETIC,
-        "messages": [{"role": "user", "content": f"synthetic:settlement:hold:{uuid4().hex}"}],
+        "messages": [{"role": "user", "content": f"synthetic:settlement:trickle:{uuid4().hex}"}],
         "stream": True,
     }
     try:

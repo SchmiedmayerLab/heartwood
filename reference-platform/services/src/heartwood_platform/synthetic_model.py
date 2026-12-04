@@ -53,7 +53,9 @@ INTERRUPT = "synthetic:interrupt"
 SCRIPT = "synthetic:script"
 USAGE = {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500}
 _MAX_BODY = 4 * 1024 * 1024
-_SETTLEMENT_PROBE = re.compile(r"synthetic:settlement:(hold|release|drop-usage):([a-f0-9]{32})")
+_SETTLEMENT_PROBE = re.compile(
+    r"synthetic:settlement:(hold|release|drop-usage|trickle):([a-f0-9]{32})"
+)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -293,6 +295,13 @@ def create_app(settings: Settings) -> Starlette:
                     held_streams.pop(marker, None)
             else:
                 yield f"data: {json.dumps(first)}\n\n"
+            if settlement_probe is not None and settlement_probe[1] == "trickle":
+                # An empty chunk each second for five minutes, so no read timeout ends it.
+                _LOGGER.warning("Synthetic settlement probe is trickling %s", settlement_probe[2])
+                empty = {**first, "choices": [{"index": 0, "delta": {}, "finish_reason": None}]}
+                for _ in range(300):
+                    await asyncio.sleep(1)
+                    yield f"data: {json.dumps(empty)}\n\n"
             if interrupted is not None:
                 raise _InterruptedAnswerError(interrupted)
             last = {

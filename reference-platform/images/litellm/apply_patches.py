@@ -159,13 +159,32 @@ def patch_worker_calls(proxy: Path) -> None:
                 raise HTTPException(503, "The worker model has no declared largest cost") from error
             accounting = RequestAccounting(prisma_client.writer_db, litellm_call_id)
             with anyio.CancelScope(shield=True):
-                if not await admit(
-                    accounting.database,
-                    token_hash(user_api_key_dict.api_key),
-                    litellm_call_id,
-                    aliased_model,
-                    worst_case,
-                ):
+                try:
+                    admission = await admit(
+                        accounting.database,
+                        token_hash(user_api_key_dict.api_key),
+                        litellm_call_id,
+                        aliased_model,
+                        worst_case,
+                    )
+                except Exception:
+                    # The admission may have committed although its reply was lost.
+                    from litellm.proxy.heartwood_request_accounting import charge_worst_case
+
+                    try:
+                        await charge_worst_case(accounting.database, litellm_call_id)
+                    except Exception:
+                        pass  # The next start of the proxy settles the request.
+                    raise
+                if admission == "over-budget":
+                    raise ProxyException(
+                        message="ExceededBudget: the worker key's recorded and pending spending"
+                        " reached its budget",
+                        type=ProxyErrorTypes.budget_exceeded,
+                        param=None,
+                        code=litellm.budget_exceeded_status_code,
+                    )
+                if admission != "admitted":
                     raise HTTPException(403, "The worker key cannot admit new requests")
                 request.scope[REQUEST_ACCOUNTING] = accounting
                 start_deadline(request.scope)
