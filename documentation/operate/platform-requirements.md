@@ -332,7 +332,7 @@ The Kubernetes driver deletes a sandbox as follows, and Heartwood's revocation e
   A deletion sent while the creation call is in flight waits until that call returns or is refused with `FAILED_PRECONDITION`, and Heartwood sends it again.
   A deletion that arrives before the gateway has a record of the sandbox answers `ALREADY_ABSENT`, and the gateway then rejects the creation as described above.
 - The driver finds the Sandbox resource by its sandbox ID label and deletes it with UID and resource version preconditions.
-  It then waits until the workload pod and the Sandbox resource are gone.
+  It then waits a bounded time for the workload pod and checks the Sandbox resource once, and answers `COMPLETED` also when neither is confirmed gone.
   It does not wait for the supervisor pod, which can remain for its termination grace period after the gateway answers `COMPLETED`.
 - The preconditions fail with a conflict when another writer changed the Sandbox resource between the driver's lookup and its delete.
   The Agent Sandbox controller's status updates, the driver's bootstrap completion and its periodic reconciliation are such writers, mostly around pod start and readiness.
