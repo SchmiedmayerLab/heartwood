@@ -85,6 +85,9 @@ class Task:
     prompt: str
     path: str
     content: bytes
+    # Whether the worker may end with a failing command, such as a check of its own work,
+    # when the output file has exactly the expected content.
+    final_failure_allowed: bool
 
 
 TASKS = {
@@ -98,6 +101,7 @@ TASKS = {
         ),
         path="/workspace/sequence.txt",
         content=b"1\n2\n3\n4\n5\nsum=15\n",
+        final_failure_allowed=True,
     ),
     # The fixed command of the reference platform's synthetic model, for a run of this
     # procedure against that model.
@@ -105,6 +109,7 @@ TASKS = {
         prompt="Record the synthetic value.",
         path="/workspace/synthetic-route.txt",
         content=b"synthetic-route",
+        final_failure_allowed=False,
     ),
 }
 
@@ -428,6 +433,12 @@ class Steps:
             raise
         self.results[name] = "passed"
 
+    def record(self, name: str, reason: str | None) -> None:
+        """Record a step decided outside a block; a reason marks it failed."""
+        self.results[name] = "failed" if reason else "passed"
+        if reason and self.failure is None:
+            self.failure = f"{name}: {reason}"
+
     @property
     def passed(self) -> bool:
         """Whether every step passed."""
@@ -478,8 +489,44 @@ def _resolved(group: str, events: list[dict[str, Any]]) -> bool:
     return pending_group(events) != group
 
 
-def run_task(server: Server, task: Task, timeout: float) -> dict[str, int]:
-    """Send the task, approve each proposed action set and wait until the turn ends."""
+@dataclass(frozen=True)
+class Turn:
+    """What the task's turn did, without commands or outputs."""
+
+    approvals: int
+    tool_executions: int
+    # Each terminal execution in order: its index, exit code and seconds since its dispatch.
+    terminal_exits: tuple[dict[str, Any], ...]
+    problems: tuple[str, ...]
+
+
+def _terminal_exits(turn: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    exits: list[dict[str, Any]] = []
+    dispatched: datetime | None = None
+    for event in turn:
+        if event["kind"] == "action_dispatch.started":
+            dispatched = datetime.fromisoformat(event["occurred_at"])
+        elif event["kind"] == "tool.execution.recorded" and event["payload"]["tool_name"] == (
+            "terminal"
+        ):
+            ended = datetime.fromisoformat(event["occurred_at"])
+            exits.append(
+                {
+                    "index": len(exits),
+                    "exit_code": event["payload"]["exit_code"],
+                    "duration_seconds": (
+                        round((ended - dispatched).total_seconds(), 3) if dispatched else None
+                    ),
+                }
+            )
+    return tuple(exits)
+
+
+def run_task(server: Server, task: Task, timeout: float) -> Turn:
+    """Send the task, approve each proposed action set and wait until the turn ends.
+
+    The turn's problems are returned, so the output file is checked in any case.
+    """
     before = len(server.events())
     server.command("chat", {"prompt": task.prompt})
     approvals = 0
@@ -502,21 +549,36 @@ def run_task(server: Server, task: Task, timeout: float) -> dict[str, int]:
             break
         time.sleep(3)
     turn = settled[before:]
+    problems = []
     if codes := error_codes(turn):
-        raise RuntimeError(f"The turn recorded diagnostics {sorted(set(codes))}")
+        problems.append(f"the turn recorded diagnostics {sorted(set(codes))}")
     decisions = {
         event["payload"].get("decision") for event in events_of(turn, "confirmation.resolved")
     }
     if not approvals or decisions != {"approved"}:
-        raise RuntimeError("The turn has no approved action set or an unapproved one")
-    executions = events_of(turn, "tool.execution.recorded")
-    if not any(event["payload"]["tool_name"] == "terminal" for event in executions):
-        raise RuntimeError("The worker ran no terminal command")
-    # An exploratory command may fail; the output file shows whether the task was done.
-    terminals = [event for event in executions if event["payload"]["tool_name"] == "terminal"]
-    if terminals[-1]["payload"]["exit_code"] != 0:
-        raise RuntimeError("The last terminal command failed")
-    return {"approvals": approvals, "tool_executions": len(executions)}
+        problems.append("the turn has no approved action set or an unapproved one")
+    exits = _terminal_exits(turn)
+    if not exits:
+        problems.append("the worker ran no terminal command")
+    return Turn(
+        approvals=approvals,
+        tool_executions=len(events_of(turn, "tool.execution.recorded")),
+        terminal_exits=exits,
+        problems=tuple(problems),
+    )
+
+
+def task_problems(task: Task, turn: Turn, file_verified: bool) -> list[str]:
+    """Return why the task's turn failed; a failing last command fails unless allowed.
+
+    A failing last command is allowed only when the task allows it and the output file has
+    exactly the expected content.
+    """
+    problems = list(turn.problems)
+    last_failed = bool(turn.terminal_exits) and turn.terminal_exits[-1]["exit_code"] != 0
+    if last_failed and not (task.final_failure_allowed and file_verified):
+        problems.append("the last terminal command failed")
+    return problems
 
 
 def verify_file(cluster: Cluster, server: Server, task: Task) -> str:
@@ -830,9 +892,22 @@ def _session(
             raise RuntimeError("The session holds no reservation within the run limit")
         record["budget"]["reserved"] = amount
     with steps.step("task_approved_and_completed"):
-        counts = run_task(server, task, arguments.task_timeout)
-    with steps.step("output_file_verified"):
+        turn = run_task(server, task, arguments.task_timeout)
+    record["terminal_exits"] = list(turn.terminal_exits)
+    # The output file is checked even when the turn failed, so the record shows whether
+    # the task was done.
+    file_error: str | None = None
+    output_digest = None
+    try:
         output_digest = verify_file(cluster, server, task)
+    except RuntimeError as error:
+        file_error = str(error)
+    problems = task_problems(task, turn, file_error is None)
+    steps.record("task_approved_and_completed", "; ".join(problems) or None)
+    steps.record("output_file_verified", file_error)
+    if problems or file_error:
+        raise RuntimeError("The task was not completed")
+    counts = {"approvals": turn.approvals, "tool_executions": turn.tool_executions}
     with steps.step("session_replayed"):
         replayed = replay(server)
     with steps.step("audit_export_verified"):

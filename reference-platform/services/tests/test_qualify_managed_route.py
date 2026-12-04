@@ -315,3 +315,63 @@ def test_a_cluster_with_other_images_or_another_commit_is_refused(
     cluster = _cluster_with_record(monkeypatch, {}, values)
     with pytest.raises(SystemExit, match="no build record"):
         qualifier.check_provenance(cluster, commit)
+
+
+def _event(kind: str, at: str, **payload: Any) -> dict[str, Any]:  # noqa: ANN401
+    return {"kind": kind, "occurred_at": f"2026-12-04T10:00:{at}+00:00", "payload": payload}
+
+
+def test_terminal_exits_are_recorded_in_order_without_content() -> None:
+    turn = [
+        _event("action_dispatch.started", "00"),
+        _event("tool.execution.recorded", "02", tool_name="terminal", exit_code=0, result="x"),
+        _event("action_dispatch.started", "10"),
+        _event("tool.execution.recorded", "10.5", tool_name="file_editor", exit_code=0),
+        _event("tool.execution.recorded", "13", tool_name="terminal", exit_code=1, result="y"),
+    ]
+    assert qualifier._terminal_exits(turn) == (
+        {"index": 0, "exit_code": 0, "duration_seconds": 2.0},
+        {"index": 1, "exit_code": 1, "duration_seconds": 3.0},
+    )
+
+
+@pytest.mark.parametrize(
+    ("task", "last_exit", "file_verified", "failed"),
+    [
+        ("sequence", 0, True, False),
+        ("sequence", 1, True, False),
+        ("sequence", 1, False, True),
+        ("synthetic-route", 1, True, True),
+        ("synthetic-route", 0, True, False),
+    ],
+)
+def test_a_failing_last_command_passes_only_with_the_exact_output_file(
+    task: str, last_exit: int, file_verified: bool, failed: bool
+) -> None:
+    turn = qualifier.Turn(
+        approvals=1,
+        tool_executions=2,
+        terminal_exits=(
+            {"index": 0, "exit_code": 0, "duration_seconds": 1.0},
+            {"index": 1, "exit_code": last_exit, "duration_seconds": 1.0},
+        ),
+        problems=(),
+    )
+    problems = qualifier.task_problems(qualifier.TASKS[task], turn, file_verified)
+    assert bool(problems) is failed
+
+
+def test_the_turns_own_problems_fail_the_task() -> None:
+    turn = qualifier.Turn(
+        approvals=0, tool_executions=0, terminal_exits=(), problems=("no approval",)
+    )
+    assert qualifier.task_problems(qualifier.TASKS["sequence"], turn, True) == ["no approval"]
+
+
+def test_a_step_decided_outside_a_block_names_the_first_failure() -> None:
+    steps = qualifier.Steps()
+    steps.record("task_approved_and_completed", "the last terminal command failed")
+    steps.record("output_file_verified", None)
+    assert steps.results["task_approved_and_completed"] == "failed"
+    assert steps.results["output_file_verified"] == "passed"
+    assert steps.failure == "task_approved_and_completed: the last terminal command failed"
