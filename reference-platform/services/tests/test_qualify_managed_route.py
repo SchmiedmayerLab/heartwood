@@ -164,12 +164,15 @@ def _arguments(**values: str | None) -> argparse.Namespace:
 
 def test_a_key_from_the_environment_leaves_it(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ROUTE_TEST_KEY", _KEY)
-    assert qualifier.read_key(_arguments(api_key_env="ROUTE_TEST_KEY")) == _KEY
+    arguments = _arguments(api_key_env="ROUTE_TEST_KEY")
+    taken = qualifier.take_environment_key(arguments)
     # Later child processes do not inherit it.
     assert "ROUTE_TEST_KEY" not in qualifier.os.environ
+    assert qualifier.read_key(arguments, taken) == _KEY
     monkeypatch.setenv("ROUTE_TEST_KEY", "")
     with pytest.raises(SystemExit, match="empty"):
-        qualifier.read_key(_arguments(api_key_env="ROUTE_TEST_KEY"))
+        qualifier.read_key(arguments, qualifier.take_environment_key(arguments))
+    assert qualifier.take_environment_key(_arguments()) is None
 
 
 def test_a_key_from_the_keychain_is_read_and_never_printed(
@@ -183,12 +186,12 @@ def test_a_key_from_the_keychain_is_read_and_never_printed(
 
     monkeypatch.setattr(qualifier.subprocess, "run", security)
     arguments = _arguments(keychain_service="example.service", keychain_account="example")
-    assert qualifier.read_key(arguments) == _KEY
+    assert qualifier.read_key(arguments, None) == _KEY
     assert calls == [
         ["security", "find-generic-password", "-s", "example.service", "-a", "example", "-w"]
     ]
     assert _KEY not in "".join(capsys.readouterr())
-    assert qualifier.read_key(_arguments()) is None
+    assert qualifier.read_key(_arguments(), None) is None
 
 
 def test_the_key_reaches_kubectl_only_on_standard_input(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -268,3 +271,33 @@ def test_the_declared_token_limits_are_required(
     monkeypatch.setattr(qualifier, "run", lambda _: pytest.fail("the run started"))
     with pytest.raises(SystemExit):
         qualifier.main()
+
+
+def _cluster_with_record(
+    monkeypatch: pytest.MonkeyPatch, data: dict[str, str], values: dict[str, Any]
+) -> Any:  # noqa: ANN401
+    class Recorded:
+        context = "kind-test"
+
+        def kubectl(self, *_: str) -> subprocess.CompletedProcess[str]:
+            document = json.dumps({"data": data})
+            return subprocess.CompletedProcess([], 0, stdout=document, stderr="")
+
+    monkeypatch.setattr(qualifier, "installed_values", lambda _: values)
+    return Recorded()
+
+
+def test_a_cluster_with_other_images_or_another_commit_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values = {"images": {"litellm": "registry.test/litellm@sha256:" + "1" * 64}}
+    images = json.dumps(qualifier.deployed_images(values))
+    commit = "0" * 40
+    cluster = _cluster_with_record(monkeypatch, {"commit": commit, "images": images}, values)
+    qualifier.check_provenance(cluster, commit)
+    with pytest.raises(SystemExit, match="not built from"):
+        qualifier.check_provenance(cluster, "1" * 40)
+    upgraded = {"images": {"litellm": "registry.test/litellm@sha256:" + "2" * 64}}
+    cluster = _cluster_with_record(monkeypatch, {"commit": commit, "images": images}, upgraded)
+    with pytest.raises(SystemExit, match="installed images differ"):
+        qualifier.check_provenance(cluster, commit)

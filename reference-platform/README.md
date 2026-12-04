@@ -942,9 +942,9 @@ It also copies the supervisor and sandbox runtime images of the OpenShell releas
 
 `tools/qualify_managed_route.py` runs one coding task with a capable model behind the model route and writes a record of the run.
 It needs Python 3.12 or later and the tools of [Local Cluster](#local-cluster).
-`platform` builds the images of a clean checkout, creates the kind cluster, installs the chart as [Worker Qualification](#worker-qualification) does, and records the commit in the ConfigMap `managed-route-build`; `--gateway-artifacts` reuses a gateway build, and `--uv` names the uv executable of the version that `deploy/build-worker-candidate.py` requires.
+`platform` builds the images of a clean checkout, creates the kind cluster, installs the chart as [Worker Qualification](#worker-qualification) does, and records the commit and the installed image references in the ConfigMap `managed-route-build`; `--gateway-artifacts` reuses a gateway build, and `--uv` names the uv executable of the version that `deploy/build-worker-candidate.py` requires.
 It reuses a cluster on which the chart is installed.
-`run` requires a clean checkout of the commit that `managed-route-build` names.
+`run` requires a clean checkout of the commit that `managed-route-build` names and refuses a cluster whose installed image references differ from the recorded ones; it reads the Keychain only after these checks.
 
 `run` adds an OpenAI-compatible model to `inference.models` under the name `--route-model`, with the API base URL `--base-url`, the provider's model identifier `--model-id`, the request limits `--max-input-tokens` and `--max-output-tokens`, and token prices `--input-price` and `--output-price` in USD per million tokens, and makes it the worker's model.
 LiteLLM does not enforce the declared request limits, so they must not be lower than the limits the model itself enforces.
@@ -978,5 +978,16 @@ python3 reference-platform/tools/qualify_managed_route.py run --cluster heartwoo
   --task synthetic-route --api-key-secret synthetic-model/api-key --output "$(mktemp -d)/route"
 ```
 
+A run with a capable model reads its key from the Keychain:
+
+```bash
+python3 reference-platform/tools/qualify_managed_route.py run --cluster heartwood-route \
+  --base-url https://provider.example/v1 --model-id MODEL \
+  --input-price 2 --output-price 10 --max-input-tokens 200000 --max-output-tokens 16384 \
+  --project-budget 50 --keychain-service SERVICE --keychain-account ACCOUNT \
+  --output "$(mktemp -d)/route"
+```
+
 The model, its prices and the limits stay installed after the run, so the cluster serves this qualification only.
+An earlier route model keeps its reference to the deleted Secret, so use one `--route-model` per cluster; a run with another route model needs a new cluster.
 Delete the cluster with `bash reference-platform/cluster/delete-cluster.sh heartwood-route`.

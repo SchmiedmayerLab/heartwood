@@ -7,7 +7,8 @@
 """Run one coding task with a capable model behind the reference platform's model route.
 
 `platform` builds the images from a clean checkout, creates a kind cluster with them,
-installs the platform chart and records the commit in the ConfigMap managed-route-build.
+installs the platform chart and records the commit and the installed image references in
+the ConfigMap managed-route-build.
 It reuses a named cluster on which the chart is installed.
 
 `run` adds an OpenAI-compatible model to the route's LiteLLM proxy and runs one coding
@@ -17,7 +18,8 @@ the session is replayed by a restarted gateway, and its audit export is verified
 route's price per token and two limits bound the spending: each session reserves at most
 the run limit, and the project's sessions together at most the project limit. The run
 writes a record without prompts, outputs or credentials to its output directory. It
-requires a clean checkout of the commit from which the cluster's images were built.
+requires a clean checkout of the commit from which the cluster's images were built, and
+the image references that `platform` installed.
 
 The model's API key comes from an existing Secret of the platform namespace, from an
 environment variable, or from the macOS login Keychain. A key read from the environment
@@ -265,11 +267,17 @@ def _output(arguments: list[str], **options: Any) -> str:  # noqa: ANN401
     return _run(arguments, capture_output=True, **options).stdout
 
 
-def read_key(arguments: argparse.Namespace) -> str | None:
+def take_environment_key(arguments: argparse.Namespace) -> str | None:
+    """Remove the key's environment variable, so no child process inherits it."""
+    if not arguments.api_key_env:
+        return None
+    return os.environ.pop(arguments.api_key_env, "")
+
+
+def read_key(arguments: argparse.Namespace, environment_key: str | None) -> str | None:
     """Return the model's API key from the environment or the Keychain, or None."""
     if arguments.api_key_env:
-        # No child process inherits the variable.
-        key = os.environ.pop(arguments.api_key_env, "")
+        key = environment_key or ""
     elif arguments.keychain_service:
         found = subprocess.run(
             [
@@ -319,6 +327,29 @@ def deployed_images(values: dict[str, Any]) -> dict[str, str]:
     return dict(sorted(images.items()))
 
 
+def installed_values(context: str) -> dict[str, Any]:
+    """Return the user-supplied values of the installed chart."""
+    helm = ["helm", "--kube-context", context, "--namespace", PLATFORM]
+    values: dict[str, Any] = json.loads(
+        _output([*helm, "get", "values", "heartwood-platform", "--output", "json"])
+    )
+    return values
+
+
+def check_provenance(cluster: Cluster, commit: str) -> None:
+    """Refuse a cluster whose images are not the ones `platform` built from this commit."""
+    built = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", f"configmap/{BUILD_RECORD}", "--output=json"
+    )
+    data = json.loads(built.stdout)["data"] if not built.returncode else {}
+    if data.get("commit") != commit:
+        raise SystemExit(
+            f"The cluster's images were not built from {commit}; run `platform` on a new cluster."
+        )
+    if json.loads(data.get("images", "null")) != deployed_images(installed_values(cluster.context)):
+        raise SystemExit("The installed images differ from the ones that `platform` installed.")
+
+
 def configure_route(name: str, route: Route, budget: Budget) -> dict[str, str]:
     """Upgrade the installed chart with the route model and the run's limits.
 
@@ -326,7 +357,7 @@ def configure_route(name: str, route: Route, budget: Budget) -> dict[str, str]:
     """
     context = f"kind-{name}"
     helm = ["helm", "--kube-context", context, "--namespace", PLATFORM]
-    values = json.loads(_output([*helm, "get", "values", "heartwood-platform", "--output", "json"]))
+    values = installed_values(context)
     computed = json.loads(
         _output([*helm, "get", "values", "heartwood-platform", "--all", "--output", "json"])
     )
@@ -662,21 +693,18 @@ def run(arguments: argparse.Namespace) -> None:
         route, budget = _limits(arguments, secret_name, secret_key)
     except ValueError as error:
         raise SystemExit(f"Invalid route or limits: {error}.") from None
-    # Read before any child process starts, so none inherits a key variable.
-    key = read_key(arguments)
+    # Before any child process starts, so none inherits a key variable.
+    environment_key = take_environment_key(arguments)
     commit = _clean_checkout()
     cluster = Cluster(f"kind-{arguments.cluster}")
-    built = cluster.kubectl(
-        "get", f"--namespace={PLATFORM}", f"configmap/{BUILD_RECORD}", "--output=json"
-    )
-    if built.returncode or json.loads(built.stdout)["data"].get("commit") != commit:
-        raise SystemExit(
-            f"The cluster's images were not built from {commit}; run `platform` on a new cluster."
-        )
+    check_provenance(cluster, commit)
     if arguments.api_key_secret:
         found = cluster.kubectl("get", f"--namespace={PLATFORM}", f"secret/{secret_name}")
         if found.returncode:
             raise SystemExit(f"The platform has no Secret {secret_name}.")
+    # Only a run that passed these checks reads the Keychain.
+    key = read_key(arguments, environment_key)
+    del environment_key
     output: Path = arguments.output
     output.mkdir(parents=True, exist_ok=False)
     steps = Steps()
@@ -946,12 +974,13 @@ def platform(arguments: argparse.Namespace) -> None:
             *(f"--set-json={key}={json.dumps(value)}" for key, value in lists.items()),
         ]
     )
+    images_installed = deployed_images(installed_values(f"kind-{name}"))
     Cluster(f"kind-{name}").apply(
         {
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": {"name": BUILD_RECORD, "namespace": PLATFORM},
-            "data": {"commit": revision, "tag": tag},
+            "data": {"commit": revision, "tag": tag, "images": json.dumps(images_installed)},
         }
     )
     print(f"The cluster {name} runs the reference platform of {revision}.")
