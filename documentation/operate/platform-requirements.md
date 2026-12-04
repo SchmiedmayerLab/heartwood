@@ -323,6 +323,26 @@ The revocation and cleanup evidence depends on these behaviors, which the unmodi
   The gateway reports this behavior as capability `openshell.compute.create-rejects-deleted-name` on its compute driver.
   Heartwood records an unanswered creation as never created only when this gateway answers `ALREADY_ABSENT` to a deletion of the attempt's name.
 
+The Kubernetes driver deletes a sandbox as follows, and Heartwood's revocation evidence depends on each step:
+
+- The driver's creation call creates the Sandbox resource, its NetworkPolicies and Services, and the supervisor pod before it returns.
+  The Agent Sandbox controller then creates the workload pod with an owner reference to the Sandbox resource, and the pod starts only after the driver removes its scheduling gate.
+  Nothing the driver creates appears after the creation call returns except through the Sandbox resource, which owns the workload pod, so this driver needs no counterpart of `docker-provisioning.patch`.
+- The gateway runs the creation and the deletion of one sandbox under one lifecycle gate.
+  A deletion sent while the creation call is in flight waits until that call returns or is refused with `FAILED_PRECONDITION`, and Heartwood sends it again.
+  A deletion that arrives before the gateway has a record of the sandbox answers `ALREADY_ABSENT`, and the gateway then rejects the creation as described above.
+- The driver finds the Sandbox resource by its sandbox ID label and deletes it with UID and resource version preconditions.
+  It then waits a bounded time for the workload pod and checks the Sandbox resource once, and answers `COMPLETED` also when neither is confirmed gone.
+  It does not wait for the supervisor pod, which can remain for its termination grace period after the gateway answers `COMPLETED`.
+- The preconditions fail with a conflict when another writer changed the Sandbox resource between the driver's lookup and its delete.
+  The Agent Sandbox controller's status updates, the driver's bootstrap completion and its periodic reconciliation are such writers, mostly around pod start and readiness.
+  The upstream release reports the conflict as absence: the gateway removes its record and answers `COMPLETED` while the Sandbox resource and both pods remain, a ready worker keeps running with its mounts, and no later gateway call can remove it.
+  With `kubernetes-delete-conflict.patch` the conflict is an error, the gateway keeps its record of the sandbox, and Heartwood sends the deletion again.
+- The driver removes a sandbox whose bootstrap never completes after a configurable grace period.
+
+Because `COMPLETED` does not show that every pod is gone, revocation through the Kubernetes driver requires that the cluster show neither the Sandbox resource nor any pod of the attempt, as described in [Worker Attempt Ownership](../architecture/system.md#worker-attempt-ownership).
+The drill `kubernetes-delete-conflict.v1` in the [Kubernetes driver qualification](../architecture/testing.md#kubernetes-driver-qualification) changes the Sandbox resource during a deletion and checks this retry and absence.
+
 Heartwood sends the worker attempt's identifier as the `request_id` of its creation request.
 Within the gateway's replay window, counted from the completion of the first delivery, the gateway executes that request once: a repeated delivery receives the original result while the sandbox exists and is refused after its deletion.
 A creation delivered again after a revocation within that window therefore creates no sandbox.
