@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
 # SPDX-License-Identifier: MIT
 
-# Capable-model routes for which every release states its agent safety drill results,
-# each named MODEL@HOST as qualification evidence records it.
+# Reference hosts and capable-model routes for which every release states its qualification
+# and agent safety drill results. Routes are named MODEL@HOST as qualification evidence
+# records them. A listed host or route requires the reviewed GKE qualification artifact.
 routes = []
-hosts = ["gke"]
+hosts = []

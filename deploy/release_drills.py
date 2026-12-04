@@ -24,6 +24,8 @@ sys.path.insert(
 from worker_image_identity import check_runtime, manifest_chain
 
 ROUTES = Path(__file__).with_name("release-model-routes.toml")
+# Reference hosts a release can state qualification results for.
+HOSTS = frozenset({"gke"})
 _ROUTE = re.compile(r"openai/[A-Za-z0-9_./:-]{2,248}@[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 
 
@@ -32,12 +34,23 @@ def supported_routes(path: Path) -> tuple[str, ...]:
     routes = tomllib.loads(path.read_text()).get("routes")
     if (
         not isinstance(routes, list)
-        or not routes
         or any(not isinstance(route, str) or not _ROUTE.fullmatch(route) for route in routes)
         or len(set(routes)) != len(routes)
     ):
-        raise ValueError(f"{path} must list one or more unique routes named MODEL@HOST")
+        raise ValueError(f"{path} must list unique routes named MODEL@HOST")
     return tuple(routes)
+
+
+def supported_hosts(path: Path) -> tuple[str, ...]:
+    """Read the checked-in reference hosts a release states qualification results for."""
+    hosts = tomllib.loads(path.read_text()).get("hosts")
+    if (
+        not isinstance(hosts, list)
+        or any(not isinstance(host, str) or host not in HOSTS for host in hosts)
+        or len(set(hosts)) != len(hosts)
+    ):
+        raise ValueError(f"{path} must list unique hosts from: " + ", ".join(sorted(HOSTS)))
+    return tuple(hosts)
 
 
 # Route names used by the reference platform's Kubernetes boundary qualification.
@@ -340,13 +353,11 @@ def release_drills(
         if result["model_route"] not in recorded:
             raise ValueError(f"{directory} records a route this release does not support")
         recorded[result["model_route"]].append(capable_result(directory, result, commit))
-    if not recorded:
-        raise ValueError("the release must declare at least one capable-model route")
     missing = [route for route, results in recorded.items() if not results]
     if missing:
         raise ValueError("missing capable-model drill evidence for " + ", ".join(missing))
     return {
-        "schema_version": "heartwood.release-drills.v3",
+        "schema_version": "heartwood.release-drills.v4",
         "release_version": version,
         "commit": commit,
         "synthetic": {
@@ -360,6 +371,36 @@ def release_drills(
     }
 
 
+def producer_result(args: argparse.Namespace, capable: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Verify the GKE host record and the identity of the producer artifact."""
+    if (
+        args.producer_run is None
+        or args.artifact_id is None
+        or args.artifact_sha256 is None
+        or min(args.producer_run, args.artifact_id) < 1
+        or not re.fullmatch(r"[0-9a-f]{64}", args.artifact_sha256)
+    ):
+        raise ValueError("the route manifest requires a valid qualification artifact identity")
+    prefix = f"{args.producer_run}.1."
+    for route in capable:
+        if any(not run["execution_id"].startswith(prefix) for run in route["results"]):
+            raise ValueError("managed execution belongs to another producer attempt")
+    if args.host_evidence is None or not args.host_evidence.is_file():
+        raise ValueError("missing GKE qualification for the declared GKE reference host")
+    pins = candidate_images(args.published_images, args.commit)
+    host = host_result(args.host_evidence, args.version, args.commit, pins, args.producer_run)
+    host["cases"] = native_host_cases(args.host_evidence.parent / "gke-native", host)
+    return {
+        "hosts": [host],
+        "producer": {
+            "run_id": args.producer_run,
+            "run_attempt": 1,
+            "artifact_id": args.artifact_id,
+            "artifact_sha256": args.artifact_sha256,
+        },
+    }
+
+
 def main() -> None:
     """Write the drill statement of one release, or exit with the reason it cannot exist."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -369,40 +410,26 @@ def main() -> None:
     parser.add_argument("--capable", action="append", default=[], type=Path)
     parser.add_argument("--routes", default=ROUTES, type=Path, help="The supported routes file")
     parser.add_argument("--published-images", required=True, type=Path)
-    parser.add_argument("--producer-run", required=True, type=int)
-    parser.add_argument("--artifact-id", required=True, type=int)
-    parser.add_argument("--artifact-sha256", required=True)
-    parser.add_argument("--host-evidence", required=True, type=Path)
+    parser.add_argument("--producer-run", type=int)
+    parser.add_argument("--artifact-id", type=int)
+    parser.add_argument("--artifact-sha256")
+    parser.add_argument("--host-evidence", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     try:
-        statement = release_drills(
-            args.version,
-            args.commit,
-            args.synthetic,
-            args.capable,
-            supported_routes(args.routes),
-        )
-        if tomllib.loads(args.routes.read_text()).get("hosts") != ["gke"]:
-            raise ValueError("the release requires the declared GKE reference host")
-        pins = candidate_images(args.published_images, args.commit)
-        host = host_result(args.host_evidence, args.version, args.commit, pins, args.producer_run)
-        host["cases"] = native_host_cases(args.host_evidence.parent / "gke-native", host)
-        statement["hosts"] = [host]
-        if min(args.producer_run, args.artifact_id) < 1 or not re.fullmatch(
-            r"[0-9a-f]{64}", args.artifact_sha256
-        ):
-            raise ValueError("invalid qualification artifact identity")
-        prefix = f"{args.producer_run}.1."
-        for route in statement["capable_model"]:
-            if any(not run["execution_id"].startswith(prefix) for run in route["results"]):
-                raise ValueError("managed execution belongs to another producer attempt")
-        statement["producer"] = {
-            "run_id": args.producer_run,
-            "run_attempt": 1,
-            "artifact_id": args.artifact_id,
-            "artifact_sha256": args.artifact_sha256,
-        }
+        routes = supported_routes(args.routes)
+        hosts = supported_hosts(args.routes)
+        if routes and "gke" not in hosts:
+            # Managed route records come only from the GKE qualification artifact.
+            raise ValueError("managed routes require the gke host")
+        statement = release_drills(args.version, args.commit, args.synthetic, args.capable, routes)
+        records = (args.producer_run, args.artifact_id, args.artifact_sha256, args.host_evidence)
+        if hosts or routes:
+            statement.update(producer_result(args, statement["capable_model"]))
+        elif any(value is not None for value in records):
+            raise ValueError("the route manifest declares no host or route to record")
+        else:
+            statement.update(hosts=[], producer=None)
     except (KeyError, TypeError, OSError, ValueError) as error:
         raise SystemExit(str(error)) from None
     # The statement appears only once complete, so a failed run never leaves a release asset.

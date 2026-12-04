@@ -447,8 +447,13 @@ python3 deploy/release_drills.py --version "$VERSION" --commit "$COMMIT" \
   --output agent-safety-drills.json
 ```
 
-The route manifest declares GKE and lists the release’s managed routes as `MODEL@HOST`.
-An empty route list blocks release creation.
+The host, route and producer options are passed only when the manifest lists a host or route.
+The route manifest `deploy/release-model-routes.toml` lists the release’s reference hosts in `hosts` and its managed routes as `MODEL@HOST` in `routes`.
+The only supported host is `gke`.
+Managed routes require the `gke` host, because their records come from the GKE qualification artifact.
+Each listed host and route requires its record in the reviewed qualification artifact, and the release fails when one is missing.
+A record for a host or route the manifest does not list also fails the release.
+When both lists are empty, release creation takes no qualification artifact, and the statement has empty `hosts` and `capable_model` lists and a `producer` of `null`.
 The synthetic Docker statement lists verified case outcomes.
 The managed statement reports the observed outcomes of both scenarios separately, including a failed observation, and the native case’s accepted and rejected action counts.
 
@@ -465,7 +470,7 @@ The producer records each observation at execution time after the scenario input
 The native file case records whether the terminal observation was followed by an agent response. Once that conversation finishes, the case checks its reviewed operations and export result and records `file_input_outcome`. An incomplete observation blocks release. The scenario record must agree with this bounded verdict. The statement reports the enclosing JUnit verdict separately as `case_outcome`, so later network or teardown failures retain their own outcome.
 An absent observation blocks the statement, including when setup fails.
 
-At the archive root, `gke.json` records the producer’s numeric `run_id` and `run_attempt`, candidate commit, release version, workload and supervisor pod UIDs, workload security settings, every blocked worker route, the outside-worker IPv4 metadata control and the permitted model-route request count.
+When the manifest lists `gke`, `gke.json` at the archive root records the producer’s numeric `run_id` and `run_attempt`, candidate commit, release version, workload and supervisor pod UIDs, workload security settings, every blocked worker route, the outside-worker IPv4 metadata control and the permitted model-route request count.
 Each container records its full requested `image`, runtime-reported `image_id`, `platform`, node-reported `config_id` and a map of digests to manifest bytes as UTF-8 strings. The shared OCI verifier checks the pinned manifest or index, its Linux/amd64 child, and the configuration. The release statement retains the four identity fields and the selected platform manifest digest. The raw manifests stay in the producer artifact.
 
 Pass the trusted node inventory to the native Kubernetes runner with `run --runtime-manifests PATH`. The controller uses each pod's scheduled node, container role and expected reference to select its Linux/amd64 evidence. Both the boundary and replacement-worker checks verify the observed runtime ID. The boundary case retains the requested reference and the original runtime ID for release verification. Without an inventory the runner requires the exact requested reference in the runtime status.

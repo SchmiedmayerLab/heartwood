@@ -15,12 +15,14 @@ on:
         type: string
 
       managed_drill_artifact:
-        description: Artifact ID of the reviewed GKE and managed drill records in this repository
-        required: true
+        description: Artifact ID of the reviewed GKE and managed drill records, when the route manifest lists a host or route
+        required: false
+        default: ""
         type: string
       managed_drill_sha256:
-        description: SHA-256 of the reviewed artifact ZIP
-        required: true
+        description: SHA-256 of the reviewed artifact ZIP, when the route manifest lists a host or route
+        required: false
+        default: ""
         type: string
 
 concurrency:
@@ -166,37 +168,46 @@ jobs:
           DRILL_ARTIFACT: ${{ inputs.managed_drill_artifact }}
           DRILL_SHA256: ${{ inputs.managed_drill_sha256 }}
         run: |
-          [[ "${DRILL_ARTIFACT}" =~ ^[1-9][0-9]*$ && "${DRILL_SHA256}" =~ ^[a-f0-9]{64}$ ]]
-          root="$(mktemp -d)"
-          artifact="repos/${GITHUB_REPOSITORY}/actions/artifacts/${DRILL_ARTIFACT}"
-          gh api "${artifact}" > "${root}/artifact.json"
-          run_id="$(jq -er --arg sha "${GITHUB_SHA}" --arg digest "sha256:${DRILL_SHA256}" \
-            --arg id "${DRILL_ARTIFACT}" --arg repo "${GITHUB_REPOSITORY_ID}" '
-            select((.id | tostring) == $id and .expired == false and .digest == $digest
-              and .name == ("release-qualification-" + $sha) and .workflow_run.head_sha == $sha
-              and (.workflow_run.head_repository_id | tostring) == $repo)
-            | .workflow_run.id | numbers' "${root}/artifact.json")"
-          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" | jq -e \
-            --arg sha "${GITHUB_SHA}" --arg repo "${GITHUB_REPOSITORY}" '
-            .path == ".github/workflows/gke-qualification.yml" and .event == "workflow_dispatch"
-            and .head_branch == "main" and .head_sha == $sha and .head_repository.full_name == $repo
-            and .run_attempt == 1 and .status == "completed" and .conclusion == "success"' > /dev/null
-          gh api "${artifact}/zip" > "${root}/records.zip"
-          printf '%s  %s\n' "${DRILL_SHA256}" "${root}/records.zip" | shasum -a 256 -c
-          python3 -m zipfile -e "${root}/records.zip" "${root}/records"
-          shopt -s nullglob
-          capable=()
-          for directory in "${root}"/records/*/; do
-            [[ "${directory}" == "${root}/records/gke-native/" ]] && continue
-            capable+=(--capable "${directory}")
-          done
+          records=()
+          # Without an artifact, release_drills.py requires a manifest without hosts and routes.
+          if [[ -n "${DRILL_ARTIFACT}${DRILL_SHA256}" ]]; then
+            if [[ ! "${DRILL_ARTIFACT}" =~ ^[1-9][0-9]*$ || ! "${DRILL_SHA256}" =~ ^[a-f0-9]{64}$ ]]; then
+              echo "give both a drill artifact ID and its ZIP SHA-256, or neither" >&2
+              exit 1
+            fi
+            root="$(mktemp -d)"
+            artifact="repos/${GITHUB_REPOSITORY}/actions/artifacts/${DRILL_ARTIFACT}"
+            gh api "${artifact}" > "${root}/artifact.json"
+            run_id="$(jq -er --arg sha "${GITHUB_SHA}" --arg digest "sha256:${DRILL_SHA256}" \
+              --arg id "${DRILL_ARTIFACT}" --arg repo "${GITHUB_REPOSITORY_ID}" '
+              select((.id | tostring) == $id and .expired == false and .digest == $digest
+                and .name == ("release-qualification-" + $sha) and .workflow_run.head_sha == $sha
+                and (.workflow_run.head_repository_id | tostring) == $repo)
+              | .workflow_run.id | numbers' "${root}/artifact.json")"
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" | jq -e \
+              --arg sha "${GITHUB_SHA}" --arg repo "${GITHUB_REPOSITORY}" '
+              .path == ".github/workflows/gke-qualification.yml" and .event == "workflow_dispatch"
+              and .head_branch == "main" and .head_sha == $sha and .head_repository.full_name == $repo
+              and .run_attempt == 1 and .status == "completed" and .conclusion == "success"' > /dev/null
+            gh api "${artifact}/zip" > "${root}/records.zip"
+            printf '%s  %s\n' "${DRILL_SHA256}" "${root}/records.zip" | shasum -a 256 -c
+            python3 -m zipfile -e "${root}/records.zip" "${root}/records"
+            records=(--producer-run "${run_id}" --artifact-id "${DRILL_ARTIFACT}")
+            records+=(--artifact-sha256 "${DRILL_SHA256}")
+            if [[ -e "${root}/records/gke.json" || -e "${root}/records/gke-native" ]]; then
+              records+=(--host-evidence "${root}/records/gke.json")
+            fi
+            shopt -s nullglob
+            for directory in "${root}"/records/*/; do
+              [[ "${directory}" == "${root}/records/gke-native/" ]] && continue
+              records+=(--capable "${directory}")
+            done
+          fi
           python3 deploy/release_drills.py \
             --version "${RELEASE_VERSION}" --commit "${GITHUB_SHA}" \
             --synthetic test-results/release-evidence/native-qualification \
-            --producer-run "${run_id}" --artifact-id "${DRILL_ARTIFACT}" --artifact-sha256 "${DRILL_SHA256}" \
             --published-images test-results/release-evidence/published/published-images.json \
-            --host-evidence "${root}/records/gke.json" \
-            --routes deploy/release-model-routes.toml "${capable[@]}" \
+            --routes deploy/release-model-routes.toml "${records[@]}" \
             --output dist/agent-safety-drills.json
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
