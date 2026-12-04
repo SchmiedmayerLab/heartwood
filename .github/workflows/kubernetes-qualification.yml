@@ -132,7 +132,7 @@ jobs:
 
   # Each stage runs on its own kind cluster with the same images and chart, so the
   # stages run in parallel. A cluster test module that is not named here runs in the
-  # platform stage, whose node also stands in for a GPU node for the job service
+  # platform stage, whose cluster adds a simulated GPU node for the job service
   # tests. The end-to-end story runs a session worker and a batch task at once,
   # whose CPU requests exceed a four-CPU node, so it runs on the larger runner. Its
   # servers wait idle between its tests, so the stage does not cull them.

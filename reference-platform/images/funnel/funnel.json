@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "version": "0.12.3+heartwood.2",
+  "version": "0.12.3+heartwood.3",
   "source": {
     "repository": "calypr/funnel",
     "tag": "v0.12.3",
     "revision": "738ab75a7056321d82cf57d9781d0af5a4433da6",
     "url": "https://codeload.github.com/calypr/funnel/tar.gz/738ab75a7056321d82cf57d9781d0af5a4433da6",
     "tree_sha256": "18d8b8ccba0ba451ff5e1fd5c41b1edbfa2de59c493da4b1a52f1d7e3b0cc7fe",
-    "patched_tree_sha256": "4a2f5b02afa2547de9e1bdb5c289709d515c9c625657aa39e1973dc1bef2fd5b"
+    "patched_tree_sha256": "78518ed926726ab079f660fb1eaa28075f7281018219ca5153130a73eb1baf9e"
   },
   "patches": [
     {
@@ -33,6 +33,14 @@
       "upstream": null,
       "related": "https://github.com/calypr/funnel/issues/664",
       "removal": "A Funnel release that exposes the validated GPU count to Kubernetes executor templates."
+    },
+    {
+      "path": "0004-worker-template-gpu-count.patch",
+      "sha256": "7a3d5f8ef9262ee819b20f7de7ddfb8e836374bb770fa82aeb23b6943cde0a37",
+      "purpose": "Expose the validated GPU count to the worker Job template, so a GPU task's worker can run on the node of its executor.",
+      "upstream": null,
+      "related": "https://github.com/calypr/funnel/issues/664",
+      "removal": "A Funnel release that exposes the validated GPU count to Kubernetes worker templates."
     }
   ],
   "images": {

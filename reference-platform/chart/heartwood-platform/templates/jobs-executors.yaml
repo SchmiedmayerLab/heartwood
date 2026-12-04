@@ -274,6 +274,13 @@ data:
 {{- $backends := dict "AmazonS3" $disabled "GoogleStorage" $disabled "Swift" $disabled "FTPStorage" $disabled "HTTPStorage" (dict "Disabled" false) }}
 {{- $server := dict "HostName" $host "HTTPPort" "8000" "RPCPort" "9090" "TLSCertFile" "/etc/funnel-tls/tls.crt" "TLSKeyFile" "/etc/funnel-tls/tls.key" "TaskAccess" "OwnerOrAdmin" "WorkerCredentialKeyFile" "/etc/funnel-worker-key/key" "BasicAuth" (list (dict "User" "jobsvc" "Password" (index $passwords $project.id) "Admin" true)) }}
 {{- $kubernetes := dict "Namespace" $namespace "JobsNamespace" $namespace "WorkerImage" $image "ReconcileRate" "30s" "Storage" (dict "WorkspaceVolume" "workspace" "volumeClaimTemplates" (list $storage)) "WorkerTemplate" ($.Files.Get "files/funnel/worker-job.yaml") }}
+{{- /* The worker template applies the toleration and the node selector to GPU tasks only. */}}
+{{- if $project.gpu }}
+{{- $_ := set $kubernetes "Tolerations" (list (dict "Key" "nvidia.com/gpu" "Operator" "Equal" "Value" "present" "Effect" "NoSchedule")) }}
+{{- with $.Values.gpu.nodeSelector }}
+{{- $_ := set $kubernetes "NodeSelector" . }}
+{{- end }}
+{{- end }}
 {{- $serverConfig := merge (dict "Compute" "kubernetes" "Database" "boltdb" "EventWriters" (list "boltdb" "log") "BoltDB" (dict "Path" "/var/lib/funnel/funnel.db") "Logger" (dict "Level" "info") "Server" $server "Worker" (dict "WorkDir" "/tmp/funnel-work") "Kubernetes" $kubernetes) $backends }}
 # The server's configuration, with the job service's password.
 apiVersion: v1

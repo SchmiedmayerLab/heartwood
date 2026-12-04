@@ -52,16 +52,29 @@ def _worker_config(objects: list[dict[str, Any]], project: str) -> dict[str, Any
     return config
 
 
+def _funnel_job(template: str, data: dict[str, Any], tmp_path: Path) -> dict[str, Any]:
+    """Render a deployed Go template of Funnel with the data that Funnel supplies."""
+    chart = tmp_path / str(len(list(tmp_path.iterdir())))
+    templates = chart / "templates"
+    templates.mkdir(parents=True)
+    (chart / "Chart.yaml").write_text("apiVersion: v2\nname: funnel\nversion: 1.0.0\n")
+    (templates / "job.yaml").write_text("{{ with .Values.task }}" + template + "{{ end }}")
+    values = chart / "task.json"
+    values.write_text(json.dumps({"task": data}))
+    rendered = subprocess.run(
+        ["helm", "template", "funnel", str(chart), "-f", str(values)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    job = yaml.safe_load(rendered.stdout)
+    assert isinstance(job, dict)
+    return job
+
+
 def _executor_job(
     kubernetes: dict[str, Any], tmp_path: Path, project: str, count: int
 ) -> dict[str, Any]:
-    # Render the deployed Go template with the data the Funnel worker supplies.
-    (tmp_path / "Chart.yaml").write_text("apiVersion: v2\nname: executor\nversion: 1.0.0\n")
-    templates = tmp_path / "templates"
-    templates.mkdir()
-    (templates / "job.yaml").write_text(
-        "{{ with .Values.task }}" + kubernetes["ExecutorTemplate"] + "{{ end }}"
-    )
     task = {
         "TaskId": "task",
         "JobId": 0,
@@ -75,17 +88,22 @@ def _executor_job(
         "Tolerations": kubernetes.get("Tolerations", []),
         "NodeSelector": kubernetes.get("NodeSelector", {}),
     }
-    values = tmp_path / "task.json"
-    values.write_text(json.dumps({"task": task}))
-    rendered = subprocess.run(
-        ["helm", "template", "executor", str(tmp_path), "-f", str(values)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    job = yaml.safe_load(rendered.stdout)
-    assert isinstance(job, dict)
-    return job
+    return _funnel_job(kubernetes["ExecutorTemplate"], task, tmp_path)
+
+
+def _worker_job(
+    kubernetes: dict[str, Any], tmp_path: Path, project: str, count: int
+) -> dict[str, Any]:
+    task = {
+        "TaskId": "task",
+        "JobsNamespace": f"hw-jobs-{project}",
+        "Image": "example.test/funnel",
+        "WorkerCredentialSecret": "funnel-worker-credential-task",
+        "GPUCount": count,
+        "Tolerations": kubernetes.get("Tolerations", []),
+        "NodeSelector": kubernetes.get("NodeSelector", {}),
+    }
+    return _funnel_job(kubernetes["WorkerTemplate"], task, tmp_path)
 
 
 @pytest.mark.parametrize("project", _PROJECTS)
@@ -145,7 +163,7 @@ def test_roles_grant_the_recorded_verbs_and_no_secret_read(
 
 @pytest.mark.parametrize("project", _PROJECTS)
 def test_the_server_serves_tls_and_issues_per_task_worker_credentials(
-    objects: list[dict[str, Any]], project: str
+    objects: list[dict[str, Any]], tmp_path: Path, project: str
 ) -> None:
     config = _server_config(objects, project)
     server = config["Server"]
@@ -154,9 +172,7 @@ def test_the_server_serves_tls_and_issues_per_task_worker_credentials(
     assert server["TaskAccess"] == "OwnerOrAdmin"
     # The job service is the only Basic user; there is no shared worker user.
     assert [(user["User"], user["Admin"]) for user in server["BasicAuth"]] == [("jobsvc", True)]
-    template = yaml.safe_load(
-        config["Kubernetes"]["WorkerTemplate"].replace("{{", "").replace("}}", "")
-    )
+    template = _worker_job(config["Kubernetes"], tmp_path, project, 0)
     pod = template["spec"]["template"]["spec"]
     assert pod["hostUsers"] is False
     assert pod["serviceAccountName"] == "funnel-worker"
@@ -359,28 +375,74 @@ def test_worker_created_jobs_tolerate_only_the_gpu_taint_and_only_for_gpu_tasks(
 @pytest.mark.parametrize(
     ("project", "count"), [("demo", 0), ("demo", 2), ("other", 0), ("other", 2)]
 )
-def test_executor_template_places_only_gpu_tasks_on_the_gpu_nodes(
+def test_worker_and_executor_templates_place_only_gpu_tasks_on_the_gpu_nodes(
     objects: list[dict[str, Any]], tmp_path: Path, project: str, count: int
 ) -> None:
-    kubernetes = _worker_config(objects, project)["Kubernetes"]
-    pod = _executor_job(kubernetes, tmp_path, project, count)["spec"]["template"]["spec"]
-    if project == "other" and count > 0:
-        assert pod["tolerations"] == [
-            {
-                "key": "nvidia.com/gpu",
-                "operator": "Equal",
-                "value": "present",
-                "effect": "NoSchedule",
+    pods = [
+        _executor_job(_worker_config(objects, project)["Kubernetes"], tmp_path, project, count),
+        _worker_job(_server_config(objects, project)["Kubernetes"], tmp_path, project, count),
+    ]
+    for pod in (job["spec"]["template"]["spec"] for job in pods):
+        if project == "other" and count > 0:
+            assert pod["tolerations"] == [
+                {
+                    "key": "nvidia.com/gpu",
+                    "operator": "Equal",
+                    "value": "present",
+                    "effect": "NoSchedule",
+                }
+            ]
+            assert pod["nodeSelector"] == {"heartwood.platform/simulated-gpu": "true"}
+        else:
+            assert "tolerations" not in pod
+            assert "nodeSelector" not in pod
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_an_executor_runs_on_the_node_of_its_worker(
+    objects: list[dict[str, Any]], tmp_path: Path, count: int
+) -> None:
+    kubernetes = _worker_config(objects, "other")["Kubernetes"]
+    executor = _executor_job(kubernetes, tmp_path, "other", count)["spec"]["template"]
+    worker = _worker_job(_server_config(objects, "other")["Kubernetes"], tmp_path, "other", count)
+    (term,) = executor["spec"]["affinity"]["podAffinity"][
+        "requiredDuringSchedulingIgnoredDuringExecution"
+    ]
+    assert set(executor["spec"]["affinity"]) == {"podAffinity"}
+    assert term == {
+        "labelSelector": {
+            "matchLabels": {
+                "heartwood.platform/role": "funnel-worker",
+                "heartwood.platform/task": "task",
             }
-        ]
-        assert pod["nodeSelector"] == {"heartwood.platform/simulated-gpu": "true"}
-    else:
-        assert "tolerations" not in pod
-        assert "nodeSelector" not in pod
-    # The server's worker Jobs stay off the GPU nodes.
-    server = _server_config(objects, project)["Kubernetes"]
-    assert "Tolerations" not in server
-    assert "NodeSelector" not in server
+        },
+        "topologyKey": "kubernetes.io/hostname",
+    }
+    # The term selects the worker's pod by labels that the worker template sets.
+    labels = worker["spec"]["template"]["metadata"]["labels"]
+    assert term["labelSelector"]["matchLabels"].items() <= labels.items()
+
+
+def test_worker_created_jobs_require_the_node_of_their_worker(
+    objects: list[dict[str, Any]],
+) -> None:
+    policy = _named(objects, "ValidatingAdmissionPolicy", "heartwood-funnel-worker-jobs")["spec"]
+    (rule,) = [
+        item["expression"]
+        for item in policy["validations"]
+        if item["message"] == "worker-created Jobs must run on the node of their task's worker pod"
+    ]
+    for required in (
+        "size(variables.pod.affinity.podAffinity."
+        "requiredDuringSchedulingIgnoredDuringExecution) == 1",
+        "term.topologyKey == 'kubernetes.io/hostname'",
+        "!has(term.namespaces) && !has(term.namespaceSelector)",
+        "!has(term.labelSelector.matchExpressions)",
+        "size(term.labelSelector.matchLabels) == 2",
+        "term.labelSelector.matchLabels['heartwood.platform/task'] == variables.task",
+    ):
+        assert required in rule
+    assert "!has(variables.pod.affinity.nodeAffinity)" in _scheduling_rule(objects)
 
 
 _GPU_PROJECT = (
@@ -423,6 +485,11 @@ def test_gke_gpu_tasks_select_the_l4_spot_nodes(tmp_path: Path) -> None:
     pod = _executor_job(kubernetes, tmp_path, "synthetic", 1)["spec"]["template"]["spec"]
     assert pod["nodeSelector"] == _GKE_SELECTOR
     assert pod["tolerations"][0]["key"] == "nvidia.com/gpu"
+    # The worker of a GPU task runs on the same node pool, where its executor joins it.
+    server = _server_config(objects, "synthetic")["Kubernetes"]
+    worker = _worker_job(server, tmp_path, "synthetic", 1)["spec"]["template"]["spec"]
+    assert worker["nodeSelector"] == _GKE_SELECTOR
+    assert worker["tolerations"] == pod["tolerations"]
     # The admission policy admits exactly this selector, and only for entitled GPU tasks.
     assert (
         "|| (variables.gpuEntitled && variables.gpuTask && variables.pod.nodeSelector == "
@@ -435,6 +502,7 @@ def test_without_a_gpu_node_selector_no_job_selects_nodes(tmp_path: Path) -> Non
     objects = _render_gpu_project()
     kubernetes = _worker_config(objects, "synthetic")["Kubernetes"]
     assert "NodeSelector" not in kubernetes
+    assert "NodeSelector" not in _server_config(objects, "synthetic")["Kubernetes"]
     pod = _executor_job(kubernetes, tmp_path, "synthetic", 1)["spec"]["template"]["spec"]
     assert "nodeSelector" not in pod
     rule = _scheduling_rule(objects)

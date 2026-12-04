@@ -37,6 +37,16 @@ spec:
         {{printf "%q" $key}}: {{printf "%q" $value}}
         {{- end}}
       {{- end}}
+      # The executor shares the task's ReadWriteOnce workspace claim with its worker, so
+      # it runs on the worker's node.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  heartwood.platform/role: funnel-worker
+                  heartwood.platform/task: "{{.TaskId}}"
+              topologyKey: kubernetes.io/hostname
       restartPolicy: Never
       serviceAccountName: funnel-executor
       automountServiceAccountToken: false
