@@ -238,7 +238,7 @@ CMD []
 # kubectl and the OpenShell command-line tool, which the Kubernetes worker adapter runs,
 # and the script that prepares its files in the init container. The tool archives carry
 # the digests of images/worker/candidate/gateway.json.
-FROM registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf AS hosted-kubectl
+FROM registry.k8s.io/kubectl:v1.37.3@sha256:82f06779a0dcd86225ffdb96c005418b9716093a39907a5ecf686d7a22e6b788 AS hosted-kubectl
 
 FROM scratch AS hosted-openshell-cli-amd64
 ADD --checksum=sha256:3856ac7b6b2e33d6c8ab72a1036444156516e7303da85a9b13f661a2aa63bd2d \

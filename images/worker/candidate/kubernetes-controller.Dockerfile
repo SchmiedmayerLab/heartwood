@@ -6,7 +6,7 @@
 # The controller of the Kubernetes qualification: the runtime image with the built
 # OpenShell command-line tool, kubectl, and the qualification cases. It runs as a pod
 # that stands in for the Heartwood gateway pod of one session.
-ARG KUBECTL_IMAGE=registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf
+ARG KUBECTL_IMAGE=registry.k8s.io/kubectl:v1.37.3@sha256:82f06779a0dcd86225ffdb96c005418b9716093a39907a5ecf686d7a22e6b788
 ARG RUNTIME_IMAGE
 FROM ${KUBECTL_IMAGE} AS kubectl
 FROM ${RUNTIME_IMAGE}
