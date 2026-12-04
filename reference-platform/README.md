@@ -376,8 +376,13 @@ The network policies and the admission policy select pods by the role labels `he
 For each task, the server creates the worker Job from `files/funnel/worker-job.yaml`, the workspace claim `<task>-workspace` and the Secret `funnel-worker-credential-<task>`, which only that worker Job mounts.
 The worker creates the executor Job from `files/funnel/executor-job.yaml`: the task image as the only container, as `funnel-executor` without a token, with `hostUsers: false`, the task's CPU and memory as requests and limits, and the workspace claim.
 Funnel sets the executor container's `nvidia.com/gpu` request and limit to the GPU count admitted by the job service.
-For a positive count in a GPU-entitled project, the executor template adds the toleration for `nvidia.com/gpu=present:NoSchedule`.
-CPU tasks receive no GPU toleration.
+For a positive count in a GPU-entitled project, the worker and executor templates add the toleration for `nvidia.com/gpu=present:NoSchedule` and the node selector `gpu.nodeSelector`, which `values-gke.yaml` sets to the labels of the spot NVIDIA L4 node pool.
+Funnel passes the validated GPU count to both templates.
+CPU tasks receive no GPU toleration and no node selector.
+The worker and the executor of a task share its ReadWriteOnce workspace claim, so the executor template requires the node of the task's worker pod through a pod affinity on its role and task labels.
+A GPU task therefore runs on one GPU node, and a CPU task on one node without the GPU taint.
+An executor that does not fit on its worker's node waits for that node; the cluster autoscaler cannot help, because a new node does not satisfy the affinity.
+The kind platform stage covers this placement with a simulated GPU node; it has not run on GKE.
 Worker and executor run as root in their own user namespaces, without capabilities and without privilege escalation; the server runs as a non-root user.
 
 The ValidatingAdmissionPolicy `heartwood-funnel-worker-jobs` applies to the Jobs that a `funnel-worker` ServiceAccount creates in a jobs namespace.
@@ -387,7 +392,10 @@ A worker's token is bound to its pod, whose name is its task identifier with a s
 - run as `funnel-executor` without a ServiceAccount token, in a user namespace;
 - mount only the claim `<task>-workspace` of that task, and no other volume;
 - have one container, no init or ephemeral containers, no pull secrets, no environment from Secrets or ConfigMaps, and no node, scheduling, runtime class, proc mount or host name of its own;
-- tolerate nothing, except that a Job whose container requests GPUs in the namespace of a project with the GPU entitlement, labeled `heartwood.platform/gpu: "true"`, may tolerate exactly the GPU nodes' taint `nvidia.com/gpu=present:NoSchedule`, with the operator `Exists`, or `Equal` and the value `present`.
+- require the node of the task's worker pod through exactly one pod affinity term on the labels `heartwood.platform/role: funnel-worker` and `heartwood.platform/task: <task>` with the topology key `kubernetes.io/hostname`, and no other affinity;
+- tolerate nothing and select no node, except that a Job whose container requests GPUs in the namespace of a project with the GPU entitlement, labeled `heartwood.platform/gpu: "true"`, may tolerate exactly the GPU nodes' taint `nvidia.com/gpu=present:NoSchedule`, with the operator `Exists`, or `Equal` and the value `present`, and may select nodes by exactly `gpu.nodeSelector`.
+
+The chart's schema restricts the keys and values of `gpu.nodeSelector` to label syntax, because the policy compares the selector with them.
 
 A worker cannot change a Job, and each Job runs one pod once, without a pod failure policy and without a restart policy or restart rules of its container.
 The quota bounds the number of Jobs in the namespace and allows GPUs only to a project with the GPU entitlement.
@@ -750,6 +758,7 @@ The Go modules are verified against the source's `go.sum`, and the build and bas
 | `0001-optional-tls-for-server-listeners-and-rpc-client.patch` | TLS on the HTTP and gRPC listeners of the server and in the gRPC client of the workers, verified against a configured CA file; without the settings Funnel behaves as the release |
 | `0002-per-task-worker-credentials.patch` | A credential for each task, derived from a key file of the server and delivered to the task's worker in a Secret that the worker Job mounts; it may read only its own task, claim its execution and write its events |
 | `0003-executor-template-gpu-count.patch` | Pass the validated GPU count to the executor Job template |
+| `0004-worker-template-gpu-count.patch` | Pass the validated GPU count to the worker Job template |
 
 Each entry of the manifest also names the upstream issue, or the related issue where none exists, and the upstream change that would allow its removal.
 When the pin changes, `prepare_funnel.py --print-tree-digest` prints the digest of the new archive, which is recorded only after it matches a reviewed checkout of the revision.
@@ -761,6 +770,8 @@ python3 reference-platform/tools/prepare_funnel.py "${TMPDIR:-/tmp}/funnel-conte
 ## Checks
 
 The [Reference Platform workflow](../.github/workflows/reference-platform.yml) runs the cloud boundary check, the offline OpenTofu checks, the platform service checks, the chart template tests, the OpenShell render comparison, and the Funnel build with the tests of its patched packages.
+The OpenTofu checks include `tofu test`, which plans the GKE configuration against a mock provider and checks its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool taint and the absence of service account keys.
+The workflow also renders the chart with `values-gke.yaml` and a project with the GPU entitlement, and validates the objects with kubeconform in strict mode against the JSON schemas of the Kubernetes 1.36 API, the control plane version of the GKE configuration.
 To run the same checks locally, with Helm and OpenSSL installed:
 
 ```bash
@@ -768,6 +779,7 @@ python3 reference-platform/tools/check_cloud_boundary.py
 tofu -chdir=reference-platform/infrastructure/gke fmt -check -recursive
 tofu -chdir=reference-platform/infrastructure/gke init -backend=false -lockfile=readonly
 tofu -chdir=reference-platform/infrastructure/gke validate
+tofu -chdir=reference-platform/infrastructure/gke test
 cd reference-platform/services
 uv sync --locked
 uv run ruff format --check ..
@@ -785,7 +797,7 @@ kind writes the cluster's credentials to the kubeconfig that `KUBECONFIG` select
 
 ```bash
 export KUBECONFIG="${TMPDIR:-/tmp}/heartwood-kubeconfig"
-bash reference-platform/cluster/create-cluster.sh heartwood
+bash reference-platform/cluster/create-cluster.sh heartwood --gpu-node
 bash reference-platform/cluster/network-policy-controls.sh heartwood test-results/kubernetes-qualification
 python3 deploy/build-worker-candidate.py --gateway --output test-results/gateway-candidate --cache test-results/gateway-cache
 python3 reference-platform/tools/publish_images.py build-services --gateway-artifacts test-results/gateway-candidate --tag heartwood-platform-services:candidate
@@ -815,6 +827,11 @@ It also starts a registry on the kind network.
 The nodes reach it as `<name>-registry.internal`, a host name with a dot, which the worker deployment requires of an image repository.
 `push-image.sh` pushes a local image to that registry and prints the reference by digest under which the cluster pulls it.
 Given a repository as a third argument, it copies an image named by digest from a remote registry to that repository in the cluster's registry, with every platform of its index, and prints the reference under the same digest.
+With `--gpu-node`, the cluster has a second node that stands in for a GPU node: it carries the label `heartwood.platform/simulated-gpu=true`, which `gpu.nodeSelector` in `values-kind.yaml` selects, the taint `nvidia.com/gpu=present:NoSchedule`, and a status that advertises one `nvidia.com/gpu`.
+It has no GPU, so an executor container runs there as on any other node.
+The control plane node then carries no taint, so every other workload runs there.
+The local volumes of the cluster are bound to one node, so a worker and an executor of one task on different nodes cannot both start.
+The platform stage of the Kubernetes qualification creates its cluster with this option.
 `network-policy-controls.sh` runs a reachable-connection control and two blocked-connection controls, one denied by an ingress policy and one by an egress policy.
 A blocked control passes only after three consecutive connection timeouts.
 The reachable control then runs again, and after the policies are deleted both blocked pods must connect.
@@ -836,6 +853,8 @@ The tests check that it refuses a request without a token for the control servic
 The budget overview shows the chart's allocations and the reservation of each launched session, a launch and a deletion change it, and it answers only for the project of the token.
 `test_tes_contract.py` holds the contract of the TES executor that the job service relies on, using only the executor's URL, CA and credential: a task that reads a presigned input and writes its output completes, a failing command is an executor error with its exit code, a missing input and an output that is not written are system errors, a cancelled task's pods are removed, cancelling a finished task leaves its state, an unknown task does not exist, tasks are listed by tag and state, and states only move forward.
 `test_job_service.py` runs a synthetic batch job and a cancellation through the job service's tools with a researcher's exchanged token, and checks the refusal of another project, a GPU request and a reserved tag.
+In project other, which holds the GPU entitlement, the worker and the executor of a GPU task both run on the simulated GPU node, the executor with the GPU toleration, the node selector and one `nvidia.com/gpu`, and its cancellation removes its Jobs and pods; a second GPU task completes, the pods of a CPU task run on the other node, and a request for more GPUs than the project's limit is refused.
+Requests with a worker token show that the admission policy admits the node selector only for a GPU task of a project with the GPU entitlement, refuses any other selector, and admits only the pod affinity to the task's own worker pod.
 It also checks that a task created around the job service is cancelled, that an executor pod has no token, no credential and no network, that a worker credential reaches only its own task, that one project's credential is refused by another project's server, and that sessions do not reach the executor API.
 Requests with a token bound to a worker pod show that the admission policy admits an executor Job of the worker's own task and refuses one of another task, one that mounts another task's claim or a Secret, and one with another ServiceAccount, a token or no user namespace.
 `test_end_to_end.py` runs the platform as two synthetic researchers use it.

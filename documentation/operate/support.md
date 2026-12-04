@@ -12,7 +12,7 @@ This policy describes project maintenance; it is not a service-level agreement o
 ## Supported Releases
 
 The latest stable release is the maintained release line.
-A patch for that line is issued when a confirmed security, data-integrity, installation or release defect affects a supported configuration.
+A patch release for that line carries new work and fixes for confirmed security, data-integrity, installation or release defects that affect a supported configuration.
 Older stable releases, prereleases, development branches and the moving `edge` image tags receive no maintenance.
 
 A release is published only from a protected `main` commit whose `Release Candidate Ready` check passed, which includes the native worker qualification and the attestation of its evidence.
@@ -20,8 +20,7 @@ Published release contents are immutable, and the release notes and versioned do
 
 ## Versioning Rules
 
-- Before `1.0.0`, a minor release may change commands, configuration, persisted state, interfaces, platform requirements and deployment artifacts.
-- A patch release preserves compatibility, including validation rules and documented behavior.
+- Before `1.0.0`, any release, minor or patch, may add features and change commands, configuration, persisted state, interfaces, platform requirements and deployment artifacts.
 - From `1.0.0`, incompatible public-contract changes increment the major version, compatible additions the minor version, and compatible fixes the patch version.
 - The [platform contract bundle](platform-contract.md#versioning) has its own SemVer version, independent of the application; upstream protocols keep their own versions.
 
@@ -49,7 +48,7 @@ Review the latest stable release at least once per quarter and apply a published
 Before each update, read the release notes, back up the research files with their matching state, and record the new artifact digest in the [standard environment record](index.md#record-a-standard-environment).
 After the update, review the deployment manifest against the release's [manifest reference](../reference/configuration.md#deployment-manifest) and repeat [Validate the Deployment](index.md#validate-the-deployment).
 
-Project state migrates forward only: an older release does not open state that a newer release has migrated.
+An older release does not open state written by a newer release.
 
 ## Changes and Deprecation
 

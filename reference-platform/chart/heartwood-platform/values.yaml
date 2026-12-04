@@ -586,7 +586,9 @@ jobs:
   # The host of the data service's DRS URIs, which proposals name.
   drsHost: heartwood-data.heartwood-platform.svc.cluster.local
 
-# Placement of GPU pods. Set per cluster.
+# Placement of the GPU tasks of projects with the GPU entitlement. Their worker and executor
+# Jobs tolerate the taint nvidia.com/gpu=present:NoSchedule, which the GPU nodes carry, and
+# select the nodes with these labels; the admission policy of worker-created Jobs admits
+# exactly this selector. Set per cluster.
 gpu:
   nodeSelector: {}
-  tolerations: []

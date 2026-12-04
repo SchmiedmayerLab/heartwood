@@ -17,13 +17,10 @@ sessions:
     parameters:
       type: pd-balanced
 
-# Placement of GPU pods on the spot NVIDIA L4 node pool, whose nodes carry the taint
-# nvidia.com/gpu=present:NoSchedule.
+# GPU tasks select the spot NVIDIA L4 node pool, whose nodes carry the taint
+# nvidia.com/gpu=present:NoSchedule. A GPU task's worker and executor both run on one
+# node of that pool, because they share the task's ReadWriteOnce workspace claim.
 gpu:
   nodeSelector:
     cloud.google.com/gke-accelerator: nvidia-l4
     cloud.google.com/gke-spot: "true"
-  tolerations:
-    - key: nvidia.com/gpu
-      operator: Exists
-      effect: NoSchedule

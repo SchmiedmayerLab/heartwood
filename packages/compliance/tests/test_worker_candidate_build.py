@@ -359,6 +359,21 @@ def test_generated_revision_archives_are_pinned_by_content() -> None:
             assert "directory" not in source
 
 
+def test_every_maintained_patch_is_recorded_with_its_purpose() -> None:
+    candidate = _ROOT / "images/worker/candidate"
+    sources = json.loads((candidate / "sources.json").read_text())["sources"].values()
+    patches = [
+        *(patch for source in sources for patch in source["patches"]),
+        *json.loads((candidate / "gateway.json").read_text())["patches"],
+    ]
+    assert sorted(patch["path"] for patch in patches) == sorted(
+        path.name for path in candidate.glob("*.patch")
+    )
+    for patch in patches:
+        assert isinstance(patch["purpose"], str), patch["path"]
+        assert patch["purpose"].strip(), patch["path"]
+
+
 def test_openshell_inputs_name_the_canonical_repository() -> None:
     gateway = json.loads((_ROOT / "images/worker/candidate/gateway.json").read_text())
     assert gateway["source"]["url"].startswith(

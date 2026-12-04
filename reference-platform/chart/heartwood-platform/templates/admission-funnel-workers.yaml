@@ -13,9 +13,11 @@ executor template renders. The worker's identity is the ServiceAccount funnel-wo
 its jobs namespace, and its token is bound to its pod, whose name is the task's worker Job
 name, the task identifier, with a suffix. A Job of another task, or one that mounts any
 claim other than the task's workspace claim, is refused. Pod Security restricted covers
-host namespaces, capabilities and privilege escalation. The only scheduling choice is the
-toleration of the GPU nodes' taint nvidia.com/gpu=present:NoSchedule, for a Job whose
-container requests GPUs in the namespace of a project with the GPU entitlement.
+host namespaces, capabilities and privilege escalation. The only scheduling choices are the
+toleration of the GPU nodes' taint nvidia.com/gpu=present:NoSchedule and the node selector
+gpu.nodeSelector, for a Job whose container requests GPUs in the namespace of a project with
+the GPU entitlement. Every executor Job requires the node of its task's worker pod, which
+holds the task's ReadWriteOnce workspace claim.
 */ -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -119,16 +121,39 @@ spec:
     - expression: "variables.pod.containers.all(c, !has(c.envFrom) && (!has(c.env) || c.env.all(e, !has(e.valueFrom))))"
       message: worker-created Jobs must not reference Secrets or ConfigMaps in their environment
     # The API server sets the default scheduler before admission; an empty node selector
-    # chooses nothing.
+    # chooses nothing. A GPU task of a project with the GPU entitlement may select the GPU
+    # nodes by exactly gpu.nodeSelector, whose keys and values the schema restricts to
+    # label syntax.
     - expression: >-
         !has(variables.pod.nodeName)
-        && (!has(variables.pod.nodeSelector) || size(variables.pod.nodeSelector) == 0)
-        && !has(variables.pod.affinity)
+        && (!has(variables.pod.nodeSelector) || size(variables.pod.nodeSelector) == 0
+        {{- with .Values.gpu.nodeSelector }}
+        || (variables.gpuEntitled && variables.gpuTask && variables.pod.nodeSelector == {{ toJson . }})
+        {{- end }})
+        && (!has(variables.pod.affinity) || (!has(variables.pod.affinity.nodeAffinity)
+        && !has(variables.pod.affinity.podAntiAffinity)))
         && !has(variables.pod.priorityClassName) && !has(variables.pod.runtimeClassName)
         && !has(variables.pod.schedulingGates) && !has(variables.pod.topologySpreadConstraints)
         && (!has(variables.pod.schedulerName) || variables.pod.schedulerName == 'default-scheduler')
         && !has(variables.pod.resourceClaims) && !has(variables.pod.hostname) && !has(variables.pod.subdomain)
       message: worker-created Jobs must not choose their node, scheduling, runtime or host name
+    # Exactly one required pod affinity term: the node of the task's worker pod.
+    - expression: >-
+        has(variables.pod.affinity) && has(variables.pod.affinity.podAffinity)
+        && !has(variables.pod.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+        && has(variables.pod.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution)
+        && size(variables.pod.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution) == 1
+        && variables.pod.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution.all(term,
+        term.topologyKey == 'kubernetes.io/hostname'
+        && !has(term.namespaces) && !has(term.namespaceSelector)
+        && !has(term.matchLabelKeys) && !has(term.mismatchLabelKeys)
+        && has(term.labelSelector) && !has(term.labelSelector.matchExpressions)
+        && has(term.labelSelector.matchLabels) && size(term.labelSelector.matchLabels) == 2
+        && 'heartwood.platform/role' in term.labelSelector.matchLabels
+        && term.labelSelector.matchLabels['heartwood.platform/role'] == 'funnel-worker'
+        && 'heartwood.platform/task' in term.labelSelector.matchLabels
+        && term.labelSelector.matchLabels['heartwood.platform/task'] == variables.task)
+      message: worker-created Jobs must run on the node of their task's worker pod
     # Exactly the toleration of the GPU taint, with operator Exists, or Equal and its value.
     - expression: >-
         size(variables.tolerations) == 0

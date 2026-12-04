@@ -22,6 +22,22 @@ spec:
         heartwood.platform/role: funnel-worker
         heartwood.platform/task: "{{.TaskId}}"
     spec:
+      {{- /* A GPU task's worker runs on a GPU node, where its executor joins it. */}}
+      {{- if and .GPUCount .Tolerations}}
+      tolerations:
+        {{- range .Tolerations}}
+        - key: {{printf "%q" .Key}}
+          operator: {{printf "%q" .Operator}}
+          value: {{printf "%q" .Value}}
+          effect: {{printf "%q" .Effect}}
+        {{- end}}
+      {{- end}}
+      {{- if and .GPUCount .NodeSelector}}
+      nodeSelector:
+        {{- range $key, $value := .NodeSelector}}
+        {{printf "%q" $key}}: {{printf "%q" $value}}
+        {{- end}}
+      {{- end}}
       serviceAccountName: funnel-worker
       automountServiceAccountToken: true
       hostUsers: false
