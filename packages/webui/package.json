@@ -47,16 +47,13 @@
   },
   "overrides": {
     "@firebase/firestore": {
-      "@grpc/grpc-js": "1.13.6"
+      "@grpc/grpc-js": "1.14.7"
     },
-    "brace-expansion@1.1.16": "1.1.18",
-    "esbuild": "0.28.1",
     "next": "16.4.6",
-    "postcss": "8.5.23",
+    "postcss": "8.5.33",
     "sharp": "0.35.5",
-    "re2js": "2.9.1",
+    "re2js": "2.10.0",
     "zod": "$zod",
-    "undici@>=8.0.0 <8.12.2": "8.12.4",
     "minimatch@>=7.0.0 <=11.0.0": "11.0.10",
     "eslint-plugin-import-x": "4.18.0"
   },
