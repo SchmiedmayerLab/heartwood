@@ -26,7 +26,7 @@ with the fixed text.
 
 When the last message is a user message that contains
 ``synthetic:settlement:hold:<marker>``, a streamed answer sends its first chunk and waits
-up to 60 seconds until a request with ``synthetic:settlement:release:<marker>`` arrives,
+up to 300 seconds until a request with ``synthetic:settlement:release:<marker>`` arrives,
 and a released marker holds no later answer;
 ``synthetic:settlement:drop-usage:<marker>`` ends a streamed answer without its usage,
 ``synthetic:settlement:trickle:<marker>`` sends an empty chunk each second for five minutes,
@@ -309,7 +309,7 @@ def create_app(settings: Settings) -> Starlette:
                 try:
                     _LOGGER.warning("Synthetic settlement probe is holding %s", marker)
                     yield f"data: {json.dumps(first)}\n\n"
-                    await asyncio.wait_for(gate.wait(), timeout=60)
+                    await asyncio.wait_for(gate.wait(), timeout=300)
                 finally:
                     held_streams.pop(marker, None)
             else:

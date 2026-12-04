@@ -806,7 +806,7 @@ def test_a_paused_hosted_turn_reports_usage_and_settles_its_abandoned_model_call
         _wait_for_held_stream(cluster, marker)
         server.command("pause", {})
         # The provider then completes the abandoned request, as a hosted model would,
-        # before the synthetic backend's hold of 60 seconds ends the stream without usage.
+        # before the synthetic backend's hold of 300 seconds ends the stream without usage.
         key = proxy.generate([_MODEL], WORKER_ROUTES, 1.0)
         try:
             status, _ = proxy.call(
