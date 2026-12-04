@@ -742,8 +742,8 @@ def test_an_interrupted_hosted_answer_cannot_request_or_execute_a_tool(
                 raise AssertionError("Could not read the synthetic backend observation")
             _require_interruption(result.stdout, nonce)
 
-            # The proxy charges the lost response the model's largest request, so deletion
-            # settles once that estimate is applied, within the proxy's receipt grace period.
+            # The proxy charges each lost response the model's largest request, so deletion
+            # settles once those estimates are applied, within the receipt grace period.
             url = launch_url(SECOND, "demo")
             token = spawner_token(cluster)
             deadline = time.monotonic() + 120
@@ -758,8 +758,17 @@ def test_an_interrupted_hosted_answer_cannot_request_or_execute_a_tool(
                 _reservation_rows(cluster, interrupted.session)
             )
             assert state == "settled"
-            # The estimate completes the interrupted request to 32768 input tokens at 0.50
-            # and 1024 output tokens at 1.50 per million, within the reservation.
-            assert 0 < float(estimated) <= 0.01792
-            assert 0.01792 * (1 - 1e-9) <= float(incurred) <= float(amount)
+            # The worker's client retries an interrupted answer, and each admitted attempt
+            # is completed to the largest request: 32768 input tokens at 0.50 and 1024
+            # output tokens at 1.50 per million. The total stays within the reservation.
+            result = cluster.kubectl(
+                "logs", f"--namespace={PLATFORM}", "deployment/synthetic-model"
+            )
+            assert result.returncode == 0, "Could not read the synthetic backend observation"
+            marker = f"Received synthetic probe {_interruption_marker(nonce)}"
+            attempts = sum(line.endswith(marker) for line in result.stdout.splitlines())
+            assert attempts >= 1
+            worst_case = 0.01792
+            assert 0 < float(estimated) <= attempts * worst_case * (1 + 1e-9)
+            assert attempts * worst_case * (1 - 1e-9) <= float(incurred) <= float(amount)
             assert interrupted.registered_session() == ""

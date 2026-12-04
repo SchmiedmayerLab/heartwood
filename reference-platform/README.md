@@ -631,6 +631,7 @@ Completing accounting for a worker chat response requires provider-reported inpu
 A request that ends without this evidence, such as a stream that ends without usage, a lost response or a client that disconnects, is charged the largest cost of one request to its model, from the model's `maxInputTokens` and `maxOutputTokens` and their prices, less what its partial charges already recorded.
 LiteLLM records this estimated charge when the request's response ends and nothing can still report its outcome, or 30 seconds after the response ends when a scheduled report has not arrived.
 The charge closes the request, so a report that arrives later is refused and the request is charged once.
+A client's retry is a request of its own, so each retried attempt that ends without usage is charged its own remaining worst case, and the key's budget bounds the total.
 Near the budget, one request of the key waits up to 35 seconds for an earlier request's open outcome.
 A request beyond the budget is refused with HTTP 422 and the error type `budget_exceeded`; another waiting request, or one whose earlier request is still open after the wait, is refused with HTTP 429 and `Retry-After: 5`.
 A database that stalls for more than 30 seconds after a response can turn a completed request into a worst-case charge, since the scheduled report then arrives after the estimate.
