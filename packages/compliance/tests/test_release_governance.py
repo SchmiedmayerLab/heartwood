@@ -427,6 +427,26 @@ def test_dependency_updates_share_the_weekly_group_and_cooldown() -> None:
         assert entry["cooldown"]["default-days"] == "7"
 
 
+def test_dependency_updates_can_resolve_the_local_workspace_sources() -> None:
+    # Dependabot relocks the workspace from a plain clone, so every local wheel the lock
+    # references must be committed, and the patched packages are left to reviewed patch sets.
+    sources = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"][
+        "sources"
+    ]
+    local = {name: source["path"] for name, source in sources.items() if "path" in source}
+    assert local
+    tracked = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", *local.values()],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tracked.returncode == 0, tracked.stderr
+    updates = _workflow(".github/dependabot.yml")["updates"]
+    (uv,) = [entry for entry in updates if entry["package-ecosystem"] == "uv"]
+    assert {rule["dependency-name"] for rule in uv["ignore"]} == set(local)
+
+
 def test_only_capable_model_acceptance_and_the_end_to_end_stage_use_the_large_runner() -> None:
     workflow_root = Path(".github/workflows")
     workflows = {

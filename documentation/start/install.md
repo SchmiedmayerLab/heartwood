@@ -45,7 +45,7 @@ uv sync --locked --all-groups --all-extras
 uv run heartwood --version
 ```
 
-The bootstrap builds the patched OpenHands and OpenShell wheels that the lock references under `vendor/runtime-wheels/`; a registry-only installation cannot resolve those local versions.
+The bootstrap verifies the patched OpenHands and OpenShell wheels that the lock references under `vendor/runtime-wheels/`; a registry-only installation cannot resolve those local versions.
 See the [Development Guide](../contribute/development.md) for tests and repository structure.
 
 ## Update or Remove Heartwood

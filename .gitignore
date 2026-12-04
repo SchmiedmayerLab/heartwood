@@ -52,6 +52,3 @@ test-results/
 *.tfstate
 *.tfstate.*
 .terraform.tfstate.lock.info
-
-# Rebuilt, digest-pinned runtime dependencies
-/vendor/runtime-wheels/

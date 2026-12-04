@@ -143,6 +143,7 @@ COPY pyproject.toml uv.lock ./
 COPY packages ./packages
 COPY fixtures ./fixtures
 COPY vendor/heartwood-skills ./vendor/heartwood-skills
+COPY vendor/runtime-wheels ./vendor/runtime-wheels
 COPY agents ./agents
 COPY evals ./evals
 COPY images ./images

@@ -1,0 +1,12 @@
+{
+  "purpose": "maintained-dependencies",
+  "manifest_sha256": "9a086ceed16c4f5c0ef4734873121ca0b82c4743cc065be3f4f92ad30d5dff0a",
+  "python": "3.12.15",
+  "uv": "0.13.7",
+  "wheels": {
+    "openhands_agent_server-1.62.0+heartwood.6-py3-none-any.whl": "161648af1d3df20d55c326f5892aa565428180daa008ecc35294ed682910c9f6",
+    "openhands_sdk-1.62.0+heartwood.6-py3-none-any.whl": "944f88d35d5198a30a1533810d513969aa79c1c23303c5eaa14607e5605cf932",
+    "openhands_tools-1.62.0+heartwood.6-py3-none-any.whl": "eb280558f6d646e7d99bccb988a1006c8cfefaf0b78135057c31eba64d1e3db9",
+    "openshell-0.1.9+heartwood.2-py3-none-any.whl": "4f628d5f8cc9b451ad1be2de16ff453c3f82dc88ef053b22454ba9c95b18a87f"
+  }
+}
