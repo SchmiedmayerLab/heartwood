@@ -14,31 +14,38 @@
       "patches": [
         {
           "path": "conversation-admission.patch",
-          "sha256": "6fec43fdfa28af12c39a27f3a967b2cc0b57690412be3982ea8ced34312d9ff6"
+          "sha256": "6fec43fdfa28af12c39a27f3a967b2cc0b57690412be3982ea8ced34312d9ff6",
+          "purpose": "Rebuild the model view after a cold-loaded approval, read the active branch, status and statistics as one snapshot, run and cancel remote conversations without blocking the event loop, admit the event socket and its frames before parsing, and keep ownership of a socket thread that has not stopped."
         },
         {
           "path": "dependency-compatibility.patch",
-          "sha256": "07903d4599f82d7719b60654d763d6a235e9657342e4b7026c7358bf99f81eba"
+          "sha256": "07903d4599f82d7719b60654d763d6a235e9657342e4b7026c7358bf99f81eba",
+          "purpose": "Require the security-fixed file-lock release and the inference-client series that permits it."
         },
         {
           "path": "terminal-environment.patch",
-          "sha256": "1ac63931e09c91d49ce60bfd93aa5944abfb0d835fdfc1cfc2569d86b975bf26"
+          "sha256": "1ac63931e09c91d49ce60bfd93aa5944abfb0d835fdfc1cfc2569d86b975bf26",
+          "purpose": "Start every terminal backend from an allowlisted environment instead of the inherited, denylist-filtered one."
         },
         {
           "path": "inference-gateway-refusals.patch",
-          "sha256": "c0c07663ec76d5a5cb6e7ca2178e9129e110364c37e837529f58c215fa4ab4d8"
+          "sha256": "c0c07663ec76d5a5cb6e7ca2178e9129e110364c37e837529f58c215fa4ab4d8",
+          "purpose": "Classify an exhausted inference key as a quota error and model access denied to that key as a model configuration error."
         },
         {
           "path": "subprocess-pty-completion.patch",
-          "sha256": "1410af3322274ab38a73f4972d2824be334db763cc0c2e3281a1f133df866532"
+          "sha256": "1410af3322274ab38a73f4972d2824be334db763cc0c2e3281a1f133df866532",
+          "purpose": "Wait for shell setup and keep the prompt during PTY cleanup, so a waiting command reports its own exit status."
         },
         {
           "path": "quota-rate-limit.patch",
-          "sha256": "b5c753f837ae6ed5816e2a0e04fbf5b6e94e62cd580ba09b454349f1b192cc6d"
+          "sha256": "b5c753f837ae6ed5816e2a0e04fbf5b6e94e62cd580ba09b454349f1b192cc6d",
+          "purpose": "Classify a rate-limit response that reports an exhausted quota as a quota error, and keep ordinary throttling a retryable rate limit."
         },
         {
           "path": "action-outcome-binding.patch",
-          "sha256": "636169afa87237f88ff6052ba23034cfea0768a942685393ddf5c2bbb7cbba52"
+          "sha256": "636169afa87237f88ff6052ba23034cfea0768a942685393ddf5c2bbb7cbba52",
+          "purpose": "Bind each action outcome to its immutable SDK action ID, reject duplicate tool call IDs in one model response, and record an interruption for each unfinished action when a worker restarts."
         }
       ],
       "packages": [
@@ -70,11 +77,13 @@
       "patches": [
         {
           "path": "sandbox-admission.patch",
-          "sha256": "b5ddd41407de5330653548a530e335ee94a035338d231c11f635a8a151570530"
+          "sha256": "b5ddd41407de5330653548a530e335ee94a035338d231c11f635a8a151570530",
+          "purpose": "Expose the configuration-admission record, activation and process identity already on the wire, and the gateway info call with the negotiated driver capabilities."
         },
         {
           "path": "sandbox-request-id.patch",
-          "sha256": "8568d5b8b71a7c5634b4fb8e6608cfee46fd98eb129190c9c4080ff48d4fedd9"
+          "sha256": "8568d5b8b71a7c5634b4fb8e6608cfee46fd98eb129190c9c4080ff48d4fedd9",
+          "purpose": "Send a caller's request identifier with a sandbox creation request, so the gateway can refuse a repeated delivery of that request."
         }
       ],
       "packages": [
