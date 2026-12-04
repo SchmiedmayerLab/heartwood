@@ -882,6 +882,27 @@ def test_litellm_records_costs_from_the_price_sheet_and_trusts_the_platform_ca()
     } in control["volumes"]
 
 
+def test_one_value_bounds_worker_requests_and_litellm_model_calls() -> None:
+    def bounds(values: str) -> tuple[object, object]:
+        objects = _render(values)
+        deployment = _named(objects, "Deployment", "litellm")["spec"]["template"]["spec"]
+        (container,) = deployment["containers"]
+        environment = {item["name"]: item.get("value") for item in container["env"]}
+        return (
+            environment["HEARTWOOD_WORKER_REQUEST_TIMEOUT_SECONDS"],
+            _litellm(objects)["litellm_settings"]["request_timeout"],
+        )
+
+    assert bounds("values-gke.yaml") == ("600", 600)
+    assert bounds("values-kind.yaml") == ("45", 45)
+    refused = subprocess.run(
+        [*_TEMPLATE, "--set", "inference.requestTimeoutSeconds=0"],
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+
+
 def test_the_platform_requires_a_litellm_image() -> None:
     result = subprocess.run(
         [*_TEMPLATE, "--set", "images.litellm="],

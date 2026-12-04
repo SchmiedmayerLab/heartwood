@@ -34,7 +34,7 @@ from heartwood_platform.control.inference import (
     SessionRoute,
     request_headroom,
 )
-from heartwood_platform.control.litellm import InferenceGatewayError, LiteLLM, key_hash
+from heartwood_platform.control.litellm import InferenceGatewayError, LiteLLM, Spend, key_hash
 from heartwood_platform.control.openshell import (
     OpenShellProviders,
     ProviderBinding,
@@ -66,9 +66,15 @@ class FakeProxy:
         self.requests: list[tuple[str, dict[str, Any]]] = []
         self.counter = 0
 
-    def spend(self, token: str, amount: str) -> None:
-        """Count spending in memory, as a request does before it is recorded."""
+    def spend(self, token: str, amount: str, *, estimated: bool = False) -> None:
+        """Count spending in memory, as a request does before it is recorded.
+
+        An estimated amount is the worst case that the proxy charged for a request that
+        ended without terminal usage.
+        """
         self.keys[token]["live"] += Decimal(amount)
+        if estimated:
+            self.keys[token]["estimated"] += Decimal(amount)
 
     def flush(self) -> None:
         for key in self.keys.values():
@@ -85,7 +91,12 @@ class FakeProxy:
             token = key_hash(key)
             if token in self.fenced:
                 return httpx.Response(409)
-            self.keys[token] = {**body, "spend": Decimal(0), "live": Decimal(0)}
+            self.keys[token] = {
+                **body,
+                "spend": Decimal(0),
+                "live": Decimal(0),
+                "estimated": Decimal(0),
+            }
             return httpx.Response(200, json={"key": key, "key_alias": body["key_alias"]})
         if request.url.path == "/key/update":
             fields = dict(body)
@@ -118,7 +129,14 @@ class FakeProxy:
             entry["blocked"] = True
             if token in self.pending or entry["spend"] != entry["live"]:
                 return httpx.Response(200, json={"drained": False})
-            return httpx.Response(200, json={"drained": True, "spend": float(entry["spend"])})
+            return httpx.Response(
+                200,
+                json={
+                    "drained": True,
+                    "spend": float(entry["spend"]),
+                    "estimated": float(entry["estimated"]),
+                },
+            )
         if request.url.path == "/key/delete":
             for token in body["keys"]:
                 if entry := self.keys.pop(token, {}):
@@ -798,15 +816,15 @@ def test_settlement_blocks_the_key_waits_for_its_spending_and_records_it(route: 
 
     incurred = route.inference.settle("abc")
 
-    assert incurred == Decimal("0.0025")
+    assert incurred == Spend(Decimal("0.0025"))
     drained = [body for path, body in route.proxy.requests if path == "/heartwood/keys/drain"]
     assert drained == [{"key": token}, {"key": token}]
     assert route.sleeps == [5]
     assert route.proxy.keys == {}
     # A repeated settlement after the keys are gone returns the recorded amount.
-    assert route.inference.settle("abc") == Decimal("0.0025")
+    assert route.inference.settle("abc") == Spend(Decimal("0.0025"))
     route.inference.forget("abc")
-    assert route.inference.settle("abc") == Decimal(0)
+    assert route.inference.settle("abc") == Spend(Decimal(0))
 
 
 def test_settlement_waits_when_a_stream_outlasts_equal_spend_readings(route: Route) -> None:
@@ -826,7 +844,7 @@ def test_settlement_waits_when_a_stream_outlasts_equal_spend_readings(route: Rou
 
     route.inference._sleep = sleep
 
-    assert route.inference.settle("abc") == Decimal("0.00125")
+    assert route.inference.settle("abc") == Spend(Decimal("0.00125"))
     assert route.sleeps == [5, 5]
 
 
@@ -858,7 +876,25 @@ def test_rotation_carries_the_spending_and_replaces_the_provider_credential(rout
     assert len(route.openshell.credentials) == 2
     assert key_hash(route.openshell.credentials[-1]) == new
     route.proxy.spend(new, "0.001")
-    assert route.inference.settle("abc") == Decimal("0.00225")
+    assert route.inference.settle("abc") == Spend(Decimal("0.00225"))
+
+
+def test_settlement_reports_estimated_spending_carried_across_a_rotation(route: Route) -> None:
+    route.inference.prepare("abc", "demo", Decimal("0.006"), _ROUTE)
+    old, _ = route.worker_key()
+    # The proxy charged one request with usage and the worst case of one without.
+    route.proxy.spend(old, "0.00125")
+    route.proxy.spend(old, "0.001", estimated=True)
+
+    route.inference.rotate("abc", "demo", _ROUTE)
+    new, key = route.worker_key()
+    assert key["max_budget"] == pytest.approx(0.002416 - 0.00225)
+    route.proxy.spend(new, "0.0005", estimated=True)
+
+    expected = Spend(Decimal("0.00275"), Decimal("0.0015"))
+    assert route.inference.settle("abc") == expected
+    # The recorded settlement keeps the estimated part after a restart.
+    assert route.configured(_MODELS).settle("abc") == expected
 
 
 def test_a_pre_admission_failure_keeps_the_previous_key_fenced(route: Route) -> None:
@@ -914,7 +950,7 @@ def test_rotation_replays_a_reply_lost_after_installing_the_new_key(route: Route
     assert attempts[0] == attempts[1]
     assert len(route.openshell.credentials) == 2
     assert route.worker_key()[0] == token
-    assert restarted.settle("abc") == Decimal("0.00225")
+    assert restarted.settle("abc") == Spend(Decimal("0.00225"))
     assert route.proxy.keys == {}
 
 
@@ -945,7 +981,7 @@ def test_settlement_drains_a_successor_with_an_uncertain_installation(route: Rou
     with pytest.raises(InferenceSetupError, match="no key to rotate"):
         restarted.rotate("abc", "demo", _ROUTE)
     route.proxy.pending.remove(successor)
-    assert restarted.settle("abc") == Decimal("0.00225")
+    assert restarted.settle("abc") == Spend(Decimal("0.00225"))
     assert len(route.openshell.credentials) == 2
     assert route.proxy.keys == {}
 
@@ -990,7 +1026,7 @@ def test_settlement_fences_a_successor_create_that_has_not_committed(route: Rout
         route.inference.rotate("abc", "demo", _ROUTE)
 
     restarted = route.configured(_MODELS)
-    assert restarted.settle("abc") == Decimal(0)
+    assert restarted.settle("abc") == Spend(Decimal(0))
     (late_create,) = waiting
     assert route.proxy.handler(late_create).status_code == 409
     assert route.proxy.keys == {}
@@ -1099,11 +1135,11 @@ def test_rotation_refuses_to_replace_an_unresolved_gateway_admission(route: Rout
     assert len(attempts) == 2
     assert attempts[0] == attempts[1]
     assert len(route.openshell.credentials) == 1
-    assert restarted.settle("abc") == Decimal(0)
+    assert restarted.settle("abc") == Spend(Decimal(0))
 
 
 def test_settlement_of_an_empty_session_prevents_a_later_launch(route: Route) -> None:
-    assert route.inference.settle("abc") == Decimal(0)
+    assert route.inference.settle("abc") == Spend(Decimal(0))
     restarted = route.configured(_MODELS)
     with pytest.raises(InferenceSetupError, match="closing or settled"):
         restarted.prepare("abc", "demo", Decimal("0.006"), _ROUTE)
@@ -1134,7 +1170,7 @@ def test_rotation_saves_its_receipt_before_retrying_old_key_deletion(route: Rout
     restarted.rotate("abc", "demo", _ROUTE)
     assert route.worker_key()[0] == new
     assert len(route.openshell.credentials) == 2
-    assert restarted.settle("abc") == Decimal("0.00125")
+    assert restarted.settle("abc") == Spend(Decimal("0.00125"))
 
 
 def test_rotation_does_not_retry_after_the_gateway_receipt_can_expire(route: Route) -> None:
@@ -1156,7 +1192,7 @@ def test_rotation_does_not_retry_after_the_gateway_receipt_can_expire(route: Rou
         restarted.rotate("abc", "demo", _ROUTE)
     assert len(route.openshell.calls) == calls
     assert route.proxy.keys[old]["blocked"] is True
-    assert restarted.settle("abc") == Decimal(0)
+    assert restarted.settle("abc") == Spend(Decimal(0))
 
 
 def test_a_rotation_whose_new_key_is_refused_keeps_the_previous_key_fenced(route: Route) -> None:
@@ -1546,3 +1582,30 @@ def test_the_synthetic_model_accepts_only_its_key_and_models(synthetic: TestClie
     )
     assert unknown.status_code == 404
     assert hashlib.sha256(b"synthetic-key").hexdigest() not in json.dumps(listed)
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ({"drained": False}, None),
+        (
+            {"drained": True, "spend": 0.00225, "estimated": 0.001},
+            Spend(Decimal("0.00225"), Decimal("0.001")),
+        ),
+        ({"drained": True, "spend": 0.00225}, InferenceGatewayError),
+        ({"drained": True, "spend": 0.00225, "estimated": -1}, InferenceGatewayError),
+    ],
+)
+def test_a_drain_reply_names_its_estimated_part(
+    reply: dict[str, object], expected: Spend | type[Exception] | None
+) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=reply)
+
+    client = httpx.Client(base_url="https://litellm.test", transport=httpx.MockTransport(handler))
+    proxy = LiteLLM(client, lambda: _MASTER)
+    if isinstance(expected, type):
+        with pytest.raises(expected):
+            proxy.drain_key("a" * 64)
+    else:
+        assert proxy.drain_key("a" * 64) == expected

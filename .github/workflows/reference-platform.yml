@@ -55,6 +55,22 @@ jobs:
       # yannh/kubernetes-json-schema; kubeconform reads one schema per resource kind.
       KUBERNETES_SCHEMAS: >-
         https://raw.githubusercontent.com/yannh/kubernetes-json-schema/e62c03bd5a52fd34ff6ac28d083e2a300e0ae7c1/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json
+      # The worker request accounting of the LiteLLM overlay runs its SQL on PostgreSQL,
+      # the chart's version; the password exists only in this job.
+      HEARTWOOD_TEST_POSTGRESQL_URL: postgresql://postgres:accounting-tests@localhost:5432/accounting
+    services:
+      postgresql:
+        image: docker.io/library/postgres:18.4@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
+        env:
+          POSTGRES_DB: accounting
+          POSTGRES_PASSWORD: accounting-tests
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --username postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     defaults:
       run:
         working-directory: reference-platform/services

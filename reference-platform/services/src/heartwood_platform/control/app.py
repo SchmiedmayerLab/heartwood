@@ -299,6 +299,9 @@ def create_app(
             "budget_id": reservation.budget_id,
             "amount": format(reservation.amount, "f"),
             "incurred": None if reservation.incurred is None else format(reservation.incurred, "f"),
+            "estimated": (
+                None if reservation.estimated is None else format(reservation.estimated, "f")
+            ),
             "state": reservation.state,
             "denomination": denomination(),
         }

@@ -6,23 +6,35 @@
 
 """Worker-key lifecycle endpoints of the platform's inference proxy."""
 
+import logging
 from collections.abc import Callable
 from hmac import compare_digest
 from typing import Annotated
 
-from anyio import CancelScope
+from anyio import CancelScope, current_time
 from fastapi import APIRouter, Depends, Header, HTTPException
 from litellm.proxy.heartwood_request_accounting import (
     MissingWorkerKeyError,
     RequestAccounting,
     drain,
     fence_creation,
+    request_timeout,
 )
 from litellm.repositories.accounting_delivery_repository import LedgerDatabase
 from pydantic import BaseModel, Field
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 REQUEST_ACCOUNTING = "heartwood.request_accounting"
+_REQUEST_DEADLINE = "heartwood.request_deadline"
+_LOGGER = logging.getLogger(__name__)
+
+
+def start_deadline(scope: Scope) -> None:
+    """Bound an admitted worker request, including its response stream, from now on."""
+    deadline = scope.get(_REQUEST_DEADLINE)
+    if not isinstance(deadline, CancelScope):
+        raise RuntimeError("the worker request has no deadline")
+    deadline.deadline = current_time() + request_timeout()
 
 
 class WorkerAccountingMiddleware:
@@ -33,12 +45,20 @@ class WorkerAccountingMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """Record route completion without treating HTTP completion as spend proof."""
+        """Record route completion without treating HTTP completion as spend proof.
+
+        Admission arms the request's deadline, which ends the route and its upstream
+        stream when it passes.
+        """
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         try:
-            await self.app(scope, receive, send)
+            with CancelScope() as deadline:
+                scope[_REQUEST_DEADLINE] = deadline
+                await self.app(scope, receive, send)
+            if deadline.cancelled_caught:
+                _LOGGER.warning("A worker request reached its deadline and was ended")
         finally:
             accounting = scope.get(REQUEST_ACCOUNTING)
             if isinstance(accounting, RequestAccounting):
@@ -80,12 +100,13 @@ def drain_routes(
         writer: Annotated[LedgerDatabase, Depends(require_writer)],
     ) -> dict[str, bool | float]:
         try:
-            spend = await drain(writer, request.key)
+            drained = await drain(writer, request.key)
         except MissingWorkerKeyError as error:
             raise HTTPException(404, "The worker key does not exist") from error
-        if spend is None:
+        if drained is None:
             return {"drained": False}
-        return {"drained": True, "spend": spend}
+        spend, estimated = drained
+        return {"drained": True, "spend": spend, "estimated": estimated}
 
     @router.post("/heartwood/keys/fence-creation")
     async def fence_worker_key(

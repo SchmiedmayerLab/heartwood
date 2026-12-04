@@ -52,8 +52,10 @@ CREATE TABLE IF NOT EXISTS reservation (
     amount TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('held', 'settled')),
     incurred TEXT,
+    estimated TEXT,
     created_at TEXT NOT NULL,
-    settled_at TEXT
+    settled_at TEXT,
+    CHECK ((incurred IS NULL) = (estimated IS NULL))
 ) STRICT;
 CREATE TABLE IF NOT EXISTS job_rate (
     holder TEXT PRIMARY KEY,
@@ -108,6 +110,9 @@ class Reservation:
     state: Literal["held", "settled"]
     incurred: Decimal | None
     created_at: datetime
+    # The part of ``incurred`` that is the declared largest cost of model requests that
+    # ended without a usage report.
+    estimated: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +131,9 @@ class Balance:
     spent: Decimal
     available: Decimal
     revision: int
+    # The part of ``spent`` that is the declared largest cost of model requests that
+    # ended without a usage report.
+    estimated: Decimal = Decimal(0)
     # The number and amount of the held reservations of jobs and of sessions.
     job_reservations: tuple[int, Decimal] = (0, Decimal(0))
     session_reservations: tuple[int, Decimal] = (0, Decimal(0))
@@ -223,14 +231,15 @@ class Ledger:
     @staticmethod
     def _balance(connection: sqlite3.Connection, row: tuple[str, str, str, str, int]) -> Balance:
         identifier, project, category, allocated, revision = row
-        reserved = spent = Decimal(0)
+        reserved = spent = estimated = Decimal(0)
         held: dict[str, tuple[int, Decimal]] = {
             JOB_HOLDER: (0, Decimal(0)),
             SESSION_HOLDER: (0, Decimal(0)),
         }
         with localcontext(prec=_PRECISION):
-            for holder, amount, state, incurred in connection.execute(
-                "SELECT holder, amount, state, incurred FROM reservation WHERE budget_id = ?",
+            for holder, amount, state, incurred, part in connection.execute(
+                "SELECT holder, amount, state, incurred, estimated FROM reservation"
+                " WHERE budget_id = ?",
                 (identifier,),
             ):
                 if state == "held":
@@ -240,6 +249,7 @@ class Ledger:
                             held[prefix] = (count + 1, total + Decimal(amount))
                 else:
                     spent += Decimal(incurred)
+                    estimated += Decimal(part)
             available = Decimal(allocated) - reserved - spent
         assert category in CATEGORIES
         return Balance(
@@ -251,6 +261,7 @@ class Ledger:
             spent=spent,
             available=available,
             revision=revision,
+            estimated=estimated,
             job_reservations=held[JOB_HOLDER],
             session_reservations=held[SESSION_HOLDER],
         )
@@ -337,7 +348,7 @@ class Ledger:
         self, connection: sqlite3.Connection, identifier: str, holder: str, amount: Decimal
     ) -> Reservation:
         connection.execute(
-            "INSERT INTO reservation VALUES (?, ?, ?, ?, 'held', NULL, ?, NULL)",
+            "INSERT INTO reservation VALUES (?, ?, ?, ?, 'held', NULL, NULL, ?, NULL)",
             (secrets.token_hex(8), identifier, holder, str(amount), self._clock().isoformat()),
         )
         connection.execute("UPDATE budget SET revision = revision + 1 WHERE id = ?", (identifier,))
@@ -345,28 +356,39 @@ class Ledger:
         assert held is not None
         return held
 
-    def settle(self, holder: str, incurred: Decimal) -> Reservation | None:
+    def settle(
+        self, holder: str, incurred: Decimal, *, estimated: Decimal = Decimal(0)
+    ) -> Reservation | None:
         """Record what a holder's work incurred and release the rest of its reservation.
 
         The incurred amount is recorded in full, also when it exceeds the reservation.
-        A holder without a reservation has nothing to settle.
+        ``estimated`` is the part of it that is a declared largest cost rather than
+        reported usage. A holder without a reservation has nothing to settle.
         """
-        if not incurred.is_finite() or incurred < 0:
-            raise ValueError("an incurred amount is a finite amount that is not negative")
+        for amount in (incurred, estimated):
+            if not amount.is_finite() or amount < 0:
+                raise ValueError("an incurred amount is a finite amount that is not negative")
         with self._transaction() as connection:
             held = _reservation(connection, holder)
             if held is None:
                 return None
             connection.execute(
-                "UPDATE reservation SET state = 'settled', incurred = ?, settled_at = ?"
-                " WHERE id = ?",
-                (str(incurred), self._clock().isoformat(), held.id),
+                "UPDATE reservation SET state = 'settled', incurred = ?, estimated = ?,"
+                " settled_at = ? WHERE id = ?",
+                (str(incurred), str(estimated), self._clock().isoformat(), held.id),
             )
             connection.execute(
                 "UPDATE budget SET revision = revision + 1 WHERE id = ?", (held.budget_id,)
             )
         return Reservation(
-            held.id, held.budget_id, holder, held.amount, "settled", incurred, held.created_at
+            held.id,
+            held.budget_id,
+            holder,
+            held.amount,
+            "settled",
+            incurred,
+            held.created_at,
+            estimated,
         )
 
     def settle_once(self, project: str, holder: str, seconds: int) -> Reservation:
@@ -385,6 +407,7 @@ class Ledger:
                     "settled",
                     Decimal(0),
                     self._clock(),
+                    Decimal(0),
                 )
             if existing.state == "settled":
                 return existing
@@ -393,8 +416,8 @@ class Ledger:
             ).fetchone()
             amount = TaskRate(Decimal(price), Decimal(quantity)).cost(seconds)
             connection.execute(
-                "UPDATE reservation SET state = 'settled', incurred = ?, settled_at = ?"
-                " WHERE id = ?",
+                "UPDATE reservation SET state = 'settled', incurred = ?, estimated = '0',"
+                " settled_at = ? WHERE id = ?",
                 (str(amount), self._clock().isoformat(), existing.id),
             )
             connection.execute(
@@ -405,11 +428,11 @@ class Ledger:
             return settled
 
 
-_COLUMNS = "id, budget_id, holder, amount, state, incurred, created_at"
+_COLUMNS = "id, budget_id, holder, amount, state, incurred, created_at, estimated"
 
 
-def _row(row: tuple[str, str, str, str, str, str | None, str]) -> Reservation:
-    identifier, budget, holder, amount, state, incurred, created = row
+def _row(row: tuple[str, str, str, str, str, str | None, str, str | None]) -> Reservation:
+    identifier, budget, holder, amount, state, incurred, created, estimated = row
     assert state in {"held", "settled"}
     return Reservation(
         identifier,
@@ -419,6 +442,7 @@ def _row(row: tuple[str, str, str, str, str, str | None, str]) -> Reservation:
         "held" if state == "held" else "settled",
         None if incurred is None else Decimal(incurred),
         datetime.fromisoformat(created),
+        None if estimated is None else Decimal(estimated),
     )
 
 

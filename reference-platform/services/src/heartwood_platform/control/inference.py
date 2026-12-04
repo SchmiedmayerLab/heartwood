@@ -12,6 +12,10 @@ and its budget is the session's reservation minus the cost of one request, becau
 proxy checks spending before a request and the last admitted request can end above the
 budget. The key lives only in the provider of the session's OpenShell gateway. The
 discovery key may only list models. The control service keeps the hashes of both keys.
+
+The proxy charges a request that ends without terminal usage the largest cost of one
+request to its model, so that request also ends within the reservation. Settlement
+reports that estimated part of the spend separately.
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 from uuid import uuid4
 
-from heartwood_platform.control.litellm import InferenceGatewayError, LiteLLM, key_hash
+from heartwood_platform.control.litellm import InferenceGatewayError, LiteLLM, Spend, key_hash
 from heartwood_platform.control.openshell import OpenShellProviders, ProviderBinding
 from heartwood_platform.control.prices import PriceSheet
 
@@ -49,8 +53,11 @@ CREATE TABLE IF NOT EXISTS session_key (
     retired TEXT,
     max_budget TEXT NOT NULL,
     carried TEXT NOT NULL,
+    carried_estimated TEXT NOT NULL,
     settled TEXT,
-    created_at TEXT NOT NULL
+    settled_estimated TEXT,
+    created_at TEXT NOT NULL,
+    CHECK ((settled IS NULL) = (settled_estimated IS NULL))
 ) STRICT
 """
 
@@ -64,10 +71,12 @@ CREATE TABLE IF NOT EXISTS session_key_rotation (
     expected_version TEXT,
     mutation_scope TEXT NOT NULL,
     measured TEXT,
+    measured_estimated TEXT,
     profile_binding TEXT NOT NULL,
     attempted_at TEXT,
     installed INTEGER NOT NULL,
-    CHECK ((expected_id IS NULL) = (expected_version IS NULL))
+    CHECK ((expected_id IS NULL) = (expected_version IS NULL)),
+    CHECK ((measured IS NULL) = (measured_estimated IS NULL))
 ) STRICT
 """
 
@@ -131,8 +140,8 @@ class _Keys:
     # last launch may still hold; the next launch deletes it.
     retired: str | None
     max_budget: Decimal
-    carried: Decimal
-    settled: Decimal | None
+    carried: Spend
+    settled: Spend | None
     binding: ProviderBinding | None = None
 
 
@@ -144,7 +153,7 @@ class _Rotation:
     expected: ProviderBinding | None
     mutation_scope: str
     profile_binding: str
-    measured: Decimal | None = None
+    measured: Spend | None = None
     attempted_at: datetime | None = None
     installed: bool = False
 
@@ -210,8 +219,8 @@ class ManagedInference:
     def _keys(self, session: str) -> _Keys | None:
         with self._transaction() as connection:
             row = connection.execute(
-                "SELECT token, discovery, retired, max_budget, carried, settled,"
-                " provider_id, resource_version"
+                "SELECT token, discovery, retired, max_budget, carried, carried_estimated,"
+                " settled, settled_estimated, provider_id, resource_version"
                 " FROM session_key"
                 " LEFT JOIN session_provider USING(session)"
                 " WHERE session = ?",
@@ -224,9 +233,9 @@ class ManagedInference:
             row[1],
             row[2],
             Decimal(row[3]),
-            Decimal(row[4]),
-            None if row[5] is None else Decimal(row[5]),
-            None if row[6] is None else ProviderBinding(row[6], int(row[7])),
+            Spend(Decimal(row[4]), Decimal(row[5])),
+            None if row[6] is None else Spend(Decimal(row[6]), Decimal(row[7])),
+            None if row[8] is None else ProviderBinding(row[8], int(row[9])),
         )
 
     def _is_closing(self, session: str) -> bool:
@@ -241,19 +250,22 @@ class ManagedInference:
     def _store(self, session: str, keys: _Keys, *, installed_rotation: str | None = None) -> None:
         with self._transaction() as connection:
             connection.execute(
-                "INSERT INTO session_key VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO session_key VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT (session) DO UPDATE SET token = excluded.token,"
                 " discovery = excluded.discovery, retired = excluded.retired,"
-                " max_budget = excluded.max_budget,"
-                " carried = excluded.carried, settled = excluded.settled",
+                " max_budget = excluded.max_budget, carried = excluded.carried,"
+                " carried_estimated = excluded.carried_estimated, settled = excluded.settled,"
+                " settled_estimated = excluded.settled_estimated",
                 (
                     session,
                     keys.token,
                     keys.discovery,
                     keys.retired,
                     str(keys.max_budget),
-                    str(keys.carried),
-                    None if keys.settled is None else str(keys.settled),
+                    str(keys.carried.amount),
+                    str(keys.carried.estimated),
+                    None if keys.settled is None else str(keys.settled.amount),
+                    None if keys.settled is None else str(keys.settled.estimated),
                     self._clock().isoformat(),
                 ),
             )
@@ -278,8 +290,8 @@ class ManagedInference:
         with self._transaction() as connection:
             row = connection.execute(
                 "SELECT operation_id, old_token, new_token, expected_id, expected_version,"
-                " mutation_scope, measured, profile_binding, attempted_at, installed"
-                " FROM session_key_rotation WHERE session = ?",
+                " mutation_scope, measured, measured_estimated, profile_binding, attempted_at,"
+                " installed FROM session_key_rotation WHERE session = ?",
                 (session,),
             ).fetchone()
         if row is None:
@@ -290,10 +302,10 @@ class ManagedInference:
             row[2],
             None if row[3] is None else ProviderBinding(row[3], int(row[4])),
             row[5],
-            row[7],
-            None if row[6] is None else Decimal(row[6]),
-            None if row[8] is None else datetime.fromisoformat(row[8]),
-            bool(row[9]),
+            row[8],
+            None if row[6] is None else Spend(Decimal(row[6]), Decimal(row[7])),
+            None if row[9] is None else datetime.fromisoformat(row[9]),
+            bool(row[10]),
         )
 
     def _start_rotation(
@@ -308,7 +320,8 @@ class ManagedInference:
         scope = self._providers.mutation_scope
         with self._transaction() as connection:
             connection.execute(
-                "INSERT INTO session_key_rotation VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, 0)",
+                "INSERT INTO session_key_rotation"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, 0)",
                 (
                     session,
                     operation_id,
@@ -326,10 +339,11 @@ class ManagedInference:
         with self._transaction() as connection:
             updated = connection.execute(
                 "UPDATE session_key_rotation"
-                " SET measured = ?, attempted_at = ?"
+                " SET measured = ?, measured_estimated = ?, attempted_at = ?"
                 " WHERE session = ? AND operation_id = ? AND installed = 0",
                 (
-                    None if rotation.measured is None else str(rotation.measured),
+                    None if rotation.measured is None else str(rotation.measured.amount),
+                    None if rotation.measured is None else str(rotation.measured.estimated),
                     None if rotation.attempted_at is None else rotation.attempted_at.isoformat(),
                     session,
                     rotation.operation_id,
@@ -387,7 +401,7 @@ class ManagedInference:
             with localcontext(prec=_PRECISION):
                 budget = reservation - self.headroom
             key = self._generate(session, project, budget)
-            keys = _Keys(key_hash(key), None, None, budget, Decimal(0), None)
+            keys = _Keys(key_hash(key), None, None, budget, Spend(Decimal(0)), None)
             self._store(session, keys)
             binding = self._providers.apply(route.endpoint, route.client, key, None)
             keys = replace(keys, binding=binding)
@@ -417,7 +431,7 @@ class ManagedInference:
             self._proxy.delete_key(keys.retired)
         return {"model-discovery-key": discovery}
 
-    def _measure(self, token: str) -> Decimal:
+    def _measure(self, token: str) -> Spend:
         """Return the spend only after the proxy has accounted for every admission."""
         deadline = self._monotonic() + self._settle_wait
         while True:
@@ -466,9 +480,9 @@ class ManagedInference:
             spend = self._measure(rotation.old_token)
             rotation = replace(rotation, measured=spend)
             self._save_rotation_progress(session, rotation)
+        carried = _add(keys.carried, spend)
         with localcontext(prec=_PRECISION):
-            carried = keys.carried + spend
-            budget = max(keys.max_budget - carried, Decimal(0))
+            budget = max(keys.max_budget - carried.amount, Decimal(0))
 
         key = self._proxy.rotation_key(rotation.operation_id)
         if key_hash(key) != rotation.new_token:
@@ -514,7 +528,7 @@ class ManagedInference:
         present = self._providers.reconcile(route.endpoint, route.client, keys.binding)
         self._rotate(session, project, keys, route, keys.binding if present else None)
 
-    def settle(self, session: str) -> Decimal:
+    def settle(self, session: str) -> Spend:
         """Stop a session's inference and return what all of its keys incurred.
 
         The amount is recorded before the keys are deleted, so a repeated call returns it.
@@ -525,7 +539,7 @@ class ManagedInference:
             )
         keys = self._keys(session)
         if keys is None:
-            return Decimal(0)
+            return Spend(Decimal(0))
         rotation = self._rotation(session)
         if keys.settled is None:
             if rotation is None or rotation.installed:
@@ -535,11 +549,8 @@ class ManagedInference:
                 spend = self._measure(keys.token) if current is None else current
                 if rotation.attempted_at is not None:
                     # A lost provider reply may mean the successor served requests.
-                    with localcontext(prec=_PRECISION):
-                        spend += self._measure(rotation.new_token)
-            with localcontext(prec=_PRECISION):
-                settled = keys.carried + spend
-            keys = replace(keys, settled=settled)
+                    spend = _add(spend, self._measure(rotation.new_token))
+            keys = replace(keys, settled=_add(keys.carried, spend))
             self._store(session, keys)
         self._retire_worker_key(keys.token)
         for token in (keys.discovery, keys.retired):
@@ -568,3 +579,8 @@ class ManagedInference:
             connection.execute("DELETE FROM session_provider WHERE session = ?", (session,))
             connection.execute("DELETE FROM session_key_rotation WHERE session = ?", (session,))
             connection.execute("DELETE FROM session_inference_close WHERE session = ?", (session,))
+
+
+def _add(first: Spend, second: Spend) -> Spend:
+    with localcontext(prec=_PRECISION):
+        return Spend(first.amount + second.amount, first.estimated + second.estimated)

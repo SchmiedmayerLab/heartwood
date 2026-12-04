@@ -624,8 +624,14 @@ LiteLLM refuses a request beyond a key's budget with HTTP 422 and the error type
 
 Deleting a session closes worker-key admission. LiteLLM reports final spending after the ledger records the outcome of every admitted request. The control service adds spending from earlier keys and deletes the keys.
 Completing accounting for a worker chat response requires provider-reported input and output token counts and a known price. LiteLLM records partial charges while the outcome is unresolved.
-The control service waits up to `inference.settleWaitSeconds` for this evidence. If an outcome is still unresolved, the session remains closed to new launches, and the reservation stays held for the next deletion attempt.
-The recorded amount can exceed the key's budget by up to one request.
+A request that ends without this evidence, such as a stream that ends without usage, a lost response or a client that disconnects, is charged the largest cost of one request to its model, from the model's `maxInputTokens` and `maxOutputTokens` and their prices, less what its partial charges already recorded.
+LiteLLM records this estimated charge when the request's response ends and nothing can still report its outcome, or 30 seconds after the response ends when a scheduled report has not arrived.
+The charge closes the request, so a report that arrives later is refused and the request is charged once.
+At its start LiteLLM charges every request that a stopped proxy left open the same way.
+`inference.requestTimeoutSeconds`, 600 by default, bounds each worker request from its admission to the last byte of its response; LiteLLM ends a request that reaches it, and also uses the value as the timeout of its model calls.
+The control service waits up to `inference.settleWaitSeconds` for the outcomes. If one is still unresolved, the session remains closed to new launches, the reservation stays held, and a repeated deletion settles it once the outcome is recorded.
+The recorded amount can exceed the key's budget by up to one request, and stays within the reservation.
+The settled reservation records the estimated part of the amount, and `get_budgets` states it with the project's spent amount.
 
 A platform operator rotates the worker key of a session with `POST /v1/researchers/{researcher}/projects/{project}/model-key`, accepted only from `control.operatorCallers`.
 The control service drains the old key as it does during deletion, creates a key with the remaining budget, and replaces the provider's credential at the verified provider and profile revisions.

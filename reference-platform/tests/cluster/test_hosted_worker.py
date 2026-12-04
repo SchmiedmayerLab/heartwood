@@ -185,8 +185,8 @@ def test_settlement_records_the_spending_above_the_key_budget(
         if "settled" in rows:
             break
         time.sleep(5)
-    ((state, amount, incurred),) = ast.literal_eval(rows)
-    assert state == "settled"
+    ((state, amount, incurred, estimated),) = ast.literal_eval(rows)
+    assert (state, estimated) == ("settled", "0")
     # Two requests of 0.00125 each; the key's budget was the reservation minus one
     # request's maximum cost, 32768 input tokens at 0.50 and 1024 output tokens at 1.50
     # per million.
@@ -198,7 +198,8 @@ def _reservation_rows(cluster: Cluster, session: str) -> str:
     query = (
         "import sqlite3,sys;"
         "c=sqlite3.connect('file:/var/lib/heartwood-control/control.sqlite3?mode=ro',uri=True);"
-        'print(c.execute("SELECT state, amount, incurred FROM reservation WHERE holder=?",'
+        'print(c.execute("SELECT state, amount, incurred, estimated FROM reservation'
+        ' WHERE holder=?",'
         "(sys.argv[1],)).fetchall())"
     )
     result = cluster.kubectl(
@@ -455,8 +456,9 @@ def other(browser: Browser) -> Iterator[Server]:
 
 @pytest.fixture
 def local_outage_server(browser: Browser) -> Iterator[Server]:
-    # The local-outage test runs in its own workflow step. After an outage the proxy
-    # can retain an unresolved admission, so disposing of the cluster removes the session.
+    # The local-outage test runs in its own workflow step, the last on its cluster. A
+    # request that fails during the outage can settle only after the proxy's receipt
+    # grace period, so disposing of the cluster removes the session.
     with _case_server(browser, FIRST, "other", retain_session=True) as server:
         yield server
 
@@ -724,8 +726,7 @@ def test_an_interrupted_hosted_answer_cannot_request_or_execute_a_tool(
     with probe(cluster, "hw-worker-interrupted", probe_image) as pod:
         second = Browser(cluster, pod, "researcher-two")
         second.sign_in_to_hub()
-        # A lost final response leaves accounting open until the kind cluster is removed.
-        with _case_server(second, SECOND, "demo", retain_session=True) as interrupted:
+        with _case_server(second, SECOND, "demo") as interrupted:
             interrupted.connect(_ROUTE, _MODEL)
             nonce = uuid4().hex
             interrupted.command(
@@ -739,22 +740,24 @@ def test_an_interrupted_hosted_answer_cannot_request_or_execute_a_tool(
                 raise AssertionError("Could not read the synthetic backend observation")
             _require_interruption(result.stdout, nonce)
 
+            # The proxy charges the lost response the model's largest request, so deletion
+            # settles once that estimate is applied, within the proxy's receipt grace period.
             url = launch_url(SECOND, "demo")
             token = spawner_token(cluster)
-            before = _unaccounted_request_warnings(cluster)
-            status, _ = request(cluster, pod, "DELETE", url, token)
-            assert status == 502
-            assert _unaccounted_request_warnings(cluster) > before
-            assert interrupted.registered_session() == interrupted.session
-            ((state, _, incurred),) = ast.literal_eval(
+            deadline = time.monotonic() + 120
+            while True:
+                status, _ = request(cluster, pod, "DELETE", url, token)
+                if status == 204 or time.monotonic() >= deadline:
+                    break
+                assert status == 502, status
+                time.sleep(5)
+            assert status == 204
+            ((state, amount, incurred, estimated),) = ast.literal_eval(
                 _reservation_rows(cluster, interrupted.session)
             )
-            assert (state, incurred) == ("held", None)
-            status, answer = request(cluster, pod, "PUT", url, token)
-            assert (status, answer) == (503, {"error": "the session is being deleted"})
-
-
-def _unaccounted_request_warnings(cluster: Cluster) -> int:
-    result = cluster.kubectl("logs", f"--namespace={PLATFORM}", "statefulset/heartwood-control")
-    assert result.returncode == 0, "Could not read the control service's accounting decision"
-    return result.stdout.count("the worker key still has unaccounted requests")
+            assert state == "settled"
+            # The estimate completes the interrupted request to 32768 input tokens at 0.50
+            # and 1024 output tokens at 1.50 per million, within the reservation.
+            assert 0 < float(estimated) <= 0.01792
+            assert 0.01792 <= float(incurred) <= float(amount)
+            assert interrupted.registered_session() == ""

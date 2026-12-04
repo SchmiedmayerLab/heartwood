@@ -1,0 +1,540 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Worker request accounting of the platform's LiteLLM overlay against PostgreSQL.
+
+The overlay modules run inside the pinned proxy image. These tests load them with
+stand-ins for the few proxy types they import, and run their SQL on a real PostgreSQL
+server named by ``HEARTWOOD_TEST_POSTGRESQL_URL``. The proxy's own tables appear with
+the columns that the overlay reads and writes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import math
+import os
+import re
+import sys
+import types
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+_OVERLAY = Path(__file__).parents[2] / "images" / "litellm"
+_TOKEN = "a" * 64
+_MODEL = "synthetic-coder"
+# 32768 input tokens at 0.50 and 1024 output tokens at 1.50 per million.
+_WORST_CASE = 0.01792
+_INFO: dict[str, object] = {
+    "input_cost_per_token": 0.5e-6,
+    "output_cost_per_token": 1.5e-6,
+    "max_input_tokens": 32768,
+    "max_output_tokens": 1024,
+}
+_DEPLOYMENT = {"model_name": _MODEL, "model_info": _INFO}
+
+
+def _stand_in(name: str, **members: object) -> None:
+    module = types.ModuleType(name)
+    module.__dict__.update(members)
+    sys.modules.setdefault(name, module)
+
+
+def _load(name: str, file: str) -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(name, _OVERLAY / file)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class _Usage:
+    _heartwood_has_reported_counts = False
+
+
+class _UnreportedUsage(_Usage):
+    pass
+
+
+def _dependency(*_: object, **__: object) -> object:
+    return None
+
+
+_stand_in("litellm")
+_stand_in("litellm.proxy")
+_stand_in("litellm.repositories")
+_stand_in(
+    "litellm.repositories.accounting_delivery_repository",
+    LedgerDatabase=object,
+    LedgerTransaction=object,
+)
+_stand_in("litellm.types")
+_stand_in("litellm.types.utils", Usage=_Usage, UnreportedUsage=_UnreportedUsage)
+_stand_in(
+    "fastapi",
+    APIRouter=object,
+    Depends=_dependency,
+    Header=_dependency,
+    HTTPException=Exception,
+)
+accounting = _load("litellm.proxy.heartwood_request_accounting", "request_accounting.py")
+routes = _load("litellm.proxy.heartwood_proxy_routes", "proxy_routes.py")
+
+_PROXY_TABLES = """
+CREATE TABLE "LiteLLM_VerificationToken" (
+    token text PRIMARY KEY,
+    spend double precision NOT NULL DEFAULT 0,
+    blocked boolean,
+    metadata jsonb NOT NULL DEFAULT '{}',
+    user_id text,
+    team_id text,
+    organization_id text,
+    project_id text,
+    agent_id text
+);
+CREATE TABLE "LiteLLM_SpendLogDelivery" (
+    delivery_id text PRIMARY KEY,
+    request_id text NOT NULL,
+    state text NOT NULL DEFAULT 'pending',
+    accounting_payload jsonb NOT NULL,
+    is_batch boolean NOT NULL
+);
+"""
+
+
+class Transaction:
+    """The raw-query interface of the proxy's ledger transactions over psycopg."""
+
+    def __init__(self, connection: Any) -> None:  # noqa: ANN401
+        self.connection = connection
+
+    @staticmethod
+    def _statement(query: str, args: Sequence[object]) -> tuple[str, dict[str, object] | None]:
+        if not args:
+            return query, None
+        named = re.sub(r"\$(\d+)", r"%(p\1)s", query.replace("%", "%%"))
+        return named, {f"p{index}": value for index, value in enumerate(args, 1)}
+
+    async def execute_raw(self, query: str, *args: object) -> int:
+        cursor = await self.connection.execute(*self._statement(query, args))
+        return int(cursor.rowcount)
+
+    async def query_raw(self, query: str, *args: object) -> list[dict[str, object]]:
+        cursor = await self.connection.execute(*self._statement(query, args))
+        return list(await cursor.fetchall())
+
+
+class Database:
+    """A ledger database: one connection and transaction for each ``tx`` block."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    @asynccontextmanager
+    async def tx(self, *, timeout: timedelta) -> AsyncIterator[Transaction]:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        connection = await psycopg.AsyncConnection.connect(
+            self.url, row_factory=dict_row, options=f"-c statement_timeout={timeout.seconds}s"
+        )
+        async with connection, connection.transaction():
+            yield Transaction(connection)
+
+
+class HeldDatabase(Database):
+    """Holds the first transaction open after its body until ``release`` is set."""
+
+    def __init__(self, url: str) -> None:
+        super().__init__(url)
+        self.inside = asyncio.Event()
+        self.release = asyncio.Event()
+
+    @asynccontextmanager
+    async def tx(self, *, timeout: timedelta) -> AsyncIterator[Transaction]:
+        async with super().tx(timeout=timeout) as transaction:
+            yield transaction
+            self.inside.set()
+            await self.release.wait()
+
+
+@pytest.fixture
+def database() -> Iterator[Database]:
+    url = os.environ.get("HEARTWOOD_TEST_POSTGRESQL_URL")
+    if not url:
+        # The platform service tests in CI run with a PostgreSQL service.
+        if os.environ.get("CI"):
+            pytest.fail("HEARTWOOD_TEST_POSTGRESQL_URL names no PostgreSQL server")
+        pytest.skip("HEARTWOOD_TEST_POSTGRESQL_URL names no PostgreSQL server")
+    os.environ[accounting.REQUEST_TIMEOUT_VARIABLE] = "600"
+
+    async def reset() -> None:
+        async with Database(url).tx(timeout=timedelta(seconds=10)) as transaction:
+            for statement in (
+                "DROP SCHEMA IF EXISTS heartwood_inference CASCADE",
+                'DROP TABLE IF EXISTS "LiteLLM_SpendLogDelivery", "LiteLLM_VerificationToken"',
+                *_PROXY_TABLES.split(";")[:-1],
+            ):
+                await transaction.execute_raw(statement)
+            await transaction.execute_raw(
+                'INSERT INTO "LiteLLM_VerificationToken" (token, metadata, user_id) '
+                "VALUES ($1, $2::jsonb, 'researcher')",
+                _TOKEN,
+                json.dumps({"purpose": "worker", "heartwood_accounting": "1"}),
+            )
+        await accounting.install(Database(url))
+
+    asyncio.run(reset())
+    yield Database(url)
+    os.environ.pop(accounting.REQUEST_TIMEOUT_VARIABLE, None)
+
+
+async def _admit(database: Database) -> Any:  # noqa: ANN401
+    call = accounting.RequestAccounting(database, accounting.fresh_call_id())
+    assert await accounting.admit(database, _TOKEN, call.call_id, _MODEL, _WORST_CASE)
+    return call
+
+
+async def _deliver(database: Database, request_id: str, spend: float) -> str:
+    """Enqueue a real delivery as the proxy's ledger insert does."""
+    delivery = uuid4().hex
+    async with database.tx(timeout=timedelta(seconds=10)) as transaction:
+        await transaction.execute_raw(
+            'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, '
+            "accounting_payload, is_batch) VALUES ($1, $2, $3::jsonb, false)",
+            delivery,
+            request_id,
+            json.dumps({"spend": spend, "metadata": {"accounting_entities": {"api_key": _TOKEN}}}),
+        )
+        await accounting.expect_delivery(transaction, request_id, _TOKEN, delivery, spend)
+    return delivery
+
+
+async def _apply(database: Database) -> list[Mapping[str, Any]]:
+    """Apply pending deliveries to the key's spend, as the proxy's ledger worker does."""
+    async with database.tx(timeout=timedelta(seconds=10)) as transaction:
+        rows = await transaction.query_raw(
+            'SELECT delivery_id, accounting_payload FROM "LiteLLM_SpendLogDelivery" '
+            "WHERE state = 'pending' FOR UPDATE"
+        )
+        for row in rows:
+            payload: Mapping[str, Any] = row["accounting_payload"]  # type: ignore[assignment]
+            await transaction.execute_raw(
+                'UPDATE "LiteLLM_VerificationToken" SET spend = spend + $2::double precision '
+                "WHERE token = $1",
+                payload["metadata"]["accounting_entities"]["api_key"],
+                payload["spend"],
+            )
+        identifiers = [str(row["delivery_id"]) for row in rows]
+        await transaction.execute_raw(
+            "UPDATE \"LiteLLM_SpendLogDelivery\" SET state = 'applied' "
+            "WHERE delivery_id = ANY($1::text[])",
+            identifiers,
+        )
+        await accounting.mark_applied(transaction, identifiers)
+    return [row["accounting_payload"] for row in rows]  # type: ignore[misc]
+
+
+async def _request(database: Database, request_id: str) -> Mapping[str, object]:
+    async with database.tx(timeout=timedelta(seconds=10)) as transaction:
+        (row,) = await transaction.query_raw(
+            "SELECT sealed, has_delivery, charged, estimated FROM heartwood_inference.request "
+            "WHERE id = $1",
+            request_id,
+        )
+    return row
+
+
+async def _drain(database: Database) -> tuple[float, float] | None:
+    result: tuple[float, float] | None = await accounting.drain(database, _TOKEN)
+    return result
+
+
+def test_the_worst_case_is_the_largest_declared_request_of_any_deployment() -> None:
+    larger = {
+        "model_info": {**_INFO, "max_output_tokens": 2048},
+    }
+    assert accounting.worst_case_cost([_DEPLOYMENT]) == pytest.approx(_WORST_CASE)
+    assert accounting.worst_case_cost([_DEPLOYMENT, larger]) == pytest.approx(0.019456)
+    info = _INFO
+    refused: list[object] = [
+        None,
+        [],
+        [{"model_name": _MODEL}],
+        [{"model_info": {**info, "max_input_tokens": None}}],
+        [{"model_info": {**info, "max_output_tokens": True}}],
+        [{"model_info": {**info, "input_cost_per_token": -1e-6}}],
+        [{"model_info": {**info, "output_cost_per_token": math.inf}}],
+        [{"model_info": {key: value for key, value in info.items() if key != "max_input_tokens"}}],
+    ]
+    for deployments in refused:
+        with pytest.raises(ValueError, match="worker"):
+            accounting.worst_case_cost(deployments)
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "-1", "nan", "inf", "ten"])
+def test_the_proxy_refuses_to_start_without_a_request_bound(
+    value: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    variable = accounting.REQUEST_TIMEOUT_VARIABLE
+    if value is None:
+        monkeypatch.delenv(variable, raising=False)
+    else:
+        monkeypatch.setenv(variable, value)
+
+    with pytest.raises(RuntimeError, match=variable):
+        asyncio.run(accounting.install(object()))
+    monkeypatch.setenv(variable, "45")
+    assert accounting.request_timeout() == 45
+
+
+def test_a_route_that_closes_without_a_receipt_is_charged_its_worst_case(
+    database: Database,
+) -> None:
+    async def scenario() -> None:
+        call = await _admit(database)
+        assert await _drain(database) is None
+
+        await call.close_route()
+
+        row = await _request(database, call.call_id)
+        assert row["sealed"] is True
+        assert row["estimated"] == pytest.approx(_WORST_CASE)
+        assert await _drain(database) is None, "an unapplied estimate keeps the key pending"
+        (payload,) = await _apply(database)
+        assert payload["metadata"]["heartwood_estimated"] is True
+        assert payload["metadata"]["accounting_entities"]["user"] == "researcher"
+        assert payload["model"] == _MODEL
+        assert await _drain(database) == pytest.approx((_WORST_CASE, _WORST_CASE))
+
+    asyncio.run(scenario())
+
+
+def test_an_unproven_delivery_is_completed_to_the_worst_case(database: Database) -> None:
+    async def scenario() -> None:
+        call = await _admit(database)
+        producer = call.register()
+        # The producer charges a partial amount but cannot prove the outcome.
+        await _deliver(database, call.call_id, 0.004)
+        producer.deliveries += 1
+        await call.release(producer)
+        assert (await _request(database, call.call_id))["sealed"] is False
+
+        await call.close_route()
+
+        row = await _request(database, call.call_id)
+        assert row["estimated"] == pytest.approx(_WORST_CASE - 0.004)
+        assert row["charged"] == pytest.approx(_WORST_CASE)
+        await _apply(database)
+        spend, estimated = await accounting.drain(database, _TOKEN)
+        assert spend == pytest.approx(_WORST_CASE)
+        assert estimated == pytest.approx(_WORST_CASE - 0.004)
+
+    asyncio.run(scenario())
+
+
+def test_a_charge_above_the_worst_case_adds_no_estimate(database: Database) -> None:
+    async def scenario() -> None:
+        call = await _admit(database)
+        producer = call.register()
+        await _deliver(database, call.call_id, 0.02)
+        await call.release(producer)
+        await call.close_route()
+
+        row = await _request(database, call.call_id)
+        assert (row["sealed"], row["estimated"]) == (True, 0)
+        await _apply(database)
+        assert await _drain(database) == pytest.approx((0.02, 0))
+
+    asyncio.run(scenario())
+
+
+def test_a_terminal_receipt_seals_without_an_estimate(database: Database) -> None:
+    async def scenario() -> None:
+        call = await _admit(database)
+        call.expect_success()
+        await _deliver(database, call.call_id, 0.00125)
+        call.success.deliveries += 1
+        await call.close_route()
+        assert (await _request(database, call.call_id))["sealed"] is False
+
+        await call.finish_success()
+
+        row = await _request(database, call.call_id)
+        assert (row["sealed"], row["estimated"]) == (True, None)
+        await _apply(database)
+        assert await _drain(database) == pytest.approx((0.00125, 0))
+
+    asyncio.run(scenario())
+
+
+def test_a_late_real_delivery_is_refused_after_the_estimate(database: Database) -> None:
+    async def scenario() -> None:
+        call = await _admit(database)
+        call.expect_success()
+        await call.close_route()
+        # No producer reports within the grace period.
+        await call._try_seal(estimate=True)
+
+        with pytest.raises(ValueError, match="no open inference request"):
+            await _deliver(database, call.call_id, 0.00125)
+
+        async with database.tx(timeout=timedelta(seconds=10)) as transaction:
+            (count,) = await transaction.query_raw(
+                'SELECT COUNT(*) AS deliveries FROM "LiteLLM_SpendLogDelivery"'
+            )
+        assert count["deliveries"] == 1, "the refused delivery rolled back its enqueue"
+        assert (await _request(database, call.call_id))["charged"] == pytest.approx(_WORST_CASE)
+        await _apply(database)
+        assert await _drain(database) == pytest.approx((_WORST_CASE, _WORST_CASE))
+
+    asyncio.run(scenario())
+
+
+def test_a_delivery_racing_with_the_estimate_waits_and_is_refused(database: Database) -> None:
+    async def scenario() -> None:
+        call = await _admit(database)
+        held = HeldDatabase(database.url)
+        estimate = asyncio.create_task(accounting.charge_worst_case(held, call.call_id))
+        await held.inside.wait()
+        delivery = asyncio.create_task(_deliver(database, call.call_id, 0.00125))
+        await asyncio.sleep(0.5)
+        assert not delivery.done(), "the delivery waits for the estimate's row lock"
+
+        held.release.set()
+        assert await estimate == pytest.approx(_WORST_CASE)
+        with pytest.raises(ValueError, match="no open inference request"):
+            await delivery
+        await _apply(database)
+        assert await _drain(database) == pytest.approx((_WORST_CASE, _WORST_CASE))
+
+    asyncio.run(scenario())
+
+
+def test_a_delivery_committed_first_reduces_the_estimate(database: Database) -> None:
+    async def scenario() -> None:
+        call = await _admit(database)
+        held = HeldDatabase(database.url)
+        delivery = asyncio.create_task(_deliver(held, call.call_id, 0.00125))
+        await held.inside.wait()
+        estimate = asyncio.create_task(accounting.charge_worst_case(database, call.call_id))
+        await asyncio.sleep(0.5)
+        assert not estimate.done(), "the estimate waits for the delivery's row lock"
+
+        held.release.set()
+        await delivery
+        assert await estimate == pytest.approx(_WORST_CASE - 0.00125)
+        await _apply(database)
+        assert await _drain(database) == pytest.approx((_WORST_CASE, _WORST_CASE - 0.00125))
+
+    asyncio.run(scenario())
+
+
+def test_a_running_producer_gets_a_grace_period(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(accounting, "RECEIPT_GRACE_SECONDS", 0.2)
+
+    async def scenario() -> None:
+        reporting = await _admit(database)
+        reporting.expect_success()
+        silent = await _admit(database)
+        silent.expect_success()
+        await reporting.close_route()
+        await silent.close_route()
+        assert not (await _request(database, silent.call_id))["sealed"]
+
+        await _deliver(database, reporting.call_id, 0.00125)
+        reporting.success.deliveries += 1
+        await reporting.finish_success()
+        await asyncio.sleep(0.5)
+
+        assert (await _request(database, reporting.call_id))["estimated"] is None
+        row = await _request(database, silent.call_id)
+        assert (row["sealed"], row["estimated"]) == (True, pytest.approx(_WORST_CASE))
+        await _apply(database)
+        assert await _drain(database) == pytest.approx((_WORST_CASE + 0.00125, _WORST_CASE))
+
+    asyncio.run(scenario())
+
+
+def test_a_restarted_proxy_settles_requests_left_open(database: Database) -> None:
+    async def scenario() -> None:
+        open_call = await _admit(database)
+        partial = await _admit(database)
+        await _deliver(database, partial.call_id, 0.003)
+        sealed = await _admit(database)
+        await sealed.close_route()
+        await _apply(database)
+
+        # The previous proxy stopped before the open requests reached a terminal state.
+        assert await accounting.sweep(database) == 2
+
+        assert (await _request(database, open_call.call_id))["estimated"] == pytest.approx(
+            _WORST_CASE
+        )
+        assert (await _request(database, partial.call_id))["estimated"] == pytest.approx(
+            _WORST_CASE - 0.003
+        )
+        assert (await _request(database, sealed.call_id))["estimated"] == pytest.approx(_WORST_CASE)
+        await _apply(database)
+        assert await _drain(database) == pytest.approx((3 * _WORST_CASE, 3 * _WORST_CASE - 0.003))
+        assert await accounting.sweep(database) == 0
+
+    asyncio.run(scenario())
+
+
+def test_the_deadline_ends_an_admitted_stream_and_charges_its_worst_case(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(accounting.REQUEST_TIMEOUT_VARIABLE, "0.5")
+    sent: list[Mapping[str, object]] = []
+
+    async def stream_forever(scope: dict[str, Any], receive: object, send: Any) -> None:  # noqa: ANN401
+        del receive
+        call = await _admit(database)
+        scope[routes.REQUEST_ACCOUNTING] = call
+        routes.start_deadline(scope)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        while True:
+            await send({"type": "http.response.body", "body": b"data: {}\n\n", "more_body": True})
+            await asyncio.sleep(0.05)
+
+    async def send(message: Mapping[str, object]) -> None:
+        sent.append(message)
+
+    async def receive() -> Mapping[str, object]:
+        await asyncio.Event().wait()
+        return {}
+
+    async def scenario() -> Any:  # noqa: ANN401
+        scope: dict[str, Any] = {"type": "http"}
+        middleware = routes.WorkerAccountingMiddleware(stream_forever)
+        await asyncio.wait_for(middleware(scope, receive, send), timeout=10)
+        return scope[routes.REQUEST_ACCOUNTING]
+
+    call = asyncio.run(scenario())
+
+    assert sent[0]["type"] == "http.response.start"
+    assert all(message.get("more_body") for message in sent[1:])
+    row = asyncio.run(_request(database, call.call_id))
+    assert (row["sealed"], row["estimated"]) == (True, pytest.approx(_WORST_CASE))
+
+
+def test_a_request_without_admission_has_no_deadline(database: Database) -> None:
+    del database
+    with pytest.raises(RuntimeError, match="no deadline"):
+        routes.start_deadline({"type": "http"})

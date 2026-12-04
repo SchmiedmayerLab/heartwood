@@ -252,6 +252,11 @@ inference:
   # How long a reservation settlement or key rotation waits for admitted requests
   # and their accounting before returning a retryable error.
   settleWaitSeconds: 25
+  # The longest time one worker request may take, from its admission to the last byte
+  # of its response. LiteLLM also uses it as the timeout of its model calls. A request
+  # that reaches it is ended and, without usage from the model, charged the largest
+  # cost of one request to its model.
+  requestTimeoutSeconds: 600
   # A deterministic model for tests, served by the platform services image.
   syntheticModel:
     enabled: false

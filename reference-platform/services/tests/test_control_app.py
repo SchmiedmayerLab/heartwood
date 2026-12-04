@@ -42,7 +42,7 @@ from heartwood_platform.control.gateway_certificates import GatewayCertificates
 from heartwood_platform.control.inference import ManagedInference, RouteModel, SessionRoute
 from heartwood_platform.control.keycloak import Keycloak
 from heartwood_platform.control.launch import LaunchService, session_holder
-from heartwood_platform.control.litellm import LiteLLM
+from heartwood_platform.control.litellm import LiteLLM, Spend
 from heartwood_platform.control.openshell import OpenShellProviders, ProviderRoute
 from heartwood_platform.control.prices import PriceSheet
 from heartwood_platform.control.project_data import MountedDataset, ProjectData, ProjectDataSettings
@@ -85,7 +85,7 @@ class FakeInference:
     headroom = Decimal("0.25")
 
     def __init__(self) -> None:
-        self.incurred: dict[str, Decimal] = {}
+        self.incurred: dict[str, Spend] = {}
         self.settlements: list[str] = []
         self.budgets: dict[str, Decimal] = {}
         self.rotated: list[str] = []
@@ -103,9 +103,9 @@ class FakeInference:
         del project, route
         self.rotated.append(session)
 
-    def settle(self, session: str) -> Decimal:
+    def settle(self, session: str) -> Spend:
         self.settlements.append(session)
-        return self.incurred.get(session, Decimal(0))
+        return self.incurred.get(session, Spend(Decimal(0)))
 
     def launch_closed(self, session: str) -> bool:
         return session in self.settlements and session not in self.forgotten
@@ -498,7 +498,7 @@ def test_deletion_before_key_creation_blocks_reservation_and_provisioning_on_rel
         settle_wait_seconds=0,
     )
     # Deletion finished settlement and released the reservation before it removed the session.
-    assert inference.settle(session) == Decimal(0)
+    assert inference.settle(session) == Spend(Decimal(0))
     holder = session_holder(session)
     platform.ledger.settle(holder, Decimal(0))
     platform.launches._inference = inference
@@ -951,6 +951,7 @@ def test_job_accounting_replays_at_the_original_rate(platform: Platform) -> None
     settled = platform.client.post(settlement, json={**replay, "seconds": 604801}, headers=headers)
     assert settled.status_code == 200
     assert settled.json()["incurred"] == "181.4403"
+    assert settled.json()["estimated"] == "0"
     assert platform.client.post(settlement, json=body, headers=headers).json() == settled.json()
     assert platform.client.put(path, json=body, headers=headers).json()["error"] == "settled"
     balance = platform.ledger.balances("demo")[0]

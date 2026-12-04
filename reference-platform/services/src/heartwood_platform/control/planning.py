@@ -89,6 +89,15 @@ def _held(count: int, amount: Decimal, kind: str) -> str:
     return f"{count} {kind} {noun} {verb} {_amount(amount)}."
 
 
+def _estimated(balance: Balance) -> tuple[str, ...]:
+    if not balance.estimated:
+        return ()
+    return (
+        f"{_amount(balance.estimated)} of the spent amount is the declared largest cost of "
+        "model requests that ended without a usage report.",
+    )
+
+
 def _observation(
     balance: Balance, context: PlatformLaunchContext, prices: PriceSheet, now: datetime
 ) -> BudgetObservation:
@@ -107,6 +116,7 @@ def _observation(
             *_BUDGET_CONSTRAINTS,
             _held(*sessions, "session"),
             _held(*jobs, "job"),
+            *_estimated(balance),
         ),
         platform_record_ref=f"heartwood-control:budget:{balance.budget_id}:{balance.revision}",
     )

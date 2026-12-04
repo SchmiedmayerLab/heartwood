@@ -99,7 +99,9 @@ _ACCOUNTING_ONLY_FIELDS: Final = frozenset({
                 token = row.get("heartwood_worker_token")
                 if not isinstance(token, str) or _settles_once(row):
                     raise ValueError("Invalid worker accounting delivery")
-                await expect_delivery(transaction, request_id, token, _delivery_id(row))
+                await expect_delivery(
+                    transaction, request_id, token, _delivery_id(row), row.get("spend")
+                )
 """,
     )
     write_source(spend_logs, source)
@@ -124,9 +126,9 @@ def patch_worker_calls(proxy: Path) -> None:
         _CALL_ID,
         """
         from litellm.proxy.heartwood_request_accounting import (
-            RequestAccounting, admit, fresh_call_id, is_worker, token_hash,
+            RequestAccounting, admit, fresh_call_id, is_worker, token_hash, worst_case_cost,
         )
-        from litellm.proxy.heartwood_proxy_routes import REQUEST_ACCOUNTING
+        from litellm.proxy.heartwood_proxy_routes import REQUEST_ACCOUNTING, start_deadline
 
         accounting = request.scope.get(REQUEST_ACCOUNTING)
         worker = route_type == "acompletion" and is_worker(user_api_key_dict.metadata)
@@ -149,13 +151,24 @@ def patch_worker_calls(proxy: Path) -> None:
 
             if prisma_client is None or not user_api_key_dict.api_key:
                 raise HTTPException(503, "Worker accounting is unavailable")
+            if llm_router is None or not isinstance(aliased_model, str):
+                raise HTTPException(503, "Worker accounting is unavailable")
+            try:
+                worst_case = worst_case_cost(llm_router.registry().deployments(aliased_model))
+            except ValueError as error:
+                raise HTTPException(503, "The worker model has no declared largest cost") from error
             accounting = RequestAccounting(prisma_client.writer_db, litellm_call_id)
             with anyio.CancelScope(shield=True):
                 if not await admit(
-                    accounting.database, token_hash(user_api_key_dict.api_key), litellm_call_id
+                    accounting.database,
+                    token_hash(user_api_key_dict.api_key),
+                    litellm_call_id,
+                    aliased_model,
+                    worst_case,
                 ):
                     raise HTTPException(403, "The worker key cannot admit new requests")
                 request.scope[REQUEST_ACCOUNTING] = accounting
+                start_deadline(request.scope)
         if isinstance(accounting, RequestAccounting):
             logging_obj._heartwood_accounting = accounting
 """
@@ -611,10 +624,18 @@ def patch_cost_callbacks(proxy: Path) -> None:
         "\n        if self.spend_event_producer is None or not is_offloadable_success("
         'response_obj, kwargs.get("call_type")):\n',
         """
-        from litellm.proxy.heartwood_request_accounting import AccountingProducer
+        from litellm.proxy.heartwood_request_accounting import (
+            AccountingProducer,
+            release_producer,
+        )
 
-        if isinstance(kwargs.get("_heartwood_producer"), AccountingProducer):
-            await self._PROXY_track_cost_callback(dict(kwargs), response_obj, start_time, end_time)
+        if isinstance(producer := kwargs.get("_heartwood_producer"), AccountingProducer):
+            try:
+                await self._PROXY_track_cost_callback(
+                    dict(kwargs), response_obj, start_time, end_time
+                )
+            finally:
+                await release_producer(producer)
             return
         if self.spend_event_producer is None or not is_offloadable_success(
             response_obj, kwargs.get("call_type")
@@ -732,6 +753,10 @@ def patch_cost_callbacks(proxy: Path) -> None:
         """
                         hook_result = await _callback.async_post_call_failure_hook(
                             request_data=request_data,
+                            user_api_key_dict=user_api_key_dict,
+                            original_exception=original_exception,
+                            traceback_str=redacted_traceback_str,
+                        )
 """,
         """
                         from litellm.proxy.heartwood_request_accounting import RequestAccounting
@@ -782,8 +807,19 @@ def patch_cost_callbacks(proxy: Path) -> None:
                             }
                         else:
                             accounting_data = request_data
-                        hook_result = await _callback.async_post_call_failure_hook(
-                            request_data=accounting_data,
+                        try:
+                            hook_result = await _callback.async_post_call_failure_hook(
+                                request_data=accounting_data,
+                                user_api_key_dict=user_api_key_dict,
+                                original_exception=original_exception,
+                                traceback_str=redacted_traceback_str,
+                            )
+                        finally:
+                            from litellm.proxy.heartwood_request_accounting import (
+                                release_producer,
+                            )
+
+                            await release_producer(accounting_data.get("_heartwood_producer"))
 """,
     )
     source = replace_once(
