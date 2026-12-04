@@ -184,6 +184,8 @@ def patch_worker_calls(proxy: Path) -> None:
                         param=None,
                         code=litellm.budget_exceeded_status_code,
                     )
+                if admission == "busy":
+                    raise HTTPException(429, "An earlier request of the worker key is open")
                 if admission != "admitted":
                     raise HTTPException(403, "The worker key cannot admit new requests")
                 request.scope[REQUEST_ACCOUNTING] = accounting

@@ -617,6 +617,26 @@ def test_admission_waits_for_an_open_request_near_the_key_budget(
     asyncio.run(scenario())
 
 
+def test_a_key_whose_earlier_request_stays_open_is_busy(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Admission waits the grace period plus five seconds; this leaves half a second.
+    monkeypatch.setattr(accounting, "RECEIPT_GRACE_SECONDS", -4.5)
+
+    async def scenario() -> None:
+        async with database.tx(timeout=timedelta(seconds=10)) as transaction:
+            await transaction.execute_raw(
+                'UPDATE "LiteLLM_VerificationToken" SET max_budget = 0.015 WHERE token = $1',
+                _TOKEN,
+            )
+        streaming = await _admit(database)
+        busy = await accounting.admit(database, _TOKEN, "hw-next", _MODEL, _WORST_CASE)
+        assert busy == "busy"
+        assert not (await _request(database, streaming.call_id))["sealed"]
+
+    asyncio.run(scenario())
+
+
 def test_a_proven_outcome_whose_seal_failed_is_sealed_without_an_estimate(
     database: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:

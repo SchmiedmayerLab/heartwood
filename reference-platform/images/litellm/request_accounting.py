@@ -100,6 +100,10 @@ CREATE TABLE IF NOT EXISTS heartwood_inference.request (
 _REQUESTS_INDEX = """
 CREATE INDEX IF NOT EXISTS request_token ON heartwood_inference.request (token)
 """
+_OPEN_REQUESTS_INDEX = """
+CREATE INDEX IF NOT EXISTS open_request_token ON heartwood_inference.request (token)
+WHERE NOT sealed
+"""
 _DELIVERIES = """
 CREATE TABLE IF NOT EXISTS heartwood_inference.pending_delivery (
     id text PRIMARY KEY,
@@ -356,6 +360,7 @@ async def install(database: LedgerDatabase) -> None:
             _SCHEMA,
             _REQUESTS,
             _REQUESTS_INDEX,
+            _OPEN_REQUESTS_INDEX,
             _DELIVERIES,
             _DELIVERIES_INDEX,
             _CREATION_FENCES,
@@ -390,7 +395,7 @@ async def creation_fenced(database: LedgerDatabase, token: str) -> bool:
 
 async def admit(
     database: LedgerDatabase, token: str, request_id: str, model: str, worst_case: float
-) -> Literal["admitted", "closed", "over-budget"]:
+) -> Literal["admitted", "closed", "over-budget", "busy"]:
     """Record an authenticated request and its worst case before starting model work.
 
     The key's recorded spend, its enqueued charges and the worst case that its open
@@ -398,13 +403,13 @@ async def admit(
     counts only charges that its process made, so it misses estimated charges and a
     request whose outcome is still open. While an earlier request's outcome is open,
     which lasts at most the receipt grace period after its response, admission waits
-    for it before refusing.
+    for it; a request that is still open after that wait leaves the key busy.
     """
     worst_case = _cost(worst_case)
     deadline = get_running_loop().time() + RECEIPT_GRACE_SECONDS + 5
     while (admission := await _try_admit(database, token, request_id, model, worst_case)) is None:
         if get_running_loop().time() >= deadline:
-            return "over-budget"
+            return "busy"
         await sleep(0.1)
     return admission
 

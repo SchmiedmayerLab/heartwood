@@ -299,9 +299,14 @@ def create_app(settings: Settings) -> Starlette:
                 # An empty chunk each second for five minutes, so no read timeout ends it.
                 _LOGGER.warning("Synthetic settlement probe is trickling %s", settlement_probe[2])
                 empty = {**first, "choices": [{"index": 0, "delta": {}, "finish_reason": None}]}
-                for _ in range(300):
-                    await asyncio.sleep(1)
-                    yield f"data: {json.dumps(empty)}\n\n"
+                try:
+                    for _ in range(300):
+                        await asyncio.sleep(1)
+                        yield f"data: {json.dumps(empty)}\n\n"
+                finally:
+                    _LOGGER.warning(
+                        "Synthetic settlement probe stopped trickling %s", settlement_probe[2]
+                    )
             if interrupted is not None:
                 raise _InterruptedAnswerError(interrupted)
             last = {

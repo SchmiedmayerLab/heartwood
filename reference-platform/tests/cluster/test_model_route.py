@@ -379,9 +379,10 @@ def test_a_trickling_stream_ends_at_the_request_deadline_and_is_charged_the_wors
     token = _hash(worker)
     # The synthetic model sends an empty chunk each second for five minutes, so only the
     # proxy's deadline, not a read timeout, ends this stream.
+    marker = uuid4().hex
     body = {
         "model": SYNTHETIC,
-        "messages": [{"role": "user", "content": f"synthetic:settlement:trickle:{uuid4().hex}"}],
+        "messages": [{"role": "user", "content": f"synthetic:settlement:trickle:{marker}"}],
         "stream": True,
     }
     try:
@@ -399,6 +400,35 @@ def test_a_trickling_stream_ends_at_the_request_deadline_and_is_charged_the_wors
         assert _REQUEST_TIMEOUT - 1 <= elapsed < 58, elapsed
         estimated = _expect_recorded_spend(proxy, token, _WORST_CASE)
         assert 0 < estimated <= _WORST_CASE * (1 + 1e-9)
+        # Ending the route also closed the upstream stream.
+        deadline = time.monotonic() + 15
+        while f"Synthetic settlement probe stopped trickling {marker}" not in (
+            proxy.cluster.kubectl(
+                "logs", f"--namespace={PLATFORM}", "deployment/synthetic-model"
+            ).stdout
+        ):
+            assert time.monotonic() < deadline, "The upstream stream outlived the deadline"
+            time.sleep(1)
+    finally:
+        proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})
+
+
+def test_an_estimate_not_yet_applied_counts_against_the_key_budget(proxy: Proxy) -> None:
+    # A budget below one largest request: the estimate alone exhausts it.
+    worker = proxy.generate([SYNTHETIC], WORKER_ROUTES, 0.01, worker=True)
+    token = _hash(worker)
+    body = {
+        "model": SYNTHETIC,
+        "messages": [{"role": "user", "content": f"synthetic:settlement:drop-usage:{uuid4().hex}"}],
+        "stream": True,
+    }
+    try:
+        status, _ = proxy.call(worker, "POST", "/v1/chat/completions", body)
+        assert status == 200
+        status, answer = proxy.chat(worker)
+        assert status == 422, answer
+        assert answer["error"]["type"] == "budget_exceeded"
+        assert _expect_recorded_spend(proxy, token, _WORST_CASE) > 0
     finally:
         proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})
 
