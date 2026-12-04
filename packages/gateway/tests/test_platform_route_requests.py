@@ -109,8 +109,20 @@ def recording_route() -> Iterator[tuple[str, list[dict[str, Any]]]]:
 
 
 @pytest.mark.parametrize("native_tool_calling", [True, False])
-# The client sets reasoning_effort, thinking or a cache key by the model's name.
-@pytest.mark.parametrize("model", ["synthetic-coder", "gpt-5", "o3", "claude-sonnet-5-5"])
+# The client decides by the model's name whether to send reasoning_effort, a cache key,
+# Anthropic thinking with its beta header, a cache retention or top_k.
+@pytest.mark.parametrize(
+    "model",
+    [
+        "synthetic-coder",
+        "gpt-5",
+        "gpt-5.1",
+        "gpt-4.1",
+        "o3",
+        "claude-sonnet-5-5",
+        "claude-sonnet-4-6",
+    ],
+)
 def test_worker_requests_use_only_the_fields_the_platform_route_accepts(
     recording_route: tuple[str, list[dict[str, Any]]], native_tool_calling: bool, model: str
 ) -> None:
@@ -164,6 +176,14 @@ def test_worker_requests_use_only_the_fields_the_platform_route_accepts(
         }
         assert litellm_headers <= headers, litellm_headers - headers
         assert set(body) <= fields, set(body) - fields
+        # The worker's options set no cache retention or top_k, and the OpenAI-compatible
+        # client drops the thinking budget that a manual-thinking Claude name asks for.
+        assert not {"thinking", "prompt_cache_retention", "top_k"} & set(body)
+        # That name still sends Anthropic's interleaved-thinking beta header, which the
+        # proxy does not check: it enables no thinking without a budget, and Anthropic
+        # counts thinking within max_tokens, which the output limit bounds.
+        sent = {name.lower(): value for name, value in request["headers"].items()}
+        assert sent.get("anthropic-beta") in {None, "interleaved-thinking-2025-05-14"}
         assert body.get("n", 1) == 1
         assert set(body.get("stream_options", {})) <= {"include_usage"}
         limits = [body[field] for field in ("max_tokens", "max_completion_tokens") if field in body]

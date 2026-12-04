@@ -311,6 +311,21 @@ async def _request(database: Database, request_id: str) -> Mapping[str, object]:
     return row
 
 
+async def _sealed(database: Database, request_id: str) -> Mapping[str, object]:
+    """Wait a few seconds for a request to be sealed, as a fallback task does."""
+    async with asyncio.timeout(5):
+        while not (row := await _request(database, request_id))["sealed"]:
+            await asyncio.sleep(0.05)
+    return row
+
+
+async def _waiting() -> None:
+    """Wait until an admission of the test key waits for an open outcome."""
+    async with asyncio.timeout(5):
+        while _TOKEN not in accounting._WAITING:
+            await asyncio.sleep(0.01)
+
+
 async def _drain(database: Database) -> tuple[float, float] | None:
     result: tuple[float, float] | None = await accounting.drain(database, _TOKEN)
     return result
@@ -513,10 +528,9 @@ def test_a_running_producer_gets_a_grace_period(
         await _deliver(database, reporting.call_id, 0.00125)
         reporting.success.deliveries += 1
         await reporting.finish_success()
-        await asyncio.sleep(0.5)
+        row = await _sealed(database, silent.call_id)
 
         assert (await _request(database, reporting.call_id))["estimated"] is None
-        row = await _request(database, silent.call_id)
         assert (row["sealed"], row["estimated"]) == (True, pytest.approx(_WORST_CASE))
         await _apply(database)
         assert await _drain(database) == pytest.approx((_WORST_CASE + 0.00125, _WORST_CASE))
@@ -633,7 +647,7 @@ def test_admission_waits_for_an_open_request_near_the_key_budget(
         waiting = asyncio.create_task(
             accounting.admit(database, _TOKEN, "hw-next", _MODEL, _WORST_CASE)
         )
-        await asyncio.sleep(0.5)
+        await _waiting()
         assert not waiting.done()
         await _deliver(database, reporting.call_id, 0.00125)
         reporting.success.deliveries += 1
@@ -687,9 +701,8 @@ def test_a_proven_outcome_whose_seal_failed_is_sealed_without_an_estimate(
         failing.failures = 1
         with pytest.raises(ConnectionError):
             await call.finish_success()
-        await asyncio.sleep(0.5)
 
-        row = await _request(database, call.call_id)
+        row = await _sealed(database, call.call_id)
         assert (row["sealed"], row["estimated"]) == (True, None)
         await _apply(database)
         assert await _drain(database) == pytest.approx((0.00125, 0))
@@ -711,9 +724,8 @@ def test_a_failed_settlement_does_not_replace_the_callback_error(
         failing.failures = 1
         await accounting.release_producer(producer)
         assert not (await _request(database, call.call_id))["sealed"]
-        await asyncio.sleep(0.5)
 
-        row = await _request(database, call.call_id)
+        row = await _sealed(database, call.call_id)
         assert (row["sealed"], row["estimated"]) == (True, pytest.approx(_WORST_CASE))
 
     asyncio.run(scenario())
@@ -791,9 +803,8 @@ def test_an_admission_whose_commit_reply_was_lost_is_settled_by_the_fallback(
         with pytest.raises(ConnectionError, match="commit reply"):
             await accounting.admit(lossy, _TOKEN, "hw-lost", _MODEL, _WORST_CASE)
         assert not (await _request(database, "hw-lost"))["sealed"]
-        await asyncio.sleep(0.5)
 
-        row = await _request(database, "hw-lost")
+        row = await _sealed(database, "hw-lost")
         assert (row["sealed"], row["estimated"]) == (True, pytest.approx(_WORST_CASE))
         # An admission that never committed leaves nothing to settle.
         failed = ScriptedDatabase(database.url, "before")
@@ -813,7 +824,7 @@ def test_concurrent_admissions_of_one_key_near_its_budget(database: Database) ->
         await _set_budget(database, 0.015)
         first = await _admit(database)
         waiting = asyncio.create_task(_try(database, "hw-second"))
-        await asyncio.sleep(0.3)
+        await _waiting()
         # Only one admission of a key waits; another is answered at once.
         assert await _try(database, "hw-third") == "busy"
         assert not waiting.done()
@@ -842,7 +853,7 @@ def test_a_drain_closes_a_waiting_admission(database: Database) -> None:
         await _set_budget(database, 0.015)
         await _admit(database)
         waiting = asyncio.create_task(_try(database, "hw-second"))
-        await asyncio.sleep(0.3)
+        await _waiting()
 
         assert await _drain(database) is None
         assert await asyncio.wait_for(waiting, 5) == "closed"
@@ -855,7 +866,7 @@ def test_a_caller_that_goes_away_stops_waiting(database: Database) -> None:
         await _set_budget(database, 0.015)
         await _admit(database)
         waiting = asyncio.create_task(_try(database, "hw-second"))
-        await asyncio.sleep(0.3)
+        await _waiting()
 
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -886,3 +897,26 @@ def test_a_worker_request_has_no_query_string_or_proxy_headers() -> None:
         refusal = accounting.worker_transport_refusal("", [*client, header])
         assert refusal is not None
         assert header in refusal
+
+
+# Requests of the Heartwood worker's pinned OpenHands client in a conversation, recorded
+# by the recorder of packages/gateway/tests/test_platform_route_requests.py for a plain,
+# a prompt-tool, a reasoning and a manual-thinking Claude model. Header values other
+# than the ones the proxy reads are blanked.
+_WORKER_REQUESTS = json.loads(
+    (Path(__file__).parent / "fixtures" / "worker-requests.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("request_index", range(len(_WORKER_REQUESTS)))
+def test_recorded_worker_requests_pass_the_worker_checks(request_index: int) -> None:
+    recorded = _WORKER_REQUESTS[request_index]
+    path, _, query = recorded["path"].partition("?")
+    assert path == "/v1/chat/completions"
+    assert accounting.worker_transport_refusal(query, recorded["headers"]) is None
+    # The proxy adds its metadata before the check.
+    client = {**recorded["body"], "metadata": {}}
+    forwarded = dict(client)
+    assert accounting.bound_worker_request(client, forwarded, 1024) is None
+    assert forwarded == client, "a bounded request keeps its own output limit"
+    assert any(name == "x-litellm-session-id" for name in recorded["headers"])

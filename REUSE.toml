@@ -36,6 +36,7 @@ path = [
     "packages/gateway/tests/fixtures/**/*.json",
     "packages/core-adapter/tests/fixtures/**/*.json",
     "packages/core-adapter/tests/fixtures/**/*.jsonl",
+    "reference-platform/services/tests/fixtures/**/*.json",
     "packages/compliance/src/heartwood/compliance/benchmarks/data/*.csv",
     "packages/compliance/src/heartwood/compliance/benchmarks/data/*.json",
     "packages/webui/package.json",
