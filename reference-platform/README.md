@@ -381,7 +381,8 @@ Funnel passes the validated GPU count to both templates.
 CPU tasks receive no GPU toleration and no node selector.
 The worker and the executor of a task share its ReadWriteOnce workspace claim, so the executor template requires the node of the task's worker pod through a pod affinity on its role and task labels.
 A GPU task therefore runs on one GPU node, and a CPU task on one node without the GPU taint.
-This placement is tested on a kind cluster with a simulated GPU node; it has not run on GKE.
+An executor that does not fit on its worker's node waits for that node; the cluster autoscaler cannot help, because a new node does not satisfy the affinity.
+The kind platform stage covers this placement with a simulated GPU node; it has not run on GKE.
 Worker and executor run as root in their own user namespaces, without capabilities and without privilege escalation; the server runs as a non-root user.
 
 The ValidatingAdmissionPolicy `heartwood-funnel-worker-jobs` applies to the Jobs that a `funnel-worker` ServiceAccount creates in a jobs namespace.

@@ -935,6 +935,9 @@ def test_a_worker_job_must_require_its_worker_node(
         "zone",
         "expressions",
         "namespaces",
+        "all-namespaces",
+        "match-label-keys",
+        "mismatch-label-keys",
         "second-term",
         "preferred",
     ],
@@ -958,6 +961,13 @@ def test_a_worker_job_requires_no_other_pod_affinity(
         term["labelSelector"]["matchExpressions"] = [{"key": "app", "operator": "Exists"}]
     elif change == "namespaces":
         term["namespaces"] = ["hw-jobs-other"]
+    elif change == "all-namespaces":
+        # An empty namespace selector matches the worker labels in every namespace.
+        term["namespaceSelector"] = {}
+    elif change == "match-label-keys":
+        term["matchLabelKeys"] = ["pod-template-hash"]
+    elif change == "mismatch-label-keys":
+        term["mismatchLabelKeys"] = ["pod-template-hash"]
     elif change == "second-term":
         pod_affinity["requiredDuringSchedulingIgnoredDuringExecution"].append(copy.deepcopy(term))
     else:
