@@ -13,11 +13,11 @@ requires-python = ">=3.12"
 license = "MIT"
 authors = [{ name = "Stanford University and the project authors" }]
 dependencies = [
-    "httpx==0.28.1",
+    "httpx==0.29.0",
     "heartwood-gateway",
     "heartwood-schemas",
     "heartwood-session",
-    "packaging==26.3",
+    "packaging==26.4",
     "rich==15.0.0",
     "textual==8.2.8",
     "uvicorn==0.54.0",

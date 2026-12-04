@@ -28,6 +28,15 @@ updates:
     multi-ecosystem-group: "weekly-dependencies"
     cooldown:
       default-days: 7
+    # Every update relocks the whole workspace, so uv reads the patched SDK wheels committed in
+    # vendor/runtime-wheels. They change only with a reviewed patch set in
+    # images/worker/candidate/sources.json, so registry releases of these packages are not proposed.
+    # These rules do not suppress security alerts for them.
+    ignore:
+      - dependency-name: "openhands-agent-server"
+      - dependency-name: "openhands-sdk"
+      - dependency-name: "openhands-tools"
+      - dependency-name: "openshell"
   - package-ecosystem: "npm"
     directory: "/packages/webui"
     patterns: ["*"]

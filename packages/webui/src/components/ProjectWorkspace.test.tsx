@@ -253,12 +253,12 @@ describe("ProjectWorkspace", () => {
     expect(within(workspace).getByText("Session actions")).toBeInTheDocument();
     fireEvent.click(
       within(workspace).getByRole("button", {
-        name: "first.py, Added",
+        name: "first.py Added",
       }),
     );
     fireEvent.click(
       within(workspace).getByRole("button", {
-        name: "second.py, Deleted",
+        name: "second.py Deleted",
       }),
     );
     const changePreview = await screen.findByRole("region", {
@@ -305,7 +305,7 @@ describe("ProjectWorkspace", () => {
 
     fireEvent.click(
       within(workspace).getByRole("button", {
-        name: "third.py, Modified",
+        name: "third.py Modified",
       }),
     );
     expect(await screen.findByRole("alert")).toHaveTextContent("Diff failed");
@@ -313,7 +313,7 @@ describe("ProjectWorkspace", () => {
 
     fireEvent.click(
       within(workspace).getByRole("button", {
-        name: "unsupported.bin, Modified",
+        name: "unsupported.bin Modified",
       }),
     );
     expect(
@@ -322,7 +322,7 @@ describe("ProjectWorkspace", () => {
 
     fireEvent.click(
       within(workspace).getByRole("button", {
-        name: "artifact.heartwood-test, Added",
+        name: "artifact.heartwood-test Added",
       }),
     );
     const artifactPreview = await screen.findByRole("region", {
@@ -571,7 +571,7 @@ describe("ProjectWorkspace", () => {
       await screen.findByText("Select a changed file to inspect it."),
     ).toBeInTheDocument();
     fireEvent.click(
-      await screen.findByRole("button", { name: "result.py, Added" }),
+      await screen.findByRole("button", { name: "result.py Added" }),
     );
     await screen.findByRole("region", { name: "Read-only change: result.py" });
     rerender(

@@ -95,7 +95,7 @@ test("supports the researcher conversation and session workflow", async ({
   await expect(
     page.getByRole("button", { name: "Close", exact: true }),
   ).toBeHidden();
-  await page.getByLabel("Open action review settings").click();
+  await page.getByLabel(/open action review settings$/u).click();
   await expect(
     page.getByRole("tab", { name: "Action Review" }),
   ).toHaveAttribute("aria-selected", "true");
@@ -152,7 +152,7 @@ test("supports the researcher conversation and session workflow", async ({
   await expect(
     approval.getByText("build the aggregate synthetic target-condition cohort"),
   ).toBeVisible();
-  const allowActions = page.getByLabel("Allow 1 action once");
+  const allowActions = page.getByLabel("Allow Once (1 action)");
   await expect(allowActions).toBeVisible();
   await allowActions.click();
 
@@ -279,7 +279,7 @@ test("keeps session navigation usable on a narrow notebook viewport", async ({
   await expect(page.getByRole("dialog")).toBeVisible();
   await expect(
     page.getByRole("button", {
-      name: /Synthetic cohort analysis, Action review needed/u,
+      name: /^Synthetic cohort analysis .+, Action review needed$/u,
     }),
   ).toBeVisible();
   await expect(
@@ -290,8 +290,8 @@ test("keeps session navigation usable on a narrow notebook viewport", async ({
     name: "Review 1 action",
   });
   await expect(approval).toBeVisible();
-  await expect(page.getByLabel("Allow 1 action once")).toBeVisible();
-  await page.getByLabel("Open action review settings").click();
+  await expect(page.getByLabel("Allow Once (1 action)")).toBeVisible();
+  await page.getByLabel(/open action review settings$/u).click();
   // A pending action set keeps waiting for the researcher; the gateway decides
   // whether the mode may change, and tightening stays available.
   const reviewEveryAction = page.getByRole("radio", {
@@ -332,7 +332,7 @@ test("keeps session navigation usable on a narrow notebook viewport", async ({
   const changes = page.getByRole("region", { name: "Project changes" });
   await expect(changes).toBeVisible();
   const changeEntry = changes.getByRole("button", {
-    name: "analysis.py, Modified",
+    name: "analysis.py Modified",
   });
   await changeEntry.focus();
   await changeEntry.press("Enter");
@@ -357,8 +357,8 @@ test("keeps grouped action review usable on a tablet viewport", async ({
     name: "Review 1 action",
   });
   await expect(approval).toBeInViewport({ ratio: 1 });
-  await expect(page.getByLabel("Reject 1 action")).toBeVisible();
-  await expect(page.getByLabel("Allow 1 action once")).toBeVisible();
+  await expect(page.getByLabel("Reject (1 action)")).toBeVisible();
+  await expect(page.getByLabel("Allow Once (1 action)")).toBeVisible();
   await expect(page.locator("body")).toHaveJSProperty("scrollWidth", 768);
   await expectNoAccessibilityViolations(page);
 });
@@ -385,7 +385,7 @@ test("supports keyboard review, reduced motion, and high-zoom reflow", async ({
   await page.keyboard.press("Enter");
   await expect(argumentsDisclosure.locator("..")).toHaveAttribute("open", "");
 
-  const reject = page.getByLabel("Reject 1 action");
+  const reject = page.getByLabel("Reject (1 action)");
   await reject.focus();
   await page.keyboard.press("Enter");
   await expect(approval).toBeHidden();

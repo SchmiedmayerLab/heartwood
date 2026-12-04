@@ -248,7 +248,6 @@ export const ResearchServices = ({ client }: { client: ServicesClient }) => {
               <div className="service-tool" key={tool.name}>
                 <label className="checkbox-control">
                   <Checkbox
-                    aria-label={`Select ${tool.name}`}
                     checked={selection.includes(tool.name)}
                     disabled={!selectable || busy}
                     onCheckedChange={(checked) =>
@@ -375,7 +374,6 @@ export const ResearchServices = ({ client }: { client: ServicesClient }) => {
           </label>
           <label className="checkbox-control">
             <Checkbox
-              aria-label="Remember the token"
               checked={draft.remember}
               disabled={
                 settings?.credential_store.persistence_available !== true

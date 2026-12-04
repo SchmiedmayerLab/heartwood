@@ -64,7 +64,7 @@ jobs:
           persist-credentials: false
           submodules: true
       - name: Install pinned build tools
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: 0.13.7
           python-version: 3.12.15
@@ -110,7 +110,7 @@ jobs:
           persist-credentials: false
           submodules: true
       - name: Install pinned build tools
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: 0.13.7
           python-version: 3.12.15
@@ -166,7 +166,7 @@ jobs:
           path: test-results/records-cache
           key: records-linux-amd64-${{ hashFiles('images/worker/candidate/records.json', 'deploy/build-records-fixture.py') }}
       - name: Install pinned build tools
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: 0.13.7
           python-version: 3.12.15

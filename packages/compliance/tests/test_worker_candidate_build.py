@@ -589,6 +589,19 @@ def test_application_metadata_binds_the_candidate_dependency_versions(
     assert '"unchanged>=1"' in content
 
 
+@pytest.mark.parametrize("metadata", sorted(Path("packages").glob("*/pyproject.toml")))
+def test_the_manifest_replacements_match_the_application_pins(
+    builder: ModuleType, tmp_path: Path, metadata: Path
+) -> None:
+    # The application candidate build refuses a package whose pin the manifest does not list.
+    settings = json.loads(Path("images/worker/candidate/sources.json").read_text())["application"]
+    project = tmp_path / metadata.parent.name
+    project.mkdir()
+    shutil.copyfile(metadata, project / "pyproject.toml")
+    name = tomllib.loads(metadata.read_text())["project"]["name"]
+    assert builder._application_metadata(project, settings)[0] == name
+
+
 @pytest.mark.parametrize("dependency", ["filelock==3.32.1", "filelock>=3", "filelock<4"])
 def test_application_metadata_rejects_unreviewed_dependency_changes(
     builder: ModuleType, tmp_path: Path, dependency: str
