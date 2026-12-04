@@ -450,6 +450,7 @@ python3 deploy/release_drills.py --version "$VERSION" --commit "$COMMIT" \
 The host, route and producer options are passed only when the manifest lists a host or route.
 The route manifest `deploy/release-model-routes.toml` lists the release’s reference hosts in `hosts` and its managed routes as `MODEL@HOST` in `routes`.
 The only supported host is `gke`.
+Managed routes require the `gke` host, because their records come from the GKE qualification artifact.
 Each listed host and route requires its record in the reviewed qualification artifact, and the release fails when one is missing.
 A record for a host or route the manifest does not list also fails the release.
 When both lists are empty, release creation takes no qualification artifact, and the statement has empty `hosts` and `capable_model` lists and a `producer` of `null`.

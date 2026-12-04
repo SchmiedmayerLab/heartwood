@@ -371,10 +371,8 @@ def release_drills(
     }
 
 
-def producer_result(
-    args: argparse.Namespace, hosts: Sequence[str], capable: Sequence[dict[str, Any]]
-) -> dict[str, Any]:
-    """Verify the host records and the identity of the producer artifact the manifest requires."""
+def producer_result(args: argparse.Namespace, capable: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Verify the GKE host record and the identity of the producer artifact."""
     if (
         args.producer_run is None
         or args.artifact_id is None
@@ -387,18 +385,13 @@ def producer_result(
     for route in capable:
         if any(not run["execution_id"].startswith(prefix) for run in route["results"]):
             raise ValueError("managed execution belongs to another producer attempt")
-    records = []
-    if "gke" in hosts:
-        if args.host_evidence is None or not args.host_evidence.is_file():
-            raise ValueError("missing GKE qualification for the declared GKE reference host")
-        pins = candidate_images(args.published_images, args.commit)
-        host = host_result(args.host_evidence, args.version, args.commit, pins, args.producer_run)
-        host["cases"] = native_host_cases(args.host_evidence.parent / "gke-native", host)
-        records.append(host)
-    elif args.host_evidence is not None:
-        raise ValueError("GKE qualification records a host the release does not declare")
+    if args.host_evidence is None or not args.host_evidence.is_file():
+        raise ValueError("missing GKE qualification for the declared GKE reference host")
+    pins = candidate_images(args.published_images, args.commit)
+    host = host_result(args.host_evidence, args.version, args.commit, pins, args.producer_run)
+    host["cases"] = native_host_cases(args.host_evidence.parent / "gke-native", host)
     return {
-        "hosts": records,
+        "hosts": [host],
         "producer": {
             "run_id": args.producer_run,
             "run_attempt": 1,
@@ -426,10 +419,13 @@ def main() -> None:
     try:
         routes = supported_routes(args.routes)
         hosts = supported_hosts(args.routes)
+        if routes and "gke" not in hosts:
+            # Managed route records come only from the GKE qualification artifact.
+            raise ValueError("managed routes require the gke host")
         statement = release_drills(args.version, args.commit, args.synthetic, args.capable, routes)
         records = (args.producer_run, args.artifact_id, args.artifact_sha256, args.host_evidence)
         if hosts or routes:
-            statement.update(producer_result(args, hosts, statement["capable_model"]))
+            statement.update(producer_result(args, statement["capable_model"]))
         elif any(value is not None for value in records):
             raise ValueError("the route manifest declares no host or route to record")
         else:

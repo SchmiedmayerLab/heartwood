@@ -1922,9 +1922,9 @@ def test_release_without_declared_hosts_or_routes_needs_no_producer_artifact(
     [
         (_MANIFEST, _NO_RECORDS, "missing capable-model drill evidence"),
         ('hosts = ["gke"]\nroutes = []\n', _NO_RECORDS, "artifact identity"),
-        ('hosts = []\nroutes = ["openai/model@route.example"]\n', _NO_RECORDS, "missing"),
-        (_MANIFEST, {"DRILL_SHA256": ""}, ""),
-        (_MANIFEST, {"DRILL_ARTIFACT": ""}, ""),
+        ('hosts = []\nroutes = ["openai/model@route.example"]\n', _NO_RECORDS, "require the gke"),
+        (_MANIFEST, {"DRILL_SHA256": ""}, "give both"),
+        (_MANIFEST, {"DRILL_ARTIFACT": ""}, "give both"),
         ("hosts = []\nroutes = []\n", {}, "does not support"),
         ('hosts = ["eks"]\nroutes = []\n', _NO_RECORDS, "unique hosts"),
     ],
@@ -1941,6 +1941,8 @@ def test_release_requires_the_producer_artifact_for_every_declared_host_or_route
 
     assert completed.returncode != 0
     assert reason in completed.stderr
+    if reason == "give both":
+        assert "actions/artifacts" not in (tmp_path / "calls").read_text()
     assert not (workspace / "dist" / _DRILL_ASSET).exists()
 
 
@@ -1951,11 +1953,6 @@ def test_release_requires_the_producer_artifact_for_every_declared_host_or_route
         (_MANIFEST, "gke-native", "gke-native"),
         (_MANIFEST, "managed", "missing capable-model drill evidence"),
         ("hosts = []\nroutes = []\n", "managed", "declares no host or route"),
-        (
-            'hosts = []\nroutes = ["openai/approved-model@approved-provider.example"]\n',
-            "gke.json",
-            "records a host the release does not declare",
-        ),
     ],
 )
 def test_release_refuses_an_artifact_that_differs_from_the_manifest(
@@ -1971,9 +1968,6 @@ def test_release_refuses_an_artifact_that_differs_from_the_manifest(
     assert not (workspace / "dist" / _DRILL_ASSET).exists()
 
 
-_ROUTE_ONLY = 'hosts = []\nroutes = ["openai/approved-model@approved-provider.example"]\n'
-
-
 def _without_records(tmp_path: Path, environment: dict[str, str], *names: str) -> dict[str, str]:
     """Rebuild the producer archive without the named records."""
     records = tmp_path / "records"
@@ -1985,47 +1979,35 @@ def _without_records(tmp_path: Path, environment: dict[str, str], *names: str) -
     return environment | {"ARTIFACT_DIGEST": digest, "DRILL_SHA256": digest}
 
 
-@pytest.mark.parametrize(
-    ("manifest", "removed", "hosts", "routes"),
-    [
-        ('hosts = ["gke"]\nroutes = []\n', ("managed",), 1, []),
-        (
-            _ROUTE_ONLY,
-            ("gke.json", "gke-native"),
-            0,
-            ["openai/approved-model@approved-provider.example"],
-        ),
-    ],
-)
-def test_release_states_the_records_of_a_partial_manifest(
-    evidence: ModuleType,
-    tmp_path: Path,
-    manifest: str,
-    removed: tuple[str, ...],
-    hosts: int,
-    routes: list[str],
+def test_release_states_the_gke_host_without_managed_routes(
+    evidence: ModuleType, tmp_path: Path
 ) -> None:
+    workspace, environment = _release_workspace(
+        evidence, tmp_path, 'hosts = ["gke"]\nroutes = []\n'
+    )
+    completed = _run_release_steps(
+        workspace, _without_records(tmp_path, environment, "managed"), _RELEASE_STEPS
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    statement = json.loads((workspace / "dist" / _DRILL_ASSET).read_text())
+    assert [host["host"] for host in statement["hosts"]] == ["gke"]
+    assert statement["capable_model"] == []
+    assert statement["producer"]["run_id"] == 18
+
+
+@pytest.mark.parametrize("removed", [(), ("gke.json", "gke-native")])
+def test_release_refuses_managed_routes_without_the_gke_host(
+    evidence: ModuleType, tmp_path: Path, removed: tuple[str, ...]
+) -> None:
+    manifest = 'hosts = []\nroutes = ["openai/approved-model@approved-provider.example"]\n'
     workspace, environment = _release_workspace(evidence, tmp_path, manifest)
     completed = _run_release_steps(
         workspace, _without_records(tmp_path, environment, *removed), _RELEASE_STEPS
     )
 
-    assert completed.returncode == 0, completed.stderr
-    statement = json.loads((workspace / "dist" / _DRILL_ASSET).read_text())
-    assert len(statement["hosts"]) == hosts
-    assert [route["model_route"] for route in statement["capable_model"]] == routes
-    assert statement["producer"]["run_id"] == 18
-
-
-def test_release_refuses_host_records_the_manifest_does_not_declare(
-    evidence: ModuleType, tmp_path: Path
-) -> None:
-    manifest = 'hosts = []\nroutes = ["openai/approved-model@approved-provider.example"]\n'
-    workspace, environment = _release_workspace(evidence, tmp_path, manifest)
-    completed = _run_release_steps(workspace, environment, _RELEASE_STEPS)
-
     assert completed.returncode != 0
-    assert "records a host the release does not declare" in completed.stderr
+    assert "managed routes require the gke host" in completed.stderr
     assert not (workspace / "dist" / _DRILL_ASSET).exists()
 
 

@@ -171,7 +171,10 @@ jobs:
           records=()
           # Without an artifact, release_drills.py requires a manifest without hosts and routes.
           if [[ -n "${DRILL_ARTIFACT}${DRILL_SHA256}" ]]; then
-            [[ "${DRILL_ARTIFACT}" =~ ^[1-9][0-9]*$ && "${DRILL_SHA256}" =~ ^[a-f0-9]{64}$ ]]
+            if [[ ! "${DRILL_ARTIFACT}" =~ ^[1-9][0-9]*$ || ! "${DRILL_SHA256}" =~ ^[a-f0-9]{64}$ ]]; then
+              echo "give both a drill artifact ID and its ZIP SHA-256, or neither" >&2
+              exit 1
+            fi
             root="$(mktemp -d)"
             artifact="repos/${GITHUB_REPOSITORY}/actions/artifacts/${DRILL_ARTIFACT}"
             gh api "${artifact}" > "${root}/artifact.json"
