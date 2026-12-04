@@ -229,7 +229,9 @@ jobs:
           docker load --input "${RUNNER_TEMP}/cluster-images/images.tar"
           rm -rf "${RUNNER_TEMP}/cluster-images"
       - name: Create the kind cluster with Calico and Agent Sandbox
-        run: bash reference-platform/cluster/create-cluster.sh heartwood ${{ matrix.cluster }}
+        env:
+          CLUSTER_OPTION: ${{ matrix.cluster }}
+        run: bash reference-platform/cluster/create-cluster.sh heartwood ${CLUSTER_OPTION:+"${CLUSTER_OPTION}"}
       - name: Require network policy enforcement
         run: >-
           bash reference-platform/cluster/network-policy-controls.sh heartwood
