@@ -1951,23 +1951,70 @@ def test_release_requires_the_producer_artifact_for_every_declared_host_or_route
         (_MANIFEST, "gke-native", "gke-native"),
         (_MANIFEST, "managed", "missing capable-model drill evidence"),
         ("hosts = []\nroutes = []\n", "managed", "declares no host or route"),
+        (
+            'hosts = []\nroutes = ["openai/approved-model@approved-provider.example"]\n',
+            "gke.json",
+            "records a host the release does not declare",
+        ),
     ],
 )
 def test_release_refuses_an_artifact_that_differs_from_the_manifest(
     evidence: ModuleType, tmp_path: Path, manifest: str, record: str, reason: str
 ) -> None:
     workspace, environment = _release_workspace(evidence, tmp_path, manifest)
-    records = tmp_path / "records"
-    target = records / record
-    shutil.rmtree(target) if target.is_dir() else target.unlink()
-    archive = Path(shutil.make_archive(str(tmp_path / "managed-drills"), "zip", records))
-    digest = _digest(archive)
-    environment |= {"ARTIFACT_DIGEST": digest, "DRILL_SHA256": digest}
-    completed = _run_release_steps(workspace, environment, _RELEASE_STEPS)
+    completed = _run_release_steps(
+        workspace, _without_records(tmp_path, environment, record), _RELEASE_STEPS
+    )
 
     assert completed.returncode != 0
     assert reason in completed.stderr
     assert not (workspace / "dist" / _DRILL_ASSET).exists()
+
+
+_ROUTE_ONLY = 'hosts = []\nroutes = ["openai/approved-model@approved-provider.example"]\n'
+
+
+def _without_records(tmp_path: Path, environment: dict[str, str], *names: str) -> dict[str, str]:
+    """Rebuild the producer archive without the named records."""
+    records = tmp_path / "records"
+    for name in names:
+        target = records / name
+        shutil.rmtree(target) if target.is_dir() else target.unlink()
+    archive = Path(shutil.make_archive(str(tmp_path / "managed-drills"), "zip", records))
+    digest = _digest(archive)
+    return environment | {"ARTIFACT_DIGEST": digest, "DRILL_SHA256": digest}
+
+
+@pytest.mark.parametrize(
+    ("manifest", "removed", "hosts", "routes"),
+    [
+        ('hosts = ["gke"]\nroutes = []\n', ("managed",), 1, []),
+        (
+            _ROUTE_ONLY,
+            ("gke.json", "gke-native"),
+            0,
+            ["openai/approved-model@approved-provider.example"],
+        ),
+    ],
+)
+def test_release_states_the_records_of_a_partial_manifest(
+    evidence: ModuleType,
+    tmp_path: Path,
+    manifest: str,
+    removed: tuple[str, ...],
+    hosts: int,
+    routes: list[str],
+) -> None:
+    workspace, environment = _release_workspace(evidence, tmp_path, manifest)
+    completed = _run_release_steps(
+        workspace, _without_records(tmp_path, environment, *removed), _RELEASE_STEPS
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    statement = json.loads((workspace / "dist" / _DRILL_ASSET).read_text())
+    assert len(statement["hosts"]) == hosts
+    assert [route["model_route"] for route in statement["capable_model"]] == routes
+    assert statement["producer"]["run_id"] == 18
 
 
 def test_release_refuses_host_records_the_manifest_does_not_declare(

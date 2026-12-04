@@ -24,10 +24,9 @@ sys.path.insert(
 from worker_image_identity import check_runtime, manifest_chain
 
 ROUTES = Path(__file__).with_name("release-model-routes.toml")
-_ROUTE = re.compile(r"openai/[A-Za-z0-9_./:-]{2,248}@[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
-
-
+# Reference hosts a release can state qualification results for.
 HOSTS = frozenset({"gke"})
+_ROUTE = re.compile(r"openai/[A-Za-z0-9_./:-]{2,248}@[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 
 
 def supported_routes(path: Path) -> tuple[str, ...]:
@@ -390,7 +389,7 @@ def producer_result(
             raise ValueError("managed execution belongs to another producer attempt")
     records = []
     if "gke" in hosts:
-        if args.host_evidence is None:
+        if args.host_evidence is None or not args.host_evidence.is_file():
             raise ValueError("missing GKE qualification for the declared GKE reference host")
         pins = candidate_images(args.published_images, args.commit)
         host = host_result(args.host_evidence, args.version, args.commit, pins, args.producer_run)

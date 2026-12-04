@@ -191,7 +191,7 @@ jobs:
             python3 -m zipfile -e "${root}/records.zip" "${root}/records"
             records=(--producer-run "${run_id}" --artifact-id "${DRILL_ARTIFACT}")
             records+=(--artifact-sha256 "${DRILL_SHA256}")
-            if [[ -e "${root}/records/gke.json" ]]; then
+            if [[ -e "${root}/records/gke.json" || -e "${root}/records/gke-native" ]]; then
               records+=(--host-evidence "${root}/records/gke.json")
             fi
             shopt -s nullglob

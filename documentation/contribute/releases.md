@@ -34,7 +34,10 @@ The workflow stops unless all of the following hold for the commit:
 On `main`, the separate **Native Qualification** workflow qualifies and attests every commit without cancelling earlier runs; see [Native Qualification Evidence](../architecture/testing.md#native-qualification-evidence).
 Release creation downloads that run's evidence and attestation, verifies them with `gh attestation verify` bound to this repository, the Native Qualification workflow, `refs/heads/main`, and the commit, and with `deploy/qualification_evidence.py`, and fails when either is missing or does not verify.
 The route manifest `deploy/release-model-routes.toml` lists the reference hosts and managed model routes the release states results for.
-When it lists any, the workflow checks the selected GKE qualification artifact against its successful first workflow attempt, candidate revision and reviewed digest, and fails without that artifact or without a record for each listed host and route. Dispatch a new qualification run if an earlier attempt failed. For the `gke` host, the release verifies the native GKE suite and matches its inspected pods and route probes to the host record. It verifies the observed runtime identities against the candidate chart and the separately attested worker image.
+When it lists any, the workflow checks the selected GKE qualification artifact against its successful first workflow attempt, candidate revision and reviewed digest, and fails without that artifact or without a record for each listed host and route.
+Dispatch a new qualification run if an earlier attempt failed.
+For the `gke` host, the release verifies the native GKE suite and matches its inspected pods and route probes to the host record.
+It verifies the observed runtime identities against the candidate chart and the separately attested worker image.
 When both lists are empty, the workflow takes no qualification artifact.
 The release asset `agent-safety-drills.json` records the synthetic drill outcomes, the verified host observations and the outcomes for every declared managed route.
 Pull-request runs are not attested.
