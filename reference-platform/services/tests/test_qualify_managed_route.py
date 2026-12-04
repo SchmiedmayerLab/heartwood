@@ -1,0 +1,226 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""The managed route qualification's chart values, limits and key handling."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import subprocess
+import sys
+from decimal import Decimal
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+import yaml
+
+_TOOLS = Path(__file__).resolve().parents[2] / "tools"
+_CHART = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
+_KEY = "sk-route-test-0123456789"
+
+
+def _load() -> ModuleType:
+    specification = importlib.util.spec_from_file_location(
+        "qualify_managed_route", _TOOLS / "qualify_managed_route.py"
+    )
+    assert specification is not None
+    assert specification.loader is not None
+    module = importlib.util.module_from_spec(specification)
+    # Dataclasses look up their module by name.
+    sys.modules[specification.name] = module
+    specification.loader.exec_module(module)
+    return module
+
+
+qualifier = _load()
+
+
+def _route(**changes: Any) -> Any:  # noqa: ANN401
+    fields: dict[str, Any] = {
+        "name": "capable-model",
+        "model_id": "provider/model-1",
+        "base_url": "https://models.example.test/v1",
+        "input_price": Decimal("3"),
+        "output_price": Decimal("15"),
+        "max_input_tokens": 32_768,
+        "max_output_tokens": 4_096,
+        "secret_name": "managed-route-provider",
+        "secret_key": "api-key",
+    }
+    return qualifier.Route(**{**fields, **changes})
+
+
+def _installed() -> tuple[dict[str, Any], dict[str, Any]]:
+    """The kind values and the chart's prices, as an installation reports them."""
+    values = yaml.safe_load((_CHART / "values-kind.yaml").read_text())
+    prices = yaml.safe_load((_CHART / "values.yaml").read_text())["syntheticPrices"]
+    return values, prices
+
+
+def _render(values: dict[str, Any], tmp_path: Path) -> list[dict[str, Any]]:
+    path = tmp_path / "route.json"
+    path.write_text(json.dumps(values))
+    digest = "@sha256:" + "0" * 64
+    images = {
+        "images.platformServices": f"registry.example.test/services{digest}",
+        "images.openshellGateway": f"registry.example.test/gateway{digest}",
+        "images.hostedGateway": f"registry.example.test/hosted{digest}",
+        "images.litellm": f"registry.example.test/litellm{digest}",
+        "images.modelRuntime": f"registry.example.test/runtime{digest}",
+        "images.funnel": f"registry.example.test/funnel{digest}",
+        "hub.worker.image": f"registry.example.test/worker{digest}",
+    }
+    command = ["helm", "template", "heartwood-platform", str(_CHART)]
+    command += ["--namespace", "heartwood-platform", "--values", str(path)]
+    for key, value in images.items():
+        command += ["--set", f"{key}={value}"]
+    command += ["--set-json", 'hub.modelRoute.binaries=["/opt/heartwood/bin/python"]']
+    command += ["--set-json", 'sessions.apiServer=[{"cidr":"10.96.0.1/32","port":443}]']
+    output = subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    return [item for item in yaml.safe_load_all(output) if item is not None]
+
+
+def _named(objects: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]:
+    (found,) = [o for o in objects if o["kind"] == kind and o["metadata"]["name"] == name]
+    return found
+
+
+def test_the_route_values_add_the_priced_model_and_the_run_limits(tmp_path: Path) -> None:
+    values, prices = _installed()
+    budget = qualifier.Budget(run=Decimal(5), project=Decimal(20))
+    once = qualifier.route_values(values, prices, _route(), budget)
+    # A repeated run replaces its own entries.
+    assert qualifier.route_values(once, once["syntheticPrices"], _route(), budget) == once
+    assert values == _installed()[0]
+
+    objects = _render(once, tmp_path)
+    config = yaml.safe_load(_named(objects, "ConfigMap", "litellm")["data"]["config.yaml"])
+    models = {model["model_name"]: model for model in config["model_list"]}
+    assert set(models) == {"synthetic-coder", "local-model", "capable-model"}
+    route = models["capable-model"]
+    assert route["litellm_params"]["model"] == "openai/provider/model-1"
+    assert route["litellm_params"]["api_base"] == "https://models.example.test/v1"
+    assert route["litellm_params"]["api_key"].startswith("os.environ/HW_MODEL_KEY_")
+    assert route["model_info"]["input_cost_per_token"] == pytest.approx(3 / 1_000_000)
+    assert route["model_info"]["output_cost_per_token"] == pytest.approx(15 / 1_000_000)
+    deployment = _named(objects, "Deployment", "litellm")["spec"]["template"]["spec"]
+    (container,) = deployment["containers"]
+    keys = {
+        item["valueFrom"]["secretKeyRef"]["name"]
+        for item in container["env"]
+        if item["name"].startswith("HW_MODEL_KEY_")
+    }
+    assert "managed-route-provider" in keys
+    (trust,) = deployment["initContainers"]
+    assert "/etc/ssl/certs/ca-certificates.crt" in trust["command"][-1]
+
+    control = _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    settings = json.loads(control)
+    assert settings["hosted"]["model_route"]["model"] == "capable-model"
+    assert settings["inference"]["session_reservation"] == "5"
+    (demo,) = [project for project in settings["projects"] if project["id"] == "demo"]
+    assert demo["budgets"]["inference"] == "20"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"base_url": "http://models.example.test/v1"},
+        {"base_url": "https://user:secret@models.example.test/v1"},
+        {"base_url": "https://models.example.test/v1?key=secret"},
+        {"name": "Capable_Model"},
+        {"model_id": "model with spaces"},
+        {"input_price": Decimal(-1)},
+        {"input_price": Decimal(0)},
+        {"output_price": Decimal(0)},
+        {"max_output_tokens": 0},
+    ],
+)
+def test_a_route_that_the_chart_cannot_use_is_refused(changes: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match=r"."):
+        _route(**changes)
+
+
+def test_the_run_limit_covers_a_reservation_within_the_project_limit() -> None:
+    with pytest.raises(ValueError, match="run limit"):
+        qualifier.Budget(run=Decimal(5), project=Decimal(4))
+    with pytest.raises(ValueError, match="run limit"):
+        qualifier.Budget(run=Decimal(0), project=Decimal(4))
+    # 32768 input tokens at 3 and 4096 output tokens at 15 per million.
+    assert _route().largest_request_cost == Decimal("0.159744")
+
+
+def _arguments(**values: str | None) -> argparse.Namespace:
+    fields = {"api_key_env": None, "keychain_service": None, "keychain_account": None}
+    return argparse.Namespace(**{**fields, **values})
+
+
+def test_a_key_from_the_environment_leaves_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ROUTE_TEST_KEY", _KEY)
+    assert qualifier.read_key(_arguments(api_key_env="ROUTE_TEST_KEY")) == _KEY
+    # Later child processes do not inherit it.
+    assert "ROUTE_TEST_KEY" not in qualifier.os.environ
+    monkeypatch.setenv("ROUTE_TEST_KEY", "")
+    with pytest.raises(SystemExit, match="empty"):
+        qualifier.read_key(_arguments(api_key_env="ROUTE_TEST_KEY"))
+
+
+def test_a_key_from_the_keychain_is_read_and_never_printed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[list[str]] = []
+
+    def security(arguments: list[str], **_: Any) -> subprocess.CompletedProcess[str]:  # noqa: ANN401
+        calls.append(arguments)
+        return subprocess.CompletedProcess(arguments, 0, stdout=_KEY + "\n", stderr="")
+
+    monkeypatch.setattr(qualifier.subprocess, "run", security)
+    arguments = _arguments(keychain_service="example.service", keychain_account="example")
+    assert qualifier.read_key(arguments) == _KEY
+    assert calls == [
+        ["security", "find-generic-password", "-s", "example.service", "-a", "example", "-w"]
+    ]
+    assert _KEY not in "".join(capsys.readouterr())
+    assert qualifier.read_key(_arguments()) is None
+
+
+def test_the_key_reaches_kubectl_only_on_standard_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def kubectl(arguments: list[str], **options: Any) -> subprocess.CompletedProcess[str]:  # noqa: ANN401
+        calls.append((arguments, options))
+        return subprocess.CompletedProcess(arguments, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(qualifier.subprocess, "run", kubectl)
+    qualifier.store_key("kind-test", _KEY)
+    ((arguments, options),) = calls
+    assert _KEY not in " ".join(arguments)
+    # Client-side apply would keep a copy of the key in an annotation.
+    assert "--server-side" in arguments
+    assert "env" not in options
+    document = json.loads(options["input"])
+    assert document["metadata"] == {
+        "name": "managed-route-provider",
+        "namespace": "heartwood-platform",
+    }
+    assert document["stringData"] == {"api-key": _KEY}
+
+
+def test_the_record_names_the_first_failed_step() -> None:
+    steps = qualifier.Steps()
+    with steps.step("route_configured"):
+        pass
+    with pytest.raises(RuntimeError), steps.step("model_discovered"):
+        raise RuntimeError("private detail")
+    assert steps.results["route_configured"] == "passed"
+    assert steps.results["model_discovered"] == "failed"
+    assert steps.results["spending_settled"] == "not-run"
+    assert steps.failure == "model_discovered: RuntimeError"
+    assert not steps.passed

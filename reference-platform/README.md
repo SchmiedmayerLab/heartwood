@@ -937,3 +937,40 @@ helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
 It also copies the supervisor and sandbox runtime images of the OpenShell release to the cluster's registry under their digests, so the cluster pulls every image of a worker from there, and builds and pushes the symbolic link workspace and replacement worker images of the Docker qualification.
 `run` launches a session as the spawner would, starts the controller pod with that session's gateway ServiceAccount, runs the cases and removes the session.
 [Kubernetes Driver Qualification](../documentation/architecture/testing.md#kubernetes-driver-qualification) lists the cases and the evidence.
+
+### Managed Route Qualification
+
+`tools/qualify_managed_route.py` runs one coding task with a capable model behind the model route and writes a record of the run.
+It needs Python 3.12 or later and the tools of [Local Cluster](#local-cluster).
+`platform` builds the images of a clean checkout, creates the kind cluster and installs the chart as [Worker Qualification](#worker-qualification) does; `--gateway-artifacts` reuses a gateway build, and `--uv` names the uv executable of the version that `deploy/build-worker-candidate.py` requires.
+It reuses a cluster on which the chart is installed.
+
+`run` adds an OpenAI-compatible model to `inference.models` under the name `--route-model`, with the API base URL `--base-url`, the provider's model identifier `--model-id`, the request limits `--max-input-tokens` and `--max-output-tokens`, and token prices `--input-price` and `--output-price` in USD per million tokens, and makes it the worker's model.
+It then signs in as the first synthetic researcher, starts the server of project demo and sends the task.
+It approves each action set that the worker proposes until the turn ends or `--task-timeout` passes, reads the digest of the task's output file in the worker, restarts the server and compares the replayed events with the original, and verifies the audit export with the gateway's verifier.
+Deleting the server settles the session's reservation.
+
+`--run-budget`, 5 by default, is the reservation of each session.
+The session's key budget is that reservation minus the cost of one request of the declared largest input and output, so the recorded spending stays within the reservation while no request exceeds the declared limits.
+LiteLLM records cost from the given prices and does not enforce the declared token limits, so prices below the provider's, or larger requests, can make the provider's charges exceed the limit; a spending limit on the provider's key bounds those charges.
+`--project-budget` is project demo's inference allocation, which bounds the settled spending and held reservations of all runs on one cluster; a new cluster starts again from the full allocation.
+
+The model's API key comes from an existing Secret of `heartwood-platform` named by `--api-key-secret NAME/KEY`, from the environment variable named by `--api-key-env`, or from the macOS login Keychain item named by `--keychain-service` and `--keychain-account`.
+A key from the environment or the Keychain reaches only the standard input of the server-side `kubectl apply` that writes it to the Secret `managed-route-provider`, which LiteLLM reads.
+
+`managed-route-qualification.json` in `--output` records the route, the model's context window, the reservation and the settled spending, the session's model usage, the counts of events, approvals, tool executions and audit records, the digests of the output file, the replayed events and the audit export, and the result of each step.
+It holds no prompt, model output or credential.
+`--task synthetic-route` runs the procedure against the synthetic model of `values-kind.yaml`, whose fixed command writes the file that this task expects.
+
+```bash
+export KUBECONFIG="${TMPDIR:-/tmp}/heartwood-route-kubeconfig"
+python3 reference-platform/tools/qualify_managed_route.py platform --cluster heartwood-route \
+  --work "$(mktemp -d)/build"
+python3 reference-platform/tools/qualify_managed_route.py run --cluster heartwood-route \
+  --base-url https://synthetic-model.heartwood-platform.svc.cluster.local:8443/v1 \
+  --model-id synthetic-coder --input-price 0.50 --output-price 1.50 --project-budget 20 \
+  --task synthetic-route --api-key-secret synthetic-model/api-key --output "$(mktemp -d)/route"
+```
+
+The model, its prices, the limits and the Secret `managed-route-provider` stay in the cluster after the run, so the cluster serves this qualification only.
+Delete the Secret with `kubectl --context kind-heartwood-route --namespace heartwood-platform delete secret managed-route-provider`, or the cluster with `bash reference-platform/cluster/delete-cluster.sh heartwood-route`.
