@@ -44,7 +44,7 @@ Replace `APPROVED_PATH` with your group's path, and do not use a shared project 
 ```bash
 cd heartwood-installation
 curl --proto '=https' --tlsv1.2 --fail --location --remote-name \
-  https://github.com/SchmiedmayerLab/heartwood/releases/download/0.5.1/heartwood-installer
+  https://github.com/SchmiedmayerLab/heartwood/releases/download/0.6.0/heartwood-installer
 chmod 700 heartwood-installer
 ./heartwood-installer --platform carina
 export PATH="$PWD/bin:$PATH"
@@ -95,7 +95,7 @@ An approved `HF_TOKEN` can raise Hugging Face rate limits during the first downl
 
 | Tier | Model Configuration | GPUs | Recommended RAM | Free Project Storage | Default Context | Estimated Runtime Startup |
 |---|---|---:|---:|---:|---:|---:|
-| Maximum capability, qualified | Muse Glimmer 30B BF16 | 2 x L40S | 128 GB | 96 GB | 32,768 | 5-20 minutes |
+| Maximum capability, unvalidated | Muse Glimmer 30B BF16 | 2 x L40S | 128 GB | 96 GB | 32,768 | 5-20 minutes |
 
 The model download is about 55.5 GiB, and the startup estimate applies once it is in `.heartwood/models/`.
 Complex agent turns can take several minutes after startup.
@@ -104,7 +104,8 @@ See [Choose a Heartwood-Managed Model](../models/choose-managed.md) for the cata
 ### Start GPU Compute
 
 When you run `heartwood` with a managed model selected, Heartwood inspects the GPU-capable Slurm partitions, available L40S GPUs, memory limits and model cache.
-It prints the strongest compatible qualified configuration, the expected startup range and the complete `srun` request, and asks before downloading weights and again before allocating GPUs.
+It prints the selected configuration with its qualification status, the expected startup range and the complete `srun` request, and asks before downloading weights and again before allocating GPUs.
+Without a selected model, it recommends only a qualified configuration that fits the detected resources and otherwise stops and points to `heartwood models managed`.
 Without a partition, Heartwood uses Slurm's default compatible GPU partition, usually `dev` on Carina.
 
 If no default GPU partition can be selected, name one:
@@ -120,7 +121,7 @@ heartwood runtime start --task-profile maximum --dry-run
 ```
 
 The preview neither selects nor downloads a model; complete setup before running `heartwood runtime start` without `--dry-run`.
-`--task-profile` accepts `auto`, `standard`, `powerful` or `maximum`, and `--gpus` must match a GPU count at which a catalog configuration was qualified.
+`--task-profile` accepts `auto`, `standard`, `powerful` or `maximum`, and `--gpus` must match the GPU count of the selected or recommended configuration.
 For scripted deployment, `--yes-download` and `--yes-request-allocation` are separate approvals; interactive use should keep both prompts.
 
 Heartwood waits up to ten minutes for the runtime (`--startup-timeout`, in seconds) and reports the elapsed time every 15 seconds.

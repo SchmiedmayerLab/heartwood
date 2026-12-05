@@ -8,8 +8,8 @@ apiVersion: v2
 name: heartwood-platform
 description: Kubernetes reference platform for Heartwood with synthetic and open data.
 type: application
-version: 0.5.1
-appVersion: "0.5.1"
+version: 0.6.0
+appVersion: "0.6.0"
 kubeVersion: ">=1.30.0-0"
 # JupyterHub with configurable-http-proxy and KubeSpawner, from the Zero to JupyterHub
 # chart. charts/ holds the archive, whose SHA-256 the chart tests compare with the

@@ -10,7 +10,7 @@
 
 [project]
 name = "heartwood-reference-platform"
-version = "0.5.1"
+version = "0.6.0"
 description = "Platform services of the Heartwood Kubernetes reference platform."
 requires-python = ">=3.12"
 license = "MIT"

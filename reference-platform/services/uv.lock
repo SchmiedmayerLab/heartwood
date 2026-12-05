@@ -495,7 +495,7 @@ wheels = [
 
 [[package]]
 name = "heartwood-reference-platform"
-version = "0.5.1"
+version = "0.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
@@ -544,7 +544,7 @@ dev = [
 
 [[package]]
 name = "heartwood-schemas"
-version = "0.5.1"
+version = "0.6.0"
 source = { editable = "../../packages/schemas" }
 dependencies = [
     { name = "packaging" },
