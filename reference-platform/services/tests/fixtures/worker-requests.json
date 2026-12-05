@@ -1,0 +1,502 @@
+[
+  {
+    "body": {
+      "max_completion_tokens": 1024,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "system",
+              "type": "text"
+            }
+          ],
+          "role": "system"
+        },
+        {
+          "content": [
+            {
+              "text": "Say hello.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "synthetic-coder",
+      "prompt_cache_key": "4b1f2c3d-0000-4000-8000-000000000001",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "tools": [
+        {
+          "function": {
+            "description": "Signals the completion of the current task or conversation.\n\nUse this tool when:\n- You have successfully completed the user's requested task\n- You cannot proceed further due to technical limitations or missing information\n\nThe message should include:\n- A clear summary of actions taken and their results\n- Any next steps for the user\n- Explanation if you're unable to complete the task\n- Any follow-up questions if more information is needed\n",
+            "name": "finish",
+            "parameters": {
+              "properties": {
+                "message": {
+                  "description": "Final message to send to the user.",
+                  "type": "string"
+                },
+                "summary": {
+                  "description": "A concise summary (approximately 10 words) describing what this specific action does. Focus on the key operation and target. Example: 'List all Python files in current directory'",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "message"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "headers": {
+      "accept": "",
+      "accept-encoding": "",
+      "authorization": "",
+      "connection": "",
+      "content-length": "",
+      "content-type": "application/json",
+      "host": "",
+      "http-referer": "",
+      "user-agent": "",
+      "x-litellm-session-id": "4b1f2c3d-0000-4000-8000-000000000001",
+      "x-stainless-arch": "",
+      "x-stainless-async": "",
+      "x-stainless-lang": "",
+      "x-stainless-os": "",
+      "x-stainless-package-version": "",
+      "x-stainless-raw-response": "",
+      "x-stainless-read-timeout": "",
+      "x-stainless-retry-count": "",
+      "x-stainless-runtime": "",
+      "x-stainless-runtime-version": "",
+      "x-title": ""
+    },
+    "path": "/v1/chat/completions"
+  },
+  {
+    "body": {
+      "max_completion_tokens": 1024,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "system",
+              "type": "text"
+            }
+          ],
+          "role": "system"
+        },
+        {
+          "content": [
+            {
+              "text": "Say hello.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "synthetic-coder",
+      "prompt_cache_key": "4b1f2c3d-0000-4000-8000-000000000001"
+    },
+    "headers": {
+      "accept": "",
+      "accept-encoding": "",
+      "authorization": "",
+      "connection": "",
+      "content-length": "",
+      "content-type": "application/json",
+      "host": "",
+      "http-referer": "",
+      "user-agent": "",
+      "x-litellm-session-id": "4b1f2c3d-0000-4000-8000-000000000001",
+      "x-stainless-arch": "",
+      "x-stainless-async": "",
+      "x-stainless-lang": "",
+      "x-stainless-os": "",
+      "x-stainless-package-version": "",
+      "x-stainless-raw-response": "",
+      "x-stainless-read-timeout": "",
+      "x-stainless-retry-count": "",
+      "x-stainless-runtime": "",
+      "x-stainless-runtime-version": "",
+      "x-title": ""
+    },
+    "path": "/v1/chat/completions"
+  },
+  {
+    "body": {
+      "max_completion_tokens": 1024,
+      "messages": [
+        {
+          "content": "system\nYou have access to the following functions:\n\n---- BEGIN FUNCTION #1: finish ----\nDescription: Signals the completion of the current task or conversation.\n\nUse this tool when:\n- You have successfully completed the user's requested task\n- You cannot proceed further due to technical limitations or missing information\n\nThe message should include:\n- A clear summary of actions taken and their results\n- Any next steps for the user\n- Explanation if you're unable to complete the task\n- Any follow-up questions if more information is needed\n\nParameters:\n  (1) summary (string, optional): A concise summary (approximately 10 words) describing what this specific action does. Focus on the key operation and target. Example: 'List all Python files in current directory'\n  (2) message (string, required): Final message to send to the user.\n---- END FUNCTION #1 ----\n\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<function=example_function_name>\n<parameter=example_parameter_1>value_1</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format, start with <function= and end with </function>\n- Required parameters MUST be specified\n- Only call one function at a time\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after.\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n",
+          "role": "system"
+        },
+        {
+          "content": "Here's a running example of how to perform a task with the provided tools.\n\n--------------------- START OF EXAMPLE ---------------------\n\nUSER: Create a list of numbers from 1 to 10, and display them in a web page at port 5000.\n\n\nASSISTANT:\nThe server is running on port 5000 with PID 126. You can access the list of numbers in a table format by visiting http://127.0.0.1:5000. Let me know if you have any further requests!\n<function=finish>\n<parameter=message>The task has been completed. The web server is running and displaying numbers 1-10 in a table format at http://127.0.0.1:5000.</parameter>\n<parameter=summary>Task complete - Flask server running with table display</parameter>\n</function>\n\n--------------------- END OF EXAMPLE ---------------------\n\nDo NOT assume the environment is the same as in the example above.\n\n--------------------- NEW TASK DESCRIPTION ---------------------\nSay hello.\n--------------------- END OF NEW TASK DESCRIPTION ---------------------\n\nPLEASE follow the format strictly! PLEASE EMIT ONE AND ONLY ONE FUNCTION CALL PER MESSAGE.\n",
+          "role": "user"
+        }
+      ],
+      "model": "synthetic-coder",
+      "prompt_cache_key": "4b1f2c3d-0000-4000-8000-000000000001",
+      "stop": [
+        "</function"
+      ],
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    "headers": {
+      "accept": "",
+      "accept-encoding": "",
+      "authorization": "",
+      "connection": "",
+      "content-length": "",
+      "content-type": "application/json",
+      "host": "",
+      "http-referer": "",
+      "user-agent": "",
+      "x-litellm-session-id": "4b1f2c3d-0000-4000-8000-000000000001",
+      "x-stainless-arch": "",
+      "x-stainless-async": "",
+      "x-stainless-lang": "",
+      "x-stainless-os": "",
+      "x-stainless-package-version": "",
+      "x-stainless-raw-response": "",
+      "x-stainless-read-timeout": "",
+      "x-stainless-retry-count": "",
+      "x-stainless-runtime": "",
+      "x-stainless-runtime-version": "",
+      "x-title": ""
+    },
+    "path": "/v1/chat/completions"
+  },
+  {
+    "body": {
+      "max_completion_tokens": 1024,
+      "messages": [
+        {
+          "content": "system",
+          "role": "system"
+        },
+        {
+          "content": "Say hello.",
+          "role": "user"
+        }
+      ],
+      "model": "synthetic-coder",
+      "prompt_cache_key": "4b1f2c3d-0000-4000-8000-000000000001"
+    },
+    "headers": {
+      "accept": "",
+      "accept-encoding": "",
+      "authorization": "",
+      "connection": "",
+      "content-length": "",
+      "content-type": "application/json",
+      "host": "",
+      "http-referer": "",
+      "user-agent": "",
+      "x-litellm-session-id": "4b1f2c3d-0000-4000-8000-000000000001",
+      "x-stainless-arch": "",
+      "x-stainless-async": "",
+      "x-stainless-lang": "",
+      "x-stainless-os": "",
+      "x-stainless-package-version": "",
+      "x-stainless-raw-response": "",
+      "x-stainless-read-timeout": "",
+      "x-stainless-retry-count": "",
+      "x-stainless-runtime": "",
+      "x-stainless-runtime-version": "",
+      "x-title": ""
+    },
+    "path": "/v1/chat/completions"
+  },
+  {
+    "body": {
+      "max_completion_tokens": 1024,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "system",
+              "type": "text"
+            }
+          ],
+          "role": "system"
+        },
+        {
+          "content": [
+            {
+              "text": "Say hello.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "gpt-5",
+      "prompt_cache_key": "4b1f2c3d-0000-4000-8000-000000000001",
+      "reasoning_effort": "high",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "tools": [
+        {
+          "function": {
+            "description": "Signals the completion of the current task or conversation.\n\nUse this tool when:\n- You have successfully completed the user's requested task\n- You cannot proceed further due to technical limitations or missing information\n\nThe message should include:\n- A clear summary of actions taken and their results\n- Any next steps for the user\n- Explanation if you're unable to complete the task\n- Any follow-up questions if more information is needed\n",
+            "name": "finish",
+            "parameters": {
+              "properties": {
+                "message": {
+                  "description": "Final message to send to the user.",
+                  "type": "string"
+                },
+                "summary": {
+                  "description": "A concise summary (approximately 10 words) describing what this specific action does. Focus on the key operation and target. Example: 'List all Python files in current directory'",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "message"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "headers": {
+      "accept": "",
+      "accept-encoding": "",
+      "authorization": "",
+      "connection": "",
+      "content-length": "",
+      "content-type": "application/json",
+      "host": "",
+      "http-referer": "",
+      "user-agent": "",
+      "x-litellm-session-id": "4b1f2c3d-0000-4000-8000-000000000001",
+      "x-stainless-arch": "",
+      "x-stainless-async": "",
+      "x-stainless-lang": "",
+      "x-stainless-os": "",
+      "x-stainless-package-version": "",
+      "x-stainless-raw-response": "",
+      "x-stainless-read-timeout": "",
+      "x-stainless-retry-count": "",
+      "x-stainless-runtime": "",
+      "x-stainless-runtime-version": "",
+      "x-title": ""
+    },
+    "path": "/v1/chat/completions"
+  },
+  {
+    "body": {
+      "max_completion_tokens": 1024,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "system",
+              "type": "text"
+            }
+          ],
+          "role": "system"
+        },
+        {
+          "content": [
+            {
+              "text": "Say hello.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "gpt-5",
+      "prompt_cache_key": "4b1f2c3d-0000-4000-8000-000000000001",
+      "reasoning_effort": "high"
+    },
+    "headers": {
+      "accept": "",
+      "accept-encoding": "",
+      "authorization": "",
+      "connection": "",
+      "content-length": "",
+      "content-type": "application/json",
+      "host": "",
+      "http-referer": "",
+      "user-agent": "",
+      "x-litellm-session-id": "4b1f2c3d-0000-4000-8000-000000000001",
+      "x-stainless-arch": "",
+      "x-stainless-async": "",
+      "x-stainless-lang": "",
+      "x-stainless-os": "",
+      "x-stainless-package-version": "",
+      "x-stainless-raw-response": "",
+      "x-stainless-read-timeout": "",
+      "x-stainless-retry-count": "",
+      "x-stainless-runtime": "",
+      "x-stainless-runtime-version": "",
+      "x-title": ""
+    },
+    "path": "/v1/chat/completions"
+  },
+  {
+    "body": {
+      "max_completion_tokens": 1024,
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": [
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "text": "system",
+              "type": "text"
+            }
+          ],
+          "role": "system"
+        },
+        {
+          "content": [
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "text": "Say hello.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "claude-sonnet-4-6",
+      "prompt_cache_key": "4b1f2c3d-0000-4000-8000-000000000001",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "tools": [
+        {
+          "function": {
+            "description": "Signals the completion of the current task or conversation.\n\nUse this tool when:\n- You have successfully completed the user's requested task\n- You cannot proceed further due to technical limitations or missing information\n\nThe message should include:\n- A clear summary of actions taken and their results\n- Any next steps for the user\n- Explanation if you're unable to complete the task\n- Any follow-up questions if more information is needed\n",
+            "name": "finish",
+            "parameters": {
+              "properties": {
+                "message": {
+                  "description": "Final message to send to the user.",
+                  "type": "string"
+                },
+                "summary": {
+                  "description": "A concise summary (approximately 10 words) describing what this specific action does. Focus on the key operation and target. Example: 'List all Python files in current directory'",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "message"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "headers": {
+      "accept": "",
+      "accept-encoding": "",
+      "anthropic-beta": "interleaved-thinking-2025-05-14",
+      "authorization": "",
+      "connection": "",
+      "content-length": "",
+      "content-type": "application/json",
+      "host": "",
+      "http-referer": "",
+      "user-agent": "",
+      "x-litellm-session-id": "4b1f2c3d-0000-4000-8000-000000000001",
+      "x-stainless-arch": "",
+      "x-stainless-async": "",
+      "x-stainless-lang": "",
+      "x-stainless-os": "",
+      "x-stainless-package-version": "",
+      "x-stainless-raw-response": "",
+      "x-stainless-read-timeout": "",
+      "x-stainless-retry-count": "",
+      "x-stainless-runtime": "",
+      "x-stainless-runtime-version": "",
+      "x-title": ""
+    },
+    "path": "/v1/chat/completions"
+  },
+  {
+    "body": {
+      "max_completion_tokens": 1024,
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": [
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "text": "system",
+              "type": "text"
+            }
+          ],
+          "role": "system"
+        },
+        {
+          "content": [
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "text": "Say hello.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "claude-sonnet-4-6",
+      "prompt_cache_key": "4b1f2c3d-0000-4000-8000-000000000001"
+    },
+    "headers": {
+      "accept": "",
+      "accept-encoding": "",
+      "anthropic-beta": "interleaved-thinking-2025-05-14",
+      "authorization": "",
+      "connection": "",
+      "content-length": "",
+      "content-type": "application/json",
+      "host": "",
+      "http-referer": "",
+      "user-agent": "",
+      "x-litellm-session-id": "4b1f2c3d-0000-4000-8000-000000000001",
+      "x-stainless-arch": "",
+      "x-stainless-async": "",
+      "x-stainless-lang": "",
+      "x-stainless-os": "",
+      "x-stainless-package-version": "",
+      "x-stainless-raw-response": "",
+      "x-stainless-read-timeout": "",
+      "x-stainless-retry-count": "",
+      "x-stainless-runtime": "",
+      "x-stainless-runtime-version": "",
+      "x-title": ""
+    },
+    "path": "/v1/chat/completions"
+  }
+]

@@ -818,6 +818,7 @@
         "trustPublicRoots",
         "spendWriteSeconds",
         "settleWaitSeconds",
+        "requestTimeoutSeconds",
         "syntheticModel",
         "localModel"
       ],
@@ -934,6 +935,11 @@
           "type": "number",
           "minimum": 0,
           "maximum": 600
+        },
+        "requestTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400
         },
         "syntheticModel": {
           "type": "object",

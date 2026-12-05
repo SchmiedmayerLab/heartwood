@@ -53,7 +53,9 @@ INTERRUPT = "synthetic:interrupt"
 SCRIPT = "synthetic:script"
 USAGE = {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500}
 _MAX_BODY = 4 * 1024 * 1024
-_SETTLEMENT_PROBE = re.compile(r"synthetic:settlement:(hold|release|drop-usage):([a-f0-9]{32})")
+_SETTLEMENT_PROBE = re.compile(
+    r"synthetic:settlement:(hold|release|drop-usage|trickle|limit):([a-f0-9]{32})"
+)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -249,6 +251,14 @@ def create_app(settings: Settings) -> Starlette:
             and (gate := held_streams.get(settlement_probe[2])) is not None
         ):
             gate.set()
+        if settlement_probe is not None and settlement_probe[1] == "limit":
+            # Shows the output limit that reached the model, such as one the proxy set.
+            _LOGGER.warning(
+                "Synthetic settlement probe %s received max_tokens=%s max_completion_tokens=%s",
+                settlement_probe[2],
+                body.get("max_tokens"),
+                body.get("max_completion_tokens"),
+            )
         message = answer(body)
         common = {"id": "synthetic", "created": 0, "model": body["model"]}
         reason = "tool_calls" if message.get("tool_calls") else "stop"
@@ -293,6 +303,18 @@ def create_app(settings: Settings) -> Starlette:
                     held_streams.pop(marker, None)
             else:
                 yield f"data: {json.dumps(first)}\n\n"
+            if settlement_probe is not None and settlement_probe[1] == "trickle":
+                # An empty chunk each second for five minutes, so no read timeout ends it.
+                _LOGGER.warning("Synthetic settlement probe is trickling %s", settlement_probe[2])
+                empty = {**first, "choices": [{"index": 0, "delta": {}, "finish_reason": None}]}
+                try:
+                    for _ in range(300):
+                        await asyncio.sleep(1)
+                        yield f"data: {json.dumps(empty)}\n\n"
+                finally:
+                    _LOGGER.warning(
+                        "Synthetic settlement probe stopped trickling %s", settlement_probe[2]
+                    )
             if interrupted is not None:
                 raise _InterruptedAnswerError(interrupted)
             last = {

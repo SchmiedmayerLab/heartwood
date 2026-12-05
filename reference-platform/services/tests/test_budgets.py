@@ -20,6 +20,7 @@ import pytest
 from fakes import SYNTHETIC_PRICES
 from heartwood_platform.control.budgets import Allocation, InsufficientBudgetError, Ledger
 from heartwood_platform.control.launch import session_holder
+from heartwood_platform.control.litellm import Spend
 from heartwood_platform.control.planning import MCP_PATH
 from heartwood_platform.control.prices import PriceSheet
 from starlette.testclient import TestClient
@@ -56,10 +57,10 @@ def test_a_reservation_holds_an_amount_until_it_is_settled(ledger: Ledger) -> No
     assert ledger.reserve("demo", "inference", "session:a", Decimal(9)) == held
     assert _balance(ledger) == (10, 4, 0, 6)
 
-    settled = ledger.settle("session:a", Decimal("1.25"))
+    settled = ledger.settle("session:a", Decimal("1.25"), estimated=Decimal("0.25"))
 
     assert settled is not None
-    assert settled.incurred == Decimal("1.25")
+    assert (settled.incurred, settled.estimated) == (Decimal("1.25"), Decimal("0.25"))
     assert _balance(ledger) == (10, 0, Decimal("1.25"), Decimal("8.75"))
     assert ledger.held("session:a") is None
     assert ledger.settle("session:a", Decimal(1)) is None
@@ -94,6 +95,8 @@ def test_a_reservation_is_bounded_by_availability_and_refused_at_the_minimum(
         ledger.reserve("demo", "compute", "job:a", Decimal(1))
     with pytest.raises(ValueError, match="not negative"):
         ledger.settle("session:c", Decimal(-1))
+    with pytest.raises(ValueError, match="not negative"):
+        ledger.settle("session:c", Decimal(1), estimated=Decimal(-1))
 
 
 def test_a_changed_allocation_changes_availability_and_the_revision(ledger: Ledger) -> None:
@@ -184,7 +187,7 @@ def test_deletion_settles_what_the_session_incurred_and_releases_the_rest(
 ) -> None:
     bob = str(platform.launch(_BOB, "demo")["session"])
     alice = str(platform.launch(_ALICE, "demo")["session"])
-    platform.inference.incurred[bob] = Decimal("1.4")
+    platform.inference.incurred[bob] = Spend(Decimal("1.4"), Decimal("0.4"))
 
     for subject in (_BOB, _ALICE):
         response = platform.client.delete(
@@ -194,6 +197,8 @@ def test_deletion_settles_what_the_session_incurred_and_releases_the_rest(
 
     assert platform.inference.settlements == [bob, alice]
     assert _balance(platform.ledger) == (5, 0, Decimal("1.4"), Decimal("3.6"))
+    (balance,) = [item for item in platform.ledger.balances("demo") if item.category == "inference"]
+    assert balance.estimated == Decimal("0.4")
     # A repeated deletion settles nothing again.
     platform.client.delete(f"/v1/researchers/{_id(_BOB)}/projects/demo/launch", headers=_HUB)
     assert platform.inference.settlements == [bob, alice]
@@ -255,12 +260,18 @@ def test_the_overview_follows_reservations_and_spending(overview: Overview) -> N
 
     before = inference()
     alice = str(overview.platform.launch(_ALICE, "demo")["session"])
-    overview.platform.inference.incurred[alice] = Decimal("0.75")
+    overview.platform.inference.incurred[alice] = Spend(Decimal("0.75"), Decimal("0.5"))
     overview.client.delete(f"/v1/researchers/{_id(_ALICE)}/projects/demo/launch", headers=_HUB)
 
     after = inference()
     assert (after.reserved, after.spent, after.available) == ("1", "0.75", "3.25")
     assert after.platform_record_ref != before.platform_record_ref
+    estimate = (
+        "0.5 of the spent amount is the declared largest cost of model requests that ended "
+        "without a usage report."
+    )
+    assert estimate in after.constraints
+    assert not any("declared largest cost" in line for line in before.constraints)
 
 
 @pytest.mark.parametrize(

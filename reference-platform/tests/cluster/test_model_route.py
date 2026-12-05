@@ -45,6 +45,11 @@ SYNTHETIC = "synthetic-coder"
 GATEWAY_ROLE = {"heartwood.platform/role": "hosted-gateway"}
 WORKER_ROUTES = ["/v1/chat/completions", "/v1/models"]
 _DRAIN = "/heartwood/keys/drain"
+# The largest request to the synthetic model in values-kind.yaml: 32768 input tokens at
+# 0.50 and 1024 output tokens at 1.50 per million.
+_WORST_CASE = 0.01792
+# inference.requestTimeoutSeconds in values-kind.yaml.
+_REQUEST_TIMEOUT = 45
 _FENCE_CREATION = "/heartwood/keys/fence-creation"
 
 
@@ -280,14 +285,15 @@ def test_worker_key_drain_waits_for_an_admitted_stream(proxy: Proxy) -> None:
             assert isinstance(body, str)
             assert "data: [DONE]" in body
 
-        _expect_recorded_spend(proxy, _hash(worker), 0.00125)
-        _expect_recorded_spend(proxy, _hash(release_key), 0.00125)
+        assert _expect_recorded_spend(proxy, _hash(worker), 0.00125) == 0
+        assert _expect_recorded_spend(proxy, _hash(release_key), 0.00125) == 0
     finally:
         keys = [_hash(worker), _hash(release_key)]
         proxy.call(proxy.master, "POST", "/key/delete", {"keys": keys})
 
 
-def _expect_recorded_spend(proxy: Proxy, token: str, amount: float) -> None:
+def _expect_recorded_spend(proxy: Proxy, token: str, amount: float) -> float:
+    """Wait for the key to drain at ``amount`` and return its estimated part."""
     key = {"key": token}
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
@@ -297,7 +303,9 @@ def _expect_recorded_spend(proxy: Proxy, token: str, amount: float) -> None:
             assert receipt["spend"] == pytest.approx(amount)
             replay = proxy.call(proxy.master, "POST", _DRAIN, key)
             assert replay == (200, receipt)
-            return
+            estimated = receipt["estimated"]
+            assert isinstance(estimated, float | int)
+            return float(estimated)
         time.sleep(1)
     pytest.fail("The worker key did not drain after its request completed")
 
@@ -335,7 +343,7 @@ def test_creation_fence_refuses_a_never_issued_worker_key(proxy: Proxy) -> None:
         proxy.call(proxy.master, "POST", "/key/delete", {"keys": keys})
 
 
-def test_finish_without_terminal_usage_keeps_worker_spend_pending(proxy: Proxy) -> None:
+def test_finish_without_terminal_usage_is_charged_the_worst_case(proxy: Proxy) -> None:
     worker = proxy.generate([SYNTHETIC], WORKER_ROUTES, 1.0, worker=True)
     token = _hash(worker)
     body = {
@@ -357,8 +365,70 @@ def test_finish_without_terminal_usage_keeps_worker_spend_pending(proxy: Proxy) 
             time.sleep(1)
         else:
             pytest.fail("The proxy did not apply the estimated spend for the interrupted response")
-        pending = proxy.call(proxy.master, "POST", _DRAIN, {"key": token})
-        assert pending == (200, {"drained": False})
+        # The partial charge is completed to the model's largest request, which seals it.
+        estimated = _expect_recorded_spend(proxy, token, _WORST_CASE)
+        assert 0 < estimated < _WORST_CASE
+    finally:
+        proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})
+
+
+def test_a_trickling_stream_ends_at_the_request_deadline_and_is_charged_the_worst_case(
+    proxy: Proxy,
+) -> None:
+    worker = proxy.generate([SYNTHETIC], WORKER_ROUTES, 1.0, worker=True)
+    token = _hash(worker)
+    # The synthetic model sends an empty chunk each second for five minutes, so only the
+    # proxy's deadline, not a read timeout, ends this stream.
+    marker = uuid4().hex
+    body = {
+        "model": SYNTHETIC,
+        "messages": [{"role": "user", "content": f"synthetic:settlement:trickle:{marker}"}],
+        "stream": True,
+    }
+    try:
+        started = time.monotonic()
+        try:
+            status, reply = proxy.call(worker, "POST", "/v1/chat/completions", body)
+        except AssertionError:
+            # curl reports the stream that the proxy ended without its last chunk.
+            pass
+        else:
+            assert status == 200
+            assert isinstance(reply, str)
+            assert "data: [DONE]" not in reply
+        elapsed = time.monotonic() - started
+        assert _REQUEST_TIMEOUT - 1 <= elapsed < 58, elapsed
+        estimated = _expect_recorded_spend(proxy, token, _WORST_CASE)
+        assert 0 < estimated <= _WORST_CASE * (1 + 1e-9)
+        # Ending the route also closed the upstream stream.
+        deadline = time.monotonic() + 15
+        while f"Synthetic settlement probe stopped trickling {marker}" not in (
+            proxy.cluster.kubectl(
+                "logs", f"--namespace={PLATFORM}", "deployment/synthetic-model"
+            ).stdout
+        ):
+            assert time.monotonic() < deadline, "The upstream stream outlived the deadline"
+            time.sleep(1)
+    finally:
+        proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})
+
+
+def test_an_estimate_not_yet_applied_counts_against_the_key_budget(proxy: Proxy) -> None:
+    # A budget below one largest request: the estimate alone exhausts it.
+    worker = proxy.generate([SYNTHETIC], WORKER_ROUTES, 0.01, worker=True)
+    token = _hash(worker)
+    body = {
+        "model": SYNTHETIC,
+        "messages": [{"role": "user", "content": f"synthetic:settlement:drop-usage:{uuid4().hex}"}],
+        "stream": True,
+    }
+    try:
+        status, _ = proxy.call(worker, "POST", "/v1/chat/completions", body)
+        assert status == 200
+        status, answer = proxy.chat(worker)
+        assert status == 422, answer
+        assert answer["error"]["type"] == "budget_exceeded"
+        assert _expect_recorded_spend(proxy, token, _WORST_CASE) > 0
     finally:
         proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})
 
@@ -448,3 +518,68 @@ def test_a_deletion_settles_and_revokes_the_keys(proxy: Proxy, launched: dict[st
     # Deleting a key that is gone succeeds, so a repeated settlement completes.
     status, answer = proxy.call(proxy.master, "POST", "/key/delete", {"keys": [_hash(discovery)]})
     assert status in {200, 404}, answer
+
+
+def _request_rows(proxy: Proxy, token: str) -> int:
+    """Count the proxy's admission records of a key, read from its database."""
+    result = proxy.cluster.kubectl(
+        "exec",
+        f"--namespace={PLATFORM}",
+        "statefulset/postgresql",
+        "--",
+        "psql",
+        "--username=postgres",
+        "--dbname=litellm",
+        "--tuples-only",
+        "--no-align",
+        "--command",
+        f"SELECT count(*) FROM heartwood_inference.request WHERE token = '{token}'",
+    )
+    assert result.returncode == 0, "Could not read the proxy's admission records"
+    return int(result.stdout.strip())
+
+
+def test_a_worker_request_carries_the_declared_output_limit_and_nothing_else(proxy: Proxy) -> None:
+    worker = proxy.generate([SYNTHETIC], WORKER_ROUTES, 1.0, worker=True)
+    token = _hash(worker)
+    marker = uuid4().hex
+    content = f"synthetic:settlement:limit:{marker}"
+    try:
+        # Without a limit the proxy sends the model's maxOutputTokens from values-kind.yaml.
+        status, _ = proxy.call(
+            worker,
+            "POST",
+            "/v1/chat/completions",
+            {"model": SYNTHETIC, "messages": [{"role": "user", "content": content}]},
+        )
+        assert status == 200
+        logs = proxy.cluster.kubectl(
+            "logs", f"--namespace={PLATFORM}", "deployment/synthetic-model"
+        ).stdout
+        assert f"probe {marker} received max_tokens=1024 max_completion_tokens=None" in logs
+
+        # A larger limit, or a field outside the worker's request, is refused before
+        # admission, so it leaves no admission record and reaches no model.
+        refused = uuid4().hex
+        for extra in ({"max_tokens": 1025}, {"max_tokens": 1, "extra_body": {"max_tokens": 4096}}):
+            body = {
+                "model": SYNTHETIC,
+                "messages": [{"role": "user", "content": f"synthetic:settlement:limit:{refused}"}],
+                **extra,
+            }
+            status, _ = proxy.call(worker, "POST", "/v1/chat/completions", body)
+            assert status == 400, extra
+        # The proxy would take the model of a query string over the body's.
+        body = {
+            "model": SYNTHETIC,
+            "messages": [{"role": "user", "content": f"synthetic:settlement:limit:{refused}"}],
+        }
+        status, _ = proxy.call(worker, "POST", "/v1/chat/completions?model=local-model", body)
+        assert status == 400
+        assert _request_rows(proxy, token) == 1
+        logs = proxy.cluster.kubectl(
+            "logs", f"--namespace={PLATFORM}", "deployment/synthetic-model"
+        ).stdout
+        assert f"probe {refused} received" not in logs
+    finally:
+        proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})

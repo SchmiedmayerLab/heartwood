@@ -26,7 +26,7 @@ from heartwood_platform.control.gateway_certificates import GatewayCertificates
 from heartwood_platform.control.hosted import HostedGateway
 from heartwood_platform.control.inference import SessionRoute
 from heartwood_platform.control.keycloak import project_client
-from heartwood_platform.control.litellm import InferenceGatewayError
+from heartwood_platform.control.litellm import InferenceGatewayError, Spend
 from heartwood_platform.control.openshell import ProviderError
 from heartwood_platform.control.project_data import (
     DatasetDeniedError,
@@ -83,7 +83,7 @@ class SessionInference(Protocol):
     def rotate(self, session: str, project: str, route: SessionRoute) -> None:
         """Replace the key of a session's workers."""
 
-    def settle(self, session: str) -> Decimal:
+    def settle(self, session: str) -> Spend:
         """Stop the inference of a session and return the amount it incurred.
 
         A deletion that fails after settling settles again when it is repeated, so a
@@ -440,8 +440,12 @@ class LaunchService:
                 self._sessions.remove(session.id)
             # Settled first, so a deletion that fails afterwards keeps the record of
             # what the session incurred, and a repeated deletion completes the rest.
-            incurred = Decimal(0) if self._inference is None else self._inference.settle(session.id)
-            self._ledger.settle(session_holder(session.id), incurred)
+            incurred = (
+                Spend(Decimal(0)) if self._inference is None else self._inference.settle(session.id)
+            )
+            self._ledger.settle(
+                session_holder(session.id), incurred.amount, estimated=incurred.estimated
+            )
             if not revoke:
                 self._sessions.remove(session.id)
             self._clients.remove_redirect_uri(project, self._redirect_uri(session))

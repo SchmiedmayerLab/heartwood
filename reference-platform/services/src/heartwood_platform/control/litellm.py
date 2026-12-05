@@ -35,6 +35,18 @@ def key_hash(key: str) -> str:
 
 
 @dataclass(frozen=True)
+class Spend:
+    """What a key's admitted requests incurred once all of them are accounted for.
+
+    ``estimated`` is the part that the proxy charged as the declared largest cost of
+    requests that ended without terminal usage.
+    """
+
+    amount: Decimal
+    estimated: Decimal = Decimal(0)
+
+
+@dataclass(frozen=True)
 class KeyInfo:
     """The spending and budget of a key, as the proxy last recorded them."""
 
@@ -186,11 +198,15 @@ class LiteLLM:
                 f"the proxy answered /key/delete with {response.status_code}"
             )
 
-    def drain_key(self, token: str) -> Decimal | None:
+    def drain_key(self, token: str) -> Spend | None:
         """Close admission and return the recorded spend once admitted calls are accounted for."""
         reply = self._call("POST", "/heartwood/keys/drain", json={"key": token})
         if reply.get("drained") is False and reply.get("spend") is None:
             return None
         if reply.get("drained") is True:
-            return _amount(reply.get("spend"))
+            spend = Spend(_amount(reply.get("spend")), _amount(reply.get("estimated")))
+            # Both sums are of the same floating-point charges, in different orders.
+            if spend.estimated > spend.amount * Decimal("1.000000001") + Decimal("1e-12"):
+                raise InferenceGatewayError("the proxy reported an estimate above the spend")
+            return spend
         raise InferenceGatewayError("the proxy returned an invalid key drain result")

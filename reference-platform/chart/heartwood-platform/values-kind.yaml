@@ -118,6 +118,8 @@ inference:
   # The local cluster records spending frequently so completed requests drain quickly.
   spendWriteSeconds: 1
   settleWaitSeconds: 8
+  # Short enough for the synthetic model's held stream to reach it.
+  requestTimeoutSeconds: 45
   syntheticModel:
     enabled: true
   localModel:
