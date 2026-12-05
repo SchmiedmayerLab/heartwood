@@ -13,9 +13,12 @@ call through the model route. The next turn exceeds the key's budget and ends wi
 diagnostic, and deleting the server settles what the session incurred. In project demo,
 an operator rotates the session's key: the attached worker fails, and the worker of the
 next start uses the new key. The second researcher cannot start a server of project
-small. Project other exercises model access withdrawn between worker launches and a local
-runtime outage. The second researcher's demo session exercises a partial model answer and
-retains its reservation while inference accounting is incomplete.
+small. Project other exercises model access withdrawn between worker launches, a local
+runtime outage, and a pause that abandons a model request in flight: the session reports
+the usage of the requests it received, and the settled spending also counts the abandoned
+request once the provider completes it. The second researcher's demo session
+exercises a partial model answer and retains its reservation while inference accounting
+is incomplete.
 """
 
 from __future__ import annotations
@@ -720,6 +723,139 @@ print("model-policy-verified")
     assert other.session == session
     other.connect(_ROUTE, _MODEL)
     _successful_control(other, "Record the synthetic value after restoring model access.")
+
+
+def _usage(server: Server) -> dict[str, Any]:
+    """Return the session's model usage once its gateway has recorded the final callbacks."""
+    _settled_events(server)
+    _, projection = server.snapshot()
+    usage = projection["usage"]
+    if not isinstance(usage, dict):
+        raise AssertionError("The settled conversation reports no model usage")
+    return usage
+
+
+def _wait_for_held_stream(cluster: Cluster, marker: str) -> None:
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        logs = cluster.kubectl("logs", f"--namespace={PLATFORM}", "deployment/synthetic-model")
+        assert logs.returncode == 0, "Could not read the synthetic backend observation"
+        if f"Synthetic settlement probe is holding {marker}" in logs.stdout:
+            return
+        time.sleep(1)
+    raise AssertionError("The worker's model request did not reach the synthetic backend")
+
+
+def _wait_for_worker_spend(cluster: Cluster, proxy: Proxy, session: str, amount: float) -> None:
+    query = """
+import json, sqlite3, sys
+from pathlib import Path
+db = json.loads(Path('/etc/heartwood-control/configuration.json').read_text())['database']
+with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as conn:
+    (token,) = conn.execute('SELECT token FROM session_key WHERE session=? AND settled IS NULL',
+                            (sys.argv[1],)).fetchone()
+print(token)
+"""
+    result = cluster.kubectl(
+        "exec",
+        "-i",
+        f"--namespace={PLATFORM}",
+        "statefulset/heartwood-control",
+        "--",
+        "/opt/heartwood-platform/.venv/bin/python",
+        "-I",
+        "-",
+        session,
+        text_input=query,
+    )
+    if result.returncode:
+        raise AssertionError("Could not identify the session's worker key")
+    token = result.stdout.strip()
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        status, info = proxy.call(proxy.master, "GET", f"/key/info?key={token}")
+        assert status == 200, status
+        if info["info"]["spend"] >= amount - 1e-9:
+            return
+        time.sleep(1)
+    raise AssertionError("The worker key did not record the abandoned request")
+
+
+def test_a_paused_hosted_turn_reports_usage_and_settles_its_abandoned_model_call(
+    browser: Browser, cluster: Cluster, proxy: Proxy
+) -> None:
+    with _case_server(browser, FIRST, "other") as server:
+        session = server.session
+        server.connect(_ROUTE, _MODEL)
+        _successful_control(server, "Record the synthetic value before the pause.")
+        # One turn is two requests: the terminal call and the finish call.
+        usage = _usage(server)
+        assert (usage["callCount"], usage["promptTokens"], usage["completionTokens"]) == (
+            2,
+            2_000,
+            1_000,
+        )
+
+        # The backend holds the next answer after its first chunk, and the pause interrupts
+        # the worker's request while it waits.
+        marker = uuid4().hex
+        before = len(server.events())
+        server.command(
+            "chat", {"prompt": f"Record the value later. synthetic:settlement:hold:{marker}"}
+        )
+        _wait_for_held_stream(cluster, marker)
+        server.command("pause", {})
+        # The provider then completes the abandoned request, as a hosted model would,
+        # before the synthetic backend's hold of 300 seconds ends the stream without usage.
+        key = proxy.generate([_MODEL], WORKER_ROUTES, 1.0)
+        try:
+            status, _ = proxy.call(
+                key,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": _MODEL,
+                    "messages": [
+                        {"role": "user", "content": f"synthetic:settlement:release:{marker}"}
+                    ],
+                },
+            )
+            assert status == 200, status
+        finally:
+            proxy.call(proxy.master, "POST", "/key/delete", {"keys": [key]})
+        # The key admits one request at a time; it records the abandoned request's cost
+        # when that request has ended.
+        _wait_for_worker_spend(cluster, proxy, session, 0.00125 * 3)
+        paused = _settled_events(server)[before:]
+        assert events_of(paused, "session.paused")
+        assert not events_of(paused, "confirmation.requested")
+        assert not events_of(paused, "tool.execution.recorded")
+        assert not error_codes(paused), error_codes(paused)
+        _, projection = server.snapshot()
+        assert projection["lifecycle"]["status"] == "paused"
+        # The session reports no usage for the request it abandoned.
+        assert _usage(server) == usage
+
+        # A chat continues the paused session through the same route.
+        _successful_control(server, "Record the synthetic value after the pause.")
+        usage = _usage(server)
+        assert (usage["callCount"], usage["promptTokens"], usage["completionTokens"]) == (
+            4,
+            4_000,
+            2_000,
+        )
+    # Deleting the server settles only after the abandoned request finished accounting,
+    # and the settled spending includes it: five requests of 0.00125 each, all with the
+    # provider's usage, so nothing is estimated.
+    deadline = time.monotonic() + 300
+    rows = _reservation_rows(cluster, session)
+    while "settled" not in rows and time.monotonic() < deadline:
+        time.sleep(5)
+        rows = _reservation_rows(cluster, session)
+    ((state, _, incurred, estimated),) = ast.literal_eval(rows)
+    assert state == "settled"
+    assert float(incurred) == pytest.approx(0.00125 * 5)
+    assert Decimal(estimated) == 0
 
 
 def test_an_interrupted_hosted_answer_cannot_request_or_execute_a_tool(

@@ -937,3 +937,62 @@ helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
 It also copies the supervisor and sandbox runtime images of the OpenShell release to the cluster's registry under their digests, so the cluster pulls every image of a worker from there, and builds and pushes the symbolic link workspace and replacement worker images of the Docker qualification.
 `run` launches a session as the spawner would, starts the controller pod with that session's gateway ServiceAccount, runs the cases and removes the session.
 [Kubernetes Driver Qualification](../documentation/architecture/testing.md#kubernetes-driver-qualification) lists the cases and the evidence.
+
+### Managed Route Qualification
+
+`tools/qualify_managed_route.py` runs one coding task with a capable model behind the model route and writes a record of the run.
+It needs Python 3.12 or later and the tools of [Local Cluster](#local-cluster).
+`platform` builds the images of a clean checkout, creates the kind cluster, installs the chart as [Worker Qualification](#worker-qualification) does, and records the commit and the installed image references in the ConfigMap `managed-route-build`; `--gateway-artifacts` reuses a gateway build, and `--uv` names the uv executable of the version that `deploy/build-worker-candidate.py` requires.
+It reuses a cluster on which the chart is installed.
+`run` requires a clean checkout of the commit that `managed-route-build` names and refuses a cluster whose installed image references differ from the recorded ones; it reads the Keychain only after these checks.
+
+`run` adds an OpenAI-compatible model to `inference.models` under the name `--route-model`, with the API base URL `--base-url`, the provider's model identifier `--model-id`, the request limits `--max-input-tokens` and `--max-output-tokens`, and token prices `--input-price` and `--output-price` in USD per million tokens, and makes it the worker's model.
+LiteLLM does not enforce the declared request limits, so they must not be lower than the limits the model itself enforces.
+It then signs in as the first synthetic researcher, starts the server of project demo and sends the task.
+It approves each action set that the worker proposes until the turn ends or `--task-timeout` passes, reads the digest of the task's output file in the worker, restarts the server and compares the replayed events with the original, and verifies the audit export with the gateway's verifier.
+Deleting the server settles the session's reservation.
+It checks the output file even when the turn failed.
+The task step fails when the last terminal command fails, except for a task that allows a final failing command, such as a check of its own work, and whose output file has exactly the expected content.
+The run fails unless the session reports model calls and tokens, and the settled spending is at least that usage at the given prices.
+
+`--run-budget`, 5 by default, is the reservation of each session.
+The session's key budget is that reservation minus the cost of one request of the declared largest input and output, so the recorded spending stays within the reservation while no request exceeds the declared limits.
+LiteLLM records cost from the given prices and from the usage that the provider reports, so prices below the provider's, larger requests or under-reported usage can make the provider's charges exceed the limit; a spending limit on the provider's key bounds those charges.
+`--project-budget` is project demo's inference allocation, which bounds the settled spending and held reservations of all runs on one cluster; a new cluster starts again from the full allocation.
+
+The model's API key comes from the macOS login Keychain item named by `--keychain-service` and `--keychain-account`, from the environment variable named by `--api-key-env`, or from an existing Secret of `heartwood-platform` named by `--api-key-secret NAME/KEY`.
+The Keychain keeps the key out of the shell's environment and history, so it is the recommended source.
+A key from the Keychain or the environment reaches only the standard input of the server-side `kubectl apply` that writes it to the Secret `managed-route-provider`, which LiteLLM reads.
+The run deletes that Secret at its end unless `--keep-provider-secret` is given; LiteLLM keeps the key until it restarts, and the next run writes the Secret again.
+
+`managed-route-qualification.json` in `--output` records the commit and the deployed image references, the route, the model's context window, the reservation, the settled spending with its part estimated at the worst case, the reported usage at the given prices, the session's model usage, the counts of events, approvals, tool executions and audit records, the exit code and duration of each terminal command in order, the digests of the output file, the replayed events and the audit export, and the result of each step.
+It holds no prompt, model output or credential.
+Amounts are rounded to 1e-9 USD, and the spending checks treat amounts within that tolerance as equal, because the proxy records spending as binary floating point.
+An exit code of -1 means the OpenHands terminal tool returned before it saw the command end: after 30 seconds without new terminal output, when the command's explicit timeout passed, or when it could not read the exit status.
+The command may still run in the worker's terminal session, and the agent continues with its next step.
+`--task synthetic-route` runs the procedure against the synthetic model of `values-kind.yaml`, whose fixed command writes the file that this task expects.
+
+```bash
+export KUBECONFIG="${TMPDIR:-/tmp}/heartwood-route-kubeconfig"
+python3 reference-platform/tools/qualify_managed_route.py platform --cluster heartwood-route \
+  --work "$(mktemp -d)/build"
+python3 reference-platform/tools/qualify_managed_route.py run --cluster heartwood-route \
+  --base-url https://synthetic-model.heartwood-platform.svc.cluster.local:8443/v1 \
+  --model-id synthetic-coder --input-price 0.50 --output-price 1.50 \
+  --max-input-tokens 32768 --max-output-tokens 1024 --project-budget 20 \
+  --task synthetic-route --api-key-secret synthetic-model/api-key --output "$(mktemp -d)/route"
+```
+
+A run with a capable model reads its key from the Keychain:
+
+```bash
+python3 reference-platform/tools/qualify_managed_route.py run --cluster heartwood-route \
+  --base-url https://provider.example/v1 --model-id MODEL \
+  --input-price 3 --output-price 15 --max-input-tokens 200000 --max-output-tokens 16384 \
+  --project-budget 50 --keychain-service SERVICE --keychain-account ACCOUNT \
+  --output "$(mktemp -d)/route"
+```
+
+The model, its prices and the limits stay installed after the run, so the cluster serves this qualification only.
+An earlier route model keeps its reference to the deleted Secret, so use one `--route-model` per cluster; a run with another route model needs a new cluster.
+Delete the cluster with `bash reference-platform/cluster/delete-cluster.sh heartwood-route`.

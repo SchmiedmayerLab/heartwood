@@ -23,6 +23,14 @@ name of an MCP tool that the gateway offers as ``<server>__<name>_<digest>``, wi
 the hyphens of the server identifier written as underscores. When the
 array is used up, or names a tool that the request does not offer, the model answers
 with the fixed text.
+
+When the last message is a user message that contains
+``synthetic:settlement:hold:<marker>``, a streamed answer sends its first chunk and waits
+up to 300 seconds until a request with ``synthetic:settlement:release:<marker>`` arrives,
+and a released marker holds no later answer;
+``synthetic:settlement:drop-usage:<marker>`` ends a streamed answer without its usage,
+``synthetic:settlement:trickle:<marker>`` sends an empty chunk each second for five minutes,
+and ``synthetic:settlement:limit:<marker>`` logs the output limit that the request carries.
 """
 
 from __future__ import annotations
@@ -200,6 +208,7 @@ def create_app(settings: Settings) -> Starlette:
     """Build the application of the synthetic model."""
     key = settings.api_key_file.read_text(encoding="utf-8").strip()
     held_streams: dict[str, asyncio.Event] = {}
+    released: set[str] = set()
 
     def authorized(request: Request) -> bool:
         scheme, _, given = request.headers.get("Authorization", "").partition(" ")
@@ -244,13 +253,11 @@ def create_app(settings: Settings) -> Starlette:
         if isinstance(messages, list) and messages:
             last_message = messages[-1]
             if isinstance(last_message, dict) and last_message.get("role") == "user":
-                settlement_probe = _SETTLEMENT_PROBE.fullmatch(_text(last_message.get("content")))
-        if (
-            settlement_probe is not None
-            and settlement_probe[1] == "release"
-            and (gate := held_streams.get(settlement_probe[2])) is not None
-        ):
-            gate.set()
+                settlement_probe = _SETTLEMENT_PROBE.search(_text(last_message.get("content")))
+        if settlement_probe is not None and settlement_probe[1] == "release":
+            released.add(settlement_probe[2])
+            if (gate := held_streams.get(settlement_probe[2])) is not None:
+                gate.set()
         if settlement_probe is not None and settlement_probe[1] == "limit":
             # Shows the output limit that reached the model, such as one the proxy set.
             _LOGGER.warning(
@@ -289,7 +296,11 @@ def create_app(settings: Settings) -> Starlette:
                 "object": "chat.completion.chunk",
                 "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
             }
-            if settlement_probe is not None and settlement_probe[1] == "hold":
+            if (
+                settlement_probe is not None
+                and settlement_probe[1] == "hold"
+                and settlement_probe[2] not in released
+            ):
                 marker = settlement_probe[2]
                 gate = asyncio.Event()
                 if marker in held_streams:
@@ -298,7 +309,7 @@ def create_app(settings: Settings) -> Starlette:
                 try:
                     _LOGGER.warning("Synthetic settlement probe is holding %s", marker)
                     yield f"data: {json.dumps(first)}\n\n"
-                    await asyncio.wait_for(gate.wait(), timeout=60)
+                    await asyncio.wait_for(gate.wait(), timeout=300)
                 finally:
                     held_streams.pop(marker, None)
             else:
