@@ -1,0 +1,3555 @@
+
+
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Auditable agentic coding for biomedical research environments">
+      
+      
+      
+        <link rel="canonical" href="https://schmiedmayerlab.github.io/heartwood/0.6.0/architecture/reference-platform/">
+      
+      
+      
+      
+        <link rel="prev" href="../testing/">
+      
+      
+        <link rel="next" href="../../reference/gateway-api/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/brand/heartwood-favicon.svg">
+      <meta name="generator" content="zensical-0.1.3">
+    
+    
+      
+        <title>Reference Platform - Heartwood</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../../assets/stylesheets/modern/main.e2cf241e.min.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,500,500i,700,700i%7CJetBrains+Mono:400,400i,700,700i&amp;display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("../..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="#__skip" class="md-skip">
+        Skip to content
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Heartwood" class="md-header__button md-logo" aria-label="Heartwood" data-md-component="logo">
+      
+  <img src="../../assets/brand/heartwood-mark.svg" alt="Heartwood">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+      <span class="md-visually-hidden">Navigation</span>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Heartwood
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Reference Platform
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Use light appearance"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Use light appearance" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun-moon" viewBox="0 0 24 24"><path d="M12 2v2M14.837 16.385a6 6 0 1 1-7.223-7.222c.624-.147.97.66.715 1.248a4 4 0 0 0 5.26 5.259c.589-.255 1.396.09 1.248.715M16 12a4 4 0 0 0-4-4M19 5l-1.256 1.256M20 12h2"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Use dark appearance"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Use dark appearance" for="__palette_2" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Follow system appearance"  type="radio" name="__palette" id="__palette_2">
+    
+      <label class="md-header__button md-icon" title="Follow system appearance" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="md-visually-hidden">Search</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/SchmiedmayerLab/heartwood" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M216.5 362.5c-66-8-112.5-55.5-112.5-117 0-25 9-52 24-70-6.5-16.5-5.5-51.5 2-66 20-2.5 47 8 63 22.5 19-6 39-9 63.5-9s44.5 3 62.5 8.5c15.5-14 43-24.5 63-22 7 13.5 8 48.5 1.5 65.5 16 19 24.5 44.5 24.5 70.5 0 61.5-46.5 108-113.5 116.5 17 11 28.5 35 28.5 62.5v52c0 15 12.5 23.5 27.5 17.5C441 459.5 512 369 512 257 512 115.5 397 0 255.5 0S0 115.5 0 257c0 111 70.5 203 165.5 237.5 13.5 5 26.5-4 26.5-17.5v-40c-7 3-16 5-24 5-33 0-52.5-18-66.5-51.5-5.5-13.5-11.5-21.5-23-23-6-.5-8-3-8-6 0-6 10-10.5 20-10.5 14.5 0 27 9 40 27.5 10 14.5 20.5 21 33 21s20.5-4.5 32-16c8.5-8.5 15-16 21-21"/></svg>
+  </div>
+  <div class="md-source__repository">
+    SchmiedmayerLab/heartwood
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+    
+      
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../start/" class="md-tabs__link">
+          
+  
+  Get Started
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../use/" class="md-tabs__link">
+          
+  
+  Work With Heartwood
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../models/" class="md-tabs__link">
+          
+  
+  Models
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../platforms/" class="md-tabs__link">
+          
+  
+  Platforms
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../operate/" class="md-tabs__link">
+          
+  
+  Operate Heartwood
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../" class="md-tabs__link">
+          
+  
+  Architecture
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../reference/gateway-api/" class="md-tabs__link">
+          
+  
+  Reference
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../contribute/" class="md-tabs__link">
+          
+  
+  Contribute
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Heartwood" class="md-nav__button md-logo" aria-label="Heartwood" data-md-component="logo">
+      
+  <img src="../../assets/brand/heartwood-mark.svg" alt="Heartwood">
+
+    </a>
+    Heartwood
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/SchmiedmayerLab/heartwood" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M216.5 362.5c-66-8-112.5-55.5-112.5-117 0-25 9-52 24-70-6.5-16.5-5.5-51.5 2-66 20-2.5 47 8 63 22.5 19-6 39-9 63.5-9s44.5 3 62.5 8.5c15.5-14 43-24.5 63-22 7 13.5 8 48.5 1.5 65.5 16 19 24.5 44.5 24.5 70.5 0 61.5-46.5 108-113.5 116.5 17 11 28.5 35 28.5 62.5v52c0 15 12.5 23.5 27.5 17.5C441 459.5 512 369 512 257 512 115.5 397 0 255.5 0S0 115.5 0 257c0 111 70.5 203 165.5 237.5 13.5 5 26.5-4 26.5-17.5v-40c-7 3-16 5-24 5-33 0-52.5-18-66.5-51.5-5.5-13.5-11.5-21.5-23-23-6-.5-8-3-8-6 0-6 10-10.5 20-10.5 14.5 0 27 9 40 27.5 10 14.5 20.5 21 33 21s20.5-4.5 32-16c8.5-8.5 15-16 21-21"/></svg>
+  </div>
+  <div class="md-source__repository">
+    SchmiedmayerLab/heartwood
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Home
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../start/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Get Started
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2" id="__nav_2_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Get Started
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../start/install/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Install Heartwood
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../start/project/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Projects and Private State
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../use/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Work With Heartwood
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_3" id="__nav_3_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Work With Heartwood
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/research-workflows/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Research Workflows
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/terminal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Terminal
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/browser/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Browser
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/notebooks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Notebooks
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/actions-audit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Actions and Audit History
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/skills/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Research Skills
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/specialists/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Research Specialists
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../models/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Models
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_4" id="__nav_4_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_4">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Models
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../models/connections/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Hosted and Managed Models
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../models/choose-managed/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Choose a Heartwood-Managed Model
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../models/run-with-heartwood/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Run a Model With Heartwood
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../models/offline/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Move a Model Offline
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../platforms/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Platforms
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_5" id="__nav_5_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_5">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Platforms
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../platforms/containers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Containers
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../platforms/native-linux/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Native Linux
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../platforms/terra/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Terra
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../platforms/carina/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Stanford Carina
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../operate/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Operate Heartwood
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_6" id="__nav_6_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_6">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Operate Heartwood
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../operate/platform-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Platform Contract
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../operate/platform-requirements/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Platform API and Access Requirements
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../operate/audit-checkpoints/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Audit Checkpoints and Retention
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../operate/parallel-reviews/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Qualify Parallel Reviews
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../operate/support/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Support and Compatibility
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../operate/security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Security and Controlled Data
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../operate/platform-integration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Add a Platform
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" checked>
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Architecture
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_7" id="__nav_7_label" tabindex="">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="true">
+            <label class="md-nav__title" for="__nav_7">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Architecture
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  System Architecture
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../skills/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Skill Trust and Distribution
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../sessions-audit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Sessions and Audit
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../experiments/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Experiment Records
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Testing and Evidence
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Reference Platform
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="././" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Reference Platform
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#components-and-ownership" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Components and Ownership
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#trust-boundaries" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Trust Boundaries
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#namespaces-and-network-policies" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Namespaces and Network Policies
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#kubernetes-permissions" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Kubernetes Permissions
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#credential-handling" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Credential Handling
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#main-flows" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Main Flows
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Main Flows">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sign-in-and-launch" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Sign-In and Launch
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#token-exchange" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Token Exchange
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#worker-launch-and-admission" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Worker Launch and Admission
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#project-data" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Project Data
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#jobs" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Jobs
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#inference" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Inference
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#estimates-and-budgets" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Estimates and Budgets
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#design-decisions" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Design Decisions
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#related-pages" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Related Pages
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Reference
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_8">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Reference
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/gateway-api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Gateway API
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Command Reference
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Configuration and State
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/capabilities/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Platform Capabilities
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/gpu-compatibility/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  GPU Compatibility
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Diagnostics and Troubleshooting
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/glossary/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Glossary
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../contribute/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Contribute
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_9" id="__nav_9_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_9">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Contribute
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../contribute/development/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Development Guide
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../contribute/skills/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Contribute Research Skills
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../contribute/documentation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Documentation Guide
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../contribute/visual-identity/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Visual Identity
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../contribute/releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Release Guide
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#components-and-ownership" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Components and Ownership
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#trust-boundaries" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Trust Boundaries
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#namespaces-and-network-policies" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Namespaces and Network Policies
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#kubernetes-permissions" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Kubernetes Permissions
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#credential-handling" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Credential Handling
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#main-flows" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Main Flows
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Main Flows">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sign-in-and-launch" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Sign-In and Launch
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#token-exchange" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Token Exchange
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#worker-launch-and-admission" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Worker Launch and Admission
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#project-data" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Project Data
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#jobs" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Jobs
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#inference" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Inference
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#estimates-and-budgets" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Estimates and Budgets
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#design-decisions" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Design Decisions
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#related-pages" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Related Pages
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+  
+
+
+  <nav class="md-path" aria-label="Navigation" >
+    <ol class="md-path__list">
+      
+        
+  
+  
+    <li class="md-path__item">
+      <a href="../.." class="md-path__link">
+        
+  
+  <span class="md-ellipsis">
+    Home
+  </span>
+
+      </a>
+    </li>
+  
+
+      
+      
+        
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-path__item">
+        <a href="../" class="md-path__link">
+          
+  
+  <span class="md-ellipsis">
+    Architecture
+  </span>
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ol>
+  </nav>
+
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+  
+
+
+<!--
+This source file is part of the Heartwood open-source project
+SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+SPDX-License-Identifier: MIT
+-->
+
+<h1 id="reference-platform">Reference Platform<a class="headerlink" href="#reference-platform" title="Permanent link">&para;</a></h1>
+<p>The Kubernetes reference platform implements the platform side of the <a href="../../operate/platform-contract/">Platform Contract</a> for synthetic and open data.
+One Helm chart installs it, with values for a local kind cluster and for the GKE cluster that <code>reference-platform/infrastructure/gke</code> defines; only cluster-specific values differ.
+It starts one Heartwood gateway for each researcher and project, runs each worker through the OpenShell Kubernetes driver, serves project data, runs batch jobs, routes inference, and keeps estimates, allocations and spending.
+Platform identity, project access, billing attribution and spending enforcement stay in the platform; Heartwood reads them and links them to its own approval records.
+Independent platforms implement the same contract without this code.</p>
+<p>This page records the architecture and the reasons for its main choices.
+<code>reference-platform/README.md</code> describes the chart values, services, policies and procedures in detail, and <a href="../../operate/platform-requirements/#kubernetes-worker-path">Platform API and Access Requirements</a> lists what any cluster must provide for the Kubernetes worker path.</p>
+<pre class="mermaid"><code>flowchart TB
+    User["Browser or command line"]
+    subgraph Platform["heartwood-platform"]
+        direction LR
+        KC["Keycloak"]
+        Hub["JupyterHub and proxy"]
+        Ctl["Control service"]
+        Data["Data service"]
+        Jobs["Job service"]
+        LLM["LiteLLM"]
+        Model["Model runtime"]
+        S3["versitygw"]
+    end
+    subgraph Sessions["heartwood-sessions"]
+        GW["Heartwood gateway per researcher and project"]
+    end
+    subgraph Session["hw-s-&amp;lt;session&amp;gt;"]
+        direction LR
+        OSG["OpenShell gateway"]
+        Sup["OpenShell supervisor pods"]
+        Work["Workload pods"]
+        Vol["Inputs, Skills and project data volumes"]
+        Copy["Project data copy pods"]
+    end
+    Mount["Mountpoint dataset volumes"]
+    subgraph Exec["hw-jobs-&amp;lt;project&amp;gt;"]
+        Funnel["Funnel server, workers and executors"]
+    end
+    User --&gt; Hub --&gt; GW
+    User --&gt; KC
+    Hub --&gt; Ctl
+    GW --&gt; Ctl
+    GW --&gt; Data
+    GW --&gt; Jobs
+    GW --&gt; OSG --&gt; Sup --&gt; Work --&gt; Vol
+    Sup --&gt; LLM --&gt; Model
+    Jobs --&gt; Funnel --&gt; S3
+    Copy --&gt; S3
+    Mount --&gt; S3
+    Copy --&gt; Vol
+    Mount --&gt; Vol
+    classDef heartwood fill:#0b694d26,stroke:#2b8268
+    classDef platform fill:#3f5b7426,stroke:#6f8fae
+    class GW,Work,Vol heartwood
+    class KC,Hub,Ctl,Data,Jobs,LLM,Model,S3,OSG,Sup,Funnel,Copy,Mount platform</code></pre>
+<p>Green marks what Heartwood supplies, the gateway, the worker and its read-only projections, and blue marks platform and upstream components, as in <a href="../system/">System Architecture</a>.</p>
+<h2 id="components-and-ownership">Components and Ownership<a class="headerlink" href="#components-and-ownership" title="Permanent link">&para;</a></h2>
+<p>Heartwood application packages own the gateway and the worker.
+Code under <code>reference-platform/</code> owns the platform services, the chart, the Hub configuration and the cluster scripts.
+Upstream components are deployed unchanged or with recorded patches, and the operator owns the cluster, its network plugin and its nodes.</p>
+<table>
+<thead>
+<tr>
+<th>Component</th>
+<th>Owner</th>
+<th>Namespace</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Heartwood gateway, <code>hosted-gateway-image</code> stage of <code>images/Dockerfile</code></td>
+<td>Heartwood</td>
+<td><code>heartwood-sessions</code></td>
+<td>Verifies the researcher, owns the session, launches, admits and revokes workers, and authorizes outside operations</td>
+</tr>
+<tr>
+<td>Heartwood worker image</td>
+<td>Heartwood</td>
+<td>Session namespace</td>
+<td>OpenHands agent server in the workload pod</td>
+</tr>
+<tr>
+<td>Kubernetes worker adapter, <code>worker_kubernetes.py</code></td>
+<td>Heartwood</td>
+<td>In the gateway</td>
+<td>Stages inputs, reads pods for admission and checks absence after revocation, through <code>kubectl</code></td>
+</tr>
+<tr>
+<td>Control service</td>
+<td>Reference platform</td>
+<td><code>heartwood-platform</code></td>
+<td>Project registry, launch and session provisioning, price sheet, estimates, allocations and reservations, in one process with one SQLite database</td>
+</tr>
+<tr>
+<td>Data service</td>
+<td>Reference platform</td>
+<td><code>heartwood-platform</code></td>
+<td>Catalog over MCP, DRS 1.5 read endpoints and presigned object access</td>
+</tr>
+<tr>
+<td>Job service</td>
+<td>Reference platform</td>
+<td><code>heartwood-platform</code></td>
+<td>MCP tools for batch tasks, in front of each project's TES executor</td>
+</tr>
+<tr>
+<td>Keycloak</td>
+<td>Upstream</td>
+<td><code>heartwood-platform</code></td>
+<td>Identity provider and standard token exchange</td>
+</tr>
+<tr>
+<td>PostgreSQL</td>
+<td>Upstream</td>
+<td><code>heartwood-platform</code></td>
+<td>Database of Keycloak and LiteLLM</td>
+</tr>
+<tr>
+<td>JupyterHub, its proxy and idle culler</td>
+<td>Upstream, with Hub configuration from the reference platform</td>
+<td><code>heartwood-platform</code>, spawning into <code>heartwood-sessions</code></td>
+<td>Sign-in, one named server per researcher and project, routing and culling</td>
+</tr>
+<tr>
+<td>LiteLLM</td>
+<td>Upstream</td>
+<td><code>heartwood-platform</code></td>
+<td>Model route with one virtual key per session</td>
+</tr>
+<tr>
+<td>Synthetic model</td>
+<td>Reference platform</td>
+<td><code>heartwood-platform</code></td>
+<td>Deterministic test model behind LiteLLM</td>
+</tr>
+<tr>
+<td><code>llama-server</code> or a hosted model</td>
+<td>Upstream, operator choice</td>
+<td><code>heartwood-platform</code> or outside the cluster</td>
+<td>Models behind LiteLLM</td>
+</tr>
+<tr>
+<td>versitygw</td>
+<td>Upstream</td>
+<td><code>heartwood-platform</code></td>
+<td>S3-compatible store with one bucket per project</td>
+</tr>
+<tr>
+<td>Funnel</td>
+<td>Upstream with recorded patches</td>
+<td><code>hw-jobs-&lt;project&gt;</code></td>
+<td>TES executor, one server per project</td>
+</tr>
+<tr>
+<td>OpenShell gateway with the Kubernetes driver</td>
+<td>Upstream with recorded patches</td>
+<td>Session namespace</td>
+<td>Sandbox lifecycle for one researcher and project</td>
+</tr>
+<tr>
+<td>Agent Sandbox controller</td>
+<td>Upstream</td>
+<td><code>agent-sandbox-system</code></td>
+<td>Creates workload pods from Sandbox resources</td>
+</tr>
+<tr>
+<td>Mountpoint S3 CSI driver</td>
+<td>Upstream, installed by the operator</td>
+<td><code>mount-s3</code></td>
+<td>Read-only volumes of granted dataset versions</td>
+</tr>
+<tr>
+<td>Network plugin, nodes, storage classes</td>
+<td>Operator</td>
+<td>Cluster</td>
+<td>NetworkPolicy enforcement, process limits, cgroup v2 and storage; Calico on kind, Dataplane V2 on GKE</td>
+</tr>
+</tbody>
+</table>
+<p>The registry, launch and budgets share one control service, so the billing binding, the allocations and the reservations live in one database, and one service holds the Keycloak client administration and the LiteLLM master key.
+The platform services are Python in their own uv project, <code>reference-platform/services</code>, which no application package can depend on.
+The cloud boundary check, <code>reference-platform/tools/check_cloud_boundary.py</code>, keeps cloud SDKs and cloud identifiers out of the application packages, and the GKE cluster is defined only in <code>reference-platform/infrastructure/gke</code>.</p>
+<h2 id="trust-boundaries">Trust Boundaries<a class="headerlink" href="#trust-boundaries" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Zone</th>
+<th>Components</th>
+<th>Trusted for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Researcher device</td>
+<td>Browser or command line client</td>
+<td>One researcher</td>
+</tr>
+<tr>
+<td>Platform control</td>
+<td>Keycloak, the Hub and proxy, the control, data and job services, LiteLLM, Funnel servers, versitygw</td>
+<td>The whole platform, operated by the platform operator</td>
+</tr>
+<tr>
+<td>Session</td>
+<td>One Heartwood gateway and its OpenShell gateway and supervisors</td>
+<td>One researcher and one project</td>
+</tr>
+<tr>
+<td>Worker</td>
+<td>Workload pod with the agent server, its tools and its model client</td>
+<td>Nothing</td>
+</tr>
+</tbody>
+</table>
+<p>The workload pod is untrusted, as in the Docker reference adapter.
+It holds no Kubernetes token, no store credential and no model key; the model key reaches the model route only through the OpenShell supervisor, which resolves a placeholder.
+The Heartwood gateway and the OpenShell gateway of a session act for one researcher and project, and no gateway reaches another except through the proxy, where each gateway verifies its own researcher.
+The Hub is a trusted platform component: it can start any session's gateway with that session's ServiceAccount and Secret, but it has no access to Secrets.
+Platform services take no claim of Heartwood as authority: they verify each token and check the registry on every call, and a launch context that Heartwood presents never sets the billing binding.</p>
+<h2 id="namespaces-and-network-policies">Namespaces and Network Policies<a class="headerlink" href="#namespaces-and-network-policies" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Namespace</th>
+<th>Created by</th>
+<th>Contents</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>heartwood-platform</code></td>
+<td>Chart</td>
+<td>Keycloak, PostgreSQL, the platform services, the Hub and proxy, LiteLLM, the model runtime and versitygw</td>
+</tr>
+<tr>
+<td><code>heartwood-sessions</code></td>
+<td>Chart</td>
+<td>One gateway pod and one volume claim per researcher and project</td>
+</tr>
+<tr>
+<td><code>hw-s-&lt;session&gt;</code></td>
+<td>Control service, at the first launch</td>
+<td>The session's OpenShell gateway, its sandboxes, staging and copy pods, and the attempt and project data claims</td>
+</tr>
+<tr>
+<td><code>hw-jobs-&lt;project&gt;</code></td>
+<td>Chart, with the Funnel executor</td>
+<td>One project's Funnel server, worker Jobs and executor Jobs</td>
+</tr>
+<tr>
+<td><code>agent-sandbox-system</code></td>
+<td>Cluster setup; <code>reference-platform/cluster/create-cluster.sh</code> on kind</td>
+<td>Agent Sandbox controller</td>
+</tr>
+<tr>
+<td><code>mount-s3</code></td>
+<td>Operator, with the Mountpoint S3 CSI driver</td>
+<td>Mountpoint pods of dataset volumes</td>
+</tr>
+</tbody>
+</table>
+<p>Every namespace that the chart or the control service creates denies ingress by default, and each component admits only its named callers; <code>agent-sandbox-system</code> and <code>mount-s3</code> carry no such policy from the platform.
+Session and jobs namespaces also deny egress by default and enforce the restricted Pod Security level.
+The driver's own policy allows supervisor pods all egress (<a href="../../operate/platform-requirements/#kubernetes-worker-path">Kubernetes Worker Path</a>), and a NetworkPolicy can only add allowances, so the ingress denial of the platform's namespaces is what keeps supervisors away from platform services other than those that admit them, such as LiteLLM.
+Supervisors can still reach the API server, namespaces without ingress denial, and outside addresses.
+In a session namespace, the OpenShell gateway accepts its supervisors, the session's own Heartwood gateway and the control service, and reaches only DNS and the API server.
+Staging pods have no network, and copy pods reach only DNS and versitygw.
+Funnel workers reach their server, the object store, DNS and the API server, and executor pods of a batch task reach nothing.
+<code>reference-platform/README.md</code> lists each policy.</p>
+<h2 id="kubernetes-permissions">Kubernetes Permissions<a class="headerlink" href="#kubernetes-permissions" title="Permanent link">&para;</a></h2>
+<p>Kubernetes RBAC cannot name namespaces that are created at run time, so the platform combines three mechanisms:</p>
+<ul>
+<li>The chart ships fixed ClusterRoles for every role in a session namespace.</li>
+<li>RoleBindings are the only RBAC objects created per session; no principal creates Roles or holds <code>escalate</code>.</li>
+<li>ValidatingAdmissionPolicies with failure policy <code>Fail</code> confine what each principal may create, bind or exec into.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Principal</th>
+<th>Rights</th>
+<th>Confinement</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Control service</td>
+<td>Creates and deletes session namespaces; binds five fixed ClusterRoles there, <code>heartwood-session-control</code>, <code>heartwood-openshell-sandbox</code>, <code>heartwood-openshell-peer</code>, <code>heartwood-openshell-certgen</code> and <code>heartwood-session-gateway</code>; sets the subjects of the ClusterRoleBinding <code>heartwood-openshell-node-reader</code>; creates the gateway ServiceAccounts and Secrets and the read-only dataset volumes of granted versions</td>
+<td><code>heartwood-control-scope</code> limits the names, labels, role and subject pairs and the volume shape. The control service remains the most privileged platform principal and reads every session's pods</td>
+</tr>
+<tr>
+<td>Heartwood gateway <code>hw-gw-&lt;session&gt;</code></td>
+<td><code>heartwood-session-gateway</code> in its own session namespace: pods and claims, exec, and reads of NetworkPolicies, Sandbox resources and the namespace</td>
+<td><code>heartwood-staging-shape</code> and <code>heartwood-staging-names</code> allow only staging pods, attempt claims and exec into staging pods</td>
+</tr>
+<tr>
+<td>OpenShell gateway <code>openshell</code></td>
+<td>The upstream sandbox and peer rules in its own namespace, and the cluster-wide node reads and token reviews of the driver</td>
+<td>Namespace boundary</td>
+</tr>
+<tr>
+<td>OpenShell certificate Job <code>openshell-certgen</code></td>
+<td>Secrets <code>get</code> and <code>create</code> in its own namespace, for the session's PKI</td>
+<td>Namespace boundary</td>
+</tr>
+<tr>
+<td>Hub</td>
+<td>Role <code>heartwood-hub-spawner</code> in <code>heartwood-sessions</code>, without Secrets or Services</td>
+<td><code>heartwood-hub-pods</code> fixes the shape of every gateway pod and claim it creates</td>
+</tr>
+<tr>
+<td>Funnel server and workers</td>
+<td>Roles in their project's jobs namespace</td>
+<td><code>heartwood-funnel-worker-jobs</code> binds each worker's Jobs to its own task, claim and executor shape</td>
+</tr>
+</tbody>
+</table>
+<p>No principal holds <code>pods/ephemeralcontainers</code>, <code>pods/attach</code> or <code>pods/portforward</code> in a session namespace, for the reasons in <a href="../../operate/platform-requirements/#kubernetes-worker-path">Kubernetes Worker Path</a>.
+Researchers receive no Kubernetes API access.</p>
+<h2 id="credential-handling">Credential Handling<a class="headerlink" href="#credential-handling" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Kubernetes principals authenticate with projected ServiceAccount tokens that the kubelet rotates; platform services verify each other's tokens with a TokenReview and a per-service audience, so internal calls need no client secrets.</li>
+<li>Researcher tokens and exchanged service tokens live in the Heartwood gateway's memory only and never enter project files, agent tools, model context, events or exports.
+  After a restart or cull the researcher signs in again.</li>
+<li>Platform services never forward a researcher's token; they call each other with their own tokens and pass the researcher and project as data.</li>
+<li>Each project has one confidential Keycloak client, <code>hw-proj-&lt;project&gt;</code>, whose secret the control service writes into the Secret of each member's session; only the gateway pod's init container mounts that Secret.</li>
+<li>The control service holds the Keycloak role <code>manage-clients</code> and the LiteLLM master key, and no component keeps a standing Keycloak administrator.</li>
+<li>Each session has its own LiteLLM worker key, held in the OpenShell provider store of its session and encrypted with a per-session key-encryption key; the control service keeps only its hash.</li>
+<li>The data service and the job service hold their own object store accounts; copy pods and Funnel workers receive only presigned URLs for single objects, executor pods receive no URL and no network, and the Mountpoint driver holds the dataset reader account outside the worker pod.</li>
+<li>Helm generates the chart's credentials and the platform CA at the first installation and keeps them on upgrades; the platform CA signs the serving certificates of the platform's HTTPS services.</li>
+<li>The control service creates each session's key-encryption key and model keys, and an issuing CA, created again at each start of the control service, from which it signs each gateway's certificate.</li>
+<li>Keycloak generates the project client secrets, and the OpenShell certificate Job creates each session's OpenShell PKI.</li>
+</ul>
+<h2 id="main-flows">Main Flows<a class="headerlink" href="#main-flows" title="Permanent link">&para;</a></h2>
+<h3 id="sign-in-and-launch">Sign-In and Launch<a class="headerlink" href="#sign-in-and-launch" title="Permanent link">&para;</a></h3>
+<ol>
+<li>The researcher signs in to the Hub through Keycloak; the Hub's user name is a keyed researcher identifier, so the subject appears in no URL or access log.</li>
+<li>The spawn form offers one named server per project of the researcher, from the control service's project list.</li>
+<li>Before each start the Hub asks the control service to prepare the session and refuses the start on any error.</li>
+<li>The control service checks membership, reserves the session's inference budget, brings <code>hw-s-&lt;session&gt;</code> with its quota, policies, RoleBindings and OpenShell objects to the same state, creates the gateway ServiceAccount, creates the session's model key and provider, registers the gateway's callback with the project client, prepares the project data, and writes the gateway's deployment manifest, launch context and credentials into the Secret <code>hw-gw-&lt;session&gt;</code>.</li>
+<li>The Hub starts the gateway pod with that ServiceAccount; an init container copies the Secret into an owner-only memory volume and records the effective worker policy digest from the session's OpenShell gateway.</li>
+<li>The researcher opens the server on its own HTTPS host, one per researcher and project, and the gateway signs the researcher in with the authorization code flow as <code>hw-proj-&lt;project&gt;</code> and accepts only the subject that its manifest binds.</li>
+</ol>
+<p>Idle culling stops the gateway pod and keeps the volume claim, the session namespace and the OpenShell gateway, so the next start continues the same session.
+Deleting the named server deletes the session, settles its inference reservation and removes its namespace.</p>
+<h3 id="token-exchange">Token Exchange<a class="headerlink" href="#token-exchange" title="Permanent link">&para;</a></h3>
+<p>For platform calls the gateway requests a standard token exchange (RFC 8693) with the scope <code>svc-&lt;service&gt;</code> and the audience <code>heartwood-&lt;service&gt;</code>, for the control, data and job services, and keeps each exchanged token in memory per scope and audience until shortly before it expires.
+The exchanged token keeps the researcher's subject, carries the project client as authorized party <code>azp</code>, and has one audience.
+The service verifies signature, issuer, expiry and audience, takes the project from <code>azp</code>, and checks membership in the registry.
+Keycloak refuses the exchange to another project's client and refuses an audience without its scope.</p>
+<h3 id="worker-launch-and-admission">Worker Launch and Admission<a class="headerlink" href="#worker-launch-and-admission" title="Permanent link">&para;</a></h3>
+<p>The gateway launches each worker attempt through the session's OpenShell gateway, with its client certificate:</p>
+<ol>
+<li>It stages the attempt's inputs and Skills into two attempt claims through a staging pod without network: it streams a tar archive through <code>kubectl exec</code> into <code>tar</code> in the pod, compares the digest of the staged tree with the archive, then removes the pod.</li>
+<li>It creates the sandbox with read-only mounts of <code>/inputs</code>, <code>/skills</code> and the project data path, and a sandbox policy that keeps them read-only.</li>
+<li>It reads the workload pod, the supervisor pod, the NetworkPolicies and the namespace through the API and admits the worker only when they match the <a href="../system/#kubernetes-worker-admission">accepted values</a>.</li>
+<li>At revocation it deletes the sandbox through OpenShell and records it as revoked only after neither its pods nor its Sandbox resource exist.</li>
+</ol>
+<p>The attempt's infrastructure identity is a SHA-256 digest over the API server address, its CA, the namespace name and UID, and the workspace, so a recreated namespace or another cluster yields another identity.
+<a href="../system/#kubernetes-worker-staging">Kubernetes Worker Staging</a> and <a href="../testing/#kubernetes-driver-qualification">Kubernetes Driver Qualification</a> describe the adapter and its evidence.</p>
+<h3 id="project-data">Project Data<a class="headerlink" href="#project-data" title="Permanent link">&para;</a></h3>
+<p>The data service lists each project's datasets with DRS identifiers, sizes and SHA-256 checksums; the bytes live in the project's versitygw bucket.
+A project has one of two data paths for interactive sessions:</p>
+<ul>
+<li><strong>Copied data.</strong> At launch the control service asks the data service for presigned URLs, runs a copy Job in the session namespace that verifies each checksum, and labels the filled claim so the driver attaches it to the session's sandboxes; failed copies are retried with new URLs.</li>
+<li><strong>Mounted dataset version.</strong> An operator grants one verified version of one dataset to a project, named by the digest of its content manifest.
+  The control service creates a read-only Mountpoint volume of that version's prefix for the session's claim <code>hw-mounted-data</code>, the bucket policy seals the version against writes and deletes, and the worker holds no store credential and no route to the store.</li>
+</ul>
+<p>Either way the worker reads project data read-only at <code>/data</code>, the manifest declares the claim, and admission checks its mount and project.
+The researcher and the agent find datasets through the data service's read-only MCP catalog.
+Batch tasks receive their declared inputs staged by the executor.</p>
+<h3 id="jobs">Jobs<a class="headerlink" href="#jobs" title="Permanent link">&para;</a></h3>
+<ol>
+<li>The worker proposes a task; the gateway's <a href="../../operate/platform-contract/#outside-operation-admission">outside operation</a> path builds a proposal through <code>propose_task</code> with resources, run time, estimate, data scope and results location.</li>
+<li>After the researcher approves it, the gateway calls <code>create_task</code> with an exchanged <code>heartwood-jobs</code> token and the operation identifier.</li>
+<li>The job service checks membership and entitlements, records the submission, reserves the full compute price of the run time limit, and submits the task to the project's Funnel server with presigned input and output URLs.</li>
+<li>Status maps TES states to contract states, cancellation reports what it observed, and settlement charges the observed run time and releases the rest of the reservation.</li>
+</ol>
+<p>A repeated operation identifier with the same arguments returns the existing task, and the service cancels tasks that no operation recorded.
+The <a href="../../operate/platform-contract/#platform-job-operations">platform job operations</a> define the contract.</p>
+<h3 id="inference">Inference<a class="headerlink" href="#inference" title="Permanent link">&para;</a></h3>
+<p>The worker calls its model through the OpenShell supervisor, which replaces a placeholder with the session's LiteLLM key and sends the request to LiteLLM.
+The key lists the route's models and only the routes <code>/v1/chat/completions</code> and <code>/v1/models</code>, has a budget, and allows one request at a time.
+LiteLLM verifies in-cluster model runtimes against the platform CA and sends each runtime its API key, which the synthetic model and <code>llama-server</code> require.
+The gateway lists models with a separate discovery key that may only list them.</p>
+<h3 id="estimates-and-budgets">Estimates and Budgets<a class="headerlink" href="#estimates-and-budgets" title="Permanent link">&para;</a></h3>
+<p>The chart value <code>syntheticPrices</code> provides one price sheet, in the FOCUS SKU Price terms that the <a href="../../operate/platform-contract/#launch-context-budgets-and-estimates">platform contract</a> pins, to both the control service and LiteLLM's per-model costs.
+The control service's <code>estimate_workload</code> tool prices plans and their elements across exploration, batch and GPU jobs and inference, with coverage and validity, and reports unpriced work as unknown.
+Each project has an <code>inference</code> and a <code>compute</code> budget; reservations and spending live in the control service's database, and every reservation is one transaction that checks availability, so concurrent sessions and jobs cannot exceed an allocation.
+A session reserves the configured inference amount at its first launch, or what is available when less is left, its key's budget stays below the reservation by one request's largest cost, and deletion settles the spending that LiteLLM recorded.
+LiteLLM charges a request that ends without provider-reported usage that largest cost, less its partial charges, and refuses any later report for it.
+Every admitted request therefore reaches a recorded outcome, and admission counts unrecorded and open charges against the key's budget.
+The spending stays within the reservation while each request's reported usage stays within its model's declared token limits; LiteLLM enforces the output limit and refuses other request fields, and the provider's context window bounds the input.
+The budgets state the estimated part of the spent amount.
+Heartwood reads budgets with <code>get_budgets</code> and links them to its approval records, as <a href="../../operate/platform-contract/#planning-against-platform-budgets">Planning Against Platform Budgets</a> describes; it keeps no ledger and enforces no budget.</p>
+<h2 id="design-decisions">Design Decisions<a class="headerlink" href="#design-decisions" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Point</th>
+<th>Decision</th>
+<th>Reason</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Sandbox gateway</td>
+<td>One OpenShell gateway per researcher and project, in its own namespace</td>
+<td>Every client of one OpenShell gateway has the same identity there, so a shared gateway would let one researcher's gateway manage another's sandboxes</td>
+</tr>
+<tr>
+<td>Driver mode</td>
+<td>Shared workspace mode with the release and sandbox namespace equal</td>
+<td>Each session's objects, policies and quota stay in one namespace under the restricted Pod Security level</td>
+</tr>
+<tr>
+<td>Session namespaces</td>
+<td>Created by the control service at the first launch and deleted with the named server</td>
+<td>The spawn hook is where the researcher and the project are both known and authorized, and the Hub keeps namespace-scoped rights</td>
+</tr>
+<tr>
+<td>Hub placement</td>
+<td>Hub and proxy in <code>heartwood-platform</code>, spawning through a platform-owned Role without Secret access and an admission policy on its pods</td>
+<td>The Role of the upstream chart grants every Secret of the spawn namespace</td>
+</tr>
+<tr>
+<td>Project binding</td>
+<td>The project comes from <code>azp</code>; no project claim mapper</td>
+<td>The project client performs the exchange, so <code>azp</code> already names the project, and Keycloak refuses the exchange to another project's client</td>
+</tr>
+<tr>
+<td>Service audiences</td>
+<td>Realm-level optional scopes <code>svc-control</code>, <code>svc-data</code> and <code>svc-jobs</code>, attached to each project client</td>
+<td>Attaching an existing scope works with <code>manage-clients</code>, and each exchanged token carries one audience</td>
+</tr>
+<tr>
+<td>Internal authentication</td>
+<td>Projected ServiceAccount tokens with one audience per service, verified by TokenReview</td>
+<td>No client secret for internal calls</td>
+</tr>
+<tr>
+<td>Browser origins</td>
+<td>One HTTPS host per researcher and project, under a dedicated DNS zone</td>
+<td>Cookies and browser storage of one project's gateway are out of reach of another's</td>
+</tr>
+<tr>
+<td>Researcher names</td>
+<td>A keyed identifier of issuer and subject in Hub user names, paths and redirect URIs</td>
+<td>Subjects stay out of URLs and access logs</td>
+</tr>
+<tr>
+<td>Object store</td>
+<td>versitygw in the cluster on kind and on GKE</td>
+<td>One chart path and no cloud storage API or cloud identity in platform services</td>
+</tr>
+<tr>
+<td>Large datasets</td>
+<td>Read-only Mountpoint volumes of granted, sealed versions; copy at launch for small data</td>
+<td>Large data is not copied per session, the reader credential stays outside the worker pod, and a session reads one immutable version</td>
+</tr>
+<tr>
+<td>Job executor</td>
+<td>Funnel, one server per project in its own namespace, behind the job service's <code>TesExecutor</code> interface</td>
+<td>An existing GA4GH TES implementation, with per-project credentials, quota and policies; recorded patches add TLS, per-task worker credentials and the GPU count</td>
+</tr>
+<tr>
+<td>Inference budgets</td>
+<td>LiteLLM virtual keys with per-key budgets, model lists and route lists, one key per session</td>
+<td>These key features are in LiteLLM's open-source edition; LiteLLM never sees a researcher token, and the platform ledger stays in the control service</td>
+</tr>
+<tr>
+<td>Budget and estimation backends</td>
+<td>A synthetic price sheet from the chart value <code>syntheticPrices</code> and a ledger of allocations, reservations and spending in the control service's SQLite database</td>
+<td>The platform's prices and allocations are synthetic; one price sheet prices both estimates and LiteLLM's per-request costs, and each reservation checks availability in one transaction beside the registry that holds the billing binding, without an external pricing or billing service</td>
+</tr>
+<tr>
+<td>Databases</td>
+<td>SQLite on a volume for each platform service, one replica; PostgreSQL only for Keycloak and LiteLLM</td>
+<td>Reservations are single transactions without a further database service</td>
+</tr>
+<tr>
+<td>Certificates</td>
+<td>A platform CA that Helm generates, with a name-constrained issuing CA for gateway certificates</td>
+<td>TLS between the services, the proxy and the gateways without a certificate controller; PostgreSQL connections stay inside its network policy</td>
+</tr>
+<tr>
+<td>Network policy</td>
+<td>A network plugin that enforces NetworkPolicy; Calico on kind, Dataplane V2 on GKE</td>
+<td>Worker confinement depends on enforced policies</td>
+</tr>
+<tr>
+<td>Images</td>
+<td>Pinned by digest in the chart values; the values schema refuses a reference without one</td>
+<td>The cluster runs exactly the qualified images, as <a href="../../operate/platform-requirements/#published-images">Published Images</a> describes</td>
+</tr>
+</tbody>
+</table>
+<h2 id="related-pages">Related Pages<a class="headerlink" href="#related-pages" title="Permanent link">&para;</a></h2>
+<ul>
+<li><a href="../../operate/platform-contract/">Platform Contract</a> defines the interfaces that this platform implements.</li>
+<li><a href="../system/">System Architecture</a> describes the gateway, the worker and the Kubernetes worker admission.</li>
+<li><a href="../../operate/security/">Security and Controlled Data</a> describes the threat model, researcher identity and service tokens.</li>
+<li><a href="../testing/">Testing and Evidence</a> describes the Kubernetes driver qualification and the evidence levels.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../testing/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Testing and Evidence">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7M19 12H5"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Testing and Evidence
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../../reference/gateway-api/" class="md-footer__link md-footer__link--next" aria-label="Next: Gateway API">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Gateway API
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright Stanford University and the Heartwood project authors
+    </div>
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"../..","features":["content.code.copy","navigation.footer","navigation.indexes","navigation.path","navigation.sections","navigation.tabs","navigation.tabs.sticky","navigation.top","search.highlight","toc.follow"],"redirect":null,"search":"../../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"alias":true,"provider":"mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.9e76c64c.min.js"></script>
+      
+      
+    
+  </body>
+</html>

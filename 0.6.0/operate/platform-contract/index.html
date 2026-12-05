@@ -1,0 +1,5009 @@
+
+
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Auditable agentic coding for biomedical research environments">
+      
+      
+      
+        <link rel="canonical" href="https://schmiedmayerlab.github.io/heartwood/0.6.0/operate/platform-contract/">
+      
+      
+      
+      
+        <link rel="prev" href="../">
+      
+      
+        <link rel="next" href="../platform-requirements/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/brand/heartwood-favicon.svg">
+      <meta name="generator" content="zensical-0.1.3">
+    
+    
+      
+        <title>Platform Contract - Heartwood</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../../assets/stylesheets/modern/main.e2cf241e.min.css">
+      
+        
+          
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,500,500i,700,700i%7CJetBrains+Mono:400,400i,700,700i&amp;display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("../..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="#__skip" class="md-skip">
+        Skip to content
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Heartwood" class="md-header__button md-logo" aria-label="Heartwood" data-md-component="logo">
+      
+  <img src="../../assets/brand/heartwood-mark.svg" alt="Heartwood">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+      <span class="md-visually-hidden">Navigation</span>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Heartwood
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Platform Contract
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Use light appearance"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Use light appearance" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun-moon" viewBox="0 0 24 24"><path d="M12 2v2M14.837 16.385a6 6 0 1 1-7.223-7.222c.624-.147.97.66.715 1.248a4 4 0 0 0 5.26 5.259c.589-.255 1.396.09 1.248.715M16 12a4 4 0 0 0-4-4M19 5l-1.256 1.256M20 12h2"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Use dark appearance"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Use dark appearance" for="__palette_2" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Follow system appearance"  type="radio" name="__palette" id="__palette_2">
+    
+      <label class="md-header__button md-icon" title="Follow system appearance" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="md-visually-hidden">Search</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/SchmiedmayerLab/heartwood" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M216.5 362.5c-66-8-112.5-55.5-112.5-117 0-25 9-52 24-70-6.5-16.5-5.5-51.5 2-66 20-2.5 47 8 63 22.5 19-6 39-9 63.5-9s44.5 3 62.5 8.5c15.5-14 43-24.5 63-22 7 13.5 8 48.5 1.5 65.5 16 19 24.5 44.5 24.5 70.5 0 61.5-46.5 108-113.5 116.5 17 11 28.5 35 28.5 62.5v52c0 15 12.5 23.5 27.5 17.5C441 459.5 512 369 512 257 512 115.5 397 0 255.5 0S0 115.5 0 257c0 111 70.5 203 165.5 237.5 13.5 5 26.5-4 26.5-17.5v-40c-7 3-16 5-24 5-33 0-52.5-18-66.5-51.5-5.5-13.5-11.5-21.5-23-23-6-.5-8-3-8-6 0-6 10-10.5 20-10.5 14.5 0 27 9 40 27.5 10 14.5 20.5 21 33 21s20.5-4.5 32-16c8.5-8.5 15-16 21-21"/></svg>
+  </div>
+  <div class="md-source__repository">
+    SchmiedmayerLab/heartwood
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+    
+      
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../start/" class="md-tabs__link">
+          
+  
+  Get Started
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../use/" class="md-tabs__link">
+          
+  
+  Work With Heartwood
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../models/" class="md-tabs__link">
+          
+  
+  Models
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../platforms/" class="md-tabs__link">
+          
+  
+  Platforms
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../" class="md-tabs__link">
+          
+  
+  Operate Heartwood
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../architecture/" class="md-tabs__link">
+          
+  
+  Architecture
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../reference/gateway-api/" class="md-tabs__link">
+          
+  
+  Reference
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+      
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../contribute/" class="md-tabs__link">
+          
+  
+  Contribute
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Heartwood" class="md-nav__button md-logo" aria-label="Heartwood" data-md-component="logo">
+      
+  <img src="../../assets/brand/heartwood-mark.svg" alt="Heartwood">
+
+    </a>
+    Heartwood
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/SchmiedmayerLab/heartwood" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M216.5 362.5c-66-8-112.5-55.5-112.5-117 0-25 9-52 24-70-6.5-16.5-5.5-51.5 2-66 20-2.5 47 8 63 22.5 19-6 39-9 63.5-9s44.5 3 62.5 8.5c15.5-14 43-24.5 63-22 7 13.5 8 48.5 1.5 65.5 16 19 24.5 44.5 24.5 70.5 0 61.5-46.5 108-113.5 116.5 17 11 28.5 35 28.5 62.5v52c0 15 12.5 23.5 27.5 17.5C441 459.5 512 369 512 257 512 115.5 397 0 255.5 0S0 115.5 0 257c0 111 70.5 203 165.5 237.5 13.5 5 26.5-4 26.5-17.5v-40c-7 3-16 5-24 5-33 0-52.5-18-66.5-51.5-5.5-13.5-11.5-21.5-23-23-6-.5-8-3-8-6 0-6 10-10.5 20-10.5 14.5 0 27 9 40 27.5 10 14.5 20.5 21 33 21s20.5-4.5 32-16c8.5-8.5 15-16 21-21"/></svg>
+  </div>
+  <div class="md-source__repository">
+    SchmiedmayerLab/heartwood
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Home
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../start/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Get Started
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2" id="__nav_2_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_2">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Get Started
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../start/install/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Install Heartwood
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../start/project/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Projects and Private State
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../use/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Work With Heartwood
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_3" id="__nav_3_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_3">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Work With Heartwood
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/research-workflows/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Research Workflows
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/terminal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Terminal
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/browser/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Browser
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/notebooks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Notebooks
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/actions-audit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Actions and Audit History
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/skills/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Research Skills
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../use/specialists/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Research Specialists
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../models/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Models
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_4" id="__nav_4_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_4">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Models
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../models/connections/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Hosted and Managed Models
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../models/choose-managed/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Choose a Heartwood-Managed Model
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../models/run-with-heartwood/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Run a Model With Heartwood
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../models/offline/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Move a Model Offline
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../platforms/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Platforms
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_5" id="__nav_5_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_5">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Platforms
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../platforms/containers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Containers
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../platforms/native-linux/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Native Linux
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../platforms/terra/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Terra
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../platforms/carina/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Stanford Carina
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" checked>
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Operate Heartwood
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_6" id="__nav_6_label" tabindex="">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="true">
+            <label class="md-nav__title" for="__nav_6">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Operate Heartwood
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Platform Contract
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="././" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Platform Contract
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#scope-and-status" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Scope and Status
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#responsibilities" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Responsibilities
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#interfaces" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Interfaces
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#platform-responsibilities" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Platform Responsibilities
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Platform Responsibilities">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#hosting" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Hosting
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#access-and-identity" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Access and Identity
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#deployment-policy" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Deployment Policy
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#inference" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Inference
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Inference">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#route-data-handling" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Route Data Handling
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#agent-isolation" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Agent Isolation
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#controlled-data" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Controlled Data
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#audit-and-records" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Audit and Records
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#platform-services" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Platform Services
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Platform Services">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#service-discovery" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Service Discovery
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#service-tokens" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Service Tokens
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#operations-that-change-platform-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Operations That Change Platform State
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#asynchronous-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Asynchronous Results
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#launch-context-budgets-and-estimates" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Launch Context, Budgets and Estimates
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#heartwood-responsibilities" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Heartwood Responsibilities
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Heartwood Responsibilities">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#gateway-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Gateway API
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#outside-operation-admission" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Outside Operation Admission
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#result-release-to-the-worker" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Result Release to the Worker
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#planning-against-platform-budgets" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Planning Against Platform Budgets
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#platform-job-operations" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Platform Job Operations
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#failure-states" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Failure States
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#security-properties" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Security Properties
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#versioning" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Versioning
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#contract-artifacts" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Contract Artifacts
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Contract Artifacts">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#generate-and-review-the-current-artifacts" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Generate and Review the Current Artifacts
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#conformance-checks" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Conformance Checks
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Conformance Checks">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#check-platform-service-responses" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Check Platform Service Responses
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#check-live-endpoints" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Check Live Endpoints
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#deterministic-service-fakes" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Deterministic Service Fakes
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#research-mcp-servers" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Research MCP Servers
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#mcp-client-behavior" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        MCP Client Behavior
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#runtime-conformance" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Runtime Conformance
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#validate-a-platform" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Validate a Platform
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../platform-requirements/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Platform API and Access Requirements
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../audit-checkpoints/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Audit Checkpoints and Retention
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../parallel-reviews/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Qualify Parallel Reviews
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../support/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Support and Compatibility
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Security and Controlled Data
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../platform-integration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Add a Platform
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../architecture/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Architecture
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_7" id="__nav_7_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_7">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Architecture
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../architecture/system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  System Architecture
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../architecture/skills/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Skill Trust and Distribution
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../architecture/sessions-audit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Sessions and Audit
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../architecture/experiments/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Experiment Records
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../architecture/testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Testing and Evidence
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../architecture/reference-platform/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Reference Platform
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Reference
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_8">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Reference
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/gateway-api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Gateway API
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Command Reference
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Configuration and State
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/capabilities/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Platform Capabilities
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/gpu-compatibility/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  GPU Compatibility
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Diagnostics and Troubleshooting
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/glossary/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Glossary
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../../contribute/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Contribute
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_9" id="__nav_9_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        
+          <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+            <label class="md-nav__title" for="__nav_9">
+              <span class="md-nav__icon md-icon"></span>
+              
+  
+  Contribute
+
+            </label>
+            <ul class="md-nav__list" data-md-scrollfix>
+              
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../contribute/development/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Development Guide
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../contribute/skills/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Contribute Research Skills
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../contribute/documentation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Documentation Guide
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../contribute/visual-identity/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Visual Identity
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../contribute/releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Release Guide
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+            </ul>
+          </nav>
+        
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#scope-and-status" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Scope and Status
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#responsibilities" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Responsibilities
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#interfaces" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Interfaces
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#platform-responsibilities" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Platform Responsibilities
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Platform Responsibilities">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#hosting" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Hosting
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#access-and-identity" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Access and Identity
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#deployment-policy" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Deployment Policy
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#inference" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Inference
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Inference">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#route-data-handling" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Route Data Handling
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#agent-isolation" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Agent Isolation
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#controlled-data" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Controlled Data
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#audit-and-records" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Audit and Records
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#platform-services" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Platform Services
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Platform Services">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#service-discovery" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Service Discovery
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#service-tokens" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Service Tokens
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#operations-that-change-platform-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Operations That Change Platform State
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#asynchronous-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Asynchronous Results
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#launch-context-budgets-and-estimates" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Launch Context, Budgets and Estimates
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#heartwood-responsibilities" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Heartwood Responsibilities
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Heartwood Responsibilities">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#gateway-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Gateway API
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#outside-operation-admission" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Outside Operation Admission
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#result-release-to-the-worker" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Result Release to the Worker
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#planning-against-platform-budgets" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Planning Against Platform Budgets
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#platform-job-operations" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Platform Job Operations
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#failure-states" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Failure States
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#security-properties" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Security Properties
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#versioning" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Versioning
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#contract-artifacts" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Contract Artifacts
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Contract Artifacts">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#generate-and-review-the-current-artifacts" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Generate and Review the Current Artifacts
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#conformance-checks" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Conformance Checks
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Conformance Checks">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#check-platform-service-responses" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Check Platform Service Responses
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#check-live-endpoints" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Check Live Endpoints
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#deterministic-service-fakes" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Deterministic Service Fakes
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#research-mcp-servers" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Research MCP Servers
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#mcp-client-behavior" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        MCP Client Behavior
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#runtime-conformance" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Runtime Conformance
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#validate-a-platform" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Validate a Platform
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+  
+
+
+  <nav class="md-path" aria-label="Navigation" >
+    <ol class="md-path__list">
+      
+        
+  
+  
+    <li class="md-path__item">
+      <a href="../.." class="md-path__link">
+        
+  
+  <span class="md-ellipsis">
+    Home
+  </span>
+
+      </a>
+    </li>
+  
+
+      
+      
+        
+  
+  
+    
+    
+      
+        
+          
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+    
+    
+    
+    
+      <li class="md-path__item">
+        <a href="../" class="md-path__link">
+          
+  
+  <span class="md-ellipsis">
+    Operate Heartwood
+  </span>
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ol>
+  </nav>
+
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+  
+
+
+<!--
+This source file is part of the Heartwood open-source project
+SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+SPDX-License-Identifier: MIT
+-->
+
+<h1 id="platform-contract">Platform Contract<a class="headerlink" href="#platform-contract" title="Permanent link">&para;</a></h1>
+<p>A research platform can embed Heartwood as its research interaction layer while keeping authority over identity, compute, storage, inference and spending.
+This contract states what each side provides, how the contract is versioned, and how to check an integration against it.
+<a href="../platform-requirements/">Platform API and Access Requirements</a> turns it into an access request for a specific platform.</p>
+<p>Each part is marked with one status:</p>
+<ul>
+<li><strong>Current</strong>: implemented, tested, and exported as a current artifact.</li>
+<li><strong>Draft</strong>: an exported schema with offline checks; Heartwood does not send or consume the message at runtime.</li>
+<li><strong>Unavailable</strong>: neither implemented nor exported.</li>
+</ul>
+<p>A schema describes a message; it does not enable a service, authorize a request, or establish that a deployment is qualified.</p>
+<h2 id="scope-and-status">Scope and Status<a class="headerlink" href="#scope-and-status" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Part</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="#hosting">Hosting</a> the published artifact with persistent project storage</td>
+<td>Current</td>
+</tr>
+<tr>
+<td><a href="#access-and-identity">Access and identity</a> through an authenticated proxy and the launch capability</td>
+<td>Current for one launching principal per gateway</td>
+</tr>
+<tr>
+<td><a href="#deployment-policy">Deployment policy</a> bound by the operator deployment manifest</td>
+<td>Current</td>
+</tr>
+<tr>
+<td><a href="#inference">Inference</a> through built-in and operator-configured routes</td>
+<td>Current; connection-manifest startup unavailable; model metadata draft</td>
+</tr>
+<tr>
+<td><a href="#agent-isolation">Agent isolation</a> of the complete worker</td>
+<td>Current for the OpenShell Docker reference adapter; qualified only against the <a href="../platform-requirements/#sandbox-gateway">sandbox gateway build</a></td>
+</tr>
+<tr>
+<td><a href="#controlled-data">Controlled data</a> controls</td>
+<td>Selected read-only inputs current; quarantine and steward-approved release unavailable</td>
+</tr>
+<tr>
+<td><a href="#audit-and-records">Audit and records</a></td>
+<td>Signed checkpoints and deployment-bound evidence current; signer and records-service qualification is the platform's</td>
+</tr>
+<tr>
+<td><a href="#platform-services">Platform services</a> over MCP, outside operations, launch context and budgets</td>
+<td>Draft; the content-bound <a href="#outside-operation-admission">outside operation</a> authorization, <a href="#research-mcp-servers">research MCP servers</a>, <a href="#platform-job-operations">platform job operations</a> and <a href="#planning-against-platform-budgets">planning against platform budgets</a> are current; <code>heartwood gateway serve</code> installs a planning service only from a deployment manifest's <code>[planning]</code> table</td>
+</tr>
+<tr>
+<td>Verified OpenID Connect identity of one researcher per gateway, with <code>identity-proxy</code> ingress</td>
+<td>Current, implemented and tested locally with a synthetic provider</td>
+</tr>
+<tr>
+<td>Launch of hosted per-project gateways by a platform</td>
+<td>Current in the Kubernetes reference platform in <code>reference-platform/</code>, which starts one gateway per researcher and project with JupyterHub; tested on a local cluster without a model route for workers</td>
+</tr>
+<tr>
+<td>Realtime voice</td>
+<td>Unavailable</td>
+</tr>
+</tbody>
+</table>
+<h2 id="responsibilities">Responsibilities<a class="headerlink" href="#responsibilities" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Heartwood</th>
+<th>Platform</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Researcher identity</td>
+<td>Records the launching principal, or with <code>identity-proxy</code> ingress an actor derived from the verified issuer and subject, as the actor of every accepted command and ignores actors claimed in requests</td>
+<td>Authenticates the person or operates the identity provider, authorizes project access, ends the session</td>
+</tr>
+<tr>
+<td>Gateway access</td>
+<td>Requires the launch capability on every request and validates the declared ingress route</td>
+<td>Routes only authenticated users to the gateway, strips client-supplied forwarding and identity headers, terminates TLS, delivers the capability</td>
+</tr>
+<tr>
+<td>Research session</td>
+<td>Owns canonical session records, action review, outside authorization and interface projections</td>
+<td>Keeps the gateway, research files, protected state and network route available</td>
+</tr>
+<tr>
+<td>Policy</td>
+<td>Evaluates model routes, review modes and credential references against the deployment ceiling</td>
+<td>Defines the ceiling and enforces filesystem, process and network restrictions</td>
+</tr>
+<tr>
+<td>Inference</td>
+<td>Selects an authorized route; keeps credentials out of model context, tool inputs, events and exports</td>
+<td>Operates endpoints, enforces account, model and tenant authorization, data-use agreements and spend limits</td>
+</tr>
+<tr>
+<td>Agent isolation</td>
+<td>Admits, fences and revokes worker attempts; admits worker responses against what it sent</td>
+<td>Provides the sandbox, its control plane, and credential substitution outside the worker</td>
+</tr>
+<tr>
+<td>Platform services</td>
+<td>Defines draft messages and offline checks; binds outside operations to researcher decisions</td>
+<td>Authorizes every call; owns scheduling, quotas, cost, entitlements and infrastructure policy</td>
+</tr>
+<tr>
+<td>Project and billing context</td>
+<td>Binds the research directory and state through the deployment manifest</td>
+<td>Selects the platform project and billing or grant attribution</td>
+</tr>
+<tr>
+<td>Audit and provenance</td>
+<td>Writes content-minimized audit and experiment records and requests signed checkpoints</td>
+<td>Authorizes the signer, retains records immutably, keeps its own operation audit</td>
+</tr>
+<tr>
+<td>Controlled data</td>
+<td>Makes no compliance claim</td>
+<td>Decides data eligibility, agreements, egress, monitoring and incident response</td>
+</tr>
+</tbody>
+</table>
+<p>Platform authentication does not replace gateway controls, and a Heartwood approval never grants platform authority.</p>
+<h2 id="interfaces">Interfaces<a class="headerlink" href="#interfaces" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Direction</th>
+<th>Interface</th>
+<th>Authority</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Researcher interface → gateway</td>
+<td>Generated gateway OpenAPI, server-sent events and WebSocket</td>
+<td>Gateway validates ingress, capability, commands and approvals</td>
+</tr>
+<tr>
+<td>Worker → inference transport → provider</td>
+<td>Existing provider API and model identifiers</td>
+<td>Transport holds the credential and routes; provider authorizes account, model and tenant</td>
+</tr>
+<tr>
+<td>Trusted adapter → platform service</td>
+<td>Existing platform APIs; optionally MCP under the draft profile</td>
+<td>Platform authenticates each call and enforces project, dataset, compute and billing permissions</td>
+</tr>
+<tr>
+<td>Launcher → sandbox infrastructure</td>
+<td>Existing infrastructure control API</td>
+<td>Operator owns admission, policy, runtime identity and revocation</td>
+</tr>
+<tr>
+<td>Gateway → signer and records service</td>
+<td>Checkpoint-signing HTTPS interface and S3-compatible object storage</td>
+<td>Signer authorizes publication; records service enforces scoped access and retention</td>
+</tr>
+</tbody>
+</table>
+<p>The contract reuses existing standards and adds only what Heartwood needs:</p>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Upstream definition</th>
+<th>Heartwood addition</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Inference</td>
+<td>Provider APIs supported by the SDK, including Chat Completions and Responses</td>
+<td>Route eligibility, model metadata declarations</td>
+</tr>
+<tr>
+<td>Platform tools</td>
+<td>MCP discovery, calls, results, errors and capabilities</td>
+<td>Required annotations, policy checks, review of side effects</td>
+</tr>
+<tr>
+<td>Jobs, workflows and data</td>
+<td>Native scheduler and storage APIs; GA4GH TES, WES and DRS where supported</td>
+<td>References linking native resources to proposals, estimates and audit records</td>
+</tr>
+<tr>
+<td>Cost</td>
+<td>FOCUS definitions</td>
+<td>Workload assumptions, estimate coverage and validity, budget observations</td>
+</tr>
+<tr>
+<td>Asynchronous results</td>
+<td>MCP Tasks extension, revision 2026-07-28</td>
+<td>Estimate payload carried in task results</td>
+</tr>
+</tbody>
+</table>
+<p>Upstream definitions stay authoritative for their own messages, streaming, errors and lifecycle; the bundle pins their revisions instead of copying them.</p>
+<h2 id="platform-responsibilities">Platform Responsibilities<a class="headerlink" href="#platform-responsibilities" title="Permanent link">&para;</a></h2>
+<h3 id="hosting">Hosting<a class="headerlink" href="#hosting" title="Permanent link">&para;</a></h3>
+<p>Required:</p>
+<ul>
+<li>Run the published image or native release without replacing its entrypoint, user or bundled browser assets.</li>
+<li>Provide persistent research storage and separate state storage with native advisory locks; object-store and file-transfer mounts are not session stores unless qualified.</li>
+<li>Keep model weights, credentials and deployment secrets out of image layers and the project directory.</li>
+<li>Keep the owner-only Unix sockets and directories of a Heartwood-managed model server and of a local checkpoint signer outside worker access.</li>
+</ul>
+<p>Recommended:</p>
+<ul>
+<li>Verify the release's build attestations before admitting an artifact, and back up project storage across compute replacement.</li>
+</ul>
+<p>Optional:</p>
+<ul>
+<li>Provide Jupyter where the platform offers the <a href="../../use/notebooks/">notebook bridge</a>.</li>
+</ul>
+<p>Releases carry build attestations; separate artifact signatures, software bills of materials and third-party notice bundles are unavailable for release images and native assets.</p>
+<table>
+<thead>
+<tr>
+<th>Topology</th>
+<th>Runs the gateway</th>
+<th>Authenticates the person</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Workstation or container</td>
+<td>The researcher</td>
+<td>The operating system and the launch link</td>
+<td>Current</td>
+</tr>
+<tr>
+<td>Platform workspace</td>
+<td>The platform, in the researcher's workspace</td>
+<td>The platform proxy</td>
+<td>Current for the Terra terminal and notebook and the Stanford Carina terminal, CI validated</td>
+</tr>
+<tr>
+<td>Hosted per-project service</td>
+<td>The platform, one gateway per researcher and project</td>
+<td>The institution's identity provider, verified by Heartwood</td>
+<td>Identity verification current, implemented and tested locally with a synthetic provider; platform launch current in the Kubernetes reference platform, tested on a local cluster without a model route for workers</td>
+</tr>
+</tbody>
+</table>
+<p>Gateway shutdown does not stop external jobs or storage charges.</p>
+<h3 id="access-and-identity">Access and Identity<a class="headerlink" href="#access-and-identity" title="Permanent link">&para;</a></h3>
+<p>Required:</p>
+<ul>
+<li>Authenticate every user before traffic reaches the gateway, and restrict the gateway's network route to the platform proxy.</li>
+<li>Remove client-supplied forwarding and identity headers before setting the proxy's own values.</li>
+<li>Deliver the launch capability, either by letting the researcher open the one-time launch link, or by injecting <code>X-Heartwood-Capability</code> for requests the platform has already authenticated.</li>
+<li>Keep the capability away from the agent workspace, the worker, other users and logs.</li>
+</ul>
+<p>Recommended:</p>
+<ul>
+<li>Run one gateway per researcher and project; Heartwood records one launching principal per gateway and does not distinguish people who share it.</li>
+<li>Serve mutually untrusted projects on separate origins; base paths on one origin do not isolate browser storage.</li>
+</ul>
+<p>A proxy that injects the capability authenticates on the researcher's behalf and must do so only for the user who owns that gateway.
+For example, a proxy at <code>https://research.example.org</code> that strips the prefix <code>/heartwood/project-a</code> and connects from <code>10.0.0.2</code> starts the gateway with a secret from its secret manager:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>heartwood<span class="w"> </span>gateway<span class="w"> </span>serve<span class="w"> </span>--capability-fd<span class="w"> </span><span class="m">3</span><span class="w"> </span><span class="m">3</span>&lt;/run/secrets/heartwood-capability<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="w">  </span>--ingress-mode<span class="w"> </span>trusted-proxy<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">  </span>--host<span class="w"> </span><span class="m">10</span>.0.0.5<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">  </span>--port<span class="w"> </span><span class="m">8767</span><span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="w">  </span>--public-origin<span class="w"> </span>https://research.example.org<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="w">  </span>--base-path<span class="w"> </span>/heartwood/project-a<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="w">  </span>--trusted-proxy-source<span class="w"> </span><span class="m">10</span>.0.0.2/32<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="w">  </span>--proxy-strips-prefix
+</code></pre></div>
+<p>The proxy then adds <code>X-Heartwood-Capability</code> with the same secret to each authenticated request.
+<a href="../security/#gateway-ingress">Gateway Ingress</a> and <a href="../security/#launch-capability">Launch Capability</a> state the exact validation rules, and the <a href="../../reference/cli/#gateway-serve">command reference</a> lists every serve option.</p>
+<p>A platform whose proxy forwards requests without authenticating them starts the gateway with <code>identity-proxy</code> ingress.
+The gateway then signs the researcher in at the institution's OpenID Connect provider and accepts only the issuer and subject bound in the manifest, in whatever form the provider issues the subject, as <a href="../security/#researcher-identity">Researcher Identity</a> describes.</p>
+<h3 id="deployment-policy">Deployment Policy<a class="headerlink" href="#deployment-policy" title="Permanent link">&para;</a></h3>
+<p>Required:</p>
+<ul>
+<li>Bind each managed project through an operator-owned <a href="../#deployment-manifest">deployment manifest</a> outside research files and state.</li>
+<li>List exact model and catalog endpoints, credential references and permitted review modes, with egress denied by default.</li>
+<li>Enforce filesystem, process and network restrictions outside Heartwood; policy validation cannot constrain a compromised process.</li>
+</ul>
+<p>Recommended:</p>
+<ul>
+<li>List only <code>review-all</code> in <code>allowed_action_review_modes</code> until each further mode has been evaluated for the platform; the default when the key is omitted permits the platform's modes, plus <code>review-outside-effects</code> with a worker.</li>
+</ul>
+<p>Optional:</p>
+<ul>
+<li>Publish approved Skill sources through the deployment-owned registry at <code>/etc/heartwood/skill-sources.toml</code>; only that registry can approve a Skill for controlled data.</li>
+</ul>
+<p>Project settings can narrow the ceiling but cannot widen endpoints, credentials, capability tiers, review modes or permitted data destinations, remove a deployment's data-destination list, lower the aggregate-count floor, disable default-deny egress or change the platform identifier.
+Without a manifest, the platform adapter's built-in policy applies and state stays in the research directory.</p>
+<h3 id="inference">Inference<a class="headerlink" href="#inference" title="Permanent link">&para;</a></h3>
+<p>Required:</p>
+<ul>
+<li>An OpenAI-compatible Chat Completions endpoint with streaming and native tool calls for compatible services; provider-specific routes keep their SDK-supported protocols.</li>
+<li>A model list endpoint that returns only the models the authenticated identity may use.</li>
+<li>Platform-held credentials, through a managed identity, a process-only variable or a mounted file outside the project.</li>
+<li>A statement of which data classes each route may receive; compatibility does not establish eligibility.</li>
+<li>A declaration of each connection's <a href="#route-data-handling">data handling</a>: where the complete route sends model requests and who governs retention of the content it receives.</li>
+<li>Distinguishable failures for rejected credentials, exhausted quota, rate limits, invalid model configuration and temporary unavailability.</li>
+</ul>
+<p>Required for isolated workers:</p>
+<ul>
+<li>An outside inference transport that substitutes the credential, provider-side enforcement of the approved account, model set and tenant even when several models share one hostname, and an operator-configured credential lifetime and rotation; Heartwood sets no expiry on it.</li>
+</ul>
+<p>Recommended:</p>
+<ul>
+<li>The Responses API where the model supports it; Heartwood selects the protocol per model from the deployment's declaration, or else from the OpenHands model capabilities.</li>
+</ul>
+<p>Optional:</p>
+<ul>
+<li>Compute on which Heartwood <a href="../../models/run-with-heartwood/">runs a managed model</a>, and an approved process to <a href="../../models/offline/">import verified model bundles</a>.</li>
+</ul>
+<p>Heartwood discovers models through a policy-checked catalog endpoint and never implements a second provider proxy.
+A deployment supplies its connections in <code>heartwood.model-connections.v1</code> and its model declarations in <code>heartwood.platform-model-metadata.v1</code>, both inside the <a href="../../reference/configuration/#model-connections">deployment manifest</a>.
+The gateway loads them at start; a later change to either stops dispatch until the next start.
+The model list shows only the models the endpoint returns for the deployment's credential; a declaration never adds a model to it.
+Choosing, selecting or saving a model on a platform connection rereads the list, so a withdrawn model cannot be chosen again.
+A selected model that the platform later withdraws stays selected, and its next model call fails with the platform's model error.</p>
+<p>The draft model-metadata supplement declares, per model identity:</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+<th>Level</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Model identifier</td>
+<td>The exact value sent in each request</td>
+<td>Required</td>
+</tr>
+<tr>
+<td>Protocols</td>
+<td>Chat Completions, Responses or both</td>
+<td>Required</td>
+</tr>
+<tr>
+<td>Context and token limits</td>
+<td>Context window and input and output limits; missing values stay unknown</td>
+<td>Recommended</td>
+</tr>
+<tr>
+<td>Tool calling</td>
+<td>Whether native tool calls are supported</td>
+<td>Required</td>
+</tr>
+<tr>
+<td>Data classes</td>
+<td>Classes the route may receive under the platform's agreements</td>
+<td>Required</td>
+</tr>
+<tr>
+<td>Deprecation</td>
+<td>Whether the model is being withdrawn, so no model is silently substituted</td>
+<td>Recommended</td>
+</tr>
+</tbody>
+</table>
+<p>Heartwood uses a declaration in place of the OpenHands model table for that model.
+A declared model with a supported protocol is listed as available and selected at the <code>supervised</code> capability tier, as a model the OpenHands SDK verifies would be.
+Protocols name the OpenHands API modes <code>chat</code> and <code>responses</code>.
+One declared mode selects the request path, and the policy-checked endpoint, for every request; with both, OpenHands chooses.
+A model whose declaration names neither is listed as unavailable and cannot be selected.
+The declared input limit, or else the context window less the output limit, sets the agent's input limit; the output limit sets its output limit; OpenHands resolves a limit that is not declared.
+Tool calling sets whether OpenHands uses native tool calls.
+Model setup shows the declared context window and tool support, and reports an undeclared value as unknown.
+The data classes in a declaration are informational, and Heartwood does not act on them.</p>
+<h4 id="route-data-handling">Route Data Handling<a class="headerlink" href="#route-data-handling" title="Permanent link">&para;</a></h4>
+<p>A connection's <code>data_handling</code> descriptor declares the <code>destination</code> of model requests, its <code>retention_authority</code> and a <code>route</code> description, such as an institution's gateway followed by the providers it routes to.</p>
+<table>
+<thead>
+<tr>
+<th>Destination</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>same-compute</code></td>
+<td>The inference service runs in the compute environment that runs the Heartwood project</td>
+</tr>
+<tr>
+<td><code>institution-managed</code></td>
+<td>An institution-operated service, such as an inference gateway, receives the requests</td>
+</tr>
+<tr>
+<td><code>provider</code></td>
+<td>The model provider's service receives the requests directly</td>
+</tr>
+<tr>
+<td><code>operator-defined</code></td>
+<td>A service whose handling its operator defines outside these classes</td>
+</tr>
+</tbody>
+</table>
+<p>Retention authority is <code>deployment</code>, <code>institution</code>, <code>provider</code> or <code>service-operator</code>.
+Built-in connections supply descriptors; a platform supplies one for each connection through the <code>data_handling</code> field of the <code>heartwood.model-connections.v1</code> manifest, and a connection without one is undeclared.
+The descriptor is a declaration by the connection's owner; Heartwood does not verify provider behavior, retention or data eligibility from it, and does not infer it from endpoint URLs.
+Describe the complete route: an outside credential-substituting transport such as an OpenShell proxy does not change the declared recipient.</p>
+<p>Setup responses expose the descriptor and a shared summary for every connection and for the active route.
+Each <code>model_call.decision.recorded</code> event, which precedes the model work it authorizes, records the descriptor of the route the session uses, and the scrubbed audit export retains it without credentials.
+Each worker attempt records the descriptor of the route it was launched for with its other launch identities.
+A policy's <code>allowed_data_destinations</code> restricts routes to the listed destinations: selection and each model call fail closed when a route's descriptor is missing or names another destination.
+A project policy can narrow the list but cannot remove or widen a deployment's list.</p>
+<h3 id="agent-isolation">Agent Isolation<a class="headerlink" href="#agent-isolation" title="Permanent link">&para;</a></h3>
+<p>For an isolated worker, the platform provides:</p>
+<p>Required:</p>
+<ul>
+<li>A sandbox with mandatory filesystem and process restrictions, resource limits, deny-by-default network enforcement, and a control plane the worker cannot reach.</li>
+<li>Read-only projections of selected inputs and verified Skills, a private writable workspace, and no research-directory, protected-state or Docker-socket mount.</li>
+<li>Provider credentials, signing authority, launch capabilities, management sockets and peer-worker state outside worker access.</li>
+<li>Authenticated admission bound to project, session, attempt and runtime identity, with a changed generation or configuration fencing the old attempt.</li>
+<li>Revocation observed outside the worker before replacement or writer release, with reconciliation instead of duplicate execution when creation or deletion is uncertain.</li>
+<li>A sandbox gateway that provides the <a href="../platform-requirements/#sandbox-gateway">deletion behavior native qualification depends on</a>, and reports the three required capabilities for the one compute driver the manifest's <code>driver</code> selects.</li>
+</ul>
+<p>The reference adapter uses OpenShell on a local Docker engine with the native OpenHands remote conversation, workspace and event contracts.
+OpenShell names, policy objects and control credentials belong to that adapter, not to portable platform messages; another adapter must keep the same authority, lifecycle and evidence properties on its own infrastructure.
+Worker-reported events and output are untrusted: they cannot create approvals, authorize platform operations or prove that the worker has stopped.
+<a href="../security/#sandbox-enforcement">Sandbox Enforcement</a> and <a href="../security/#gateway-enforcement">Gateway Enforcement</a> divide these controls between the two sides.</p>
+<h3 id="controlled-data">Controlled Data<a class="headerlink" href="#controlled-data" title="Permanent link">&para;</a></h3>
+<p>Required:</p>
+<ul>
+<li>Decide data eligibility for every model route, dataset and interface.</li>
+<li>Provide read-only input snapshots, enforced egress denial and ephemeral, encrypted execution storage for controlled work.</li>
+<li>Keep outputs in quarantine until an authorized data steward approves an exact release manifest.</li>
+</ul>
+<p>Heartwood provides the selected-input transfer: the manifest's <code>[worker.inputs]</code> binds each file's path, size and SHA-256, at most 128 files, 16 MiB per file and 64 MiB in total.
+Staging rereads and verifies the bytes, rejects symbolic links, multiply linked and nonregular files, excludes <code>.git</code> and <code>.heartwood</code>, and uses a private directory outside the project that is removed when staging ends.
+File digests establish content identity, not authorization to disclose the content.
+Heartwood provides no quarantine, encrypted storage or steward-approved release, and is not a controlled-data boundary on its own; see <a href="../security/">Security and Controlled Data</a>.</p>
+<h3 id="audit-and-records">Audit and Records<a class="headerlink" href="#audit-and-records" title="Permanent link">&para;</a></h3>
+<p>Recommended:</p>
+<ul>
+<li>A deployment-owned checkpoint signer, installed through <code>/etc/heartwood/checkpoint-signers.toml</code> or <code>HEARTWOOD_CHECKPOINT_SIGNER_REGISTRY</code>, with keys no agent can use.</li>
+<li>Retention, immutability and deletion enforcement for exported audit and experiment records.</li>
+</ul>
+<p>Required for managed evidence:</p>
+<ul>
+<li>An independently authorized signer that retains each checkpoint before returning it, and a versioned, retention-locked records service with separate identities for the gateway and the signer.</li>
+</ul>
+<p>Required for platform services:</p>
+<ul>
+<li>An operation audit log joinable to Heartwood's audit by operation reference.</li>
+</ul>
+<p>The signer interface is <code>POST /v1/checkpoints/sign</code>, accepting <code>heartwood.audit-checkpoint-sign-request.v1</code> and returning <code>heartwood.audit-checkpoint-signature.v1</code> over HTTPS.
+<a href="../audit-checkpoints/">Audit Checkpoints and Retention</a> defines the registry, the evidence table and the storage permissions.</p>
+<h3 id="platform-services">Platform Services<a class="headerlink" href="#platform-services" title="Permanent link">&para;</a></h3>
+<p>The service, operation, task and budget messages are draft.
+The agent's OpenHands configuration contains no MCP server.
+The gateway is the MCP client: <a href="#research-mcp-servers">research MCP servers</a> reach the worker only as reviewed outside operations.</p>
+<h4 id="service-discovery">Service Discovery<a class="headerlink" href="#service-discovery" title="Permanent link">&para;</a></h4>
+<p>Required:</p>
+<ul>
+<li>Expose services over MCP Streamable HTTP with a stable server identity.</li>
+<li>Describe each tool's purpose, input and output schemas, and required permission; read access never implies permission to allocate resources or attach data.
+  A <a href="#platform-job-operations">platform job service</a> declares its operations and permissions in <code>heartwood.platform-operation-capabilities.v1</code>.</li>
+<li>Annotate each tool with explicit boolean <code>readOnlyHint</code>, <code>destructiveHint</code>, <code>idempotentHint</code> and <code>openWorldHint</code> values.</li>
+<li>Enforce identity, quotas and dataset entitlements on every call, independently of Heartwood's approval.</li>
+<li>Accept delegated or platform-held credentials that never reach model context, tool environments or exports.</li>
+<li>For a hosted gateway, accept the <a href="#service-tokens">exchanged service token</a> and derive the project from it.</li>
+</ul>
+<h4 id="service-tokens">Service Tokens<a class="headerlink" href="#service-tokens" title="Permanent link">&para;</a></h4>
+<p>A gateway with <a href="../security/#researcher-identity"><code>identity-proxy</code> ingress</a> obtains the token for a platform service by OAuth token exchange, when the service's <a href="../../reference/configuration/#mcp-destinations">destination</a> declares one.
+The gateway authenticates as the project's client and sends the researcher's access token as the subject token, with the scope and the audience the manifest names for that service.</p>
+<table>
+<thead>
+<tr>
+<th>Claim</th>
+<th>Value</th>
+<th>The service checks</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>iss</code></td>
+<td>The identity provider</td>
+<td>Equal to its configured issuer, with the provider's signature</td>
+</tr>
+<tr>
+<td><code>aud</code></td>
+<td>One audience, the service's own</td>
+<td>Equal to its own audience</td>
+</tr>
+<tr>
+<td><code>azp</code></td>
+<td>The project's client, <code>hw-proj-&lt;project&gt;</code></td>
+<td>The project it acts for, derived from this claim and never from a request field</td>
+</tr>
+<tr>
+<td><code>sub</code></td>
+<td>The researcher</td>
+<td>Membership and entitlement in that project</td>
+</tr>
+<tr>
+<td><code>exp</code></td>
+<td>No later than the researcher's token</td>
+<td>Unexpired</td>
+</tr>
+</tbody>
+</table>
+<p>The service does not forward the token.
+The identity provider decides which client may request which scope and audience; an audience requested without its scope, a scope requested with another service's audience and another project's client are refused there.</p>
+<p>Annotations are hints from the server, not authorization, and a changed tool set requires a new review.</p>
+<h4 id="operations-that-change-platform-state">Operations That Change Platform State<a class="headerlink" href="#operations-that-change-platform-state" title="Permanent link">&para;</a></h4>
+<p>A tool that allocates compute, submits work, attaches data or starts an application is an operation.</p>
+<p>Required:</p>
+<ul>
+<li>Before approval, return a proposal with resource limits, expected duration, estimated cost when available, data scope and destination.
+  A platform job service returns <code>heartwood.platform-operation-proposal.v1</code>, and Heartwood adds the estimate from its planning state.</li>
+<li>Accept a caller-supplied operation identifier, scoped to the authorized project and service and bound to the exact proposal; a repeat with the same contents is the same operation, and different contents under the same identifier are a conflict.</li>
+<li>An estimate or preparation call that persists data, incurs charges or reserves resources follows the normal review and authorization path.</li>
+<li>Report status by operation identifier, so an uncertain outcome is reconciled rather than resubmitted.</li>
+<li>Report cancellation as the observed result, without promising rollback.
+  A cancellation is its own operation that names the earlier one by <code>target_operation_id</code>.</li>
+<li>Return a reference that joins the platform's audit record to Heartwood's session audit without copying payloads.</li>
+</ul>
+<pre class="mermaid"><code>stateDiagram-v2
+    [*] --&gt; Submitted
+    Submitted --&gt; Denied: platform refuses
+    Submitted --&gt; Queued: platform accepts
+    Submitted --&gt; Running
+    Submitted --&gt; Completed: immediate result
+    Submitted --&gt; Failed
+    Submitted --&gt; Unknown: response lost
+    Queued --&gt; Running
+    Queued --&gt; Cancelled
+    Queued --&gt; Failed
+    Unknown --&gt; Denied: status reconciled
+    Unknown --&gt; Queued: status reconciled
+    Unknown --&gt; Running: status reconciled
+    Unknown --&gt; Completed: status reconciled
+    Unknown --&gt; Failed: status reconciled
+    Unknown --&gt; Cancelled: status reconciled
+    Running --&gt; Completed
+    Running --&gt; Failed
+    Running --&gt; Cancelled: cancellation observed
+    Denied --&gt; [*]
+    Completed --&gt; [*]
+    Failed --&gt; [*]
+    Cancelled --&gt; [*]</code></pre>
+<p>These states are what Heartwood shows; keep native backend states and references alongside them.
+<code>Unknown</code> means Heartwood has no authoritative observation, not that nothing happened, and a cancelled operation can leave completed work and incurred charges.</p>
+<h4 id="asynchronous-results">Asynchronous Results<a class="headerlink" href="#asynchronous-results" title="Permanent link">&para;</a></h4>
+<p>Pending results use the <a href="https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks">MCP Tasks extension, revision 2026-07-28</a>, exported unchanged with its pinned commit, checksum and license.</p>
+<ul>
+<li>The server advertises <code>io.modelcontextprotocol/tasks</code> under <code>capabilities.extensions</code>, and each task-enabled <code>tools/call</code> opts in through <code>params._meta["io.modelcontextprotocol/clientCapabilities"].extensions</code>.</li>
+<li>A call returns either the immediate tool result or a flat <code>resultType: "task"</code> handle.</li>
+<li><code>tasks/get</code> returns status and, when completed, the original tool result, whose <code>structuredContent</code> uses the same estimate schema as the immediate path.</li>
+<li><code>tasks/update</code> supplies requested input and does not bypass review or authorization.</li>
+<li><code>tasks/cancel</code> acknowledges a request; observe the task, backend operation and spending separately afterward.</li>
+</ul>
+<p>A completed task can carry a tool result with <code>isError: true</code>.
+Expired or missing task state requires reconciliation by operation identifier before resubmission.
+<code>mcp-tasks.SOURCE.txt</code> records where the profile interprets differences between upstream prose and examples.</p>
+<h4 id="launch-context-budgets-and-estimates">Launch Context, Budgets and Estimates<a class="headerlink" href="#launch-context-budgets-and-estimates" title="Permanent link">&para;</a></h4>
+<p>The platform owns project selection, billing attribution, spending thresholds, reservations, accounting and enforcement.
+Heartwood compares estimates the platform produces; it does not price work, monitor spending or cap bills.
+A draft <code>heartwood.platform-launch-context.v1</code> document carries the platform-owned binding:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="p">{</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="w">  </span><span class="nt">"schema_version"</span><span class="p">:</span><span class="w"> </span><span class="s2">"heartwood.platform-launch-context.v1"</span><span class="p">,</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">  </span><span class="nt">"project_context_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"launch-synthetic-1"</span><span class="p">,</span>
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="w">  </span><span class="nt">"platform_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"synthetic-platform"</span><span class="p">,</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">  </span><span class="nt">"project_id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"research-project-a"</span><span class="p">,</span>
+<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">  </span><span class="nt">"billing_attribution_ref"</span><span class="p">:</span><span class="w"> </span><span class="s2">"binding-a"</span><span class="p">,</span>
+<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">  </span><span class="nt">"authority_ref"</span><span class="p">:</span><span class="w"> </span><span class="s2">"platform-authority"</span><span class="p">,</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">  </span><span class="nt">"policy_ref"</span><span class="p">:</span><span class="w"> </span><span class="s2">"policy-v1"</span><span class="p">,</span>
+<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">  </span><span class="nt">"issued_at"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2026-10-17T10:00:00Z"</span>
+<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="p">}</span>
+</code></pre></div>
+<p>Keep it outside agent-writable state; possession of a copy does not authenticate its issuer.
+It is separate from the deployment manifest, which binds only the research directory, state and policy.</p>
+<p>A planning service offers budget observations and estimates to Heartwood.</p>
+<p>Required:</p>
+<ul>
+<li>Derive the project context and billing attribution of every record from the caller's authenticated project, never from a value in the request.</li>
+<li>Produce estimates from the platform's own prices for a whole plan or for named elements, and report work it does not estimate as unknown cost with a limitation.</li>
+<li>Return a new estimate identity for each quote.</li>
+</ul>
+<p>Optional:</p>
+<ul>
+<li>Serve both capabilities as MCP tools annotated read-only: <code>get_budgets</code> with argument <code>project_id</code>, returning <code>{"budgets": [...]}</code> budget observations, and <code>estimate_workload</code> with <code>project_id</code>, <code>scope</code>, <code>prediction</code> and <code>element_ids</code>, returning one estimate.
+  Heartwood's MCP planning client calls a tool only when the server lists it with <code>readOnlyHint</code> true; an estimate that persists data, charges or reserves follows the <a href="#operations-that-change-platform-state">operation</a> path instead.</li>
+</ul>
+<p><code>fixtures/synthetic/platform-contract/</code> contains a complete exchange for an exploration, a batch and an inference workload, plus <code>mcp-tasks.json</code> with immediate and deferred estimates and a cancellation followed by continued backend work.
+Read each exchange in this order:</p>
+<ol>
+<li><code>prediction</code>: quantities, units, assumptions and project-local evidence for one plan revision.</li>
+<li><code>estimates</code>: platform prices for that prediction; <code>scope</code> distinguishes a plan from an element quote, and <code>coverage</code> states how complete the cost information is.</li>
+<li><code>operation_sets</code>: exact native-request references, hard limits and embedded estimate snapshots for review.</li>
+<li><code>researcher_decisions</code>: the decision bound to the proposal revision and document hash; the platform's own decision is in <code>authorizations</code>.</li>
+<li><code>operations</code> and <code>budgets</code>: separately observed execution and accounting state, including unknown or stale values.</li>
+</ol>
+<p>Rules for these messages:</p>
+<ul>
+<li>An estimate total already includes components marked <code>included_in_total</code>; separate estimates for the same work are alternatives, not additive charges.</li>
+<li>Amounts are decimal strings; <code>null</code> is unknown and <code>"0"</code> is an explicit zero; denominations must match before comparison, and Heartwood performs no conversion.</li>
+<li>The proposal digest is SHA-256 over the exact UTF-8 document bytes, not a canonical JSON form; reserializing requires a new binding and decision.</li>
+<li><code>reviewed_operation_set()</code> rejects duplicate JSON keys, and <code>verify_reviewed_operation_set()</code> checks a stored envelope against the original bytes.</li>
+<li>An estimate, a researcher approval, a platform authorization and a spending reservation are distinct states, and approving a plan does not authorize each operation in it.</li>
+</ul>
+<p>Price and cost fields reuse FOCUS definitions from the SKU Price proposal at revision <code>005a30566a754db4e0f346d20c7063daba579080</code> and the estimation-features proposal at revision <code>a2f9f93cb618ab490b90098d0456dfcdb813c5e7</code>; these are draft references, not a claim of FOCUS 1.5 conformance.</p>
+<table>
+<thead>
+<tr>
+<th>Requirement</th>
+<th>FOCUS definition or boundary</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Rate amount and basis</td>
+<td><code>UnitPrice</code> and <code>UnitPriceType</code>, preserving decimal precision and distinguishing list, base and contracted rates</td>
+</tr>
+<tr>
+<td>Measurement scale</td>
+<td><code>PricingUnit</code>; a token count is not a million-token pricing quantity</td>
+</tr>
+<tr>
+<td>Denomination</td>
+<td><code>PricingCurrency</code>, distinguishing currency or credits from resource quantities</td>
+</tr>
+<tr>
+<td>Price identity and period</td>
+<td>The SKU Price dataset's provider, SKU, contract and price-period context</td>
+</tr>
+<tr>
+<td>Price eligibility</td>
+<td><code>SkuPriceEligibility</code>, which describes pricing, not authority to use a resource</td>
+</tr>
+<tr>
+<td>Workload, coverage and decisions</td>
+<td>Heartwood interaction records, not FOCUS columns</td>
+</tr>
+<tr>
+<td>Observation time and estimate expiry</td>
+<td>Platform interaction records, not the price's effective period</td>
+</tr>
+</tbody>
+</table>
+<h2 id="heartwood-responsibilities">Heartwood Responsibilities<a class="headerlink" href="#heartwood-responsibilities" title="Permanent link">&para;</a></h2>
+<h3 id="gateway-api">Gateway API<a class="headerlink" href="#gateway-api" title="Permanent link">&para;</a></h3>
+<p><code>gateway.openapi.json</code> defines every REST operation, the launch-token exchange, server-sent events and, under <code>x-websocket</code>, the WebSocket transport, generated from the typed contracts.
+The <a href="../../reference/gateway-api/">Gateway API reference</a> explains command envelopes, approval targets, retries and recovery.</p>
+<ul>
+<li>HTTP requests carry <code>X-Heartwood-Capability</code>; capability cookies are not accepted.</li>
+<li>A browser WebSocket sends <code>{"type": "authenticate", "capability": "…"}</code> as its first frame within five seconds; a trusted proxy may inject the header instead.</li>
+<li>Clients resume streams with the <code>after</code> query cursor; <code>Last-Event-ID</code> replay is not implemented.</li>
+<li>During shutdown, new REST and event-stream requests receive <code>503</code>, WebSockets close with code <code>1012</code>, and the terminal exits with code <code>75</code>; reconnect to the next gateway with the last cursor.</li>
+<li>Project maintenance or a conflicting owner returns <code>409</code> or closes WebSockets with <code>1012</code>; it is not permission to start a second writer.</li>
+<li>Session command payloads are JSON objects validated by their command handlers.</li>
+</ul>
+<p>Proxies must support unbuffered streaming and WebSocket upgrades.
+A successful HTTP exchange does not establish that an asynchronous research action completed.</p>
+<h3 id="outside-operation-admission">Outside Operation Admission<a class="headerlink" href="#outside-operation-admission" title="Permanent link">&para;</a></h3>
+<p>A trusted Python embedding can connect platform services to the research session.
+It supplies a session-scoped <code>ExternalActionAdapter</code> through <code>SessionGateway(external_actions_factory=...)</code> and the SDK <code>ClientToolSpec</code> definitions through <code>native_worker_plan_factory(client_tools=...)</code>.
+The worker registers those tools; their acknowledgement proposes an operation and does not execute it.
+<code>heartwood gateway serve</code> installs one adapter, for <a href="#research-mcp-servers">research MCP servers</a>, when the deployment manifest lists MCP destinations.
+The gateway has no HTTP route for registering other adapters or creating proposals; other services need an embedding launcher such as the native qualification fixture.</p>
+<p>To offer outside operations, a platform or embedding launcher must provide:</p>
+<ul>
+<li>a launcher that constructs <code>SessionGateway</code> with protected state from a deployment manifest and an owned native worker;</li>
+<li>an <code>ExternalActionAdapter</code> implementation for its services, holding the service credentials outside the worker;</li>
+<li>the exact <code>ClientToolSpec</code> definitions for the proposal tools, whose canonical schemas are bound into the worker input identity;</li>
+<li>trusted input storage for <code>read_input</code> that does not follow worker-selected paths; and</li>
+<li>a destination service that authenticates the adapter and enforces entitlement, project scope, expiry and idempotency itself.</li>
+</ul>
+<p>The adapter's contract:</p>
+<ul>
+<li><code>prepare</code> resolves the native request and immutable input references with no external effect;</li>
+<li><code>check_policy</code> and <code>check_result_policy</code> raise when current policy or the actor's entitlement forbids dispatch or disclosure;</li>
+<li><code>read_input</code> returns bounded bytes from trusted storage, which the gateway verifies before use;</li>
+<li><code>submit</code> sends once and independently enforces actor, project, live attempt, policy, expiry and content binding, so a repeated operation identifier never creates a second effect;</li>
+<li><code>observe</code> queries an existing operation without submitting; and</li>
+<li><code>prepare_result</code> returns sanitized JSON through the service's own authorization, without credentials.</li>
+</ul>
+<p><code>SessionService.propose_external_action</code> turns a retained worker proposal into a review with a gateway-issued operation identifier, the complete request, input digests, destination, worker identity, policy revision and a five-minute validity interval.
+The approve and deny commands bind the full proposal digest.
+While the journal phase is <code>submitting</code> or <code>unknown</code>, the gateway neither proposes nor sends another operation from that session to the same service.
+A matching observation changes the phase to <code>observed</code> and clears that operation's block, even when the service reports the status <code>unknown</code>.
+Immediately before submission the gateway rechecks the live worker attempt, project, policy, actor entitlement, validity and input contents, and submits the verified bytes without reopening worker paths.</p>
+<p>The approval is journaled before the final dispatch preflight. The submission marker is committed before the gateway hands off the mutating request.
+With managed evidence, the authorization is retained outside before handoff, even in buffered mode.
+An approved operation that could not be sent is sent only by an exact retry of its own approval command; status reads, reconciliation and automatic decisions never send it.
+Denial withdraws an authorization that has not been submitted; an undispatched authorization that reaches the end of its validity interval is recorded as expired and never sent.
+After a review expires, <code>propose_external_action</code> for the same worker proposal records the expiry and issues a new identifier and review.
+<code>reconcile_external_actions</code> queries the existing operation after an interruption and never resubmits; an observation must match project, service, operation and proposal digest.
+Denying an already submitted operation does not cancel it.</p>
+<p>The audit records operation identifiers, digests, decisions and status without request or input payloads.
+The service must independently authenticate the caller and enforce entitlement, project scope, attempt revocation, policy, expiry and idempotency, and the worker must have no other route to it.</p>
+<h3 id="result-release-to-the-worker">Result Release to the Worker<a class="headerlink" href="#result-release-to-the-worker" title="Permanent link">&para;</a></h3>
+<p>Approving an outside operation does not authorize disclosing its result.
+<code>SessionService.propose_external_result</code> reads the result of a terminal, observed operation from the current worker attempt and opens a separate review that binds the exact result, the observation, worker identity, policy revision, declared model identifier and route, and a fresh five-minute validity interval.
+Results are limited to 64 KiB including the provenance envelope, and ambiguous JSON is rejected.
+Approval requires current disclosure policy, the live worker lease and an idle conversation.</p>
+<p>The release reaches the model as a user-role message whose JSON envelope labels it as an outside result; that label is not an instruction boundary.
+There is one open release review per operation, denial is final for it, and an interrupted delivery is never retried automatically.</p>
+<h3 id="planning-against-platform-budgets">Planning Against Platform Budgets<a class="headerlink" href="#planning-against-platform-budgets" title="Permanent link">&para;</a></h3>
+<p>A trusted Python embedding connects a planning service by passing <code>SessionGateway(platform_planning=PlatformPlanningBinding(launch, client))</code>.
+<code>launch</code> is the platform's launch context and <code>client</code> a <code>PlanningServiceClient</code>, such as <code>McpPlanningClient</code> for the MCP tools above.
+The gateway requires protected state for it.
+<code>heartwood gateway serve</code> installs a binding from a deployment manifest's <a href="../../reference/configuration/#planning-service"><code>[planning]</code> table</a>: the launch context comes from an operator file, and each call carries a token exchanged for the signed-in researcher's token.
+The other built-in launchers install none.
+Without a binding, the planning projection reports that planning is not offered, and every interface hides it.</p>
+<p>A prediction can cite a research file with <code>project://PATH</code>, a local experiment with <code>experiment-run:UUID</code>, a recorded prediction with <code>prediction:ID@REVISION</code>, or a platform observation with <code>observation:SHA256</code>.
+A file reference records a location inside the research boundary. It does not establish that a measurement exists or verify a file digest.
+Experiment membership comes from the project's experiment journal, which carries no separate platform billing attribution.
+Prediction and observation references resolve within the active platform project context.
+Copy the observation reference from the planning overview to cite one status report for one operation.
+A correction retains the cited observation even when the platform reports a newer status.
+The overview shows the report with the latest observation time.
+When distinct reports share that time, it shows the last one recorded.
+Replaying an identical report preserves that order.
+An element requires review again when its cited evidence changes, including a change under the same evidence ID.
+To correct a duration or retry assumption, record a new revision, cite the earlier revision and observation, and request a new platform estimate.
+A change in price alone does not establish a workload prediction error.
+Evidence reuse requires explicit selection. No automatic learning occurs.</p>
+<p>The gateway does the following and nothing more:</p>
+<ul>
+<li><strong>Discovery:</strong> each refresh lists the service's capabilities and reads budgets only when the service offers them; an estimate is requested only when the last discovery found estimates offered, and a change in the service shows after the next refresh.</li>
+<li><strong>Plan revisions:</strong> a workload prediction for the launch context is recorded once per revision; a changed revision under the same identity is refused, and a superseded revision must be recorded first.</li>
+<li><strong>Estimates:</strong> the platform estimates a recorded revision as a whole plan or for named elements, and an answer for another project context, revision or scope is discarded.</li>
+<li><strong>Linked records:</strong> <code>PlatformPlanning.link_operation_set</code> and <code>link_platform_record</code> attach the exact reviewed proposal bytes, researcher decisions with their session audit references, platform authorizations and operation observations to the revision they belong to.
+  The contract overview's validator checks every link; the embedding is responsible for passing only records it obtained from the session's action review or from the platform.</li>
+<li><strong>Projection:</strong> <code>GET /project/planning</code>, <code>/plan</code> in the terminal and <code>NotebookSession.planning()</code> show one <code>heartwood.planning-projection.v1</code> document per project.</li>
+</ul>
+<p>The projection holds the latest observation of each budget and, for each revision, the contract overview, each element's review state and each estimate's freshness.
+An element's review state comes from researcher decisions on reviewed proposals that contain it; agreeing to one proposal does not approve elements outside it.
+An element with no decision in the current revision inherits approval only from the prediction it explicitly supersedes, when the element and its cited evidence are unchanged.
+Withdrawing a decision returns the element to review.
+Platform authorization is shown separately for each element.
+The comparison lists the complete-plan estimates of every revision with their runtime profiles, and marks an estimate in another denomination as not comparable; amounts are never converted or summed across estimates.
+The outcomes in <a href="#failure-states">Failure States</a> cover each failed service capability, the plan's latest revision, its latest estimate for each scope and the latest platform authorization of each proposal.
+A damaged journal stops the projection in every interface, and the routes answer <code>409</code>.</p>
+<p>Plans, estimates and linked records are kept in <code>planning.jsonl</code> in protected state, and each launch context sees only its own records.
+They are observations and decisions, and Heartwood derives no balance, reservation or spending total from them.
+A reported balance or estimate never guarantees that the platform admits work, and a researcher's approval neither raises a limit nor reserves funds.
+Heartwood submits nothing for a plan and retries nothing after a denial; operations follow the <a href="#outside-operation-admission">outside operation</a> path.
+Cost figures reported by a worker are not planning records.</p>
+<p>A session with an isolated worker gives its agent three planning tools when the deployment has a planning binding, and none without one.
+In an embedding that supplies its own outside service, no session's agent receives planning tools.
+The planning projection reports them in <code>agent_tools</code>.
+Its <code>unavailable_code</code> is <code>HW-MCP-004</code> without an isolated worker, as for research services, and <code>HW-MCP-007</code> with another outside service.</p>
+<table>
+<thead>
+<tr>
+<th>Tool</th>
+<th>Behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>planning_overview</code></td>
+<td>Refreshes discovery and budgets like <code>/plan refresh</code> and returns the overview described below</td>
+</tr>
+<tr>
+<td><code>record_plan_prediction</code></td>
+<td>Records one prediction revision like <code>/plan record</code></td>
+</tr>
+<tr>
+<td><code>request_plan_estimate</code></td>
+<td>Requests an estimate for a recorded revision like <code>/plan estimate</code>; the platform is asked nothing while estimates are not offered</td>
+</tr>
+</tbody>
+</table>
+<p>The overview gives the status of each capability as <code>available</code>, <code>not-offered</code>, <code>unavailable</code> or <code>refused</code>, or <code>unchecked</code> before the first discovery.
+It also holds the latest budgets with their observation times, each recorded revision with its estimates, element reviews and observation references, and the planning outcomes.
+Every planning tool returns the overview as it stands after the call.</p>
+<p>Each call is an <a href="#outside-operation-admission">outside operation</a> of the service <code>heartwood-planning</code>.
+The researcher reviews it before the gateway runs it, and its result reaches the model only through a separate result release.
+A call the gateway refuses, such as a prediction for another launch context, arguments the tool does not define or a request over 64 KiB, opens a review of the refusal that names the reason.
+A refusal records nothing and contacts no service; once the researcher approves it and releases its result, the agent receives the reason as a failed call.
+A refused record, such as an estimate for an unrecorded revision, is reported as a failed call with the reason.
+The result leaves out reviewed proposals, decisions and the launch context's billing and authority references, and holds at most 48 KiB.
+A larger overview keeps only the latest revision of each plan, and then no revisions, with a limitation that says so; service status, budgets and outcomes remain, and the call fails only when they alone exceed the limit.
+The agent's records are ordinary planning records, so every interface shows them.
+A call whose outcome was not recorded is not run again.
+Its status read reports a prediction call as failed unless the journal holds that exact revision.
+For an estimate call it reports the current overview and whether the journal holds an estimate for that revision, scope and elements, and for an overview call the current overview.
+A <code>heartwood gateway serve</code> deployment with <code>[planning]</code> and no <code>[worker]</code> table keeps planning to the researcher interfaces.</p>
+<h3 id="platform-job-operations">Platform Job Operations<a class="headerlink" href="#platform-job-operations" title="Permanent link">&para;</a></h3>
+<p>A <a href="#research-mcp-servers">research MCP destination</a> whose manifest entry has an <a href="../../reference/configuration/#mcp-destinations"><code>operations</code></a> table is a platform job service.
+Each selectable tool at that origin submits work, except the cancellation tool.
+Besides its observation tool, the service provides:</p>
+<ul>
+<li>a read-only capability tool that takes <code>project_id</code> and returns <code>heartwood.platform-operation-capabilities.v1</code>, with each operation it offers, the permission the platform requires for it, and the optional capabilities <code>gpu-resources</code>, <code>dataset-attachment</code> and <code>application-discovery</code> it offers the project;</li>
+<li>a read-only proposal tool that takes <code>project_id</code>, the submission's <code>tool</code> and its <code>arguments</code>, and returns <code>heartwood.platform-operation-proposal.v1</code> with what the platform would run, its runtime profile, resource limits, data scope and results destination; and</li>
+<li>optionally a cancellation tool that requires <code>target_operation_id</code> besides <code>project_id</code> and <code>operation_id</code>.</li>
+</ul>
+<p>Resource limits state the run time limit as the metric <code>duration</code> in seconds, and GPUs as the metric <code>gpu</code> with the GPU type as unit and the count as maximum.</p>
+<pre class="mermaid"><code>sequenceDiagram
+    participant W as Worker
+    participant G as Gateway
+    participant R as Researcher
+    participant S as Job service
+    participant P as Planning state
+    W-&gt;&gt;G: Client tool call with job arguments
+    G-&gt;&gt;S: Proposal tool with the same arguments
+    S-&gt;&gt;G: Platform proposal
+    G-&gt;&gt;R: Review with proposal, estimate and launch context
+    R-&gt;&gt;G: Approve
+    G-&gt;&gt;S: Submission with project_id and operation_id
+    S-&gt;&gt;G: Observation, such as queued or denied
+    G-&gt;&gt;S: Status tool until the operation finishes
+    G-&gt;&gt;P: Reviewed proposal, decision, admission and observations</code></pre>
+<p>The gateway does the following:</p>
+<ul>
+<li><strong>Discovery:</strong> testing the server shows the declared operations with their permissions and whether the project holds them, and each optional capability as available, not permitted or, when the service does not declare it, unavailable.
+  Discovery authorizes nothing, and reading status or proposals is never permission to submit work or attach data.</li>
+<li><strong>Proposal:</strong> before review the gateway asks the proposal tool about the worker's exact arguments, which has no effect at the service.
+  The session waits for that answer, at most the destination's <code>call_timeout_seconds</code>.
+  The review shows the platform's text as such, with the runtime profile, resource limits, data scope, results destination and launch context.
+  A submission without a usable platform proposal can be reviewed and rejected, but not approved.</li>
+<li><strong>Estimate:</strong> the review names the batch element of the latest revision of each recorded plan that uses the proposal's runtime profile, and the latest platform estimate that covers it, with its amount, coverage and validity.
+  No matching element, several, or no covering estimate is shown as a missing estimate with the reason; an estimate past its validity is shown as expired; without a planning service, estimates are shown as not offered.</li>
+<li><strong>Binding:</strong> the platform proposal, the estimate reference and the launch context are part of the reviewed proposal and its digest.
+  Other arguments are another call with its own operation identifier and review, so a changed proposal cannot reuse an approval.</li>
+<li><strong>Launch context:</strong> with a <a href="#planning-against-platform-budgets">planning binding</a>, every call names the launch context's platform project as <code>project_id</code>, and every observation must report its <code>project_context_id</code>; dispatch and status reads under another launch context are refused.
+  Without one, calls name the project's identifier, as for other research services.</li>
+<li><strong>Admission:</strong> the platform authorizes each submission against identity, quotas, entitlements, budget and policy.
+  A denial after the researcher approved shows the platform's report with HW-PLAN-006.
+  A reported balance or estimate never guarantees admission, and an approval neither reserves funds nor raises a limit.</li>
+<li><strong>Status:</strong> a submitted or queued operation is shown as pending, then as running, completed, failed, cancelled or denied.
+  After a lost reply or a timeout, the gateway neither proposes nor sends another operation from that session to the same service until it records a matching observation.
+  If the platform reports <code>unknown</code> in that observation, the operation no longer blocks further submissions and the session still shows HW-OPS-003.
+  An identifier the service never received is reported as failed and refused afterwards, so such an operation settles without a second submission.</li>
+<li><strong>Cancellation:</strong> the worker names an earlier operation by its identifier.
+  The gateway proposes the cancellation only for an operation this session sent to the same service under the same launch context, shows that operation in the review, and sends <code>target_operation_id</code> from its own record.
+  The cancellation has its own operation identifier and observation, which reports what the platform observed, such as a cancelled task or one that had already completed.
+  It undoes no completed work and no incurred charges.</li>
+<li><strong>Planning links:</strong> for a submission bound to a plan element, the gateway links the reviewed operation document derived from the proposal, each researcher decision with its session event as audit reference, the platform's admission as reported by the first observation that shows it, and every observation to the plan revision through <code>PlatformPlanning.link_operation_set</code> and <code>link_platform_record</code>.
+  A failed or unknown observation records no admission, because the platform may never have received the operation.
+  The element's review state then follows the researcher's decision, and its platform state the admission, or no request when there is none.</li>
+<li><strong>Projection:</strong> the session projection shows each operation with its platform proposal, estimate, status, platform reference, platform record and diagnostic in the terminal, browser and notebook.
+  The audit records the operation identifier, digest, decision, status, platform record reference and cancellation target without request content.</li>
+</ul>
+<p>Heartwood adds no scheduler, accounting, dataset entitlement or agent loop of its own.
+The worker proposes, the researcher decides, and the platform runs and authorizes the work.</p>
+<h3 id="failure-states">Failure States<a class="headerlink" href="#failure-states" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Condition</th>
+<th>The platform returns</th>
+<th>Heartwood shows</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Capability not offered</td>
+<td>No advertised support</td>
+<td>The choice is hidden in every interface; a stored or requested choice shows <a href="../../reference/troubleshooting/#hw-setup-004-capability-is-not-offered-on-this-platform">HW-SETUP-004</a></td>
+</tr>
+<tr>
+<td>Missing or invalid launch capability</td>
+<td>Not applicable</td>
+<td><a href="../../reference/troubleshooting/#gateway-ingress">HW-INGRESS-003</a></td>
+</tr>
+<tr>
+<td>Missing identity, or the identity of another subject or issuer, with <code>identity-proxy</code> ingress; a platform service call without a live sign-in, or for which the provider issues no token</td>
+<td>Not applicable, or a refused token exchange</td>
+<td><a href="../../reference/troubleshooting/#gateway-ingress">HW-INGRESS-004</a></td>
+</tr>
+<tr>
+<td>Identity provider unreachable or unusable, also for a platform service call</td>
+<td>An error, an unusable document or no answer</td>
+<td><a href="../../reference/troubleshooting/#gateway-ingress">HW-INGRESS-005</a></td>
+</tr>
+<tr>
+<td>Request does not match the declared route</td>
+<td>Not applicable</td>
+<td><a href="../../reference/troubleshooting/#gateway-ingress">HW-INGRESS-002</a></td>
+</tr>
+<tr>
+<td>Sandbox gateway lacks a required capability</td>
+<td>Its gateway info: version, compute driver and capabilities</td>
+<td><a href="../../reference/troubleshooting/#managed-workers">HW-WORKER-001</a></td>
+</tr>
+<tr>
+<td>Expired or rejected model credential</td>
+<td>An authentication error</td>
+<td><a href="../../reference/troubleshooting/#agent-runtime">HW-AGENT-008</a></td>
+</tr>
+<tr>
+<td>Exhausted quota or budget</td>
+<td>A quota error</td>
+<td>HW-AGENT-009</td>
+</tr>
+<tr>
+<td>Rate limit</td>
+<td>A rate-limit error with a retry interval when known</td>
+<td>HW-AGENT-010</td>
+</tr>
+<tr>
+<td>Denied or misconfigured model</td>
+<td>A model or authorization error</td>
+<td>HW-AGENT-011</td>
+</tr>
+<tr>
+<td>Model no longer authorized</td>
+<td>A model list without the model</td>
+<td>HW-AGENT-011</td>
+</tr>
+<tr>
+<td>Unsupported model protocol</td>
+<td>A declaration without a supported protocol</td>
+<td>HW-AGENT-011</td>
+</tr>
+<tr>
+<td>Service temporarily unavailable</td>
+<td>An unavailability error</td>
+<td>HW-AGENT-012</td>
+</tr>
+<tr>
+<td>Planning service unavailable, or a response outside the contract or launch context</td>
+<td>An unavailability error or an invalid record</td>
+<td><a href="../../reference/troubleshooting/#research-planning">HW-PLAN-001</a></td>
+</tr>
+<tr>
+<td>Planning request refused</td>
+<td>A tool error</td>
+<td>HW-PLAN-002</td>
+</tr>
+<tr>
+<td>Expired estimate</td>
+<td>An estimate past its validity time</td>
+<td>HW-PLAN-003</td>
+</tr>
+<tr>
+<td>Budget changed after the estimate</td>
+<td>A later budget observation with other amounts</td>
+<td>HW-PLAN-004</td>
+</tr>
+<tr>
+<td>Partial or unknown estimate coverage</td>
+<td>An estimate with limitations</td>
+<td>HW-PLAN-005</td>
+</tr>
+<tr>
+<td>Denied operation</td>
+<td>A denied or revoked authorization, or a denied operation observation, also after the researcher approved</td>
+<td>HW-PLAN-006</td>
+</tr>
+<tr>
+<td>Submission without a platform proposal</td>
+<td>No usable answer from the proposal tool</td>
+<td><a href="../../reference/troubleshooting/#platform-job-operations">HW-OPS-001</a></td>
+</tr>
+<tr>
+<td>Operation failed</td>
+<td>An operation observation with status <code>failed</code></td>
+<td>HW-OPS-002</td>
+</tr>
+<tr>
+<td>Lost reply or timeout</td>
+<td>No observation for a dispatched operation</td>
+<td>HW-OPS-003</td>
+</tr>
+</tbody>
+</table>
+<p><a href="../../reference/troubleshooting/">Diagnostics and Troubleshooting</a> gives each code's recovery steps.
+<code>fixtures/synthetic/platform-contract/failure-states.json</code> lists each coded state with the diagnostic Heartwood shows for it.
+Pull request tests produce the model failures through the <a href="#deterministic-service-fakes">inference fake</a> and the agent runtime, and check that the terminal, browser and notebook show the state's diagnostic and no other code.
+Model setup in the terminal, browser and notebook reports a failed model list with the diagnostic of the matching failure state: a rejected or expired credential, including an HTTP 403 response, as HW-AGENT-008 and an unreachable service as HW-AGENT-012.
+Besides HTTP requests, a missing sign-in and an unavailable identity provider refuse the gateway's calls to a platform service that takes an exchanged token, and the terminal, browser and notebook show the same HW-INGRESS-004 or HW-INGRESS-005 diagnostic for it.
+Only the browser shows HW-INGRESS-002 and HW-INGRESS-003, because they refuse HTTP requests, which the terminal and notebook do not send.
+The gateway refuses a model connection the platform does not offer with HW-SETUP-004, and the terminal, browser and notebook show the same code and message.
+Planning outcomes appear in the planning projection, and the terminal, browser and notebook show their diagnostics.
+Platform job operation states appear with each operation in the session projection; a denied operation there shows HW-PLAN-006 as well.</p>
+<h3 id="security-properties">Security Properties<a class="headerlink" href="#security-properties" title="Permanent link">&para;</a></h3>
+<p>Both sides must preserve these properties:</p>
+<ol>
+<li>Model output, tool output, service responses and dataset content cannot approve an action, widen policy or grant platform permissions.</li>
+<li>A Heartwood approval is necessary, never sufficient; the platform authorizes every call.</li>
+<li>Credentials never appear in project configuration, model context, tool environments, events, logs or exports.</li>
+<li>Service results, tool descriptions, annotations and platform responses are untrusted, bounded input.</li>
+<li>A timeout or lost response is resolved by status, never by resubmission.</li>
+<li>Egress is denied by default, and the platform network is the authoritative egress control.</li>
+</ol>
+<h2 id="versioning">Versioning<a class="headerlink" href="#versioning" title="Permanent link">&para;</a></h2>
+<p>The contract bundle follows <a href="https://semver.org/">Semantic Versioning 2.0.0</a> independently of the application; this release's bundle is <code>0.2.0</code>, recorded as <code>contract_version</code> in <code>contract.json</code>.</p>
+<ul>
+<li>Compatibility covers message structure, validation rules and documented behavior.</li>
+<li>Before <code>1.0.0</code>, any version may break compatibility; from <code>1.0.0</code>, incompatible changes increment the major version.</li>
+<li>Published versions are immutable.</li>
+<li>An added field is not compatible with a consumer that rejects unknown fields.</li>
+<li>Draft integrations pin the exact bundle version and reassess each change.</li>
+<li>Document identifiers such as <code>heartwood.platform-estimate.v1</code> name format families, not independent releases; the bundle version and artifact digest identify a revision.</li>
+<li>Upstream specifications keep their own versions, such as the date-based MCP Tasks revision.</li>
+</ul>
+<p>Each artifact in <code>contract.json</code> carries a <code>maturity</code> of <code>current</code>, <code>draft</code> or <code>upstream</code>.</p>
+<p>The shared data-class vocabulary is <code>public</code>, <code>internal</code>, <code>confidential</code> and <code>restricted</code>.
+The classes are not an ordered permission hierarchy, an allowance for one class on one route does not extend to other classes or purposes, and unknown eligibility stays unknown.</p>
+<table>
+<thead>
+<tr>
+<th>Class</th>
+<th>Handling meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>public</code></td>
+<td>Approved by its owner for public release</td>
+</tr>
+<tr>
+<td><code>internal</code></td>
+<td>Nonpublic, for ordinary use within an authorized organization or project</td>
+</tr>
+<tr>
+<td><code>confidential</code></td>
+<td>Sensitive, restricted to authorized recipients and purposes</td>
+</tr>
+<tr>
+<td><code>restricted</code></td>
+<td>Requires additional legal, contractual, institutional or owner controls</td>
+</tr>
+</tbody>
+</table>
+<h2 id="contract-artifacts">Contract Artifacts<a class="headerlink" href="#contract-artifacts" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Artifact</th>
+<th>Defines</th>
+<th>Maturity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>contract.json</code></td>
+<td>Bundle version, compatibility rules, artifact digests, pinned design sources</td>
+<td>Index</td>
+</tr>
+<tr>
+<td><code>gateway.openapi.json</code></td>
+<td>Gateway routes, bodies, streams and the capability security scheme</td>
+<td>Current</td>
+</tr>
+<tr>
+<td><code>capabilities.schema.json</code></td>
+<td>The platform capability manifest served at <code>GET /project/capabilities</code></td>
+<td>Current</td>
+</tr>
+<tr>
+<td><code>policy-profile.schema.json</code></td>
+<td><code>heartwood.policy-profile.v1</code>, the policy in the deployment manifest, including permitted data destinations</td>
+<td>Current</td>
+</tr>
+<tr>
+<td><code>model-connections.schema.json</code></td>
+<td><code>heartwood.model-connections.v1</code>, including data-handling descriptors</td>
+<td>Current</td>
+</tr>
+<tr>
+<td><code>usage-summary.schema.json</code></td>
+<td><code>heartwood.project-usage-summary.v1</code>, content-free project counts and outcomes served at <code>GET /project/usage-summary</code></td>
+<td>Current</td>
+</tr>
+<tr>
+<td><code>model-metadata.schema.json</code></td>
+<td>Model protocol, capability and eligibility declarations</td>
+<td>Draft</td>
+</tr>
+<tr>
+<td><code>data-classification.schema.json</code></td>
+<td>The data-class vocabulary</td>
+<td>Draft</td>
+</tr>
+<tr>
+<td><code>mcp-service.schema.json</code>, <code>mcp-tool-annotations.schema.json</code></td>
+<td>Deployment service references and required tool annotations</td>
+<td>Draft</td>
+</tr>
+<tr>
+<td><code>mcp-tasks.schema.json</code></td>
+<td>MCP Tasks revision 2026-07-28, with <code>mcp-tasks.LICENSE.txt</code> and <code>mcp-tasks.SOURCE.txt</code></td>
+<td>Upstream</td>
+</tr>
+<tr>
+<td><code>launch-context.schema.json</code>, <code>budget-observation.schema.json</code></td>
+<td>Platform project binding and budget observations</td>
+<td>Draft</td>
+</tr>
+<tr>
+<td><code>workload-prediction.schema.json</code>, <code>platform-estimate.schema.json</code></td>
+<td>Predictions and platform estimates with coverage, units and validity</td>
+<td>Draft</td>
+</tr>
+<tr>
+<td><code>operation-set.schema.json</code>, <code>researcher-decision.schema.json</code>, <code>platform-authorization.schema.json</code>, <code>operation-observation.schema.json</code>, <code>planning-overview.schema.json</code></td>
+<td>Reviewed proposals, decisions, platform authorization and observed operations</td>
+<td>Draft</td>
+</tr>
+<tr>
+<td><code>operation-capabilities.schema.json</code>, <code>operation-proposal.schema.json</code></td>
+<td>Operations, permissions and optional capabilities a platform job service declares, and its proposal for a submission</td>
+<td>Draft</td>
+</tr>
+</tbody>
+</table>
+<p>The bundle does not export the deployment manifest or the worker profile; <a href="../../reference/configuration/#deployment-manifest">Configuration and State</a> specifies them.</p>
+<h3 id="generate-and-review-the-current-artifacts">Generate and Review the Current Artifacts<a class="headerlink" href="#generate-and-review-the-current-artifacts" title="Permanent link">&para;</a></h3>
+<p>From a development checkout of the release commit, export the bundle into a new directory:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>uv<span class="w"> </span>run<span class="w"> </span>python<span class="w"> </span>packages/gateway/scripts/export_platform_contract.py<span class="w"> </span>/tmp/heartwood-contract
+</code></pre></div>
+<p>The exporter refuses an existing directory.
+Review <code>contract.json</code> first: it lists each artifact's path, media type, maturity and SHA-256.
+Request schemas use validation mode and response schemas use serialization mode, so their fields match the owning parser or serializer.
+JSON Schema validation alone does not perform the cross-field checks of the owning parsers, such as endpoint normalization and duplicate identities.
+Distribute the complete directory with the exact source revision or release digest.</p>
+<h2 id="conformance-checks">Conformance Checks<a class="headerlink" href="#conformance-checks" title="Permanent link">&para;</a></h2>
+<h3 id="check-platform-service-responses">Check Platform Service Responses<a class="headerlink" href="#check-platform-service-responses" title="Permanent link">&para;</a></h3>
+<p>Capture a response with an independently authenticated platform client, then check it offline:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>uv<span class="w"> </span>run<span class="w"> </span>python<span class="w"> </span>packages/adapters/scripts/check_platform_response.py<span class="w"> </span>model-catalog<span class="w"> </span>models-page.json
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>uv<span class="w"> </span>run<span class="w"> </span>python<span class="w"> </span>packages/adapters/scripts/check_platform_response.py<span class="w"> </span>mcp-tools<span class="w"> </span>tools-result.json
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>uv<span class="w"> </span>run<span class="w"> </span>python<span class="w"> </span>packages/adapters/scripts/check_platform_response.py<span class="w"> </span>mcp-tasks<span class="w"> </span>fixtures/synthetic/platform-contract/mcp-tasks.json
+<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>uv<span class="w"> </span>run<span class="w"> </span>python<span class="w"> </span>packages/adapters/scripts/check_platform_response.py<span class="w"> </span>planning-overview.schema.json<span class="w"> </span>fixtures/synthetic/platform-contract/batch.overview.json
+</code></pre></div>
+<p>The first argument is <code>model-catalog</code>, <code>mcp-tools</code>, <code>mcp-tasks</code> or a draft schema filename.
+The checker never contacts a service.
+It prints a JSON report with its <code>checks</code> and <code>limitations</code> and exits with status 0, or prints "Response could not be read or failed contract validation." and exits with status 1.</p>
+<table>
+<thead>
+<tr>
+<th>Check</th>
+<th>Validates</th>
+<th>Does not validate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>model-catalog</code></td>
+<td>Page structure and unique, nonempty model identifiers</td>
+<td>Model metadata, eligibility, protocol behavior, other pages</td>
+</tr>
+<tr>
+<td><code>mcp-tools</code></td>
+<td>Descriptions, unique names, four explicit boolean annotations, object input and output schema syntax</td>
+<td>Schema references, tool calls, other pages, safety claims</td>
+</tr>
+<tr>
+<td><code>mcp-tasks</code></td>
+<td>Each exchange in a transcript of <code>server_capabilities</code> and <code>request</code>/<code>response</code> pairs against the pinned Tasks definitions</td>
+<td>Transition history, input lineage, the complete core protocol</td>
+</tr>
+<tr>
+<td>Draft schema</td>
+<td>Structure and the owning parser's cross-field consistency</td>
+<td>Issuer identity, referenced document bytes, current validity</td>
+</tr>
+</tbody>
+</table>
+<p>Annotations and output schemas are optional upstream but required by this profile.
+An empty catalog or tool list is valid for an identity with nothing available.
+The same checks are available in Python as <code>validate_model_catalog</code>, <code>validate_mcp_tools_list</code> and <code>validate_platform_message(schema_filename, response)</code> in <code>heartwood.adapters.service_conformance</code>, and <code>validate_mcp_task_exchange(request, response, server_capabilities=..., result_schema="platform-estimate.schema.json")</code> in <code>heartwood.adapters.mcp_tasks_conformance</code>.
+A passing check never makes a parsed <code>authorized</code> field, tool hint or decision record an authorization token.</p>
+<h3 id="check-live-endpoints">Check Live Endpoints<a class="headerlink" href="#check-live-endpoints" title="Permanent link">&para;</a></h3>
+<p>Run the same checks against the platform's own endpoints, with credentials it issued to a synthetic test identity:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>uv<span class="w"> </span>run<span class="w"> </span>python<span class="w"> </span>packages/gateway/scripts/check_platform_endpoints.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span>--inference-url<span class="w"> </span>https://inference.example.org/v1<span class="w"> </span>--inference-key-env<span class="w"> </span>PLATFORM_INFERENCE_KEY<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span>--mcp-profile<span class="w"> </span>data-service.json<span class="w"> </span>--mcp-token-env<span class="w"> </span>PLATFORM_DATA_TOKEN<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="w">  </span>--mcp-profile<span class="w"> </span>job-service.json<span class="w"> </span>--mcp-token-env<span class="w"> </span>PLATFORM_JOB_TOKEN
+<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>uv<span class="w"> </span>run<span class="w"> </span>python<span class="w"> </span>packages/gateway/scripts/check_platform_endpoints.py<span class="w"> </span>--fakes
+</code></pre></div>
+<p>Each <code>--mcp-profile</code> is a <code>heartwood.platform-mcp-service.v1</code> document, and each <code>--mcp-token-env</code> names the variable that holds the bearer token for the profile in the same position.
+<code>--fakes</code> runs the identical checks against the <a href="#deterministic-service-fakes">deterministic service fakes</a>.
+The script prints one JSON result per capability and exits with status 1 unless every result passed.
+It reads credentials from the named variables and never prints them.</p>
+<table>
+<thead>
+<tr>
+<th>Check</th>
+<th>Validates</th>
+<th>Does not validate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Inference</td>
+<td><code>model-catalog</code> checks on the model list, then one streamed Chat Completion with a tool definition that returns output and a finish reason</td>
+<td>Model metadata, eligibility, Responses support, other pages</td>
+</tr>
+<tr>
+<td>Platform tools</td>
+<td>A Streamable HTTP connection with the token, a negotiated MCP revision listed in the profile, and <code>mcp-tools</code> checks on the tool list</td>
+<td>Tool calls, authorization decisions, safety claims</td>
+</tr>
+</tbody>
+</table>
+<p>Inference and each service are checked independently, so an unavailable inference route does not stop the tool checks, and an unavailable service does not stop the inference check.
+An inference failure reports the diagnostic Heartwood shows for it, HW-AGENT-008 to HW-AGENT-012 in <a href="#failure-states">Failure States</a>, classified with the agent runtime's failure vocabulary.
+A platform tool failure reports <code>unavailable</code> without the server's response text.
+The same checks are available in Python as <code>run_platform_conformance</code>, <code>check_inference</code> and <code>check_mcp_service</code> in <code>heartwood.gateway.platform_conformance</code>.</p>
+<h3 id="deterministic-service-fakes">Deterministic Service Fakes<a class="headerlink" href="#deterministic-service-fakes" title="Permanent link">&para;</a></h3>
+<p><code>heartwood.gateway.platform_fakes</code> serves fake platform services on loopback inside the test process, without credentials, a cluster or outside network access.
+Every pull request runs the endpoint checks, the failure states and the scenarios below against them.
+The fakes hold synthetic data only and are not reference implementations of a platform or of the GA4GH interfaces they are shaped after.</p>
+<table>
+<thead>
+<tr>
+<th>Fake</th>
+<th>Shape</th>
+<th>Covered behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Inference</td>
+<td>OpenAI-compatible model list and streaming Chat Completions</td>
+<td>A reply that completes an agent turn; a rejected credential, an exhausted quota, a rate limit, an unknown model and an unavailable service</td>
+</tr>
+<tr>
+<td>Token issuer</td>
+<td>Exchanged JWT access tokens with one audience such as <code>heartwood-data</code>, its scope such as <code>svc-data</code>, the project's client <code>hw-proj-&lt;project&gt;</code> as authorized party and the researcher as subject</td>
+<td>Valid, expired, wrong-audience and wrong-project tokens</td>
+</tr>
+<tr>
+<td>Data service</td>
+<td>MCP tools <code>list_objects</code>, <code>get_object</code> and <code>get_access_url</code>, returning DRS object and access URL fields</td>
+<td>A selected object, an unselected object, another project's object, an expired access grant and an unavailable service</td>
+</tr>
+<tr>
+<td>Budget service</td>
+<td>MCP tools <code>get_budgets</code> and <code>estimate_workload</code>, returning <code>heartwood.budget-observation.v1</code> and <code>heartwood.platform-estimate.v1</code> priced from a synthetic price sheet</td>
+<td>Allocations changed by other work or an administrator, estimates for a whole plan or for named elements, unsupported workload kinds and unpriced runtime profiles reported as unknown cost, a prediction for another project context and an unavailable service</td>
+</tr>
+<tr>
+<td>Job service</td>
+<td>MCP tools <code>create_task</code>, <code>get_task</code>, <code>cancel_task</code>, <code>describe_operations</code> and <code>propose_task</code>, keyed by operation identifier and returning <code>heartwood.platform-operation-observation.v1</code> with the TES task identifier as backend reference and the TES state among its limitations, the declared operations, and the proposal for a submission</td>
+<td>Submission, status, cancellation of a named operation, status of an identifier the service never received, a lost or delayed reply that reconciles to one task, a conflicting resubmission, a denied GPU request, an exhausted budget, revoked access and a task that fails after it started</td>
+</tr>
+</tbody>
+</table>
+<p>The data, job and budget services verify each token's signature, issuer, audience and expiry before a tool runs.
+Each tool derives the project from the token's authorized party and refuses a token of another project's client.
+Their tools carry the four required annotations: submission and cancellation are not read-only, and cancellation is marked destructive.
+<code>running_platform_fakes()</code> starts the inference, data, job and budget fakes with one token issuer and returns their endpoints and service profiles.</p>
+<h3 id="research-mcp-servers">Research MCP Servers<a class="headerlink" href="#research-mcp-servers" title="Permanent link">&para;</a></h3>
+<p>The gateway connects to research services as an MCP client, with OpenHands' public <code>MCPClient</code> over Streamable HTTP.
+The agent receives no MCP configuration and no credential.
+A session's worker sees each enabled tool as a fixed client tool, and a call to it becomes an <a href="#outside-operation-admission">outside operation</a>.
+The <code>summary</code> and <code>security_risk</code> fields that OpenHands adds to every client tool call are left out of the reviewed request unless the tool declares them; the same holds for the planning tools.
+A call whose arguments the reviewed definition does not accept, such as an undefined or missing argument, a field the gateway supplies, a cancellation without an operation identifier, or a request over 64 KiB, opens a review of the refusal that names the reason.
+The refusal carries none of the arguments, contacts no service and dispatches nothing; once the researcher approves it and releases its result, the agent receives the reason as a failed call.
+A call refused for the researcher's sign-in is not such a refusal and keeps its HW-INGRESS-004 or HW-INGRESS-005 diagnostic.</p>
+<pre class="mermaid"><code>sequenceDiagram
+    participant W as Worker
+    participant G as Gateway
+    participant R as Researcher
+    participant S as Research service
+    W-&gt;&gt;G: Client tool call with arguments
+    G-&gt;&gt;R: Outside operation review
+    R-&gt;&gt;G: Approve
+    G-&gt;&gt;S: tools/list, then tools/call with project_id and operation_id
+    S-&gt;&gt;G: Operation observation
+    G-&gt;&gt;R: Result release review
+    R-&gt;&gt;G: Approve
+    G-&gt;&gt;W: Released result as message content</code></pre>
+<p>The deployment manifest lists each allowed origin under <a href="../../reference/configuration/#mcp-destinations"><code>mcp_destinations</code></a>, with the tools researchers may select there.
+Researchers add servers at those origins, test them, select tools and enable them through the gateway, the CLI or the browser.
+Project configuration keeps each server's URL and the reviewed definition of each selected tool.
+It holds no credential and no credential reference.</p>
+<table>
+<thead>
+<tr>
+<th>Control</th>
+<th>Behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Destinations</td>
+<td>Only exact listed origins. HTTPS is required except on loopback. A destination's <code>ca_file</code> replaces the default certificate bundle for its origin, so a service with a certificate from a private authority, such as a platform CA, is verified against that authority alone. Literal and resolved private, link-local and metadata addresses are refused before each connection, including their NAT64, IPv4-compatible and IPv4-translated forms. Private addresses are permitted only at an origin whose destination sets <code>private_address</code>, such as a cluster service. Only public addresses, and private ones with the opt-in, are permitted; link-local addresses and <code>fd00:ec2::/32</code> are always refused. Public metadata addresses, such as <code>168.63.129.16</code>, are not recognized. The client resolves the name again, so the platform's egress controls bound the connection itself. A manifest without destinations refuses every server.</td>
+</tr>
+<tr>
+<td>Redirects</td>
+<td>The client follows a redirect only within the same origin and sends no request to another origin.</td>
+</tr>
+<tr>
+<td>Credentials</td>
+<td>A bearer token is entered through the gateway and kept in its credential store under a binding derived from the destination's <code>service_id</code>, or supplied by the operator in the environment variable of that name, so a token is sent only to its own service. The deployment's credential backends apply. A destination that declares a <code>token_exchange</code> takes the <a href="#service-tokens">exchanged service token</a> of the signed-in researcher and refuses an entered or stored token. The token never reaches the worker, model context, session records or exports.</td>
+</tr>
+<tr>
+<td>Authentication state</td>
+<td>The gateway reads the token's expiry and refuses an expired token before sending it. A token entered with a test or a selection is kept only after the server accepted it. The service still verifies the token.</td>
+</tr>
+<tr>
+<td>Tools</td>
+<td>A tool must be listed for its origin and accept <code>project_id</code> and <code>operation_id</code>. A test shows each tool's complete definition, the parameters the agent fills in and the definition's digest. The researcher selects a tool together with that digest, and the gateway lists the tools again and refuses a selection whose definition differs.</td>
+</tr>
+<tr>
+<td>Tool changes</td>
+<td>Each selected tool keeps the SHA-256 of its reviewed definition. A test that lists a different definition removes the tool from the enabled set, and the gateway compares the definition again before it sends a call. A changed definition needs a new selection.</td>
+</tr>
+<tr>
+<td>Result size</td>
+<td>A result larger than the destination's <code>max_result_bytes</code>, at most 32 KiB, is refused after it is read. Event-stream frames are limited during transfer.</td>
+</tr>
+<tr>
+<td>Resources and prompts</td>
+<td>Not used. A test reports whether the server advertises them.</td>
+</tr>
+<tr>
+<td>Sessions</td>
+<td>Tools are bound to sessions with an isolated worker only. Other sessions get none.</td>
+</tr>
+</tbody>
+</table>
+<p>A service on this path must enforce Heartwood's operation binding, as the <a href="#outside-operation-admission">adapter contract</a> requires.
+It scopes each call to the project its credential allows, treats a repeated <code>operation_id</code> as the same operation, and returns <code>heartwood.platform-operation-observation.v1</code> as structured content.
+A read-only tool named as the destination's <code>observation_tool</code> reports an operation by <code>project_id</code> and <code>operation_id</code>.
+For an identifier it never received, it reports the status <code>failed</code> and refuses any later call with that identifier, so an operation whose request never arrived can be settled.
+A completed read-only operation, such as a catalog listing, returns what it read in the observation's optional <code>result</code> object.
+The released content is the observation that the observation tool reports, so the result reaches the model only through its release review and within <code>max_result_bytes</code>.
+That limit applies to the whole tool result, in which an MCP server sends the structured content and usually its text again, so a service bounds its answers, for example by listing in pages.
+Only an observation with the status <code>completed</code> carries a <code>result</code>.</p>
+<p>Every call needs an outside operation review and a separate result release review; no review mode decides either.
+Disabling or disconnecting a server, changing its tools, or an expired token refuses pending calls, and completed remote work is not undone.
+A call whose reply is lost or times out is recorded with an unknown outcome.
+Until the gateway records a matching observation, it neither opens a new outside operation review nor sends an already reviewed call for that session and service.
+A matching reply from the observation tool clears the block for that operation even if the service reports <code>unknown</code>.
+An operation reported as submitted, queued or running is observed again until it finishes, and its result release is offered on the next check after that.</p>
+<p>Denying a review sends nothing.
+A call still running at the destination's <code>call_timeout_seconds</code> is abandoned and recorded with an unknown outcome, and the service may still complete it.
+Pausing the session waits for a call in progress to end.
+Neither cancels remote work.
+Only a destination with an operation profile offers cancellation, as a reviewed operation that names an earlier one; see <a href="#platform-job-operations">Platform Job Operations</a>.</p>
+<h3 id="mcp-client-behavior">MCP Client Behavior<a class="headerlink" href="#mcp-client-behavior" title="Permanent link">&para;</a></h3>
+<p><code>packages/gateway/tests/test_mcp_compatibility.py</code> runs OpenHands' public MCP client against explicitly configured Streamable HTTP servers built on these fakes.
+It records what the client does with such a server.
+The agent's OpenHands settings contain no MCP server.
+Tests marked as expected failures state behavior that Heartwood requires and the client does not provide.</p>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Client behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Discovery</td>
+<td>Lists tools with their annotations. Never reads resources or prompts. Follows a redirect within the same origin. A redirect to another origin is not followed and receives no request.</td>
+</tr>
+<tr>
+<td>Tool-set changes</td>
+<td>A change announced with <code>notifications/tools/list_changed</code> reaches a client that the gateway owns through its <code>on_tools_reconciled</code> callback. An agent configured with <code>mcp_config</code> registers the announced tools at once.</td>
+</tr>
+<tr>
+<td>Credentials</td>
+<td>A rejected credential fails discovery with the same generic error as an unavailable service. With a bearer header configured, the session journal, the audit log and the persisted conversation files contain no credential.</td>
+</tr>
+<tr>
+<td>Results</td>
+<td>A result reaches the agent as text, without a size limit. Heartwood truncates the result it records in the session.</td>
+</tr>
+<tr>
+<td>Errors</td>
+<td>A <code>ToolError</code> message from the server reaches the agent unchanged. A malformed result or an unavailable service becomes an error observation. No call is retried.</td>
+</tr>
+<tr>
+<td>Timeouts</td>
+<td>When the tool executor's timeout expires, the client sends <code>notifications/cancelled</code>. A server with a session stops the call. A stateless server cannot receive the notification and completes it. When the per-request timeout of the server entry expires, the session records the call as failed.</td>
+</tr>
+<tr>
+<td>Pausing</td>
+<td>Pausing a session does not cancel a running MCP request. The call continues and the session records it as interrupted.</td>
+</tr>
+<tr>
+<td>Arguments</td>
+<td>References such as <code>$NAME</code> in tool arguments are replaced with values from the conversation's secret registry before the call.</td>
+</tr>
+<tr>
+<td>Review</td>
+<td>Under Heartwood's confirmation policy every MCP call waits for review, including calls to read-only tools. A client tool only acknowledges the call. Outside operation review holds the proposal, and a trusted adapter calls the service through the MCP client only after approval.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="runtime-conformance">Runtime Conformance<a class="headerlink" href="#runtime-conformance" title="Permanent link">&para;</a></h3>
+<p>Offline checks do not establish runtime controls.
+An integration must also demonstrate, in a synthetic environment:</p>
+<ul>
+<li>project settings cannot widen the deployment ceiling;</li>
+<li>approvals bind the complete reviewed action contents and reject changed arguments or groups;</li>
+<li>worker tools cannot reach credentials, launch capabilities, canonical state or management authority;</li>
+<li>inference and platform services remain independent optional capabilities; and</li>
+<li>outside operations are reauthorized by the destination and uncertain outcomes are reconciled before any retry.</li>
+</ul>
+<p>For the isolated worker, <code>deploy/qualify-native-worker.py</code> runs the native qualification and <code>deploy/qualification_evidence.py</code> verifies its evidence; see <a href="../../architecture/testing/#native-qualification-evidence">Native Qualification Evidence</a>.
+<a href="../platform-requirements/#contract-bundle-and-acceptance">Platform API and Access Requirements</a> lists the positive and rejected controls to return for each capability.</p>
+<h2 id="validate-a-platform">Validate a Platform<a class="headerlink" href="#validate-a-platform" title="Permanent link">&para;</a></h2>
+<p>Heartwood advertises a platform capability only at the evidence level it has reached, as defined in <a href="../../architecture/testing/#claims">Testing and Evidence</a>:</p>
+<ol>
+<li><strong>Implemented:</strong> an adapter reports capabilities, detection and policy, with contract tests.</li>
+<li><strong>CI validated:</strong> conformance, ingress, credential-boundary, persistence and interface tests pass in a production-derived image.</li>
+<li><strong>Live synthetic validated:</strong> the published artifact completes a synthetic task on the platform, including approval, file verification, replay and audit export.</li>
+<li><strong>Institution approved:</strong> separate institutional evidence covers the deployment; it is never inferred from the levels above.</li>
+</ol>
+<p>The built-in generic, Terra and Carina adapters are CI validated.
+Follow <a href="../platform-integration/#validate-conformance">Validate Conformance</a> and <a href="../#validate-the-deployment">Validate the Deployment</a>, then confirm the <a href="../security/#deployment-security-checklist">deployment security checklist</a> before a wider rollout.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../" class="md-footer__link md-footer__link--prev" aria-label="Previous: Deployment Responsibilities">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7M19 12H5"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Deployment Responsibilities
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../platform-requirements/" class="md-footer__link md-footer__link--next" aria-label="Next: Platform API and Access Requirements">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Platform API and Access Requirements
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright Stanford University and the Heartwood project authors
+    </div>
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"../..","features":["content.code.copy","navigation.footer","navigation.indexes","navigation.path","navigation.sections","navigation.tabs","navigation.tabs.sticky","navigation.top","search.highlight","toc.follow"],"redirect":null,"search":"../../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"alias":true,"provider":"mike"}}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.9e76c64c.min.js"></script>
+      
+      
+    
+  </body>
+</html>
