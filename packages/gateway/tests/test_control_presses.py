@@ -35,6 +35,7 @@ from heartwood.core_adapter import (
 from heartwood.core_adapter._audit_projection import project_audit_payload
 from heartwood.core_adapter.agent_views import PRESENT_VIEW_TOOL, current_views
 from heartwood.core_adapter.external_actions import (
+    ExternalActionError,
     ExternalActionRecord,
     external_action_records,
 )
@@ -63,7 +64,7 @@ from heartwood.schemas import (
     McpToolChoice,
     PolicyProfile,
 )
-from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand
+from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand, SessionEvent
 
 _FORM = Path(__file__).parents[3] / "fixtures/synthetic/views/accepted/agent-request-form.json"
 _CONTROL_PLANE = WorkerControlPlane(
@@ -509,7 +510,28 @@ def test_values_a_control_cannot_take_are_refused_before_any_call(
         assert platform.requests.proposals == []
 
 
-def test_a_press_survives_a_restart_between_review_and_dispatch(
+@contextmanager
+def _restarted(platform: _Platform, *, worker: bool = True) -> Iterator[_Platform]:
+    """Reopen the session's journal as a restarted gateway does, with a new worker attempt."""
+    platform.session.close()
+    manager = platform.gateway.mcp_servers
+    adapter = McpOutsideAdapter(manager, manager.bound_tools())
+    agent = _Agent()
+    session = SessionService.local_default(
+        platform.root / "sessions",
+        backend=agent,
+        worker_project_id=uuid.UUID(platform.project_id),
+        external_actions=adapter,
+    )
+    try:
+        if worker:
+            _bind_worker(session)
+        yield replace(platform, agent=agent, session=session, adapter=adapter)
+    finally:
+        session.close()
+
+
+def test_a_press_stopped_while_submitting_is_reconciled_after_a_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with request_platform(tmp_path) as platform:
@@ -526,26 +548,62 @@ def test_a_press_survives_a_restart_between_review_and_dispatch(
         with pytest.raises(KeyboardInterrupt):
             platform.decide(record)
         assert platform.record(record).phase == "submitting"
-        platform.session.close()
-
-        manager = platform.gateway.mcp_servers
-        restarted = SessionService.local_default(
-            tmp_path / "sessions",
-            backend=_Agent(),
-            worker_project_id=uuid.UUID(platform.project_id),
-            external_actions=McpOutsideAdapter(manager, manager.bound_tools()),
-        )
-        try:
-            restarted.reconcile_external_actions()
-            settled = external_action_records(restarted.replay_events())[
-                record.proposal.operation_id
-            ]
+        with _restarted(platform, worker=False) as restarted:
+            restarted.session.reconcile_external_actions()
+            settled = restarted.record(record)
             assert settled.observation is not None
             assert settled.observation.operation.status == "queued"
             assert len(platform.requests.submissions) == 1
-            assert restarted.store.unresolved_command_ids() == ()
-        finally:
-            restarted.close()
+            assert restarted.session.store.unresolved_command_ids() == ()
+
+
+def test_a_press_review_open_across_a_restart_closes_with_its_reason(tmp_path: Path) -> None:
+    with request_platform(tmp_path) as platform:
+        view = platform.present()
+        first, _ = platform.press(view, {_HOURS: "20"})
+        second, _ = platform.press(view, {_HOURS: "21"})
+        assert first is not None
+        assert second is not None
+        # The restarted gateway has no worker for the session: an attempt never returns.
+        with _restarted(platform, worker=False) as restarted:
+            before = len(restarted.session.replay_events())
+            restarted.decide(first)
+            events = restarted.session.replay_events()[before:]
+            reasons = [
+                event.payload.get("reason")
+                for event in events
+                if event.kind == EventKind.ERROR_RECORDED and event.payload.get("outside_review")
+            ]
+            assert (
+                reasons
+                == ["the session's worker changed since the press; press the control again"] * 2
+            )
+            assert restarted.record(first).phase == "expired"
+            assert restarted.record(second).phase == "expired"
+            assert platform.requests.submissions == []
+
+
+def test_an_approval_stopped_before_sending_is_only_withdrawn_after_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with request_platform(tmp_path) as platform:
+        record, _ = platform.press(platform.present(), {_HOURS: "20"})
+        assert record is not None
+
+        def stop(*_args: object, **_kwargs: object) -> Never:
+            # The gateway process ends after the approval was recorded, before sending.
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(platform.adapter, "submit", stop)
+        with pytest.raises(KeyboardInterrupt):
+            platform.decide(record)
+        assert platform.record(record).phase == "authorized"
+        with _restarted(platform, worker=False) as restarted:
+            restarted.advance()
+            assert restarted.record(record).phase == "authorized"
+            restarted.decide(record, CommandKind.DENY)
+            assert restarted.record(record).phase == "withdrawn"
+            assert platform.requests.submissions == []
 
 
 def test_an_interrupted_press_does_not_block_the_session(
@@ -637,6 +695,36 @@ def test_a_terminal_press_opens_the_review(tmp_path: Path) -> None:
         assert len(platform.requests.submissions) == 1
 
 
+def test_a_terminal_press_names_the_view_it_showed(tmp_path: Path) -> None:
+    with _interfaces(tmp_path) as (platform, front):
+        platform.present(_form("first"))
+        platform.present(_form("second"))
+        terminal = InteractiveSession(front, session_id=platform.session.store.session_id)
+        refused = terminal.submit("/press 1 1 hours=4")
+        assert refused.error
+        shown = format_projection_lines(terminal.replay())
+        assert shown.count("View 1") == 1
+        # Another interface or the agent replaces the first view; the numbers shift.
+        platform.present(_form("first", heading="Updated numbers"))
+        changed = terminal.submit("/press 1 1 hours=4")
+        assert changed.error
+        assert (
+            changed.message == "View 1 changed since it was shown; check the views and press again."
+        )
+        assert external_action_records(platform.session.replay_events()) == {}
+        oversized = terminal.submit("/press " + "9" * 5000 + " 1")
+        assert oversized.error
+        assert oversized.message is not None
+        assert oversized.message.startswith("Use /press VIEW CONTROL")
+        result = terminal.submit("/press 2 1 hours=4")
+        assert not result.error, result.message
+        (record,) = external_action_records(platform.session.replay_events()).values()
+        assert (
+            record.proposal.source_event_id
+            == current_views(platform.session.replay_events())[-1].event_id
+        )
+
+
 def test_a_notebook_button_sends_the_same_press(tmp_path: Path) -> None:
     ipywidgets = pytest.importorskip("ipywidgets")
     with _interfaces(tmp_path) as (platform, front):
@@ -683,3 +771,50 @@ def test_the_request_tool_is_a_selectable_submission_tool(request_tool: str) -> 
                 request_tool=request_tool,
             ),
         )
+
+
+def test_a_press_with_several_request_services_is_refused(tmp_path: Path) -> None:
+    with request_platform(tmp_path) as platform:
+        manager = platform.gateway.mcp_servers
+        bound = next(item for item in manager.bound_tools() if item.tool.name == "submit_request")
+        other = replace(bound, server=replace(bound.server, server_id="other-requests"))
+        adapter = McpOutsideAdapter(manager, (bound, other))
+        with pytest.raises(ExternalActionError, match="several platform request services"):
+            adapter.prepare_platform_request("allocation.increase", {"hours": 2})
+        assert platform.requests.proposals == []
+
+
+def test_a_press_after_its_service_was_disabled_names_the_service(tmp_path: Path) -> None:
+    with request_platform(tmp_path) as platform:
+        view = platform.present()
+        platform.gateway.set_mcp_server_enabled("requests", McpServerEnabledRequest(enabled=False))
+        record, refusal = platform.press(view, {_HOURS: "20"})
+        assert record is None
+        assert refusal == "the platform request service Synthetic requests is no longer enabled"
+        assert platform.requests.proposals == []
+
+
+@pytest.mark.parametrize("change", ["origin", "digest", "source", "session"])
+def test_a_press_record_needs_its_recorded_view(tmp_path: Path, change: str) -> None:
+    with request_platform(tmp_path) as platform:
+        record, _ = platform.press(platform.present(), {_HOURS: "20"})
+        assert record is not None
+        events = list(platform.session.replay_events())
+    view_event = next(event for event in events if event.kind == EventKind.VIEW_PRESENTED)
+    other = next(event for event in events if event.kind == EventKind.COMMAND_RECEIVED)
+    changed: list[SessionEvent] = []
+    for event in events:
+        payload = json.loads(json.dumps(event.payload))
+        if event.kind == EventKind.EXTERNAL_ACTION_RECORDED:
+            proposal = payload["record"]["proposal"]
+            if change == "origin":
+                proposal["press"]["origin"] = {"kind": "service", "service_id": "synthetic"}
+            elif change == "digest":
+                proposal["press"]["view_sha256"] = "0" * 64
+            elif change == "source":
+                proposal["source_event_id"] = other.event_id
+        elif event.event_id == view_event.event_id and change == "session":
+            event = event.model_copy(update={"session_id": "another-session"})
+        changed.append(event.model_copy(update={"payload": payload}))
+    with pytest.raises(ExternalActionError, match="earlier recorded view"):
+        external_action_records(changed)
