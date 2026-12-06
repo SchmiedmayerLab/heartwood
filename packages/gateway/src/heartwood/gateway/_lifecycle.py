@@ -6,25 +6,58 @@
 
 """Admission and draining of calls owned by one gateway instance."""
 
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import wraps
 from threading import Condition, get_ident
 from typing import Concatenate, Protocol, cast
 
+from heartwood.gateway._diagnostics import diagnostic_for
+
 
 class GatewayClosedError(RuntimeError):
     """Raised when a caller enters a gateway after shutdown admission closes."""
 
 
-class GatewayOperations:
-    """Let accepted calls finish without admitting new calls during shutdown."""
+class GatewayDrainedError(GatewayClosedError):
+    """Raised for a session command while a platform drain holds command admission closed."""
 
-    def __init__(self, *, on_enter: Callable[[], None] | None = None) -> None:
+    def __init__(self) -> None:
+        diagnostic = diagnostic_for("gateway-drained")
+        self.code = diagnostic.code
+        self.detail = (
+            "the platform is stopping this idle gateway and accepts no commands; "
+            "send the command again after the session restarts"
+        )
+        super().__init__(f"{self.code}: {self.detail}")
+
+
+class GatewayOperations:
+    """Let accepted calls finish without admitting new calls during shutdown.
+
+    Session commands are also counted, so a platform drain can close their admission in
+    one step with its check that nothing runs. Commands that arrive while that check runs
+    wait for its outcome: they are refused after ``drained`` and admitted after ``busy``.
+    """
+
+    def __init__(
+        self,
+        *,
+        on_enter: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self._condition = Condition()
         self._active: dict[int, int] = {}
         self._closing = False
         self._on_enter = on_enter
+        self.clock = clock
+        self._commands = 0
+        self._deciding = False
+        self._drained_until: float | None = None
+        self.started_at = clock()
+        self.last_command_at: float | None = None
+        self.last_command_end: float | None = None
 
     @contextmanager
     def enter(self) -> Iterator[None]:
@@ -46,6 +79,69 @@ class GatewayOperations:
                 else:
                     del self._active[thread_id]
                     self._condition.notify_all()
+
+    @contextmanager
+    def command(self) -> Iterator[None]:
+        """Admit one session command unless a drain closed command admission."""
+        with self._condition:
+            self._condition.wait_for(lambda: not self._deciding)
+            if self._drained_locked():
+                raise GatewayDrainedError
+            self._commands += 1
+            self.last_command_at = self.clock()
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._commands -= 1
+                self.last_command_end = self.clock()
+
+    @property
+    def commands(self) -> int:
+        """Return the number of session commands in progress."""
+        with self._condition:
+            return self._commands
+
+    @property
+    def drained(self) -> bool:
+        """Return whether a drain holds command admission closed."""
+        with self._condition:
+            return self._drained_locked()
+
+    def drain(
+        self, busy: Callable[[], tuple[str, ...]], *, reopen_after: float
+    ) -> tuple[str, tuple[str, ...], float | None]:
+        """Close command admission when no command runs and ``busy`` reports nothing.
+
+        No command is admitted between the check and the close. Returns the outcome,
+        the reasons for ``busy``, and the time admission reopens after ``drained``.
+        """
+        with self._condition:
+            if self._closing:
+                raise GatewayClosedError("gateway is shutting down or stopped")
+            if self._commands:
+                self._drained_until = None
+                return "busy", ("command",), None
+            self._deciding = True
+        reasons: tuple[str, ...] = ()
+        try:
+            reasons = busy()
+        finally:
+            with self._condition:
+                self._deciding = False
+                self._drained_until = (
+                    None if reasons or self._closing else self.clock() + reopen_after
+                )
+                self._condition.notify_all()
+                drained_until = self._drained_until
+        if drained_until is None:
+            return "busy", reasons, None
+        return "drained", (), drained_until
+
+    def _drained_locked(self) -> bool:
+        if self._drained_until is not None and self.clock() >= self._drained_until:
+            self._drained_until = None
+        return self._drained_until is not None
 
     def close_admission(self) -> None:
         with self._condition:

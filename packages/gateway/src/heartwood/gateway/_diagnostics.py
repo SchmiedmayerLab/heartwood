@@ -286,6 +286,12 @@ _DIAGNOSTICS: dict[str, DiagnosticDefinition] = {
         "Retry when the identity provider is reachable from the gateway.",
         "/reference/troubleshooting/#hw-ingress-005-identity-provider-is-unavailable",
     ),
+    "gateway-drained": DiagnosticDefinition(
+        "HW-INGRESS-006",
+        "The platform is stopping this idle gateway",
+        "Send the command again after the session restarts.",
+        "/reference/troubleshooting/#hw-ingress-006-the-platform-is-stopping-this-idle-gateway",
+    ),
     "installed-skills": DiagnosticDefinition(
         "HW-SKILL-001",
         "Installed Skill storage needs attention",

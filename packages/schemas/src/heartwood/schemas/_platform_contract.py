@@ -44,6 +44,11 @@ from heartwood.schemas._upstream import (
     mcp_tasks_schema_bytes,
     platform_contract_notices,
 )
+from heartwood.schemas.gateway_activity import (
+    GatewayActivity,
+    GatewayDrainRequest,
+    GatewayDrainResult,
+)
 from heartwood.schemas.usage import ProjectUsageSummary
 from heartwood.schemas.views import view_catalog_document, view_profile_schema
 
@@ -56,6 +61,10 @@ _CURRENT_ARTIFACTS = frozenset(
         "policy-profile.schema.json",
         "usage-summary.schema.json",
         "gateway.openapi.json",
+        "activity-listener.openapi.json",
+        "gateway-activity.schema.json",
+        "gateway-drain-request.schema.json",
+        "gateway-drain.schema.json",
     }
 )
 _DRAFT_MODELS: dict[str, type[BaseModel]] = {
@@ -73,16 +82,22 @@ _DRAFT_MODELS: dict[str, type[BaseModel]] = {
     "operation-capabilities.schema.json": PlatformOperationCapabilities,
     "planning-overview.schema.json": PlanningOverview,
 }
+# Messages of the activity listener, checked with their owning parsers like the drafts.
+_LISTENER_MODELS: dict[str, type[BaseModel]] = {
+    "gateway-activity.schema.json": GatewayActivity,
+    "gateway-drain-request.schema.json": GatewayDrainRequest,
+    "gateway-drain.schema.json": GatewayDrainResult,
+}
 
 
 def validate_platform_document(name: str, document: str | bytes) -> BaseModel:
-    """Validate a draft message's shape and cross-field invariants, never its authority.
+    """Validate a draft or listener message's shape and cross-field invariants, not authority.
 
     JSON Schema alone cannot establish cross-record consistency. Use the owning parser
     for those checks; authentication, current policy, and execution remain external.
     """
     try:
-        model = _DRAFT_MODELS[name]
+        model = _DRAFT_MODELS.get(name) or _LISTENER_MODELS[name]
     except KeyError:
         raise ValueError("Unknown draft platform artifact") from None
     return model.model_validate_json(document)
@@ -128,7 +143,7 @@ def platform_contract_index(documents: Mapping[str, dict[str, Any]]) -> dict[str
                 "path": name,
                 "media_type": (
                     "application/vnd.oai.openapi+json"
-                    if name == "gateway.openapi.json"
+                    if name.endswith(".openapi.json")
                     else "application/schema+json"
                 ),
                 "maturity": (
@@ -191,6 +206,11 @@ def platform_schema_documents() -> dict[str, dict[str, Any]]:
         ),
         "policy-profile.schema.json": PolicyProfile.model_json_schema(mode="validation"),
         "usage-summary.schema.json": ProjectUsageSummary.model_json_schema(mode="serialization"),
+        "gateway-activity.schema.json": GatewayActivity.model_json_schema(mode="serialization"),
+        "gateway-drain-request.schema.json": GatewayDrainRequest.model_json_schema(
+            mode="validation"
+        ),
+        "gateway-drain.schema.json": GatewayDrainResult.model_json_schema(mode="serialization"),
         "data-classification.schema.json": TypeAdapter(DataClassification).json_schema(),
         "mcp-tool-annotations.schema.json": {
             "title": "Heartwood required MCP annotation subset",

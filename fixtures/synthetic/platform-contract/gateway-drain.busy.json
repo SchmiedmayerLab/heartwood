@@ -1,0 +1,9 @@
+{
+  "schema_version": "heartwood.gateway-drain.v1",
+  "status": "busy",
+  "reasons": [
+    "agent-turn",
+    "client-connection"
+  ],
+  "reopens_at": null
+}

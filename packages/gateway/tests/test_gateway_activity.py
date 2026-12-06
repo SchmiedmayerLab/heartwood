@@ -1,0 +1,375 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Activity reports and drains decide idle shutdown from the gateway's own state."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from threading import Event
+
+import pytest
+
+from heartwood.core_adapter import (
+    BackendEvent,
+    BackendLifecycle,
+    BackendLifecycleEvent,
+    DeterministicAgentBackend,
+    SessionService,
+)
+from heartwood.core_adapter.external_actions import (
+    ExternalActionDecision,
+    ExternalActionObservation,
+    ExternalActionProposal,
+)
+from heartwood.gateway import ProjectContext, RestGateway, RestRequest, SessionGateway
+from heartwood.gateway._gateway_activity import ActivityState
+from heartwood.gateway._lifecycle import GatewayDrainedError
+from heartwood.schemas.gateway_activity import GatewayActivity, GatewayDrainRequest
+from heartwood.session import CommandKind, SessionCommand
+from packages.gateway.tests.outside_retry_fixtures import OutsideService, outside_review
+
+_HOUR = 3600
+_PROMPT = "Summarize cohort-alpha.csv with token sk-synthetic-secret"
+
+
+class _Clock:
+    """A wall clock that tests advance; events keep their own recorded time."""
+
+    def __init__(self) -> None:
+        self.now = time.time()
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _command(kind: CommandKind, *, number: int = 0, **payload: object) -> SessionCommand:
+    return SessionCommand.model_validate(
+        {
+            "command_id": f"session-1-{kind.value}-{number}",
+            "session_id": "session-1",
+            "kind": kind,
+            "actor_id": "synthetic-user",
+            "created_at": "2026-01-01T00:00:00Z",
+            "payload": payload,
+        }
+    )
+
+
+def _drain(idle: int = 0, review: int | None = None) -> GatewayDrainRequest:
+    return GatewayDrainRequest(
+        schema_version="heartwood.gateway-drain-request.v1",
+        idle_limit_seconds=idle,
+        review_limit_seconds=review,
+    )
+
+
+def _with_clock(gateway: SessionGateway) -> _Clock:
+    clock = _Clock()
+    gateway._operations.clock = clock
+    gateway._operations.started_at = clock.now
+    return clock
+
+
+@pytest.fixture
+def gateway(tmp_path: Path) -> Iterator[SessionGateway]:
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={}, backend_id="deterministic")
+    try:
+        yield gateway
+    finally:
+        gateway.stop()
+
+
+def _running_gateway(tmp_path: Path) -> SessionGateway:
+    class RunningBackend(DeterministicAgentBackend):
+        def submit_turn(self, *, session_id: str, prompt: str) -> tuple[BackendEvent, ...]:
+            del session_id, prompt
+            return (BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING),)
+
+    return SessionGateway(
+        project=ProjectContext(tmp_path),
+        env={},
+        service_factory=lambda root, session_id: SessionService.local_default(
+            root, session_id=session_id, backend=RunningBackend(), env={}
+        ),
+    )
+
+
+def test_an_idle_gateway_drains_refuses_commands_and_reopens_after_the_timeout(
+    gateway: SessionGateway,
+) -> None:
+    clock = _with_clock(gateway)
+    clock.advance(_HOUR)
+    report = gateway.activity()
+    assert report.idle_seconds == _HOUR
+    assert report.admission == "open"
+    assert report.last_command_at is None
+    assert gateway.drain(_drain(idle=2 * _HOUR), reopen_after=60).reasons == ("recent-activity",)
+
+    drained = gateway.drain(_drain(idle=_HOUR), reopen_after=60)
+
+    assert drained.status == "drained"
+    assert drained.reopens_at is not None
+    assert drained.reopens_at.timestamp() == pytest.approx(clock.now + 60)
+    assert gateway.activity().admission == "drained"
+    with pytest.raises(GatewayDrainedError) as refused:
+        gateway.handle(_command(CommandKind.CHAT, prompt="Plan"))
+    assert refused.value.code == "HW-INGRESS-006"
+    response = RestGateway(gateway).handle(
+        RestRequest(
+            method="POST",
+            path="/sessions/session-1/commands",
+            body=_command(CommandKind.CHAT, prompt="Plan").model_dump_json(),
+        )
+    )
+    assert response.status_code == 503
+    assert response.body["code"] == "HW-INGRESS-006"
+
+    clock.advance(60)
+    assert gateway.activity().admission == "open"
+    result = gateway.handle(_command(CommandKind.CHAT, prompt="Plan"))
+    assert result.events
+    assert gateway.activity().last_command_at is not None
+
+
+def test_a_running_turn_keeps_idle_at_zero_and_the_gateway_busy(tmp_path: Path) -> None:
+    gateway = _running_gateway(tmp_path)
+    try:
+        clock = _with_clock(gateway)
+        gateway.handle(_command(CommandKind.CHAT, prompt=_PROMPT))
+        clock.advance(2 * _HOUR)
+
+        report = gateway.activity()
+        result = gateway.drain(_drain(), reopen_after=60)
+
+        assert report.running_turns == 1
+        assert report.idle_seconds == 0
+        assert (result.status, result.reasons) == ("busy", ("agent-turn",))
+        assert gateway.activity().admission == "open"
+        gateway.handle(_command(CommandKind.PAUSE))
+        assert gateway.activity().running_turns == 0
+    finally:
+        gateway.stop()
+
+
+def test_an_open_review_keeps_the_gateway_busy_until_the_review_limit(
+    gateway: SessionGateway,
+) -> None:
+    clock = _with_clock(gateway)
+    gateway.handle(_command(CommandKind.CHAT, prompt=_PROMPT))
+    clock.advance(2 * _HOUR)
+
+    report = gateway.activity()
+    assert report.open_reviews == 1
+    assert report.oldest_review_age_seconds is not None
+    assert report.oldest_review_age_seconds >= 2 * _HOUR
+    assert report.idle_seconds == 0
+    busy = gateway.drain(_drain(), reopen_after=60)
+    assert (busy.status, busy.reasons) == ("busy", ("review",))
+    assert gateway.drain(_drain(review=3 * _HOUR), reopen_after=60).reasons == ("review",)
+
+    # Reviews older than the project's review limit are the only activity.
+    drained = gateway.drain(_drain(idle=_HOUR, review=_HOUR), reopen_after=60)
+
+    assert drained.status == "drained"
+    assert gateway.session_projection(session_id="session-1").pending_approval is not None
+    stopped = SessionGateway(project=gateway.project, env={}, backend_id="deterministic")
+    try:
+        assert stopped.activity().open_reviews == 1
+    finally:
+        stopped.stop()
+
+
+def test_a_command_admitted_before_a_review_limit_drain_keeps_the_gateway_busy(
+    tmp_path: Path,
+) -> None:
+    deciding, release = Event(), Event()
+
+    class SlowDecision(DeterministicAgentBackend):
+        def resolve_confirmation(self, **kwargs: object) -> tuple[BackendEvent, ...]:
+            deciding.set()
+            assert release.wait(timeout=5)
+            return super().resolve_confirmation(**kwargs)  # type: ignore[arg-type]
+
+    gateway = SessionGateway(
+        project=ProjectContext(tmp_path),
+        env={},
+        service_factory=lambda root, session_id: SessionService.local_default(
+            root,
+            session_id=session_id,
+            backend=SlowDecision(persistence_path=root / session_id / ".deterministic.json"),
+            env={},
+        ),
+    )
+    try:
+        clock = _with_clock(gateway)
+        gateway.handle(_command(CommandKind.CHAT, prompt="Plan"))
+        clock.advance(2 * _HOUR)
+        pending = gateway.session_projection(session_id="session-1").pending_approval
+        assert pending is not None
+        expired = _drain(idle=_HOUR, review=_HOUR)
+        deny = _command(CommandKind.DENY, target_type="action-set", target_id=pending.group_id)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            decision = executor.submit(gateway.handle, deny)
+            try:
+                assert deciding.wait(timeout=5)
+                in_progress = gateway.drain(expired, reopen_after=60)
+            finally:
+                release.set()
+            decision.result(timeout=5)
+
+        assert in_progress.reasons == ("command",)
+        # The decision closed the review; its time now counts as activity.
+        after = gateway.drain(expired, reopen_after=60)
+        assert (after.status, after.reasons) == ("busy", ("recent-activity",))
+        assert gateway.activity().admission == "open"
+    finally:
+        gateway.stop()
+
+
+@pytest.mark.parametrize("outcome", ["drained", "busy"])
+def test_a_command_during_the_drain_check_waits_for_its_outcome(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    checking, release = Event(), Event()
+    check = gateway._activity_state
+
+    def blocked_check() -> ActivityState:
+        checking.set()
+        assert release.wait(timeout=5)
+        return check()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        monkeypatch.setattr(gateway, "_activity_state", blocked_check)
+        drain = executor.submit(
+            gateway.drain, _drain(review=None if outcome == "busy" else 0), reopen_after=60
+        )
+        assert checking.wait(timeout=5)
+        monkeypatch.setattr(gateway, "_activity_state", check)
+        if outcome == "busy":
+            # An open stream makes the check answer busy.
+            stream = gateway.websocket(session_id="session-1")
+        command = executor.submit(gateway.handle, _command(CommandKind.CHAT, prompt="Plan"))
+        release.set()
+        result = drain.result(timeout=5)
+        if outcome == "drained":
+            assert result.status == "drained"
+            with pytest.raises(GatewayDrainedError):
+                command.result(timeout=5)
+            assert gateway.replay_events(session_id="session-1") == ()
+        else:
+            assert result.reasons == ("client-connection",)
+            assert command.result(timeout=5).events
+            stream.close()
+
+
+def test_a_live_client_connection_keeps_the_gateway_busy(gateway: SessionGateway) -> None:
+    clock = _with_clock(gateway)
+    stream = gateway.websocket(session_id="session-1")
+    clock.advance(_HOUR)
+    report = gateway.activity()
+    assert report.client_connections == 1
+    assert report.idle_seconds == 0
+    assert gateway.drain(_drain(), reopen_after=60).reasons == ("client-connection",)
+
+    stream.close()
+    clock.advance(30)
+
+    assert gateway.activity().idle_seconds == 30
+    assert gateway.drain(_drain(idle=60), reopen_after=60).reasons == ("recent-activity",)
+
+
+def _blocking_outside(sent: Event, release: Event) -> Callable[..., ExternalActionObservation]:
+    def submit(
+        proposal: ExternalActionProposal,
+        decision: ExternalActionDecision,
+        inputs: tuple[bytes, ...],
+        *,
+        before_send: Callable[[], None],
+    ) -> ExternalActionObservation:
+        del proposal, decision, inputs
+        before_send()
+        sent.set()
+        assert release.wait(timeout=5)
+        raise ConnectionError("synthetic lost answer")
+
+    return submit
+
+
+def test_submitting_and_unknown_outside_operations_keep_the_gateway_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent, release = Event(), Event()
+    with outside_review(tmp_path) as review:
+        monkeypatch.setattr(
+            OutsideService, "submit", staticmethod(_blocking_outside(sent, release))
+        )
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            approval = executor.submit(review.gateway.handle, review.decision())
+            try:
+                assert sent.wait(timeout=5)
+                assert review.phase() == "submitting"
+                # Another gateway of the project sees the journal without the command.
+                reader = SessionGateway(
+                    project=review.gateway.project, env={}, backend_id="deterministic"
+                )
+                try:
+                    submitting = reader.activity()
+                    submitting_drain = reader.drain(_drain(review=0), reopen_after=60)
+                finally:
+                    reader.stop()
+            finally:
+                release.set()
+            approval.result(timeout=5)
+        assert review.phase() == "unknown"
+        unknown = review.gateway.activity()
+        unknown_drain = review.gateway.drain(_drain(review=0), reopen_after=60)
+
+    assert submitting.outside_operations.submitting == 1
+    assert submitting.idle_seconds == 0
+    assert submitting_drain.reasons == ("outside-operation",)
+    assert unknown.outside_operations.unknown == 1
+    assert unknown.idle_seconds == 0
+    assert unknown_drain.reasons == ("outside-operation",)
+
+
+def test_the_report_holds_no_session_or_project_content(tmp_path: Path) -> None:
+    gateway = _running_gateway(tmp_path)
+    try:
+        gateway.handle(_command(CommandKind.CHAT, prompt=_PROMPT))
+        report = gateway.activity().model_dump(mode="json")
+        drain = gateway.drain(_drain(), reopen_after=60).model_dump(mode="json")
+    finally:
+        gateway.stop()
+    content = json.dumps([report, drain])
+    for fragment in ("session-1", "cohort-alpha", "sk-synthetic", str(tmp_path), "Summarize"):
+        assert fragment not in content
+    assert set(report) == set(GatewayActivity.model_fields)
+
+
+def test_the_gateway_produces_the_contract_examples(gateway: SessionGateway) -> None:
+    examples = Path(__file__).parents[3] / "fixtures/synthetic/platform-contract"
+    idle = json.loads((examples / "gateway-activity.idle.json").read_text())
+    drained = json.loads((examples / "gateway-drain.drained.json").read_text())
+    request = GatewayDrainRequest.model_validate_json(
+        (examples / "gateway-drain-request.json").read_text()
+    )
+    clock = _with_clock(gateway)
+    clock.now = datetime.fromisoformat(idle["last_command_at"]).timestamp()
+    operations = gateway._operations
+    operations.started_at = operations.last_command_at = operations.last_command_end = clock.now
+    clock.now = datetime.fromisoformat(idle["observed_at"]).timestamp()
+
+    assert gateway.activity().model_dump(mode="json") == idle
+    assert gateway.drain(request, reopen_after=120).model_dump(mode="json") == drained

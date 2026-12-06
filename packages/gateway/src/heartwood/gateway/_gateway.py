@@ -80,6 +80,7 @@ from heartwood.gateway._deployment import (
     read_manifest_sha256,
 )
 from heartwood.gateway._experiment_store import ExperimentStore
+from heartwood.gateway._gateway_activity import ActivityState, SessionSignals, session_signals
 from heartwood.gateway._gpu_environment import (
     GpuEnvironment,
 )
@@ -239,6 +240,12 @@ from heartwood.schemas.experiments import (
     ExperimentCollection,
     ExperimentExport,
     ExperimentExportBinding,
+)
+from heartwood.schemas.gateway_activity import (
+    DrainReason,
+    GatewayActivity,
+    GatewayDrainRequest,
+    GatewayDrainResult,
 )
 from heartwood.schemas.parallel_reviews import ParallelReviewPlan
 from heartwood.schemas.planning import PlanningEstimateRequest, PlanningProjection
@@ -756,7 +763,7 @@ class SessionGateway:
         self._session_command_locks: dict[str, Lock] = {}
         self._session_command_locks_lock = Lock()
         self._service_configurations: dict[str, _ServiceConfiguration] = {}
-        self._streams = EventStreamHub()
+        self._streams = EventStreamHub(clock=lambda: self._operations.clock())
         self._streaming_text: dict[str, str] = {}
         self._stream_revisions: dict[str, int] = {}
         self._streaming_active: set[str] = set()
@@ -895,10 +902,76 @@ class SessionGateway:
 
     @gateway_operation
     def handle(self, command: SessionCommand) -> SessionResult:
-        """Handle one command and publish emitted events."""
+        """Handle one command and publish emitted events.
+
+        A command waits while a platform drain decides and is refused after it drained.
+        """
         if {"experiment_export", "checkpoint_context"}.intersection(command.payload):
             raise CommandConflictError("Checkpoint bindings must be computed by the gateway")
-        return self._handle_command(command)
+        with self._operations.command():
+            return self._handle_command(command)
+
+    @gateway_operation
+    def activity(self) -> GatewayActivity:
+        """Report what runs in this gateway, without session or project content."""
+        return self._activity_state().report()
+
+    @gateway_operation
+    def drain(self, request: GatewayDrainRequest, *, reopen_after: float) -> GatewayDrainResult:
+        """Close session command admission if the gateway is idle under the project's limits.
+
+        The check and the close are one step: a command either runs before it, and the
+        answer is ``busy``, or waits for it and is refused after ``drained``. Admission
+        reopens after ``reopen_after`` seconds unless the gateway stops first.
+        """
+        status, reasons, reopens = self._operations.drain(
+            lambda: self._activity_state().busy_reasons(
+                idle_limit_seconds=request.idle_limit_seconds,
+                review_limit_seconds=request.review_limit_seconds,
+            ),
+            reopen_after=reopen_after,
+        )
+        return GatewayDrainResult(
+            status=cast(Literal["drained", "busy"], status),
+            reasons=cast(tuple[DrainReason, ...], reasons),
+            reopens_at=None if reopens is None else datetime.fromtimestamp(reopens, UTC),
+        )
+
+    def _activity_state(self) -> ActivityState:
+        signals: list[SessionSignals] = []
+        for summary in self.session_catalog.list():
+            session_id = summary.session_id
+            # Each journal is read under the state lock, as a session read does, so a
+            # served session's report is complete and other sessions keep their turn.
+            with self._state_lock:
+                service = self._services.get(session_id)
+                events = (
+                    FileSessionStore(self.sessions_root, session_id).replay_events()
+                    if service is None
+                    else service.replay_complete_reports()
+                )
+            signals.append(
+                session_signals(events, session_id=session_id, served=service is not None)
+            )
+        operations = self._operations
+        return ActivityState(
+            observed_at=operations.clock(),
+            drained=operations.drained,
+            commands=operations.commands,
+            last_command_at=operations.last_command_at,
+            sessions=tuple(signals),
+            client_connections=self._streams.connection_count(),
+            last_activity_at=max(
+                moment
+                for moment in (
+                    operations.started_at,
+                    operations.last_command_end,
+                    self._streams.last_closed_at,
+                    *(session.last_event_at for session in signals),
+                )
+                if moment is not None
+            ),
+        )
 
     def _handle_command(self, command: SessionCommand) -> SessionResult:
         """Handle one command; a session's worker answers without the gateway's locks.

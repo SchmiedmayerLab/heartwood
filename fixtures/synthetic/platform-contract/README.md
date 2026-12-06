@@ -57,3 +57,13 @@ It does not contact the server, establish transition history, or authenticate th
 `failure-states.json` lists each coded failure state of the platform contract with the diagnostic Heartwood shows for it.
 The gateway tests produce these states, using the deterministic service fakes for the model failures, and check the terminal and notebook presentation; the browser tests render the same file.
 Entries with the `model-discovery` surface are failures of model setup, which the terminal, browser and notebook report.
+
+## Activity and Drain
+
+`gateway-activity.idle.json` is an activity report of a gateway idle for 90 minutes, and `gateway-activity.review.json` one whose only activity is a review open for 29 hours.
+`gateway-drain-request.json` carries a one-hour idle limit and a one-day review limit; `gateway-drain.drained.json` and `gateway-drain.busy.json` are the two kinds of answer.
+A gateway test produces the idle report and the drained answer from a gateway with a fixed clock, and the schema tests validate every example.
+
+```bash
+uv run python packages/adapters/scripts/check_platform_response.py gateway-drain.schema.json fixtures/synthetic/platform-contract/gateway-drain.busy.json
+```
