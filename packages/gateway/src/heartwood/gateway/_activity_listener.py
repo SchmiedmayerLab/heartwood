@@ -14,6 +14,7 @@ subject; any other connection is closed before a request is read.
 from __future__ import annotations
 
 import asyncio
+import logging
 import ssl
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -38,6 +39,7 @@ from heartwood.gateway._gateway import SessionGateway
 from heartwood.gateway._lifecycle import GatewayClosedError
 from heartwood.schemas.gateway_activity import GatewayDrainRequest
 
+_LOGGER = logging.getLogger(__name__)
 _MAX_BODY_BYTES = 4096
 _ACTIVITY_PATH = "/platform/activity"
 _DRAIN_PATH = "/platform/drain"
@@ -122,8 +124,9 @@ class ActivityListenerApp:
                 send, status_code=503, body={"error": "gateway is shutting down or stopped"}
             )
             return
-        except Exception:
+        except Exception as error:
             # An unreadable session journal leaves the activity unknown; nothing is closed.
+            _LOGGER.warning("gateway activity is unavailable: %s: %s", type(error).__name__, error)
             await _send_json_response(
                 send, status_code=500, body={"error": "gateway activity is unavailable"}
             )

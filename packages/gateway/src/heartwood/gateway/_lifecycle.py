@@ -138,6 +138,9 @@ class GatewayOperations:
                 self._drained_until = self.monotonic() + reopen_after if drained else None
                 self._condition.notify_all()
         if not drained:
+            if not reasons:
+                # Shutdown began while the check ran.
+                raise GatewayClosedError("gateway is shutting down or stopped")
             return "busy", reasons, None
         return "drained", (), self.clock() + reopen_after
 
