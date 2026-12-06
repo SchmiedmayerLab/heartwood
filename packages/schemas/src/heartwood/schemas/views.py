@@ -150,6 +150,7 @@ type ComponentId = Annotated[
 type RequestName = Annotated[str, Field(pattern=_NAME, max_length=128)]
 type ViewString = Annotated[str, Field(max_length=MAX_STRING_LENGTH)]
 type InputString = Annotated[str, Field(max_length=MAX_INPUT_LENGTH)]
+type OptionValue = Annotated[str, Field(min_length=1, max_length=MAX_INPUT_LENGTH)]
 # The bounds on a union need their own JSON Schema; Pydantic would emit "ge" and "le",
 # which are not JSON Schema keywords, so validators of the generated schema ignored them.
 type ViewNumber = Annotated[
@@ -283,7 +284,7 @@ class ChoiceOption(_ViewModel):
     """One option of a choice picker."""
 
     label: DynamicString
-    value: Annotated[InputString, Field(min_length=1)]
+    value: OptionValue
 
 
 class ChoicePickerComponent(_Component):

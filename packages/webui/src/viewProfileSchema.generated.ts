@@ -60,7 +60,7 @@ export const viewProfileJsonSchema = {
       additionalProperties: false,
       properties: {
         label: { $ref: "#/$defs/DynamicString" },
-        value: { $ref: "#/$defs/heartwood__schemas__views__InputString__1" },
+        value: { $ref: "#/$defs/OptionValue" },
       },
       required: ["label", "value"],
       type: "object",
@@ -115,7 +115,7 @@ export const viewProfileJsonSchema = {
     ComponentId: { pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$", type: "string" },
     ControlArgument: {
       anyOf: [
-        { $ref: "#/$defs/heartwood__schemas__views__InputString__2" },
+        { $ref: "#/$defs/InputString" },
         { $ref: "#/$defs/ViewNumber" },
         { type: "boolean" },
         { $ref: "#/$defs/DataBinding" },
@@ -218,6 +218,7 @@ export const viewProfileJsonSchema = {
       type: "object",
     },
     Identifier: { pattern: "^[A-Za-z0-9_-]{1,64}$", type: "string" },
+    InputString: { maxLength: 256, type: "string" },
     JsonValue: {},
     ListComponent: {
       additionalProperties: false,
@@ -242,6 +243,7 @@ export const viewProfileJsonSchema = {
       required: ["id", "component", "label", "value"],
       type: "object",
     },
+    OptionValue: { maxLength: 256, minLength: 1, type: "string" },
     PlatformChangeRequest: {
       additionalProperties: false,
       properties: {
@@ -515,15 +517,6 @@ export const viewProfileJsonSchema = {
       type: "number",
     },
     ViewString: { maxLength: 2000, type: "string" },
-    heartwood__schemas__views__InputString__1: {
-      maxLength: 256,
-      minLength: 1,
-      type: "string",
-    },
-    heartwood__schemas__views__InputString__2: {
-      maxLength: 256,
-      type: "string",
-    },
   },
   $schema: "https://json-schema.org/draft/2020-12/schema",
   additionalProperties: false,
