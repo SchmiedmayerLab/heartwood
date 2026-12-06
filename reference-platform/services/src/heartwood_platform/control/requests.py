@@ -968,9 +968,14 @@ class Requests:
             ).fetchone()[0]
             request = self._load(state, requester, target)
             assert isinstance(request, PlatformRequest)
-            return Observed(
-                operation_id, "completed", f"The request {target} is {request.state}.", request
+            # The withdrawal completed either way; its reason says whether it withdrew the
+            # request, which a request decided before it arrived keeps.
+            reason = (
+                f"The request {target} is withdrawn."
+                if request.state == "withdrawn"
+                else f"The request {target} was already {request.state}; nothing was withdrawn."
             )
+            return Observed(operation_id, "completed", reason, request)
         reason = {
             "waiting": f"The request waits for the decision of an {existing.deciding_role}.",
             "applied": "A decider approved the request, and it was applied.",

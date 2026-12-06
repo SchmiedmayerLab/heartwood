@@ -267,8 +267,18 @@ def test_mcp_client_discovers_the_read_only_tools_and_receives_a_platform_estima
 
     tools, result = asyncio.run(session())
 
-    assert sorted(tool.name for tool in tools) == ["estimate_workload", "get_budgets"]
-    for tool in tools:
+    # The endpoint also serves the request tools, which the gateway's planning client
+    # does not call.
+    planning = [tool for tool in tools if tool.name in {"estimate_workload", "get_budgets"}]
+    assert len(planning) == 2
+    assert {tool.name for tool in tools} - {"estimate_workload", "get_budgets"} == {
+        "describe_platform_operations",
+        "propose_platform_change",
+        "submit_platform_change",
+        "get_platform_change",
+        "withdraw_platform_change",
+    }
+    for tool in planning:
         assert tool.annotations is not None
         assert tool.annotations.read_only_hint is True
     quote = PlatformEstimate.model_validate_json(json.dumps(result.structured_content))

@@ -542,7 +542,7 @@ def create_app(
 
         return read
 
-    planning = create_planning_app(launches, researchers, prices, ledger, clock)
+    planning = create_planning_app(launches, researchers, prices, ledger, clock, requests)
     launch_path = "/v1/researchers/{researcher}/projects/{project}/launch"
     return Starlette(
         routes=[
