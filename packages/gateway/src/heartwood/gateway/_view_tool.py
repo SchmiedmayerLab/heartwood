@@ -99,6 +99,8 @@ def present_view_tool() -> ClientToolSpec:
     description = (
         "Show the researcher a view of tables, metrics and references to Heartwood records.\n"
         f"{catalog['instructions']}\n"
+        'Shape: {"version": "1.0", "createSurface": {"surfaceId", "catalogId", '
+        '"components": [...], "dataModel": {...}}}\n'
         'Components have "id" and "component"; text or numbers may be bindings '
         '{"@path": "/x"}; a template is {"componentId", "path"}; a Control request is '
         '{"kind": "platform-request", "operation", "arguments"?}.\n'
