@@ -94,7 +94,8 @@ See [Action Review Settings](configuration.md#action-review-settings).
 ## Session Commands and Decisions
 
 A command uses `heartwood.session-command.v1` and names the same session as its route.
-The envelope has `command_id`, `session_id`, `kind`, `created_at`, and a JSON-object `payload`; `kind` is one of `chat`, `approve`, `deny`, `pause`, `resume`, `replay`, `audit.export`, or `workflow`.
+The envelope has `command_id`, `session_id`, `kind`, `created_at`, and a JSON-object `payload`; `kind` is one of `chat`, `approve`, `deny`, `pause`, `resume`, `replay`, `audit.export`, `workflow`, or `control.press`.
+A `control.press` payload names `view_event_id`, `control_id`, the template item `scope` inside a template, and the input `values` by data model path; see [Control Presses](../architecture/views.md#control-presses).
 Handlers validate the payload and current state, so a schema-valid command is not necessarily executable.
 
 ```json

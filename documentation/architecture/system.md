@@ -391,7 +391,7 @@ The [action-review evaluation](testing.md#action-review-evaluation) is the evide
 
 ## Outside Operations and Result Releases
 
-An outside operation is a worker tool call that would change state in a platform service.
+An outside operation is a worker tool call, or a researcher's [control press](views.md#control-presses) in an agent view, that would change state in a platform service.
 A result release sends an outside observation back to the worker's model.
 Both always require a researcher decision bound to exact content; no review mode allows them automatically.
 
@@ -412,6 +412,7 @@ An outside operation proceeds through these steps:
 5. The adapter's observation must name the same proposal, operation, project, and service.
    An uncertain dispatch is recorded as `unknown` and later resolved by status lookup, never by resubmission.
 
+A control press has no worker tool call: the proposal names the `view.presented` event as its proposing event and records the press with the researcher as actor and the view's origin, and the gateway checks again before dispatch that the view is current and the control still resolves to the request.
 A platform operation adds to the request the platform project context its observations must report, and the reviewed description of the work: for a submission, the platform's proposal and the estimate it refers to; for a cancellation, the earlier operation it names.
 The gateway proposes a cancellation only for an operation the session sent to the same service, and the identifier the service receives comes from that record ([Platform Job Operations](../operate/platform-contract.md#platform-job-operations)).
 

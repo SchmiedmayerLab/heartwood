@@ -426,6 +426,7 @@ cancel_tool = "cancel_task"
 | `capabilities_tool` | Read-only tool that declares the service's operations, their permissions and its optional capabilities; not selectable |
 | `proposal_tool` | Read-only tool that describes a submission before review; not selectable |
 | `cancel_tool` | Optional; a selectable tool that cancels an earlier operation named by `target_operation_id`; every other selectable tool submits work |
+| `request_tool` | Optional; the selectable submission tool that takes [platform requests from view controls](../architecture/views.md#control-presses), with the request as `change` |
 
 Each origin may appear once, and the section requires `[worker]`.
 Without the section, every research MCP server is refused.
