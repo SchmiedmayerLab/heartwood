@@ -49,10 +49,18 @@ jobs:
         run: uv run vulture
       - name: Type-check
         run: uv run mypy packages
+      # The reference platform's services with a Heartwood gateway: the tests import the
+      # services from the source tree, so the workspace lock holds no platform package.
+      - name: Type-check the gateway tests of the reference platform
+        env:
+          MYPYPATH: reference-platform/services/src:reference-platform/services/tests:.
+        run: uv run mypy reference-platform/tests/gateway
       - name: Check synthetic artifacts
         run: uv run heartwood-fixtures fixtures evals
       - name: Test with coverage
         run: uv run pytest --cov-report=xml
+      - name: Test the reference platform's services with a gateway
+        run: uv run pytest --no-cov reference-platform/tests/gateway
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
