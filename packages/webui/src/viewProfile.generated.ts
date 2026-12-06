@@ -38,13 +38,15 @@ export type ChildList = ComponentId[] | ChildTemplate;
 export type ComponentId = string;
 export type DynamicString = ViewString | DataBinding;
 export type ViewString = string;
-export type InputString = string;
+export type Heartwood_Schemas_Views__InputString__1 = string;
 export type Identifier = string;
 export type DynamicNumber = ViewNumber | DataBinding;
 export type ViewNumber = number;
 export type ControlRequest =
   PlatformRequest | PlatformChangeRequest | CommandRequest;
-export type ControlArgument = InputString | ViewNumber | boolean | DataBinding;
+export type ControlArgument =
+  Heartwood_Schemas_Views__InputString__2 | ViewNumber | boolean | DataBinding;
+export type Heartwood_Schemas_Views__InputString__2 = string;
 export type RequestName = string;
 export type JsonValue = any;
 
@@ -198,7 +200,7 @@ export interface ChoicePickerComponent {
  */
 export interface ChoiceOption {
   label: DynamicString;
-  value: InputString;
+  value: Heartwood_Schemas_Views__InputString__1;
 }
 /**
  * Label and value pairs.

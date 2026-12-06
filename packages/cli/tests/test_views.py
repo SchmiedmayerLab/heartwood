@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -215,3 +217,12 @@ def test_a_terminal_press_refuses_what_the_view_does_not_have(
 def test_an_input_repeated_by_a_template_is_named_by_its_path() -> None:
     with pytest.raises(PressError, match="data model path"):
         control_press(_rows_view(), 1, ["keep=yes"])
+
+
+def test_the_browser_fixture_of_terminal_lines_is_current() -> None:
+    # The browser compares its numbers, table cells and shares with these lines.
+    script = Path(__file__).parents[1] / "scripts" / "export_view_lines.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--check"], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr

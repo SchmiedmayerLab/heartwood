@@ -44,6 +44,7 @@ from heartwood.schemas.views import (
     ViewNode,
     ViewRecord,
     control_summary,
+    format_number,
     literal,
     origin_label,
 )
@@ -131,7 +132,7 @@ def _lines(
     elif isinstance(component, TableComponent):
         yield from _table(component, node.rows)
     elif isinstance(component, MetricComponent):
-        value = literal(component.value)
+        value = format_number(literal(component.value))
         unit = "" if component.unit is None else f" {_text(component.unit)}"
         comparison = "" if component.comparison is None else f" ({_text(component.comparison)})"
         yield f"{_text(component.label)}: {value}{unit}{comparison}"
@@ -194,7 +195,7 @@ def _cell(value: object) -> str:
         return "-"
     if isinstance(value, bool):
         return "yes" if value else "no"
-    text = display_safe_text(value)
+    text = display_safe_text(format_number(value) if isinstance(value, int | float) else value)
     return text if len(text) <= MAX_CELL_WIDTH else text[: MAX_CELL_WIDTH - 1] + "…"
 
 

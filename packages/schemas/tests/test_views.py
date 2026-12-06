@@ -31,6 +31,7 @@ from heartwood.schemas.views import (
     ViewOrigin,
     ViewRecord,
     ViewRefusedError,
+    format_number,
     validate_view,
     view_catalog_document,
     view_profile_schema,
@@ -780,3 +781,31 @@ def test_a_press_in_a_template_resolves_against_its_item() -> None:
     assert views.resolve_control(record, "ask", "/rows/1", {}).arguments == {"hours": 5}
     with pytest.raises(views.ControlRefusedError, match="no such control"):
         views.resolve_control(record, "ask", "", {})
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        (12, "12"),
+        (12.0, "12"),
+        (-0.0, "0"),
+        (0.81, "0.81"),
+        (1e-07, "0.0000001"),
+        (2.5e-10, "0.00000000025"),
+        (1e15, "1000000000000000"),
+        (123456789012345.6, "123456789012345.6"),
+    ],
+)
+def test_numbers_are_written_from_their_value(value: float, text: str) -> None:
+    assert format_number(value) == text
+
+
+def test_choice_options_have_a_value() -> None:
+    picker = {
+        "id": "choice",
+        "component": "ChoicePicker",
+        "options": [{"label": "None", "value": ""}],
+        "value": {"@path": "/choice"},
+    }
+    with pytest.raises(ViewRefusedError):
+        validate_view(json.dumps(_with_component(picker, choice=[])), _SYSTEM)

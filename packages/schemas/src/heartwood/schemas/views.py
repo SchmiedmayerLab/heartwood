@@ -25,6 +25,7 @@ import re
 import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from functools import cache
 from typing import Annotated, Any, Literal, Self
 
@@ -98,6 +99,7 @@ __all__ = [
     "ViewRecord",
     "ViewRefusedError",
     "control_summary",
+    "format_number",
     "literal",
     "origin_label",
     "resolve_control",
@@ -281,7 +283,7 @@ class ChoiceOption(_ViewModel):
     """One option of a choice picker."""
 
     label: DynamicString
-    value: InputString
+    value: Annotated[InputString, Field(min_length=1)]
 
 
 class ChoicePickerComponent(_Component):
@@ -637,6 +639,18 @@ def origin_label(origin: ViewOrigin) -> str | None:
     if origin.kind == "service":
         return f"Service view from {origin.service_id}: not verified by Heartwood"
     return None
+
+
+def format_number(value: float) -> str:
+    """Write a view number as every interface shows it, from its value alone.
+
+    JSON does not keep ``12.0`` apart from ``12``, so an integral value is written without a
+    fraction, and every other value in positional notation from its shortest round-trip
+    form, such as ``0.0000001`` for ``1e-07``.
+    """
+    if float(value).is_integer():
+        return str(int(value))
+    return format(Decimal(repr(float(value))), "f")
 
 
 def control_summary(request: ControlRequest) -> str:
