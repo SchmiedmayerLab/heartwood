@@ -489,6 +489,34 @@ class PlatformOperationObservation(_PlanningRecord):
         return self
 
 
+class PlatformChange(_PlanningRecord):
+    """An exact registry change that a person other than the requester decides.
+
+    The platform derives it from the requested change and its registry. ``basis`` is the
+    registry state the change depends on, recorded at ``registry_revision``; when that
+    state changes, the platform refuses the proposal or shows the request as stale. Like
+    every planning record, it authorizes nothing.
+    """
+
+    schema_version: Literal["heartwood.platform-change.v1"] = "heartwood.platform-change.v1"
+    kind: Text
+    project_id: Text
+    change: dict[str, JsonValue]
+    effects: tuple[Text, ...] = Field(min_length=1)
+    deciding_role: Text
+    registry_revision: Annotated[int, Field(ge=0)]
+    basis: dict[str, JsonValue]
+    proposed_at: AwareDatetime
+    valid_until: AwareDatetime
+
+    @model_validator(mode="after")
+    def valid_period(self) -> Self:
+        """A proposal is valid for a period after it was made."""
+        if self.valid_until <= self.proposed_at:
+            raise ValueError("a platform change is valid after it was proposed")
+        return self
+
+
 class PlatformOperationProposal(_PlanningRecord):
     """What the platform would run for exact operation arguments; it authorizes nothing.
 
@@ -507,6 +535,10 @@ class PlatformOperationProposal(_PlanningRecord):
     data_scope: Text
     destination: Text
     limitations: tuple[Text, ...] = ()
+    # The exact change of a request that another person decides, such as a member's role.
+    platform_change: PlatformChange | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def unique_limits(self) -> Self:
@@ -532,13 +564,21 @@ class PlatformOptionalCapability(_PlanningRecord):
     reason: Text | None = None
 
 
+class PlatformRequestKind(_PlanningRecord):
+    """A kind of request the caller may send, and the role of the person who decides it."""
+
+    kind: Text
+    deciding_role: Text
+
+
 class PlatformOperationCapabilities(_PlanningRecord):
     """Operations and optional capabilities a service declares; discovery authorizes nothing.
 
     ``permitted`` reports whether the calling project holds a permission when the platform
     discloses it. The platform checks every call again, and read access never implies
     permission to allocate resources or attach data. An optional capability that is not
-    listed is unavailable.
+    listed is unavailable. ``request_kinds`` lists the requests the caller may send, each
+    decided by a person other than the caller; a kind that is not listed is refused.
     """
 
     schema_version: Literal["heartwood.platform-operation-capabilities.v1"] = (
@@ -547,13 +587,15 @@ class PlatformOperationCapabilities(_PlanningRecord):
     service_id: Text
     operations: tuple[PlatformOperationCapability, ...] = Field(min_length=1)
     optional_capabilities: tuple[PlatformOptionalCapability, ...] = ()
+    request_kinds: tuple[PlatformRequestKind, ...] = ()
     limitations: tuple[Text, ...] = ()
 
     @model_validator(mode="after")
     def unique_entries(self) -> Self:
-        """Describe each tool and each optional capability once."""
+        """Describe each tool, optional capability and request kind once."""
         _unique([item.tool for item in self.operations], "declared operations")
         _unique([item.capability for item in self.optional_capabilities], "optional capabilities")
+        _unique([item.kind for item in self.request_kinds], "request kinds")
         return self
 
 

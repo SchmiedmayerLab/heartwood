@@ -655,11 +655,15 @@ A [research MCP destination](#research-mcp-servers) whose manifest entry has an 
 Each selectable tool at that origin submits work, except the cancellation tool.
 Besides its observation tool, the service provides:
 
-- a read-only capability tool that takes `project_id` and returns `heartwood.platform-operation-capabilities.v1`, with each operation it offers, the permission the platform requires for it, and the optional capabilities `gpu-resources`, `dataset-attachment` and `application-discovery` it offers the project;
-- a read-only proposal tool that takes `project_id`, the submission's `tool` and its `arguments`, and returns `heartwood.platform-operation-proposal.v1` with what the platform would run, its runtime profile, resource limits, data scope and results destination; and
+- a read-only capability tool that takes `project_id` and returns `heartwood.platform-operation-capabilities.v1`, with each operation it offers, the permission the platform requires for it, the optional capabilities `gpu-resources`, `dataset-attachment` and `application-discovery` it offers the project, and the `request_kinds` the caller may send, each with its `deciding_role`;
+- a read-only proposal tool that takes `project_id`, the submission's `tool` and its `arguments`, and returns `heartwood.platform-operation-proposal.v1` with what the platform would run, its runtime profile, resource limits, data scope and results destination, and for a request that another person decides a `platform_change`; and
 - optionally a cancellation tool that requires `target_operation_id` besides `project_id` and `operation_id`.
 
 Resource limits state the run time limit as the metric `duration` in seconds, and GPUs as the metric `gpu` with the GPU type as unit and the count as maximum.
+
+A `platform_change`, `heartwood.platform-change.v1`, describes a registry change that a person other than the requester decides: its `kind`, the project, the exact `change`, its `effects`, the `deciding_role`, the `registry_revision` and the `basis` it was proposed against, and its validity.
+The platform refuses a submission whose `basis` changed since the proposal, because the gateway sends the reviewed call without the proposal.
+Such a request is observed as `queued` while it waits, `completed` when it was approved and applied, `denied`, `cancelled` when it was withdrawn, and `failed` when it expired.
 
 ```mermaid
 sequenceDiagram
@@ -804,7 +808,7 @@ The classes are not an ordered permission hierarchy, an allowance for one class 
 | `launch-context.schema.json`, `budget-observation.schema.json` | Platform project binding and budget observations | Draft |
 | `workload-prediction.schema.json`, `platform-estimate.schema.json` | Predictions and platform estimates with coverage, units and validity | Draft |
 | `operation-set.schema.json`, `researcher-decision.schema.json`, `platform-authorization.schema.json`, `operation-observation.schema.json`, `planning-overview.schema.json` | Reviewed proposals, decisions, platform authorization and observed operations | Draft |
-| `operation-capabilities.schema.json`, `operation-proposal.schema.json` | Operations, permissions and optional capabilities a platform job service declares, and its proposal for a submission | Draft |
+| `operation-capabilities.schema.json`, `operation-proposal.schema.json` | Operations, permissions, optional capabilities and request kinds a platform service declares, and its proposal for a submission, with the platform change of a request | Draft |
 | `view.schema.json`, `view-catalog.json` | The [interface view](../architecture/views.md) profile `heartwood.view.v1` and its A2UI catalog `heartwood.view-catalog.v1` | Draft |
 
 The bundle does not export the deployment manifest or the worker profile; [Configuration and State](../reference/configuration.md#deployment-manifest) specifies them.
