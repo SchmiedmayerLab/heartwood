@@ -122,37 +122,35 @@ def test_a_worker_admits_the_tool_and_its_calls_are_classified_as_views() -> Non
     assert _tool_call(other).review_class == "other"
 
 
-def test_the_agent_tools_fit_the_smallest_supported_context_window(tmp_path: Path) -> None:
-    """The fixed prompt, with the view tool, leaves room for the conversation."""
+@pytest.mark.parametrize(
+    "native_tool_calling",
+    [
+        True,
+        pytest.param(
+            False,
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="With tools as prompt text the view tool exceeds the fixed prompt "
+                "budget of the minimum window; the remedy awaits a decision.",
+            ),
+        ),
+    ],
+    ids=["native", "text"],
+)
+def test_the_agent_tools_fit_the_smallest_supported_context_window(
+    tmp_path: Path, native_tool_calling: bool
+) -> None:
+    """The fixed prompt, with the view tool, leaves room for the researcher's turn."""
     workspace = tmp_path / "project"
     workspace.mkdir()
     input_tokens, output_tokens = managed_model_token_budgets(MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW)
-    llm = TestLLM.from_messages(
-        [Message(role="assistant", content=[TextContent(text="Done.")])],
-        max_input_tokens=input_tokens,
-    )
-
-    def factory(
-        callback: Callable[[Event], None], tokens: Callable[[LLMStreamChunk], None]
-    ) -> BaseConversation:
-        agent = backend._build_agent(llm, skills=[], workspace=workspace)
-        assert "present_view" in [tool.name for tool in agent.tools]
-        return LocalConversation(
-            agent=agent,
-            workspace=workspace,
-            persistence_dir=tmp_path / "openhands",
-            callbacks=[callback],
-            token_callbacks=[tokens],
-            visualizer=None,
-            delete_on_close=False,
-        )
-
     backend = OpenHandsSdkBackend(
         profile=ModelProfile(
             profile_id="managed",
             model="openai/local-model",
-            base_url="http://127.0.0.1:8765/v1",
-            policy_endpoint="http://127.0.0.1:8765/v1/chat/completions",
+            # Nothing listens here; the budget is checked before the first request.
+            base_url="http://127.0.0.1:9/v1",
+            policy_endpoint="http://127.0.0.1:9/v1/chat/completions",
             credential_kind="none",
             max_input_tokens=input_tokens,
             max_output_tokens=output_tokens,
@@ -161,12 +159,16 @@ def test_the_agent_tools_fit_the_smallest_supported_context_window(tmp_path: Pat
         persistence_dir=tmp_path / "openhands",
         conversation_key="budget",
         env={},
-        conversation_factory=factory,
+        native_tool_calling=native_tool_calling,
     )
     try:
-        (started,) = backend.submit_turn(session_id=_SESSION, prompt="Summarize the cohort.")
-        assert not isinstance(started, BackendErrorEvent)
-        assert backend.wait_for_idle(30)
+        tools = [tool.name for tool in backend._get_conversation().state.agent.tools]
+        assert "present_view" in tools
+        (started, *_rest) = backend.submit_turn(
+            session_id=_SESSION,
+            prompt="Summarize the synthetic cohort in data/cohort.csv and show the result.",
+        )
+        assert not isinstance(started, BackendErrorEvent), started
     finally:
         backend.close()
 
