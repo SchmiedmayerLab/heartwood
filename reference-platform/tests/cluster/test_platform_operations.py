@@ -11,7 +11,9 @@ The third researcher is a member of project demo only. Both launch a session in 
 obtain tokens for the control, data and job services. After the administrator removes the
 third researcher, the catalog, DRS and job services and the control service each refuse
 the third researcher's tokens, which were issued before the removal and have not expired,
-while the same calls succeed for the first researcher.
+while the same calls succeed for the first researcher. The catalog answers the former
+member's tool call with a tool error, because the control service refuses the member's
+launch context.
 """
 
 from __future__ import annotations
@@ -126,8 +128,36 @@ def _console_token(cluster: Cluster, pod: str) -> str:
     return token
 
 
+# Part 1 of the platform operations adds no member, so a rerun on a kept cluster puts the
+# third researcher back into demo's membership directly in the control service's
+# database. The insertion bypasses the journal and is test setup only.
+_READD = """
+import sqlite3, sys
+with sqlite3.connect("/var/lib/heartwood-control/control.sqlite3") as connection:
+    connection.execute(
+        "INSERT OR IGNORE INTO member VALUES ('demo', ?, 'researcher')", (sys.argv[1],)
+    )
+"""
+
+
+def _readd_third(cluster: Cluster) -> None:
+    result = cluster.kubectl(
+        "exec",
+        f"--namespace={PLATFORM}",
+        "heartwood-control-0",
+        "--",
+        "/opt/heartwood-platform/.venv/bin/python",
+        "-I",
+        "-c",
+        _READD,
+        THIRD,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.fixture(scope="module")
 def platform(cluster: Cluster, probe_image: str) -> Iterator[Platform]:
+    _readd_third(cluster)
     with probe(cluster, "hw-operations-probe", probe_image) as pod:
         try:
             yield Platform(
@@ -215,7 +245,7 @@ def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
     for token in (platform.third.control, platform.third.data, platform.third.jobs):
         assert claims(token)["exp"] > now
     assert _calls(platform, platform.third) == {
-        "catalog": (401, None),
+        "catalog": (200, True),
         "drs": (403, None),
         "jobs": (200, True),
         "control": (403, None),

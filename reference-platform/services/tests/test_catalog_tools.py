@@ -54,7 +54,6 @@ class Catalog:
             researchers,
             Operations(directory / "data.sqlite3"),
             self.context,
-            self.membership,
             hostname=_HOST,
             mount_path="/data",
             clock=lambda: _NOW,
@@ -337,9 +336,9 @@ def test_a_call_naming_another_project_or_without_a_session_is_refused(
 
 @pytest.mark.parametrize(
     "claims",
-    [{"aud": "heartwood-control"}, {"azp": "heartwood-cli"}, {"sub": _BOB, "azp": "hw-proj-other"}],
+    [{"aud": "heartwood-control"}, {"azp": "heartwood-cli"}],
 )
-def test_tokens_of_other_audiences_clients_or_non_members_are_refused(
+def test_tokens_of_other_audiences_or_clients_are_refused(
     catalog: tuple[Catalog, TestClient], claims: dict[str, Any]
 ) -> None:
     service, client = catalog
@@ -352,15 +351,18 @@ def test_a_member_removed_at_the_control_service_is_refused_with_a_valid_token(
     catalog: tuple[Catalog, TestClient],
 ) -> None:
     service, client = catalog
-    bob, alice = service.headers(_BOB), service.headers()
-    assert _rpc(client, bob, "tools/list", {}).status_code == 200
+    arguments = {"project_id": "demo", "operation_id": str(uuid4())}
+    assert _call(client, service.headers(_BOB), "list_datasets", **arguments)["isError"] is False
 
-    service.members["demo"].discard(_BOB)
+    # The control service refuses the launch context of a former member.
+    del service.contexts[(_BOB, "demo")]
 
-    assert _rpc(client, bob, "tools/list", {}).status_code == 401
-    assert _rpc(client, alice, "tools/list", {}).status_code == 200
-    service.registry_unavailable = True
-    assert _rpc(client, alice, "tools/list", {}).status_code == 401
+    refused = _call(client, service.headers(_BOB), "list_datasets", **arguments)
+    assert refused["isError"] is True
+    kept = _call(
+        client, service.headers(), "list_datasets", **{**arguments, "operation_id": str(uuid4())}
+    )
+    assert kept["isError"] is False
 
 
 def test_a_repeated_operation_returns_the_kept_observation_and_another_request_is_refused(

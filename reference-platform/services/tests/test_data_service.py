@@ -264,7 +264,6 @@ def test_a_member_removed_at_the_control_service_is_refused_with_a_valid_token(
     assert service.client.get(path, headers=bob).status_code == 403
     assert service.client.get(f"{path}/access/https", headers=bob).status_code == 403
     assert service.client.get(path, headers=alice).status_code == 200
-    assert _plan(service, {"subject": _BOB, "project": "demo"}).status_code == 403
 
 
 def test_an_unavailable_registry_refuses_every_read(service: Service) -> None:
@@ -272,7 +271,8 @@ def test_an_unavailable_registry_refuses_every_read(service: Service) -> None:
     path = "/ga4gh/drs/v1/objects/synthetic-cohort.participants.csv"
     response = service.client.get(path, headers=service.researcher())
     assert response.status_code == 502
-    assert _plan(service, {"subject": _BOB, "project": "demo"}).status_code == 502
+    # Volume plans do not ask back: the control service asks for them during a launch.
+    assert _plan(service, {"subject": _BOB, "project": "demo"}).status_code == 200
 
 
 def test_access_is_a_url_for_the_object_that_expires_with_its_size(service: Service) -> None:
@@ -327,14 +327,11 @@ def test_volume_plan_accepts_supported_oidc_subjects(subject: str) -> None:
     service = Service(registry={"demo": {subject}})
 
     assert _plan(service, {"subject": subject, "project": "demo"}).status_code == 200
-    assert _plan(service, {"subject": subject, "project": "other"}).status_code == 403
 
 
 @pytest.mark.parametrize(
     ("token", "body", "status"),
     [
-        ("control-token", {"subject": _BOB, "project": "other"}, 403),
-        ("control-token", {"subject": _BOB, "project": "missing"}, 403),
         ("control-token", {"subject": _BOB}, 400),
         ("control-token", {"subject": _BOB, "project": "demo", "extra": 1}, 400),
         ("control-token", {"subject": " researcher-2", "project": "demo"}, 400),
@@ -344,7 +341,7 @@ def test_volume_plan_accepts_supported_oidc_subjects(subject: str) -> None:
         ("unknown", {"subject": _BOB, "project": "demo"}, 401),
     ],
 )
-def test_access_plans_are_refused_to_other_callers_and_non_members(
+def test_access_plans_are_refused_to_other_callers_and_invalid_requests(
     service: Service, token: str, body: object, status: int
 ) -> None:
     assert _plan(service, body, token).status_code == status

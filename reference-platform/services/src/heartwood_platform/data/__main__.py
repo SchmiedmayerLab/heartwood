@@ -153,7 +153,6 @@ def build(
         researchers,
         Operations(settings.database),
         launch_context,
-        membership,
         hostname=settings.hostname,
         mount_path=settings.volume_mount_path,
         clock=clock,

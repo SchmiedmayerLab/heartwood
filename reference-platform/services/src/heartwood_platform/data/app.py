@@ -10,8 +10,9 @@ The DRS 1.5 read endpoints serve a Heartwood gateway, which calls them with a
 researcher's exchanged token: the project comes from the token, and only objects of that
 project exist for the caller. The control service asks for the access plan of a
 project data volume with its service account token and passes researcher and project
-as data. Every call asks the control service's registry whether the researcher is a
-member of the project, so a removed member is refused while their token is still valid.
+as data, after it checked the membership. Every DRS call asks the control service's
+registry whether the researcher is a member of the project, so a removed member is
+refused while their token is still valid.
 """
 
 from __future__ import annotations
@@ -166,9 +167,9 @@ def create_app(
 
     def volume_plan(request: Request, content: bytes) -> Response:
         services.verify(bearer(request))
+        # The control service, the only caller, authorized the member under the session's
+        # lock; asking it back here would wait for its own request.
         body = VolumePlanRequest.model_validate_json(content)
-        if not membership(body.subject, body.project):
-            raise _RefusedError(403, "not a member of the project")
         entries = catalog.entries(body.project)
         objects = []
         for found in entries:
