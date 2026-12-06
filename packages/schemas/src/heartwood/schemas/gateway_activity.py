@@ -24,6 +24,7 @@ _Count = Annotated[int, Field(ge=0, strict=True)]
 _Seconds = Annotated[int, Field(ge=0, strict=True)]
 # Thirty days bound a limit from project policy.
 _Limit = Annotated[int, Field(ge=0, le=2_592_000, strict=True)]
+_IdleLimit = Annotated[int, Field(ge=1, le=2_592_000, strict=True)]
 
 type DrainReason = Literal[
     "command",
@@ -99,7 +100,7 @@ class GatewayDrainRequest(_ActivityRecord):
     """A platform's request to close session command admission, ``POST /platform/drain``."""
 
     schema_version: Literal["heartwood.gateway-drain-request.v1"]
-    idle_limit_seconds: _Limit = Field(
+    idle_limit_seconds: _IdleLimit = Field(
         description=(
             "The project's idle limit: the gateway drains only when it measured at least this "
             "much idle time itself."

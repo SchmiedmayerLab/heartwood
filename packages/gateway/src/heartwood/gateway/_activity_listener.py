@@ -35,6 +35,7 @@ from heartwood.gateway._asgi import (
     _scope_string,
     _send_json_response,
 )
+from heartwood.gateway._deployment import DeploymentError
 from heartwood.gateway._gateway import SessionGateway
 from heartwood.gateway._lifecycle import GatewayClosedError
 from heartwood.schemas.gateway_activity import GatewayDrainRequest
@@ -106,9 +107,16 @@ class ActivityListenerApp:
                     return
                 try:
                     request = GatewayDrainRequest.model_validate_json(content)
-                except ValidationError:
+                except ValidationError as error:
+                    malformed = error.errors()[0]["type"] == "json_invalid"
                     await _send_json_response(
-                        send, status_code=422, body={"error": "invalid drain request"}
+                        send,
+                        status_code=400 if malformed else 422,
+                        body={
+                            "error": "request body must be valid JSON"
+                            if malformed
+                            else "invalid drain request"
+                        },
                     )
                     return
                 result = await asyncio.to_thread(
@@ -126,7 +134,12 @@ class ActivityListenerApp:
             return
         except Exception as error:
             # An unreadable session journal leaves the activity unknown; nothing is closed.
-            _LOGGER.warning("gateway activity is unavailable: %s: %s", type(error).__name__, error)
+            # Only the error's type and stable code: its text can name sessions or state paths.
+            _LOGGER.warning(
+                "gateway activity is unavailable: %s %s",
+                type(error).__name__,
+                getattr(error, "code", "without a code"),
+            )
             await _send_json_response(
                 send, status_code=500, body={"error": "gateway activity is unavailable"}
             )
@@ -167,7 +180,6 @@ def activity_listener_config(
         access_log=False,
         proxy_headers=False,
         server_header=False,
-        ssl_certfile=str(settings.certificate_file),
         ssl_context_factory=lambda _config, _default: context,
     )
 
@@ -196,6 +208,13 @@ def serve_activity_listener(
             daemon=True,
         )
         thread.start()
+        # The thread ends at once when the server cannot start, for example on a TLS failure.
+        while not server.started and thread.is_alive():
+            thread.join(timeout=0.05)
+        if not server.started:
+            raise DeploymentError(
+                "deployment-manifest", "the activity listener could not start serving"
+            )
         try:
             yield int(listener.getsockname()[1])
         finally:

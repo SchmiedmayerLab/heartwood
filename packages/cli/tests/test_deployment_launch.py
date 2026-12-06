@@ -580,6 +580,7 @@ def test_gateway_launch_serves_the_activity_listener_only_when_the_manifest_enab
         if isinstance(app, ActivityListenerApp):
             served[-1].append("activity")
             assert server.config.port == 8444
+            server.started = True
             return
         assert isinstance(app, GatewayAsgiApp)
         served[-1].append("gateway")

@@ -826,6 +826,8 @@ def activity_listener_openapi(*, api_version: str | None = None) -> dict[str, An
                                 }
                             },
                         },
+                        "404": {"description": "The path is not a listener call.", **error},
+                        "405": {"description": "The method is not the call's method.", **error},
                         "500": unknown,
                         "503": unavailable,
                     },
@@ -855,6 +857,9 @@ def activity_listener_openapi(*, api_version: str | None = None) -> dict[str, An
                                 }
                             },
                         },
+                        "400": {"description": "The request body is not valid JSON.", **error},
+                        "404": {"description": "The path is not a listener call.", **error},
+                        "405": {"description": "The method is not the call's method.", **error},
                         "413": {"description": "The request body exceeds 4 KiB.", **error},
                         "422": {"description": "The request fails validation.", **error},
                         "500": unknown,

@@ -8,24 +8,32 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
+import socket
 import ssl
+import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 from uuid import uuid4
 
 import httpx
 import pytest
 import tomli_w
+import uvicorn
 
 from heartwood.gateway import ProjectContext, SessionGateway, load_project_deployment
-from heartwood.gateway._activity_listener import serve_activity_listener
+from heartwood.gateway._activity_listener import ActivityListenerApp, serve_activity_listener
 from heartwood.gateway._deployment import DeploymentError
+from heartwood.gateway._lifecycle import GatewayClosedError
 from heartwood.gateway._project import ProjectStateError
 from heartwood.schemas import PolicyProfile
 from heartwood.schemas.gateway_activity import GatewayActivity, GatewayDrainResult
 from packages.gateway.tests.activity_certificates import Credentials, activity_credentials
 
-_DRAIN = {"schema_version": "heartwood.gateway-drain-request.v1", "idle_limit_seconds": 0}
+_DRAIN = {"schema_version": "heartwood.gateway-drain-request.v1", "idle_limit_seconds": 60}
 
 
 @pytest.fixture
@@ -39,6 +47,8 @@ def listener(tmp_path: Path, credentials: Credentials) -> Iterator[str]:
     gateway = SessionGateway(
         project=ProjectContext(tmp_path / "project"), env={}, backend_id="deterministic"
     )
+    # The gateway has been idle for an hour, longer than the drain's idle limit.
+    gateway._operations.started_at -= 3600
     try:
         with serve_activity_listener(gateway, credentials.settings) as port:
             yield f"https://127.0.0.1:{port}"
@@ -61,7 +71,10 @@ def test_the_configured_client_reads_activity_and_drains(
     with _client(credentials, "control") as client:
         activity = client.get(f"{listener}/platform/activity")
         drain = client.post(f"{listener}/platform/drain", json=_DRAIN)
-        invalid = client.post(f"{listener}/platform/drain", json={"idle_limit_seconds": -1})
+        invalid = client.post(
+            f"{listener}/platform/drain", json={**_DRAIN, "idle_limit_seconds": 0}
+        )
+        malformed = client.post(f"{listener}/platform/drain", content=b"{not json")
         oversized = client.post(f"{listener}/platform/drain", content=b"{" * 8192)
         wrong_method = client.get(f"{listener}/platform/drain")
         unknown = client.get(f"{listener}/sessions")
@@ -71,7 +84,7 @@ def test_the_configured_client_reads_activity_and_drains(
     assert drain.status_code == 200
     result = GatewayDrainResult.model_validate(drain.json())
     assert result.status == "drained"
-    assert (invalid.status_code, oversized.status_code) == (422, 413)
+    assert (invalid.status_code, malformed.status_code, oversized.status_code) == (422, 400, 413)
     assert (wrong_method.status_code, unknown.status_code) == (405, 404)
 
 
@@ -147,3 +160,90 @@ def test_the_manifest_enables_the_listener_and_checks_its_files(
     credentials.settings.key_file.chmod(0o640)
     with pytest.raises(ProjectStateError, match="owner-only"):
         load_project_deployment(_manifest(tmp_path, settings), project_root=workspace)
+
+
+@pytest.mark.parametrize("probe", ["tls-1.2", "session-ticket"])
+def test_the_listener_requires_tls_1_3_and_issues_no_session_ticket(
+    listener: str, credentials: Credentials, probe: str
+) -> None:
+    context = ssl.create_default_context(cafile=credentials.settings.client_ca_file)
+    context.load_cert_chain(
+        credentials.directory / "control.crt", credentials.directory / "control.key"
+    )
+    port = int(listener.rsplit(":", 1)[1])
+    if probe == "tls-1.2":
+        context.maximum_version = ssl.TLSVersion.TLSv1_2
+        with pytest.raises(ssl.SSLError), socket.create_connection(("127.0.0.1", port)) as raw:
+            context.wrap_socket(raw, server_hostname="127.0.0.1")
+        return
+    with (
+        socket.create_connection(("127.0.0.1", port)) as raw,
+        context.wrap_socket(raw, server_hostname="127.0.0.1") as connection,
+    ):
+        connection.sendall(
+            b"GET /platform/activity HTTP/1.1\r\nHost: listener\r\nConnection: close\r\n\r\n"
+        )
+        response = b""
+        while chunk := connection.recv(4096):
+            response += chunk
+        assert response.startswith(b"HTTP/1.1 200")
+        assert connection.version() == "TLSv1.3"
+        # A ticket would have arrived with the response; none is issued.
+        assert connection.session is None or not connection.session.has_ticket
+
+
+class _App:
+    """Call the listener's ASGI app with a gateway that fails the way a test needs."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def activity(self) -> GatewayActivity:
+        raise self.error
+
+    def __call__(self, path: str, method: str = "GET") -> tuple[int, dict[str, object]]:
+        app = ActivityListenerApp(self, reopen_after_seconds=60)  # type: ignore[arg-type]
+        sent: list[dict[str, object]] = []
+
+        async def receive() -> dict[str, object]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict[str, object]) -> None:
+            sent.append(message)
+
+        asyncio.run(app({"type": "http", "path": path, "method": method}, receive, send))
+        body = next(message["body"] for message in sent if message["type"] == "http.response.body")
+        assert isinstance(body, bytes)
+        return cast(int, sent[0]["status"]), json.loads(body)
+
+
+def test_an_unreadable_journal_answers_500_and_logs_only_type_and_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    error = DeploymentError("deployment-manifest", "session-secret at /protected/state")
+    with caplog.at_level(logging.WARNING, logger="heartwood.gateway._activity_listener"):
+        status, body = _App(error)("/platform/activity")
+    assert (status, body) == (500, {"error": "gateway activity is unavailable"})
+    assert [record.getMessage() for record in caplog.records] == [
+        "gateway activity is unavailable: DeploymentError HW-DEPLOY-001"
+    ]
+    assert _App(GatewayClosedError("stopping"))("/platform/activity")[0] == 503
+
+
+def test_a_listener_that_cannot_start_stops_the_launch(
+    tmp_path: Path, credentials: Credentials, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(_server: uvicorn.Server, **_kwargs: object) -> None:
+        raise OSError("synthetic startup failure")
+
+    monkeypatch.setattr(uvicorn.Server, "run", fail)
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={}, backend_id="deterministic")
+    try:
+        with (
+            pytest.raises(DeploymentError, match="could not start"),
+            serve_activity_listener(gateway, credentials.settings),
+        ):
+            pytest.fail("the launch continued without a listener")
+    finally:
+        gateway.stop()

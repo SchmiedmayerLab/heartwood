@@ -32,7 +32,11 @@ from heartwood.core_adapter.external_actions import (
 )
 from heartwood.gateway import ProjectContext, RestGateway, RestRequest, SessionGateway
 from heartwood.gateway._gateway_activity import ActivityState
-from heartwood.gateway._lifecycle import GatewayDrainedError, GatewayOperations
+from heartwood.gateway._lifecycle import (
+    GatewayClosedError,
+    GatewayDrainedError,
+    GatewayOperations,
+)
 from heartwood.schemas.gateway_activity import GatewayActivity, GatewayDrainRequest
 from heartwood.session import CommandKind, SessionCommand
 from packages.gateway.tests.outside_retry_fixtures import OutsideService, outside_review
@@ -68,7 +72,8 @@ def _command(kind: CommandKind, *, number: int = 0, **payload: object) -> Sessio
 
 
 def _drain(idle: int = 0, review: int | None = None) -> GatewayDrainRequest:
-    return GatewayDrainRequest(
+    # Test-only: an idle limit of zero, which a request cannot carry, checks activity alone.
+    return GatewayDrainRequest.model_construct(
         schema_version="heartwood.gateway-drain-request.v1",
         idle_limit_seconds=idle,
         review_limit_seconds=review,
@@ -433,3 +438,51 @@ def test_the_gateway_produces_the_contract_examples(gateway: SessionGateway) -> 
 
     assert gateway.activity().model_dump(mode="json") == idle
     assert gateway.drain(request, reopen_after=120).model_dump(mode="json") == drained
+
+
+def test_shutdown_during_a_drain_check_answers_closed(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checking, release = Event(), Event()
+    check = gateway._activity_state
+
+    def blocked_check() -> ActivityState:
+        checking.set()
+        assert release.wait(timeout=5)
+        return check()
+
+    monkeypatch.setattr(gateway, "_activity_state", blocked_check)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        drain = executor.submit(gateway.drain, _drain(), reopen_after=60)
+        assert checking.wait(timeout=5)
+        gateway._operations.close_admission()
+        release.set()
+        with pytest.raises(GatewayClosedError):
+            drain.result(timeout=5)
+    assert not gateway._operations.drained
+
+
+@pytest.mark.parametrize("closing", ["releasing", "reconciling"])
+def test_a_session_whose_worker_still_closes_counts_as_running(
+    tmp_path: Path, closing: str
+) -> None:
+    gateway = _running_gateway(tmp_path)
+    try:
+        gateway.handle(_command(CommandKind.CHAT, prompt="Plan"))
+        with gateway._state_lock:
+            service = gateway._services.pop("session-1")
+            if closing == "releasing":
+                gateway._releasing["session-1"] = (service, None)
+            else:
+                gateway._reconciling.add("session-1")
+        try:
+            report = gateway.activity()
+        finally:
+            with gateway._state_lock:
+                gateway._releasing.pop("session-1", None)
+                gateway._reconciling.discard("session-1")
+                gateway._services["session-1"] = service
+        assert report.running_turns == 1
+        assert report.idle_seconds == 0
+    finally:
+        gateway.stop()
