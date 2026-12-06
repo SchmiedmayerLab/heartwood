@@ -84,9 +84,10 @@ def test_the_tool_description_carries_the_catalog_instructions_and_schemas() -> 
 
     assert spec.name == "present_view"
     assert catalog["instructions"] in spec.description
+    lines = spec.description.splitlines()
     for name in (*catalog["components"], "ReferenceTarget", "TableColumn"):
-        assert f"- {name}: " in spec.description
-    assert "id: text or binding" in spec.description
+        assert any(line.startswith(f"{name} {{") for line in lines)
+    assert "ReferenceTarget {kind: project|" in spec.description
     assert spec.parameters["required"] == ["view"]
 
 
