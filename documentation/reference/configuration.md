@@ -151,6 +151,7 @@ checkpoint_evidence = false
 | `[[mcp_destinations]]` | Optional origins for research MCP servers; requires `[worker]`; see [MCP Destinations](#mcp-destinations) |
 | `[identity]` | Optional OpenID Connect client and researcher; required by `identity-proxy` ingress and refused with every other mode; see [Identity](#identity) |
 | `[planning]` | Optional planning service and platform launch context; requires `[identity]`; see [Planning Service](#planning-service) |
+| `[activity_listener]` | Optional listener for the platform's activity and drain calls; see [Activity Listener](#activity-listener) |
 
 Any other key, at any level, is rejected.
 The manifest must be an absolute path that traverses no symbolic link, lie outside the research directory and the state root, be a regular file of at most 64 KiB owned by root or the gateway user, and not be writable by group or others.
@@ -456,6 +457,33 @@ audience = "heartwood-control"
 
 Without a live sign-in the planning service counts as unavailable, and an exchange the identity provider refuses counts as refused.
 The gateway reads the launch context once at start, and a changed `[planning]` table stops dispatch until the next start.
+
+### Activity Listener
+
+The `[activity_listener]` table enables a second listener with the platform's [activity and drain calls](../operate/platform-contract.md#activity-and-drain).
+Without it, the gateway serves no such listener.
+
+```toml
+[activity_listener]
+host = "0.0.0.0"
+port = 8444
+certificate_file = "/etc/heartwood/activity/tls.crt"
+key_file = "/etc/heartwood/activity/tls.key"
+client_ca_file = "/etc/heartwood/activity/ca.crt"
+client_subject = "CN=heartwood-control,O=Heartwood"
+reopen_after_seconds = 120
+```
+
+| Key | Requirement |
+|---|---|
+| `host`, `port` | Address and port the listener binds; a bind failure stops the launch |
+| `certificate_file`, `key_file` | Absolute PEM files of the listener's certificate chain and private key; the key must be unreadable by group and others |
+| `client_ca_file` | Absolute PEM file of the certificate authorities that issue the platform client's certificate |
+| `client_subject` | The client certificate's exact subject as an RFC 4514 distinguished name |
+| `reopen_after_seconds` | Optional; seconds after a `drained` answer until session commands are admitted again if the gateway keeps running, from 1 to 3600; default 120 |
+
+The three files follow the [rules for operator files](#identity), and the gateway does not start when they do not load as a TLS 1.3 server context.
+[Activity Listener](../operate/security.md#activity-listener) describes the caller authentication.
 
 ## Credential Binding Names
 

@@ -77,6 +77,8 @@ These locks coordinate gateway processes; they do not stop older binaries or sep
 
 Shutdown closes admission to the gateway API, waits up to five seconds for accepted calls, and then stops model transfers and session services.
 If work is still active, shutdown reports failure and keeps session ownership and the gateway lease so it can be retried; REST requests to a stopped gateway return `503`.
+A platform asks a running gateway whether it may stop with the [activity and drain calls](../operate/platform-contract.md#activity-and-drain).
+A drain checks the gateway's activity and closes session command admission in one step, and the platform's stop then runs this shutdown.
 
 ## Agent Worker
 

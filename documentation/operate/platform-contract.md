@@ -453,6 +453,71 @@ The [Gateway API reference](../reference/gateway-api.md) explains command envelo
 Proxies must support unbuffered streaming and WebSocket upgrades.
 A successful HTTP exchange does not establish that an asynchronous research action completed.
 
+### Activity and Drain
+
+A platform that stops idle gateways reads the gateway's own activity instead of proxy traffic.
+The [`[activity_listener]`](../reference/configuration.md#activity-listener) table of the deployment manifest enables a second listener with two calls, described by `activity-listener.openapi.json`.
+Without the table the gateway serves no listener.
+The listener accepts only TLS 1.3 connections with a client certificate from the configured authority whose subject equals the configured subject, and closes any other connection before it reads a request.
+
+`GET /platform/activity` returns `heartwood.gateway-activity.v1`:
+
+```json
+{
+  "schema_version": "heartwood.gateway-activity.v1",
+  "observed_at": "2026-03-02T14:00:00Z",
+  "admission": "open",
+  "last_command_at": "2026-03-01T09:00:00Z",
+  "commands": 0,
+  "running_turns": 0,
+  "open_reviews": 1,
+  "oldest_review_age_seconds": 104400,
+  "outside_operations": {"submitting": 0, "unknown": 0},
+  "client_connections": 0,
+  "idle_seconds": 0
+}
+```
+
+| Signal | Counted when |
+|---|---|
+| `commands` | A session command is in progress |
+| `running_turns` | A session that this gateway serves has an agent turn in progress |
+| `open_reviews` | A session's review waits for a decision, including reviews retained from an earlier gateway run |
+| `outside_operations` | An outside operation is `submitting` or has an `unknown` outcome |
+| `client_connections` | A browser, terminal or notebook event stream is open |
+
+Any of these keeps `idle_seconds` at zero.
+Otherwise `idle_seconds` is the time since the latest of the gateway's start, the end of the last session command, the close of the last event stream and the last journaled session event, so a turn that ends without a command starts the idle time when it ends.
+The gateway measures the time itself, so the platform's clock does not affect it.
+The report contains counts, ages and times only, and no session identifier, conversation content, file name, token or project data.
+
+`POST /platform/drain` takes `heartwood.gateway-drain-request.v1` with the project's idle limit and, optionally, its review limit:
+
+```json
+{
+  "schema_version": "heartwood.gateway-drain-request.v1",
+  "idle_limit_seconds": 3600,
+  "review_limit_seconds": 86400
+}
+```
+
+The gateway answers `heartwood.gateway-drain.v1`.
+`drained` means session command admission is closed and nothing runs; `reopens_at` is when admission reopens unless the gateway stops first, after the manifest's `reopen_after_seconds`.
+`busy` lists its reasons: `command`, `agent-turn`, `review`, `outside-operation`, `client-connection`, or `recent-activity` when nothing runs but the gateway's idle time is below the idle limit.
+Open reviews older than the review limit do not count, so a gateway whose only activity is such reviews drains; the reviews stay in the session journal for the next launch.
+Without a review limit, every open review keeps the gateway busy.
+
+The check and the close are one step under the gateway's command admission:
+
+- A command in progress makes the answer `busy` with `command`.
+- A command that arrives while the check runs waits for the answer; after `busy` it runs, after `drained` it is refused with `HW-INGRESS-006`.
+- A command that finished before the check counts as activity, so a drain with an idle limit answers `busy` with `recent-activity`.
+
+While drained, session commands receive `503` with `HW-INGRESS-006` and the activity report shows `admission` `drained`; reads, event streams and settings stay available.
+A later `busy` answer, or the reopening time, reopens admission.
+Each new drain checks again, and a `drained` answer sets a new reopening time.
+Stopping a drained gateway follows the ordinary [shutdown](../architecture/system.md#process-ownership).
+
 ### Outside Operation Admission
 
 A trusted Python embedding can connect platform services to the research session.
@@ -726,6 +791,8 @@ The classes are not an ordered permission hierarchy, an allowance for one class 
 | `policy-profile.schema.json` | `heartwood.policy-profile.v1`, the policy in the deployment manifest, including permitted data destinations | Current |
 | `model-connections.schema.json` | `heartwood.model-connections.v1`, including data-handling descriptors | Current |
 | `usage-summary.schema.json` | `heartwood.project-usage-summary.v1`, content-free project counts and outcomes served at `GET /project/usage-summary` | Current |
+| `activity-listener.openapi.json` | The [activity listener](#activity-and-drain) calls and its client certificate security scheme | Current |
+| `gateway-activity.schema.json`, `gateway-drain-request.schema.json`, `gateway-drain.schema.json` | `heartwood.gateway-activity.v1`, `heartwood.gateway-drain-request.v1` and `heartwood.gateway-drain.v1` | Current |
 | `model-metadata.schema.json` | Model protocol, capability and eligibility declarations | Draft |
 | `data-classification.schema.json` | The data-class vocabulary | Draft |
 | `mcp-service.schema.json`, `mcp-tool-annotations.schema.json` | Deployment service references and required tool annotations | Draft |
@@ -763,9 +830,10 @@ uv run python packages/adapters/scripts/check_platform_response.py model-catalog
 uv run python packages/adapters/scripts/check_platform_response.py mcp-tools tools-result.json
 uv run python packages/adapters/scripts/check_platform_response.py mcp-tasks fixtures/synthetic/platform-contract/mcp-tasks.json
 uv run python packages/adapters/scripts/check_platform_response.py planning-overview.schema.json fixtures/synthetic/platform-contract/batch.overview.json
+uv run python packages/adapters/scripts/check_platform_response.py gateway-activity.schema.json fixtures/synthetic/platform-contract/gateway-activity.review.json
 ```
 
-The first argument is `model-catalog`, `mcp-tools`, `mcp-tasks` or a draft schema filename.
+The first argument is `model-catalog`, `mcp-tools`, `mcp-tasks`, a draft schema filename, or the filename of an activity listener schema.
 The checker never contacts a service.
 It prints a JSON report with its `checks` and `limitations` and exits with status 0, or prints "Response could not be read or failed contract validation." and exits with status 1.
 
@@ -774,7 +842,7 @@ It prints a JSON report with its `checks` and `limitations` and exits with statu
 | `model-catalog` | Page structure and unique, nonempty model identifiers | Model metadata, eligibility, protocol behavior, other pages |
 | `mcp-tools` | Descriptions, unique names, four explicit boolean annotations, object input and output schema syntax | Schema references, tool calls, other pages, safety claims |
 | `mcp-tasks` | Each exchange in a transcript of `server_capabilities` and `request`/`response` pairs against the pinned Tasks definitions | Transition history, input lineage, the complete core protocol |
-| Draft schema | Structure and the owning parser's cross-field consistency | Issuer identity, referenced document bytes, current validity |
+| Draft or activity listener schema | Structure and the owning parser's cross-field consistency | Issuer identity, referenced document bytes, current validity |
 
 Annotations and output schemas are optional upstream but required by this profile.
 An empty catalog or tool list is valid for an identity with nothing available.

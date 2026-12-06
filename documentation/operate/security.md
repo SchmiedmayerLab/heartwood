@@ -245,6 +245,17 @@ Heartwood does not terminate public TLS.
 With `--tls-certificate` and `--tls-key`, `heartwood gateway serve` accepts only TLS connections on its port, so a proxy can reach it over TLS and must verify its certificate; the options require an `https` public origin.
 Outside `identity-proxy` mode Heartwood does not authenticate end users; the platform proxy must do so and strip client-supplied forwarding and identity headers.
 
+## Activity Listener
+
+The [activity listener](platform-contract.md#activity-and-drain) runs only when the deployment manifest contains an [`[activity_listener]`](../reference/configuration.md#activity-listener) table, and listens on its own address and port.
+It accepts only TLS 1.3 with a client certificate that chains to `client_ca_file` and whose subject equals `client_subject` exactly.
+A connection without a certificate, with a certificate from another authority, or with another subject is closed before the gateway reads a request, so no call is answered.
+The listener does not check certificate revocation; a compromised client key is replaced by issuing the listener's authority anew.
+Its caller can read the activity report and close session command admission for at most `reopen_after_seconds` per drain, and nothing else: it cannot send commands, read sessions or change settings.
+The report contains counts, ages and times only.
+The gateway contains no platform-specific caller authentication, and the listener needs no platform account rights.
+Network policy should admit only the platform's control service to the listener port.
+
 ## Launch Capability
 
 Every API request, server-sent event stream and WebSocket requires a process-lifetime capability.

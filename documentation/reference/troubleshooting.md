@@ -654,6 +654,13 @@ The first session read after the provider is reachable again and that interval h
 Operators check that `provider_url` is reachable from the gateway, that `ca_file` holds the authority of the provider's certificate, and that the discovery document's `issuer` equals the configured `issuer`.
 The discovery document's authorization, token and key endpoints must lie on the origin of `issuer` or of `provider_url`.
 
+### `HW-INGRESS-006`: The Platform Is Stopping This Idle Gateway
+
+The platform found the gateway idle and [drained](../operate/platform-contract.md#activity-and-drain) it before stopping it, so the gateway accepts no session commands.
+The command was not recorded and nothing ran.
+Send it again after the session restarts.
+If the platform does not stop the gateway, command admission reopens after the manifest's `reopen_after_seconds`, and the command is accepted again.
+
 ## Browser Access
 
 If the browser page does not open:
