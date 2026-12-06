@@ -219,7 +219,12 @@ class Platform:
         # The time of platform requests and invitations, which tests move forward.
         self.now = _NOW
         self.invitations = Invitations(
-            self.registry, self.journal, _id, InvitationPolicy(), clock=lambda: self.now
+            self.registry,
+            self.journal,
+            _id,
+            secrets.token_bytes(32),
+            InvitationPolicy(),
+            clock=lambda: self.now,
         )
         self.operations = Operations(
             self.registry,

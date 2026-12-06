@@ -102,6 +102,13 @@ class InviteMember(_Operation):
     any_email: bool = False
 
 
+class RevokeInvitation(_Operation):
+    """Revoke an open invitation of a project, so its code no longer redeems."""
+
+    kind: Literal["invitation.revoke"]
+    invitation: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{16}$")]
+
+
 class SetAllocation(_Operation):
     """Set the amount allocated to a project's budget; an administrator operation."""
 
@@ -136,6 +143,7 @@ class DeleteSession(_SessionOperation):
 Operation = Annotated[
     CreateProject
     | InviteMember
+    | RevokeInvitation
     | RemoveMember
     | SetRole
     | SetAllocation
@@ -147,6 +155,7 @@ Operation = Annotated[
 Kind = Literal[
     "project.create",
     "member.invite",
+    "invitation.revoke",
     "member.remove",
     "role.set",
     "allocation.set",
@@ -157,6 +166,7 @@ Kind = Literal[
 KINDS: tuple[Kind, ...] = (
     "project.create",
     "member.invite",
+    "invitation.revoke",
     "member.remove",
     "role.set",
     "allocation.set",
@@ -167,12 +177,19 @@ KINDS: tuple[Kind, ...] = (
 # Kinds that change projects, members, roles or allocations, which follow the chart
 # values in the values mode.
 REGISTRY_KINDS: frozenset[str] = frozenset(
-    {"project.create", "member.invite", "member.remove", "role.set", "allocation.set"}
+    {
+        "project.create",
+        "member.invite",
+        "invitation.revoke",
+        "member.remove",
+        "role.set",
+        "allocation.set",
+    }
 )
 # Kinds that act outside the database after they are decided.
 _ACTING_KINDS = frozenset({"member.remove", "session.launch", "session.stop", "session.delete"})
 _ADMINISTRATOR_KINDS = frozenset({"project.create", "allocation.set"})
-_OWNER_KINDS = frozenset({"member.invite", "member.remove", "role.set"})
+_OWNER_KINDS = frozenset({"member.invite", "invitation.revoke", "member.remove", "role.set"})
 
 
 def journaled(operation: Mapping[str, object]) -> dict[str, object]:
@@ -292,6 +309,15 @@ class Operations:
         """Return the verified journal."""
         return self._journal.entries()
 
+    def may_manage_members(self, subject: str, project: str) -> bool:
+        """Return whether a subject owns a project or holds the administrator role."""
+        with self._registry.change() as state:
+            return state.is_administrator(subject) or state.role(subject, project) == "owner"
+
+    def researcher_id(self, subject: str) -> str:
+        """Return the researcher identifier of a subject."""
+        return self._researcher_id(subject)
+
     def subject_of(self, researcher: str) -> str | None:
         """Return the subject of a researcher identifier, or None for nobody known."""
         return self._subject(researcher)
@@ -343,8 +369,9 @@ class Operations:
         details: dict[str, object] = {}
         with self._registry.change() as state:
             refusal = self._refusal(operation, caller, actor, target, state, approval, details)
-            if "invitation" in details:
-                recorded["invitation"] = details["invitation"]
+            issued = details.get("invitation")
+            if isinstance(issued, dict):
+                recorded["invitation"] = issued["id"]
             if refusal is not None:
                 append(state, "refused", refusal.reason)
             else:
@@ -410,6 +437,13 @@ class Operations:
         try:
             if isinstance(operation, InviteMember):
                 return self._invite(operation, subject, state)
+            if isinstance(operation, RevokeInvitation):
+                if self.invitations is None:
+                    raise OperationRefusedError(403, "invitations are not offered")
+                try:
+                    self.invitations.revoke(state, operation.project, operation.invitation)
+                except LookupError:
+                    raise OperationRefusedError(404, "no open invitation") from None
             if isinstance(operation, CreateProject):
                 state.create_project(
                     Project(
@@ -452,9 +486,11 @@ class Operations:
             state, operation.project, operation.role, operation.email, inviter
         )
         return {
-            "invitation": issued.invitation,
-            "code": issued.code,
-            "expires_at": issued.expires_at.isoformat(),
+            "invitation": {
+                "id": issued.invitation,
+                "code": issued.code,
+                "expires_at": issued.expires_at.isoformat(),
+            }
         }
 
     def _revoke(self, subject: str, project: str) -> bool:

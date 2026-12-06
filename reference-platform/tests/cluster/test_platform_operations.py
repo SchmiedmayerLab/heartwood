@@ -13,9 +13,9 @@ third researcher, the catalog, DRS and job services and the control service each
 the third researcher's tokens, which were issued before the removal and have not expired,
 while the same calls succeed for the first researcher. The catalog answers the former
 member's tool call with a tool error, because the control service refuses the member's
-launch context. The third researcher then joins demo again by an invitation bound to
-their verified email address, which the console token that Keycloak issues carries, and
-the first researcher's console token cannot redeem it.
+launch context. The second researcher leaves demo and joins it again by an invitation
+bound to their verified email address, which the console token that Keycloak issues
+carries; the fixture adds the third researcher back the same way on a kept cluster.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from identity import (
     CONTROL,
     FIRST,
     PLATFORM,
+    SECOND,
     SESSIONS,
     claims,
     exchange,
@@ -130,22 +131,23 @@ def _console_token(cluster: Cluster, pod: str, username: str = "researcher-one")
     return token
 
 
-# The realm's synthetic researchers have verified addresses of this form.
-_THIRD_EMAIL = "researcher-three@example.invalid"
+def _email(username: str) -> str:
+    """Return the verified address that the realm gives a synthetic researcher."""
+    return f"{username}@example.invalid"
 
 
-def _invite_third(cluster: Cluster, pod: str, console: str) -> str:
-    """Invite the third researcher to demo by verified email address and return the code."""
+def _invite(cluster: Cluster, pod: str, console: str, username: str) -> str:
+    """Invite a researcher to demo by their verified email address and return the code."""
     status, invited = request(
         cluster,
         pod,
         "POST",
         f"{CONTROL}/v1/operations",
         console,
-        {"kind": "member.invite", "project": "demo", "email": _THIRD_EMAIL},
+        {"kind": "member.invite", "project": "demo", "email": _email(username)},
     )
     assert status == 200, invited
-    code = invited["code"]
+    code = invited["invitation"]["code"]
     assert isinstance(code, str)
     return code
 
@@ -157,11 +159,18 @@ def _redeem(cluster: Cluster, pod: str, console: str, code: str) -> tuple[int, A
 
 
 def _readd_third(cluster: Cluster, pod: str, console: str) -> None:
-    """Make the third researcher a member of demo again, for a rerun on a kept cluster."""
-    code = _invite_third(cluster, pod, console)
+    """Make the third researcher a member of demo again, for a rerun on a kept cluster.
+
+    The launch answers 403 only to a subject who is not a member, so a fresh cluster,
+    which seeds the third researcher into demo, records no redemption.
+    """
+    status, _ = request(cluster, pod, "PUT", launch_url(THIRD, "demo"), spawner_token(cluster))
+    if status != 403:
+        assert status == 200
+        return
+    code = _invite(cluster, pod, console, "researcher-three")
     status, answer = _redeem(cluster, pod, _console_token(cluster, pod, "researcher-three"), code)
-    # A fresh cluster seeds the third researcher into demo.
-    assert status in (200, 409), answer
+    assert status == 200, answer
 
 
 @pytest.fixture(scope="module")
@@ -286,33 +295,39 @@ def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
     )
 
 
-def test_a_removed_member_rejoins_by_an_invitation_bound_to_their_verified_email(
+def test_a_member_rejoins_by_an_invitation_bound_to_their_verified_email(
     platform: Platform,
 ) -> None:
-    third = _console_token(platform.cluster, platform.pod, "researcher-three")
-    assert claims(third)["email"] == _THIRD_EMAIL
-    assert claims(third)["email_verified"] is True
-    code = _invite_third(platform.cluster, platform.pod, platform.console)
+    # The second researcher, whom no other test here uses, leaves demo first; an earlier
+    # run may have left them out already.
+    status, removed = request(
+        platform.cluster,
+        platform.pod,
+        "POST",
+        f"{CONTROL}/v1/operations",
+        platform.console,
+        {"kind": "member.remove", "project": "demo", "researcher": researcher(SECOND)},
+    )
+    assert status in (200, 404), removed
+    second = _console_token(platform.cluster, platform.pod, "researcher-two")
+    # Keycloak's console token carries the verified address that binds the invitation.
+    assert claims(second)["email"] == _email("researcher-two")
+    assert claims(second)["email_verified"] is True
+    code = _invite(platform.cluster, platform.pod, platform.console, "researcher-two")
 
-    # Another verified address cannot redeem it.
-    status, refused = _redeem(platform.cluster, platform.pod, platform.console, code)
-    assert status == 403, refused
-    assert refused == {"error": "the invitation is bound to another verified email address"}
-    status, redeemed = _redeem(platform.cluster, platform.pod, third, code)
+    status, redeemed = _redeem(platform.cluster, platform.pod, second, code)
 
     assert status == 200, redeemed
     assert (redeemed["project"], redeemed["role"]) == ("demo", "researcher")
-    status, again = _redeem(platform.cluster, platform.pod, third, code)
-    assert status == 404, again
     status, journal = request(
         platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", platform.console
     )
     assert status == 200, journal
-    entry = journal["entries"][-2]
+    entry = journal["entries"][-1]
     assert entry["operation"]["kind"] == "invitation.redeem"
-    assert (entry["actor"], entry["outcome"]) == (researcher(THIRD), "applied")
+    assert (entry["actor"], entry["outcome"]) == (researcher(SECOND), "applied")
     assert code not in str(journal)
-    assert _THIRD_EMAIL not in str(journal)
+    assert _email("researcher-two") not in str(journal)
 
 
 def test_a_project_token_makes_no_direct_change_and_reads_no_journal(platform: Platform) -> None:

@@ -260,6 +260,9 @@ class Registry:
         connection = sqlite3.connect(self._path, timeout=30, isolation_level=None)
         try:
             connection.execute("PRAGMA foreign_keys = ON")
+            # Removed and replaced values, such as a redacted email address, leave no copy
+            # in the database file.
+            connection.execute("PRAGMA secure_delete = ON")
             connection.execute("BEGIN IMMEDIATE")
             yield connection
             connection.execute("COMMIT")

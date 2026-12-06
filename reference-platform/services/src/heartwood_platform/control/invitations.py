@@ -9,18 +9,21 @@
 An owner or an administrator invites with ``member.invite`` and receives the code once,
 in the answer to the invitation or to the approval of an invitation request; nothing
 returns it again. The registry keeps only the code's SHA-256 digest, and of an expected
-email address only its digest. An invitation expires after its lifetime and is redeemed
-once, by the subject of the console token that presents the code; an invitation bound
-to an email address is redeemed only by a token whose verified email claim is that
-address. Failed redemptions are limited per subject. Each invitation, redemption,
-refused redemption and expiry is journaled with the invitation's identifier, never with
-the code or the email address.
+email address only a digest keyed with the platform's key. An invitation expires after
+its lifetime, may be revoked while it is open, and is redeemed once, by the subject of
+the console token that presents the code; an invitation bound to an email address is
+redeemed only by a token whose verified email claim is that address. Failed
+redemptions are limited per subject. Each invitation, redemption, refused redemption,
+revocation and expiry is journaled with the invitation's identifier, never with the
+code or the email address.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import secrets
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -45,7 +48,7 @@ CREATE TABLE IF NOT EXISTS invitation (
     inviter TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('open', 'redeemed', 'expired')),
+    state TEXT NOT NULL CHECK (state IN ('open', 'redeemed', 'expired', 'revoked')),
     redeemed_by TEXT
 ) STRICT;
 CREATE TABLE IF NOT EXISTS redemption_failure (
@@ -96,9 +99,26 @@ class RedemptionRefusedError(Exception):
         self.reason = reason
 
 
-def email_digest(email: str) -> str:
-    """Return the digest of an email address, compared without regard to case."""
-    return hashlib.sha256(email.strip().lower().encode()).hexdigest()
+def email_digest(email: str, key: bytes) -> str:
+    """Return the keyed digest of an email address, compared without regard to case.
+
+    The address is normalized to NFC and case-folded, so two spellings of one address
+    have one digest, and the key keeps a digest from confirming a guessed address.
+    """
+    normalized = unicodedata.normalize("NFC", email.strip()).casefold()
+    return hmac.new(key, normalized.encode(), hashlib.sha256).hexdigest()
+
+
+@dataclass(frozen=True)
+class OpenInvitation:
+    """An invitation that may still be redeemed, as owners and administrators see it."""
+
+    invitation: str
+    role: Role
+    email_bound: bool
+    inviter: str
+    created_at: datetime
+    expires_at: datetime
 
 
 class Invitations:
@@ -109,11 +129,16 @@ class Invitations:
         registry: Registry,
         journal: Journal,
         researcher_id: Callable[[str], str],
+        email_key: bytes,
         policy: InvitationPolicy = InvitationPolicy(),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        """Keep invitations next to the registry, journaling with researcher identifiers."""
+        """Keep invitations next to the registry, journaling with researcher identifiers.
+
+        ``email_key`` keys the digests of expected email addresses.
+        """
         self._registry = registry
+        self._email_key = email_key
         self._journal = journal
         self._researcher_id = researcher_id
         self.policy = policy
@@ -151,13 +176,49 @@ class Invitations:
                 project,
                 role,
                 _digest(issued.code),
-                None if email is None else email_digest(email),
+                None if email is None else self.email_digest(email),
                 inviter,
                 now.isoformat(),
                 issued.expires_at.isoformat(),
             ),
         )
         return issued
+
+    def email_digest(self, email: str) -> str:
+        """Return the keyed digest of an email address."""
+        return email_digest(email, self._email_key)
+
+    def revoke(self, state: RegistryState, project: str, invitation: str) -> None:
+        """Revoke an open invitation of a project in the transaction that decides it."""
+        self.expire(state, self._clock())
+        revoked = state.connection.execute(
+            "UPDATE invitation SET state = 'revoked'"
+            " WHERE id = ? AND project_id = ? AND state = 'open'",
+            (invitation, project),
+        )
+        if not revoked.rowcount:
+            raise LookupError(invitation)
+
+    def open(self, project: str) -> list[OpenInvitation]:
+        """Return a project's open invitations, without codes or email addresses."""
+        with self._registry.change() as state:
+            self.expire(state, self._clock())
+            rows = state.connection.execute(
+                "SELECT id, role, email_sha256 IS NOT NULL, inviter, created_at, expires_at"
+                " FROM invitation WHERE project_id = ? AND state = 'open' ORDER BY created_at",
+                (project,),
+            ).fetchall()
+        return [
+            OpenInvitation(
+                invitation=row[0],
+                role=row[1],
+                email_bound=bool(row[2]),
+                inviter=row[3],
+                created_at=datetime.fromisoformat(row[4]),
+                expires_at=datetime.fromisoformat(row[5]),
+            )
+            for row in rows
+        ]
 
     def redeem(self, caller: Researcher | ConsoleUser, body: RedemptionBody) -> dict[str, object]:
         """Make the caller a member of the invitation's project, once.
@@ -196,7 +257,7 @@ class Invitations:
             elif row[3] is not None and (
                 caller.email is None
                 or not caller.email_verified
-                or email_digest(caller.email) != row[3]
+                or self.email_digest(caller.email) != row[3]
             ):
                 refusal = RedemptionRefusedError(
                     403, "the invitation is bound to another verified email address"

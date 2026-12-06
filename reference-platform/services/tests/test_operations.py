@@ -71,6 +71,7 @@ def _operation(kind: str, actor: str) -> dict[str, Any]:
             "email": None,
             "any_email": False,
         },
+        "invitation.revoke": {"kind": kind, "project": "demo", "invitation": "0" * 16},
         "member.remove": {"kind": kind, "project": "demo", "researcher": _id(_TARGET)},
         "role.set": {"kind": kind, "project": "demo", "researcher": _id(_TARGET), "role": "owner"},
         "allocation.set": {"kind": kind, "project": "demo", "category": "inference", "amount": "7"},
@@ -88,7 +89,7 @@ def _allowed(role: str, token: str, kind: str) -> bool:
         return True
     if kind in {"project.create", "allocation.set"}:
         return False
-    if kind in {"member.invite", "member.remove", "role.set"}:
+    if kind in {"member.invite", "invitation.revoke", "member.remove", "role.set"}:
         return role == "owner"
     return True
 
@@ -96,7 +97,8 @@ def _allowed(role: str, token: str, kind: str) -> bool:
 def _sent(recorded: object) -> object:
     """Return a journaled operation as it was sent; the journal holds no email address."""
     assert isinstance(recorded, dict)
-    sent = {key: value for key, value in recorded.items() if key != "invitation"}
+    issued = recorded.get("kind") == "member.invite"
+    sent = {key: value for key, value in recorded.items() if not (issued and key == "invitation")}
     if "email_bound" in sent:
         assert sent.pop("email_bound") is False
         sent["email"] = None
@@ -132,6 +134,12 @@ def test_every_role_and_token_kind_is_decided_for_every_kind(
             ]
         )
     body = _operation(kind, subject_session)
+    if kind == "invitation.revoke":
+        # An open invitation of demo, issued without an entry of its own.
+        with platform.registry.change() as state:
+            body["invitation"] = platform.invitations.create(
+                state, "demo", "researcher", None, _OWNER
+            ).invitation
 
     response = platform.client.post(
         "/v1/operations", json=body, headers=_headers(platform, subject, token)
@@ -150,7 +158,13 @@ def test_every_role_and_token_kind_is_decided_for_every_kind(
         assert response.json() == {"error": decided["reason"]}
         return
     assert response.status_code == 200, response.text
-    if kind in {"project.create", "member.invite", "role.set", "allocation.set"}:
+    if kind in {
+        "project.create",
+        "member.invite",
+        "invitation.revoke",
+        "role.set",
+        "allocation.set",
+    }:
         assert [entry["outcome"] for entry in entries] == ["applied"]
         assert response.json()["sequence"] == 0
     else:

@@ -370,15 +370,17 @@ def create_app(
         service = offered_requests()
         caller = researchers.verify_caller(_bearer(request))
         submitted = service.submit(caller, SubmissionBody.model_validate_json(body))
-        return JSONResponse(service.json(submitted))
+        return JSONResponse(service.json(submitted, reveal=isinstance(caller, ConsoleUser)))
 
-    def observed_json(service: Requests, observed: Observed) -> Response:
+    def observed_json(service: Requests, observed: Observed, *, reveal: bool) -> Response:
         return JSONResponse(
             {
                 "operation_id": observed.operation_id,
                 "status": observed.status,
                 "reason": observed.reason,
-                "request": None if observed.request is None else service.json(observed.request),
+                "request": None
+                if observed.request is None
+                else service.json(observed.request, reveal=reveal),
             }
         )
 
@@ -394,13 +396,16 @@ def create_app(
                 operation_id,
                 None if project is None else _PROJECT_ID.validate_python(project),
             ),
+            reveal=isinstance(caller, ConsoleUser),
         )
 
     def withdraw_request(request: Request, body: bytes) -> Response:
         service = offered_requests()
         caller = researchers.verify_caller(_bearer(request))
         return observed_json(
-            service, service.withdraw(caller, WithdrawalBody.model_validate_json(body))
+            service,
+            service.withdraw(caller, WithdrawalBody.model_validate_json(body)),
+            reveal=isinstance(caller, ConsoleUser),
         )
 
     def pending_requests(request: Request) -> Response:
@@ -414,6 +419,31 @@ def create_app(
         sequence = _REQUEST.validate_python(request.path_params["request"])
         decided, reported = service.decide(caller, sequence, DecisionBody.model_validate_json(body))
         return JSONResponse({**service.json(decided), **reported})
+
+    def open_invitations(request: Request) -> Response:
+        if operations is None or operations.invitations is None:
+            raise AuthenticationError("no invitations are offered")
+        caller = researchers.verify_caller(_bearer(request))
+        project = _PROJECT_ID.validate_python(request.path_params["project"])
+        if not isinstance(caller, ConsoleUser) or not operations.may_manage_members(
+            caller.subject, project
+        ):
+            return _error(403, "the invitations of a project need its owner or an administrator")
+        return JSONResponse(
+            {
+                "invitations": [
+                    {
+                        "invitation": item.invitation,
+                        "role": item.role,
+                        "email_bound": item.email_bound,
+                        "inviter": operations.researcher_id(item.inviter),
+                        "created_at": item.created_at.isoformat(),
+                        "expires_at": item.expires_at.isoformat(),
+                    }
+                    for item in operations.invitations.open(project)
+                ]
+            }
+        )
 
     def redeem_invitation(request: Request, body: bytes) -> Response:
         if operations is None or operations.invitations is None:
@@ -536,6 +566,7 @@ def create_app(
             Route("/v1/operations", bounded(operation), methods=["POST"]),
             Route("/v1/journal", handled(journal)),
             Route("/v1/invitations/redemption", bounded(redeem_invitation), methods=["POST"]),
+            Route("/v1/projects/{project}/invitations", handled(open_invitations)),
             Route("/v1/projects/{project}/request-kinds", handled(request_kinds)),
             Route("/v1/requests/proposals", bounded(propose_request), methods=["POST"]),
             Route("/v1/requests", bounded(submit_request), methods=["POST"]),

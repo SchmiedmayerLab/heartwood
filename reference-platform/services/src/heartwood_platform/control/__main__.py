@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import ssl
 import sys
@@ -415,6 +417,8 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
             registry,
             journal,
             lambda subject: researcher_id(issuer, subject, researcher_key),
+            # A key of its own, derived from the researcher identifier key.
+            hmac.new(researcher_key, b"heartwood-invitation-email", hashlib.sha256).digest(),
             InvitationPolicy(
                 lifetime=timedelta(hours=settings.invitations.lifetime_hours),
                 email_by_default=settings.invitations.email_by_default,

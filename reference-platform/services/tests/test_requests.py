@@ -361,7 +361,12 @@ def test_a_submission_needs_a_current_proposal(platform: Platform) -> None:
     assert stale.status_code == 409
     assert stale.json() == {
         "error": "the proposal is stale: the registry changed since it was proposed",
-        "current": {"deciding_role": "owner", "member_role": "owner", "member_since": bob},
+        "current": {
+            "deciding_role": "owner",
+            "requester_since": _since(platform, _ALICE),
+            "member_role": "owner",
+            "member_since": bob,
+        },
     }
     assert _propose(platform, console, _REMOVE).status_code == 200
     platform.now += timedelta(seconds=PROPOSAL_SECONDS)
@@ -382,6 +387,7 @@ def test_a_proposal_names_the_exact_change_its_effects_and_the_registry_revision
         "deciding_role": "owner",
         "member_role": "researcher",
         "member_since": bob,
+        "requester_since": _since(platform, _ALICE),
     }
     assert first.effects == (f"Researcher {_id(_BOB)} becomes an owner of demo.",)
     assert (first.valid_until - first.proposed_at).total_seconds() == PROPOSAL_SECONDS
@@ -414,11 +420,13 @@ def test_a_stale_waiting_request_is_shown_with_the_current_state_and_can_only_be
         "deciding_role": "owner",
         "member_role": "researcher",
         "member_since": bob,
+        "requester_since": _since(platform, _ALICE),
     }
     assert shown["current"] == {
         "deciding_role": "owner",
         "member_role": "owner",
         "member_since": bob,
+        "requester_since": _since(platform, _ALICE),
     }
     approved = _decide(platform, _OWNER, request["request"], "approve")
     assert approved.status_code == 409
@@ -763,6 +771,7 @@ def test_an_administrator_denies_a_request_whose_owners_left(platform: Platform)
         "deciding_role": "administrator",
         "member_role": "researcher",
         "member_since": _since(platform, _BOB),
+        "requester_since": _since(platform, _OWNER),
     }
     assert _decide(platform, _ADMIN, request["request"], "approve").status_code == 409
     denied = _decide(platform, _ADMIN, request["request"], "deny")

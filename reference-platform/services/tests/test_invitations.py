@@ -10,16 +10,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from heartwood_platform.control.invitations import InvitationPolicy
+from heartwood_platform.control.invitations import InvitationPolicy, email_digest
 from httpx2 import Response
 from test_control_app import _ALICE, _BOB, Platform, _id
 from test_operations import _ADMIN, _OUTSIDER, _OWNER, _platform
-from test_requests import _REMOVE, _decide, _propose, _request, _session, _since, _submit
+from test_requests import _REMOVE, _ROLE, _decide, _propose, _request, _session, _since, _submit
 
 _EMAIL = "Invitee@Example.invalid"
 
@@ -72,9 +73,9 @@ def test_an_owner_or_administrator_receives_the_code_once_and_nothing_stores_it(
     assert invited.status_code == 200, invited.text
     body = invited.json()
     assert body["outcome"] == "applied"
-    code = body["code"]
+    code = body["invitation"]["code"]
     assert len(code) == 32
-    assert body["expires_at"] == (platform.now + timedelta(hours=72)).isoformat()
+    assert body["invitation"]["expires_at"] == (platform.now + timedelta(hours=72)).isoformat()
     (entry,) = platform.journal.entries()
     assert entry["operation"] == {
         "kind": "member.invite",
@@ -82,7 +83,7 @@ def test_an_owner_or_administrator_receives_the_code_once_and_nothing_stores_it(
         "role": "owner",
         "any_email": False,
         "email_bound": True,
-        "invitation": body["invitation"],
+        "invitation": body["invitation"]["id"],
     }
     # Neither the code nor the email address is kept: the database holds their digests.
     for secret in (code, _EMAIL, _EMAIL.lower()):
@@ -96,14 +97,32 @@ def test_a_researcher_invites_by_request_and_the_decider_alone_receives_the_code
     assert _invite(platform, _ALICE).status_code == 403
     session = _session(platform, _ALICE)
     change = {"kind": "member.invite", "project": "demo", "role": "researcher", "email": _EMAIL}
-    request = _request(platform, session, change, operation_id="operation-1")
+    proposed = _propose(platform, session, change)
+    assert _EMAIL not in " ".join(proposed.json()["effects"])
+    submitted = _submit(platform, session, change, "operation-1")
+    request = submitted.json()
     assert request["deciding_role"] == "owner"
+    # A session sees whether its request binds an address, never the address.
+    assert request["change"]["email_bound"] is True
+    assert _EMAIL not in submitted.text
+    # The decider sees the address in the listing; the address waits in the database
+    # only while the request does.
+    (listed,) = platform.client.get("/v1/requests", headers=platform.console(_OWNER)).json()[
+        "requests"
+    ]
+    assert listed["change"]["email"] == _EMAIL
+    assert _EMAIL.encode() in _stored(platform)
 
     approved = _decide(platform, _OWNER, request["request"], "approve")
 
     assert approved.status_code == 200, approved.text
-    code = approved.json()["code"]
+    code = approved.json()["invitation"]["code"]
     assert approved.json()["state"] == "applied"
+    # The invitation's report is nested and leaves the request's own expiry as it was.
+    assert approved.json()["expires_at"] == request["expires_at"]
+    assert approved.json()["invitation"]["expires_at"] != request["expires_at"]
+    assert _EMAIL.encode() not in _stored(platform)
+    assert approved.json()["change"]["email_bound"] is True
     # The requester's observation, which a session's agent reads, has no code, nor has the
     # journal or any later listing.
     observed = platform.client.get(
@@ -111,6 +130,7 @@ def test_a_researcher_invites_by_request_and_the_decider_alone_receives_the_code
     )
     assert observed.json()["status"] == "completed"
     assert code not in observed.text
+    assert _EMAIL not in observed.text
     assert code not in _journal_text(platform)
     assert _EMAIL not in _journal_text(platform)
     assert code.encode() not in _stored(platform)
@@ -126,7 +146,7 @@ def test_an_invitation_to_an_unknown_project_is_refused(platform: Platform) -> N
 
 
 def test_redemption_makes_the_redeemer_a_member_once(platform: Platform) -> None:
-    code = _invite(platform, _OWNER, role="owner").json()["code"]
+    code = _invite(platform, _OWNER, role="owner").json()["invitation"]["code"]
 
     redeemed = _redeem(platform, _OUTSIDER, code)
 
@@ -147,14 +167,14 @@ def test_redemption_makes_the_redeemer_a_member_once(platform: Platform) -> None
 
 
 def test_a_member_does_not_redeem_an_invitation_to_their_project(platform: Platform) -> None:
-    code = _invite(platform, _OWNER).json()["code"]
+    code = _invite(platform, _OWNER).json()["invitation"]["code"]
     assert _redeem(platform, _ALICE, code).status_code == 409
     # The invitation stays open for somebody else.
     assert _redeem(platform, _OUTSIDER, code).status_code == 200
 
 
 def test_a_project_token_redeems_nothing(platform: Platform) -> None:
-    code = _invite(platform, _OWNER).json()["code"]
+    code = _invite(platform, _OWNER).json()["invitation"]["code"]
     session = _session(platform, _ALICE)
     refused = platform.client.post(
         "/v1/invitations/redemption", json={"code": code}, headers=session
@@ -176,7 +196,7 @@ def test_a_project_token_redeems_nothing(platform: Platform) -> None:
 def test_a_code_bound_to_an_email_address_needs_that_verified_claim(
     platform: Platform, claims: dict[str, Any], status: int
 ) -> None:
-    code = _invite(platform, _OWNER, email=_EMAIL).json()["code"]
+    code = _invite(platform, _OWNER, email=_EMAIL).json()["invitation"]["code"]
     redeemed = _redeem(platform, _OUTSIDER, code, **claims)
     assert redeemed.status_code == status, redeemed.text
     if status == 403:
@@ -210,19 +230,19 @@ def test_an_invitation_expires_after_its_lifetime(platform: Platform) -> None:
     invited = _invite(platform, _OWNER).json()
     platform.now += timedelta(hours=72)
 
-    expired = _redeem(platform, _OUTSIDER, invited["code"])
+    expired = _redeem(platform, _OUTSIDER, invited["invitation"]["code"])
 
     assert expired.status_code == 404
     outcomes = [
         (entry["outcome"], _operation(entry).get("invitation"))
         for entry in platform.journal.entries()
     ]
-    assert ("expired", invited["invitation"]) in outcomes
-    assert outcomes[-1] == ("refused", invited["invitation"])
+    assert ("expired", invited["invitation"]["id"]) in outcomes
+    assert outcomes[-1] == ("refused", invited["invitation"]["id"])
 
 
 def test_failed_redemptions_are_limited_per_subject(platform: Platform) -> None:
-    code = _invite(platform, _OWNER).json()["code"]
+    code = _invite(platform, _OWNER).json()["invitation"]["code"]
     for attempt in range(5):
         assert _redeem(platform, _OUTSIDER, f"wrong-code-{attempt:010d}").status_code == 404
     entries = len(platform.journal.entries())
@@ -273,7 +293,7 @@ def test_a_member_who_left_and_joined_again_makes_an_earlier_request_stale(
     waiting = _request(platform, platform.console(_ALICE), _REMOVE)
     removed = platform.client.post("/v1/operations", json=_REMOVE, headers=platform.console(_OWNER))
     assert removed.status_code == 200
-    code = _invite(platform, _OWNER).json()["code"]
+    code = _invite(platform, _OWNER).json()["invitation"]["code"]
     assert _redeem(platform, _BOB, code).status_code == 200
     with platform.registry.change() as state:
         assert state.role(_BOB, "demo") == "researcher"
@@ -287,7 +307,140 @@ def test_a_member_who_left_and_joined_again_makes_an_earlier_request_stale(
         "deciding_role": "owner",
         "member_role": "researcher",
         "member_since": after,
+        "requester_since": _since(platform, _ALICE),
     }
     # A new proposal about the current membership is accepted.
     assert _propose(platform, platform.console(_ALICE), _REMOVE).status_code == 200
     assert _submit(platform, platform.console(_ALICE), _REMOVE).status_code == 200
+
+
+@pytest.mark.parametrize("outcome", ["deny", "withdraw"])
+def test_a_closed_invitation_request_keeps_no_address(platform: Platform, outcome: str) -> None:
+    console = platform.console(_ALICE)
+    change = {"kind": "member.invite", "project": "demo", "email": _EMAIL}
+    request = _request(platform, console, change, operation_id="operation-1")
+    # The requester in the console sees the address of their waiting request.
+    assert request["change"]["email"] == _EMAIL
+    if outcome == "deny":
+        assert _decide(platform, _OWNER, request["request"], "deny").status_code == 200
+    else:
+        withdrawn = platform.client.post(
+            "/v1/requests/withdrawals",
+            json={"operation_id": "withdrawal-1", "target_operation_id": "operation-1"},
+            headers=console,
+        )
+        assert withdrawn.status_code == 200
+    assert _EMAIL.encode() not in _stored(platform)
+    # A repeated submission still finds the request by its keyed digest.
+    repeated = _submit(platform, console, change, "operation-1")
+    assert repeated.status_code == 200
+    assert repeated.json()["change"]["email_bound"] is True
+
+
+def test_email_digests_are_keyed_and_normalized() -> None:
+    key, other = secrets.token_bytes(32), secrets.token_bytes(32)
+    assert email_digest("Strasse@Example.invalid", key) == email_digest(
+        "STRASSE@example.invalid", key
+    )
+    assert email_digest("stra\u00dfe@example.invalid", key) == email_digest(
+        "strasse@example.invalid", key
+    )
+    assert email_digest("re\u0301sume@example.invalid", key) == email_digest(
+        "r\u00e9sume@example.invalid", key
+    )
+    assert email_digest(_EMAIL, key) != email_digest(_EMAIL, other)
+    assert email_digest(_EMAIL, key) != hashlib.sha256(_EMAIL.lower().encode()).hexdigest()
+
+
+# Revocation and listing
+
+
+def test_an_owner_lists_and_revokes_open_invitations(platform: Platform) -> None:
+    bound = _invite(platform, _OWNER, email=_EMAIL).json()["invitation"]
+    unbound = _invite(platform, _ADMIN, role="owner").json()["invitation"]
+    redeemed = _invite(platform, _OWNER).json()["invitation"]
+    assert _redeem(platform, _OUTSIDER, redeemed["code"]).status_code == 200
+
+    listed = platform.client.get("/v1/projects/demo/invitations", headers=platform.console(_OWNER))
+
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == {
+        "invitations": [
+            {
+                "invitation": bound["id"],
+                "role": "researcher",
+                "email_bound": True,
+                "inviter": _id(_OWNER),
+                "created_at": platform.now.isoformat(),
+                "expires_at": bound["expires_at"],
+            },
+            {
+                "invitation": unbound["id"],
+                "role": "owner",
+                "email_bound": False,
+                "inviter": _id(_ADMIN),
+                "created_at": platform.now.isoformat(),
+                "expires_at": unbound["expires_at"],
+            },
+        ]
+    }
+    for secret in (bound["code"], unbound["code"], _EMAIL):
+        assert secret not in listed.text
+
+    revoked = platform.client.post(
+        "/v1/operations",
+        json={"kind": "invitation.revoke", "project": "demo", "invitation": bound["id"]},
+        headers=platform.console(_OWNER),
+    )
+
+    assert revoked.status_code == 200, revoked.text
+    entry = platform.journal.entries()[-1]
+    assert entry["operation"] == {
+        "kind": "invitation.revoke",
+        "project": "demo",
+        "invitation": bound["id"],
+    }
+    assert entry["outcome"] == "applied"
+    assert _redeem(
+        platform, _BOB, bound["code"], email=_EMAIL, email_verified=True
+    ).status_code == (404)
+    remaining = platform.client.get(
+        "/v1/projects/demo/invitations", headers=platform.console(_ADMIN)
+    ).json()["invitations"]
+    assert [item["invitation"] for item in remaining] == [unbound["id"]]
+    # A revoked, redeemed or unknown invitation is not revoked again.
+    for invitation in (bound["id"], redeemed["id"], "0" * 16):
+        again = platform.client.post(
+            "/v1/operations",
+            json={"kind": "invitation.revoke", "project": "demo", "invitation": invitation},
+            headers=platform.console(_OWNER),
+        )
+        assert again.status_code == 404
+
+
+@pytest.mark.parametrize("caller", ["researcher", "outsider", "project token"])
+def test_only_owners_and_administrators_list_invitations(platform: Platform, caller: str) -> None:
+    _invite(platform, _OWNER)
+    headers = {
+        "researcher": platform.console(_ALICE),
+        "outsider": platform.console(_OUTSIDER),
+        "project token": _session(platform, _OWNER),
+    }[caller]
+    listed = platform.client.get("/v1/projects/demo/invitations", headers=headers)
+    assert listed.status_code == 403
+
+
+def test_a_requester_who_left_and_joined_again_makes_their_request_stale(
+    platform: Platform,
+) -> None:
+    request = _request(platform, platform.console(_ALICE), _ROLE)
+    with platform.registry.change() as state:
+        state.remove_member(_ALICE, "demo")
+    code = _invite(platform, _OWNER).json()["invitation"]["code"]
+    assert _redeem(platform, _ALICE, code).status_code == 200
+
+    stale = _decide(platform, _OWNER, request["request"], "approve")
+
+    assert stale.status_code == 409
+    assert stale.json()["current"]["requester_since"] == _since(platform, _ALICE)
+    assert stale.json()["current"]["requester_since"] != request["basis"]["requester_since"]
