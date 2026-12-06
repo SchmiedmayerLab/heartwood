@@ -2471,6 +2471,11 @@ summary:focus-visible {
   justify-content: space-between;
 }
 
+/* The select grows into the row from zero width, so a long model name is clipped. */
+.inline-control [role="combobox"] {
+  width: 0;
+}
+
 .validation-status {
   grid-template-columns: auto 1fr;
   align-items: center;
