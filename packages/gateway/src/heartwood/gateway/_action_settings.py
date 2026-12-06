@@ -54,7 +54,7 @@ ACTION_MODE_OPTIONS: tuple[ActionModeOption, ...] = (
         label="Review Changes",
         description=(
             "Heartwood allows viewing project files, plan updates, "
-            "and a view the agent presents on its own (rule present.view). "
+            "and a view the agent presents as the only action in its set (rule present.view). "
             "You decide on every command, file change, and anything else."
         ),
         automatic=("read.file-view", "plan.task-tracker", PRESENT_VIEW_RULE),
@@ -64,7 +64,8 @@ ACTION_MODE_OPTIONS: tuple[ActionModeOption, ...] = (
         label="Review Outside Effects",
         description=(
             "Commands and file changes that stay inside the isolated worker run without asking, "
-            "and so does a view the agent presents on its own (rule present.view). "
+            "and so does a view the agent presents as the only action in its set "
+            "(rule present.view). "
             "You decide on anything that leaves it."
         ),
         automatic=("sandbox.contained", PRESENT_VIEW_RULE),

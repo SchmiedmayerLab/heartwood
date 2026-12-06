@@ -59,8 +59,7 @@ class PresentedView:
     @property
     def key(self) -> tuple[str, str | None, str]:
         """Identify the view within its session: its origin and surface identifier."""
-        origin = self.record.origin
-        return origin.kind, origin.service_id, self.record.message.create_surface.surface_id
+        return _key(self.record)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +77,19 @@ class ViewRefusal:
         location = "" if self.path is None else f" at {self.path}"
         return f"Heartwood refused the present_view call: {self.code}{location}: {self.message}"
 
+    @classmethod
+    def from_payload(cls, payload: JsonValue) -> ViewRefusal | None:
+        """Read a refusal recorded with a decision, or None when the decision has none."""
+        if not isinstance(payload, dict):
+            return None
+        path = payload.get("path")
+        return cls(
+            tool_call_id=str(payload.get("tool_call_id", "")),
+            code=str(payload.get("code", "")),
+            path=path if isinstance(path, str) else None,
+            message=str(payload.get("message", "")),
+        )
+
     def payload(self) -> dict[str, JsonValue]:
         """Return the refusal as recorded with the decision that rejects its action set."""
         return {
@@ -86,6 +98,11 @@ class ViewRefusal:
             "path": self.path,
             "message": self.message,
         }
+
+
+def _key(record: ViewRecord) -> tuple[str, str | None, str]:
+    origin = record.origin
+    return origin.kind, origin.service_id, record.message.create_surface.surface_id
 
 
 def view_digest(record: ViewRecord) -> str:
@@ -105,7 +122,10 @@ def agent_view(arguments: dict[str, JsonValue]) -> ViewRecord:
             "VALIDATION_FAILED", "The call must pass exactly one view argument", None
         )
     try:
-        document = json.dumps(arguments["view"], allow_nan=False)
+        # The size limits apply to compact UTF-8, as for a view sent as text.
+        document = json.dumps(
+            arguments["view"], ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        )
     except ValueError:
         raise ViewRefusedError("VALIDATION_FAILED", "The view is not valid JSON", None) from None
     return validate_view(document, AGENT_ORIGIN)
@@ -118,18 +138,29 @@ def presented_view_payload(tool_call_id: str, record: ViewRecord) -> dict[str, J
 
 
 def presented_views(events: Sequence[SessionEvent]) -> tuple[PresentedView, ...]:
-    """Return every recorded view in journal order."""
-    return tuple(
-        PresentedView(
-            event_id=event.event_id,
-            sequence=event.sequence,
-            tool_call_id=str(event.payload["tool_call_id"]),
-            view_sha256=str(event.payload["view_sha256"]),
-            record=ViewRecord.model_validate(event.payload["record"]),
+    """Return every recorded view that the current profile accepts, in journal order.
+
+    A record that no longer passes the profile, for example after a rule was tightened,
+    is left out instead of failing the session.
+    """
+    views: list[PresentedView] = []
+    for event in events:
+        if event.kind != EventKind.VIEW_PRESENTED:
+            continue
+        try:
+            record = ViewRecord.model_validate(event.payload["record"])
+        except (KeyError, ValueError):
+            continue
+        views.append(
+            PresentedView(
+                event_id=event.event_id,
+                sequence=event.sequence,
+                tool_call_id=str(event.payload.get("tool_call_id", "")),
+                view_sha256=str(event.payload.get("view_sha256", "")),
+                record=record,
+            )
         )
-        for event in events
-        if event.kind == EventKind.VIEW_PRESENTED
-    )
+    return tuple(views)
 
 
 def current_views(events: Sequence[SessionEvent]) -> tuple[PresentedView, ...]:
@@ -170,13 +201,15 @@ def _refusal(
         record = agent_view(action.arguments)
     except ViewRefusedError as error:
         return refused(error.code, str(error), error.path)
+    except Exception:  # Any other failure refuses the view; it never lets it pass.
+        return refused("VALIDATION_FAILED", "The view could not be validated")
     if presented >= MAX_VIEWS_PER_TURN:
         return refused(
             "VALIDATION_FAILED",
             f"The agent may present at most {MAX_VIEWS_PER_TURN} views between two "
             "researcher messages",
         )
-    key = ("agent", None, record.message.create_surface.surface_id)
+    key = _key(record)
     if key not in current and len(current) >= MAX_CURRENT_VIEWS:
         return refused(
             "VALIDATION_FAILED",

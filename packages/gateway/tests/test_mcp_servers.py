@@ -729,7 +729,8 @@ def test_enabled_tools_reach_new_worker_sessions_as_client_tools(tmp_path: Path)
         assert adapter.tool_names == {worker_tool}
         # The worker launch request carries them; the platform prepares it on first use.
         request = service.gateway._worker_sessions[id(session)]._request
-        (spec,) = request.client_tools
+        (view_tool, spec) = request.client_tools
+        assert view_tool.name == "present_view"
         assert spec.name == worker_tool
         assert set(spec.parameters["properties"]) == {"term"}
         assert spec.parameters["required"] == ["term"]

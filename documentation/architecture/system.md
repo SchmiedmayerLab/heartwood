@@ -375,7 +375,7 @@ Terminal commands are never classified by their text.
 | `review-changes` | every action is `read`, or every action is `plan`, or the set's one action is `view`, with a low or medium analyzer rating | in a sandbox, or locally when the model route needs no credential or is platform-isolated |
 | `review-outside-effects` | every action is `read`, `plan`, or `workspace` with a low or medium rating, in an admitted sandbox, or the set's one action is `view` with a low or medium rating | only while the session's worker attempt is active and admitted |
 
-A set with a `present_view` call that the view profile or limits refuse is rejected by the gateway in every mode, and the agent receives the refusal.
+A set with a `present_view` call that the view profile or limits refuse is rejected by the gateway in every mode, and the agent receives the refusal; when the set also holds outside work, it waits for the researcher, and an approval rejects it the same way.
 A set always waits for the researcher when it contains an outside operation, a result release, or a tool bound to an outside service, when its proposal is not yet durable, when the researcher paused the session or the run stopped, or when the worker's admission failed.
 Any unknown classification or unreadable setting selects researcher review.
 

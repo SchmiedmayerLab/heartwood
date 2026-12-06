@@ -18,15 +18,21 @@ import pytest
 
 from heartwood.cli._interactive import format_runtime_lines
 from heartwood.cli._views import view_lines
-from heartwood.core_adapter import DeterministicAgentBackend, SessionService
+from heartwood.core_adapter import BackendErrorEvent, DeterministicAgentBackend, SessionService
 from heartwood.gateway import project_session
 from heartwood.gateway._action_settings import ACTION_MODE_OPTIONS
+from heartwood.gateway._local_model_contract import (
+    MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW,
+    managed_model_token_budgets,
+)
 from heartwood.gateway._model_settings import ModelProfile
 from heartwood.gateway._openhands_sdk import (
     OpenHandsSdkBackend,
-    _agent_context,
+    _analyzed_risk,
     _security_configuration,
+    _tool_call,
 )
+from heartwood.gateway._remote_workspace import _admit_client_tools, _client_tool_contract
 from heartwood.gateway._view_tool import present_view_tool
 from heartwood.notebook import NotebookViewModel, build_view_specs
 from heartwood.notebook._views import build_view_spec
@@ -37,11 +43,15 @@ from heartwood.session import CommandKind, EventKind, SessionCommand
 # isort: split
 from openhands.sdk import LLMStreamChunk, LocalConversation
 from openhands.sdk.conversation import BaseConversation
-from openhands.sdk.event import Event
+from openhands.sdk.event import ActionEvent, Event
 from openhands.sdk.llm import LLMResponse, Message, MessageToolCall, TextContent
-from openhands.sdk.settings import OpenHandsAgentSettings
+from openhands.sdk.security import SecurityRisk
 from openhands.sdk.testing import TestLLM
-from openhands.sdk.tool.client_tool import register_client_tools
+from openhands.sdk.tool.client_tool import (
+    ClientTool,
+    extract_client_tool_specs,
+    register_client_tools,
+)
 
 _SESSION = "session-1"
 _FIXTURES = Path(__file__).parents[3] / "fixtures" / "synthetic" / "views" / "accepted"
@@ -74,11 +84,90 @@ def test_the_tool_description_carries_the_catalog_instructions_and_schemas() -> 
 
     assert spec.name == "present_view"
     assert catalog["instructions"] in spec.description
-    for name, schema in catalog["components"].items():
-        assert json.dumps({name: schema}, sort_keys=True, separators=(",", ":"))[1:-1] in (
-            spec.description
-        )
+    for name in (*catalog["components"], "ReferenceTarget", "TableColumn"):
+        assert f"- {name}: " in spec.description
+    assert "id: text or binding" in spec.description
     assert spec.parameters["required"] == ["view"]
+
+
+def test_a_worker_admits_the_tool_and_its_calls_are_classified_as_views() -> None:
+    spec = present_view_tool()
+    worker_tools = register_client_tools([spec])
+    # The specification a worker conversation carries passes the gateway's admission.
+    _admit_client_tools(
+        [item.model_dump(mode="json") for item in extract_client_tool_specs(worker_tools)],
+        _client_tool_contract([spec]),
+    )
+    tool = ClientTool.from_spec(spec)
+    arguments = {"view": _view(), "summary": "Show the summary", "security_risk": "LOW"}
+    event = ActionEvent(
+        id="action-1",
+        thought=[],
+        action=tool.action_type.model_validate({"view": _view()}),
+        tool_name="present_view",
+        tool_call_id="call-1",
+        tool_call=MessageToolCall(
+            id="call-1", name="present_view", arguments=json.dumps(arguments), origin="completion"
+        ),
+        llm_response_id="response-1",
+        security_risk=SecurityRisk.LOW,
+        summary="Show the summary",
+    )
+    analyzer, _policy = _security_configuration()
+    call = _tool_call(event, analyzed_risk=_analyzed_risk(analyzer, event))
+    assert (call.review_class, call.risk, call.kind) == ("view", "low", "other")
+    # The same name on another tool's action is not a view.
+    other = event.model_copy(update={"tool_call": event.tool_call.model_copy(update={"name": "x"})})
+    assert _tool_call(other).review_class == "other"
+
+
+def test_the_agent_tools_fit_the_smallest_supported_context_window(tmp_path: Path) -> None:
+    """The fixed prompt, with the view tool, leaves room for the conversation."""
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    input_tokens, output_tokens = managed_model_token_budgets(MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW)
+    llm = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="Done.")])],
+        max_input_tokens=input_tokens,
+    )
+
+    def factory(
+        callback: Callable[[Event], None], tokens: Callable[[LLMStreamChunk], None]
+    ) -> BaseConversation:
+        agent = backend._build_agent(llm, skills=[], workspace=workspace)
+        assert "present_view" in [tool.name for tool in agent.tools]
+        return LocalConversation(
+            agent=agent,
+            workspace=workspace,
+            persistence_dir=tmp_path / "openhands",
+            callbacks=[callback],
+            token_callbacks=[tokens],
+            visualizer=None,
+            delete_on_close=False,
+        )
+
+    backend = OpenHandsSdkBackend(
+        profile=ModelProfile(
+            profile_id="managed",
+            model="openai/local-model",
+            base_url="http://127.0.0.1:8765/v1",
+            policy_endpoint="http://127.0.0.1:8765/v1/chat/completions",
+            credential_kind="none",
+            max_input_tokens=input_tokens,
+            max_output_tokens=output_tokens,
+        ),
+        workspace=workspace,
+        persistence_dir=tmp_path / "openhands",
+        conversation_key="budget",
+        env={},
+        conversation_factory=factory,
+    )
+    try:
+        (started,) = backend.submit_turn(session_id=_SESSION, prompt="Summarize the cohort.")
+        assert not isinstance(started, BackendErrorEvent)
+        assert backend.wait_for_idle(30)
+    finally:
+        backend.close()
 
 
 def test_the_review_modes_name_the_present_view_rule() -> None:
@@ -118,16 +207,10 @@ def test_real_sdk_session_presents_a_view_in_every_interface_and_after_replay(
     def factory(
         callback: Callable[[Event], None], _tokens: Callable[[LLMStreamChunk], None]
     ) -> BaseConversation:
-        settings = OpenHandsAgentSettings(
-            llm=llm,
-            tools=register_client_tools([present_view_tool()]),
-            agent_context=_agent_context([]),
-            enable_classify_and_switch_llm_tool=False,
-            tool_concurrency_limit=1,
-        )
         analyzer, policy = _security_configuration()
         conversation = LocalConversation(
-            agent=settings.create_agent(),
+            # The production agent, with the tools every local session receives.
+            agent=backend._build_agent(llm, skills=[], workspace=project),
             workspace=project,
             persistence_dir=tmp_path / "openhands",
             callbacks=[callback],

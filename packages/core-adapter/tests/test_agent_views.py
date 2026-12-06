@@ -11,7 +11,8 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -36,10 +37,12 @@ from heartwood.core_adapter.agent_views import (
     MAX_CURRENT_VIEWS,
     MAX_VIEWS_PER_TURN,
     PRESENT_VIEW_TOOL,
+    agent_view,
     current_views,
     presented_views,
     view_digest,
 )
+from heartwood.core_adapter.external_actions import ExternalActionAdapter
 from heartwood.schemas import ActionReviewMode
 from heartwood.schemas.views import ViewOrigin, ViewRecord
 from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand, SessionEvent
@@ -91,6 +94,7 @@ class _ViewBackend(DeterministicAgentBackend):
         self._group: tuple[ProposedToolCall, ...] = ()
         self.reasons: list[str | None] = []
         self.executed: list[str] = []
+        self.exit_code = 0
 
     def pending_action_group(self, *, session_id: str) -> PendingActionGroup | None:  # noqa: ARG002
         return pending_action_group(self._group)
@@ -142,7 +146,7 @@ class _ViewBackend(DeterministicAgentBackend):
                             tool_call_id=action.tool_call_id,
                             action_id=action.action_id,
                             tool_name=action.tool_name,
-                            exit_code=0,
+                            exit_code=self.exit_code,
                             summary="Tool call dispatched to client.",
                         )
                     )
@@ -295,6 +299,7 @@ def test_a_refused_view_never_runs_and_returns_its_error_code(
     assert isinstance(audited, dict)
     assert (audited["tool_call_id"], audited["code"]) == ("view-1", code)
     assert "message" not in audited
+    assert "path" not in audited
 
 
 def test_a_researcher_approval_of_a_refused_view_rejects_it(
@@ -457,3 +462,86 @@ def test_current_views_are_the_same_after_replay(tmp_path: Path) -> None:
         reopened.close()
     assert after == before
     assert after[0].record.root == before[0].record.root
+
+
+def test_a_set_with_outside_work_and_a_refused_view_waits_and_is_refused(
+    tmp_path: Path,
+) -> None:
+    service_call = ProposedToolCall(
+        tool_call_id="record-1",
+        action_id="action-record-1",
+        tool_name="propose_record",
+        risk="low",
+        summary="Record the result",
+        arguments={"record": "synthetic"},
+    )
+    backend = _ViewBackend((_view_call("view-1", "not a view"), service_call))
+    service = _service(tmp_path, backend, "review-changes")
+    service._external_actions = cast(
+        ExternalActionAdapter, SimpleNamespace(tool_names=frozenset({"propose_record"}))
+    )
+    _chat(service)
+    assert _decisions(service.replay_events()) == []
+
+    _approve(service)
+
+    (decision,) = _decisions(service.replay_events())
+    assert (decision["actor_id"], decision["decision"]) == ("human", "denied")
+    assert backend.executed == []
+    assert backend.reasons[0] is not None
+
+
+def test_an_interrupted_refusal_still_returns_the_refusal_after_restart(tmp_path: Path) -> None:
+    class _Interrupted(BaseException):
+        """Stands in for the process stopping where it is raised."""
+
+    backend = _ViewBackend((_view_call("view-1", "not a view"),))
+    service = _service(tmp_path, backend, "review-all")
+
+    def interrupt(event: SessionEvent, *, required: bool = False) -> tuple[SessionEvent, ...]:
+        del event, required
+        del service._checkpoint_boundary
+        raise _Interrupted
+
+    service._checkpoint_boundary = interrupt  # type: ignore[method-assign, assignment]
+    with pytest.raises(_Interrupted):
+        _chat(service)
+    assert backend.reasons == []
+    service.close()
+
+    restarted = _service(tmp_path, backend, "review-all")
+    try:
+        restarted.reconcile()
+        (reason,) = backend.reasons
+        assert reason is not None
+        assert reason.startswith("Heartwood refused the present_view call: VALIDATION_FAILED")
+        assert not restarted.store.unresolved_command_ids()
+        assert presented_views(restarted.replay_events()) == ()
+    finally:
+        restarted.close()
+
+
+def test_a_denied_or_failed_view_records_nothing(tmp_path: Path) -> None:
+    backend = _ViewBackend((_view_call("view-1", _message()),), (_view_call("view-2", _message()),))
+    service = _service(tmp_path, backend, "review-all")
+    _chat(service)
+    group = backend.pending_action_group(session_id=_SESSION)
+    assert group is not None
+    service.handle(
+        _command(CommandKind.DENY, "deny-1", target_type="action-set", target_id=group.group_id)
+    )
+    assert backend.reasons == [None]
+
+    backend.exit_code = 1
+    _chat(service, "chat-2")
+    _approve(service)
+
+    assert backend.executed == ["view-2"]
+    assert presented_views(service.replay_events()) == ()
+
+
+def test_the_size_limit_applies_to_the_view_as_compact_utf8() -> None:
+    view = _message()
+    view["createSurface"]["dataModel"]["notes"] = ["数" * 1000] * 10
+    record = agent_view({"view": view})
+    assert record.message.create_surface.data_model["notes"] == ["数" * 1000] * 10

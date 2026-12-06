@@ -45,8 +45,8 @@ Model-written summaries and risk ratings never cause an action to run without yo
 | Mode | Heartwood allows without asking | Heartwood asks you about |
 |---|---|---|
 | **Review Every Action** (`review-all`) | Nothing | Every action set |
-| **Review Changes** (`review-changes`) | Viewing a file inside the project, plan updates in the task tracker, and a view the agent presents on its own | Every terminal command, every file change, specialist tasks, and anything else |
-| **Review Outside Effects** (`review-outside-effects`) | Terminal commands, file operations, and plan updates inside the isolated worker, and a view the agent presents on its own | Specialist tasks, anything bound to an outside service, and anything else |
+| **Review Changes** (`review-changes`) | Viewing a file inside the project, plan updates in the task tracker, and a view the agent presents as the only action in its set | Every terminal command, every file change, specialist tasks, and anything else |
+| **Review Outside Effects** (`review-outside-effects`) | Terminal commands, file operations, and plan updates inside the isolated worker, and a view the agent presents as the only action in its set | Specialist tasks, anything bound to an outside service, and anything else |
 
 A lone thinking note with no effect is the only proposal OpenHands runs without pausing.
 

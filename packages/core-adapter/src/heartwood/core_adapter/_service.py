@@ -656,7 +656,11 @@ class SessionService:
                 "command_id": command_id,
                 "group_id": group_id,
                 "automatic_review": _REVIEW_NOT_APPLIED,
-                "reason": "automatic review was not applied; the action set waits for review",
+                "reason": (
+                    "the refusal of a view was not applied; the action set waits for review"
+                    if command_kind == CommandKind.DENY.value
+                    else "automatic review was not applied; the action set waits for review"
+                ),
                 "affects_lifecycle": False,
             },
         )
@@ -667,7 +671,8 @@ class SessionService:
         """Apply the review rules to the backend's current group; any doubt asks the researcher.
 
         A set with a ``present_view`` call that the view profile or limits refuse is
-        refused in every mode, so it never runs and the agent receives the refusal.
+        refused in every mode, so it never runs and the agent receives the refusal. A set
+        that also holds outside work waits for the researcher, whose decision refuses it.
         """
         try:
             events = self.replay_events()
@@ -678,9 +683,6 @@ class SessionService:
                 or not session_activity(events).awaits_decision
             ):
                 return None
-            refusal = view_refusal(group, events)
-            if refusal is not None:
-                return refusal
             if (
                 any(
                     outside.proposal.group_id == group.group_id
@@ -702,6 +704,9 @@ class SessionService:
                 )
             ):
                 return None
+            refusal = view_refusal(group, events)
+            if refusal is not None:
+                return refusal
             sandboxed = self._sandboxed_locked()
             return automatic_review(
                 group, mode=self._review_mode_locked(sandboxed=sandboxed), sandboxed=sandboxed
@@ -2188,6 +2193,7 @@ class SessionService:
                             },
                         )
                     )
+                    recorded_execution = translated[-1]
                     if execution.tool_name == PRESENT_VIEW_TOOL and execution.exit_code == 0:
                         translated.extend(self._record_presented_view(execution.tool_call_id))
                     if live and self._workflow_evaluator is not None:
@@ -2196,7 +2202,7 @@ class SessionService:
                             observation = observe_reproduction(
                                 current,
                                 events=self.replay_events(),
-                                execution=translated[-1],
+                                execution=recorded_execution,
                                 inspector=self._workflow_evaluator,
                             )
                             if observation is not None:
@@ -2744,12 +2750,15 @@ class SessionService:
                                 intent.command_id, intent.group_id, intent.tool_call_ids
                             )
                         )
+                    # A refused view still reaches the agent as its refusal.
+                    view_refused = ViewRefusal.from_payload(boundary.payload.get("refusal"))
                     backend_events = self._worker_request(
                         partial(
                             self.backend.resolve_confirmation,
                             session_id=self.store.session_id,
                             action_group_id=intent.group_id,
                             approved=intent.approved,
+                            **({} if view_refused is None else {"reason": view_refused.text}),
                         ),
                         stale=_WORKER_STOPPED,
                     )

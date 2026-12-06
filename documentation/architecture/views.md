@@ -145,11 +145,11 @@ The terminal and notebook renderers parse recorded views with the same models an
 ## Agent Views
 
 The agent presents a view by calling the fixed client tool `present_view`, which every session's agent receives on the same OpenHands client-tool path as the research service tools.
-Its argument `view` is one `createSurface` message, and its description carries the catalog's instructions and component schemas, generated from the profile models.
+Its argument `view` is one `createSurface` message, and its description carries the catalog's instructions and a summary of every component schema, generated from the profile models so it fits the fixed prompt of the smallest supported context window.
 A call is a local action of the session: it never creates an outside operation and reaches no service.
 
 The session checks every `present_view` call in a pending action set before any decision applies to the set.
-It validates the message with `validate_view` for origin `agent` and then checks the view limits:
+It validates the message, serialized as compact UTF-8 JSON, with `validate_view` for origin `agent` and then checks the view limits:
 
 | Limit | Value |
 |---|---|
@@ -165,7 +165,8 @@ Heartwood refused the present_view call: VALIDATION_FAILED at /createSurface/com
 
 The `approval.recorded` event of that decision carries `refusal` with the tool call, the A2UI error code, the JSON Pointer of the failing field where one exists, and the message.
 No view is recorded, and the conversation shows the set as refused with the same text.
-A researcher who approves a set with a refused call rejects it the same way.
+The agent reads the refusal when the researcher next writes, as after a rejection by the researcher.
+A set that also holds an outside operation, a result release or a tool bound to an outside service waits for the researcher, and a researcher who approves a set with a refused call rejects it the same way.
 
 A call that the profile and limits accept waits for review like every other action, except under rule `present.view`:
 
@@ -192,9 +193,10 @@ The record holds the validated message with the profile's defaults filled in.
 The session projection lists the current views in `views`, the most recently presented last, each with the identifier and sequence of its event, the tool call, the digest and the record.
 A later view of the same origin with the same `surfaceId` replaces the earlier one; a view of another origin never replaces it.
 Current views follow from the journal alone, so a replayed session shows the same views.
+A recorded view that the current profile no longer accepts is left out of the current views.
 
 The content-minimized audit record of `view.presented` keeps the tool call, the digest and the origin, and authenticates the complete event by hash like every audit record.
-The audit record of a refusal keeps its tool call and error code; the path and message stay in the session journal, under the existing audit rules for paths and failure text.
+The audit record of a refusal keeps its tool call and error code; the path and message can contain text the agent wrote and stay in the session journal.
 
 ## Rendering
 
