@@ -530,7 +530,8 @@ export interface ModelProfileResponse {
  * Reasoning effort sent from the next agent turn of a session or of the profile.
  */
 export interface ReasoningEffortResponse {
-  openhands_default: ReasoningEffort | null;
+  label: string;
+  openhands_default: string | null;
   openhands_default_known: boolean;
   profile_level: ReasoningEffort | null;
   selected: ReasoningEffort | null;

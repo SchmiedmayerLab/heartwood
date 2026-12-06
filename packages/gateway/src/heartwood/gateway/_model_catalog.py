@@ -513,22 +513,24 @@ def require_supported_reasoning_effort(
         )
 
 
-def _openhands_default(profile: ModelProfile) -> tuple[bool, ReasoningEffort | None]:
+def _openhands_default(profile: ModelProfile) -> tuple[bool, str | None]:
     """Return the level OpenHands sends when Heartwood sends none, and whether it is known."""
     if profile.auth_type == "subscription":
         return True, None
     try:
-        known, default = openhands_default_reasoning_effort(profile.model, profile.base_url)
+        return openhands_default_reasoning_effort(profile.model, profile.base_url)
     except OpenHandsModelError:
         return False, None
-    return known, cast(ReasoningEffort | None, default)
+
+
+_SOURCE_LABELS = {"session": "this session", "profile": "model profile"}
 
 
 def _default_summary(known: bool, default: str | None) -> str:
     if not known:
         return (
-            "OpenHands reads this model's metadata from the endpoint, "
-            "so whether it sends its default level is not known in advance."
+            "Whether OpenHands sends its default level depends on model metadata "
+            "this provider supplies at request time, so it is not known in advance."
         )
     if default is None:
         return "No level is sent, so the provider default applies."
@@ -575,9 +577,18 @@ def reasoning_effort_projection(
             if supported
             else " This model route does not support reasoning-effort selection."
         )
+    if source is not None:
+        label = f"{effective.reasoning_effort} ({_SOURCE_LABELS[source]})"
+    elif not known:
+        label = "not selected (default set at request time)"
+    elif default is None:
+        label = "not selected (none sent)"
+    else:
+        label = f"not selected (OpenHands default {default})"
     return {
         "selected": effective.reasoning_effort,
         "source": source,
+        "label": label,
         "profile_level": profile.reasoning_effort,
         "session_level": cast(ReasoningEffort | None, session_level),
         "supported": list(supported),

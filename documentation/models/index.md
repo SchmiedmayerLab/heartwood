@@ -47,7 +47,7 @@ heartwood doctor
 
 A model route can declare the reasoning-effort levels it accepts, such as `low`, `medium` and `high`.
 An operator declares them for a deployment connection in [`[model_metadata]`](../reference/configuration.md#model-connections); a profile added with `heartwood models add` declares them with `--reasoning-efforts`.
-The **OpenAI API** and **Anthropic** connections carry a built-in list for the OpenAI GPT-5, GPT-6 and o-series models and the Anthropic Claude 4.5 and later models, following the model metadata that OpenHands reads through LiteLLM; other models of these connections accept no selection.
+The **OpenAI API** and **Anthropic** connections carry a built-in list for the OpenAI o3, o3-mini, o4-mini, GPT-5 family, GPT-5 Pro and GPT-6 models and the Anthropic Claude 4.5 and later models, following the model metadata that OpenHands reads through LiteLLM; other models of these connections, such as the Codex variants, accept no selection.
 A level can be set at two places, and the gateway stores both:
 
 - The model profile's level applies to every session; set it with `heartwood models effort LEVEL`, in **Settings → Models** in the browser, or with `session.select_profile_reasoning_effort("low")` in a notebook.
@@ -62,8 +62,8 @@ A ChatGPT subscription route accepts no level, because OpenHands sends none on i
 With a selected level, Heartwood does not request encrypted reasoning content from a Responses route, which some compatible services reject.
 Without a selection, Heartwood sends no level, and OpenHands sends its own default, `high`, where its model features report support.
 Every interface shows that derived default, computed from the OpenHands model table and the model metadata bundled with LiteLLM without contacting the endpoint.
-For a LiteLLM proxy route, OpenHands reads the model metadata from the proxy, so the default is shown as not known in advance.
-Selecting another model starts without a level.
+For a LiteLLM proxy route, or a provider such as Hugging Face or Ollama whose model metadata can come from the endpoint, the default is shown as not known in advance.
+Selecting another model starts the profile without a level; a session's own level stays and is refused at the next turn if the new route does not declare it, until it is changed or cleared.
 Each agent turn records the level Heartwood sends, or null when it sends none, in the session's model-route decision and in the audit export; the derived OpenHands default is shown but never recorded as sent.
 The agent has no tool that changes the level.
 

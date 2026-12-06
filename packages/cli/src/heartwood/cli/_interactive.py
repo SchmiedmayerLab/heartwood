@@ -300,8 +300,7 @@ class InteractiveSession:
 
     def select_reasoning_effort(self, level: str | None) -> ReasoningEffortResponse:
         """Override the profile's level for this session, or None to use the profile again."""
-        self.gateway.session_catalog.ensure(self.session_id)
-        return self.gateway.select_session_reasoning_effort(self.session_id, level)
+        return self.gateway.select_session_reasoning_effort(self.session_id, level, register=True)
 
     def select_action_mode(self, value: str) -> ActionSettingsResponse:
         """Select an action-review mode; the gateway applies ceiling and timing rules."""
@@ -500,7 +499,7 @@ class InteractiveSession:
                     error=True,
                 )
             message = format_reasoning_effort(effort)
-            if effort["supported"]:
+            if effort["supported"] or effort["session_level"] is not None:
                 message += "\nSelect for this session: /effort LEVEL, or /effort profile"
             return InteractionResult(message=message)
         if directive == "/plan" and self.gateway.platform_planning is not None:
@@ -920,16 +919,11 @@ def format_model_status(gateway: SessionGateway, *, session_id: str) -> str:
     )
 
 
-_EFFORT_SOURCES = {"session": "this session", "profile": "model profile"}
-
-
 def reasoning_effort_label(projection: ReasoningEffortResponse | None) -> str:
-    """Return the one-line level and source shared by terminal clients."""
+    """Return the gateway's one-line level and source for terminal clients."""
     if projection is None:
         return "Reasoning effort: no active model profile"
-    if projection["selected"] is None or projection["source"] is None:
-        return "Reasoning effort: not selected"
-    return f"Reasoning effort: {projection['selected']} ({_EFFORT_SOURCES[projection['source']]})"
+    return f"Reasoning effort: {terminal_safe_text(projection['label'])}"
 
 
 def format_reasoning_effort(projection: ReasoningEffortResponse | None) -> str:

@@ -935,8 +935,10 @@ class ReasoningEffortResponse(_ApiResponse):
     session_level: ReasoningEffort | None
     supported: list[ReasoningEffort]
     # Derived, never recorded: the level OpenHands sends when Heartwood sends none.
-    openhands_default: ReasoningEffort | None
+    openhands_default: str | None
     openhands_default_known: bool
+    # A short level and source for status lines, such as "low (this session)".
+    label: str
     summary: str
 
 

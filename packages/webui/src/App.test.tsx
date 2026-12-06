@@ -2769,6 +2769,7 @@ describe("App", () => {
         supported: ["low", "high"],
         openhands_default: "high",
         openhands_default_known: true,
+        label: "low (model profile)",
         summary: "Sends low, from the model profile. Supported: low, high.",
       },
     };
@@ -2780,6 +2781,7 @@ describe("App", () => {
       supported: ["low", "high"],
       openhands_default: "high",
       openhands_default_known: true,
+      label: "high (this session)",
       summary: "Sends high, set for this session. Supported: low, high.",
     };
     render(<App client={client} initialSessionId="session-test" />);
@@ -2843,6 +2845,7 @@ describe("App", () => {
         supported: [],
         openhands_default: null,
         openhands_default_known: true,
+        label: "not selected (none sent)",
         summary:
           "This model route does not support reasoning-effort selection.",
       },
@@ -2865,6 +2868,49 @@ describe("App", () => {
         "This model route does not support reasoning-effort selection.",
       ),
     ).toHaveLength(2);
+  });
+
+  it("keeps a stale session level clearable on a route without levels", async () => {
+    const client = new FakeClient();
+    const none = {
+      selected: null,
+      source: null,
+      profile_level: null,
+      session_level: null,
+      supported: [],
+      openhands_default: null,
+      openhands_default_known: true,
+      label: "not selected (none sent)",
+      summary: "This model route does not support reasoning-effort selection.",
+    } satisfies ReasoningEffortState;
+    client.currentSettings = {
+      ...client.currentSettings,
+      active_profile: "custom-loopback",
+      profiles: [customProfile()],
+      reasoning_effort: none,
+    };
+    client.sessionEffort = {
+      ...none,
+      selected: "xhigh",
+      source: "session",
+      session_level: "xhigh",
+      label: "xhigh (this session)",
+      summary: "Reasoning effort xhigh is unavailable.",
+    };
+    render(<App client={client} initialSessionId="session-test" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+
+    const session = await screen.findByRole("combobox", {
+      name: "Reasoning effort for this session",
+    });
+    expect(session).toBeEnabled();
+    fireEvent.click(session);
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Use the model profile" }),
+    );
+    await waitFor(() =>
+      expect(client.sessionEffortSelections).toEqual([["session-test", null]]),
+    );
   });
 
   it("signs in with ChatGPT through the OpenHands device flow", async () => {

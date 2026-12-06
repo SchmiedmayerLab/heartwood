@@ -354,8 +354,7 @@ class NotebookSession:
 
     def select_reasoning_effort(self, level: str | None) -> ReasoningEffortResponse:
         """Override the profile's level for this session, or None to use the profile again."""
-        self.gateway.session_catalog.ensure(self.session_id)
-        return self.gateway.select_session_reasoning_effort(self.session_id, level)
+        return self.gateway.select_session_reasoning_effort(self.session_id, level, register=True)
 
     def select_profile_reasoning_effort(self, level: str | None) -> ModelSettingsResponse:
         """Select the active profile's level for every session, or None to remove it."""

@@ -275,6 +275,7 @@ def test_a_selected_level_is_sent_from_the_next_turn_and_recorded_per_turn(
         "supported": list(_LEVELS),
         "openhands_default": None,
         "openhands_default_known": True,
+        "label": "not selected (none sent)",
         "summary": (
             "Not selected. No level is sent, so the provider default applies. "
             "Supported: low, medium, high."
@@ -344,6 +345,7 @@ def test_a_route_without_declared_levels_refuses_every_level(gateway: SessionGat
         "supported": [],
         "openhands_default": None,
         "openhands_default_known": True,
+        "label": "not selected (none sent)",
         "summary": (
             "Not selected. No level is sent, so the provider default applies. "
             "This model route does not support reasoning-effort selection."
@@ -400,6 +402,7 @@ def test_a_level_changed_in_one_interface_is_shown_in_the_others(
         "supported": list(_LEVELS),
         "openhands_default": None,
         "openhands_default_known": True,
+        "label": "high (model profile)",
         "summary": summary,
     }
     assert notebook == response.body["reasoning_effort"]
@@ -563,6 +566,7 @@ def test_the_openhands_default_is_derived_offline_and_never_recorded(
         raise AssertionError("a model-feature lookup opened a network connection")
 
     monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
     openhands_default_reasoning_effort.cache_clear()
     known = reasoning_effort_projection(
         _built_in_profile("openai", "gpt-5"), BUILT_IN_MODEL_CONNECTIONS
@@ -585,6 +589,10 @@ def test_the_openhands_default_is_derived_offline_and_never_recorded(
     assert select_chat_options(llm, {}, has_tools=True)["reasoning_effort"] == "high"
     assert (proxied["openhands_default"], proxied["openhands_default_known"]) == (None, False)
     assert "not known in advance" in proxied["summary"]
+    assert known["label"] == "not selected (OpenHands default high)"
+    # Providers whose model metadata can come from the endpoint are not looked up.
+    for model in ("huggingface/meta-llama/Llama-3", "ollama_chat/qwen3", "lemonade/x"):
+        assert openhands_default_reasoning_effort(model, None) == (False, None)
 
 
 def _session_route(session_id: str, level: str | None) -> RestRequest:
@@ -625,6 +633,7 @@ def test_a_session_override_replaces_the_profile_level_for_that_session_only(
         "supported": list(_LEVELS),
         "openhands_default": None,
         "openhands_default_known": True,
+        "label": "low (this session)",
         "summary": "Sends low, set for this session. Supported: low, medium, high.",
     }
     assert (stored["selected"], stored["source"]) == ("low", "session")
@@ -694,3 +703,31 @@ def test_every_interface_shows_the_session_level_and_its_source(
     assert f"Reasoning effort: {summary}" in json.dumps([spec.items for spec in widgets])
     assert status.message is not None
     assert "Reasoning effort: low (this session)" in status.message
+
+
+def test_a_stale_session_override_is_refused_until_it_is_cleared(
+    gateway: SessionGateway, inference: tuple[FakeInference, str]
+) -> None:
+    fake, _base_url = inference
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    session_id = gateway.create_session("Stale override")["session_id"]
+    gateway.select_session_reasoning_effort(session_id, "high")
+    gateway.connect_model(_CONNECTION, _UNDECLARED)
+
+    stale = gateway.session_reasoning_effort(session_id)
+    events = _turn(gateway, session_id, "Answer without tools.")
+    cleared = InteractiveSession(gateway=gateway, session_id=session_id).submit("/effort")
+    gateway.select_session_reasoning_effort(session_id, None)
+    _turn(gateway, session_id, "Answer again without tools.")
+
+    refusal = "reasoning effort high is unavailable: " + (
+        "this model route does not support reasoning-effort selection"
+    )
+    assert (stale["session_level"], stale["supported"]) == ("high", [])
+    assert stale["summary"].startswith(refusal.capitalize())
+    assert [e.payload.get("reason") for e in events if e.kind == EventKind.ERROR_RECORDED] == [
+        refusal
+    ]
+    assert cleared.message is not None
+    assert cleared.message.endswith("/effort LEVEL, or /effort profile")
+    assert [body.get("reasoning_effort") for body in fake.chat_requests] == [None]

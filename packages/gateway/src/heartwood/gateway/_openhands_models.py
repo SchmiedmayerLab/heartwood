@@ -57,24 +57,36 @@ def model_uses_responses_api(model: str) -> bool:
         raise OpenHandsModelError("OpenHands model capabilities are unavailable") from error
 
 
+# LiteLLM providers whose model metadata comes only from its bundled model map. Other
+# providers, such as Hugging Face, Ollama or a LiteLLM proxy, may ask the endpoint.
+_STATIC_MODEL_INFO_PROVIDERS = frozenset(
+    {"anthropic", "azure", "bedrock", "gemini", "openai", "openrouter"}
+)
+
+
 @cache
 def openhands_default_reasoning_effort(model: str, base_url: str | None) -> tuple[bool, str | None]:
     """Return whether the level OpenHands sends without a selection is known offline, and it.
 
     Without a selection Heartwood sends no level, and OpenHands sends its own default
     when its model features report reasoning-effort support. Those features come from
-    the SDK table and LiteLLM's bundled model map, except for a LiteLLM proxy route,
-    whose metadata OpenHands reads from the endpoint; that case is reported as unknown
-    instead of contacting the endpoint.
+    the SDK table and LiteLLM's model metadata. Only providers whose metadata is bundled
+    are looked up; for any other provider, whose metadata may come from the endpoint,
+    the default is reported as unknown instead of contacting it.
     """
     prepare_openhands_import()
     try:
         provider: Any = import_module("openhands.sdk.llm.utils.openhands_provider")
+        litellm: Any = import_module("litellm")
         info: Any = import_module("openhands.sdk.llm.utils.model_info")
         features: Any = import_module("openhands.sdk.llm.utils.model_features")
         llm: Any = import_module("openhands.sdk.llm.llm")
         routed = provider.litellm_call_kwargs(model, base_url)
-        if routed["model"].startswith("litellm_proxy/") and routed["api_base"]:
+        try:
+            _bare, provider_id, _key, _base = litellm.get_llm_provider(model=routed["model"])
+        except Exception:
+            return False, None
+        if provider_id not in _STATIC_MODEL_INFO_PROVIDERS:
             return False, None
         model_info = info.get_litellm_model_info(None, base_url, model)
         supported = features.get_features(model, model_info=model_info).supports_reasoning_effort

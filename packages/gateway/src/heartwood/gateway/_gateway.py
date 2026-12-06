@@ -383,7 +383,7 @@ class _ServiceConfiguration:
     local_model: LocalModelSelection | None
     managed_inference: bool
     data_handling: ModelDataHandling | None
-    # The session's override; a change replaces only that session's service.
+    # The session's override; a change replaces that session's service at its next command.
     session_reasoning_effort: str | None = None
 
 
@@ -2360,14 +2360,18 @@ class SessionGateway:
     @gateway_operation
     @_serialized_state
     def select_session_reasoning_effort(
-        self, session_id: str, level: str | None
+        self, session_id: str, level: str | None, *, register: bool = False
     ) -> ReasoningEffortResponse:
         """Override the profile's level for one session, or None to use the profile again.
 
-        The override applies from the session's next agent turn and is checked against
-        the active route as a profile level is; other sessions are unaffected.
+        The override applies from the session's next agent turn, when the session's
+        changed service configuration replaces its service, and is checked against the
+        active route as a profile level is; other sessions are unaffected. A local
+        interface that owns the session passes ``register`` so a session no command has
+        created yet is registered once the level is accepted.
         """
-        self.session_catalog.get(session_id)
+        if not register:
+            self.session_catalog.get(session_id)
         if session_id in self._active_service_session_ids():
             raise ModelSettingsError(
                 "finish or resolve this session's active work before changing its reasoning effort"
@@ -2377,9 +2381,9 @@ class SessionGateway:
             effective = effective_reasoning_profile(profile, level)
             effective.validate()
             require_supported_reasoning_effort(effective, self._model_connections.values())
+        if register:
+            self.session_catalog.ensure(session_id)
         self.session_catalog.select_reasoning_effort(session_id, level)
-        if session_id in self._services:
-            self._retire_service_locked(session_id)
         return self.session_reasoning_effort(session_id)
 
     @gateway_operation
@@ -3668,12 +3672,12 @@ class SessionGateway:
         )
         return bindings
 
-    @_serialized_state
     def _require_no_active_sessions(self, change: str) -> None:
         """Refuse a model change that restarts session services while one has work."""
         if self._active_service_session_ids():
             raise ModelSettingsError(f"finish or resolve active session work before {change}")
 
+    @_serialized_state
     def _active_service_session_ids(self) -> tuple[str, ...]:
         active: list[str] = []
         for session_id, service in self._services.items():

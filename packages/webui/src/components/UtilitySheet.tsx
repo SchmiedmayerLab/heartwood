@@ -525,7 +525,10 @@ const ReasoningEffortControl = ({
   <div className="reasoning-effort">
     <span id={id}>{label}</span>
     <Select
-      disabled={effort.supported.length === 0 || lockedReason !== null}
+      disabled={
+        (effort.supported.length === 0 && value === null) ||
+        lockedReason !== null
+      }
       value={value ?? defaultEffort}
       onValueChange={(selected) =>
         onSelect(selected === defaultEffort ? null : selected)

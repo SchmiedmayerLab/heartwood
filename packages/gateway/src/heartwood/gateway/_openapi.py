@@ -484,7 +484,7 @@ _REST_OPERATIONS = (
         "/sessions/{session_id}/reasoning-effort",
         "Read a session's reasoning effort and its source",
         api.ReasoningEffortResponse,
-        errors=(404, 422),
+        errors=(422,),
     ),
     _Operation(
         "PUT",
