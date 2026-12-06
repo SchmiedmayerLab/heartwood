@@ -1496,7 +1496,11 @@ def _interrupt_after_dispatch(
     original = backend.resolve_confirmation
 
     def resolve(
-        *, session_id: str, action_group_id: str, approved: bool
+        *,
+        session_id: str,
+        action_group_id: str,
+        approved: bool,
+        reason: str | None = None,  # noqa: ARG001
     ) -> tuple[BackendEvent, ...]:
         stale = backend.pending_action_group(session_id=session_id)
         original(session_id=session_id, action_group_id=action_group_id, approved=approved)

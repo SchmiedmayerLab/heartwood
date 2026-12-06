@@ -403,10 +403,12 @@ def test_new_views_beyond_the_current_limit_are_refused_and_replacements_are_not
     current = current_views(events)
     assert len(current) == MAX_CURRENT_VIEWS
     assert current[-1].tool_call_id == "replacement"
-    refusals = [decision["refusal"] for decision in _decisions(events) if "refusal" in decision]
-    assert [refusal["tool_call_id"] for refusal in refusals] == [  # type: ignore[index]
-        f"view-{MAX_CURRENT_VIEWS}"
+    refusals = [
+        refusal
+        for decision in _decisions(events)
+        if isinstance(refusal := decision.get("refusal"), dict)
     ]
+    assert [refusal["tool_call_id"] for refusal in refusals] == [f"view-{MAX_CURRENT_VIEWS}"]
 
 
 def test_the_audit_export_keeps_the_digest_and_the_presenting_event_only(

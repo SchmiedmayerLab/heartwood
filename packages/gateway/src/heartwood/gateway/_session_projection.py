@@ -495,7 +495,7 @@ class ProjectionView(_ProjectionRecord):
         WithJsonSchema(
             {
                 "type": "object",
-                "additionalProperties": {"$ref": "#/$defs/JsonValue"},
+                "additionalProperties": True,
                 "description": "A heartwood.view.v1 view record: its origin and A2UI message.",
             }
         ),

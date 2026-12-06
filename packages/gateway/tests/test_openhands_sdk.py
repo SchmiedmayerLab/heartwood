@@ -2521,7 +2521,11 @@ def test_a_stop_during_an_approved_step_never_runs_the_set_again(
         original = backend.resolve_confirmation
 
         def stop_after_dispatch(
-            *, session_id: str, action_group_id: str, approved: bool
+            *,
+            session_id: str,
+            action_group_id: str,
+            approved: bool,
+            reason: str | None = None,  # noqa: ARG001
         ) -> tuple[BackendEvent, ...]:
             original(session_id=session_id, action_group_id=action_group_id, approved=approved)
             _copy_state_during_step(service, workspace, live, stopped)

@@ -97,8 +97,8 @@ def project_audit_payload(kind: EventKind, payload: dict[str, JsonValue]) -> dic
         )
     if kind == EventKind.VIEW_PRESENTED:
         # The view's digest binds its content; the document stays in the session journal.
-        record = payload.get("record")
-        origin = record.get("origin") if isinstance(record, dict) else None
+        view = payload.get("record")
+        origin = view.get("origin") if isinstance(view, dict) else None
         return {
             **_selected_audit_fields(payload, "tool_call_id", "view_sha256"),
             "origin": (
