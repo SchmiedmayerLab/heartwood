@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, TypeAdapter
 
@@ -90,17 +90,23 @@ _LISTENER_MODELS: dict[str, type[BaseModel]] = {
 }
 
 
+def platform_message_maturity(name: str) -> Literal["draft", "current"]:
+    """Return the maturity of a platform message artifact the owning parsers check."""
+    if name in _DRAFT_MODELS:
+        return "draft"
+    if name in _LISTENER_MODELS:
+        return "current"
+    raise ValueError("Unknown platform message artifact")
+
+
 def validate_platform_document(name: str, document: str | bytes) -> BaseModel:
-    """Validate a draft or listener message's shape and cross-field invariants, not authority.
+    """Validate a platform message's shape and cross-field invariants, never its authority.
 
     JSON Schema alone cannot establish cross-record consistency. Use the owning parser
     for those checks; authentication, current policy, and execution remain external.
     """
-    try:
-        model = _DRAFT_MODELS.get(name) or _LISTENER_MODELS[name]
-    except KeyError:
-        raise ValueError("Unknown draft platform artifact") from None
-    return model.model_validate_json(document)
+    platform_message_maturity(name)
+    return (_DRAFT_MODELS.get(name) or _LISTENER_MODELS[name]).model_validate_json(document)
 
 
 def contract_json_bytes(document: Mapping[str, Any]) -> bytes:

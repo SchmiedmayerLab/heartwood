@@ -24,6 +24,7 @@ from pydantic import ValidationError
 
 from heartwood.schemas._platform_contract import (
     MCP_REQUIRED_TOOL_HINTS,
+    platform_message_maturity,
     validate_platform_document,
 )
 
@@ -49,17 +50,31 @@ class ServiceConformanceReport:
 
 
 def validate_platform_message(name: str, response: object) -> ServiceConformanceReport:
-    """Check a draft message with its owning parser, without trusting its claimed issuer.
+    """Check a platform message with its owning parser, without trusting its claimed issuer.
 
-    ``name`` is its bundle filename, for example ``platform-estimate.schema.json``.
-    This checks cross-field relationships that JSON Schema alone cannot express.
+    ``name`` is its bundle filename, for example ``platform-estimate.schema.json`` for a
+    draft message or ``gateway-activity.schema.json`` for a current activity listener
+    message. This checks cross-field relationships that JSON Schema alone cannot express.
     Exact reviewed bytes and authenticated sources must still be verified separately.
     """
     try:
+        maturity = platform_message_maturity(name)
         document = json.dumps(response, allow_nan=False)
         validate_platform_document(name, document)
     except (TypeError, ValueError, ValidationError, RecursionError):
-        raise ServiceConformanceError("Draft platform message failed contract validation") from None
+        raise ServiceConformanceError("Platform message failed contract validation") from None
+    if maturity == "current":
+        return ServiceConformanceReport(
+            service="platform-message",
+            item_count=1,
+            checks=(
+                "Activity listener message structure and the owning parser's consistency checks",
+            ),
+            limitations=(
+                *_COMMON_LIMITATIONS,
+                "The reporting gateway's identity and the report's freshness are not verified.",
+            ),
+        )
     return ServiceConformanceReport(
         service="platform-message",
         item_count=1,

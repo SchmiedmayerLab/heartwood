@@ -27,7 +27,11 @@ def main() -> None:
     """Print checks and their limits without echoing potentially sensitive response values."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "kind", help="model-catalog, mcp-tools, mcp-tasks, or a draft *.schema.json filename"
+        "kind",
+        help=(
+            "model-catalog, mcp-tools, mcp-tasks, or the *.schema.json filename of a draft "
+            "or activity listener message"
+        ),
     )
     parser.add_argument(
         "response",

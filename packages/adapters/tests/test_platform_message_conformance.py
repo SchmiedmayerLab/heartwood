@@ -67,10 +67,10 @@ def test_offline_message_check_reports_only_structural_evidence(
 
 
 @pytest.mark.parametrize("name", ["unknown.schema.json", "policy-profile.schema.json", _SECRET])
-def test_unknown_or_non_draft_artifact_is_not_silently_accepted(name: str) -> None:
+def test_unknown_or_unchecked_artifact_is_not_silently_accepted(name: str) -> None:
     with pytest.raises(ServiceConformanceError) as caught:
         validate_platform_message(name, _metadata())
-    assert str(caught.value) == "Draft platform message failed contract validation"
+    assert str(caught.value) == "Platform message failed contract validation"
     assert _SECRET not in str(caught.value)
     assert caught.value.__cause__ is None
     assert caught.value.__suppress_context__ is True
@@ -93,7 +93,7 @@ def test_unknown_or_non_draft_artifact_is_not_silently_accepted(name: str) -> No
 def test_invalid_message_and_provider_approval_claims_fail_safely(payload: object) -> None:
     with pytest.raises(ServiceConformanceError) as caught:
         validate_platform_message(_SCHEMA, payload)
-    assert str(caught.value) == "Draft platform message failed contract validation"
+    assert str(caught.value) == "Platform message failed contract validation"
     assert _SECRET not in str(caught.value)
 
 
@@ -274,3 +274,29 @@ def test_optimized_cli_preserves_cross_field_validation(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert result.stdout == ""
     assert result.stderr == "Response could not be read or failed contract validation.\n"
+
+
+@pytest.mark.parametrize(
+    ("kind", "fixture"),
+    [
+        ("gateway-activity.schema.json", "gateway-activity.review.json"),
+        ("gateway-drain-request.schema.json", "gateway-drain-request.json"),
+        ("gateway-drain.schema.json", "gateway-drain.busy.json"),
+    ],
+)
+def test_cli_labels_activity_listener_messages_as_current(kind: str, fixture: str) -> None:
+    capture = Path(__file__).parents[3] / "fixtures/synthetic/platform-contract" / fixture
+    result = subprocess.run(
+        [sys.executable, str(_SCRIPT), kind, str(capture)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["checks"] == [
+        "Activity listener message structure and the owning parser's consistency checks"
+    ]
+    assert not any("Draft" in check for check in report["checks"])
+    assert not any("Budget" in limitation for limitation in report["limitations"])
+    assert any("freshness" in limitation for limitation in report["limitations"])
