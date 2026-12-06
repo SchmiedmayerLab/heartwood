@@ -1900,12 +1900,20 @@ class SessionService:
         """Record the view of a ``present_view`` call that ran, from its reviewed arguments.
 
         Its action set passed the view profile and limits before it was decided, so a
-        refusal here leaves no view, as one before the decision would.
+        refusal here leaves no view, as one before the decision would. A view already
+        recorded for the call is not recorded again.
         """
+        events = self.replay_events()
+        if any(
+            event.kind == EventKind.VIEW_PRESENTED
+            and event.payload.get("tool_call_id") == tool_call_id
+            for event in events
+        ):
+            return ()
         proposal = next(
             (
                 event
-                for event in self.replay_events()
+                for event in events
                 if event.kind == EventKind.TOOL_CALL_PROPOSED
                 and event.payload.get("tool_call_id") == tool_call_id
             ),
@@ -2176,6 +2184,10 @@ class SessionService:
                             )
                         )
                         continue
+                    if execution.tool_name == PRESENT_VIEW_TOOL and execution.exit_code == 0:
+                        # The view comes first, so a stop before the execution record leaves a
+                        # redelivered report that finds the view and records only the execution.
+                        translated.extend(self._record_presented_view(execution.tool_call_id))
                     translated.append(
                         self._record_event(
                             EventKind.TOOL_EXECUTION_RECORDED,
@@ -2193,16 +2205,13 @@ class SessionService:
                             },
                         )
                     )
-                    recorded_execution = translated[-1]
-                    if execution.tool_name == PRESENT_VIEW_TOOL and execution.exit_code == 0:
-                        translated.extend(self._record_presented_view(execution.tool_call_id))
                     if live and self._workflow_evaluator is not None:
                         current = workflow_run(self.replay_events())
                         if current is not None:
                             observation = observe_reproduction(
                                 current,
                                 events=self.replay_events(),
-                                execution=recorded_execution,
+                                execution=translated[-1],
                                 inspector=self._workflow_evaluator,
                             )
                             if observation is not None:

@@ -287,6 +287,7 @@ def test_a_refused_view_never_runs_and_returns_its_error_code(
     (reason,) = backend.reasons
     assert reason is not None
     assert reason.startswith(f"Heartwood refused the present_view call: {code}")
+    assert reason.endswith("No action in this set ran.")
     assert backend.executed == []
     assert presented_views(events) == ()
     # The audit keeps the code of the refusal; its message stays in the session journal.
@@ -545,3 +546,53 @@ def test_the_size_limit_applies_to_the_view_as_compact_utf8() -> None:
     view["createSurface"]["dataModel"]["notes"] = ["数" * 1000] * 10
     record = agent_view({"view": view})
     assert record.message.create_surface.data_model["notes"] == ["数" * 1000] * 10
+
+
+def test_a_stop_between_the_view_and_its_execution_record_keeps_one_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _Interrupted(BaseException):
+        """Stands in for the process stopping where it is raised."""
+
+    backend = _ViewBackend((_view_call("view-1", _message()),))
+    service = _service(tmp_path, backend, "review-all")
+    _chat(service)
+    record_event = service._record_event
+
+    def stop_at_execution(kind: EventKind, payload: dict[str, JsonValue]) -> SessionEvent:
+        if kind == EventKind.TOOL_EXECUTION_RECORDED:
+            raise _Interrupted
+        return record_event(kind, payload)
+
+    monkeypatch.setattr(service, "_record_event", stop_at_execution)
+    with pytest.raises(_Interrupted):
+        _approve(service)
+    monkeypatch.undo()
+    assert len(presented_views(service.replay_events())) == 1
+    service.close()
+
+    # The backend reports the execution again after the restart.
+    restarted = _service(tmp_path, backend, "review-all")
+    try:
+        restarted._accept_backend_events(
+            (
+                BackendToolExecutionEvent(
+                    tool_execution=ToolExecution(
+                        tool_call_id="view-1",
+                        action_id="action-view-1",
+                        tool_name=PRESENT_VIEW_TOOL,
+                        exit_code=0,
+                        summary="Tool call dispatched to client.",
+                    )
+                ),
+            )
+        )
+        events = restarted.replay_events()
+        assert [view.tool_call_id for view in presented_views(events)] == ["view-1"]
+        assert [
+            event.payload["tool_call_id"]
+            for event in events
+            if event.kind == EventKind.TOOL_EXECUTION_RECORDED
+        ] == ["view-1"]
+    finally:
+        restarted.close()

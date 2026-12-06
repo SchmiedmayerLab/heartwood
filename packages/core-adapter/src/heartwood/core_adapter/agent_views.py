@@ -73,9 +73,15 @@ class ViewRefusal:
 
     @property
     def text(self) -> str:
-        """Return the readable result with the A2UI error code and failing location."""
+        """Return the readable result with the A2UI error code and failing location.
+
+        Every action of the refused set receives it, so it says that none of them ran.
+        """
         location = "" if self.path is None else f" at {self.path}"
-        return f"Heartwood refused the present_view call: {self.code}{location}: {self.message}"
+        return (
+            f"Heartwood refused the present_view call: {self.code}{location}: {self.message}. "
+            "No action in this set ran."
+        )
 
     @classmethod
     def from_payload(cls, payload: JsonValue) -> ViewRefusal | None:

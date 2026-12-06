@@ -162,7 +162,7 @@ A refused call never runs, in every review mode.
 The gateway rejects its complete action set under the actor `gateway`, and every action in the set returns the refusal to the agent in place of a result, for example:
 
 ```text
-Heartwood refused the present_view call: VALIDATION_FAILED at /createSurface/components/1/text: Agent and service views may not contain URLs, links or markup
+Heartwood refused the present_view call: VALIDATION_FAILED at /createSurface/components/1/text: Agent and service views may not contain URLs, links or markup. No action in this set ran.
 ```
 
 The `approval.recorded` event of that decision carries `refusal` with the tool call, the A2UI error code, the JSON Pointer of the failing field where one exists, and the message.
