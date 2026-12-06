@@ -930,6 +930,9 @@ class ReasoningEffortResponse(_ApiResponse):
 
     selected: ReasoningEffort | None
     supported: list[ReasoningEffort]
+    # Derived, never recorded: the level OpenHands sends when Heartwood sends none.
+    openhands_default: ReasoningEffort | None
+    openhands_default_known: bool
     summary: str
 
 

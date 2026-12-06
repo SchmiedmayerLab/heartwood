@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import socket
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -45,9 +46,11 @@ from heartwood.gateway._model_catalog import (
     _ANTHROPIC_LEVELS,
     _OPENAI_LEVELS,
     BUILT_IN_MODEL_CONNECTIONS,
+    reasoning_effort_projection,
     require_supported_reasoning_effort,
     route_reasoning_efforts,
 )
+from heartwood.gateway._openhands_models import openhands_default_reasoning_effort
 from heartwood.gateway._openhands_sdk import _llm_options
 from heartwood.gateway._subscriptions import OPENAI_SUBSCRIPTION_ENDPOINT
 from heartwood.gateway.platform_fakes import INFERENCE_API_KEY, FakeInference, serve
@@ -267,7 +270,12 @@ def test_a_selected_level_is_sent_from_the_next_turn_and_recorded_per_turn(
     assert gateway.model_settings()["reasoning_effort"] == {
         "selected": None,
         "supported": list(_LEVELS),
-        "summary": "Not selected; the OpenHands default applies. Supported: low, medium, high.",
+        "openhands_default": None,
+        "openhands_default_known": True,
+        "summary": (
+            "Not selected. No level is sent, so the provider default applies. "
+            "Supported: low, medium, high."
+        ),
     }
     session_id = gateway.create_session("Reasoning effort")["session_id"]
 
@@ -328,7 +336,12 @@ def test_a_route_without_declared_levels_refuses_every_level(gateway: SessionGat
     assert projection == {
         "selected": None,
         "supported": [],
-        "summary": "This model route does not support reasoning-effort selection.",
+        "openhands_default": None,
+        "openhands_default_known": True,
+        "summary": (
+            "Not selected. No level is sent, so the provider default applies. "
+            "This model route does not support reasoning-effort selection."
+        ),
     }
     assert str(refused.value) == str(saved.value) == _NO_SUPPORT
 
@@ -376,6 +389,8 @@ def test_a_level_changed_in_one_interface_is_shown_in_the_others(
     assert response.body["reasoning_effort"] == {
         "selected": "high",
         "supported": list(_LEVELS),
+        "openhands_default": None,
+        "openhands_default_known": True,
         "summary": summary,
     }
     assert notebook == response.body["reasoning_effort"]
@@ -530,3 +545,34 @@ def test_built_in_level_tables_agree_with_the_bundled_model_map(
                     assert flag == (level in levels), (model, level)
             if explicit := entry.get("reasoning_effort_levels"):
                 assert tuple(explicit) == levels, model
+
+
+def test_the_openhands_default_is_derived_offline_and_never_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a model-feature lookup opened a network connection")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    openhands_default_reasoning_effort.cache_clear()
+    known = reasoning_effort_projection(
+        _built_in_profile("openai", "gpt-5"), BUILT_IN_MODEL_CONNECTIONS
+    )
+    proxied = reasoning_effort_projection(
+        _profile(
+            model="litellm_proxy/synthetic-alias",
+            policy_endpoint="https://models.example.invalid/v1/chat/completions",
+        ),
+        (),
+    )
+    llm = LLM(**_llm_options(_built_in_profile("openai", "gpt-5"), api_key="x", extra_body={}))
+
+    assert (known["selected"], known["openhands_default"]) == (None, "high")
+    assert known["openhands_default_known"] is True
+    assert known["summary"].startswith(
+        "Not selected. OpenHands sends its default, high, for this model."
+    )
+    # The derived default is what OpenHands itself sends without a selection.
+    assert select_chat_options(llm, {}, has_tools=True)["reasoning_effort"] == "high"
+    assert (proxied["openhands_default"], proxied["openhands_default_known"]) == (None, False)
+    assert "not known in advance" in proxied["summary"]

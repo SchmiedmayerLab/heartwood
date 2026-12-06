@@ -56,9 +56,11 @@ The level cannot change, and a model profile cannot be saved, while a session is
 Heartwood refuses a level the route does not declare, and any level on a route that declares none, with the same message in every interface; it never sends another level instead.
 A ChatGPT subscription route accepts no level, because OpenHands sends none on it.
 With a selected level, Heartwood does not request encrypted reasoning content from a Responses route, which some compatible services reject.
-Without a selection, Heartwood sends no level, and OpenHands applies its default where it recognizes the model.
+Without a selection, Heartwood sends no level, and OpenHands sends its own default, `high`, where its model features report support.
+Every interface shows that derived default, computed from the OpenHands model table and the model metadata bundled with LiteLLM without contacting the endpoint.
+For a LiteLLM proxy route, OpenHands reads the model metadata from the proxy, so the default is shown as not known in advance.
 Selecting another model starts without a level.
-Each agent turn records the selected level, or null without a selection, in the session's model-route decision and in the audit export.
+Each agent turn records the level Heartwood sends, or null when it sends none, in the session's model-route decision and in the audit export; the derived OpenHands default is shown but never recorded as sent.
 The agent has no tool that changes the level.
 
 The model route also limits the [review modes](../use/actions-audit.md#review-modes): with an API key, subscription or mounted secret in a local launch, every action set waits for you; a credential-free route such as a Heartwood-managed model allows **Review Changes**.

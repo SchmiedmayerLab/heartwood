@@ -27,6 +27,7 @@ from heartwood.gateway._managed_inference import managed_inference_client, requi
 from heartwood.gateway._model_settings import CredentialKind, ModelProfile, ModelSettingsError
 from heartwood.gateway._openhands_models import (
     OpenHandsModelError,
+    openhands_default_reasoning_effort,
     prepare_openhands_import,
     request_endpoint_for_model,
 )
@@ -512,29 +513,60 @@ def require_supported_reasoning_effort(
         )
 
 
+def _openhands_default(profile: ModelProfile) -> tuple[bool, ReasoningEffort | None]:
+    """Return the level OpenHands sends when Heartwood sends none, and whether it is known."""
+    if profile.auth_type == "subscription":
+        return True, None
+    try:
+        known, default = openhands_default_reasoning_effort(profile.model, profile.base_url)
+    except OpenHandsModelError:
+        return False, None
+    return known, cast(ReasoningEffort | None, default)
+
+
+def _default_summary(known: bool, default: str | None) -> str:
+    if not known:
+        return (
+            "OpenHands reads this model's metadata from the endpoint, "
+            "so whether it sends its default level is not known in advance."
+        )
+    if default is None:
+        return "No level is sent, so the provider default applies."
+    return f"OpenHands sends its default, {default}, for this model."
+
+
 def reasoning_effort_projection(
     profile: ModelProfile,
     connections: Iterable[ModelConnection],
 ) -> ReasoningEffortResponse:
-    """Return the shared presentation of the level sent from the next agent turn."""
+    """Return the shared presentation of the level sent from the next agent turn.
+
+    ``selected`` is what Heartwood sends. Without a selection, ``openhands_default``
+    is derived from OpenHands' offline model features and is never recorded as sent.
+    """
     connections = tuple(connections)
     supported = route_reasoning_efforts(profile, connections)
-    levels = ", ".join(supported)
+    known, default = _openhands_default(profile)
     try:
         require_supported_reasoning_effort(profile, connections)
     except ModelSettingsError as error:
         message = str(error)
         summary = f"{message[:1].upper()}{message[1:]}. Agent turns are refused until it changes."
     else:
-        if not supported:
-            summary = "This model route does not support reasoning-effort selection."
-        elif profile.reasoning_effort is None:
-            summary = f"Not selected; the OpenHands default applies. Supported: {levels}."
+        if profile.reasoning_effort is not None:
+            summary = f"Sends {profile.reasoning_effort}."
         else:
-            summary = f"Sends {profile.reasoning_effort}. Supported: {levels}."
+            summary = f"Not selected. {_default_summary(known, default)}"
+        summary += (
+            f" Supported: {', '.join(supported)}."
+            if supported
+            else " This model route does not support reasoning-effort selection."
+        )
     return {
         "selected": profile.reasoning_effort,
         "supported": list(supported),
+        "openhands_default": default,
+        "openhands_default_known": known,
         "summary": summary,
     }
 

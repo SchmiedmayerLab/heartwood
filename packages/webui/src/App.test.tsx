@@ -2746,6 +2746,8 @@ describe("App", () => {
       reasoning_effort: {
         selected: "low",
         supported: ["low", "high"],
+        openhands_default: "high",
+        openhands_default_known: true,
         summary: "Sends low. Supported: low, high.",
       },
     };
@@ -2761,7 +2763,11 @@ describe("App", () => {
       screen.getByText("Sends low. Supported: low, high."),
     ).toBeInTheDocument();
     fireEvent.click(trigger);
-    fireEvent.click(await screen.findByRole("option", { name: "Default" }));
+    fireEvent.click(
+      await screen.findByRole("option", {
+        name: "Default, OpenHands sends high",
+      }),
+    );
     await waitFor(() =>
       expect(client.reasoningEffortSelections).toEqual([null]),
     );
@@ -2776,6 +2782,8 @@ describe("App", () => {
       reasoning_effort: {
         selected: null,
         supported: [],
+        openhands_default: null,
+        openhands_default_known: true,
         summary:
           "This model route does not support reasoning-effort selection.",
       },

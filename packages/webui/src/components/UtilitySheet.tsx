@@ -498,6 +498,11 @@ const SpecialistsContent = ({ specialistSettings }: UtilitySheetProps) => {
 
 const defaultEffort = "default";
 
+const defaultEffortLabel = (effort: ReasoningEffortState): string =>
+  !effort.openhands_default_known ? "Default, decided by the endpoint"
+  : effort.openhands_default === null ? "Default, none sent"
+  : `Default, OpenHands sends ${effort.openhands_default}`;
+
 const ReasoningEffortControl = ({
   effort,
   lockedReason,
@@ -521,7 +526,9 @@ const ReasoningEffortControl = ({
       </SelectTrigger>
       <SelectContent>
         <SelectGroup>
-          <SelectItem value={defaultEffort}>Default</SelectItem>
+          <SelectItem value={defaultEffort}>
+            {defaultEffortLabel(effort)}
+          </SelectItem>
           {effort.supported.map((level) => (
             <SelectItem key={level} value={level}>
               {level}
