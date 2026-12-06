@@ -36,6 +36,7 @@ import {
   Component,
   createContext,
   use,
+  useId,
   useMemo,
   useState,
   type ErrorInfo,
@@ -112,6 +113,8 @@ const text = (value: DynamicString | DynamicNumber | undefined): string =>
 
 interface ViewContextValue {
   view: ProjectionView;
+  prefixId: string;
+  positions: Map<ViewNode, number>;
   parsed: ParsedView;
   values: Record<string, JsonValue>;
   setValue: (path: string, value: JsonValue) => void;
@@ -126,17 +129,26 @@ const useView = (): ViewContextValue => {
   return context;
 };
 
-/** An identifier for one rendered node, unique within the page. */
-const elementId = (view: ProjectionView, node: ViewNode, part = ""): string =>
-  `view-${view.eventId}${node.pointer}${node.scope}${part}`.replace(
-    /[^A-Za-z0-9_-]/gu,
-    "-",
-  );
+/** An identifier for one rendered node from its position in the tree, unique on the page. */
+const useElementId = (node: ViewNode, part = ""): string => {
+  const { prefixId, positions } = useView();
+  return `${prefixId}-${positions.get(node) ?? -1}${part}`;
+};
 
+// A view may list the same child twice, so positions name the rendered children.
 const Children = ({ node }: { node: ViewNode }) =>
-  node.children.map((child) => (
-    <ViewNodeContent key={`${child.pointer}${child.scope}`} node={child} />
+  node.children.map((child, index) => (
+    // eslint-disable-next-line @eslint-react/no-array-index-key
+    <ViewNodeContent key={index} node={child} />
   ));
+
+/** Round as Python's round does, so a share reads as in the terminal. */
+const roundHalfEven = (value: number): number => {
+  const floor = Math.floor(value);
+  const rest = value - floor;
+  if (rest !== 0.5) return Math.round(value);
+  return floor % 2 === 0 ? floor : floor + 1;
+};
 
 const cell = (value: JsonValue | undefined): string =>
   value === null || value === undefined ? "-"
@@ -147,6 +159,10 @@ const cell = (value: JsonValue | undefined): string =>
     displaySafeText(String(value))
   : "";
 
+// Column keys such as "constructor" must not read the prototype.
+const cellValue = (row: Record<string, JsonValue>, key: string): JsonValue =>
+  Object.hasOwn(row, key) ? (row[key] ?? null) : null;
+
 const sortedRows = (node: ViewNode) => {
   const component = node.component;
   if (component.component !== "Table" || component.sort === undefined) {
@@ -154,11 +170,11 @@ const sortedRows = (node: ViewNode) => {
   }
   const key = component.sort.column;
   const direction = component.sort.direction === "descending" ? -1 : 1;
-  const present = node.rows.filter((row) => (row[key] ?? null) !== null);
-  const absent = node.rows.filter((row) => (row[key] ?? null) === null);
+  const present = node.rows.filter((row) => cellValue(row, key) !== null);
+  const absent = node.rows.filter((row) => cellValue(row, key) === null);
   present.sort((left, right) => {
-    const a = left[key] as string | number | boolean;
-    const b = right[key] as string | number | boolean;
+    const a = cellValue(left, key) as string | number | boolean;
+    const b = cellValue(right, key) as string | number | boolean;
     return (
       a < b ? -direction
       : a > b ? direction
@@ -187,8 +203,9 @@ const renderers: {
   ),
   List: ({ node }) => (
     <ul className="view-list">
-      {node.children.map((child) => (
-        <li key={`${child.pointer}${child.scope}`}>
+      {node.children.map((child, index) => (
+        // eslint-disable-next-line @eslint-react/no-array-index-key
+        <li key={index}>
           <ViewNodeContent node={child} />
         </li>
       ))}
@@ -205,14 +222,15 @@ const renderers: {
     </Card>
   ),
   Tabs: function ViewTabs({ node, component }) {
-    const { view } = useView();
+    const id = useElementId(node);
     return (
       <Tabs className="view-tabs" defaultValue="0">
         <TabsList>
           {component.tabs.map((tab, index) => (
             <TabsTrigger
-              id={elementId(view, node, `-tab-${index}`)}
-              key={tab.child}
+              id={`${id}-tab-${index}`}
+              // eslint-disable-next-line @eslint-react/no-array-index-key
+              key={index}
               value={String(index)}
             >
               {text(tab.title)}
@@ -220,10 +238,11 @@ const renderers: {
           ))}
         </TabsList>
         {node.children.map((child, index) => (
-          // Every tab stays mounted, so a hidden tab keeps its rendered inputs.
+          // Every tab stays mounted and the inactive ones are hidden by style.
           <TabsContent
             forceMount
-            key={`${child.pointer}${child.scope}`}
+            // eslint-disable-next-line @eslint-react/no-array-index-key
+            key={index}
             value={String(index)}
           >
             <ViewNodeContent node={child} />
@@ -303,7 +322,7 @@ const renderers: {
                       }
                       key={column.key}
                     >
-                      {cell(row[column.key])}
+                      {cell(cellValue(row, column.key))}
                     </TableCell>
                   ))}
                 </TableRow>
@@ -336,7 +355,7 @@ const renderers: {
   Progress: ({ component }) => {
     const minimum = component.min ?? 0;
     const maximum = component.max ?? 1;
-    const share = Math.round(
+    const share = roundHalfEven(
       (((component.value as number) - minimum) / (maximum - minimum)) * 100,
     );
     const label =
@@ -373,10 +392,10 @@ const renderers: {
     </p>
   ),
   TextField: function ViewTextField({ node, component }) {
-    const { view, values, setValue } = useView();
+    const { values, setValue } = useView();
     const path = node.inputPath ?? "";
     const current = values[path] ?? node.inputValue;
-    const id = elementId(view, node);
+    const id = useElementId(node);
     const props = {
       id,
       placeholder:
@@ -403,9 +422,9 @@ const renderers: {
     );
   },
   CheckBox: function ViewCheckBox({ node, component }) {
-    const { view, values, setValue } = useView();
+    const { values, setValue } = useView();
     const path = node.inputPath ?? "";
-    const id = elementId(view, node);
+    const id = useElementId(node);
     return (
       <div className="view-checkbox">
         <Checkbox
@@ -418,11 +437,11 @@ const renderers: {
     );
   },
   ChoicePicker: function ViewChoicePicker({ node, component }) {
-    const { view, values, setValue } = useView();
+    const { values, setValue } = useView();
     const path = node.inputPath ?? "";
     const current = values[path] ?? node.inputValue;
     const selected = Array.isArray(current) ? (current as string[]) : [];
-    const labelId = elementId(view, node, "-label");
+    const labelId = useElementId(node, "-label");
     const options = component.options.map((option) => ({
       label: text(option.label),
       value: option.value,
@@ -460,7 +479,7 @@ const renderers: {
   },
   Control: function ViewControl({ node, component }) {
     const { view, parsed, values, disabled, onPress } = useView();
-    const summaryId = elementId(view, node, "-summary");
+    const summaryId = useElementId(node, "-summary");
     // Only platform requests of agent and service views are pressed; the gateway refuses
     // every other press, and system views send none.
     const pressable =
@@ -567,9 +586,17 @@ const RenderedView = ({
   onPress,
 }: HeartwoodViewProps & { parsed: ParsedView }) => {
   const [values, setValues] = useState<Record<string, JsonValue>>({});
+  const prefixId = useId();
+  const positions = useMemo(
+    () =>
+      new Map([...viewNodes(parsed.root)].map((node, index) => [node, index])),
+    [parsed],
+  );
   const context = useMemo<ViewContextValue>(
     () => ({
       view,
+      prefixId,
+      positions,
       parsed,
       values,
       setValue: (path, value) =>
@@ -577,7 +604,7 @@ const RenderedView = ({
       disabled,
       onPress,
     }),
-    [disabled, onPress, parsed, values, view],
+    [disabled, prefixId, onPress, parsed, positions, values, view],
   );
   const label = originLabel(parsed.origin);
   return (
@@ -616,8 +643,10 @@ export const HeartwoodView = ({
     try {
       return parseViewRecord(view.record);
     } catch (error) {
-      if (error instanceof ViewRefusal) return error;
-      throw error;
+      // Any failure of validation is a refusal; nothing of the record renders.
+      return error instanceof ViewRefusal ? error : (
+          new ViewRefusal("VALIDATION_FAILED", "View validation failed")
+        );
     }
   }, [view.record]);
   if (parsed instanceof ViewRefusal) {

@@ -332,4 +332,78 @@ describe("HeartwoodView", () => {
     spy.mockRestore();
     error.mockRestore();
   });
+
+  it("treats any validation failure as a refusal", () => {
+    const spy = vi.spyOn(profile, "parseViewRecord").mockImplementation(() => {
+      throw new RangeError("Maximum call stack size exceeded");
+    });
+    const { container } = render(
+      <HeartwoodView
+        disabled={false}
+        view={projectedView(fixture("system-planning"))}
+        onPress={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("VALIDATION_FAILED")).toBeVisible();
+    expect(container.textContent).not.toContain("Research planning");
+    spy.mockRestore();
+  });
+
+  it("names each repeated component apart", () => {
+    const record = {
+      schema_version: "heartwood.view.v1",
+      origin: { kind: "agent" },
+      message: {
+        version: "1.0",
+        createSurface: {
+          surfaceId: "repeated",
+          catalogId: "heartwood.view-catalog.v1",
+          components: [
+            { id: "root", component: "Column", children: ["submit", "submit"] },
+            {
+              id: "submit",
+              component: "Control",
+              label: "Review request",
+              request: {
+                kind: "platform-request",
+                operation: "allocation.increase",
+              },
+            },
+          ],
+          dataModel: {},
+        },
+      },
+    };
+    render(
+      <HeartwoodView
+        disabled={false}
+        view={projectedView(record)}
+        onPress={vi.fn()}
+      />,
+    );
+    const controls = screen.getAllByRole("button", { name: "Review request" });
+    expect(controls).toHaveLength(2);
+    const described = controls.map((control) =>
+      control.getAttribute("aria-describedby"),
+    );
+    expect(new Set(described).size).toBe(2);
+  });
+
+  it("marks every tab but the selected one inactive", () => {
+    render(
+      <HeartwoodView
+        disabled={false}
+        view={projectedView(fixture("system-allocations"))}
+        onPress={vi.fn()}
+      />,
+    );
+    const panels = document.querySelectorAll('[role="tabpanel"]');
+    expect(
+      [...panels].map((panel) => panel.getAttribute("data-state")),
+    ).toEqual(["active", "inactive"]);
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Storage" }));
+    expect(
+      [...panels].map((panel) => panel.getAttribute("data-state")),
+    ).toEqual(["inactive", "active"]);
+  });
 });

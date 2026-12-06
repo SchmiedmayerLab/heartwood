@@ -526,6 +526,11 @@ test("renders session views and opens the review of a press", async ({
   ).toBeVisible();
   await expect(views.getByText("Requests awaiting a decision")).toBeVisible();
   await expect(views.locator("a, img")).toHaveCount(0);
+  // One tab is shown at a time.
+  const storage = views.getByText("Storage used", { exact: false });
+  await expect(storage).toBeHidden();
+  await views.getByRole("tab", { name: "Storage" }).click();
+  await expect(storage).toBeVisible();
   await expectNoAccessibilityViolations(page);
 
   const request = form.filter({ hasText: "Request more GPU hours" });

@@ -1265,6 +1265,14 @@ summary:focus-visible {
   align-self: stretch;
 }
 
+.view-row > .view-divider[data-orientation="vertical"] {
+  flex: 0 0 1px;
+}
+
+.view-tabs [role="tabpanel"][data-state="inactive"] {
+  display: none;
+}
+
 .action-history {
   display: grid;
   width: 100%;

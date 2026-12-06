@@ -30,7 +30,6 @@ import type {
 import { viewProfileJsonSchema } from "./viewProfileSchema.generated";
 
 export const VIEW_PROFILE = "heartwood.view.v1";
-const MAX_VIEW_BYTES = 64 * 1024;
 const MAX_JSON_DEPTH = 16;
 const MAX_COMPONENT_DEPTH = 12;
 const MAX_RENDERED_COMPONENTS = 1000;
@@ -132,12 +131,16 @@ const elements =
   "input|button|select|option|meta|link|base|svg|math|img|video|audio|source|body|html|" +
   "head|template|marquee|details|dialog|h[1-6]|table|div|span|font|br|hr|noembed|noframes";
 
+// Python's \s for text also matches U+001C to U+001F and U+0085; JavaScript's does not.
+const space = String.raw`\s\x1c-\x1f\x85`;
+
 /** The same forms as `_URL_PATTERNS` in `heartwood.schemas.views`. */
 const urlPattern = new RegExp(
   [
     String.raw`(?<![a-z0-9+.-])[a-z0-9+.-]+://`,
-    boundary + String.raw`(?:javascript|vbscript|blob|magnet|urn|sms):\S`,
-    boundary + String.raw`mailto:[^\s@]+@`,
+    boundary +
+      String.raw`(?:javascript|vbscript|blob|magnet|urn|sms):[^${space}]`,
+    boundary + String.raw`mailto:[^${space}@]+@`,
     boundary + String.raw`data:[a-z0-9.+-]+/`,
     boundary + String.raw`file:/`,
     boundary + String.raw`tel:[+0-9]`,
@@ -146,20 +149,21 @@ const urlPattern = new RegExp(
     String.raw`(?<![a-z0-9.!#$%&'*+/=?^_${"`"}{|}~-])` +
       String.raw`[a-z0-9.!#$%&'*+/=?^_${"`"}{|}~-]+@[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?` +
       String.raw`(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)+`,
-    String.raw`<${tag}\s*>`,
+    String.raw`<${tag}[${space}]*>`,
     String.raw`<${tag}/[^>]*>`,
-    String.raw`(?:^|>)(?:[^<>]|<(?![a-z]))*<[a-z][^>=]*=\s*[^\s>][^>]*>`,
-    String.raw`(?:^|>)(?:[^<>]|<(?![a-z]))*<(?:${elements})\s[^>]*>`,
+    String.raw`(?:^|>)(?:[^<>]|<(?![a-z]))*<[a-z][^>=]*=[${space}]*[^${space}>][^>]*>`,
+    String.raw`(?:^|>)(?:[^<>]|<(?![a-z]))*<(?:${elements})[${space}][^>]*>`,
     String.raw`</[a-z][^>]*>`,
     String.raw`<[!?]`,
     String.raw`</[^a-z>]`,
-    String.raw`<[a-z][a-z0-9+.-]{1,31}:[^\s<>]*>`,
+    String.raw`<[a-z][a-z0-9+.-]{1,31}:[^${space}<>]*>`,
     String.raw`\]\(`,
   ].join("|"),
   "i",
 );
-// A Markdown link reference definition at the start of any line.
-const linkDefinitionPattern = /^ {0,3}\[[^\]\n]+\]:/im;
+// A Markdown link reference definition at the start of a line; as in Python, only a
+// line feed starts a line.
+const linkDefinitionPattern = /(?:^|\n) {0,3}\[[^\]\n]+\]:/i;
 
 const credentialPhrases = [
   "access key",
@@ -198,10 +202,19 @@ const credentialPattern = new RegExp(
   "i",
 );
 // Format characters, combining marks and Hangul fillers removed after NFKD.
-const hiddenCharacters = /[\p{Cf}\p{Mn}\p{Me}ᅟᅠㅤﾠ]/gu;
+// Format characters, combining marks and Hangul fillers removed after NFKD. Both follow
+// the Unicode version of the runtime, as the Python profile follows its unicodedata.
+const hiddenCharacters = new RegExp(
+  String.raw`[\p{Cf}\p{Mn}\p{Me}\u115f\u1160\u3164\uffa0]`,
+  "gu",
+);
 
 const checkUntrustedString = (value: string, path: string): void => {
-  const normalized = value.normalize("NFKD").replace(hiddenCharacters, "");
+  // Python's case-insensitive matching treats the dotless i as i; JavaScript's does not.
+  const normalized = value
+    .normalize("NFKD")
+    .replace(hiddenCharacters, "")
+    .replaceAll("\u0131", "i");
   if (urlPattern.test(normalized) || linkDefinitionPattern.test(normalized)) {
     throw refuse(
       "Agent and service views may not contain URLs, links or markup",
@@ -222,10 +235,13 @@ const utf8Bytes = (value: unknown): number =>
 const isObject = (value: unknown): value is Record<string, JsonValue> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-const jsonDepth = (value: unknown): number =>
-  Array.isArray(value) ? 1 + Math.max(0, ...value.map(jsonDepth))
-  : isObject(value) ? 1 + Math.max(0, ...Object.values(value).map(jsonDepth))
-  : 0;
+/** Whether a value nests deeper than `limit`, without descending further than that. */
+const nestsDeeper = (value: unknown, limit: number): boolean => {
+  if (!Array.isArray(value) && !isObject(value)) return false;
+  if (limit === 0) return true;
+  const items: unknown[] = Array.isArray(value) ? value : Object.values(value);
+  return items.some((item) => nestsDeeper(item, limit - 1));
+};
 
 const checkDataModel = (
   value: JsonValue,
@@ -757,10 +773,9 @@ export const parseViewRecord = (record: unknown): ParsedView => {
     throw refuse("A view record names its profile, origin and message", null);
   }
   const { message, origin } = envelope.data;
-  if (utf8Bytes(message) > MAX_VIEW_BYTES) {
-    throw refuse(`View exceeds ${MAX_VIEW_BYTES} bytes`, null);
-  }
-  if (jsonDepth(message) > MAX_JSON_DEPTH) {
+  // The 64 KiB limit applies to the document as written, which the gateway checked; the
+  // projected record has the profile's defaults filled in, so its size differs.
+  if (nestsDeeper(message, MAX_JSON_DEPTH)) {
     throw refuse(`View nests deeper than ${MAX_JSON_DEPTH} levels`, null);
   }
   if (!messageSchema.safeParse(message).success) {
@@ -768,6 +783,9 @@ export const parseViewRecord = (record: unknown): ParsedView => {
   }
   const parsed = message as ViewMessage;
   for (const [path, value] of strings(parsed, "")) {
+    if (!value.isWellFormed()) {
+      throw refuse("View strings must be valid Unicode", path);
+    }
     if (characterCount(value) > MAX_STRING_LENGTH) {
       throw refuse("View string is too long", path);
     }

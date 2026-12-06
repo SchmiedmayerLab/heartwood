@@ -205,4 +205,114 @@ describe("view profile", () => {
         .message,
     ).toBe("Data model exceeds 32768 bytes");
   });
+
+  // Cases where Python's re and JavaScript's RegExp differ, with the Python profile's verdicts.
+  it.each([
+    ["credentıal", false],
+    ["apı key", false],
+    ["www.ıx", false],
+    ["<ı>", false],
+    ["passwordı", true],
+    ["<b\u0085>", false],
+    ["<div\u001cx>", false],
+    ["javascript:\u0085", true],
+    ["a\r[x]: y", true],
+    ["a [x]: y", true],
+  ])("decides %j as the Python profile does", (text, accepted) => {
+    const decide = () => parseViewRecord(record(textView(text)));
+    if (accepted) expect(decide).not.toThrow();
+    else expect(decide).toThrow(ViewRefusal);
+  });
+
+  it("refuses unpaired surrogates", () => {
+    expect(
+      refusal(record(textView("\ud800"), { kind: "system" })).message,
+    ).toBe("View strings must be valid Unicode");
+  });
+
+  it("refuses numbers beyond the limit in components", () => {
+    const withComponent = (component: Record<string, unknown>) => {
+      const message = textView("Summary");
+      const surface = message.createSurface as {
+        components: Array<Record<string, unknown>>;
+      };
+      (surface.components[0]?.children as string[]).push(
+        component.id as string,
+      );
+      surface.components.push(component);
+      return record(message, { kind: "system" });
+    };
+    for (const value of [10 ** 15 + 2, -(10 ** 16), 1e300]) {
+      expect(
+        refusal(
+          withComponent({
+            id: "metric",
+            component: "Metric",
+            label: "Rows",
+            value,
+          }),
+        ),
+      ).toBeInstanceOf(ViewRefusal);
+    }
+    expect(
+      refusal(
+        withComponent({
+          id: "progress",
+          component: "Progress",
+          value: 0,
+          max: 1e17,
+        }),
+      ),
+    ).toBeInstanceOf(ViewRefusal);
+    expect(() =>
+      parseViewRecord(
+        withComponent({
+          id: "metric",
+          component: "Metric",
+          label: "Rows",
+          value: 10 ** 15,
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it("refuses deep nesting without exhausting the stack", () => {
+    let nested: unknown = [];
+    for (let level = 0; level < 30_000; level += 1) nested = [nested];
+    expect(
+      refusal(
+        record(textView({ "@path": "/deep" }, { deep: nested as JsonValue })),
+      ).message,
+    ).toBe("View nests deeper than 16 levels");
+  });
+
+  it("accepts records as the gateway projects them, with defaults filled in", () => {
+    const components = Array.from({ length: 199 }, (_, index) => ({
+      id: `t${index}`,
+      component: "Text",
+      text: "x".repeat(270),
+      variant: "body",
+    }));
+    const message = {
+      version: "1.0",
+      createSurface: {
+        surfaceId: "long",
+        catalogId: "heartwood.view-catalog.v1",
+        components: [
+          {
+            id: "root",
+            component: "Column",
+            children: components.map((component) => component.id),
+          },
+          ...components,
+        ],
+        dataModel: {},
+      },
+    };
+    // Larger than 64 KiB only because of the filled-in variant.
+    expect(JSON.stringify(message).length).toBeGreaterThan(64 * 1024);
+    expect(() =>
+      parseViewRecord(record(message, { kind: "system" })),
+    ).not.toThrow();
+  });
 });

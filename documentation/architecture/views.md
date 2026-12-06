@@ -38,7 +38,7 @@ Every component schema is closed, and the catalog declares no functions and no p
 |---|---|---|---|---|
 | `Column`, `Row`, `List` | `children` as a list of identifiers or a template over a data model array | Stacked, wrapping row, bulleted list | Stacked lines; list items with a dash | Vertical and horizontal boxes |
 | `Card` | `child`, optional `title` | Grove `Card` | Title in brackets, indented child | Framed box with a heading |
-| `Tabs` | Titled tabs with one child each | Grove `Tabs`, every tab kept mounted | Sections in order | Tab widget |
+| `Tabs` | Titled tabs with one child each | Grove `Tabs`, one tab shown at a time | Sections in order | Tab widget |
 | `Divider` | `axis` | Grove `Separator` | Rule line | Rule |
 | `Text` | `text`, `variant` `body` or `caption` | Plain text; links, addresses and images stay text | Text lines | Paragraph |
 | `Facts` | Label and value pairs | Definition list | Aligned pairs | Table |
@@ -47,7 +47,7 @@ Every component schema is closed, and the catalog declares no functions and no p
 | `Status` | `state` from a fixed set, `label` | Grove `StatusDot`, state word and label | State word and label | State word and label |
 | `Progress` | `value` between `min` and `max`, optional `label` | Grove `Progress` | Percentage | Progress bar |
 | `Timeline` | Ordered items with `title`, optional `time` and `detail` | Ordered list | List | Ordered list |
-| `Reference` | Typed `target` (project, session, file, artifact, experiment, operation or audit entry) with `id`, optional `title` | Kind, identifier and title | Kind, identifier and title | Kind, identifier and title |
+| `Reference` | Typed `target` (project, session, file, artifact, experiment, operation or audit entry) with `id`, optional `title` | Kind and `unavailable` | Kind, identifier and title | Kind, identifier and title |
 | `TextField` | `label`, `placeholder`, bound `value`, `variant` `shortText`, `longText` or `number` | Grove `Label` with `Input` or `Textarea` | Label with the current value | Text widget |
 | `CheckBox` | `label`, bound boolean `value` | Grove `Checkbox` | Checkbox mark and label | Checkbox widget |
 | `ChoicePicker` | Optional `label`, `variant` `mutuallyExclusive` or `multipleSelection`, fixed `options`, bound `value` | Grove `RadioGroup` or `CheckboxGroup` | Marked options | Radio buttons or multiple selection |
@@ -193,6 +193,7 @@ record        {"schema_version": "heartwood.view.v1", "origin": {"kind": "agent"
 
 The record holds the validated message with the profile's defaults filled in.
 The session projection lists the current views in `views`, the most recently presented last, each with the identifier and sequence of its event, the tool call, the digest and the record.
+The record omits unset optional properties, as the digest does, so interfaces receive it in the form the profile accepts.
 A later view of the same origin with the same `surfaceId` replaces the earlier one; a view of another origin never replaces it.
 Current views follow from the journal alone, so a replayed session shows the same views.
 A recorded view that the current profile no longer accepts is left out of the current views.
@@ -235,7 +236,7 @@ The content-minimized audit record of the operation keeps the view event, the or
 ## Rendering
 
 Each interface renders a view from the recorded document with trusted code, and the profile defines the rendering of every component in the catalog table.
-No interface resolves `Reference` targets for the viewer yet, so every reference renders as unavailable.
+In session views, every interface renders a `Reference` as unavailable.
 The terminal renderer produces plain text lines and the notebook renderer `ipywidgets`, both through `display_safe_text`, so markup, control characters and ANSI sequences render as inert, visible text.
 The notebook builds HTML only from escaped strings and shows input labels as escaped HTML, because `ipywidgets` typesets input descriptions as math.
 Agent and service views render in a marked frame with a header that names their origin; in the terminal, every line of the view carries the frame and is wrapped inside it to the width the caller passes.
@@ -246,8 +247,8 @@ The notebook shows them after its sections and through `render_views`; given `pr
 ### Browser
 
 The browser shows the session's current views under **Views** in the conversation, each through the one component `HeartwoodView`, which renders the catalog with [Grove](https://github.com/SchmiedmayerLab/grove-ts) components.
-Before anything of a view renders, the browser validates its record with its own copy of the profile in `packages/webui/src/viewProfile.ts`: the structure from the profile JSON Schema that `contracts:generate` exports from `heartwood.schemas.views`, and the profile rules for limits, integrity, bindings, inputs, controls, and URLs, markup and credential phrases in agent and service views.
-Tests run it against every shared fixture and the wording cases of the Python profile tests.
+Before anything of a view renders, the browser validates its record with its own copy of the profile in `packages/webui/src/viewProfile.ts`: the structure from the profile JSON Schema that `contracts:generate` exports from `heartwood.schemas.views`, and the profile rules for nesting, string, number, component and data model limits, integrity, bindings, inputs, controls, and URLs, markup and credential phrases in agent and service views.
+The 64 KiB document limit applies at write; the projected record carries the profile's defaults and is not measured again.
 The renderer has one entry for each catalog component and renders nothing of a view that names any other component.
 A record that the browser refuses, or that fails to render, shows only its digest and a reason code, never part of its content.
 Text renders as React text nodes, so links, URLs, email addresses, Markdown images and markup appear as the characters they are.
