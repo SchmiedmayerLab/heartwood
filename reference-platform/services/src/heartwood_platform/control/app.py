@@ -306,7 +306,9 @@ def create_app(
             raise AuthenticationError("no platform operations are offered")
         caller = researchers.verify_caller(_bearer(request))
         result = operations.run(_PLATFORM_OPERATION.validate_json(body), caller)
-        return JSONResponse({"sequence": result.sequence, "outcome": "applied", **result.details})
+        return JSONResponse(
+            {"sequence": result.sequence, "outcome": result.outcome, **result.details}
+        )
 
     def journal(request: Request) -> Response:
         if operations is None:

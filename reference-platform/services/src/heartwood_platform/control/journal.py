@@ -4,13 +4,16 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""The operation journal: one hash-chained entry for each platform operation.
+"""The operation journal: hash-chained entries for the decisions on platform operations.
 
 An entry records who asked for which operation through which channel, and its outcome:
-applied, refused with the reason, or failed. Each entry names the hash of the entry
-before it, so a changed, removed or reordered entry breaks the chain. The control
-service verifies the chain at start and refuses to start on a broken one. Entries
-name researchers by their researcher identifiers and hold no subject.
+applied, refused with the reason, or failed. An operation that acts outside the database
+gets an accepted entry when it is decided and a second entry, naming the first as its
+decision, with the outcome of the action. Each entry names the hash of the entry before
+it, so a changed, removed or reordered entry breaks the chain; removing the newest
+entries is not detected, because nothing records the expected newest entry. The control
+service verifies the chain at start and refuses to start on a broken one. Entries name
+researchers by their researcher identifiers and hold no subject.
 """
 
 from __future__ import annotations
@@ -30,9 +33,9 @@ from heartwood.schemas.hash_chain import (
     verify_hash_chain,
 )
 
-Outcome = Literal["applied", "refused", "failed"]
+Outcome = Literal["accepted", "applied", "refused", "failed"]
 # The channel of a console token, and of a project token from a session's gateway.
-Channel = Literal["console", "session"]
+Channel = Literal["console", "agent"]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS operation_journal (
@@ -84,10 +87,12 @@ class Journal:
         operation: dict[str, object],
         outcome: Outcome,
         reason: str | None = None,
+        decision: int | None = None,
     ) -> dict[str, object]:
         """Append an entry in the caller's write transaction and return it.
 
-        The entry commits with the change it records, or not at all.
+        The entry commits with the change it records, or not at all. ``decision`` is the
+        sequence of the accepted entry whose outcome this entry records.
         """
         row = connection.execute(
             "SELECT sequence, entry FROM operation_journal ORDER BY sequence DESC LIMIT 1"
@@ -95,13 +100,13 @@ class Journal:
         previous: str | None = None
         sequence = 0
         if row is not None:
-            last = json.loads(row[1])
+            last = _entry(row[0], row[1])
             # The newest entry is checked before the chain grows from it.
             if last.get("sequence") != row[0] or last.get("entry_hash") != record_hash(
                 last, hash_field="entry_hash"
             ):
                 raise JournalIntegrityError(f"the journal entry {row[0]} was changed")
-            previous = last["entry_hash"]
+            previous = str(last["entry_hash"])
             sequence = row[0] + 1
         entry: dict[str, object] = {
             "sequence": sequence,
@@ -111,6 +116,7 @@ class Journal:
             "operation": operation,
             "outcome": outcome,
             "reason": reason,
+            "decision": decision,
             "previous_hash": previous,
             "entry_hash": None,
         }
@@ -126,7 +132,7 @@ class Journal:
             rows = connection.execute(
                 "SELECT sequence, entry FROM operation_journal ORDER BY sequence"
             ).fetchall()
-        entries: list[dict[str, object]] = [json.loads(row[1]) for row in rows]
+        entries = [_entry(row[0], row[1]) for row in rows]
         try:
             verify_hash_chain(entries, **_CHAIN)
         except HashChainError as error:
@@ -139,3 +145,13 @@ class Journal:
         """Verify the whole chain and return the hash of its newest entry."""
         entries = self.entries()
         return None if not entries else str(entries[-1]["entry_hash"])
+
+
+def _entry(sequence: int, text: str) -> dict[str, object]:
+    try:
+        entry = json.loads(text)
+    except ValueError:
+        entry = None
+    if not isinstance(entry, dict):
+        raise JournalIntegrityError(f"the journal entry {sequence} is not a JSON object")
+    return entry

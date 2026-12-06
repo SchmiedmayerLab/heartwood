@@ -10,9 +10,10 @@
 token alone, whatever the console or Heartwood reviewed before. A console token names the
 person, who names the project in the operation; a project token names the researcher and
 the project of its client and makes no direct change. Each decision, applied or refused,
-is one entry of the operation journal. Operations that change only the registry or the
-ledger commit with their entry in one transaction; session operations act on the cluster
-and the identity provider first, and their entry records the outcome.
+is journaled in the transaction that decides it. Operations that change only the registry
+or the ledger commit with their entry; member removals and session operations, which act
+on the cluster and the identity provider afterwards, commit an accepted entry and record
+the outcome of the action in a second entry.
 """
 
 from __future__ import annotations
@@ -149,6 +150,8 @@ KINDS: tuple[Kind, ...] = (
 REGISTRY_KINDS: frozenset[str] = frozenset(
     {"project.create", "member.remove", "role.set", "allocation.set"}
 )
+# Kinds that act outside the database after they are decided.
+_ACTING_KINDS = frozenset({"member.remove", "session.launch", "session.stop", "session.delete"})
 _ADMINISTRATOR_KINDS = frozenset({"project.create", "allocation.set"})
 _OWNER_KINDS = frozenset({"member.remove", "role.set"})
 
@@ -205,9 +208,10 @@ class OperationRefusedError(Exception):
 
 @dataclass
 class Result:
-    """The journal entry of an applied operation and what the operation reports."""
+    """The newest journal entry of an operation, its outcome and what it reports."""
 
     sequence: int
+    outcome: Outcome = "applied"
     details: dict[str, object] = field(default_factory=dict)
 
 
@@ -241,16 +245,22 @@ class Operations:
         return self._journal.entries()
 
     def run(self, operation: Operation, caller: Researcher | ConsoleUser) -> Result:
-        """Decide and apply an operation, journal it, and return its journal entry."""
+        """Decide and apply an operation, journal it, and return its newest journal entry."""
         actor = self._researcher_id(caller.subject)
-        channel: Channel = "session" if isinstance(caller, Researcher) else "console"
+        channel: Channel = "agent" if isinstance(caller, Researcher) else "console"
         recorded = operation.model_dump(mode="json")
         # The researcher an operation names is resolved before the transaction, which
         # holds the database's write lock.
         named = getattr(operation, "researcher", None)
         target = caller.subject if named in (None, actor) else self._subject(named)
+        acting = operation.kind in _ACTING_KINDS
 
-        def append(state: RegistryState, outcome: Outcome, reason: str | None = None) -> int:
+        def append(
+            state: RegistryState,
+            outcome: Outcome,
+            reason: str | None = None,
+            decision: int | None = None,
+        ) -> int:
             entry = self._journal.append(
                 state.connection,
                 recorded_at=self._clock(),
@@ -259,13 +269,13 @@ class Operations:
                 operation=recorded,
                 outcome=outcome,
                 reason=reason,
+                decision=decision,
             )
             sequence = entry["sequence"]
             assert isinstance(sequence, int)
             return sequence
 
         refusal: OperationRefusedError | None = None
-        sequence = -1
         with self._registry.change() as state:
             decision = authorize(operation, caller, actor, state)
             if not decision.allowed:
@@ -280,17 +290,26 @@ class Operations:
                     refusal = refused
             if refusal is not None:
                 append(state, "refused", refusal.reason)
-            elif operation.kind in REGISTRY_KINDS:
-                sequence = append(state, "applied")
+            else:
+                # The decision is journaled before anything acts on it.
+                sequence = append(state, "accepted" if acting else "applied")
         if refusal is not None:
             raise refusal
         assert target is not None
-        if isinstance(operation, RemoveMember):
-            return Result(sequence, {"revoked": self._revoke(target, operation.project)})
-        if operation.kind in REGISTRY_KINDS:
+        if not acting:
             return Result(sequence)
+
+        def complete(outcome: Outcome, reason: str | None = None) -> int:
+            with self._registry.change() as state:
+                return append(state, outcome, reason, decision=sequence)
+
+        if isinstance(operation, RemoveMember):
+            if self._revoke(target, operation.project):
+                return Result(complete("applied"), "applied", {"revoked": True})
+            failed = complete("failed", "the revocation failed; the next start retries it")
+            return Result(failed, "failed", {"revoked": False})
         assert isinstance(operation, _SessionOperation)
-        return self._session(operation, target, append)
+        return self._session(operation, target, complete)
 
     def _subject(self, researcher: str) -> str | None:
         try:
@@ -314,7 +333,12 @@ class Operations:
                     Allocation(operation.project, operation.category, Decimal(operation.amount)),
                 )
             elif isinstance(operation, RemoveMember):
-                state.remove_member(subject, operation.project)
+                try:
+                    state.remove_member(subject, operation.project)
+                except NotAMemberError:
+                    # A former member whose revocation failed is revoked again.
+                    if not state.is_retiring(subject, operation.project):
+                        raise
             elif isinstance(operation, SetRole):
                 state.set_role(subject, operation.project, operation.role)
         except ExistingProjectError:
@@ -339,7 +363,7 @@ class Operations:
         self,
         operation: _SessionOperation,
         subject: str,
-        append: Callable[[RegistryState, Outcome, str | None], int],
+        complete: Callable[..., int],
     ) -> Result:
         details: dict[str, object] = {}
         try:
@@ -349,19 +373,13 @@ class Operations:
                 self._launches.stop(subject, operation.project)
             else:
                 self._launches.delete(subject, operation.project)
-        except (NoSessionError, NotAMemberError) as error:
-            reason = (
-                "no session" if isinstance(error, NoSessionError) else "not a member of the project"
-            )
-            with self._registry.change() as state:
-                append(state, "refused", reason)
-            raise OperationRefusedError(
-                404 if isinstance(error, NoSessionError) else 403, reason
-            ) from None
+        except NoSessionError:
+            complete("refused", "no session")
+            raise OperationRefusedError(404, "no session") from None
+        except NotAMemberError:
+            complete("refused", "not a member of the project")
+            raise OperationRefusedError(403, "not a member of the project") from None
         except BaseException:
-            with self._registry.change() as state:
-                append(state, "failed", None)
+            complete("failed")
             raise
-        with self._registry.change() as state:
-            sequence = append(state, "applied", None)
-        return Result(sequence, details)
+        return Result(complete("applied"), "applied", details)

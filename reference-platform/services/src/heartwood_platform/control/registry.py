@@ -148,6 +148,15 @@ class RegistryState:
             (subject, project),
         )
 
+    def is_retiring(self, subject: str, project: str) -> bool:
+        """Return whether a subject's session in a project awaits its revocation."""
+        row = self.connection.execute(
+            "SELECT 1 FROM retiring_session JOIN session ON session.id = session_id"
+            " WHERE subject = ? AND project_id = ?",
+            (subject, project),
+        ).fetchone()
+        return row is not None
+
     def set_role(self, subject: str, project: str, role: Role) -> None:
         """Give a member a role in a project."""
         changed = self.connection.execute(

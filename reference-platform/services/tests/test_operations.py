@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -118,19 +120,26 @@ def test_every_role_and_token_kind_is_decided_for_every_kind(
     )
 
     entries = platform.journal.entries()
-    assert len(entries) == 1
-    (entry,) = entries
-    assert entry["actor"] == _id(subject)
-    assert entry["operation"] == body
-    assert entry["channel"] == ("console" if token == "console" else "session")
-    if _allowed(role, token, kind):
-        assert response.status_code == 200, response.text
-        assert response.json()["sequence"] == 0
-        assert entry["outcome"] == "applied"
-    else:
+    decided = entries[0]
+    assert all(entry["actor"] == _id(subject) for entry in entries)
+    assert all(entry["operation"] == body for entry in entries)
+    assert all(
+        entry["channel"] == ("console" if token == "console" else "agent") for entry in entries
+    )
+    if not _allowed(role, token, kind):
         assert response.status_code == 403, response.text
-        assert entry["outcome"] == "refused"
-        assert response.json() == {"error": entry["reason"]}
+        assert [entry["outcome"] for entry in entries] == ["refused"]
+        assert response.json() == {"error": decided["reason"]}
+        return
+    assert response.status_code == 200, response.text
+    if kind in {"project.create", "role.set", "allocation.set"}:
+        assert [entry["outcome"] for entry in entries] == ["applied"]
+        assert response.json()["sequence"] == 0
+    else:
+        # The decision is journaled before the action, and the outcome after it.
+        assert [entry["outcome"] for entry in entries] == ["accepted", "applied"]
+        assert entries[1]["decision"] == 0
+        assert response.json()["sequence"] == 1
 
 
 def test_a_member_cannot_act_on_another_members_session(platform_demo: Platform) -> None:
@@ -252,7 +261,7 @@ def test_a_removed_member_is_revoked_and_refused_while_a_remaining_member_is_not
     removed = _run(platform, _OWNER, kind="member.remove", project="demo", researcher=_id(_BOB))
 
     assert removed.status_code == 200
-    assert removed.json() == {"sequence": 0, "outcome": "applied", "revoked": True}
+    assert removed.json() == {"sequence": 1, "outcome": "applied", "revoked": True}
     # The session is stopped and its keys, gateway Secret and redirect URI are gone.
     assert platform.registry.session(_BOB, "demo") is None
     assert bob in platform.inference.settlements
@@ -288,10 +297,47 @@ def test_a_failed_revocation_completes_at_the_next_start(platform_demo: Platform
 
     assert removed.status_code == 200
     assert removed.json()["revoked"] is False
+    assert removed.json()["outcome"] == "failed"
     assert not platform.registry.is_member(_BOB, "demo")
     platform.kubernetes.failing.remove(failure)
     platform.launches.reconcile_grants()
     assert platform.registry.session(_BOB, "demo") is None
+
+
+def test_a_repeated_removal_retries_a_failed_revocation(platform_demo: Platform) -> None:
+    platform = platform_demo
+    bob = platform.launch(_BOB, "demo")["session"]
+    failure = ("DELETE", f"/api/v1/namespaces/hw-s-{bob}")
+    platform.kubernetes.failing.add(failure)
+    body = {"kind": "member.remove", "project": "demo", "researcher": _id(_BOB)}
+
+    failed = _run(platform, _OWNER, **body)
+
+    assert failed.json() == {"sequence": 1, "outcome": "failed", "revoked": False}
+    # A researcher may not retry it, and an owner's retry while it still fails fails again.
+    assert _run(platform, _ALICE, **body).status_code == 403
+    assert _run(platform, _OWNER, **body).json()["revoked"] is False
+    platform.kubernetes.failing.remove(failure)
+    retried = _run(platform, _OWNER, **body)
+    assert retried.json()["revoked"] is True
+    assert platform.registry.session(_BOB, "demo") is None
+    # Without a session to revoke, the former member is not a member.
+    assert _run(platform, _OWNER, **body).status_code == 404
+    outcomes = [
+        (entry["outcome"], entry["reason"], entry["decision"])
+        for entry in platform.journal.entries()
+    ]
+    retry = "the revocation failed; the next start retries it"
+    assert outcomes == [
+        ("accepted", None, None),
+        ("failed", retry, 0),
+        ("refused", "the operation needs the owner role", None),
+        ("accepted", None, None),
+        ("failed", retry, 3),
+        ("accepted", None, None),
+        ("applied", None, 5),
+        ("refused", "no such researcher", None),
+    ]
 
 
 def test_membership_is_read_only_by_services_that_read_launch_contexts(
@@ -323,7 +369,7 @@ def test_a_session_stops_until_its_next_launch(platform_demo: Platform) -> None:
     assert session not in platform.inference.settlements
     assert platform.ledger.held(f"session:{session}") is not None
     launched = _run(platform, _ALICE, kind="session.launch", project="demo")
-    assert launched.json() == {"sequence": 1, "outcome": "applied", "session": session}
+    assert launched.json() == {"sequence": 3, "outcome": "applied", "session": session}
     assert f"hw-gw-{session}" in platform.kubernetes.kind("Secret", "heartwood-sessions")
     deleted = _run(platform, _ALICE, kind="session.delete", project="demo")
     assert deleted.status_code == 200
@@ -331,9 +377,13 @@ def test_a_session_stops_until_its_next_launch(platform_demo: Platform) -> None:
     missing = _run(platform, _ALICE, kind="session.stop", project="demo")
     assert missing.status_code == 404
     assert [entry["outcome"] for entry in platform.journal.entries()] == [
+        "accepted",
         "applied",
+        "accepted",
         "applied",
+        "accepted",
         "applied",
+        "accepted",
         "refused",
     ]
 
@@ -343,8 +393,9 @@ def test_a_session_operation_that_fails_is_journaled_as_failed(platform_demo: Pl
     platform.keycloak.secret = "rotated"
     response = _run(platform, _ALICE, kind="session.launch", project="demo")
     assert response.status_code == 502
-    (entry,) = platform.journal.entries()
-    assert (entry["outcome"], entry["reason"]) == ("failed", None)
+    accepted, entry = platform.journal.entries()
+    assert accepted["outcome"] == "accepted"
+    assert (entry["outcome"], entry["reason"], entry["decision"]) == ("failed", None, 0)
 
 
 def test_the_values_mode_refuses_registry_changes_and_keeps_sessions_available(
@@ -441,10 +492,10 @@ def test_the_journal_verifies_after_a_restart_and_fails_on_a_changed_entry(
     database = tmp_path / "control.sqlite3"
     head = Journal(database).verify()
     entries = Journal(database).entries()
-    assert [entry["sequence"] for entry in entries] == [0, 1, 2]
+    assert [entry["sequence"] for entry in entries] == [0, 1, 2, 3]
     assert entries[0]["previous_hash"] is None
-    assert entries[2]["previous_hash"] == entries[1]["entry_hash"]
-    assert head == entries[2]["entry_hash"]
+    assert entries[3]["previous_hash"] == entries[2]["entry_hash"]
+    assert head == entries[3]["entry_hash"]
     assert entries[0]["recorded_at"] == _NOW.isoformat()
     # The journal names researchers by identifier and holds no subject.
     text = json.dumps(entries)
@@ -462,6 +513,25 @@ def test_the_journal_verifies_after_a_restart_and_fails_on_a_changed_entry(
         Journal(database).verify()
     response = platform.client.get("/v1/journal", headers=platform.console(_ADMIN))
     assert response.status_code == 500
+
+
+def test_a_journal_row_that_is_not_json_is_a_broken_chain(
+    platform_demo: Platform, tmp_path: Path
+) -> None:
+    platform = platform_demo
+    _run(platform, _ADMIN, kind="allocation.set", project="demo", category="compute", amount="3")
+    database = tmp_path / "control.sqlite3"
+    for text in ("x", "[]"):
+        with sqlite3.connect(database) as connection:
+            connection.execute("UPDATE operation_journal SET entry = ?", (text,))
+        with pytest.raises(JournalIntegrityError, match="entry 0 is not a JSON object"):
+            Journal(database).verify()
+        response = platform.client.get("/v1/journal", headers=platform.console(_ADMIN))
+        assert response.status_code == 500
+        appended = _run(
+            platform, _ADMIN, kind="allocation.set", project="demo", category="compute", amount="4"
+        )
+        assert appended.json() == {"error": "the operation journal does not verify"}
 
 
 def test_a_changed_newest_entry_stops_the_next_append(
@@ -521,3 +591,57 @@ def test_only_administrators_read_the_journal(platform_demo: Platform) -> None:
     assert response.status_code == 200
     (entry,) = response.json()["entries"]
     assert entry["operation"]["kind"] == "role.set"
+
+
+def test_launch_that_passed_the_membership_check_survives_removal(
+    platform_demo: Platform,
+) -> None:
+    """A removal that commits after a launch saw the membership revokes that launch."""
+    platform = platform_demo
+    registry = platform.launches._registry
+    original = registry.project
+    pool = ThreadPoolExecutor(max_workers=1)
+    removals: list[Future[Any]] = []
+
+    def project(subject: str, project_id: str) -> Project:
+        found = original(subject, project_id)
+        if subject == _BOB and not removals:
+            removals.append(
+                pool.submit(
+                    _run,
+                    platform,
+                    _OWNER,
+                    kind="member.remove",
+                    project="demo",
+                    researcher=_id(_BOB),
+                )
+            )
+            # The removal commits while this launch continues with the membership it saw.
+            deadline = time.monotonic() + 10
+            while platform.registry.is_member(_BOB, "demo"):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+        return found
+
+    registry.project = project  # type: ignore[method-assign, assignment]
+    launched = platform.launch(_BOB, "demo")
+    removed = removals[0].result(10)
+    pool.shutdown()
+
+    assert removed.json()["revoked"] is True
+    assert not platform.registry.is_member(_BOB, "demo")
+    assert platform.registry.session(_BOB, "demo") is None, "a former member holds a session"
+    assert launched["session"] in platform.inference.settlements
+
+
+def test_a_launch_after_a_removal_is_refused_before_provisioning(platform_demo: Platform) -> None:
+    platform = platform_demo
+    _run(platform, _OWNER, kind="member.remove", project="demo", researcher=_id(_BOB))
+    calls = len(platform.kubernetes.calls)
+    response = platform.client.put(
+        f"/v1/researchers/{_id(_BOB)}/projects/demo/launch",
+        headers={"Authorization": "Bearer hub-token"},
+    )
+    assert response.status_code == 403
+    assert platform.registry.session(_BOB, "demo") is None
+    assert len(platform.kubernetes.calls) == calls

@@ -249,12 +249,13 @@ class LaunchService:
         """Prepare the session of a member, creating it at the first launch.
 
         Every step can be repeated, so a launch that failed midway is completed by the
-        next one.
+        next one. Membership is checked under the session's lock, so the revocation of a
+        member removed meanwhile runs after any launch that saw the membership.
         """
-        found = self._registry.project(subject, project)
-        if dataset is not None and dataset != self._dataset_selection(project):
-            raise DatasetDeniedError
         with self._serialized(subject, project):
+            found = self._registry.project(subject, project)
+            if dataset is not None and dataset != self._dataset_selection(project):
+                raise DatasetDeniedError
             return self._prepare(found, subject, project)
 
     def _dataset_selection(self, project: str) -> str | None:
@@ -436,8 +437,8 @@ class LaunchService:
         The session's running workers fail at their next model request, and the next
         worker uses the new key with the remaining budget.
         """
-        found = self._registry.project(subject, project)
         with self._serialized(subject, project):
+            found = self._registry.project(subject, project)
             session = self._registry.session(subject, project)
             if (
                 session is None
