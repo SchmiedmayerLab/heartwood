@@ -145,6 +145,7 @@ The service decides each operation from the registry and the kind of token alone
 | `project.create` | `billing_attribution_ref`, `policy_ref` | Administrators |
 | `allocation.set` | `category` (`inference` or `compute`), `amount` | Administrators |
 | `member.invite` | `role` (`researcher` by default or `owner`), `email` or `any_email` | Administrators and the project's owners, see [Invitations](#invitations) |
+| `invitation.revoke` | `invitation` | Administrators and the project's owners |
 | `member.remove` | `researcher` | Administrators and the project's owners |
 | `role.set` | `researcher`, `role` (`researcher` or `owner`) | Administrators and the project's owners |
 | `session.launch`, `session.stop`, `session.delete` | `researcher`, optional | Administrators for any member's session; members for their own session |
@@ -181,7 +182,7 @@ The values mode offers no request kind and refuses every request.
 `GET /v1/projects/{project}/request-kinds` lists the kinds the caller may send for a project, each with its `deciding_role`.
 
 A request starts with a proposal: `POST /v1/requests/proposals` takes `{"change": ...}` and answers `heartwood.platform-change.v1` with the exact change, its effects, the deciding role, the registry revision, the `basis` and its validity of 15 minutes.
-The `basis` is the registry state the change depends on: the deciding role, the named member's role and the revision at which their membership began, so a member who left and joined again is another membership, whether the project exists, the current allocation, or whether invitations bind email addresses by default.
+The `basis` is the registry state the change depends on: the deciding role, the named member's role and the revisions at which the named member's and the requester's memberships began, so a member who left and joined again is another membership, whether the project exists, the current allocation, or whether invitations bind email addresses by default.
 The service records each proposal, at most 20 for each requester, because a submission carries only the change.
 `POST /v1/requests` takes `{"operation_id": ..., "change": ...}` and queues the request while its proposal is valid and the `basis` is unchanged, and each proposal is submitted once.
 Without a valid proposal it answers HTTP 409, and with a changed `basis` HTTP 409 with the `current` state; the requester then proposes again.
@@ -207,11 +208,19 @@ An administrator may deny any waiting request, and an owner's request that no ot
 #### Invitations
 
 Members join a project by invitation.
-`member.invite` issues an invitation for a project and a role, and its answer carries the `invitation` identifier, the `code` and `expires_at`; an approved invitation request returns them in the answer to the approval.
+`member.invite` issues an invitation for a project and a role, and its answer carries `invitation` with the invitation's `id`, the `code` and its `expires_at`; an approved invitation request returns the same `invitation` in the answer to the approval.
 Nothing returns the code again: the request's observation, the request listings and the journal never hold it, and the database keeps only its SHA-256 digest.
-An invitation with `email` is bound to that address, of which the database keeps only the digest; one with `any_email` may be redeemed by anybody who presents the code.
-When `keycloak.verifyEmail` is set, the realm verifies email addresses and an invitation names `email` or `any_email`; without it, both may be left out, and the invitation is not bound.
+An invitation with `email` is bound to that address, of which the invitation keeps only a digest keyed with a key derived from the researcher identifier key; one with `any_email` may be redeemed by anybody who presents the code.
+An invitation request holds the address while it waits, for its decider, who sees it in `GET /v1/requests`, and for its requester in the console; a session sees only `email_bound`, and the request drops the address when it is decided, withdrawn or expires.
+Removed values are overwritten in the database file.
+With `keycloak.verifyEmail` set, an invitation names `email` or `any_email`; without it, both may be left out, and the invitation is not bound.
 An invitation is valid for `registry.invitations.lifetimeHours`, 72 by default.
+`invitation.revoke` with the `invitation` identifier revokes an open invitation of the project, for its owners and administrators, and `GET /v1/projects/{project}/invitations` lists the open ones to them with their identifier, role, `email_bound`, inviter and expiry, without codes or addresses.
+
+`keycloak.verifyEmail` sets the realm's `verifyEmail` and the control service's default binding.
+Keycloak imports the realm only at its first start, so the value reaches the realm at the first installation only, while the control service takes the value of every upgrade; to change it later, change `verifyEmail` in the realm too.
+With `true`, the realm needs an SMTP server, which the chart does not configure, to send verification mail.
+On a realm that does not verify email addresses, a bound invitation is redeemed only by users whose address an administrator or a trusted identity provider marked as verified.
 
 A person who signed in at the console client redeems a code with `POST /v1/invitations/redemption`, which takes `{"code": ...}` with a console token.
 The redemption makes the token's subject a member of the project with the invitation's role, once; a used, expired or unknown code answers HTTP 404, a project token HTTP 403, and a member of the project HTTP 409, which leaves the invitation open.
@@ -224,7 +233,7 @@ The values mode refuses invitations and redemptions.
 The service journals the decision on each operation that an authenticated caller sends, in the transaction that decides it, in the operation journal in its database.
 An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, the `channel` (`console` for a console token, `agent` for a project token), the `operation`, the `outcome`, the `reason` of a refusal or failure, the `decision` it completes, the `request` it decides, withdraws or expires, the `operation_id`, `session` and `proposal_sha256` of a request, the `previous_hash` of the entry before it and its own `entry_hash`.
 A refused operation has one entry with the outcome `refused`.
-An invitation's entry records `email_bound` instead of the address and the `invitation` identifier; a redemption has an entry with the kind `invitation.redeem` and the redeemer as actor, a refused redemption one with the outcome `refused`, and an invitation that nobody redeemed before its lifetime ended one with the outcome `expired`.
+An invitation's entry records `email_bound` instead of the address and the `invitation` identifier; a revocation has an entry with the kind `invitation.revoke`, a redemption one with the kind `invitation.redeem` and the redeemer as actor, a refused redemption one with the outcome `refused`, and an invitation that nobody redeemed before its lifetime ended one with the outcome `expired`.
 A submitted request has an entry with the outcome `waiting`, whose sequence is the request's identifier in `POST /v1/requests/{request}/decision`; its decision, withdrawal or expiry appends an entry with the outcome of the applied operation, `denied`, `withdrawn` or `expired`, whose `request` names it.
 Project, role and allocation changes commit with one entry with the outcome `applied`.
 A member removal and a session operation commit an entry with the outcome `accepted` before they act, with the membership removal in the same transaction, and then append a second entry whose `decision` is the sequence of the first and whose outcome is `applied`, `refused` or `failed`.
@@ -264,6 +273,7 @@ A Heartwood gateway reaches its MCP endpoint as the planning service of its `[pl
 | `POST /v1/operations` | Platform console | Apply one platform operation, see [Platform Operations](#platform-operations) |
 | `GET /v1/journal` | Platform console | The operation journal, to administrators |
 | `POST /v1/invitations/redemption` | Platform console | Join a project with an invitation code, see [Invitations](#invitations) |
+| `GET /v1/projects/{project}/invitations` | Platform console | The project's open invitations, to its owners and administrators |
 | `GET /v1/projects/{project}/request-kinds`, `POST /v1/requests/proposals`, `POST /v1/requests`, `GET /v1/requests/operations/{operation_id}`, `POST /v1/requests/withdrawals` | Platform console or Heartwood gateway | Propose, submit, observe and withdraw a request, see [Platform Requests](#platform-requests) |
 | `GET /v1/requests`, `POST /v1/requests/{request}/decision` | Platform console | List and decide waiting requests |
 | `POST /v1/projects/{project}/membership` | Platform service | `{"member": true}` or `{"member": false}` for the subject that the JSON body names, `{"subject": ...}`, for the data service |
