@@ -322,6 +322,8 @@ def _widget(
                 values = {
                     path: _input_value(*inputs[path]) for path in spec.binds if path in inputs
                 }
+                # One press at a time from this button.
+                button.disabled = True  # type: ignore[attr-defined]
                 try:
                     press(control_id, scope, values)
                 except Exception as error:  # The outcome is shown beside the button.
@@ -330,6 +332,8 @@ def _widget(
                     outcome.value = _escape(  # type: ignore[attr-defined]
                         "The gateway opened an outside operation review of the request."
                     )
+                finally:
+                    button.disabled = False  # type: ignore[attr-defined]
 
             button.on_click(send)  # type: ignore[attr-defined]
             return make("HBox", children=[button, outcome])

@@ -222,10 +222,15 @@ class InteractiveSession:
         self._displayed_workflow_controls: tuple[WorkflowControl, ...] = ()
         # The last approval the gateway retains unsent; only this exact command may send it.
         self._approval_retry: SessionCommand | None = None
+        # The view events of the last projection this terminal read and shows, in the order
+        # of their numbers under Views; /press names a view by that number.
+        self._numbered_views: tuple[str, ...] = ()
 
     def replay(self) -> SessionProjection:
-        """Return the gateway-owned session projection."""
-        return self.gateway.session_projection(session_id=self.session_id)
+        """Return the gateway-owned session projection and remember its view numbers."""
+        projection = self.gateway.session_projection(session_id=self.session_id)
+        self._numbered_views = tuple(view.event_id for view in projection.views)
+        return projection
 
     def pending_approval(self) -> ProjectionApprovalGroup | None:
         """Return the complete unresolved OpenHands action group."""
@@ -529,14 +534,27 @@ class InteractiveSession:
 
     def _press(self, view: str, control: str, assignments: list[str]) -> InteractionResult:
         """Press a control of a current view; the gateway opens its review or says why not."""
-        views = self.replay().views
-        if not (view.isdecimal() and control.isdecimal() and 1 <= int(view) <= len(views)):
+        numbered = self._numbered_views
+        usage = InteractionResult(
+            message="Use /press VIEW CONTROL [INPUT=VALUE ...] with the numbers shown under Views.",
+            error=True,
+        )
+        if not all(item.isdecimal() and len(item) <= 4 for item in (view, control)):
+            return usage
+        if not 1 <= int(view) <= len(numbered):
+            return usage
+        # The number names the view this terminal showed, even if another interface or the
+        # agent changed the views since.
+        current = next(
+            (item for item in self.replay().views if item.event_id == numbered[int(view) - 1]),
+            None,
+        )
+        if current is None:
             return InteractionResult(
-                message="Use /press VIEW CONTROL [INPUT=VALUE ...] with the numbers shown "
-                "under Views.",
+                projection=self.replay(),
+                message=f"View {view} changed since it was shown; check the views and press again.",
                 error=True,
             )
-        current = views[int(view) - 1]
         try:
             control_id, scope, values = control_press(current.record, int(control), assignments)
         except PressError as error:
