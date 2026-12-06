@@ -192,6 +192,8 @@ A change that would leave the registry as it is, such as a `role.set` to the mem
 Each registry change advances the registry revision; only a change to the `basis` makes a proposal or a request stale.
 The `operation_id` is the requester's own: the same identifier with the same change returns the existing request, with another change it answers HTTP 409, and after `GET /v1/requests/operations/{operation_id}` reported it as never received, a submission under it answers HTTP 409.
 The service records such an identifier only for a member or a requester with an earlier request, and at most 100 for each requester over the registry's lifetime, because each stays refused; further ones answer HTTP 429.
+A refused submission is recorded under its identifier with its reason, so reading it again reports the refusal and records no such identifier; a repeated submission with the same change is refused again as it was.
+At the limit, a gateway whose submission reply was lost before the service received it gets a tool error from the observation tool and keeps that outcome unknown, so it holds that session's further calls to the request tools; the requester continues in another Heartwood session.
 At most `registry.requests.waitingPerRequester` requests of one requester and `registry.requests.waitingPerSession` requests of one session wait at once; another submission answers HTTP 429.
 A request that nobody decides within `registry.requests.lifetimeHours` expires.
 
@@ -239,8 +241,8 @@ The MCP endpoint `/mcp` also serves platform requests to a session's gateway as 
 |---|---|---|---|
 | `describe_platform_operations` | Capabilities, read-only | `project_id` | `heartwood.platform-operation-capabilities.v1` with the tools and the `request_kinds` the session's researcher may send, each with its deciding role |
 | `propose_platform_change` | Proposal, read-only | `project_id`, `tool`, `arguments` | `heartwood.platform-operation-proposal.v1` with the effects as description and the `platform_change`; it records the proposal as `POST /v1/requests/proposals` does |
-| `submit_platform_change` | Submission | `project_id`, `operation_id`, `change` | `heartwood.platform-operation-observation.v1`: `queued` for a waiting request, `denied` with the reason for a refused one |
-| `get_platform_change` | Observation, read-only | `project_id`, `operation_id` | The observation of the request or withdrawal, or `failed` for an identifier never received |
+| `submit_platform_change` | Submission | `project_id`, `operation_id`, `change` | `heartwood.platform-operation-observation.v1`: `queued` for a waiting request, `denied` with the reason for a refused one, which stays recorded under the identifier |
+| `get_platform_change` | Observation, read-only | `project_id`, `operation_id` | The observation of the request, the refused submission or the withdrawal, or `failed` for an identifier never received |
 | `withdraw_platform_change` | Cancellation | `project_id`, `operation_id`, `target_operation_id` | `completed`, with a limitation that says whether the request was withdrawn or had been decided before |
 
 The `change` of a submission is one of the request kinds of [Platform Requests](#platform-requests); administrator operations and session operations are not part of its schema.

@@ -50,7 +50,8 @@ jobs:
       - name: Type-check
         run: uv run mypy packages
       # The reference platform's services with a Heartwood gateway: the tests import the
-      # services from the source tree, so the workspace lock holds no platform package.
+      # services from the source tree, so the workspace lock holds no platform package, and
+      # the services run with the versions of the workspace lock, not of their own lock.
       - name: Type-check the gateway tests of the reference platform
         env:
           MYPYPATH: reference-platform/services/src:reference-platform/services/tests:.
