@@ -244,7 +244,22 @@ def test_the_manifest_declares_the_sessions_project_data_volume() -> None:
 
 def test_the_manifest_offers_the_data_catalog_and_the_job_service_with_exchanged_tokens() -> None:
     manifest = tomllib.loads(_files()["deployment.toml"])
+    control = {
+        "service_id": "heartwood-control",
+        "origin": HOSTED["control_url"],
+        "tools": ["submit_platform_change", "withdraw_platform_change"],
+        "observation_tool": "get_platform_change",
+        "private_address": True,
+        "ca_file": "/etc/heartwood/deployment/platform-ca.crt",
+        "operations": {
+            "capabilities_tool": "describe_platform_operations",
+            "proposal_tool": "propose_platform_change",
+            "cancel_tool": "withdraw_platform_change",
+        },
+        "token_exchange": {"scope": "svc-control", "audience": "heartwood-control"},
+    }
     assert manifest["mcp_destinations"] == [
+        control,
         {
             "service_id": "heartwood-data",
             "origin": "https://heartwood-data.heartwood-platform.svc.cluster.local:8443",
@@ -286,7 +301,8 @@ def test_the_manifest_offers_the_data_catalog_and_the_job_service_with_exchanged
         namespace="hw-s-abc123",
         launch_context=_LAUNCH,
     )
-    assert "mcp_destinations" not in tomllib.loads(files["deployment.toml"])
+    # The control service's request tools are always offered.
+    assert tomllib.loads(files["deployment.toml"])["mcp_destinations"] == [control]
 
 
 def test_hosted_manifest_carries_node_bound_image_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
