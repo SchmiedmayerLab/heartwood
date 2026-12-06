@@ -641,10 +641,18 @@ def control_summary(request: ControlRequest) -> str:
 # Profile rules ------------------------------------------------------------------------------
 
 _BOUNDARY = r"(?<![a-z0-9])"
+_TAG = r"[a-z][a-z0-9:-]*"
+# Elements that act on bare-word attributes or change how later text is parsed.
+_ELEMENTS = (
+    "script|style|textarea|title|plaintext|xmp|noscript|iframe|frame|object|embed|form|"
+    "input|button|select|option|meta|link|base|svg|math|img|video|audio|source|body|html|"
+    "head|template|marquee|details|dialog|h[1-6]|table|div|span|font|br|hr|noembed|noframes"
+)
 _URL_PATTERNS = re.compile(
     "|".join(
         (
-            _BOUNDARY + r"[a-z][a-z0-9+.-]*://",
+            # A scheme, matched from the start of a run of scheme characters to stay linear.
+            r"(?<![a-z0-9+.-])[a-z0-9+.-]+://",
             _BOUNDARY + r"(?:javascript|vbscript|blob|magnet|urn|sms):\S",
             _BOUNDARY + r"mailto:[^\s@]+@",
             _BOUNDARY + r"data:[a-z0-9.+-]+/",
@@ -652,15 +660,30 @@ _URL_PATTERNS = re.compile(
             _BOUNDARY + r"tel:[+0-9]",
             _BOUNDARY + r"www\.[a-z0-9-]",
             _BOUNDARY + r"//[a-z0-9-]+\.[a-z0-9]",
-            _BOUNDARY
+            # An email address, matched only from the start of a run of address characters,
+            # which keeps the search linear.
+            r"(?<![a-z0-9.!#$%&'*+/=?^_`{|}~-])"
             + r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?"
             + r"(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)+",
-            # HTML tags, declarations and autolinks that close with ">", comments,
-            # processing instructions and CDATA. These forms match anywhere.
-            r"<[/!?]?[a-z][^<>]*>",
-            r"<!--",
-            r"<\?",
-            r"<!\[cdata\[",
+            # HTML. A browser opens a tag at the first "<" and a letter after the start of
+            # the string or after the previous ">", and the tag runs to the next ">", with
+            # "<" allowed inside it. Refused: a tag without attributes or with "/" after its
+            # name, a tag with any "=" followed by a value, a known element with any
+            # attributes, a closing tag, comments, declarations, processing instructions,
+            # CDATA, bogus comments and autolinks. A "<" followed by prose words without "=", as in
+            # "x<y and y>z", is not refused; "n<m, alpha=0.05, d>0.5" is.
+            rf"<{_TAG}\s*>",
+            rf"<{_TAG}/[^>]*>",
+            # Anchored at the tag a browser opens, and the first "=" decides, which keeps the
+            # search linear.
+            r"(?:^|>)(?:[^<>]|<(?![a-z]))*<[a-z][^>=]*=\s*[^\s>][^>]*>",
+            rf"(?:^|>)(?:[^<>]|<(?![a-z]))*<(?:{_ELEMENTS})\s[^>]*>",
+            r"</[a-z][^>]*>",
+            # Comments, declarations, CDATA and the bogus comments that "<!", "<?" and "</"
+            # before anything but a letter or ">" open.
+            r"<[!?]",
+            r"</[^a-z>]",
+            r"<[a-z][a-z0-9+.-]{1,31}:[^\s<>]*>",
             # Markdown inline and reference links and images, and link definitions.
             r"\]\(",
             r"(?m:^ {0,3}\[[^\]\n]+\]:)",

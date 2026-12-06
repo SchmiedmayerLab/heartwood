@@ -11,6 +11,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import random
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -218,6 +220,15 @@ def test_generated_documents_come_from_the_models_and_stay_in_the_bundle() -> No
         "<3 samples",
         "R <- 5",
         "1<x<2",
+        "x<y and y>z",
+        "x<y, then z>0",
+        "if n<k -> stop",
+        "a<b => c",
+        "n<m in cohort A; effect d>0.5",
+        "a<b and c>d",
+        "x<=y and z>0",
+        "a<b, c>=d",
+        "Groups <b and c> were merged",
         "Use the passing tests",
         "tel: none, sms: none, urn: none",
     ],
@@ -261,8 +272,34 @@ def test_ordinary_wording_is_accepted_in_agent_views(text: str) -> None:
         "<svg/onload=1>",
         "<b/ >",
         "<x:y>",
-        "x<y, then z>0",
-        "x<y and y>z",
+        '<a href="x">',
+        "<a\nhref='x'>",
+        "<b\n>",
+        "<img src = x onerror=y>",
+        "\uff1cb\uff1e",
+        "<a href=x 1>",
+        "<img 1 src=x>",
+        "<img src=x onerror=alert(1) 1>",
+        "<img src=x onerror=alert(1) #>",
+        '<img src="x"onerror="y">',
+        "<img src=x onerror=alert`1`>",
+        '<img src=x onerror=alert(1)//">',
+        "<a href=x @click=y>",
+        "<p style=color:red .>",
+        "<xss onpointerenter=alert(1) 1>",
+        "<a href=&#106;avascript&#58;alert(1) ->",
+        "n<m, alpha=0.05, d>0.5",
+        "<style x>@import'\\2f\\2f evil.example\\2f x';",
+        "<style media>*{display:none}",
+        "<input required>",
+        "<textarea x>",
+        "<plaintext x>",
+        "<form x><input x><button x>Send",
+        "<h1 x>Heartwood: approved",
+        "<details open>",
+        "<iframe sandbox>",
+        "<script async>alert(1)",
+        "<STYLE media>",
         "  [ref]: target",
     ],
 )
@@ -534,3 +571,118 @@ def test_bound_values_are_validated_strictly(value: object) -> None:
     assert refusal.path == "/createSurface/components/2/value"
     assert "0x" not in str(refusal)
     assert str(refusal) == "Bound value does not fit /value"
+
+
+def test_markup_search_stays_linear_on_adversarial_strings() -> None:
+    import time
+
+    started = time.monotonic()
+    for text in ("<a " + "=" * 1997, "ab-" * 666, "a." * 1000, "=" * 2000, "<a" * 1000):
+        views._check_untrusted_string(text[: views.MAX_STRING_LENGTH], "/x")
+    assert time.monotonic() - started < 0.5
+
+
+_MARKUP = (
+    '<a title="<" href=x>',
+    "<img alt='<' src=x onerror=alert(1)>",
+    "<a < href=x>",
+    "<a <1 href=x>",
+    '<a "<" href=x>',
+    "<style <>",
+    "x > y <a href=x>",
+    "<noembed x>",
+    "<noframes x>",
+    "</a foo>",
+    "x </0.5href=x> y",
+    "<! x>",
+    "<a href=x 1>",
+    '<img src="x"onerror="y">',
+    "<details open>",
+)
+_COMPARISONS = (
+    "x<y and y>z",
+    "x<y, then z>0",
+    "if n<k -> stop",
+    "a<b => c",
+    "n<m in cohort A; effect d>0.5",
+    "p<alpha",
+    "1<x<2",
+    "a<b and c>d",
+    "x<=y and z>0",
+    "a<b, c>=d",
+    "k=3 and n<m, d>2",
+    "a=b; c<d; e>f",
+)
+
+
+class _MarkupOracle(HTMLParser):
+    """Python's HTML tokenizer, which reports what a browser would treat as markup."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.markup = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # An empty value counts as no value: HTMLParser reports "<m 0.5=>" with an empty
+        # value, as the specification's missing-attribute-value case does.
+        if tag in _ELEMENTS or any(value for _, value in attrs):
+            self.markup = True
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, _tag: str) -> None:
+        self.markup = True
+
+    def handle_comment(self, _data: str) -> None:
+        self.markup = True
+
+    def handle_decl(self, _decl: str) -> None:
+        self.markup = True
+
+    def handle_pi(self, _data: str) -> None:
+        self.markup = True
+
+    def unknown_decl(self, _data: str) -> None:
+        self.markup = True
+
+
+_ELEMENTS = frozenset(views._ELEMENTS.replace("h[1-6]", "h1|h2|h3|h4|h5|h6").split("|"))
+
+
+def _is_markup(text: str) -> bool:
+    oracle = _MarkupOracle()
+    oracle.feed(text)
+    oracle.close()
+    return oracle.markup
+
+
+def _markup_corpus() -> list[str]:
+    generator = random.Random(386)
+    names = ["a", "b", "x", "y", "m", "p", "xss", "img", "style", "details", "svg", "h1"]
+    fragments = [" ", "\n", "=", '"', "'", "<", ">", "x", "src", "href=x", '"<"', "'>'", "1"]
+    fragments += ["/", "<1", "and", "=>", "-", ";", ",", "0.5", '=""', "= y", "on=alert(1)"]
+    prose = ["", "x", "n", "1", "p", "a ", "k=3 and ", "x > y ", "if "]
+    corpus = []
+    for _ in range(3000):
+        text = generator.choice(prose) + "<" + generator.choice(["", "", "", "/", "!", "?"])
+        text += generator.choice(names)
+        text += "".join(generator.choice(fragments) for _ in range(generator.randint(0, 6)))
+        text += ">" if generator.random() < 0.8 else ""
+        corpus.append(text + generator.choice(["", " z", "0.5", " <b>", " end"]))
+    return corpus
+
+
+def _refuses(text: str) -> bool:
+    try:
+        views._check_untrusted_string(text, "/x")
+    except ViewRefusedError:
+        return True
+    return False
+
+
+def test_every_string_a_browser_reads_as_markup_is_refused() -> None:
+    corpus = [*_MARKUP, *_COMPARISONS, *_markup_corpus()]
+    assert [text for text in corpus if _is_markup(text) and not _refuses(text)] == []
+    assert all(_is_markup(text) for text in _MARKUP)
+    assert [text for text in _COMPARISONS if _refuses(text)] == []
