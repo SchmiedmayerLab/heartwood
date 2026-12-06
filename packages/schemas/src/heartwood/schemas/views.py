@@ -655,17 +655,12 @@ _URL_PATTERNS = re.compile(
             _BOUNDARY
             + r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?"
             + r"(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)+",
-            # CommonMark HTML: open and closing tags, comments, processing instructions,
-            # declarations and CDATA, plus autolinks. These forms match anywhere.
-            r"<[a-z][a-z0-9-]*"
-            r"(?:\s+[a-z_:][a-z0-9_.:-]*(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))?)*"
-            r"\s*/?>",
-            r"</[a-z][a-z0-9-]*\s*>",
+            # HTML tags, declarations and autolinks that close with ">", comments,
+            # processing instructions and CDATA. These forms match anywhere.
+            r"<[/!?]?[a-z][^<>]*>",
             r"<!--",
             r"<\?",
-            r"<![a-z]",
             r"<!\[cdata\[",
-            r"<[a-z][a-z0-9+.-]{1,31}:[^\s<>]*>",
             # Markdown inline and reference links and images, and link definitions.
             r"\]\(",
             r"(?m:^ {0,3}\[[^\]\n]+\]:)",
@@ -699,19 +694,26 @@ CREDENTIAL_PHRASES = (
 )
 """Phrases that agent and service views may not contain, as whole words with plurals.
 
-Words of a phrase may be joined by any run of non-alphanumeric characters, or by none
-except in "pin code".
+Words of a phrase may be joined by spaces, tabs, underscores and dashes, by one "." or
+"/", or, except in "pin code", by nothing. A letter may not follow the phrase.
 """
 
+# Words of a phrase join with one "." or "/" and no space beside it, or with a run of
+# spaces, tabs, "_" and dashes; never across a newline or sentence punctuation.
+_DASHES = "\u2010-\u2015-"
+_SEPARATOR = rf"(?:[./]|[ \t_{_DASHES}]*)"
+_SEPARATOR_REQUIRED = rf"(?:[./]|[ \t_{_DASHES}]+)"
 _CREDENTIAL_PATTERN = re.compile(
     _BOUNDARY
     + "(?:"
     + "|".join(
         # "pincode" is a postal code, so that phrase needs a separator.
-        (r"[\W_]+" if phrase == "pin code" else r"[\W_]*").join(map(re.escape, phrase.split()))
+        (_SEPARATOR_REQUIRED if phrase == "pin code" else _SEPARATOR).join(
+            map(re.escape, phrase.split())
+        )
         for phrase in CREDENTIAL_PHRASES
     )
-    + r")(?:e?s)?(?![a-z0-9])",
+    + r")(?:e?s)?(?![a-z])",
     re.IGNORECASE,
 )
 

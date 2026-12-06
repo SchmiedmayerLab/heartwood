@@ -80,16 +80,17 @@ The profile refuses every string in their components and data model that contain
 
 It also refuses, wherever they occur in a string:
 
-- a CommonMark HTML tag, comment, processing instruction, declaration or autolink, such as `<b>`, `</b>`, `<!--`, `<?xml` or `<https://example.org>`; and
+- an HTML tag, declaration or autolink that closes with `>`, a comment, a processing instruction or CDATA, such as `<b>`, `</b>`, `<svg/onload=1>`, `<!--`, `<?xml` or `<https://example.org>`; and
 - Markdown link or image syntax, any `](`, and link reference definitions.
 
-A `<` that does not start one of these forms, as in `p<alpha` or `x < y`, is accepted.
+A `<` followed by a letter and later by `>` is refused, as in `x<y and y>z`; a `<` that starts no such form, as in `p<alpha`, `1<x<2` or `x < y` with spaces, is accepted.
 Strings are compared after Unicode compatibility decomposition (NFKD), with accents and other combining marks, format characters and Hangul fillers removed.
 Ordinary colons, as in `File: results.csv`, `Data: 3 samples` or `10:00`, are accepted.
 Only `Reference` targets that trusted code resolves lead anywhere.
 
 The profile has no secret input kind.
-It refuses every string in agent and service views that contains a credential phrase from a fixed list, such as password, passphrase, API key, access token, bearer token, private key or credential, matched case-insensitively as whole words with plurals, and with the words of a phrase joined by any punctuation or none, as in `api.key` or `apikey`.
+It refuses every string in agent and service views that contains a credential phrase from a fixed list, such as password, passphrase, API key, access token, bearer token, private key or credential, matched case-insensitively from the start of a word, with plurals and with no letter following, so `password123` is refused while `passwordless` is accepted.
+The words of a phrase may be joined by spaces, tabs, underscores, dashes, one `.` or `/` without spaces beside it, or nothing, as in `api-key`, `api.key` or `apikey`; a newline, comma, colon, semicolon or sentence end between them does not join them.
 Ordinary wording such as a token budget, session tokens, credentialed access or ID tokenization is accepted.
 
 ### Controls
