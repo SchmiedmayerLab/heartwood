@@ -511,9 +511,9 @@ export const viewProfileJsonSchema = {
       ],
     },
     ViewNumber: {
-      anyOf: [{ type: "integer" }, { type: "number" }],
-      ge: -1000000000000000,
-      le: 1000000000000000,
+      maximum: 1000000000000000,
+      minimum: -1000000000000000,
+      type: "number",
     },
     ViewString: { maxLength: 2000, type: "string" },
   },

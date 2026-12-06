@@ -36,6 +36,7 @@ from pydantic import (
     PrivateAttr,
     TypeAdapter,
     ValidationError,
+    WithJsonSchema,
     model_validator,
 )
 
@@ -147,7 +148,13 @@ type ComponentId = Annotated[
 type RequestName = Annotated[str, Field(pattern=_NAME, max_length=128)]
 type ViewString = Annotated[str, Field(max_length=MAX_STRING_LENGTH)]
 type InputString = Annotated[str, Field(max_length=MAX_INPUT_LENGTH)]
-type ViewNumber = Annotated[int | float, Field(ge=-MAX_NUMBER, le=MAX_NUMBER)]
+# The bounds on a union need their own JSON Schema; Pydantic would emit "ge" and "le",
+# which are not JSON Schema keywords, so validators of the generated schema ignored them.
+type ViewNumber = Annotated[
+    int | float,
+    Field(ge=-MAX_NUMBER, le=MAX_NUMBER),
+    WithJsonSchema({"type": "number", "minimum": -MAX_NUMBER, "maximum": MAX_NUMBER}),
+]
 
 
 class _ViewModel(BaseModel):
