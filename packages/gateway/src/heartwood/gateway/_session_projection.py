@@ -16,7 +16,14 @@ from enum import StrEnum
 from typing import Annotated, ClassVar, Literal, cast
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, computed_field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    WithJsonSchema,
+    computed_field,
+    field_serializer,
+)
 
 from heartwood.core_adapter import BackendErrorCode, backend_error_is_fatal, backend_error_message
 from heartwood.core_adapter.action_review import AUTOMATIC_REVIEW_ACTOR
@@ -516,6 +523,11 @@ class ProjectionView(_ProjectionRecord):
             }
         ),
     ]
+
+    @field_serializer("record", when_used="json")
+    def _record_document(self, record: ViewRecord) -> dict[str, JsonValue]:
+        """Omit unset optional properties, as the profile requires and the digest covers."""
+        return record.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
 class SessionProjection(_ProjectionRecord):

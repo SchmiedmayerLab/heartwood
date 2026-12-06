@@ -300,6 +300,11 @@ def test_real_sdk_session_presents_a_view_in_every_interface_and_after_replay(
         assert view.record == ViewRecord.model_validate(
             {"origin": {"kind": "agent"}, "message": _view()}
         )
+        # Interfaces receive the record without null in place of omitted properties.
+        document = projection.model_dump(mode="json", by_alias=True)["views"][0]["record"]
+        assert document == view.record.model_dump(mode="json", by_alias=True, exclude_none=True)
+        assert "service_id" not in document["origin"]
+        assert ViewRecord.model_validate(document) == view.record
 
         terminal = format_runtime_lines(projection)
         lines = view_lines(view.record)
