@@ -192,6 +192,7 @@ def _control_destination(origin: str) -> str:
             "capabilities_tool": "describe_platform_operations",
             "proposal_tool": "propose_platform_change",
             "cancel_tool": "withdraw_platform_change",
+            "request_tool": "submit_platform_change",
         },
     )
 

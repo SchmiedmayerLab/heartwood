@@ -255,6 +255,7 @@ def test_the_manifest_offers_the_data_catalog_and_the_job_service_with_exchanged
             "capabilities_tool": "describe_platform_operations",
             "proposal_tool": "propose_platform_change",
             "cancel_tool": "withdraw_platform_change",
+            "request_tool": "submit_platform_change",
         },
         "token_exchange": {"scope": "svc-control", "audience": "heartwood-control"},
     }

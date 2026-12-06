@@ -529,3 +529,116 @@ def test_a_refused_submission_is_released_as_denied_without_a_marker(
     assert content["status"] == "denied"
     assert content["limitations"] == ["the session already has 2 waiting requests"]
     assert platform.markers() == 0
+
+
+def _role_view() -> dict[str, Any]:
+    """An agent view whose control asks the owner to change Bob's role."""
+    return {
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "role-request",
+            "catalogId": "heartwood.view-catalog.v1",
+            "components": [
+                {"id": "root", "component": "Column", "children": ["role", "submit"]},
+                {
+                    "id": "role",
+                    "component": "ChoicePicker",
+                    "label": "Role",
+                    "options": [
+                        {"label": "Researcher", "value": "researcher"},
+                        {"label": "Owner", "value": "owner"},
+                    ],
+                    "value": {"@path": "/role"},
+                },
+                {
+                    "id": "submit",
+                    "component": "Control",
+                    "label": "Ask the owner",
+                    "request": {
+                        "kind": "platform-request",
+                        "operation": "role.set",
+                        "arguments": {
+                            "project": "demo",
+                            "researcher": _ROLE["researcher"],
+                            "role": {"@path": "/role"},
+                        },
+                    },
+                },
+            ],
+            "dataModel": {"role": ["researcher"]},
+        },
+    }
+
+
+def test_a_control_press_sends_a_platform_request_after_review(platform: Gateway) -> None:
+    from heartwood.core_adapter import (
+        BackendToolCallEvent,
+        BackendToolExecutionEvent,
+        ProposedToolCall,
+        ToolExecution,
+    )
+    from heartwood.core_adapter.agent_views import current_views
+    from heartwood.session import CommandKind, SessionCommand
+
+    call = ProposedToolCall(
+        tool_call_id="call-view",
+        tool_name="present_view",
+        risk="low",
+        summary="Show a role request",
+        arguments={"view": _role_view()},
+    )
+    platform.worker.emit(
+        (
+            BackendToolCallEvent(tool_call=call, source_event_id="event-view"),
+            BackendToolExecutionEvent(
+                tool_execution=ToolExecution(
+                    tool_call_id="call-view",
+                    action_id=None,
+                    tool_name="present_view",
+                    exit_code=0,
+                    summary="View presented",
+                )
+            ),
+        )
+    )
+    (view,) = current_views(platform.session.replay_events())
+    platform.session.handle(
+        SessionCommand(
+            command_id=str(uuid.uuid4()),
+            session_id=platform.session.store.session_id,
+            kind=CommandKind.CONTROL_PRESS,
+            actor_id="researcher",
+            created_at=datetime.now(UTC).isoformat(),
+            payload={
+                "view_event_id": view.event_id,
+                "control_id": "submit",
+                "values": {"/role": ["owner"]},
+            },
+        )
+    )
+    (record,) = external_action_records(platform.session.replay_events()).values()
+    assert record.proposal.press is not None
+    review = record.proposal.request.operation
+    assert review is not None
+    assert review.proposal is not None
+    change = review.proposal.platform_change
+    assert change is not None
+    assert (change.kind, change.deciding_role) == ("role.set", "owner")
+    # Nothing reaches the registry before the researcher approves.
+    assert not [
+        entry
+        for entry in platform.control.journal.entries()
+        if entry["operation_id"] == str(record.proposal.operation_id)
+    ]
+
+    platform.approve(record)
+
+    assert platform.status(record) == "queued"
+    assert _decide(platform.control, _OWNER, platform.request(record), "approve").status_code == 200
+    platform.advance()
+    assert platform.status(record) == "completed"
+    with platform.control.registry.change() as state:
+        assert state.role(_BOB, "demo") == "owner"
+    (release,) = external_result_records(platform.session.replay_events()).values()
+    assert release.phase == "proposed"
+    assert release.proposal.press_json is not None
