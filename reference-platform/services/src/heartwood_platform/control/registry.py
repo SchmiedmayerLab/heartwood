@@ -169,6 +169,12 @@ class Registry:
         self._path = path
         self.managed = managed
         with self._transaction() as connection:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(member)")}
+            if columns and "role" not in columns:
+                raise ValueError(
+                    "Incompatible registry without member roles. Preserve the control database "
+                    "and start compatible state."
+                )
             for statement in _SCHEMA.split(";"):
                 connection.execute(statement)
 

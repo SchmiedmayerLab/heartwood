@@ -57,11 +57,11 @@ class Journal:
     def __init__(self, path: Path) -> None:
         """Open the journal in the database at a path."""
         self._path = path
-        with self._read() as connection:
+        with self._transaction() as connection:
             connection.execute(_SCHEMA)
 
     @contextmanager
-    def _read(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self._path, timeout=30, isolation_level=None)
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -122,7 +122,7 @@ class Journal:
 
     def entries(self) -> list[dict[str, object]]:
         """Return every entry after verifying the whole chain."""
-        with self._read() as connection:
+        with self._transaction() as connection:
             rows = connection.execute(
                 "SELECT sequence, entry FROM operation_journal ORDER BY sequence"
             ).fetchall()
