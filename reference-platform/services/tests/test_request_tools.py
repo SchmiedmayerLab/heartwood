@@ -179,7 +179,11 @@ def test_a_refused_submission_is_reported_as_denied_and_a_conflict_as_an_error(
     repeated = session.observed(
         "submit_platform_change", project_id="demo", operation_id="operation-1", change=_ROLE
     )
-    assert (repeated.status, repeated.limitations) == ("denied", denied.limitations)
+    assert repeated.status == "denied"
+    assert repeated.limitations == (
+        "the change has no valid proposal; propose it again; the operation identifier is"
+        " spent, so submit again under a new one",
+    )
     assert len(session.platform.journal.entries()) == entries
     other_change = {**_ROLE, "role": "researcher", "researcher": _id(_OWNER)}
     conflicting = session.call(

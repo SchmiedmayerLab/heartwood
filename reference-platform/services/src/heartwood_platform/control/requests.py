@@ -994,7 +994,13 @@ class Requests:
         ).fetchone()
         if row[0] != change_sha256:
             return IdentifierError("conflict")
-        return _EarlierRefusalError(OperationRefusedError(int(row[1]), str(row[2])))
+        # The identifier stays spent on the refused submission, so a new attempt needs another.
+        return _EarlierRefusalError(
+            OperationRefusedError(
+                int(row[1]),
+                f"{row[2]}; the operation identifier is spent, so submit again under a new one",
+            )
+        )
 
     def _observed(
         self,
