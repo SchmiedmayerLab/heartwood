@@ -229,7 +229,7 @@ SPDX-License-Identifier: MIT
 : A standard protocol for exporting telemetry such as logs, metrics and traces to a collector.
 
 **Operation journal**
-: The control service's hash-chained record of platform operations in the Kubernetes reference platform: one entry for each decision, applied or refused, with the actor's researcher identifier, the channel, the operation and its outcome.
+: The control service's hash-chained record of platform operations in the Kubernetes reference platform: an entry for each decision, applied, accepted or refused, and for the outcome of each accepted operation, with the actor's researcher identifier, the channel and the operation.
 
 **Operator-bound deployment**
 : A project started with `heartwood gateway serve --deployment` and an operator's deployment manifest, with protected state outside the research directory and optionally an isolated worker.
