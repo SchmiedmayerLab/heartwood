@@ -50,7 +50,7 @@ An operator declares them for a deployment connection in [`[model_metadata]`](..
 Select a declared level for the active model in **Settings → Models** in the browser, with `/effort LEVEL` or `heartwood models effort LEVEL` in the terminal, or with `session.select_reasoning_effort("low")` in a notebook.
 `default` in the terminal and `None` in a notebook remove the selection.
 All three call the same gateway operation, which stores the level with the active profile; it applies from the next agent turn of every session and is shown in the other interfaces.
-The level cannot change while a session is running, paused or waiting for review, because the change restarts the session services.
+The level cannot change, and a model profile cannot be saved, while a session is running, paused or waiting for review, because the change restarts the session services.
 
 Heartwood refuses a level the route does not declare, and any level on a route that declares none, with the same message in every interface; it never sends another level instead.
 A ChatGPT subscription route accepts no level, because OpenHands sends none on it.

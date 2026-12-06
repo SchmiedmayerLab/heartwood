@@ -448,13 +448,22 @@ def test_a_subscription_route_supports_no_level() -> None:
     assert str(refused.value) == _NO_SUPPORT
 
 
-def test_a_level_cannot_change_while_session_work_is_active(
+def test_a_level_or_profile_cannot_change_while_session_work_is_active(
     gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gateway.connect_model(_CONNECTION, _DECLARED)
     monkeypatch.setattr(gateway, "_active_service_session_ids", lambda: ("running",))
 
-    with pytest.raises(ModelSettingsError, match="finish or resolve active session work"):
+    profile = gateway.settings_store.load().profile()
+
+    with pytest.raises(ModelSettingsError) as effort:
         gateway.select_reasoning_effort("low")
+    with pytest.raises(ModelSettingsError) as saved:
+        gateway.save_model_profile(replace(profile, reasoning_effort="low"))
+
+    assert str(effort.value) == (
+        "finish or resolve active session work before changing the reasoning effort"
+    )
+    assert str(saved.value) == "finish or resolve active session work before saving a model profile"
 
     assert gateway.model_settings()["reasoning_effort"]["selected"] is None  # type: ignore[index]

@@ -2286,6 +2286,7 @@ class SessionGateway:
 
     @_serialized_state
     def _save_model_profile(self, profile: ModelProfile) -> ModelSettingsResponse:
+        self._require_no_active_sessions("saving a model profile")
         if profile.profile_id in _RESERVED_MODEL_PROFILE_IDS:
             raise ModelSettingsError(
                 f"model profile id is reserved by Heartwood: {profile.profile_id}"
@@ -2318,11 +2319,7 @@ class SessionGateway:
         Every interface calls this one operation; the level applies from each session's
         next agent turn, and a level the route does not declare is refused.
         """
-        if self._active_service_session_ids():
-            # Changing the level restarts session services, which would cancel running work.
-            raise ModelSettingsError(
-                "finish or resolve active session work before changing the reasoning effort"
-            )
+        self._require_no_active_sessions("changing the reasoning effort")
         current = self.settings_store.load()
         profile = replace(current.profile(), reasoning_effort=cast(ReasoningEffort | None, level))
         profile.validate()
@@ -3613,6 +3610,11 @@ class SessionGateway:
         return bindings
 
     @_serialized_state
+    def _require_no_active_sessions(self, change: str) -> None:
+        """Refuse a model change that restarts session services while one has work."""
+        if self._active_service_session_ids():
+            raise ModelSettingsError(f"finish or resolve active session work before {change}")
+
     def _active_service_session_ids(self) -> tuple[str, ...]:
         active: list[str] = []
         for session_id, service in self._services.items():
