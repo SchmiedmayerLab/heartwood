@@ -41,7 +41,13 @@ from heartwood.gateway import (
     load_project_deployment,
 )
 from heartwood.gateway._deployment import ProjectDeployment
-from heartwood.gateway._model_catalog import require_supported_reasoning_effort
+from heartwood.gateway._model_catalog import (
+    _ANTHROPIC_LEVELS,
+    _OPENAI_LEVELS,
+    BUILT_IN_MODEL_CONNECTIONS,
+    require_supported_reasoning_effort,
+    route_reasoning_efforts,
+)
 from heartwood.gateway._openhands_sdk import _llm_options
 from heartwood.gateway._subscriptions import OPENAI_SUBSCRIPTION_ENDPOINT
 from heartwood.gateway.platform_fakes import INFERENCE_API_KEY, FakeInference, serve
@@ -467,3 +473,60 @@ def test_a_level_or_profile_cannot_change_while_session_work_is_active(
     assert str(saved.value) == "finish or resolve active session work before saving a model profile"
 
     assert gateway.model_settings()["reasoning_effort"]["selected"] is None  # type: ignore[index]
+
+
+def _built_in_profile(connection_id: str, model: str) -> ModelProfile:
+    connection = next(
+        item for item in BUILT_IN_MODEL_CONNECTIONS if item.connection_id == connection_id
+    )
+    return ModelProfile(
+        profile_id=connection_id,
+        model=f"{connection.model_prefix}{model}",
+        policy_endpoint=connection.request_endpoint(f"{connection.model_prefix}{model}"),
+        api_key_env=connection.api_key_env,
+    )
+
+
+@pytest.mark.parametrize(
+    ("connection_id", "model", "levels"),
+    [
+        ("openai", "gpt-5-2025-08-07", ("minimal", "low", "medium", "high")),
+        ("openai", "gpt-5.1", ("none", "low", "medium", "high")),
+        ("anthropic", "claude-opus-4-5-20251101", ("low", "medium", "high")),
+        ("openai", "gpt-4o", ()),
+        ("anthropic", "claude-3-haiku-20240307", ()),
+    ],
+)
+def test_built_in_connections_declare_levels_for_known_models_only(
+    connection_id: str, model: str, levels: tuple[str, ...]
+) -> None:
+    profile = _built_in_profile(connection_id, model)
+
+    assert route_reasoning_efforts(profile, BUILT_IN_MODEL_CONNECTIONS) == levels
+    # A profile cannot add levels to a built-in provider route.
+    widened = replace(profile, reasoning_efforts=("low",), reasoning_effort="low")
+    if "low" not in levels:
+        with pytest.raises(ModelSettingsError, match="reasoning effort low is unavailable"):
+            require_supported_reasoning_effort(widened, BUILT_IN_MODEL_CONNECTIONS)
+
+
+@pytest.mark.parametrize(
+    ("table", "provider"),
+    [(_OPENAI_LEVELS, "openai"), (_ANTHROPIC_LEVELS, "anthropic")],
+)
+def test_built_in_level_tables_agree_with_the_bundled_model_map(
+    table: object, provider: str
+) -> None:
+    from litellm import model_cost
+
+    for models, levels in cast(tuple[tuple[tuple[str, ...], tuple[str, ...]], ...], table):
+        for model in models:
+            entry = model_cost[model]
+            assert entry["litellm_provider"] == provider, model
+            assert entry["supports_reasoning"] is True, model
+            for level in ("none", "minimal", "low", "xhigh", "max"):
+                flag = entry.get(f"supports_{level}_reasoning_effort")
+                if flag is not None:
+                    assert flag == (level in levels), (model, level)
+            if explicit := entry.get("reasoning_effort_levels"):
+                assert tuple(explicit) == levels, model

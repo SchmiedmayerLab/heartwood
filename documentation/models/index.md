@@ -47,6 +47,7 @@ heartwood doctor
 
 A model route can declare the reasoning-effort levels it accepts, such as `low`, `medium` and `high`.
 An operator declares them for a deployment connection in [`[model_metadata]`](../reference/configuration.md#model-connections); a profile added with `heartwood models add` declares them with `--reasoning-efforts`.
+The **OpenAI API** and **Anthropic** connections carry a built-in list for the OpenAI GPT-5, GPT-6 and o-series models and the Anthropic Claude 4.5 and later models, following the model metadata that OpenHands reads through LiteLLM; other models of these connections accept no selection.
 Select a declared level for the active model in **Settings → Models** in the browser, with `/effort LEVEL` or `heartwood models effort LEVEL` in the terminal, or with `session.select_reasoning_effort("low")` in a notebook.
 `default` in the terminal and `None` in a notebook remove the selection.
 All three call the same gateway operation, which stores the level with the active profile; it applies from the next agent turn of every session and is shown in the other interfaces.

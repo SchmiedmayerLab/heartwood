@@ -399,21 +399,92 @@ def route_data_handling(
     return None if connection is None else connection.data_handling
 
 
+type _LevelTable = tuple[tuple[tuple[str, ...], tuple[ReasoningEffort, ...]], ...]
+
+# Levels the built-in provider connections accept, by provider model identifier.
+# Entries follow the per-model flags in LiteLLM 1.108.19's bundled model map
+# (litellm/model_prices_and_context_window_backup.json: supports_reasoning,
+# supports_{none,minimal,low,xhigh,max}_reasoning_effort, reasoning_effort_levels),
+# which OpenHands consults through LiteLLM. A dated snapshot of a listed model has
+# the same levels; any other model of these connections accepts no selection.
+_OPENAI_LEVELS: _LevelTable = (
+    # OpenAI o-series reasoning models accept low, medium and high
+    # (https://platform.openai.com/docs/guides/reasoning; o3 flags none and minimal false).
+    (("o3", "o3-mini", "o4-mini"), ("low", "medium", "high")),
+    # supports_minimal_reasoning_effort true, none and xhigh false.
+    (("gpt-5", "gpt-5-mini", "gpt-5-nano"), ("minimal", "low", "medium", "high")),
+    # supports_none_reasoning_effort true, minimal and xhigh false.
+    (("gpt-5.1",), ("none", "low", "medium", "high")),
+    # none and xhigh true, minimal false.
+    (
+        ("gpt-5.2", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.5", "gpt-5.6"),
+        ("none", "low", "medium", "high", "xhigh"),
+    ),
+    # reasoning_effort_levels ["high"].
+    (("gpt-5-pro",), ("high",)),
+    # xhigh true; none, minimal and low false.
+    (("gpt-5.2-pro", "gpt-5.4-pro", "gpt-5.5-pro"), ("medium", "high", "xhigh")),
+    # none, xhigh and max true, minimal false.
+    (("gpt-6-sol", "gpt-6-luna"), ("none", "low", "medium", "high", "xhigh", "max")),
+    # xhigh and max true; none and minimal false.
+    (("gpt-6-astra", "gpt-6.1-sol"), ("low", "medium", "high", "xhigh", "max")),
+)
+_ANTHROPIC_LEVELS: _LevelTable = (
+    # LiteLLM maps low, medium and high to Anthropic thinking budgets and accepts
+    # xhigh and max only where the model's flag is set
+    # (litellm/llms/anthropic/chat/transformation.py, _map_reasoning_effort).
+    (("claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"), ("low", "medium", "high")),
+    # supports_max_reasoning_effort true.
+    (("claude-sonnet-4-6", "claude-opus-4-6"), ("low", "medium", "high", "max")),
+    # supports_xhigh_reasoning_effort and supports_max_reasoning_effort true.
+    (
+        (
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5",
+            "claude-fable-5-1",
+        ),
+        ("low", "medium", "high", "xhigh", "max"),
+    ),
+)
+_BUILT_IN_REASONING_EFFORTS: dict[str, _LevelTable] = {
+    "openai": _OPENAI_LEVELS,
+    "anthropic": _ANTHROPIC_LEVELS,
+}
+_SNAPSHOT_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+
+
+def _built_in_reasoning_efforts(table: _LevelTable, model_id: str) -> tuple[ReasoningEffort, ...]:
+    base = _SNAPSHOT_SUFFIX.sub("", model_id)
+    return next((levels for models, levels in table if base in models), ())
+
+
 def route_reasoning_efforts(
     profile: ModelProfile,
     connections: Iterable[ModelConnection],
 ) -> tuple[ReasoningEffort, ...]:
     """Return the reasoning-effort levels a profile's route declares.
 
-    A deployment declaration for the route's model is authoritative; otherwise the
-    user-configured profile declares the levels. OpenHands sends no level on a
-    subscription route, so such a route supports none.
+    A deployment declaration for the route's model is authoritative, then the table of
+    a built-in provider connection, and otherwise the user-configured profile declares
+    the levels. OpenHands sends no level on a subscription route, so it supports none.
     """
     if profile.auth_type == "subscription":
         return ()
     connection = matching_model_connection(profile, connections)
-    declared = None if connection is None else connection.declared_model(profile.model)
-    return profile.reasoning_efforts if declared is None else declared.reasoning_efforts
+    if connection is None:
+        return profile.reasoning_efforts
+    if (declared := connection.declared_model(profile.model)) is not None:
+        return declared.reasoning_efforts
+    table = _BUILT_IN_REASONING_EFFORTS.get(connection.connection_id)
+    if connection.source == "built-in" and table is not None:
+        return _built_in_reasoning_efforts(table, connection.provider_model_id(profile.model))
+    return profile.reasoning_efforts
 
 
 def require_supported_reasoning_effort(
