@@ -6,7 +6,8 @@
 
 # Chart values for the kind cluster that reference-platform/cluster creates.
 
-# The members are the subject identifiers of two synthetic researchers.
+# The members are the subject identifiers of synthetic researchers. The third researcher
+# is a member of demo only, so a cluster test can remove it.
 projects:
   - id: demo
     billingAttributionRef: synthetic-grant-demo
@@ -14,6 +15,7 @@ projects:
     members:
       - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001
       - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0002
+      - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0003
     budgets:
       inference: "5"
       compute: "50"
@@ -55,6 +57,14 @@ researchers:
     username: researcher-one
   - subject: 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0002
     username: researcher-two
+  - subject: 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0003
+    username: researcher-three
+
+# The first researcher holds the administrator role.
+registry:
+  mode: managed
+  administrators:
+    - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001
 
 # The gateway and staging images below are stand-ins, used when the chart is rendered or
 # installed without the built images. An installation with the built images passes the

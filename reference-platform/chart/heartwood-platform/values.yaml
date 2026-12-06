@@ -41,7 +41,8 @@ storageClassName: ""
 
 # Synthetic projects of the registry. Each project gets an object store bucket and a
 # Keycloak client scope project-<id> that the command line client can request.
-# members lists the Keycloak subject identifiers of the researchers of a project.
+# members lists the Keycloak subject identifiers of the researchers of a project, and
+# owners those of its owners.
 # datasets lists the project's synthetic or open datasets in the data catalog. Each file
 # is read from files/datasets/<dataset id>/<file> of this chart, loaded into the
 # project's bucket and copied into the project data volume of each session.
@@ -50,6 +51,7 @@ projects: []
 #    billingAttributionRef: synthetic-grant-demo
 #    policyRef: synthetic-policy-1
 #    members: []
+#    owners: []
 #    # Amounts allocated to the project's inference and compute work, in the
 #    # currency of syntheticPrices.
 #    budgets:
@@ -63,6 +65,20 @@ projects: []
 #        files: [participants.csv]
 #    # Whether the project may request GPUs for its jobs.
 #    gpu: false
+
+# The registry of the control service.
+registry:
+  # managed: projects seeds projects, members, owners and budgets at the first start,
+  # and platform operations change them afterwards. values: projects replaces them at
+  # every start, and platform operations change sessions only.
+  mode: managed
+  # Keycloak subject identifiers that hold the administrator role, in both modes.
+  administrators: []
+
+# The platform console's Keycloak client heartwood-console.
+console:
+  # HTTPS origin to which Keycloak returns the console's sign-in, at /oauth/callback.
+  publicOrigin: "https://console.heartwood-platform.svc.cluster.local"
 
 # Synthetic researcher accounts of the Keycloak realm. subject is the identifier of the
 # account and the subject of its tokens. Each account gets a generated password in the
