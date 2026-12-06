@@ -151,6 +151,7 @@ export const syntheticOutsideOperation =
       },
       details: {
         kind: "outside-operation",
+        press: null,
         serviceId: "synthetic-service",
         destination: "synthetic-results",
         expiresAt: "2026-01-01T00:05:00+00:00",

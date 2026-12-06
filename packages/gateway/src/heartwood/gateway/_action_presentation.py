@@ -209,8 +209,12 @@ def outside_review_lines(action: ProjectionActionRecord) -> tuple[str, ...]:
     """State what an outside review sends and where; empty for a sandbox action."""
     details = action.details
     if details.kind == "outside-operation":
+        press = details.press
         lines = [
-            "Leaves the sandbox",
+            "Leaves the sandbox"
+            if press is None
+            else f"Requested by {press.actor_id} with control {press.control_id} of a view "
+            f"of origin {press.origin}; the gateway sends it for the researcher",
             f"Service: {details.service_id}",
             f"Destination: {details.destination}",
             f"Operation: {action.tool_name}",
@@ -228,6 +232,11 @@ def outside_review_lines(action: ProjectionActionRecord) -> tuple[str, ...]:
             "Content sent to the worker and its model: "
             + _outside_content_identity(details.content),
         ]
+        if details.press is not None:
+            lines.append(
+                "Control press sent with it, with your input values: "
+                + _outside_content_identity(details.press)
+            )
     else:
         return ()
     lines.append(f"Review valid until: {details.expires_at}")

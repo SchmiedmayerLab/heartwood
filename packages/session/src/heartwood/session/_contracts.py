@@ -53,6 +53,7 @@ class CommandKind(StrEnum):
     REPLAY = "replay"
     AUDIT_EXPORT = "audit.export"
     WORKFLOW = "workflow"
+    CONTROL_PRESS = "control.press"
 
 
 def new_command_id(session_id: str, kind: CommandKind | str) -> str:

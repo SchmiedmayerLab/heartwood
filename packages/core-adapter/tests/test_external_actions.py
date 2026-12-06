@@ -142,6 +142,14 @@ class Platform:
             raise PermissionError("synthetic release credential")
         self.check_hook()
 
+    def prepare_platform_request(
+        self,
+        operation: str,  # noqa: ARG002
+        arguments: dict[str, JsonValue],  # noqa: ARG002
+    ) -> ExternalActionRequest:
+        """This service takes no platform requests from view controls."""
+        raise ExternalActionError("no platform request service is enabled")
+
     def prepare(self, tool_name: str, arguments: dict[str, JsonValue]) -> ExternalActionRequest:
         assert arguments == {"analysis": "synthetic"}
         if self.prepare_refusal is not None:

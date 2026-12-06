@@ -53,6 +53,18 @@ def project_audit_payload(kind: EventKind, payload: dict[str, JsonValue]) -> dic
                 if outside.proposal.request.target_operation_id is None
                 else str(outside.proposal.request.target_operation_id)
             ),
+            # A control press keeps its view event, origin and researcher, not its values.
+            **(
+                {}
+                if (press := outside.proposal.press) is None
+                else {
+                    "control_press": {
+                        "view_event_id": outside.proposal.source_event_id,
+                        "origin": press.origin.kind,
+                        "actor_id": press.actor_id,
+                    }
+                }
+            ),
         }
     if kind == EventKind.WORKER_ATTEMPT_RECORDED:
         record = WorkerAttemptRecord.model_validate(payload)

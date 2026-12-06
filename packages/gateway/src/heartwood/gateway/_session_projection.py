@@ -215,8 +215,21 @@ class ProjectionPlatformOperation(_ProjectionRecord):
     diagnostic: str | None = None
 
 
+class ProjectionControlPress(_ProjectionRecord):
+    """The control a researcher pressed in a view, which opened an outside operation."""
+
+    view_event_id: str = Field(serialization_alias="viewEventId")
+    control_id: str = Field(serialization_alias="controlId")
+    origin: Literal["system", "agent", "service"]
+    actor_id: str = Field(serialization_alias="actorId")
+    operation: str
+
+
 class ProjectionOutsideOperationActionDetails(_ProjectionRecord):
-    """A gateway-issued operation that leaves the sandbox for a deployment service."""
+    """A gateway-issued operation that leaves the sandbox for a deployment service.
+
+    ``press`` is set when a researcher's control press, not a worker call, proposed it.
+    """
 
     kind: Literal["outside-operation"] = "outside-operation"
     service_id: str = Field(serialization_alias="serviceId")
@@ -225,6 +238,7 @@ class ProjectionOutsideOperationActionDetails(_ProjectionRecord):
     inputs: tuple[ProjectionOutsideInput, ...] = ()
     expires_at: str = Field(serialization_alias="expiresAt")
     operation: ProjectionPlatformOperation | None = None
+    press: ProjectionControlPress | None = None
 
 
 class ProjectionOutsideResultActionDetails(_ProjectionRecord):
@@ -234,6 +248,8 @@ class ProjectionOutsideResultActionDetails(_ProjectionRecord):
     model_route: dict[str, JsonValue] = Field(serialization_alias="modelRoute")
     content: ProjectionOutsideContent
     expires_at: str = Field(serialization_alias="expiresAt")
+    # The control and request of a researcher's control press, released with its result.
+    press: ProjectionOutsideContent | None = None
 
 
 type ProjectionActionDetails = Annotated[
@@ -1340,6 +1356,8 @@ def _reduce_error_recorded(reduction: _SessionReduction, event: SessionEvent) ->
         content=(
             "A research service call cannot be reviewed yet"
             if pending_call
+            else "The control press was refused"
+            if event.payload.get("command") == CommandKind.CONTROL_PRESS.value
             else "The task could not be completed"
         ),
         detail=error_message,
@@ -1575,6 +1593,7 @@ def _outside_details(
             model_route=json.loads(proposal.model_route_json),
             content=_outside_content(proposal.content_json),
             expires_at=expires_at,
+            press=None if proposal.press_json is None else _outside_content(proposal.press_json),
         )
     request = proposal.request
     return ProjectionOutsideOperationActionDetails(
@@ -1594,6 +1613,17 @@ def _outside_details(
             None
             if not isinstance(record, ExternalActionRecord)
             else _platform_operation(record, actions)
+        ),
+        press=(
+            None
+            if (press := proposal.press) is None
+            else ProjectionControlPress(
+                view_event_id=proposal.source_event_id,
+                control_id=press.control_id,
+                origin=press.origin.kind,
+                actor_id=press.actor_id,
+                operation=press.operation,
+            )
         ),
     )
 

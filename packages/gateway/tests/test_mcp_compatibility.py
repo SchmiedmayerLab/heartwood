@@ -1072,6 +1072,14 @@ class McpJobAdapter:
     policy_sha256: str = "a" * 64
     submissions: list[str] = field(default_factory=list)
 
+    def prepare_platform_request(
+        self,
+        operation: str,  # noqa: ARG002
+        arguments: dict[str, JsonValue],  # noqa: ARG002
+    ) -> ExternalActionRequest:
+        """This service takes no platform requests from view controls."""
+        raise ExternalActionError("no platform request service is enabled")
+
     def prepare(self, tool_name: str, arguments: dict[str, JsonValue]) -> ExternalActionRequest:
         if tool_name not in self.tool_names or set(arguments) != {"name", "command"}:
             raise ExternalActionError("unsupported synthetic job request")

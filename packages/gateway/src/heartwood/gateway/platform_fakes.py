@@ -48,6 +48,7 @@ from heartwood.schemas import (
     EstimatedCost,
     FocusEvidenceReference,
     OperationResourceLimit,
+    PlatformChange,
     PlatformEstimate,
     PlatformLaunchContext,
     PlatformMcpServiceProfile,
@@ -56,6 +57,7 @@ from heartwood.schemas import (
     PlatformOperationObservation,
     PlatformOperationProposal,
     PlatformOptionalCapability,
+    PlatformRequestKind,
     WorkloadElement,
     WorkloadPrediction,
 )
@@ -670,6 +672,174 @@ class FakeJobService(_Service):
             status=cast(Any, status),
             platform_record_ref=f"synthetic-audit:{operation_id}",
             limitations=() if limitation is None else (limitation,),
+        )
+
+
+@dataclass
+class _Request:
+    change_sha256: str
+    status: Literal["queued", "completed", "denied", "cancelled"] = "queued"
+    target: str | None = None
+
+
+class FakeRequestService(_Service):
+    """Platform requests that another person decides, keyed by operation identifier.
+
+    ``propose_request`` describes a change with its ``platform_change`` and records
+    nothing; ``submit_request`` queues it once per identifier; ``decide`` stands in for
+    the person who decides it. A repeated identifier with the same change returns the
+    same request, and an identifier the service never received is reported failed.
+    """
+
+    service_id = "synthetic-requests"
+    audience = BUDGETS_AUDIENCE
+    request_kinds = ("allocation.increase", "member.invite")
+
+    def __init__(
+        self,
+        issuer: FakeTokenIssuer,
+        clock: Callable[[], datetime] = lambda: _EPOCH,
+        contexts: dict[str, str] | None = None,
+    ) -> None:
+        """Observe time with ``clock``; ``contexts`` maps a project to its project context."""
+        super().__init__(issuer, "Synthetic request service")
+        self.clock = clock
+        self.contexts = dict(contexts or {})
+        self.requests: dict[tuple[str, str], _Request] = {}
+        # The arguments of every proposal and submission the service was asked for.
+        self.proposals: list[dict[str, Any]] = []
+        self.submissions: list[dict[str, Any]] = []
+        self._drop_after_submit = False
+        self.server.tool(self.submit_request, annotations=_SUBMIT)
+        self.server.tool(self.withdraw_request, annotations=_CANCEL)
+        self.server.tool(self.get_request, annotations=_READ_ONLY)
+        self.server.tool(self.describe_requests, annotations=_READ_ONLY)
+        self.server.tool(self.propose_request, annotations=_READ_ONLY)
+
+    def drop_next_submission_reply(self) -> None:
+        """Lose the reply of the next submission after the request was recorded."""
+        self._drop_after_submit = True
+
+    def describe_requests(self, project_id: str) -> PlatformOperationCapabilities:
+        """Declare the request tools and the request kinds the caller may send."""
+        self._authorize(project_id)
+        return PlatformOperationCapabilities(
+            service_id=self.service_id,
+            operations=tuple(
+                PlatformOperationCapability(
+                    tool=tool,
+                    operation=cast(Any, role),
+                    required_permission="membership",
+                    permitted=True,
+                )
+                for tool, role in (
+                    ("submit_request", "submit"),
+                    ("get_request", "status"),
+                    ("withdraw_request", "cancel"),
+                    ("propose_request", "proposal"),
+                )
+            ),
+            request_kinds=tuple(
+                PlatformRequestKind(kind=kind, deciding_role="administrator")
+                for kind in self.request_kinds
+            ),
+        )
+
+    def propose_request(
+        self, project_id: str, tool: str, arguments: dict[str, Any]
+    ) -> PlatformOperationProposal:
+        """Describe the request that ``submit_request`` would queue; nothing is recorded."""
+        self._authorize(project_id)
+        self.proposals.append(dict(arguments))
+        change = arguments.get("change")
+        if tool != "submit_request" or not isinstance(change, dict):
+            raise ToolError("no proposal for this call")
+        kind = change.get("kind")
+        if kind not in self.request_kinds:
+            raise ToolError("unknown request kind")
+        now = self.clock()
+        return PlatformOperationProposal(
+            service_id=self.service_id,
+            tool=tool,
+            description=f"Ask an administrator for {kind}",
+            data_scope="No project data",
+            destination=f"Registry of project {project_id}",
+            platform_change=PlatformChange(
+                kind=str(kind),
+                project_id=project_id,
+                change=change,
+                effects=(f"Applies {kind} once an administrator approves it.",),
+                deciding_role="administrator",
+                registry_revision=1,
+                basis={},
+                proposed_at=now,
+                valid_until=now + timedelta(minutes=15),
+            ),
+        )
+
+    def submit_request(
+        self, project_id: str, operation_id: str, change: dict[str, Any]
+    ) -> PlatformOperationObservation:
+        """Queue a request for the person who decides it, once per operation identifier."""
+        self._authorize(project_id)
+        digest = hashlib.sha256(json.dumps(change, sort_keys=True).encode()).hexdigest()
+        with self._lock:
+            self.submissions.append({"operation_id": operation_id, "change": change})
+            key = (project_id, operation_id)
+            request = self.requests.get(key)
+            if request is not None and request.change_sha256 != digest:
+                raise ToolError("operation identifier conflict")
+            if request is None:
+                request = self.requests[key] = _Request(digest)
+            if self._drop_after_submit:
+                self._drop_after_submit = False
+                self._gate.drop_reply = True
+            return self._observation(project_id, operation_id, request)
+
+    def get_request(self, project_id: str, operation_id: str) -> PlatformOperationObservation:
+        """Report a request; an identifier never received is reported failed."""
+        self._authorize(project_id)
+        with self._lock:
+            request = self.requests.get((project_id, operation_id))
+            return self._observation(project_id, operation_id, request)
+
+    def withdraw_request(
+        self, project_id: str, operation_id: str, target_operation_id: str
+    ) -> PlatformOperationObservation:
+        """Withdraw a waiting request and report what was observed."""
+        self._authorize(project_id)
+        with self._lock:
+            target = self.requests.get((project_id, target_operation_id))
+            if target is None:
+                raise ToolError("operation not found")
+            if target.status == "queued":
+                target.status = "cancelled"
+            withdrawal = self.requests.setdefault(
+                (project_id, operation_id),
+                _Request("", status="completed", target=target_operation_id),
+            )
+            return self._observation(project_id, operation_id, withdrawal)
+
+    def decide(
+        self, project_id: str, operation_id: str, status: Literal["completed", "denied"]
+    ) -> None:
+        """Approve and apply, or deny, a waiting request, as the deciding person would."""
+        with self._lock:
+            self.requests[project_id, operation_id].status = status
+
+    def _observation(
+        self, project_id: str, operation_id: str, request: _Request | None
+    ) -> PlatformOperationObservation:
+        status = "failed" if request is None else request.status
+        return PlatformOperationObservation(
+            project_context_id=self.contexts.get(project_id, project_id),
+            operation_id=operation_id,
+            service_id=self.service_id,
+            backend_operation_ref=f"request-{operation_id}",
+            observed_at=self.clock(),
+            status=cast(Any, status),
+            platform_record_ref=f"synthetic-registry:{operation_id}",
+            limitations=("The service never received this operation.",) if request is None else (),
         )
 
 

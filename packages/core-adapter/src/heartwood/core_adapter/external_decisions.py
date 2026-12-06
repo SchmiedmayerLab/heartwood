@@ -20,8 +20,10 @@ from uuid import UUID, uuid4
 
 from heartwood.core_adapter._facade import BackendErrorCode, BackendErrorEvent, BackendEvent
 from heartwood.core_adapter._state import SessionRecoveryError
+from heartwood.core_adapter.agent_views import current_views
 from heartwood.core_adapter.external_actions import (
     REFUSAL_DESTINATION,
+    ControlPress,
     ExternalActionAdapter,
     ExternalActionDecision,
     ExternalActionError,
@@ -40,6 +42,7 @@ from heartwood.core_adapter.external_results import (
 )
 from heartwood.core_adapter.worker_attempts import gateway_policy_sha256
 from heartwood.schemas import JsonValue
+from heartwood.schemas.views import ControlRefusedError, PlatformRequest, resolve_control
 from heartwood.session import CommandKind, EventKind, SessionCommand, SessionEvent
 
 if TYPE_CHECKING:
@@ -110,6 +113,132 @@ def propose_external_action_locked(
     _check_external_authority(service, proposal)
     event = _record_external(service, ExternalActionRecord(phase="proposed", proposal=proposal))
     return (event,) if closed is None else (closed, event)
+
+
+def propose_control_press_locked(
+    service: SessionService,
+    *,
+    view_event_id: str,
+    control_id: str,
+    scope: str,
+    values: dict[str, JsonValue],
+    actor_id: str,
+) -> SessionEvent:
+    """Open review of the platform request a researcher's control press resolves to.
+
+    The press names a current view by its event. The request is resolved from the
+    recorded view and the submitted values, and the adapter asks the platform's read-only
+    proposal tool to describe it; nothing is submitted before the researcher approves.
+    """
+    service._require_worker_owner_locked()
+    lease, adapter = service._worker_lease, service._external_actions
+    if lease is None or adapter is None or service._worker_admission_error_locked() is not None:
+        raise ExternalActionError("a control press requires an admitted worker and service")
+    view = next(
+        (item for item in current_views(service.replay_events()) if item.event_id == view_event_id),
+        None,
+    )
+    if view is None:
+        raise ExternalActionError("the view is not a current view of this session")
+    try:
+        resolved = resolve_control(view.record, control_id, scope, values)
+    except ControlRefusedError as error:
+        raise ExternalActionError(str(error)) from None
+    request = resolved.request
+    if not isinstance(request, PlatformRequest) or view.record.origin.trusted:
+        raise ExternalActionError(
+            "only platform request controls of agent and service views can be pressed"
+        )
+    policy = adapter.policy_sha256
+    prepared = ExternalActionRequest.model_validate(
+        adapter.prepare_platform_request(request.operation, dict(resolved.arguments))
+    )
+    if prepared.destination == REFUSAL_DESTINATION or prepared.operation is None:
+        raise ExternalActionError("the platform request destination refused the request")
+    described = prepared.operation.proposal
+    if (
+        described is None
+        or described.platform_change is None
+        or described.platform_change.kind != request.operation
+    ):
+        # The operation and literals are the agent's; the review rests on the platform's text.
+        raise ExternalActionError("the platform did not describe this request")
+    created_at = external_now(service.clock)
+    proposal = ExternalActionProposal(
+        operation_id=uuid4(),
+        worker=lease.intent,
+        source_event_id=view.event_id,
+        service_policy_sha256=policy,
+        request=prepared,
+        created_at=created_at,
+        expires_at=created_at + timedelta(minutes=5),
+        press=ControlPress(
+            view_sha256=view.view_sha256,
+            control_id=control_id,
+            scope=scope,
+            origin=view.record.origin,
+            actor_id=actor_id,
+            operation=request.operation,
+            values=values,
+            arguments=dict(resolved.arguments),
+        ),
+    )
+    _check_external_authority(service, proposal)
+    return _record_external(service, ExternalActionRecord(phase="proposed", proposal=proposal))
+
+
+class _StalePressError(ExternalActionError):
+    """A press whose view or control no longer resolves to its reviewed request."""
+
+
+def close_stale_presses_locked(service: SessionService) -> tuple[SessionEvent, ...]:
+    """Close undecided press reviews that expired or whose view is no longer current.
+
+    A press is never proposed again, so nothing else would close its review.
+    """
+    emitted: list[SessionEvent] = []
+    for record in external_action_records(service.replay_events()).values():
+        if record.phase != "proposed" or record.proposal.press is None:
+            continue
+        try:
+            _check_press(service, record.proposal)
+            stale = external_now(service.clock) >= record.proposal.expires_at
+        except _StalePressError:
+            stale = True
+        if stale:
+            emitted.append(close_external(service, record, "expired"))
+    return tuple(emitted)
+
+
+def _check_press(service: SessionService, proposal: ExternalActionProposal) -> None:
+    """Apply the current view rules to a press again: its view, origin, control and values.
+
+    The view must still be current, so replacing a view refuses dispatch of its presses.
+    """
+    press = proposal.press
+    if press is None:
+        return
+    view = next(
+        (
+            item
+            for item in current_views(service.replay_events())
+            if item.event_id == proposal.source_event_id
+        ),
+        None,
+    )
+    if view is None or view.view_sha256 != press.view_sha256 or view.record.origin != press.origin:
+        raise _StalePressError("the view of this control press is no longer current")
+    try:
+        resolved = resolve_control(view.record, press.control_id, press.scope, press.values)
+    except ControlRefusedError:
+        raise _StalePressError("the control press no longer resolves to its request") from None
+    if (
+        view.record.origin.trusted
+        or not isinstance(resolved.request, PlatformRequest)
+        or resolved.request.operation != press.operation
+        or dict(resolved.arguments) != press.arguments
+    ):
+        raise _StalePressError("the control press no longer resolves to its request")
 
 
 def _record_pending_refusal(
@@ -190,6 +319,7 @@ def propose_external_result_locked(
         content_json="{}",
         created_at=created_at,
         expires_at=created_at + timedelta(minutes=5),
+        press_json=_released_press(outside),
     )
     _check_result_authority(service, proposal)
     try:
@@ -202,6 +332,23 @@ def propose_external_result_locked(
     _check_result_authority(service, proposal)
     event = _record_external(service, ExternalResultRecord(phase="proposed", proposal=proposal))
     return (event,) if closed is None else (closed, event)
+
+
+def _released_press(outside: ExternalActionRecord) -> str | None:
+    """Describe a control press for the agent: the control and the request it sent."""
+    press = outside.proposal.press
+    if press is None:
+        return None
+    return canonical_request(
+        json.dumps(
+            {
+                "kind": "control-press",
+                "control_id": press.control_id,
+                "operation": press.operation,
+                "arguments": press.arguments,
+            }
+        )
+    )
 
 
 def decide_external_action(
@@ -254,6 +401,30 @@ def decide_external_action(
         ):
             boundary = close_external(service, current, "expired")
             return (boundary, *service._checkpoint_boundary(boundary))
+        if (
+            current.phase == "proposed"
+            and proposal.press is not None
+            and (
+                isinstance(error, _StalePressError)
+                or external_now(service.clock) >= proposal.expires_at
+            )
+        ):
+            # A press is not proposed again, so its review closes; a new press opens one.
+            return (
+                close_external(service, current, "expired"),
+                service._record_event(
+                    EventKind.ERROR_RECORDED,
+                    {
+                        "reason": (
+                            error.detail
+                            if isinstance(error, _StalePressError)
+                            else "the review of this control press expired"
+                        ),
+                        "outside_review": True,
+                        "affects_lifecycle": False,
+                    },
+                ),
+            )
         # Only a refusal the adapter coded is shown with its detail; other text stays out.
         return (
             service._record_event(
@@ -644,6 +815,7 @@ def _check_external_authority(service: SessionService, proposal: ExternalActionP
         raise ExternalActionError(
             "an earlier operation on this service has an unknown outcome; reconcile it first"
         )
+    _check_press(service, proposal)
     adapter = _authorized_adapter(service, proposal)
     now = external_now(service.clock)
     if now >= proposal.expires_at:
