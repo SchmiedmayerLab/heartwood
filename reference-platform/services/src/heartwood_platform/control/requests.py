@@ -707,9 +707,10 @@ class Requests:
     ) -> str | None:
         """Return why a subject may not decide a request, or None when it may.
 
-        An administrator may deny any waiting request, and decides an owner's request that
-        no other owner can decide any more, so a request whose owners left does not stay
-        waiting until it expires; otherwise approving stays with the request's decider.
+        An administrator may deny any waiting request, and an owner's request that no
+        other owner can decide any more is listed to administrators, who can deny it, so
+        it does not stay waiting until it expires. Approving stays with the request's
+        decider; such a request is stale, so its approval is refused.
         """
         if subject == request.requester:
             return "a requester cannot decide their own request"

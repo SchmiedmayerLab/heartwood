@@ -530,7 +530,7 @@ def create_app(
             Route("/v1/requests", handled(pending_requests)),
             Route("/v1/requests/withdrawals", bounded(withdraw_request), methods=["POST"]),
             Route("/v1/requests/operations/{operation}", handled(observe_request)),
-            Route("/v1/requests/{request:int}/decision", bounded(decide_request), methods=["POST"]),
+            Route("/v1/requests/{request}/decision", bounded(decide_request), methods=["POST"]),
             Route("/v1/projects/{project}/job-quotes", bounded(quote_job), methods=["POST"]),
             Route(
                 "/v1/projects/{project}/job-reservations/{operation}",

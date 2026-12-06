@@ -690,7 +690,10 @@ def test_a_proposal_is_submitted_once(platform: Platform) -> None:
     assert _submit(platform, console, _ROLE, "operation-1").json() == request
 
 
-@pytest.mark.parametrize(("identifier", "status"), [("99999999999999999999999", 422), ("7", 404)])
+@pytest.mark.parametrize(
+    ("identifier", "status"),
+    [("99999999999999999999999", 422), ("9" * 5000, 422), ("seven", 422), ("7", 404)],
+)
 def test_a_request_identifier_out_of_range_or_unknown_is_refused(
     platform: Platform, identifier: str, status: int
 ) -> None:

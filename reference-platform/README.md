@@ -186,7 +186,7 @@ Without a valid proposal it answers HTTP 409, and with a changed `basis` HTTP 40
 A change that would leave the registry as it is, such as a `role.set` to the member's current role, is refused as a request with HTTP 409, while the direct `role.set` accepts it.
 Each registry change advances the registry revision; only a change to the `basis` makes a proposal or a request stale.
 The `operation_id` is the requester's own: the same identifier with the same change returns the existing request, with another change it answers HTTP 409, and after `GET /v1/requests/operations/{operation_id}` reported it as never received, a submission under it answers HTTP 409.
-The service records such an identifier only for a member or a requester with an earlier request, and at most 100 for each requester; further ones answer HTTP 429.
+The service records such an identifier only for a member or a requester with an earlier request, and at most 100 for each requester over the registry's lifetime, because each stays refused; further ones answer HTTP 429.
 At most `registry.requests.waitingPerRequester` requests of one requester and `registry.requests.waitingPerSession` requests of one session wait at once; another submission answers HTTP 429.
 A request that nobody decides within `registry.requests.lifetimeHours` expires.
 
@@ -200,7 +200,7 @@ Project tokens send requests only: administrator kinds, session operations and a
 `GET /v1/requests` lists the waiting requests that the console caller may decide, each marked `stale` with the `current` state when its `basis` changed.
 `POST /v1/requests/{request}/decision` takes `{"decision": "approve"}` or `{"decision": "deny"}`.
 An approval applies the requested operation as the decider's own, checked like a direct operation of the decider, in the transaction that marks the request applied; a stale request answers HTTP 409 with the current state, and its decider can deny it.
-An administrator may deny any waiting request, and decides an owner's request that no other owner can decide any more, so such a request is listed to administrators.
+An administrator may deny any waiting request, and an owner's request that no other owner can decide any more is listed to administrators, who can deny it.
 
 #### Operation Journal
 
