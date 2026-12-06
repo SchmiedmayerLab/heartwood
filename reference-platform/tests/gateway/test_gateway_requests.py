@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 import httpx
 import pytest
+from heartwood_platform.control import requests as requests_module
 from heartwood_platform.control.hosted import _control_destination
 from pydantic import AnyHttpUrl
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -497,3 +498,34 @@ def test_the_planning_service_shares_the_endpoint_with_the_request_tools(
     assert (discovery.budgets, discovery.estimates) == (True, True)
     # Every tool of the endpoint passes the platform conformance check of its listing.
     assert check_mcp_service(platform.endpoint).status == "passed"
+
+
+def test_a_refused_submission_is_released_as_denied_without_a_marker(
+    platform: Gateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With the requester's budget of never-received identifiers used up, a refusal is still
+    # read back as denied: it needs no marker.
+    monkeypatch.setattr(requests_module, "_ABSENT_PER_REQUESTER", 0)
+    for change in (_ROLE, {**_ROLE, "researcher": _id(_ALICE)}):
+        queued = platform.call("submit_platform_change", {"change": change})
+        platform.approve(queued)
+        assert platform.status(queued) == "queued"
+    refused = platform.call(
+        "submit_platform_change",
+        {"change": {"kind": "member.remove", "project": "demo", "researcher": _id(_BOB)}},
+    )
+
+    platform.approve(refused)
+    for _ in range(3):
+        platform.advance()
+
+    assert platform.status(refused) == "denied"
+    (release,) = [
+        item
+        for item in external_result_records(platform.session.replay_events()).values()
+        if item.proposal.operation_id == refused.proposal.operation_id
+    ]
+    content = json.loads(release.proposal.content_json)
+    assert content["status"] == "denied"
+    assert content["limitations"] == ["the session already has 2 waiting requests"]
+    assert platform.markers() == 0

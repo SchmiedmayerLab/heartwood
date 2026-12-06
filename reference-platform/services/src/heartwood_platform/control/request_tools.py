@@ -41,6 +41,7 @@ from heartwood_platform.common.tokens import Researcher
 from heartwood_platform.control.operations import OperationRefusedError
 from heartwood_platform.control.requests import (
     Change,
+    IdentifierError,
     Observed,
     OperationId,
     ProposalBody,
@@ -126,6 +127,8 @@ def add_request_tools(
         project_id: str, tool: str, arguments: dict[str, Any]
     ) -> PlatformOperationProposal:
         """Describe the request that submit_platform_change would queue; nothing is sent."""
+        # Read-only for the registry: it records the proposal, at most a bounded number per
+        # requester, because the submission that the gateway sends carries only the change.
         researcher, _ = caller(project_id)
         if tool != SUBMIT_TOOL:
             raise ToolError("no proposal for this tool")
@@ -163,9 +166,11 @@ def add_request_tools(
         body = SubmissionBody(project_id=project_id, operation_id=operation_id, change=change)
         try:
             requests.submit(researcher, body)
+        except IdentifierError as error:
+            raise ToolError(error.reason) from None
         except OperationRefusedError as refused:
-            if refused.status == 409 and "identifier" in refused.reason:
-                raise ToolError(refused.reason) from None
+            # The refusal is recorded under the identifier, so the observation tool reports
+            # it the same way.
             return report(Observed(operation_id, "denied", refused.reason), context)
         return report(requests.observe(researcher, operation_id, project_id), context)
 

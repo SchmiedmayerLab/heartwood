@@ -14,11 +14,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from heartwood_platform.common.tokens import Researcher
+from heartwood_platform.control import requests as requests_module
 from heartwood_platform.control.planning import MCP_PATH
+from heartwood_platform.control.requests import IdentifierError, SubmissionBody
 from starlette.testclient import TestClient
 from test_control_app import _ALICE, _BOB, Platform, _id
 from test_operations import _OWNER, _platform
-from test_requests import _ROLE, _decide
+from test_requests import _REMOVE, _ROLE, _decide
 
 from heartwood.schemas import (
     PlatformOperationCapabilities,
@@ -165,6 +168,24 @@ def test_a_refused_submission_is_reported_as_denied_and_a_conflict_as_an_error(
     )
     assert denied.status == "denied"
     assert denied.limitations == ("the change has no valid proposal; propose it again",)
+    # Reading the operation again, as a gateway does for a result release, reports the same
+    # refusal and records no identifier as never received.
+    again = session.observed("get_platform_change", project_id="demo", operation_id="operation-1")
+    assert (again.status, again.limitations) == ("denied", denied.limitations)
+    assert _markers(session.platform) == 0
+    # The same submission is refused again as it was, without another journal entry; other
+    # content under the identifier is a conflict.
+    entries = len(session.platform.journal.entries())
+    repeated = session.observed(
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_ROLE
+    )
+    assert (repeated.status, repeated.limitations) == ("denied", denied.limitations)
+    assert len(session.platform.journal.entries()) == entries
+    other_change = {**_ROLE, "role": "researcher", "researcher": _id(_OWNER)}
+    conflicting = session.call(
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=other_change
+    )
+    assert conflicting["isError"] is True
     session.propose(_ROLE)
     session.observed(
         "submit_platform_change", project_id="demo", operation_id="operation-2", change=_ROLE
@@ -174,6 +195,61 @@ def test_a_refused_submission_is_reported_as_denied_and_a_conflict_as_an_error(
         "submit_platform_change", project_id="demo", operation_id="operation-2", change=other
     )
     assert conflict["isError"] is True
+    assert conflict["content"][0]["text"] == "operation identifier conflict"
+
+
+@pytest.mark.parametrize("problem", ["conflict", "not-received"])
+def test_identifier_errors_carry_their_problem(session: Session, problem: str) -> None:
+    requests = session.platform.requests
+    researcher = Researcher(_ALICE, "demo")
+    if problem == "not-received":
+        requests.observe(researcher, "operation-1", "demo")
+    else:
+        session.propose(_ROLE)
+        requests.submit(researcher, _submission("operation-1", _ROLE))
+    session.propose(_REMOVE)
+    with pytest.raises(IdentifierError) as raised:
+        requests.submit(researcher, _submission("operation-1", _REMOVE))
+    assert raised.value.problem == problem
+    # The tool reports either as a tool error.
+    result = session.call(
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_REMOVE
+    )
+    assert result["isError"] is True
+
+
+def test_the_marker_budget_at_its_limit_leaves_refusals_observable(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(requests_module, "_ABSENT_PER_REQUESTER", 1)
+    observed = session.observed("get_platform_change", project_id="demo", operation_id="lost-1")
+    assert observed.status == "failed"
+    # At the limit, a further unseen identifier is a tool error, and a gateway keeps that
+    # outcome unknown.
+    over = session.call("get_platform_change", project_id="demo", operation_id="lost-2")
+    assert over["isError"] is True
+    # A refused submission needs no marker: it is reported as denied, also when read again.
+    denied = session.observed(
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_ROLE
+    )
+    assert denied.status == "denied"
+    again = session.observed("get_platform_change", project_id="demo", operation_id="operation-1")
+    assert again.status == "denied"
+    assert _markers(session.platform) == 1
+
+
+def _submission(operation_id: str, change: dict[str, Any]) -> SubmissionBody:
+    return SubmissionBody.model_validate_json(
+        json.dumps({"project_id": "demo", "operation_id": operation_id, "change": change})
+    )
+
+
+def _markers(platform: Platform) -> int:
+    with platform.registry.change() as state:
+        row = state.connection.execute(
+            "SELECT count(*) FROM platform_request WHERE kind = 'absent'"
+        ).fetchone()
+    return int(row[0])
 
 
 @pytest.mark.parametrize(
