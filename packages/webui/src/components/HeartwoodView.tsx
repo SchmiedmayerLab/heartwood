@@ -15,6 +15,7 @@ import { Label } from "@schmiedmayerlab/grove-design-system/components/Label";
 import { Progress } from "@schmiedmayerlab/grove-design-system/components/Progress";
 import { RadioGroup } from "@schmiedmayerlab/grove-design-system/components/RadioGroup";
 import { Separator } from "@schmiedmayerlab/grove-design-system/components/Separator";
+import { SideLabel } from "@schmiedmayerlab/grove-design-system/components/SideLabel";
 import { StatusDot } from "@schmiedmayerlab/grove-design-system/components/StatusDot";
 import {
   Table,
@@ -420,16 +421,14 @@ const renderers: {
   CheckBox: function ViewCheckBox({ node, component }) {
     const { values, setValue } = useView();
     const path = node.inputPath ?? "";
-    const id = useElementId(node);
+    // The same Grove label as the options of a multiple selection, so both align.
     return (
-      <div className="view-checkbox">
+      <SideLabel label={text(component.label)}>
         <Checkbox
           checked={(values[path] ?? node.inputValue) === true}
-          id={id}
           onCheckedChange={(checked) => setValue(path, checked === true)}
         />
-        <Label htmlFor={id}>{text(component.label)}</Label>
-      </div>
+      </SideLabel>
     );
   },
   ChoicePicker: function ViewChoicePicker({ node, component }) {

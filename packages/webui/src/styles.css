@@ -1115,10 +1115,6 @@ summary:focus-visible {
   font-weight: 500;
 }
 
-.view-checkbox label {
-  font-weight: 400;
-}
-
 .view-column,
 .view-card-body,
 .view-field,
@@ -1249,7 +1245,6 @@ summary:focus-visible {
   color: var(--color-muted-foreground);
 }
 
-.view-checkbox,
 .view-control {
   display: flex;
   flex-wrap: wrap;
