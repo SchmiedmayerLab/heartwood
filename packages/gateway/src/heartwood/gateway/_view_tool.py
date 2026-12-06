@@ -19,11 +19,7 @@ from collections.abc import Mapping
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
-from heartwood.core_adapter.agent_views import (
-    MAX_CURRENT_VIEWS,
-    MAX_VIEWS_PER_TURN,
-    PRESENT_VIEW_TOOL,
-)
+from heartwood.core_adapter.agent_views import PRESENT_VIEW_TOOL
 from heartwood.schemas.views import view_catalog_document
 
 if TYPE_CHECKING:
@@ -97,18 +93,16 @@ def present_view_tool() -> ClientToolSpec:
         ),
     ]
     description = (
-        "Show the researcher a view of tables, metrics and references to Heartwood records.\n"
-        f"{catalog['instructions']}\n"
+        f"Show the researcher a view.\n{catalog['instructions']}\n"
         'Shape: {"version": "1.0", "createSurface": {"surfaceId", "catalogId", '
         '"components": [...], "dataModel": {...}}}\n'
-        'Components have "id" and "component"; text or numbers may be bindings '
-        '{"@path": "/x"}; a template is {"componentId", "path"}; a Control request is '
+        'Components have "id" and "component"; text and numbers may be bindings; a '
+        'template is {"componentId", "path"}; a Control request is '
         '{"kind": "platform-request", "operation", "arguments"?}.\n'
-        "The same surfaceId replaces a view. You may show "
-        f"{MAX_CURRENT_VIEWS} views and present {MAX_VIEWS_PER_TURN} per researcher message. "
-        '"Tool call dispatched to client." means it is shown; a refusal names the error '
-        "code and field and ends the turn.\n"
-        "Components and records (? optional):\n" + "\n".join(summaries)
+        # The refusal that applies a view limit names it.
+        "The same surfaceId replaces a view. "
+        '"Tool call dispatched to client." means it is shown; refusals end the turn.\n'
+        "Parts (? optional):\n" + "\n".join(summaries)
     )
     return ClientToolSpec(
         name=PRESENT_VIEW_TOOL,
