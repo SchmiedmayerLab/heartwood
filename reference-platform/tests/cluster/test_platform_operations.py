@@ -128,7 +128,7 @@ def _console_token(cluster: Cluster, pod: str) -> str:
     return token
 
 
-# Part 1 of the platform operations adds no member, so a rerun on a kept cluster puts the
+# The platform operations add no member, so a rerun on a kept cluster puts the
 # third researcher back into demo's membership directly in the control service's
 # database. The insertion bypasses the journal and is test setup only.
 _READD = """

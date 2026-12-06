@@ -593,7 +593,7 @@ def test_only_administrators_read_the_journal(platform_demo: Platform) -> None:
     assert entry["operation"]["kind"] == "role.set"
 
 
-def test_launch_that_passed_the_membership_check_survives_removal(
+def test_launch_that_passed_the_membership_check_is_revoked_by_the_removal(
     platform_demo: Platform,
 ) -> None:
     """A removal that commits after a launch saw the membership revokes that launch."""
