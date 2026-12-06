@@ -208,12 +208,12 @@ Removing a member revokes the member's session as a deletion does, which deletes
 A member asks for a change that another person decides with a platform request: a project, a member removal, a project role or an allocation.
 Owners decide member removals and project roles, and administrators decide the others and a sole owner's member requests.
 The requester never decides their own request, and a kind without another decider for the caller is neither offered nor accepted.
-A session's gateway sends requests with its project token, only for the session's project and only with the operation binding that Heartwood's gateway adds to each call, the project and the operation identifier; the console sends the same kinds, which have the same deciders.
+The console sends requests with console tokens, and the request endpoints also accept a session's project token, only for the session's project and only with the operation binding, the project and the operation identifier, that a Heartwood gateway adds to the calls of an operation profile's MCP tools; both channels have the same kinds and deciders.
 Each request starts with a proposal, `heartwood.platform-change.v1`, which names the exact change, its effects, the deciding role and the registry state it depends on.
 The service records its proposals and accepts a submission only while that state is unchanged, because the gateway sends a reviewed call without the proposal it reviewed.
-A waiting request whose state changed is shown as stale with the current state and can only be denied.
+A waiting request whose state changed is shown as stale with the current state and cannot be approved; an administrator may deny any waiting request.
 Requests are bounded in number per session and per requester and expire after a configured time.
-Their states map onto the operation observation's statuses, so a Heartwood gateway observes a waiting request as queued and its decision as completed, denied, cancelled or failed.
+Their states map onto the operation observation's statuses: a waiting request is queued, and its decision completed, denied, cancelled or failed.
 An approval applies the requested operation as the decider's own through the authorization function, in the transaction that marks the request applied.
 
 ### Worker Launch and Admission
@@ -286,7 +286,7 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Registry source | Replaced from the chart values at each start by default, or managed at runtime with a one-time seed from them | An operator keeps projects and members in values, and a platform that manages them at runtime changes them without a chart upgrade |
 | Platform authorization | One function decides each operation from the registry and the token kind; console tokens name the person and project tokens make no direct change | The console and the agent path share one decision, and no review in the console or in Heartwood grants platform authority |
 | Operation journal | Hash-chained entries in the control service's database, written in the transaction that decides an operation and verified at each start | A changed or removed entry before the newest is detected with the functions that the session audit log uses; the journal is not signed, so a party that can write the database can rewrite it or remove its newest entries |
-| Platform requests | Changes that another person decides, proposed against the registry state they depend on and recorded by the control service until submission | The agent path and the console share the kinds and deciders, and a registry change between the review and the submission refuses the submission without a change to the gateway |
+| Platform requests | Changes that another person decides, proposed against the registry state they depend on and recorded by the control service until submission | Project tokens and console tokens share the kinds and deciders, and a registry change between the proposal and the submission refuses the submission, which a call that carries only the change could not show |
 | Membership checks | The data and job services ask the control service on each call, the catalog tools through the launch context | A removed member is refused at once, without waiting for the expiry of tokens that Keycloak issued earlier |
 | Object store | versitygw in the cluster on kind and on GKE | One chart path and no cloud storage API or cloud identity in platform services |
 | Large datasets | Read-only Mountpoint volumes of granted, sealed versions; copy at launch for small data | Large data is not copied per session, the reader credential stays outside the worker pod, and a session reads one immutable version |

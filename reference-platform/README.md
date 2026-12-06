@@ -181,22 +181,26 @@ The values mode offers no request kind and refuses every request.
 A request starts with a proposal: `POST /v1/requests/proposals` takes `{"change": ...}` and answers `heartwood.platform-change.v1` with the exact change, its effects, the deciding role, the registry revision, the `basis` and its validity of 15 minutes.
 The `basis` is the registry state the change depends on: the deciding role, the named member's role, whether the project exists, or the current allocation.
 The service records each proposal, at most 20 for each requester, because a submission carries only the change.
-`POST /v1/requests` takes `{"operation_id": ..., "change": ...}` and queues the request while its proposal is valid and the `basis` is unchanged; otherwise it answers HTTP 409 with the `current` state, and the requester proposes again.
+`POST /v1/requests` takes `{"operation_id": ..., "change": ...}` and queues the request while its proposal is valid and the `basis` is unchanged, and each proposal is submitted once.
+Without a valid proposal it answers HTTP 409, and with a changed `basis` HTTP 409 with the `current` state; the requester then proposes again.
+A change that would leave the registry as it is, such as a `role.set` to the member's current role, is refused as a request with HTTP 409, while the direct `role.set` accepts it.
 Each registry change advances the registry revision; only a change to the `basis` makes a proposal or a request stale.
 The `operation_id` is the requester's own: the same identifier with the same change returns the existing request, with another change it answers HTTP 409, and after `GET /v1/requests/operations/{operation_id}` reported it as never received, a submission under it answers HTTP 409.
+The service records such an identifier only for a member or a requester with an earlier request, and at most 100 for each requester; further ones answer HTTP 429.
 At most `registry.requests.waitingPerRequester` requests of one requester and `registry.requests.waitingPerSession` requests of one session wait at once; another submission answers HTTP 429.
 A request that nobody decides within `registry.requests.lifetimeHours` expires.
 
-A session sends requests with its gateway's project token, for the session's project only.
-The body then carries the Heartwood operation binding, `project_id` with the session's project and `operation_id`, which a Heartwood gateway adds to each call; without it the service refuses the request with HTTP 403.
-A request from a session is recorded with the channel `agent`, the session and the operation identifier.
+The endpoints also accept the project token of a session, for the session's project only and only while the token's subject is a member of it.
+A Heartwood gateway reaches platform services through the MCP tools of an operation profile and adds the Heartwood operation binding, `project_id` and `operation_id`, to each call; these endpoints apply the same rule, so a body with a project token carries `project_id` with the session's project and `operation_id`, and without them the service refuses the request with HTTP 403.
+A request with a project token is recorded with the channel `agent`, the session and the operation identifier.
 Project tokens send requests only: administrator kinds, session operations and administrator role changes are not request kinds, and a project token decides no request.
 
 `GET /v1/requests/operations/{operation_id}` reports the requester's operation with a `status` of the operation observation: `queued` while the request waits, `completed` when it was approved and applied, `denied`, `cancelled` when the requester withdrew it, and `failed` when it expired or the identifier was never received.
-`POST /v1/requests/withdrawals` takes its own `operation_id` and the `target_operation_id` of the request, withdraws the request while it waits and reports `completed` with the request's state; a repeated withdrawal reports the same.
+`POST /v1/requests/withdrawals` takes its own `operation_id` and the `target_operation_id` of the request, withdraws the request while it waits and reports `completed` with the request's state; a repeated withdrawal reports the same, and one request has one withdrawal.
 `GET /v1/requests` lists the waiting requests that the console caller may decide, each marked `stale` with the `current` state when its `basis` changed.
 `POST /v1/requests/{request}/decision` takes `{"decision": "approve"}` or `{"decision": "deny"}`.
-An approval applies the requested operation as the decider's own, checked like a direct operation of the decider, in the transaction that marks the request applied; a stale request answers HTTP 409 with the current state and can only be denied.
+An approval applies the requested operation as the decider's own, checked like a direct operation of the decider, in the transaction that marks the request applied; a stale request answers HTTP 409 with the current state, and its decider can deny it.
+An administrator may deny any waiting request, and decides an owner's request that no other owner can decide any more, so such a request is listed to administrators.
 
 #### Operation Journal
 
