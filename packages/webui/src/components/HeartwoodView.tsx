@@ -653,7 +653,6 @@ const RenderedView = ({
     }
     return repeated;
   }, [parsed]);
-  const originId = useId();
   const context = useMemo<ViewContextValue>(
     () => ({
       view,
@@ -682,13 +681,15 @@ const RenderedView = ({
   return (
     <ViewContext value={context}>
       <article
-        aria-describedby={label === null ? undefined : originId}
-        aria-label={viewTitle(parsed)}
+        // Agent and service views keep their origin in the name, before the title.
+        aria-label={
+          label === null ? viewTitle(parsed) : `${label}. ${viewTitle(parsed)}`
+        }
         className="heartwood-view"
         data-origin={parsed.origin.kind}
       >
         {label === null ? null : (
-          <p className="heartwood-view-origin" id={originId}>
+          <p className="heartwood-view-origin">
             <ShieldAlert aria-hidden="true" />
             {displaySafeText(label)}
           </p>

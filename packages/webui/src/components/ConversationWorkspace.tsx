@@ -907,21 +907,28 @@ const pressReviewSettleMilliseconds = 600;
 
 /**
  * Whether Allow may be used in a review. A review that a control press opened appears where
- * the researcher just clicked, so Allow stays inert until the pointer has moved, or a key
- * was pressed, after the review appeared and the settle interval has passed. A second click
- * of the same press never approves it.
+ * the researcher just clicked, so Allow stays inert until the mouse has moved, a touch or
+ * pen pointer was placed again, or a key was pressed, after the review appeared, and the
+ * settle interval has passed. A second click of the same press never approves it.
  */
-const useAllowArmed = (groupId: string, openedByPress: boolean): boolean => {
+const useAllowArmed = (
+  groupId: string,
+  openedByPress: boolean,
+): { armed: boolean; isArmed: () => boolean } => {
   const [armed, setArmed] = useState<{ groupId: string; armed: boolean }>({
     groupId,
     armed: !openedByPress,
   });
+  // Read at the click itself: a tap arms Allow on its pointerdown and must then reach it.
+  const armedGroupRef = useRef<string | null>(null);
   useEffect(() => {
     if (!openedByPress) return undefined;
     let moved = false;
     let settled = false;
     const arm = () => {
-      if (moved && settled) setArmed({ groupId, armed: true });
+      if (!moved || !settled) return;
+      armedGroupRef.current = groupId;
+      setArmed({ groupId, armed: true });
     };
     const timer = window.setTimeout(() => {
       settled = true;
@@ -933,20 +940,33 @@ const useAllowArmed = (groupId: string, openedByPress: boolean): boolean => {
       moved = true;
       arm();
     };
+    // A tap places a touch or pen pointer anew without moving it, so after the interval
+    // it counts as a new placement; a mouse must move.
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.pointerType === "mouse" || !settled) return;
+      moved = true;
+      arm();
+    };
     const onKeyDown = () => {
       moved = true;
       arm();
     };
     window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerdown", onPointerDown, { capture: true });
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.clearTimeout(timer);
       window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerdown", onPointerDown, {
+        capture: true,
+      });
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [groupId, openedByPress]);
-  if (!openedByPress) return true;
-  return armed.groupId === groupId && armed.armed;
+  return {
+    armed: !openedByPress || (armed.groupId === groupId && armed.armed),
+    isArmed: () => !openedByPress || armedGroupRef.current === groupId,
+  };
 };
 
 const ApprovalRequest = ({
@@ -976,7 +996,7 @@ const ApprovalRequest = ({
   useEffect(() => {
     headingRef.current?.focus();
   }, [approval.groupId]);
-  const allowArmed = useAllowArmed(
+  const { armed: allowArmed, isArmed: allowIsArmed } = useAllowArmed(
     approval.groupId,
     approval.actions.some(
       (action) =>
@@ -1109,10 +1129,15 @@ const ApprovalRequest = ({
             </Button>
           : null
         : <Button
+            aria-disabled={allowArmed ? undefined : true}
             aria-label={`${allowLabel} (${countLabel})`}
-            disabled={busy || !canApprove || !allowArmed}
+            className={allowArmed ? undefined : "approval-allow-inert"}
+            disabled={busy || !canApprove}
             size="sm"
-            onClick={() => onDecision("approve", approval)}
+            onClick={() => {
+              // An inert Allow stays hit-testable, so a tap can arm it and then press it.
+              if (allowIsArmed()) onDecision("approve", approval);
+            }}
           >
             {allowLabel}
           </Button>

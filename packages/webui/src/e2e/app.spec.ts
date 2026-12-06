@@ -516,16 +516,14 @@ test("renders session views and opens the review of a press", async ({
 
   const views = page.getByRole("region", { name: "Views" });
   const request = views.getByRole("article", {
-    name: "Request more GPU hours",
+    name: "Agent view: composed by the agent, not verified by Heartwood. Request more GPU hours",
   });
-  await expect(request).toHaveAccessibleDescription(
-    "Agent view: composed by the agent, not verified by Heartwood",
-  );
+  await expect(request).toBeVisible();
   await expect(
-    views.getByRole("article", { name: "Allocation request status" }),
-  ).toHaveAccessibleDescription(
-    "Service view from control-service: not verified by Heartwood",
-  );
+    views.getByRole("article", {
+      name: "Service view from control-service: not verified by Heartwood. Allocation request status",
+    }),
+  ).toBeVisible();
   await expect(views.getByText("Requests awaiting a decision")).toBeVisible();
   await expect(views.locator("a, img")).toHaveCount(0);
   // One tab is shown at a time.
@@ -648,6 +646,50 @@ for (const [width, height] of [
     await expect(allow).toBeEnabled();
   });
 
+test.describe("on a touch screen", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test("allows a press review with a later tap", async ({ page }) => {
+    // A connected live stream, so no reconnection notice takes the phone's height.
+    const replayed = page.waitForResponse(
+      (response) =>
+        response.url().includes("/sessions/session-test/events") &&
+        response.request().method() === "GET",
+    );
+    await page.routeWebSocket(/\/sessions\/[^/]+\/events/u, async (socket) => {
+      socket.send(await (await replayed).text());
+    });
+    await page.goto("/?configured-model=1&views=1&press-edge=1");
+    await page.keyboard.press("Escape");
+    const press = page.getByRole("button", { name: "Probe press" });
+    await press.scrollIntoViewIfNeeded();
+    const box = await press.boundingBox();
+    if (box === null) throw new Error("The control has no position");
+    const approvals: string[] = [];
+    page.on("request", (sent) => {
+      if (!sent.url().endsWith("/commands")) return;
+      const kind = (sent.postDataJSON() as { kind?: string }).kind ?? "";
+      if (kind === "approve") approvals.push(kind);
+    });
+    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    const allow = page.getByRole("button", { name: /^Allow Once/u });
+    await expect(allow).toBeDisabled();
+    // A tap at once, as the second tap of a double tap, approves nothing.
+    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    // The review arms only after its settle interval, so this test waits for time itself.
+    // eslint-disable-next-line sonarjs/no-fixed-wait-in-tests
+    await page.waitForTimeout(700);
+    expect(approvals).toEqual([]);
+    const target = await allow.boundingBox();
+    if (target === null) throw new Error("The review has no Allow control");
+    await page.touchscreen.tap(
+      target.x + target.width / 2,
+      target.y + target.height / 2,
+    );
+    await expect.poll(() => approvals.length).toBe(1);
+  });
+});
+
 for (const [name, colorScheme, width, height] of [
   ["light mode", "light", 1440, 1000],
   ["dark mode", "dark", 1440, 1000],
@@ -678,7 +720,8 @@ const settle = async (page: Page): Promise<void> => {
         (animation) =>
           animation.effect?.getComputedTiming().endTime !== Infinity,
       );
-    await Promise.all(finite.map((animation) => animation.finished));
+    // A cancelled animation rejects its promise; it has stopped all the same.
+    await Promise.allSettled(finite.map((animation) => animation.finished));
     await new Promise((resolve) =>
       requestAnimationFrame(() => requestAnimationFrame(resolve)),
     );

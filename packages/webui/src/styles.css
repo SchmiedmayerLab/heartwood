@@ -1041,6 +1041,12 @@ summary:focus-visible {
   font-style: italic;
 }
 
+/* Allow in a review opened by a press, until the pointer is placed again. */
+.approval-actions .approval-allow-inert {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .session-views {
   display: grid;
   width: 100%;
@@ -1243,6 +1249,11 @@ summary:focus-visible {
 .view-reference {
   margin: 0;
   color: var(--color-muted-foreground);
+}
+
+/* A single checkbox after a field reads apart from that field's options. */
+.view-field + [data-slot="side-label"] {
+  margin-top: 6px;
 }
 
 .view-control {

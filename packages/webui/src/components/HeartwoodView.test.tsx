@@ -515,7 +515,7 @@ describe("HeartwoodView", () => {
     }
   });
 
-  it("names each view by its first text", () => {
+  it("names each view by its first text, after the origin of an agent view", () => {
     render(
       <>
         <HeartwoodView
@@ -534,9 +534,9 @@ describe("HeartwoodView", () => {
       screen.getByRole("article", { name: "Research planning" }),
     ).toBeVisible();
     expect(
-      screen.getByRole("article", { name: "Request more GPU hours" }),
-    ).toHaveAccessibleDescription(
-      "Agent view: composed by the agent, not verified by Heartwood",
-    );
+      screen.getByRole("article", {
+        name: "Agent view: composed by the agent, not verified by Heartwood. Request more GPU hours",
+      }),
+    ).toBeVisible();
   });
 });
