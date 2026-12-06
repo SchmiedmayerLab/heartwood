@@ -193,10 +193,12 @@ const ContextFact = ({
   const content = (
     <>
       {icon}
-      {labelShown ?
-        <span aria-hidden="true">{label} </span>
-      : null}
-      <span title={value}>{value}</span>
+      <span title={value}>
+        {labelShown ?
+          <span aria-hidden="true">{label} </span>
+        : null}
+        {value}
+      </span>
     </>
   );
   return (

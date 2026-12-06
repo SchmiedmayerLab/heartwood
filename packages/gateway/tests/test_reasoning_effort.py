@@ -788,6 +788,7 @@ def messages(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CapturingMessages]:
         yield endpoint
     finally:
         endpoint.server.shutdown()
+        endpoint.server.server_close()
 
 
 def _anthropic_request(
@@ -817,7 +818,7 @@ def _anthropic_request(
     [
         "claude-sonnet-4-5",  # manual thinking with a token budget
         "claude-haiku-4-5",  # manual thinking with a token budget
-        "claude-sonnet-4-6",  # output effort next to manual thinking
+        "claude-sonnet-4-6",  # adaptive thinking with a selected level, manual without one
         "claude-opus-4-7",  # adaptive thinking with an output effort
     ],
 )

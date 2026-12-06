@@ -2797,6 +2797,10 @@ describe("App", () => {
         "Sends low, from the model profile. Supported: low, high.",
       ),
     ).toBeInTheDocument();
+    expect(screen.getByLabelText("Active model profile")).toHaveAttribute(
+      "title",
+      "custom-loopback · openai/custom-model",
+    );
     const sessionTrigger = screen.getByRole("combobox", {
       name: "Reasoning effort for this session",
     });

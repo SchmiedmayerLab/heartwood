@@ -605,6 +605,13 @@ const SettingsContent = (props: UtilitySheetProps) => {
     settings === null ? null : (
       credentialIsolationStatus(settings.credential_isolation)
     );
+  const activeProfile = settings?.profiles.find(
+    (profile) => profile.profile_id === settings.active_profile,
+  );
+  const activeProfileLabel =
+    settings && activeProfile ?
+      modelProfileLabel(activeProfile, settings)
+    : null;
   const applyPreset = (presetId: string) => {
     const preset = settings?.presets.find(
       (item) => item.preset_id === presetId,
@@ -668,7 +675,10 @@ const SettingsContent = (props: UtilitySheetProps) => {
                   value={settings.active_profile ?? undefined}
                   onValueChange={onSelectProfile}
                 >
-                  <SelectTrigger aria-label="Active model profile">
+                  <SelectTrigger
+                    aria-label="Active model profile"
+                    title={activeProfileLabel ?? undefined}
+                  >
                     <SelectValue placeholder="Not configured" />
                   </SelectTrigger>
                   <SelectContent>
