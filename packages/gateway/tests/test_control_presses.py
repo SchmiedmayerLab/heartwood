@@ -40,7 +40,11 @@ from heartwood.core_adapter.external_actions import (
     external_action_records,
 )
 from heartwood.core_adapter.external_results import ExternalResultRecord, external_result_records
-from heartwood.core_adapter.worker_attempts import WorkerControlPlane, WorkerRuntimeBinding
+from heartwood.core_adapter.worker_attempts import (
+    WorkerControlPlane,
+    WorkerRevocationEvidence,
+    WorkerRuntimeBinding,
+)
 from heartwood.gateway import ProjectContext, SessionGateway
 from heartwood.gateway._action_presentation import outside_review_lines
 from heartwood.gateway._mcp_policy import McpDestination, McpOperationProfile
@@ -457,10 +461,23 @@ def test_replacing_the_view_refuses_dispatch_of_an_open_review(tmp_path: Path) -
 def test_a_press_review_closes_once_its_view_is_replaced_or_it_expires(tmp_path: Path) -> None:
     with request_platform(tmp_path) as platform:
         replaced, _ = platform.press(platform.present(), {_HOURS: "20"})
+        other, _ = platform.press(platform.present(_form("other")), {_HOURS: "4"})
         assert replaced is not None
+        assert other is not None
+        platform.decide(other)
         platform.present(_form(heading="Updated numbers"))
         platform.advance()
         assert platform.record(replaced).phase == "expired"
+        # The gateway closed the review on its own; the researcher's approval stays accepted.
+        projection = project_session(
+            platform.session.replay_events(), session_id=platform.session.store.session_id
+        )
+        assert projection.last_command_outcome is not None
+        assert projection.last_command_outcome.status == "accepted"
+        closed = projection.conversation[-1]
+        assert closed.content == "A control press review closed"
+        assert closed.detail is not None
+        assert "no longer current" in closed.detail
 
         current, _ = platform.press(
             current_views(platform.session.replay_events())[-1].event_id, {_HOURS: "3"}
@@ -472,7 +489,7 @@ def test_a_press_review_closes_once_its_view_is_replaced_or_it_expires(tmp_path:
         platform.session.clock = lambda: later
         platform.advance()
         assert platform.record(current).phase == "expired"
-        assert platform.requests.submissions == []
+        assert len(platform.requests.submissions) == 1
 
 
 def test_a_request_the_platform_does_not_describe_opens_no_review(tmp_path: Path) -> None:
@@ -581,6 +598,21 @@ def test_a_press_review_open_across_a_restart_closes_with_its_reason(tmp_path: P
             assert restarted.record(first).phase == "expired"
             assert restarted.record(second).phase == "expired"
             assert platform.requests.submissions == []
+            # With no open review left, a replacement worker may start, and a new press
+            # opens a new review.
+            restarted.session.revoke_worker(
+                lambda current: WorkerRevocationEvidence(
+                    attempt_id=current.intent.attempt_id,
+                    sandbox_id="synthetic-worker",
+                    observer_id="synthetic-control-plane",
+                    evidence_sha256="d" * 64,
+                    outcome="revoked",
+                )
+            )
+            _bind_worker(restarted.session)
+            again, refusal = restarted.press(view, {_HOURS: "20"})
+            assert refusal is None
+            assert again is not None
 
 
 def test_an_approval_stopped_before_sending_is_only_withdrawn_after_a_restart(
@@ -666,7 +698,7 @@ def test_a_terminal_press_opens_the_review(tmp_path: Path) -> None:
     with _interfaces(tmp_path) as (platform, front):
         platform.present()
         terminal = InteractiveSession(front, session_id=platform.session.store.session_id)
-        lines = format_projection_lines(terminal.replay())
+        lines = format_projection_lines(terminal.shown(terminal.replay()))
         assert "View 1" in lines
         assert any("Additional hours [hours]: (For example 20)" in line for line in lines)
         assert any("1) Review request" in line for line in lines)
@@ -702,7 +734,9 @@ def test_a_terminal_press_names_the_view_it_showed(tmp_path: Path) -> None:
         terminal = InteractiveSession(front, session_id=platform.session.store.session_id)
         refused = terminal.submit("/press 1 1 hours=4")
         assert refused.error
-        shown = format_projection_lines(terminal.replay())
+        shown_projection = terminal.shown(terminal.replay())
+        second = shown_projection.views[1].event_id
+        shown = format_projection_lines(shown_projection)
         assert shown.count("View 1") == 1
         # Another interface or the agent replaces the first view; the numbers shift.
         platform.present(_form("first", heading="Updated numbers"))
@@ -719,10 +753,8 @@ def test_a_terminal_press_names_the_view_it_showed(tmp_path: Path) -> None:
         result = terminal.submit("/press 2 1 hours=4")
         assert not result.error, result.message
         (record,) = external_action_records(platform.session.replay_events()).values()
-        assert (
-            record.proposal.source_event_id
-            == current_views(platform.session.replay_events())[-1].event_id
-        )
+        # View 2 is the view this terminal showed as number 2.
+        assert record.proposal.source_event_id == second
 
 
 def test_a_notebook_button_sends_the_same_press(tmp_path: Path) -> None:
