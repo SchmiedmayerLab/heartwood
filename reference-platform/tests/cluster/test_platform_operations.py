@@ -298,8 +298,14 @@ def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
 def test_a_member_rejoins_by_an_invitation_bound_to_their_verified_email(
     platform: Platform,
 ) -> None:
-    # The second researcher, whom no other test here uses, leaves demo first; an earlier
-    # run may have left them out already.
+    second = _console_token(platform.cluster, platform.pod, "researcher-two")
+    # Keycloak's console token carries the verified address that binds the invitation.
+    # Checked before the removal, so the likeliest failure leaves the membership, which
+    # other cluster tests rely on, as it was.
+    assert claims(second)["email"] == _email("researcher-two")
+    assert claims(second)["email_verified"] is True
+    # The second researcher, whom no other test in this module uses, leaves demo; an
+    # earlier run may have left them out already.
     status, removed = request(
         platform.cluster,
         platform.pod,
@@ -309,10 +315,6 @@ def test_a_member_rejoins_by_an_invitation_bound_to_their_verified_email(
         {"kind": "member.remove", "project": "demo", "researcher": researcher(SECOND)},
     )
     assert status in (200, 404), removed
-    second = _console_token(platform.cluster, platform.pod, "researcher-two")
-    # Keycloak's console token carries the verified address that binds the invitation.
-    assert claims(second)["email"] == _email("researcher-two")
-    assert claims(second)["email_verified"] is True
     code = _invite(platform.cluster, platform.pod, platform.console, "researcher-two")
 
     status, redeemed = _redeem(platform.cluster, platform.pod, second, code)

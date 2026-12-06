@@ -102,10 +102,11 @@ class RedemptionRefusedError(Exception):
 def email_digest(email: str, key: bytes) -> str:
     """Return the keyed digest of an email address, compared without regard to case.
 
-    The address is normalized to NFC and case-folded, so two spellings of one address
-    have one digest, and the key keeps a digest from confirming a guessed address.
+    The address is normalized to NFC and lower case, so two spellings of one address
+    have one digest; case folding is not used, because it merges distinct mailboxes such
+    as ``straße`` and ``strasse``. The key keeps a digest from confirming a guessed address.
     """
-    normalized = unicodedata.normalize("NFC", email.strip()).casefold()
+    normalized = unicodedata.normalize("NFC", email.strip()).lower()
     return hmac.new(key, normalized.encode(), hashlib.sha256).hexdigest()
 
 
@@ -257,7 +258,7 @@ class Invitations:
             elif row[3] is not None and (
                 caller.email is None
                 or not caller.email_verified
-                or self.email_digest(caller.email) != row[3]
+                or not hmac.compare_digest(self.email_digest(caller.email), row[3])
             ):
                 refusal = RedemptionRefusedError(
                     403, "the invitation is bound to another verified email address"

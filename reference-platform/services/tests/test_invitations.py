@@ -342,7 +342,8 @@ def test_email_digests_are_keyed_and_normalized() -> None:
     assert email_digest("Strasse@Example.invalid", key) == email_digest(
         "STRASSE@example.invalid", key
     )
-    assert email_digest("stra\u00dfe@example.invalid", key) == email_digest(
+    # Distinct mailboxes keep distinct digests.
+    assert email_digest("stra\u00dfe@example.invalid", key) != email_digest(
         "strasse@example.invalid", key
     )
     assert email_digest("re\u0301sume@example.invalid", key) == email_digest(
@@ -444,3 +445,18 @@ def test_a_requester_who_left_and_joined_again_makes_their_request_stale(
     assert stale.status_code == 409
     assert stale.json()["current"]["requester_since"] == _since(platform, _ALICE)
     assert stale.json()["current"]["requester_since"] != request["basis"]["requester_since"]
+
+
+def test_an_expired_invitation_request_keeps_no_address(platform: Platform) -> None:
+    console = platform.console(_ALICE)
+    change = {"kind": "member.invite", "project": "demo", "email": _EMAIL}
+    _request(platform, console, change, operation_id="operation-1")
+    assert _EMAIL.encode() in _stored(platform)
+    platform.now += timedelta(days=7)
+
+    observed = platform.client.get("/v1/requests/operations/operation-1", headers=console)
+
+    assert observed.json()["status"] == "failed"
+    assert observed.json()["request"]["change"]["email_bound"] is True
+    assert _EMAIL.encode() not in _stored(platform)
+    assert platform.journal.entries()[-1]["outcome"] == "expired"
