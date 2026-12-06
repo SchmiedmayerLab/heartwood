@@ -255,7 +255,7 @@ A record that the browser refuses, or that fails to render, shows only its diges
 Text renders as React text nodes, so links, URLs, email addresses, Markdown images and markup appear as the characters they are.
 Input values stay in the view's component and reach nothing until a press; a view that a later view replaces is rendered anew, without the earlier values.
 A `platform-request` control of an agent or service view sends `control.press` with the values of the inputs it binds, and the review that the gateway opens takes keyboard focus on its heading; controls of system views are shown with their effect and disabled.
-The review of a press can appear where the researcher clicked, so its Allow control stays inert until the pointer has moved or a key was pressed after the review appeared, and for at least 600 milliseconds; a second click of the same press approves nothing.
+The review of a press can appear where the researcher clicked, so its Allow control stays inert for at least 600 milliseconds after the review appeared, and then until the mouse moves, a key is pressed, or a touch or pen pointer is placed again; a second click or tap of the same press approves nothing, and a later tap on Allow both arms and presses it.
 A control that a view lists more than once at the same template item is shown disabled with a note, because the gateway refuses its press.
 Each view is named by its first text, or by its surface identifier, and an agent or service view is described by its origin header.
 The browser does not use A2UI's own web renderer: the profile allows one `createSurface` message and no actions, functions or data model updates, so the parts that renderer adds are not needed.
