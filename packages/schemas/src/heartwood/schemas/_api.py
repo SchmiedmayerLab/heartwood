@@ -276,7 +276,7 @@ class ModelProfileRequest(ApiRequest):
 
 
 class ReasoningEffortRequest(ApiRequest):
-    """Select the active profile's reasoning effort; null restores the model default."""
+    """Select a profile or session reasoning effort; null removes the selection."""
 
     reasoning_effort: str | None = Field(min_length=1)
 
@@ -926,9 +926,13 @@ class ModelSourceOptionResponse(_ApiResponse):
 
 
 class ReasoningEffortResponse(_ApiResponse):
-    """Reasoning effort that the active profile sends from the next agent turn."""
+    """Reasoning effort sent from the next agent turn of a session or of the profile."""
 
+    # The level Heartwood sends: the session's override, otherwise the profile's level.
     selected: ReasoningEffort | None
+    source: Literal["session", "profile"] | None
+    profile_level: ReasoningEffort | None
+    session_level: ReasoningEffort | None
     supported: list[ReasoningEffort]
     # Derived, never recorded: the level OpenHands sends when Heartwood sends none.
     openhands_default: ReasoningEffort | None
@@ -1263,6 +1267,7 @@ type ApiResponse = (
     | ModelValidationResponse
     | PlatformCapabilitiesResponse
     | ProjectReadinessResponse
+    | ReasoningEffortResponse
     | SessionListResponse
     | SessionSummaryResponse
     | SignInDisplayResponse

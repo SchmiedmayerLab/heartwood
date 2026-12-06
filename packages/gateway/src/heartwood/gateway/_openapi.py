@@ -481,6 +481,21 @@ _REST_OPERATIONS = (
     ),
     _Operation(
         "GET",
+        "/sessions/{session_id}/reasoning-effort",
+        "Read a session's reasoning effort and its source",
+        api.ReasoningEffortResponse,
+        errors=(404, 422),
+    ),
+    _Operation(
+        "PUT",
+        "/sessions/{session_id}/reasoning-effort",
+        "Select or clear a session's reasoning-effort override",
+        api.ReasoningEffortResponse,
+        api.ReasoningEffortRequest,
+        errors=(404, 422),
+    ),
+    _Operation(
+        "GET",
         "/sessions/{session_id}/audit-export",
         "Read a generated audit export",
         api.AuditExportResponse,

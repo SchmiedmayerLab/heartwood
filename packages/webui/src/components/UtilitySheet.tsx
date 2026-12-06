@@ -163,6 +163,8 @@ interface UtilitySheetProps {
   onSelectActionMode: (mode: ActionReviewMode) => Promise<void>;
   onSelectProfile: (profileId: string) => void;
   onSelectReasoningEffort: (level: string | null) => void;
+  onSelectSessionReasoningEffort: (level: string | null) => void;
+  sessionEffort: ReasoningEffortState | null;
   onSetSkillApproved: (approved: boolean) => void;
   onSetSkillSource: (source: string) => void;
   onStartSubscriptionLogin: (
@@ -504,31 +506,37 @@ const defaultEffortLabel = (effort: ReasoningEffortState): string =>
   : `Default, OpenHands sends ${effort.openhands_default}`;
 
 const ReasoningEffortControl = ({
+  id,
+  label,
+  emptyLabel,
+  value,
   effort,
   lockedReason,
   onSelect,
 }: {
+  id: string;
+  label: string;
+  emptyLabel: string;
+  value: string | null;
   effort: ReasoningEffortState;
   lockedReason: string | null;
   onSelect: (level: string | null) => void;
 }) => (
   <div className="reasoning-effort">
-    <span id="reasoning-effort-label">Reasoning effort</span>
+    <span id={id}>{label}</span>
     <Select
       disabled={effort.supported.length === 0 || lockedReason !== null}
-      value={effort.selected ?? defaultEffort}
-      onValueChange={(value) =>
-        onSelect(value === defaultEffort ? null : value)
+      value={value ?? defaultEffort}
+      onValueChange={(selected) =>
+        onSelect(selected === defaultEffort ? null : selected)
       }
     >
-      <SelectTrigger aria-labelledby="reasoning-effort-label">
+      <SelectTrigger aria-labelledby={id}>
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
         <SelectGroup>
-          <SelectItem value={defaultEffort}>
-            {defaultEffortLabel(effort)}
-          </SelectItem>
+          <SelectItem value={defaultEffort}>{emptyLabel}</SelectItem>
           {effort.supported.map((level) => (
             <SelectItem key={level} value={level}>
               {level}
@@ -680,10 +688,29 @@ const SettingsContent = (props: UtilitySheetProps) => {
                   </Button>
                 </Tooltip>
               </div>
+              {props.sessionEffort ?
+                <ReasoningEffortControl
+                  effort={props.sessionEffort}
+                  emptyLabel={
+                    props.sessionEffort.profile_level === null ?
+                      "Use the model profile"
+                    : `Use the model profile, ${props.sessionEffort.profile_level}`
+                  }
+                  id="session-reasoning-effort-label"
+                  label="Reasoning effort for this session"
+                  lockedReason={props.actionModeLockedReason}
+                  value={props.sessionEffort.session_level}
+                  onSelect={props.onSelectSessionReasoningEffort}
+                />
+              : null}
               {settings.reasoning_effort ?
                 <ReasoningEffortControl
                   effort={settings.reasoning_effort}
+                  emptyLabel={defaultEffortLabel(settings.reasoning_effort)}
+                  id="reasoning-effort-label"
+                  label="Reasoning effort for the model profile"
                   lockedReason={props.actionModeLockedReason}
+                  value={settings.reasoning_effort.selected}
                   onSelect={onSelectReasoningEffort}
                 />
               : null}

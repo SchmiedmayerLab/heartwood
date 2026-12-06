@@ -17,6 +17,7 @@ from heartwood.gateway import (
     DEFAULT_SESSION_ID,
     RETAINED_APPROVAL_NOTICE,
     ModelProfile,
+    ModelSettingsError,
     ProjectContext,
     ProjectionActionRecord,
     ProjectionActivity,
@@ -30,6 +31,7 @@ from heartwood.gateway import (
     ProjectionSuggestion,
     ProjectionTask,
     ProjectionUsage,
+    SessionCatalogError,
     SessionGateway,
     SessionProjection,
     approval_retry_unavailable_reason,
@@ -81,6 +83,8 @@ class NotebookViewModel:
     """Notebook presentation of one authoritative gateway projection."""
 
     projection: SessionProjection
+    # The gateway's reasoning-effort projection for this session, when it is known.
+    reasoning_effort: ReasoningEffortResponse | None = None
 
     @property
     def workflow(self) -> WorkflowRun | None:
@@ -344,12 +348,17 @@ class NotebookSession:
         """Select the model profile used by subsequent turns."""
         return self.gateway.select_model_profile(profile_id)
 
-    def reasoning_effort(self) -> ReasoningEffortResponse | None:
-        """Return the reasoning effort the active profile sends from the next agent turn."""
-        return self.gateway.model_settings()["reasoning_effort"]
+    def reasoning_effort(self) -> ReasoningEffortResponse:
+        """Return the level this session sends from its next agent turn, and its source."""
+        return self.gateway.session_reasoning_effort(self.session_id)
 
-    def select_reasoning_effort(self, level: str | None) -> ModelSettingsResponse:
-        """Select a level the route supports, or None for the model default."""
+    def select_reasoning_effort(self, level: str | None) -> ReasoningEffortResponse:
+        """Override the profile's level for this session, or None to use the profile again."""
+        self.gateway.session_catalog.ensure(self.session_id)
+        return self.gateway.select_session_reasoning_effort(self.session_id, level)
+
+    def select_profile_reasoning_effort(self, level: str | None) -> ModelSettingsResponse:
+        """Select the active profile's level for every session, or None to remove it."""
         return self.gateway.select_reasoning_effort(level)
 
     def validate_model_profile(
@@ -621,9 +630,14 @@ class NotebookSession:
         return self._view_model()
 
     def _view_model(self) -> NotebookViewModel:
-        return build_view_model(
-            self.gateway.persisted_session_projection(session_id=self.session_id)
-        )
+        projection = self.gateway.persisted_session_projection(session_id=self.session_id)
+        try:
+            effort: ReasoningEffortResponse | None = self.gateway.session_reasoning_effort(
+                self.session_id
+            )
+        except (ModelSettingsError, SessionCatalogError):
+            effort = None
+        return build_view_model(projection, reasoning_effort=effort)
 
     def _command(
         self,
@@ -645,9 +659,13 @@ _RETAINED_APPROVAL_CHOICES = (
 )
 
 
-def build_view_model(projection: SessionProjection) -> NotebookViewModel:
-    """Wrap the gateway-owned projection without reducing session events."""
-    return NotebookViewModel(projection=projection)
+def build_view_model(
+    projection: SessionProjection,
+    *,
+    reasoning_effort: ReasoningEffortResponse | None = None,
+) -> NotebookViewModel:
+    """Wrap the gateway-owned projections without reducing session events."""
+    return NotebookViewModel(projection=projection, reasoning_effort=reasoning_effort)
 
 
 def _utc_now() -> str:

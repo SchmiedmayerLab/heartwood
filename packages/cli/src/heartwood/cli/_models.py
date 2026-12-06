@@ -312,7 +312,7 @@ def _handle_models(
                     None if args.level == "default" else args.level
                 )
             )
-            print(format_reasoning_effort(settings))
+            print(format_reasoning_effort(settings["reasoning_effort"]))
             return 0
         if command == "validate":
             print(_format_model_validation(gateway.validate_model_profile(args.profile_id)))
@@ -387,7 +387,7 @@ def _format_model_settings(settings: ModelSettingsResponse) -> str:
     else:
         lines.append("No model profiles configured.")
     if settings["reasoning_effort"] is not None:
-        lines.extend(("", format_reasoning_effort(settings)))
+        lines.extend(("", format_reasoning_effort(settings["reasoning_effort"])))
     return "\n".join(lines)
 
 

@@ -74,6 +74,7 @@ import type {
   WorkspaceDiff,
   WorkspaceFile,
   WorkspaceTree,
+  ReasoningEffortState,
 } from "./types";
 
 const settings = (): ModelSettings => ({
@@ -295,6 +296,8 @@ class FakeClient implements HeartwoodClient {
   activeManagedModel = false;
   savedProfile: ModelProfileDraft | null = null;
   reasoningEffortSelections: Array<string | null> = [];
+  sessionEffort: ReasoningEffortState | null = null;
+  sessionEffortSelections: Array<[string, string | null]> = [];
   catalogRequest: ModelCatalogRequest | null = null;
   catalogError: Error | null = null;
   validationError: Error | null = null;
@@ -1235,6 +1238,21 @@ class FakeClient implements HeartwoodClient {
   selectReasoningEffort(level: string | null): Promise<ModelSettings> {
     this.reasoningEffortSelections.push(level);
     return Promise.resolve(this.currentSettings);
+  }
+
+  getSessionReasoningEffort(): Promise<ReasoningEffortState> {
+    const effort = this.sessionEffort ?? this.currentSettings.reasoning_effort;
+    return effort === null ?
+        Promise.reject(new Error("No active model profile"))
+      : Promise.resolve(effort);
+  }
+
+  selectSessionReasoningEffort(
+    sessionId: string,
+    level: string | null,
+  ): Promise<ReasoningEffortState> {
+    this.sessionEffortSelections.push([sessionId, level]);
+    return this.getSessionReasoningEffort();
   }
 
   removeModelProfile(profileId: string): Promise<ModelSettings> {
@@ -2745,22 +2763,51 @@ describe("App", () => {
       ],
       reasoning_effort: {
         selected: "low",
+        source: "profile",
+        profile_level: "low",
+        session_level: null,
         supported: ["low", "high"],
         openhands_default: "high",
         openhands_default_known: true,
-        summary: "Sends low. Supported: low, high.",
+        summary: "Sends low, from the model profile. Supported: low, high.",
       },
+    };
+    client.sessionEffort = {
+      selected: "high",
+      source: "session",
+      profile_level: "low",
+      session_level: "high",
+      supported: ["low", "high"],
+      openhands_default: "high",
+      openhands_default_known: true,
+      summary: "Sends high, set for this session. Supported: low, high.",
     };
     render(<App client={client} initialSessionId="session-test" />);
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
 
     const trigger = await screen.findByRole("combobox", {
-      name: "Reasoning effort",
+      name: "Reasoning effort for the model profile",
     });
     expect(trigger).toHaveTextContent("low");
     expect(trigger).toBeEnabled();
     expect(
-      screen.getByText("Sends low. Supported: low, high."),
+      screen.getByText(
+        "Sends low, from the model profile. Supported: low, high.",
+      ),
+    ).toBeInTheDocument();
+    const sessionTrigger = screen.getByRole("combobox", {
+      name: "Reasoning effort for this session",
+    });
+    expect(sessionTrigger).toHaveTextContent("high");
+    expect(
+      screen.getByText(
+        "Sends high, set for this session. Supported: low, high.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByLabelText("Session context")).getByText(
+        "Reasoning effort high (this session)",
+      ),
     ).toBeInTheDocument();
     fireEvent.click(trigger);
     fireEvent.click(
@@ -2770,6 +2817,15 @@ describe("App", () => {
     );
     await waitFor(() =>
       expect(client.reasoningEffortSelections).toEqual([null]),
+    );
+    fireEvent.click(sessionTrigger);
+    fireEvent.click(
+      await screen.findByRole("option", {
+        name: "Use the model profile, low",
+      }),
+    );
+    await waitFor(() =>
+      expect(client.sessionEffortSelections).toEqual([["session-test", null]]),
     );
   });
 
@@ -2781,6 +2837,9 @@ describe("App", () => {
       profiles: [customProfile()],
       reasoning_effort: {
         selected: null,
+        source: null,
+        profile_level: null,
+        session_level: null,
         supported: [],
         openhands_default: null,
         openhands_default_known: true,
@@ -2792,13 +2851,20 @@ describe("App", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
 
     expect(
-      await screen.findByRole("combobox", { name: "Reasoning effort" }),
+      await screen.findByRole("combobox", {
+        name: "Reasoning effort for the model profile",
+      }),
     ).toBeDisabled();
     expect(
-      screen.getByText(
+      await screen.findByRole("combobox", {
+        name: "Reasoning effort for this session",
+      }),
+    ).toBeDisabled();
+    expect(
+      screen.getAllByText(
         "This model route does not support reasoning-effort selection.",
       ),
-    ).toBeInTheDocument();
+    ).toHaveLength(2);
   });
 
   it("signs in with ChatGPT through the OpenHands device flow", async () => {

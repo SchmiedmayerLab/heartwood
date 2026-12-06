@@ -89,6 +89,8 @@ _GATEWAY_METHODS = {
     ("GET", "/sessions/{session_id}/workspace/changes"): "workspace_changes",
     ("GET", "/sessions/{session_id}/workspace/diff"): "workspace_diff",
     ("GET", "/sessions/{session_id}/audit-export"): "audit_export",
+    ("GET", "/sessions/{session_id}/reasoning-effort"): "session_reasoning_effort",
+    ("PUT", "/sessions/{session_id}/reasoning-effort"): "select_session_reasoning_effort",
     ("POST", "/sessions/{session_id}/commands"): "handle",
     ("GET", "/sessions/{session_id}/projection"): "session_projection",
     ("GET", "/sessions/{session_id}/events"): "session_snapshot",
@@ -231,7 +233,7 @@ def test_inventory_covers_runtime_static_routes_and_behavioral_cases() -> None:
                     for item in candidate.elts
                 ):
                     assert "/" + "/".join(ast.literal_eval(candidate)) in documented
-    resources = {"audit-export", "commands", "projection", "events"}
+    resources = {"audit-export", "commands", "projection", "events", "reasoning-effort"}
     actual = {
         node.comparators[0].value
         for node in ast.walk(source)
@@ -267,7 +269,7 @@ def test_openapi_resolves_references_and_declares_path_parameters() -> None:
                 if parameter["in"] == "path" and parameter["required"]
             }
             assert declared == set(re.findall(r"{([^}]+)}", path))
-    assert len(operation_ids) == len(set(operation_ids)) == 67
+    assert len(operation_ids) == len(set(operation_ids)) == 69
     for schema in document["components"]["schemas"].values():
         Draft202012Validator.check_schema(schema)
     for reference in _references(document):

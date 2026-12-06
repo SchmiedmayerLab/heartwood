@@ -430,6 +430,10 @@ class RestGateway:
         except ValueError as error:
             return _error(422, error)
         resource = parts[2]
+        if resource == "reasoning-effort" and request.method in {"GET", "PUT"}:
+            return self._handle_session_reasoning_effort(
+                session_id=session_id, method=request.method, body=request.body
+            )
         if request.method == "GET" and resource == "audit-export":
             try:
                 export = self.gateway.audit_export(session_id)
@@ -703,6 +707,25 @@ class RestGateway:
         except ModelSettingsError as error:
             return _error(422, error)
         return RestResponse(status_code=200, body=_json_object(model_settings))
+
+    def _handle_session_reasoning_effort(
+        self, *, session_id: str, method: str, body: str
+    ) -> RestResponse:
+        try:
+            if method == "GET":
+                effort = self.gateway.session_reasoning_effort(session_id)
+            else:
+                payload = _request_body(ReasoningEffortRequest, body)
+                if isinstance(payload, RestResponse):
+                    return payload
+                effort = self.gateway.select_session_reasoning_effort(
+                    session_id, payload.reasoning_effort
+                )
+        except SessionNotFoundError as error:
+            return _error(404, error)
+        except (ModelSettingsError, SessionCatalogError) as error:
+            return _error(422, error)
+        return RestResponse(status_code=200, body=_json_object(effort))
 
     def _handle_mcp_server_add(self, *, body: str) -> RestResponse:
         payload = _request_body(McpServerAddRequest, body)

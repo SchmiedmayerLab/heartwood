@@ -26,6 +26,7 @@ import { displaySafeText } from "./SafeMarkdown";
 interface WorkspaceHeaderProps {
   actionModeLabel: string;
   modelDetail: string | null;
+  reasoningEffortLabel: string | null;
   modelLabel: string;
   modelStatus: "checking" | "denied" | "ready" | "setup";
   platformLabel: string;
@@ -44,6 +45,7 @@ interface WorkspaceHeaderProps {
 export const WorkspaceHeader = ({
   actionModeLabel,
   modelDetail,
+  reasoningEffortLabel,
   modelLabel,
   modelStatus,
   platformLabel,
@@ -154,6 +156,9 @@ export const WorkspaceHeader = ({
           value={modelLabel}
           detail={modelDetail ?? undefined}
         />
+        {reasoningEffortLabel ?
+          <ContextFact label="Reasoning effort" value={reasoningEffortLabel} />
+        : null}
         <ContextFact
           label="Action review"
           value={actionModeLabel}

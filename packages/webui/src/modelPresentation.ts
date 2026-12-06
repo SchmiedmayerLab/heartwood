@@ -6,7 +6,19 @@
  * SPDX-License-Identifier: MIT
  */
 
-import type { ModelProfile, ModelSettings } from "./types";
+import type {
+  ModelProfile,
+  ModelSettings,
+  ReasoningEffortState,
+} from "./types";
+
+const effortSources = { session: "this session", profile: "model profile" };
+
+/** Name the reasoning effort the selected session sends and where it comes from. */
+export const reasoningEffortLabel = (effort: ReasoningEffortState): string =>
+  effort.selected === null || effort.source === null ?
+    "Reasoning effort not selected"
+  : `Reasoning effort ${effort.selected} (${effortSources[effort.source]})`;
 
 export const modelProfileLabel = (
   profile: ModelProfile,

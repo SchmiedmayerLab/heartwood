@@ -54,7 +54,7 @@ from heartwood.gateway._openhands_models import openhands_default_reasoning_effo
 from heartwood.gateway._openhands_sdk import _llm_options
 from heartwood.gateway._subscriptions import OPENAI_SUBSCRIPTION_ENDPOINT
 from heartwood.gateway.platform_fakes import INFERENCE_API_KEY, FakeInference, serve
-from heartwood.notebook import NotebookSession
+from heartwood.notebook import NotebookSession, build_widget_spec
 from heartwood.session import CommandKind, EventKind, SessionCommand, SessionEvent, new_command_id
 
 _KEY = "HEARTWOOD_SYNTHETIC_PLATFORM_KEY"
@@ -269,6 +269,9 @@ def test_a_selected_level_is_sent_from_the_next_turn_and_recorded_per_turn(
     gateway.connect_model(_CONNECTION, _DECLARED)
     assert gateway.model_settings()["reasoning_effort"] == {
         "selected": None,
+        "source": None,
+        "profile_level": None,
+        "session_level": None,
         "supported": list(_LEVELS),
         "openhands_default": None,
         "openhands_default_known": True,
@@ -335,6 +338,9 @@ def test_a_route_without_declared_levels_refuses_every_level(gateway: SessionGat
 
     assert projection == {
         "selected": None,
+        "source": None,
+        "profile_level": None,
+        "session_level": None,
         "supported": [],
         "openhands_default": None,
         "openhands_default_known": True,
@@ -384,10 +390,13 @@ def test_a_level_changed_in_one_interface_is_shown_in_the_others(
     configure_models(parser)
     assert _handle_models(parser, gateway, parser.parse_args(["effort"])) == 0
 
-    summary = "Sends high. Supported: low, medium, high."
+    summary = "Sends high, from the model profile. Supported: low, medium, high."
     assert response.status_code == 200
     assert response.body["reasoning_effort"] == {
         "selected": "high",
+        "source": "profile",
+        "profile_level": "high",
+        "session_level": None,
         "supported": list(_LEVELS),
         "openhands_default": None,
         "openhands_default_known": True,
@@ -395,8 +404,8 @@ def test_a_level_changed_in_one_interface_is_shown_in_the_others(
     }
     assert notebook == response.body["reasoning_effort"]
     assert terminal.message is not None
-    assert terminal.message.startswith(f"Reasoning effort: high\n{summary}")
-    assert capsys.readouterr().out == f"Reasoning effort: high\n{summary}\n"
+    assert terminal.message.startswith(f"Reasoning effort: high (model profile)\n{summary}")
+    assert capsys.readouterr().out == f"Reasoning effort: high (model profile)\n{summary}\n"
 
 
 def test_a_level_set_outside_the_gateway_command_is_refused_at_the_turn(
@@ -576,3 +585,112 @@ def test_the_openhands_default_is_derived_offline_and_never_recorded(
     assert select_chat_options(llm, {}, has_tools=True)["reasoning_effort"] == "high"
     assert (proxied["openhands_default"], proxied["openhands_default_known"]) == (None, False)
     assert "not known in advance" in proxied["summary"]
+
+
+def _session_route(session_id: str, level: str | None) -> RestRequest:
+    return RestRequest(
+        method="PUT",
+        path=f"/sessions/{session_id}/reasoning-effort",
+        body=json.dumps({"reasoning_effort": level}),
+    )
+
+
+def test_a_session_override_replaces_the_profile_level_for_that_session_only(
+    gateway: SessionGateway, inference: tuple[FakeInference, str]
+) -> None:
+    fake, _base_url = inference
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    gateway.select_reasoning_effort("medium")
+    override = gateway.create_session("Override")["session_id"]
+    fallback = gateway.create_session("Fallback")["session_id"]
+
+    response = RestGateway(gateway).handle(_session_route(override, "low"))
+    _turn(gateway, override, "Answer without tools.")
+    _turn(gateway, fallback, "Answer without tools.")
+    # A gateway started later reads the stored override.
+    restarted = SessionGateway(deployment=gateway._deployment, env={_KEY: INFERENCE_API_KEY})
+    try:
+        stored = restarted.session_reasoning_effort(override)
+    finally:
+        restarted.stop()
+    cleared = InteractiveSession(gateway=gateway, session_id=override).submit("/effort profile")
+    _turn(gateway, override, "Answer again without tools.")
+
+    assert response.status_code == 200
+    assert response.body == {
+        "selected": "low",
+        "source": "session",
+        "profile_level": "medium",
+        "session_level": "low",
+        "supported": list(_LEVELS),
+        "openhands_default": None,
+        "openhands_default_known": True,
+        "summary": "Sends low, set for this session. Supported: low, medium, high.",
+    }
+    assert (stored["selected"], stored["source"]) == ("low", "session")
+    assert gateway.session_reasoning_effort(fallback)["source"] == "profile"
+    assert cleared.message is not None
+    assert cleared.message.startswith("Reasoning effort: medium (model profile)")
+    assert [body.get("reasoning_effort") for body in fake.chat_requests] == [
+        "low",
+        "medium",
+        "medium",
+    ]
+    assert _recorded_levels(gateway, override)[0] == ["low", "medium"]
+
+
+def test_an_unsupported_session_override_is_refused_with_the_same_diagnostic(
+    gateway: SessionGateway,
+) -> None:
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    session_id = gateway.create_session("Override")["session_id"]
+
+    response = RestGateway(gateway).handle(_session_route(session_id, "xhigh"))
+    terminal = InteractiveSession(gateway=gateway, session_id=session_id).submit("/effort xhigh")
+    with pytest.raises(ModelSettingsError) as notebook:
+        NotebookSession(gateway=gateway, session_id=session_id).select_reasoning_effort("xhigh")
+    unknown = RestGateway(gateway).handle(_session_route("session-unknown", "low"))
+
+    assert (response.status_code, response.body["error"]) == (422, _UNSUPPORTED)
+    assert (terminal.error, terminal.message) == (True, _UNSUPPORTED)
+    assert str(notebook.value) == _UNSUPPORTED
+    assert unknown.status_code == 404
+    assert gateway.session_reasoning_effort(session_id)["session_level"] is None
+
+
+def test_a_session_override_cannot_change_while_that_session_is_active(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    busy = gateway.create_session("Busy")["session_id"]
+    idle = gateway.create_session("Idle")["session_id"]
+    monkeypatch.setattr(gateway, "_active_service_session_ids", lambda: (busy,))
+
+    with pytest.raises(ModelSettingsError, match="finish or resolve this session's active work"):
+        gateway.select_session_reasoning_effort(busy, "low")
+    selected = gateway.select_session_reasoning_effort(idle, "low")
+
+    assert selected["source"] == "session"
+
+
+def test_every_interface_shows_the_session_level_and_its_source(
+    gateway: SessionGateway,
+) -> None:
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    gateway.select_reasoning_effort("high")
+    session_id = gateway.create_session("Shown")["session_id"]
+    gateway.select_session_reasoning_effort(session_id, "low")
+
+    rest = RestGateway(gateway).handle(
+        RestRequest(method="GET", path=f"/sessions/{session_id}/reasoning-effort")
+    )
+    notebook = NotebookSession(gateway=gateway, session_id=session_id)
+    widgets = build_widget_spec(notebook.replay())
+    status = InteractiveSession(gateway=gateway, session_id=session_id).submit("/status")
+
+    summary = "Sends low, set for this session. Supported: low, medium, high."
+    assert rest.body["summary"] == summary
+    assert notebook.reasoning_effort() == rest.body
+    assert f"Reasoning effort: {summary}" in json.dumps([spec.items for spec in widgets])
+    assert status.message is not None
+    assert "Reasoning effort: low (this session)" in status.message

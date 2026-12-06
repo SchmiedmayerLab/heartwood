@@ -55,6 +55,7 @@ import type {
   ModelTransferInspectRequest,
   ModelTransferPlan,
   ModelValidation,
+  ReasoningEffortState,
   PlanningEstimateRequest,
   PlanningProjection,
   ProjectReadiness,
@@ -147,6 +148,11 @@ export interface HeartwoodClient {
   saveModelProfile(profile: ModelProfileDraft): Promise<ModelSettings>;
   selectModelProfile(profileId: string): Promise<ModelSettings>;
   selectReasoningEffort(level: string | null): Promise<ModelSettings>;
+  getSessionReasoningEffort(sessionId: string): Promise<ReasoningEffortState>;
+  selectSessionReasoningEffort(
+    sessionId: string,
+    level: string | null,
+  ): Promise<ReasoningEffortState>;
   removeModelProfile(profileId: string): Promise<ModelSettings>;
   validateModelProfile(profileId?: string): Promise<ModelValidation>;
   getModelArtifacts(): Promise<ModelArtifacts>;
@@ -549,6 +555,35 @@ export class GatewayClient implements HeartwoodClient {
       await authenticatedFetch(
         this.basePath,
         this.url("/settings/models/reasoning-effort"),
+        {
+          body: JSON.stringify(request),
+          headers: { "Content-Type": "application/json" },
+          method: "PUT",
+        },
+      ),
+    );
+  }
+
+  async getSessionReasoningEffort(
+    sessionId: string,
+  ): Promise<ReasoningEffortState> {
+    return parseJsonResponse<ReasoningEffortState>(
+      await authenticatedFetch(
+        this.basePath,
+        this.url(`/sessions/${encodeURIComponent(sessionId)}/reasoning-effort`),
+      ),
+    );
+  }
+
+  async selectSessionReasoningEffort(
+    sessionId: string,
+    level: string | null,
+  ): Promise<ReasoningEffortState> {
+    const request: ReasoningEffortRequest = { reasoning_effort: level };
+    return parseJsonResponse<ReasoningEffortState>(
+      await authenticatedFetch(
+        this.basePath,
+        this.url(`/sessions/${encodeURIComponent(sessionId)}/reasoning-effort`),
         {
           body: JSON.stringify(request),
           headers: { "Content-Type": "application/json" },

@@ -34,6 +34,7 @@ from heartwood.gateway import (
     PlanningStateError,
     ProjectionActionRecord,
     ProjectionApprovalGroup,
+    SessionCatalogError,
     SessionGateway,
     SessionProjection,
     WorkspaceInspectionError,
@@ -60,8 +61,8 @@ from heartwood.gateway import (
 )
 from heartwood.schemas import (
     ActionSettingsResponse,
-    ModelSettingsResponse,
     PlanningReference,
+    ReasoningEffortResponse,
     SpecialistSettingsResponse,
     WorkloadPrediction,
     WorkspaceChangesResponse,
@@ -293,6 +294,15 @@ class InteractiveSession:
         """Return one shared bounded project diff."""
         return self.gateway.workspace_diff(session_id=self.session_id, path=path)
 
+    def reasoning_effort(self) -> ReasoningEffortResponse:
+        """Return the level this session sends from its next agent turn, and its source."""
+        return self.gateway.session_reasoning_effort(self.session_id)
+
+    def select_reasoning_effort(self, level: str | None) -> ReasoningEffortResponse:
+        """Override the profile's level for this session, or None to use the profile again."""
+        self.gateway.session_catalog.ensure(self.session_id)
+        return self.gateway.select_session_reasoning_effort(self.session_id, level)
+
     def select_action_mode(self, value: str) -> ActionSettingsResponse:
         """Select an action-review mode; the gateway applies ceiling and timing rules."""
         return self.gateway.select_action_review_mode(value)
@@ -355,7 +365,9 @@ class InteractiveSession:
             )
         if directive == "/status" and len(parts) == 1:
             try:
-                return InteractionResult(message=format_model_status(self.gateway))
+                return InteractionResult(
+                    message=format_model_status(self.gateway, session_id=self.session_id)
+                )
             except ModelSettingsError as error:
                 return InteractionResult(
                     message=terminal_safe_text(str(error), preserve_newlines=True)
@@ -477,22 +489,19 @@ class InteractiveSession:
             return InteractionResult(message=format_action_settings(settings))
         if directive == "/effort" and len(parts) in {1, 2}:
             try:
-                model_settings = (
-                    self.gateway.model_settings()
+                effort = (
+                    self.reasoning_effort()
                     if len(parts) == 1
-                    else self.gateway.select_reasoning_effort(
-                        None if parts[1] == "default" else parts[1]
-                    )
+                    else self.select_reasoning_effort(None if parts[1] == "profile" else parts[1])
                 )
-            except ModelSettingsError as error:
+            except (ModelSettingsError, SessionCatalogError) as error:
                 return InteractionResult(
                     message=terminal_safe_text(str(error), preserve_newlines=True),
                     error=True,
                 )
-            message = format_reasoning_effort(model_settings)
-            effort = model_settings["reasoning_effort"]
-            if effort is not None and effort["supported"]:
-                message += "\nSelect: /effort LEVEL, or /effort default"
+            message = format_reasoning_effort(effort)
+            if effort["supported"]:
+                message += "\nSelect for this session: /effort LEVEL, or /effort profile"
             return InteractionResult(message=message)
         if directive == "/plan" and self.gateway.platform_planning is not None:
             return self._plan(parts[1:])
@@ -895,7 +904,7 @@ def format_action_record_lines(action: ProjectionActionRecord) -> tuple[str, ...
     return tuple(lines)
 
 
-def format_model_status(gateway: SessionGateway) -> str:
+def format_model_status(gateway: SessionGateway, *, session_id: str) -> str:
     """Format the active model route without exposing credentials."""
     validation = gateway.validate_model_profile()
     profile = validation["profile"]
@@ -904,23 +913,31 @@ def format_model_status(gateway: SessionGateway) -> str:
         (
             f"Model: {terminal_safe_text(profile['model'])}",
             f"Credentials: {validation['credential_status']}",
-            format_reasoning_effort(gateway.model_settings()).splitlines()[0],
+            format_reasoning_effort(gateway.session_reasoning_effort(session_id)).splitlines()[0],
             f"Action review: {action_mode_label(validation['action_review_mode'])}",
             f"Policy: {decision['decision']} ({terminal_safe_text(decision['reason'])})",
         )
     )
 
 
-def format_reasoning_effort(settings: ModelSettingsResponse) -> str:
-    """Format the gateway's reasoning-effort projection for terminal clients."""
-    projection = settings["reasoning_effort"]
+_EFFORT_SOURCES = {"session": "this session", "profile": "model profile"}
+
+
+def reasoning_effort_label(projection: ReasoningEffortResponse | None) -> str:
+    """Return the one-line level and source shared by terminal clients."""
     if projection is None:
         return "Reasoning effort: no active model profile"
+    if projection["selected"] is None or projection["source"] is None:
+        return "Reasoning effort: not selected"
+    return f"Reasoning effort: {projection['selected']} ({_EFFORT_SOURCES[projection['source']]})"
+
+
+def format_reasoning_effort(projection: ReasoningEffortResponse | None) -> str:
+    """Format the gateway's reasoning-effort projection for terminal clients."""
+    if projection is None:
+        return reasoning_effort_label(None)
     return "\n".join(
-        (
-            f"Reasoning effort: {projection['selected'] or 'default'}",
-            terminal_safe_text(projection["summary"]),
-        )
+        (reasoning_effort_label(projection), terminal_safe_text(projection["summary"]))
     )
 
 

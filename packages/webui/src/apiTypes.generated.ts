@@ -64,6 +64,7 @@ export type ApiResponse =
   | ModelValidationResponse
   | PlatformCapabilitiesResponse
   | ProjectReadinessResponse
+  | ReasoningEffortResponse
   | SessionListResponse
   | SessionSummaryResponse
   | SignInDisplayResponse
@@ -526,12 +527,15 @@ export interface ModelProfileResponse {
   subscription_vendor: string | null;
 }
 /**
- * Reasoning effort that the active profile sends from the next agent turn.
+ * Reasoning effort sent from the next agent turn of a session or of the profile.
  */
 export interface ReasoningEffortResponse {
   openhands_default: ReasoningEffort | null;
   openhands_default_known: boolean;
+  profile_level: ReasoningEffort | null;
   selected: ReasoningEffort | null;
+  session_level: ReasoningEffort | null;
+  source: ("session" | "profile") | null;
   summary: string;
   supported: ReasoningEffort[];
 }
@@ -1850,7 +1854,7 @@ export interface ModelSourceRequest {
   source_id: ModelSource;
 }
 /**
- * Select the active profile's reasoning effort; null restores the model default.
+ * Select a profile or session reasoning effort; null removes the selection.
  */
 export interface ReasoningEffortRequest {
   reasoning_effort: string | null;

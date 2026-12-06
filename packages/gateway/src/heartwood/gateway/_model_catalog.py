@@ -13,7 +13,7 @@ import re
 import ssl
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
@@ -538,23 +538,36 @@ def _default_summary(known: bool, default: str | None) -> str:
 def reasoning_effort_projection(
     profile: ModelProfile,
     connections: Iterable[ModelConnection],
+    *,
+    session_level: str | None = None,
 ) -> ReasoningEffortResponse:
     """Return the shared presentation of the level sent from the next agent turn.
 
-    ``selected`` is what Heartwood sends. Without a selection, ``openhands_default``
-    is derived from OpenHands' offline model features and is never recorded as sent.
+    ``selected`` is what Heartwood sends: the session's override, otherwise the
+    profile's level. Without either, ``openhands_default`` is derived from OpenHands'
+    offline model features and is never recorded as sent.
     """
     connections = tuple(connections)
-    supported = route_reasoning_efforts(profile, connections)
-    known, default = _openhands_default(profile)
+    effective = effective_reasoning_profile(profile, session_level)
+    supported = route_reasoning_efforts(effective, connections)
+    known, default = _openhands_default(effective)
+    source: Literal["session", "profile"] | None = (
+        "session"
+        if session_level is not None
+        else "profile"
+        if profile.reasoning_effort is not None
+        else None
+    )
     try:
-        require_supported_reasoning_effort(profile, connections)
+        require_supported_reasoning_effort(effective, connections)
     except ModelSettingsError as error:
         message = str(error)
         summary = f"{message[:1].upper()}{message[1:]}. Agent turns are refused until it changes."
     else:
-        if profile.reasoning_effort is not None:
-            summary = f"Sends {profile.reasoning_effort}."
+        if source == "session":
+            summary = f"Sends {effective.reasoning_effort}, set for this session."
+        elif source == "profile":
+            summary = f"Sends {effective.reasoning_effort}, from the model profile."
         else:
             summary = f"Not selected. {_default_summary(known, default)}"
         summary += (
@@ -563,12 +576,22 @@ def reasoning_effort_projection(
             else " This model route does not support reasoning-effort selection."
         )
     return {
-        "selected": profile.reasoning_effort,
+        "selected": effective.reasoning_effort,
+        "source": source,
+        "profile_level": profile.reasoning_effort,
+        "session_level": cast(ReasoningEffort | None, session_level),
         "supported": list(supported),
         "openhands_default": default,
         "openhands_default_known": known,
         "summary": summary,
     }
+
+
+def effective_reasoning_profile(profile: ModelProfile, session_level: str | None) -> ModelProfile:
+    """Return the profile a session's turns use: its override replaces the profile level."""
+    if session_level is None:
+        return profile
+    return replace(profile, reasoning_effort=cast(ReasoningEffort, session_level))
 
 
 def route_policy_decision(

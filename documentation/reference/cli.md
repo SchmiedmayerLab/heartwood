@@ -100,11 +100,11 @@ Without a deployment manifest, a selection lasts until the process exits and is 
 | `heartwood models import --source OWNER/MODEL --revision COMMIT --license TEXT [--context-window N] PATH` | Copy and select a raw GGUF or vLLM snapshot with explicit provenance |
 | `heartwood models add PROFILE --model MODEL --policy-endpoint URL [...]` | Advanced: add or update a non-secret LiteLLM profile |
 | `heartwood models select PROFILE` | Advanced: select a saved profile |
-| `heartwood models effort [LEVEL]` | Show the active profile's [reasoning effort](../models/index.md#reasoning-effort), or select a level the route declares; `default` removes the selection |
+| `heartwood models effort [LEVEL]` | Show the active profile's [reasoning effort](../models/index.md#reasoning-effort), or select a level the route declares for every session; `default` removes the selection |
 | `heartwood models remove PROFILE` | Remove a profile |
 
 `models add` also accepts `--base-url`, `--credential-kind {environment,file,managed-identity,none}`, `--api-key-env`, `--api-key-file`, `--api-version`, `--aws-region-name`, `--aws-profile-name`, `--capability-tier {autonomous,supervised,experimental}`, `--reasoning-efforts LEVEL,LEVEL`, `--reasoning-effort LEVEL`, `--description`, and `--select`.
-`--reasoning-efforts` declares the levels a route without a deployment declaration accepts.
+`--reasoning-efforts` declares the levels a route accepts when neither the deployment nor a built-in provider connection declares them.
 Use `--approve-license` only in automation that already presented and approved the same bundle.
 `heartwood models forget openai-subscription` signs the current operating-system user out of ChatGPT; the project keeps its non-secret profile until another connection is selected.
 See [Move a Model Into an Offline Environment](../models/offline.md) for the bundle workflow.
