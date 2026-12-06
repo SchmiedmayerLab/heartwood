@@ -53,6 +53,7 @@ _PROJECT = {
 }
 _KINDS = {
     "project.request": "administrator",
+    "member.invite": "owner",
     "member.remove": "owner",
     "role.set": "owner",
     "allocation.request": "administrator",
@@ -182,6 +183,7 @@ def test_a_kind_without_another_decider_is_not_offered_and_is_refused_at_proposa
     platform.registry.set_administrators([])
     # Owners still decide the members' requests; nobody decides the administrator kinds.
     assert _offered(platform, platform.console(_ALICE)) == {
+        "member.invite": "owner",
         "member.remove": "owner",
         "role.set": "owner",
     }
@@ -200,6 +202,7 @@ def test_a_kind_without_another_decider_is_not_offered_and_is_refused_at_proposa
     with platform.registry.change() as state:
         state.add_member(_ADMIN, "demo", "researcher")
     assert _offered(platform, platform.console(_ADMIN)) == {
+        "member.invite": "owner",
         "member.remove": "owner",
         "role.set": "owner",
     }
@@ -354,10 +357,11 @@ def test_a_submission_needs_a_current_proposal(platform: Platform) -> None:
     direct = platform.client.post("/v1/operations", json=_ROLE, headers=platform.console(_OWNER))
     assert direct.status_code == 200
     stale = _submit(platform, console, _REMOVE)
+    bob = _since(platform, _BOB)
     assert stale.status_code == 409
     assert stale.json() == {
         "error": "the proposal is stale: the registry changed since it was proposed",
-        "current": {"deciding_role": "owner", "member_role": "owner"},
+        "current": {"deciding_role": "owner", "member_role": "owner", "member_since": bob},
     }
     assert _propose(platform, console, _REMOVE).status_code == 200
     platform.now += timedelta(seconds=PROPOSAL_SECONDS)
@@ -373,7 +377,12 @@ def test_a_proposal_names_the_exact_change_its_effects_and_the_registry_revision
         _propose(platform, platform.console(_ALICE), _ROLE).text
     )
     assert first.change == _ROLE
-    assert first.basis == {"deciding_role": "owner", "member_role": "researcher"}
+    bob = _since(platform, _BOB)
+    assert first.basis == {
+        "deciding_role": "owner",
+        "member_role": "researcher",
+        "member_since": bob,
+    }
     assert first.effects == (f"Researcher {_id(_BOB)} becomes an owner of demo.",)
     assert (first.valid_until - first.proposed_at).total_seconds() == PROPOSAL_SECONDS
     platform.client.post(
@@ -400,8 +409,17 @@ def test_a_stale_waiting_request_is_shown_with_the_current_state_and_can_only_be
         "requests"
     ]
     assert shown["stale"] is True
-    assert shown["basis"] == {"deciding_role": "owner", "member_role": "researcher"}
-    assert shown["current"] == {"deciding_role": "owner", "member_role": "owner"}
+    bob = _since(platform, _BOB)
+    assert shown["basis"] == {
+        "deciding_role": "owner",
+        "member_role": "researcher",
+        "member_since": bob,
+    }
+    assert shown["current"] == {
+        "deciding_role": "owner",
+        "member_role": "owner",
+        "member_since": bob,
+    }
     approved = _decide(platform, _OWNER, request["request"], "approve")
     assert approved.status_code == 409
     assert approved.json()["current"] == shown["current"]
@@ -744,6 +762,7 @@ def test_an_administrator_denies_a_request_whose_owners_left(platform: Platform)
     assert listed["requests"][0]["current"] == {
         "deciding_role": "administrator",
         "member_role": "researcher",
+        "member_since": _since(platform, _BOB),
     }
     assert _decide(platform, _ADMIN, request["request"], "approve").status_code == 409
     denied = _decide(platform, _ADMIN, request["request"], "deny")
@@ -789,7 +808,7 @@ def test_concurrent_decisions_on_one_request_apply_one(platform: Platform) -> No
         start.wait()
         try:
             body = DecisionBody.model_validate_json(json.dumps({"decision": decision}))
-            return service.decide(ConsoleUser(subject), request["request"], body).state
+            return service.decide(ConsoleUser(subject), request["request"], body)[0].state
         except OperationRefusedError as refused:
             return str(refused.status)
 
@@ -855,3 +874,8 @@ def _markers(platform: Platform) -> dict[str, int]:
                 "SELECT kind, count(*) FROM platform_request WHERE kind != 'request' GROUP BY kind"
             ).fetchall()
         )
+
+
+def _since(platform: Platform, subject: str, project: str = "demo") -> int | None:
+    with platform.registry.change() as state:
+        return state.member_since(subject, project)

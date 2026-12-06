@@ -62,6 +62,24 @@ def test_a_console_token_names_the_person_and_no_project(key: SigningKey) -> Non
 
 
 @pytest.mark.parametrize(
+    ("claims", "email", "verified"),
+    [
+        ({"email": "a@example.invalid", "email_verified": True}, "a@example.invalid", True),
+        ({"email": "a@example.invalid", "email_verified": "true"}, "a@example.invalid", False),
+        ({"email": "a@example.invalid"}, "a@example.invalid", False),
+        ({"email": "", "email_verified": True}, None, True),
+        ({"email": 7}, None, False),
+    ],
+)
+def test_a_console_token_carries_its_email_claim_and_whether_it_is_verified(
+    key: SigningKey, claims: dict[str, object], email: str | None, verified: bool
+) -> None:
+    console = ResearcherTokens(ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console")
+    caller = console.verify_caller(key.token(azp="heartwood-console", **claims))
+    assert caller == ConsoleUser("researcher-1", email=email, email_verified=verified)
+
+
+@pytest.mark.parametrize(
     "changes",
     [
         {"iss": "https://other.example.test/realms/heartwood"},

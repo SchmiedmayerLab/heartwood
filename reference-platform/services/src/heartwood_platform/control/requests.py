@@ -48,6 +48,7 @@ from heartwood_platform.control.operations import (
     Amount,
     Approval,
     CreateProject,
+    InviteMember,
     Operation,
     OperationRefusedError,
     Operations,
@@ -56,6 +57,7 @@ from heartwood_platform.control.operations import (
     RemoveMember,
     SetAllocation,
     SetRole,
+    journaled,
 )
 from heartwood_platform.control.registry import Registry, RegistryState
 
@@ -63,15 +65,18 @@ from heartwood_platform.control.registry import Registry, RegistryState
 OperationId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")]
 DecidingRole = Literal["owner", "administrator"]
 State = Literal["waiting", "applied", "denied", "withdrawn", "expired"]
-RequestKind = Literal["project.request", "member.remove", "role.set", "allocation.request"]
+RequestKind = Literal[
+    "project.request", "member.invite", "member.remove", "role.set", "allocation.request"
+]
 REQUEST_KINDS: tuple[RequestKind, ...] = (
     "project.request",
+    "member.invite",
     "member.remove",
     "role.set",
     "allocation.request",
 )
 # Member changes that owners decide; the other kinds are decided by administrators.
-_OWNER_DECIDED = frozenset({"member.remove", "role.set"})
+_OWNER_DECIDED = frozenset({"member.invite", "member.remove", "role.set"})
 # How a request's state maps onto the statuses of the operation observation.
 STATUSES: dict[State, Literal["queued", "completed", "denied", "cancelled", "failed"]] = {
     "waiting": "queued",
@@ -145,7 +150,8 @@ class RequestAllocation(_Change):
 
 
 Change = Annotated[
-    RequestProject | RemoveMember | SetRole | RequestAllocation, Field(discriminator="kind")
+    RequestProject | InviteMember | RemoveMember | SetRole | RequestAllocation,
+    Field(discriminator="kind"),
 ]
 
 
@@ -589,11 +595,12 @@ class Requests:
 
     def decide(
         self, caller: Researcher | ConsoleUser, sequence: int, body: DecisionBody
-    ) -> PlatformRequest:
-        """Approve or deny a waiting request.
+    ) -> tuple[PlatformRequest, dict[str, object]]:
+        """Approve or deny a waiting request, and return what the applied operation reported.
 
         An approval applies the requested operation as the decider's own, in the
         transaction that marks the request applied, and is refused for a stale request.
+        Only this answer carries what the operation reported, such as an invitation's code.
         """
         if not isinstance(caller, ConsoleUser):
             raise OperationRefusedError(403, "a project token decides no request")
@@ -605,7 +612,7 @@ class Requests:
                 self._check_decider(request, caller.subject, state, deny=True)
                 decider = _Caller(caller.subject, "console", None)
                 self._close(state, request, "denied", "the decider denied it", decider)
-                return self._reload(state, request)
+                return self._reload(state, request), {}
         operation = self._operation(request)
 
         def check(state: RegistryState) -> None:
@@ -627,9 +634,11 @@ class Requests:
                 ("the decider approved it", sequence),
             )
 
-        self._operations.run(operation, caller, approval=Approval(sequence, check, applied))
+        result = self._operations.run(
+            operation, caller, approval=Approval(sequence, check, applied)
+        )
         with self._registry.change() as state:
-            return self._reload(state, request)
+            return self._reload(state, request), result.details
 
     # Deciders and the state a request depends on.
 
@@ -661,6 +670,22 @@ class Requests:
                 raise OperationRefusedError(409, "the project exists")
             basis["project_exists"] = False
             effects = (f"Project {change.project} is created with the requester as its owner.",)
+        elif isinstance(change, InviteMember):
+            invitations = self._operations.invitations
+            if invitations is None:
+                raise OperationRefusedError(403, "invitations are not offered")
+            refusal = invitations.binding_refusal(change.email, change.any_email)
+            if refusal is not None:
+                raise OperationRefusedError(422, refusal)
+            basis["email_by_default"] = invitations.policy.email_by_default
+            effects = (
+                f"An invitation to {change.project} as {_article(change.role)} is issued, which"
+                + (
+                    f" the verified email address {change.email} redeems once."
+                    if change.email is not None
+                    else " anybody who presents its code redeems once."
+                ),
+            )
         elif isinstance(change, RequestAllocation):
             allocated = Ledger.allocated(state.connection, change.project, change.category)
             if allocated == Decimal(change.amount):
@@ -673,9 +698,12 @@ class Requests:
             )
         else:
             member_role = None if named is None else state.role(named, change.project)
-            if member_role is None:
+            if named is None or member_role is None:
                 raise OperationRefusedError(404, "not a member of the project")
             basis["member_role"] = member_role
+            # A member who left and joined again is another membership than the one the
+            # request was made about.
+            basis["member_since"] = state.member_since(named, change.project)
             if isinstance(change, SetRole):
                 if member_role == change.role:
                     raise OperationRefusedError(409, "the member already has this role")
@@ -830,7 +858,7 @@ class Requests:
             recorded_at=self._clock(),
             actor=self._researcher_id(caller.subject),
             channel=caller.channel,
-            operation=operation,
+            operation=journaled(operation),
             outcome=outcome,
             reason=reason,
             request=request,

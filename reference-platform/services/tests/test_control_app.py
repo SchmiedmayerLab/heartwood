@@ -40,6 +40,7 @@ from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
 from heartwood_platform.control.inference import ManagedInference, RouteModel, SessionRoute
+from heartwood_platform.control.invitations import InvitationPolicy, Invitations
 from heartwood_platform.control.journal import Journal
 from heartwood_platform.control.keycloak import Keycloak
 from heartwood_platform.control.launch import LaunchService, session_holder
@@ -215,11 +216,20 @@ class Platform:
             ),
         )
         self.journal = Journal(directory / "control.sqlite3")
-        self.operations = Operations(
-            self.registry, self.journal, launches, self.ledger, _id, clock=lambda: _NOW
-        )
-        # The time of platform requests, which tests move forward to expire them.
+        # The time of platform requests and invitations, which tests move forward.
         self.now = _NOW
+        self.invitations = Invitations(
+            self.registry, self.journal, _id, InvitationPolicy(), clock=lambda: self.now
+        )
+        self.operations = Operations(
+            self.registry,
+            self.journal,
+            launches,
+            self.ledger,
+            _id,
+            clock=lambda: _NOW,
+            invitations=self.invitations,
+        )
         self.requests = Requests(
             self.registry,
             self.journal,
@@ -259,9 +269,10 @@ class Platform:
     def researcher(self, subject: str, project: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.key.token(sub=subject, azp=f'hw-proj-{project}')}"}
 
-    def console(self, subject: str) -> dict[str, str]:
-        """Return the headers of a console token of a person."""
-        return {"Authorization": f"Bearer {self.key.token(sub=subject, azp='heartwood-console')}"}
+    def console(self, subject: str, **claims: object) -> dict[str, str]:
+        """Return the headers of a console token of a person, with further claims."""
+        token = self.key.token(sub=subject, azp="heartwood-console", **claims)
+        return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture

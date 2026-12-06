@@ -15,7 +15,8 @@ reaches the planning tools over MCP with the same token. The platform console ca
 a console token, which names the person, for platform operations and the journal.
 Requests that another person decides take either token: a console token, or a project
 token from a session's gateway that names the session's project and an operation
-identifier; decisions on them take a console token.
+identifier; decisions on them take a console token. A person who is not a member yet
+redeems an invitation with a console token.
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ from heartwood_platform.control.budgets import (
     budget_id,
 )
 from heartwood_platform.control.inference import InferenceSetupError
+from heartwood_platform.control.invitations import RedemptionBody, RedemptionRefusedError
 from heartwood_platform.control.journal import JournalIntegrityError
 from heartwood_platform.control.launch import (
     LaunchService,
@@ -184,6 +186,8 @@ def create_app(
                 return endpoint(request)
             except AuthenticationError:
                 return _error(401, "authentication failed")
+            except RedemptionRefusedError as refused:
+                return _error(refused.status, refused.reason)
             except OperationRefusedError as refused:
                 return JSONResponse(
                     {"error": refused.reason, **refused.details}, status_code=refused.status
@@ -408,8 +412,15 @@ def create_app(
         service = offered_requests()
         caller = researchers.verify_caller(_bearer(request))
         sequence = _REQUEST.validate_python(request.path_params["request"])
-        decided = service.decide(caller, sequence, DecisionBody.model_validate_json(body))
-        return JSONResponse(service.json(decided))
+        decided, reported = service.decide(caller, sequence, DecisionBody.model_validate_json(body))
+        return JSONResponse({**service.json(decided), **reported})
+
+    def redeem_invitation(request: Request, body: bytes) -> Response:
+        if operations is None or operations.invitations is None:
+            raise AuthenticationError("no invitations are offered")
+        caller = researchers.verify_caller(_bearer(request))
+        redeemed = operations.invitations.redeem(caller, RedemptionBody.model_validate_json(body))
+        return JSONResponse(redeemed)
 
     def job_request(
         request: Request, body: bytes, *, settlement: bool = False
@@ -524,6 +535,7 @@ def create_app(
             Route("/v1/projects/{project}/membership", bounded(membership), methods=["POST"]),
             Route("/v1/operations", bounded(operation), methods=["POST"]),
             Route("/v1/journal", handled(journal)),
+            Route("/v1/invitations/redemption", bounded(redeem_invitation), methods=["POST"]),
             Route("/v1/projects/{project}/request-kinds", handled(request_kinds)),
             Route("/v1/requests/proposals", bounded(propose_request), methods=["POST"]),
             Route("/v1/requests", bounded(submit_request), methods=["POST"]),

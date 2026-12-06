@@ -19,7 +19,7 @@ the outcome of the action in a second entry.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from heartwood_platform.common.tokens import ConsoleUser, Researcher
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
+from heartwood_platform.control.invitations import Invitations
 from heartwood_platform.control.journal import Channel, Journal, Outcome
 from heartwood_platform.control.launch import LaunchService, NoSessionError
 from heartwood_platform.control.litellm import InferenceGatewayError
@@ -53,6 +54,8 @@ Reference = Annotated[str, StringConstraints(pattern=r"^\S{1,512}$")]
 # An amount in the denomination of the price sheet, with at most 18 integer and 12
 # fractional digits.
 Amount = Annotated[str, StringConstraints(pattern=r"^(0|[1-9][0-9]{0,17})(\.[0-9]{1,12})?$")]
+# An expected email address, compared with the token's verified email claim.
+Email = Annotated[str, StringConstraints(pattern=r"^[^@\s]{1,64}@[^@\s]{1,255}$", max_length=320)]
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -84,6 +87,19 @@ class SetRole(_Operation):
     kind: Literal["role.set"]
     researcher: ResearcherId
     role: Role
+
+
+class InviteMember(_Operation):
+    """Invite a person to a project with a role, by a code that is redeemed once.
+
+    ``email`` binds the invitation to a verified email claim; ``any_email`` states that
+    anybody who presents the code may redeem it.
+    """
+
+    kind: Literal["member.invite"]
+    role: Role = "researcher"
+    email: Email | None = None
+    any_email: bool = False
 
 
 class SetAllocation(_Operation):
@@ -119,6 +135,7 @@ class DeleteSession(_SessionOperation):
 
 Operation = Annotated[
     CreateProject
+    | InviteMember
     | RemoveMember
     | SetRole
     | SetAllocation
@@ -129,6 +146,7 @@ Operation = Annotated[
 ]
 Kind = Literal[
     "project.create",
+    "member.invite",
     "member.remove",
     "role.set",
     "allocation.set",
@@ -138,6 +156,7 @@ Kind = Literal[
 ]
 KINDS: tuple[Kind, ...] = (
     "project.create",
+    "member.invite",
     "member.remove",
     "role.set",
     "allocation.set",
@@ -148,12 +167,21 @@ KINDS: tuple[Kind, ...] = (
 # Kinds that change projects, members, roles or allocations, which follow the chart
 # values in the values mode.
 REGISTRY_KINDS: frozenset[str] = frozenset(
-    {"project.create", "member.remove", "role.set", "allocation.set"}
+    {"project.create", "member.invite", "member.remove", "role.set", "allocation.set"}
 )
 # Kinds that act outside the database after they are decided.
 _ACTING_KINDS = frozenset({"member.remove", "session.launch", "session.stop", "session.delete"})
 _ADMINISTRATOR_KINDS = frozenset({"project.create", "allocation.set"})
-_OWNER_KINDS = frozenset({"member.remove", "role.set"})
+_OWNER_KINDS = frozenset({"member.invite", "member.remove", "role.set"})
+
+
+def journaled(operation: Mapping[str, object]) -> dict[str, object]:
+    """Return an operation as the journal records it, without an invitation's email address."""
+    if operation.get("kind") != "member.invite":
+        return dict(operation)
+    recorded = {key: value for key, value in operation.items() if key != "email"}
+    recorded["email_bound"] = operation.get("email") is not None
+    return recorded
 
 
 @dataclass(frozen=True)
@@ -241,14 +269,19 @@ class Operations:
         ledger: Ledger,
         researcher_id: Callable[[str], str],
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        invitations: Invitations | None = None,
     ) -> None:
-        """Apply operations to the registry, the ledger and the sessions of ``launches``."""
+        """Apply operations to the registry, the ledger and the sessions of ``launches``.
+
+        ``invitations`` issues the codes of ``member.invite``; without it, none is offered.
+        """
         self._registry = registry
         self._journal = journal
         self._launches = launches
         self._ledger = ledger
         self._researcher_id = researcher_id
         self._clock = clock
+        self.invitations = invitations
 
     def is_administrator(self, subject: str) -> bool:
         """Return whether the operator granted a subject the administrator role."""
@@ -277,7 +310,7 @@ class Operations:
         """
         actor = self._researcher_id(caller.subject)
         channel: Channel = "agent" if isinstance(caller, Researcher) else "console"
-        recorded = operation.model_dump(mode="json")
+        recorded = journaled(operation.model_dump(mode="json"))
         # The researcher an operation names is resolved before the transaction, which
         # holds the database's write lock.
         named = getattr(operation, "researcher", None)
@@ -305,8 +338,13 @@ class Operations:
             assert isinstance(sequence, int)
             return sequence
 
+        # What a registry change reports, such as an invitation and its code, which only
+        # this answer carries.
+        details: dict[str, object] = {}
         with self._registry.change() as state:
-            refusal = self._refusal(operation, caller, actor, target, state, approval)
+            refusal = self._refusal(operation, caller, actor, target, state, approval, details)
+            if "invitation" in details:
+                recorded["invitation"] = details["invitation"]
             if refusal is not None:
                 append(state, "refused", refusal.reason)
             else:
@@ -320,7 +358,7 @@ class Operations:
             raise refusal
         assert target is not None
         if not acting:
-            return Result(sequence)
+            return Result(sequence, details=details)
 
         def complete(outcome: Outcome, reason: str | None = None) -> int:
             with self._registry.change() as state:
@@ -342,6 +380,7 @@ class Operations:
         target: str | None,
         state: RegistryState,
         approval: Approval | None,
+        details: dict[str, object],
     ) -> OperationRefusedError | None:
         """Decide an operation and apply a registry change; return why it was refused."""
         try:
@@ -354,7 +393,7 @@ class Operations:
             if target is None:
                 raise OperationRefusedError(404, "no such researcher")
             if operation.kind in REGISTRY_KINDS:
-                self._change(operation, target, state)
+                details.update(self._change(operation, target, state))
         except OperationRefusedError as refused:
             return refused
         return None
@@ -365,8 +404,12 @@ class Operations:
         except NotAMemberError:
             return None
 
-    def _change(self, operation: Operation, subject: str, state: RegistryState) -> None:
+    def _change(
+        self, operation: Operation, subject: str, state: RegistryState
+    ) -> dict[str, object]:
         try:
+            if isinstance(operation, InviteMember):
+                return self._invite(operation, subject, state)
             if isinstance(operation, CreateProject):
                 state.create_project(
                     Project(
@@ -393,6 +436,26 @@ class Operations:
             raise OperationRefusedError(409, "the project exists") from None
         except NotAMemberError:
             raise OperationRefusedError(404, "not a member of the project") from None
+        return {}
+
+    def _invite(
+        self, operation: InviteMember, inviter: str, state: RegistryState
+    ) -> dict[str, object]:
+        if self.invitations is None:
+            raise OperationRefusedError(403, "invitations are not offered")
+        refusal = self.invitations.binding_refusal(operation.email, operation.any_email)
+        if refusal is not None:
+            raise OperationRefusedError(422, refusal)
+        if not state.has_project(operation.project):
+            raise OperationRefusedError(404, "unknown project")
+        issued = self.invitations.create(
+            state, operation.project, operation.role, operation.email, inviter
+        )
+        return {
+            "invitation": issued.invitation,
+            "code": issued.code,
+            "expires_at": issued.expires_at.isoformat(),
+        }
 
     def _revoke(self, subject: str, project: str) -> bool:
         """Revoke a former member's session; the next start retries a failed revocation."""

@@ -13,7 +13,9 @@ third researcher, the catalog, DRS and job services and the control service each
 the third researcher's tokens, which were issued before the removal and have not expired,
 while the same calls succeed for the first researcher. The catalog answers the former
 member's tool call with a tool error, because the control service refuses the member's
-launch context.
+launch context. The third researcher then joins demo again by an invitation bound to
+their verified email address, which the console token that Keycloak issues carries, and
+the first researcher's console token cannot redeem it.
 """
 
 from __future__ import annotations
@@ -101,13 +103,13 @@ def _tokens(cluster: Cluster, pod: str, subject: str, username: str) -> Member:
     return Member(subject, launch["session"], **exchanged)
 
 
-def _console_token(cluster: Cluster, pod: str) -> str:
-    """Sign the first researcher in at the console client and exchange for the control service."""
+def _console_token(cluster: Cluster, pod: str, username: str = "researcher-one") -> str:
+    """Sign a researcher in at the console client and exchange for the control service."""
     client_secret = secret(cluster, PLATFORM, "heartwood-console-keycloak", "client-secret")
     signed_in = sign_in(
         cluster,
         pod,
-        username="researcher-one",
+        username=username,
         client_id="heartwood-console",
         client_secret=client_secret,
         redirect_uri=_CONSOLE_REDIRECT,
@@ -128,44 +130,52 @@ def _console_token(cluster: Cluster, pod: str) -> str:
     return token
 
 
-# The platform operations add no member, so a rerun on a kept cluster puts the
-# third researcher back into demo's membership directly in the control service's
-# database. The insertion bypasses the journal and is test setup only.
-_READD = """
-import sqlite3, sys
-with sqlite3.connect("/var/lib/heartwood-control/control.sqlite3") as connection:
-    connection.execute(
-        "INSERT OR IGNORE INTO member VALUES ('demo', ?, 'researcher')", (sys.argv[1],)
-    )
-"""
+# The realm's synthetic researchers have verified addresses of this form.
+_THIRD_EMAIL = "researcher-three@example.invalid"
 
 
-def _readd_third(cluster: Cluster) -> None:
-    result = cluster.kubectl(
-        "exec",
-        f"--namespace={PLATFORM}",
-        "heartwood-control-0",
-        "--",
-        "/opt/heartwood-platform/.venv/bin/python",
-        "-I",
-        "-c",
-        _READD,
-        THIRD,
+def _invite_third(cluster: Cluster, pod: str, console: str) -> str:
+    """Invite the third researcher to demo by verified email address and return the code."""
+    status, invited = request(
+        cluster,
+        pod,
+        "POST",
+        f"{CONTROL}/v1/operations",
+        console,
+        {"kind": "member.invite", "project": "demo", "email": _THIRD_EMAIL},
     )
-    assert result.returncode == 0, result.stderr
+    assert status == 200, invited
+    code = invited["code"]
+    assert isinstance(code, str)
+    return code
+
+
+def _redeem(cluster: Cluster, pod: str, console: str, code: str) -> tuple[int, Any]:
+    return request(
+        cluster, pod, "POST", f"{CONTROL}/v1/invitations/redemption", console, {"code": code}
+    )
+
+
+def _readd_third(cluster: Cluster, pod: str, console: str) -> None:
+    """Make the third researcher a member of demo again, for a rerun on a kept cluster."""
+    code = _invite_third(cluster, pod, console)
+    status, answer = _redeem(cluster, pod, _console_token(cluster, pod, "researcher-three"), code)
+    # A fresh cluster seeds the third researcher into demo.
+    assert status in (200, 409), answer
 
 
 @pytest.fixture(scope="module")
 def platform(cluster: Cluster, probe_image: str) -> Iterator[Platform]:
-    _readd_third(cluster)
     with probe(cluster, "hw-operations-probe", probe_image) as pod:
+        console = _console_token(cluster, pod)
+        _readd_third(cluster, pod, console)
         try:
             yield Platform(
                 cluster,
                 pod,
                 _tokens(cluster, pod, FIRST, "researcher-one"),
                 _tokens(cluster, pod, THIRD, "researcher-three"),
-                _console_token(cluster, pod),
+                console,
             )
         finally:
             for subject in (FIRST, THIRD):
@@ -274,6 +284,35 @@ def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
         "console",
         "applied",
     )
+
+
+def test_a_removed_member_rejoins_by_an_invitation_bound_to_their_verified_email(
+    platform: Platform,
+) -> None:
+    third = _console_token(platform.cluster, platform.pod, "researcher-three")
+    assert claims(third)["email"] == _THIRD_EMAIL
+    assert claims(third)["email_verified"] is True
+    code = _invite_third(platform.cluster, platform.pod, platform.console)
+
+    # Another verified address cannot redeem it.
+    status, refused = _redeem(platform.cluster, platform.pod, platform.console, code)
+    assert status == 403, refused
+    assert refused == {"error": "the invitation is bound to another verified email address"}
+    status, redeemed = _redeem(platform.cluster, platform.pod, third, code)
+
+    assert status == 200, redeemed
+    assert (redeemed["project"], redeemed["role"]) == ("demo", "researcher")
+    status, again = _redeem(platform.cluster, platform.pod, third, code)
+    assert status == 404, again
+    status, journal = request(
+        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", platform.console
+    )
+    assert status == 200, journal
+    entry = journal["entries"][-2]
+    assert entry["operation"]["kind"] == "invitation.redeem"
+    assert (entry["actor"], entry["outcome"]) == (researcher(THIRD), "applied")
+    assert code not in str(journal)
+    assert _THIRD_EMAIL not in str(journal)
 
 
 def test_a_project_token_makes_no_direct_change_and_reads_no_journal(platform: Platform) -> None:

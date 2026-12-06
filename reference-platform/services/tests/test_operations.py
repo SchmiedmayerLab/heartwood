@@ -61,16 +61,24 @@ def _platform(directory: Path, *, managed: bool = True) -> Platform:
 
 def _operation(kind: str, actor: str) -> dict[str, Any]:
     """An operation of each kind; session operations name the actor's own session."""
-    return {
+    operations: dict[str, dict[str, Any]] = {
         "project.create": {"kind": kind, "project": "fresh", "billing_attribution_ref": "grant-f"}
         | {"policy_ref": "policy-1"},
+        "member.invite": {
+            "kind": kind,
+            "project": "demo",
+            "role": "researcher",
+            "email": None,
+            "any_email": False,
+        },
         "member.remove": {"kind": kind, "project": "demo", "researcher": _id(_TARGET)},
         "role.set": {"kind": kind, "project": "demo", "researcher": _id(_TARGET), "role": "owner"},
         "allocation.set": {"kind": kind, "project": "demo", "category": "inference", "amount": "7"},
         "session.launch": {"kind": kind, "project": "demo", "researcher": _id(actor)},
         "session.stop": {"kind": kind, "project": "demo", "researcher": _id(actor)},
         "session.delete": {"kind": kind, "project": "demo", "researcher": _id(actor)},
-    }[kind]
+    }
+    return operations[kind]
 
 
 def _allowed(role: str, token: str, kind: str) -> bool:
@@ -80,9 +88,19 @@ def _allowed(role: str, token: str, kind: str) -> bool:
         return True
     if kind in {"project.create", "allocation.set"}:
         return False
-    if kind in {"member.remove", "role.set"}:
+    if kind in {"member.invite", "member.remove", "role.set"}:
         return role == "owner"
     return True
+
+
+def _sent(recorded: object) -> object:
+    """Return a journaled operation as it was sent; the journal holds no email address."""
+    assert isinstance(recorded, dict)
+    sent = {key: value for key, value in recorded.items() if key != "invitation"}
+    if "email_bound" in sent:
+        assert sent.pop("email_bound") is False
+        sent["email"] = None
+    return sent
 
 
 def _headers(platform: Platform, subject: str, token: str) -> dict[str, str]:
@@ -122,7 +140,7 @@ def test_every_role_and_token_kind_is_decided_for_every_kind(
     entries = platform.journal.entries()
     decided = entries[0]
     assert all(entry["actor"] == _id(subject) for entry in entries)
-    assert all(entry["operation"] == body for entry in entries)
+    assert all(_sent(entry["operation"]) == body for entry in entries)
     assert all(
         entry["channel"] == ("console" if token == "console" else "agent") for entry in entries
     )
@@ -132,7 +150,7 @@ def test_every_role_and_token_kind_is_decided_for_every_kind(
         assert response.json() == {"error": decided["reason"]}
         return
     assert response.status_code == 200, response.text
-    if kind in {"project.create", "role.set", "allocation.set"}:
+    if kind in {"project.create", "member.invite", "role.set", "allocation.set"}:
         assert [entry["outcome"] for entry in entries] == ["applied"]
         assert response.json()["sequence"] == 0
     else:
@@ -236,7 +254,8 @@ def test_the_applied_changes_reach_the_registry_and_the_ledger(platform_demo: Pl
 def test_invalid_operations_are_refused_before_authorization(platform_demo: Platform) -> None:
     platform = platform_demo
     for body in (
-        {"kind": "member.invite", "project": "demo"},
+        {"kind": "member.invite", "project": "demo", "email": "no address"},
+        {"kind": "member.invite", "project": "demo", "role": "administrator"},
         {"kind": "role.set", "project": "demo", "researcher": _id(_BOB), "role": "administrator"},
         {"kind": "session.stop", "project": "demo", "subject": _BOB},
         {"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "-1"},

@@ -1,0 +1,269 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Member invitations: single-use codes that make the person who redeems one a member.
+
+An owner or an administrator invites with ``member.invite`` and receives the code once,
+in the answer to the invitation or to the approval of an invitation request; nothing
+returns it again. The registry keeps only the code's SHA-256 digest, and of an expected
+email address only its digest. An invitation expires after its lifetime and is redeemed
+once, by the subject of the console token that presents the code; an invitation bound
+to an email address is redeemed only by a token whose verified email claim is that
+address. Failed redemptions are limited per subject. Each invitation, redemption,
+refused redemption and expiry is journaled with the invitation's identifier, never with
+the code or the email address.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, StringConstraints
+
+from heartwood_platform.common.tokens import ConsoleUser, Researcher
+from heartwood_platform.control.journal import Journal, Outcome
+from heartwood_platform.control.registry import Registry, RegistryState, Role
+
+# The codes that ``create`` issues: 32 characters of URL-safe Base64, 192 bits.
+Code = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{16,128}$")]
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS invitation (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('researcher', 'owner')),
+    code_sha256 TEXT NOT NULL UNIQUE,
+    email_sha256 TEXT,
+    inviter TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'redeemed', 'expired')),
+    redeemed_by TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS redemption_failure (
+    subject TEXT NOT NULL,
+    failed_at TEXT NOT NULL
+) STRICT
+"""
+
+
+class RedemptionBody(BaseModel):
+    """The code that a person presents to join a project."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    code: Code
+
+
+@dataclass(frozen=True)
+class InvitationPolicy:
+    """How long an invitation lasts, how it binds email, and how often redemption may fail.
+
+    ``email_by_default`` is set when the realm verifies email addresses: an invitation
+    then names the expected address unless the inviter states that anybody may redeem it.
+    """
+
+    lifetime: timedelta = timedelta(hours=72)
+    email_by_default: bool = False
+    failures: int = 5
+    window: timedelta = timedelta(minutes=15)
+
+
+@dataclass(frozen=True)
+class Issued:
+    """A new invitation and its code, which nothing returns again."""
+
+    invitation: str
+    code: str
+    expires_at: datetime
+
+
+class RedemptionRefusedError(Exception):
+    """A redemption was refused; ``status`` is the HTTP status that reports it."""
+
+    def __init__(self, status: int, reason: str) -> None:
+        """Refuse with a reason for the person who presented the code."""
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+def email_digest(email: str) -> str:
+    """Return the digest of an email address, compared without regard to case."""
+    return hashlib.sha256(email.strip().lower().encode()).hexdigest()
+
+
+class Invitations:
+    """Issues, redeems and expires invitations in the registry's database."""
+
+    def __init__(
+        self,
+        registry: Registry,
+        journal: Journal,
+        researcher_id: Callable[[str], str],
+        policy: InvitationPolicy = InvitationPolicy(),
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        """Keep invitations next to the registry, journaling with researcher identifiers."""
+        self._registry = registry
+        self._journal = journal
+        self._researcher_id = researcher_id
+        self.policy = policy
+        self._clock = clock
+        with registry.change() as state:
+            for statement in _SCHEMA.split(";"):
+                state.connection.execute(statement)
+
+    def binding_refusal(self, email: str | None, any_email: bool) -> str | None:
+        """Return why an invitation's email binding is not accepted, or None."""
+        if email is not None and any_email:
+            return "an invitation names an email address or anybody, not both"
+        if email is None and not any_email and self.policy.email_by_default:
+            return (
+                "the realm verifies email addresses, so an invitation names the expected"
+                " address or states that anybody may redeem it"
+            )
+        return None
+
+    def create(
+        self, state: RegistryState, project: str, role: Role, email: str | None, inviter: str
+    ) -> Issued:
+        """Issue an invitation in the transaction that decides it."""
+        now = self._clock()
+        self.expire(state, now)
+        issued = Issued(
+            invitation=secrets.token_hex(8),
+            code=secrets.token_urlsafe(24),
+            expires_at=now + self.policy.lifetime,
+        )
+        state.connection.execute(
+            "INSERT INTO invitation VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL)",
+            (
+                issued.invitation,
+                project,
+                role,
+                _digest(issued.code),
+                None if email is None else email_digest(email),
+                inviter,
+                now.isoformat(),
+                issued.expires_at.isoformat(),
+            ),
+        )
+        return issued
+
+    def redeem(self, caller: Researcher | ConsoleUser, body: RedemptionBody) -> dict[str, object]:
+        """Make the caller a member of the invitation's project, once.
+
+        A failed redemption is journaled and counts against the caller's limit; a caller
+        over the limit is refused before the code is looked at.
+        """
+        if not isinstance(caller, ConsoleUser):
+            raise RedemptionRefusedError(403, "an invitation is redeemed with a console token")
+        now = self._clock()
+        refusal: RedemptionRefusedError | None = None
+        with self._registry.change() as state:
+            self.expire(state, now)
+            connection = state.connection
+            since = (now - self.policy.window).isoformat()
+            connection.execute("DELETE FROM redemption_failure WHERE failed_at <= ?", (since,))
+            failed = connection.execute(
+                "SELECT count(*) FROM redemption_failure WHERE subject = ?", (caller.subject,)
+            ).fetchone()[0]
+            if failed >= self.policy.failures:
+                raise RedemptionRefusedError(429, "too many failed redemptions; try again later")
+            row = connection.execute(
+                "SELECT id, project_id, role, email_sha256, state FROM invitation"
+                " WHERE code_sha256 = ?",
+                (_digest(body.code),),
+            ).fetchone()
+            operation: dict[str, object] = {
+                "kind": "invitation.redeem",
+                "invitation": None if row is None else row[0],
+                "project": None if row is None else row[1],
+            }
+            if not state.managed:
+                refusal = RedemptionRefusedError(403, "the registry follows the chart values")
+            elif row is None or row[4] != "open":
+                refusal = RedemptionRefusedError(404, "no valid invitation has this code")
+            elif row[3] is not None and (
+                caller.email is None
+                or not caller.email_verified
+                or email_digest(caller.email) != row[3]
+            ):
+                refusal = RedemptionRefusedError(
+                    403, "the invitation is bound to another verified email address"
+                )
+            elif state.role(caller.subject, row[1]) is not None:
+                refusal = RedemptionRefusedError(409, "already a member of the project")
+            if refusal is not None:
+                connection.execute(
+                    "INSERT INTO redemption_failure VALUES (?, ?)",
+                    (caller.subject, now.isoformat()),
+                )
+                self._append(state, caller.subject, operation, "refused", refusal.reason)
+            else:
+                assert row is not None
+                state.advance_revision()
+                state.add_member(caller.subject, row[1], row[2])
+                connection.execute(
+                    "UPDATE invitation SET state = 'redeemed', redeemed_by = ? WHERE id = ?",
+                    (caller.subject, row[0]),
+                )
+                sequence = self._append(
+                    state, caller.subject, {**operation, "role": row[2]}, "applied"
+                )
+        if refusal is not None:
+            raise refusal
+        return {"sequence": sequence, "project": row[1], "role": row[2]}
+
+    def expire(self, state: RegistryState, now: datetime) -> None:
+        """Expire every open invitation whose lifetime ended, journaling each."""
+        rows = state.connection.execute(
+            "SELECT id, project_id, inviter FROM invitation"
+            " WHERE state = 'open' AND expires_at <= ?",
+            (now.isoformat(),),
+        ).fetchall()
+        for invitation, project, inviter in rows:
+            state.connection.execute(
+                "UPDATE invitation SET state = 'expired' WHERE id = ?", (invitation,)
+            )
+            self._append(
+                state,
+                inviter,
+                {"kind": "member.invite", "project": project, "invitation": invitation},
+                "expired",
+                "nobody redeemed it before it expired",
+            )
+
+    def _append(
+        self,
+        state: RegistryState,
+        subject: str,
+        operation: dict[str, object],
+        outcome: Outcome,
+        reason: str | None = None,
+    ) -> int:
+        entry = self._journal.append(
+            state.connection,
+            recorded_at=self._clock(),
+            actor=self._researcher_id(subject),
+            channel="console",
+            operation=operation,
+            outcome=outcome,
+            reason=reason,
+        )
+        sequence = entry["sequence"]
+        assert isinstance(sequence, int)
+        return sequence
+
+
+def _digest(code: str) -> str:
+    return hashlib.sha256(code.encode()).hexdigest()

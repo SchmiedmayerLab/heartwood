@@ -45,9 +45,15 @@ class Researcher:
 
 @dataclass(frozen=True)
 class ConsoleUser:
-    """A person signed in to the platform console, who names the project in each request."""
+    """A person signed in to the platform console, who names the project in each request.
+
+    ``email`` is the token's email claim, and ``email_verified`` whether the identity
+    provider verified it; an invitation bound to an email address checks both.
+    """
 
     subject: str
+    email: str | None = None
+    email_verified: bool = False
 
 
 class ResearcherTokens:
@@ -132,7 +138,12 @@ class ResearcherTokens:
         if not isinstance(subject, str) or not subject or not isinstance(client, str):
             raise AuthenticationError("token is not bound to a project")
         if self._console_client is not None and client == self._console_client:
-            return ConsoleUser(subject=subject)
+            email = claims.get("email")
+            return ConsoleUser(
+                subject=subject,
+                email=email if isinstance(email, str) and email else None,
+                email_verified=claims.get("email_verified") is True,
+            )
         match = _PROJECT_CLIENT.fullmatch(client)
         if match is None:
             raise AuthenticationError("token is not bound to a project")
