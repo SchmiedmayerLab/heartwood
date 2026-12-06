@@ -50,7 +50,7 @@ Every component schema is closed, and the catalog declares no functions and no p
 | `Reference` | Typed `target` (project, session, file, artifact, experiment, operation or audit entry) with `id`, optional `title` | Kind and `unavailable` | Kind, identifier and title | Kind, identifier and title |
 | `TextField` | `label`, `placeholder`, bound `value`, `variant` `shortText`, `longText` or `number` | Grove `Label` with `Input` or `Textarea` | Label with the current value | Text widget |
 | `CheckBox` | `label`, bound boolean `value` | Grove `Checkbox` | Checkbox mark and label | Checkbox widget |
-| `ChoicePicker` | Optional `label`, `variant` `mutuallyExclusive` or `multipleSelection`, fixed `options`, bound `value` | Grove `RadioGroup` or `CheckboxGroup` | Marked options | Radio buttons or multiple selection |
+| `ChoicePicker` | Optional `label`, `variant` `mutuallyExclusive` or `multipleSelection`, fixed `options` with values of 1 to 256 characters, bound `value` | Grove `RadioGroup` or `CheckboxGroup` | Marked options | Radio buttons or multiple selection |
 | `Control` | `label` and one typed `request` | Grove `Button` with its effect | Numbered option naming its effect | Button |
 
 A reference that the viewer may not see renders as unavailable and shows neither its title nor its identifier.
@@ -237,6 +237,7 @@ The content-minimized audit record of the operation keeps the view event, the or
 
 Each interface renders a view from the recorded document with trusted code, and the profile defines the rendering of every component in the catalog table.
 In session views, every interface renders a `Reference` as unavailable.
+Every interface writes numbers from their value alone, because JSON does not keep `12.0` apart from `12`: an integral value without a fraction, such as `12`, and any other value in positional notation from its shortest round-trip form, such as `0.0000001`; `format_number` in `heartwood.schemas.views` is the rule, and the browser follows it.
 The terminal renderer produces plain text lines and the notebook renderer `ipywidgets`, both through `display_safe_text`, so markup, control characters and ANSI sequences render as inert, visible text.
 The notebook builds HTML only from escaped strings and shows input labels as escaped HTML, because `ipywidgets` typesets input descriptions as math.
 Agent and service views render in a marked frame with a header that names their origin; in the terminal, every line of the view carries the frame and is wrapped inside it to the width the caller passes.
@@ -254,6 +255,9 @@ A record that the browser refuses, or that fails to render, shows only its diges
 Text renders as React text nodes, so links, URLs, email addresses, Markdown images and markup appear as the characters they are.
 Input values stay in the view's component and reach nothing until a press; a view that a later view replaces is rendered anew, without the earlier values.
 A `platform-request` control of an agent or service view sends `control.press` with the values of the inputs it binds, and the review that the gateway opens takes keyboard focus on its heading; controls of system views are shown with their effect and disabled.
+The review of a press can appear where the researcher clicked, so its Allow control stays inert until the pointer has moved or a key was pressed after the review appeared, and for at least 600 milliseconds; a second click of the same press approves nothing.
+A control that a view lists more than once at the same template item is shown disabled with a note, because the gateway refuses its press.
+Each view is named by its first text, or by its surface identifier, and an agent or service view is described by its origin header.
 The browser does not use A2UI's own web renderer: the profile allows one `createSurface` message and no actions, functions or data model updates, so the parts that renderer adds are not needed.
 
 ## Compatibility
