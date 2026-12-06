@@ -169,10 +169,10 @@ class Settings(_Settings):
     sessions: SessionNamespaceSettings
     gateway_tls: GatewayTlsSettings
     projects: tuple[ProjectSettings, ...]
-    # managed: the projects seed the registry once, and platform operations change it.
     # values: the projects replace the registry at every start, and platform operations
-    # change sessions only.
-    registry_mode: Literal["managed", "values"] = "managed"
+    # change sessions only. managed: the projects seed the registry once, and platform
+    # operations change it.
+    registry_mode: Literal["managed", "values"] = "values"
     # Subjects that the operator grants the administrator role, in both modes.
     administrators: frozenset[Subject] = frozenset()
     # The client of the platform console, whose tokens name the person and no project.

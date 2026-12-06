@@ -68,10 +68,11 @@ projects: []
 
 # The registry of the control service.
 registry:
-  # managed: projects seeds projects, members, owners and budgets at the first start,
-  # and platform operations change them afterwards. values: projects replaces them at
-  # every start, and platform operations change sessions only.
-  mode: managed
+  # values: projects replaces projects, members, owners and budgets at every start, and
+  # platform operations change sessions only. managed: projects seeds them at the first
+  # start, platform operations change them afterwards, and later changes to projects
+  # have no effect.
+  mode: values
   # Keycloak subject identifiers that hold the administrator role, in both modes.
   administrators: []
 

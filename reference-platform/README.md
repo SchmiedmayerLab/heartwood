@@ -126,8 +126,10 @@ A member is an OpenID Connect subject in the form the provider issues it: 1 to 2
 
 | Mode | At start | Platform operations |
 |---|---|---|
-| `managed` (default) | The chart value `projects` seeds the registry and the budgets at the first start; later starts keep the registry's state | Every kind |
-| `values` | The chart value `projects` replaces the projects, members, owners and budgets at each start | Session launch, stop and deletion; project, member, role and allocation changes are refused |
+| `values` (default) | The chart value `projects` replaces the projects, members, owners and budgets at each start | Session launch, stop and deletion; project, member, role and allocation changes are refused |
+| `managed` | The chart value `projects` seeds the registry and the budgets at the first start; later starts keep the registry's state | Every kind |
+
+The platform operations add no members, so in the managed mode the members are those of the first start, less those removed since, and a later change to `projects` has no effect.
 
 A project that `project.create` adds has no bucket, datasets, client scope `project-<id>` or job policy, because the chart creates those from `projects`.
 At each start the service revokes the session of every subject who is no longer a member of its project, as a member removal does.
@@ -149,23 +151,34 @@ The service decides each operation from the registry and the kind of token alone
 `researcher` names a researcher by researcher identifier; a session operation without it names the caller's own session.
 A token of a project client makes no direct change, and the values mode refuses project, member, role and allocation changes.
 A refused operation answers HTTP 403 with the reason, an operation on a researcher, project or session that does not exist HTTP 404, a `project.create` of an existing project HTTP 409, and an invalid operation HTTP 422.
-An applied operation answers its journal entry's `sequence`; `session.launch` adds the `session`, and `member.remove` adds `revoked`, which is `false` when the revocation failed and the next start completes it.
+An operation that is carried out answers the `sequence` and the `outcome` of its newest journal entry; `session.launch` adds the `session`, and `member.remove` adds `revoked`.
+When the revocation fails, `revoked` is `false` and the outcome `failed`; the next start completes it, and so does a repeated `member.remove` of the former member by an owner or an administrator.
 
-`session.stop` removes the session's gateway Secret and its redirect URI, so its gateway can neither start again nor sign a researcher in; the namespace, the keys and the reservation stay, and the next launch writes both again.
-The Hub stops the gateway pod.
-`member.remove` deletes the membership and marks the member's session in the project for revocation in one transaction, then revokes the session: it removes the namespace with the OpenShell gateway and the sandboxes, settles and deletes the LiteLLM keys, deletes the gateway Secret and ServiceAccount, removes the redirect URI and deletes the session record.
+`session.stop` removes only the session's gateway Secret and its redirect URI; the namespace, the keys and the reservation stay.
+A gateway that is running keeps serving its signed-in researcher, because the Hub owns the gateway pod and the control service cannot stop it; a gateway that stops cannot start again until the next launch, and the next spawn from the Hub writes both again.
+`member.remove` deletes the membership and marks the member's session in the project for revocation in one transaction, then revokes the session: it removes the namespace with the OpenShell gateway and the sandboxes, which deletes the member's session workspace in that project, settles and deletes the LiteLLM keys, deletes the gateway Secret and ServiceAccount, removes the redirect URI and deletes the session record.
+The volume claim `hw-home-<session>` of the gateway pod stays, because the Hub owns it.
+A launch checks the membership under the session's lock, so a launch that saw the membership before the removal is revoked after it.
 Keycloak still issues and accepts the former member's exchanged tokens until they expire, because it does not consult the registry; the control, data and job services check membership with the registry on every call and refuse them.
 
 #### Operation Journal
 
-Each operation that an authenticated caller sends, applied or refused, is one entry of the operation journal in the service's database.
-An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, the `channel` (`console` for a console token, `session` for a project token), the `operation`, the `outcome` (`applied`, `refused` or `failed`), the `reason` of a refusal, the `previous_hash` of the entry before it and its own `entry_hash`.
+The service journals the decision on each operation that an authenticated caller sends, in the transaction that decides it, in the operation journal in its database.
+An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, the `channel` (`console` for a console token, `agent` for a project token), the `operation`, the `outcome`, the `reason` of a refusal or failure, the `decision` it completes, the `previous_hash` of the entry before it and its own `entry_hash`.
+A refused operation has one entry with the outcome `refused`.
+Project, role and allocation changes commit with one entry with the outcome `applied`.
+A member removal and a session operation commit an entry with the outcome `accepted` before they act, with the membership removal in the same transaction, and then append a second entry whose `decision` is the sequence of the first and whose outcome is `applied`, `refused` or `failed`.
+An accepted entry without a second entry shows an operation whose outcome was not recorded, for example because the service stopped while it acted.
 The hash is the SHA-256 digest of the entry's canonical JSON with `entry_hash` set to null, computed with the hash chain functions of `heartwood.schemas.hash_chain` that the session audit log also uses.
-Project, member, role and allocation changes commit with their entry in one transaction; a session operation acts first, and its entry records the outcome.
-The service verifies the whole chain at each start and does not start when an entry was changed or removed, and it checks the newest entry before each append, refusing the operation with HTTP 500 when it was changed.
+The service verifies the whole chain at each start and does not start when an entry was changed or removed or is not a JSON object, and it checks the newest entry before each append, refusing the operation with HTTP 500 when it was changed.
 Entries name researchers by researcher identifier and hold no subject.
 `GET /v1/journal` returns every entry to an administrator's console token.
-The journal is not signed: a party that can write the database can replace the whole chain with a consistent one.
+
+The journal has these limits:
+
+- It is not signed, so a party that can write the database can replace the whole chain with a consistent one.
+- Nothing records its expected newest entry, so removing the newest entries leaves a chain that verifies.
+- It grows by one refused entry for each refused request of any authenticated caller, without a rate limit, and the service verifies the whole chain at each start and for each `GET /v1/journal`, so both take longer as it grows.
 
 The service's paths, the Hub's user names, the gateways' base paths and the redirect URIs name a researcher by a researcher identifier: `r` followed by 32 hexadecimal digits of the HMAC-SHA-256 of the issuer, a zero byte and the subject, under the key in the Secret `heartwood-researcher-ids`.
 So the subject appears neither in these URLs nor in access logs that record them.
@@ -296,7 +309,8 @@ The service serves only HTTPS on port 8443, with a certificate that the platform
 A Heartwood gateway sends a Keycloak access token that the project client obtained by token exchange for the audience `heartwood-data`, verified like the tokens of the control service.
 The project comes from the token: an object of another project does not exist for the caller and receives HTTP 404, and a researcher who is not a member of the project receives HTTP 403.
 The control service sends a projected service account token with the audience `heartwood-data`, which the data service verifies with a TokenReview, and names the researcher and the project.
-The data service asks the control service's registry for the membership on every call, of the DRS endpoints, the catalog tools and the volume plans, so a removed member is refused while their token is valid; when the control service is unavailable, the DRS endpoints and volume plans answer HTTP 502 and the catalog tools refuse the token.
+The data service asks the control service's registry for the membership on every call of the DRS endpoints, and each catalog tool asks it for the launch context, which it refuses to a non-member, so a removed member is refused while their token is valid; when the control service is unavailable, the DRS endpoints answer HTTP 502 and the catalog tools answer with a tool error.
+A volume plan names a researcher whose membership the control service checked under the session's lock during the launch, so the data service does not ask the control service back.
 
 A URL is a presigned S3 request of the data service's versitygw account `heartwood-data`, signed for one object and the method `GET`.
 It stays valid for 300 seconds, which covers starting the copy pod, plus one second for each MiB of the object, up to one hour.

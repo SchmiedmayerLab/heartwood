@@ -195,11 +195,12 @@ The control service changes projects, members, roles, allocations and sessions t
 
 A project member is a researcher or an owner, and the operator grants the administrator role by subject in the chart values.
 Administrators create projects and set allocations, owners and administrators remove members and set project roles, and members launch, stop and delete their own sessions, administrators any session.
-In the managed mode the chart values seed the registry once and operations change it afterwards; in the values mode the chart values replace it at every start and only session operations are offered.
+In the values mode, the default, the chart values replace the registry at every start and only session operations are offered; in the managed mode the chart values seed it once and operations change it afterwards.
 
-Each decision, applied or refused, is one entry of the operation journal, which carries the hash of the entry before it.
-Registry changes commit with their entry in one transaction, and the service verifies the chain at each start and does not start on a broken one.
-Removing a member revokes the member's session as a deletion does, and the control, data and job services ask the registry on every call, so they refuse the former member's tokens, which Keycloak issued earlier and which stay valid until they expire.
+The service journals each decision in the transaction that makes it, in the operation journal, whose entries carry the hash of the entry before them.
+Registry changes commit with their entry; member removals and session operations commit an accepted entry before they act and record the outcome in a second entry.
+The service verifies the chain at each start and does not start on a broken one; without signed checkpoints, removing the newest entries is not detected.
+Removing a member revokes the member's session as a deletion does, which deletes the member's session workspace in that project, and the control, data and job services ask the registry on every call, so they refuse the former member's tokens, which Keycloak issued earlier and which stay valid until they expire.
 `reference-platform/README.md` lists the operations and the fields of the journal.
 
 ### Worker Launch and Admission
@@ -269,10 +270,10 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Internal authentication | Projected ServiceAccount tokens with one audience per service, verified by TokenReview | No client secret for internal calls |
 | Browser origins | One HTTPS host per researcher and project, under a dedicated DNS zone | Cookies and browser storage of one project's gateway are out of reach of another's |
 | Researcher names | A keyed identifier of issuer and subject in Hub user names, paths and redirect URIs | Subjects stay out of URLs and access logs |
-| Registry source | Managed at runtime with a one-time seed from the chart values, or replaced from them at each start | A platform changes projects and members without a chart upgrade, and an operator who keeps them in values can still do so |
+| Registry source | Replaced from the chart values at each start by default, or managed at runtime with a one-time seed from them | An operator keeps projects and members in values, and a platform that manages them at runtime changes them without a chart upgrade |
 | Platform authorization | One function decides each operation from the registry and the token kind; console tokens name the person and project tokens make no direct change | The console and the agent path share one decision, and no review in the console or in Heartwood grants platform authority |
-| Operation journal | Hash-chained entries in the control service's database, written with the registry change they record and verified at each start | A changed or removed entry is detected with the functions that the session audit log uses; the journal is not signed, so a party that can write the database can rewrite it |
-| Membership checks | The data and job services ask the control service for each call | A removed member is refused at once, without waiting for the expiry of tokens that Keycloak issued earlier |
+| Operation journal | Hash-chained entries in the control service's database, written in the transaction that decides an operation and verified at each start | A changed or removed entry before the newest is detected with the functions that the session audit log uses; the journal is not signed, so a party that can write the database can rewrite it or remove its newest entries |
+| Membership checks | The data and job services ask the control service on each call, the catalog tools through the launch context | A removed member is refused at once, without waiting for the expiry of tokens that Keycloak issued earlier |
 | Object store | versitygw in the cluster on kind and on GKE | One chart path and no cloud storage API or cloud identity in platform services |
 | Large datasets | Read-only Mountpoint volumes of granted, sealed versions; copy at launch for small data | Large data is not copied per session, the reader credential stays outside the worker pod, and a session reads one immutable version |
 | Job executor | Funnel, one server per project in its own namespace, behind the job service's `TesExecutor` interface | An existing GA4GH TES implementation, with per-project credentials, quota and policies; recorded patches add TLS, per-task worker credentials and the GPU count |

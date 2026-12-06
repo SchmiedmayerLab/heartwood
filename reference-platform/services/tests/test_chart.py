@@ -1221,3 +1221,13 @@ def test_chart_passes_worker_runtime_inventory_to_control(tmp_path: Path) -> Non
         json.loads(config["data"]["configuration.json"])["hosted"]["worker"]["runtime_images"]
         == inventory
     )
+
+
+def test_the_values_mode_is_the_default() -> None:
+    configuration = json.loads(
+        _named(_render("values.yaml"), "ConfigMap", "heartwood-control")["data"][
+            "configuration.json"
+        ]
+    )
+    assert configuration["registry_mode"] == "values"
+    assert configuration["administrators"] == []
