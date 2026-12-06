@@ -471,7 +471,7 @@ class HeartwoodTerminalApp(App[None]):
 
     def _sync_projection_details(self, projection: SessionProjection) -> None:
         details = self.query_one("#projection-details", RichLog)
-        lines = format_runtime_lines(projection)
+        lines = format_runtime_lines(self.session.shown(projection))
         details.clear()
         details.display = bool(lines)
         for line in lines:

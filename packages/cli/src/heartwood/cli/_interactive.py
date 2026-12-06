@@ -227,8 +227,11 @@ class InteractiveSession:
         self._numbered_views: tuple[str, ...] = ()
 
     def replay(self) -> SessionProjection:
-        """Return the gateway-owned session projection and remember its view numbers."""
-        projection = self.gateway.session_projection(session_id=self.session_id)
+        """Return the gateway-owned session projection."""
+        return self.gateway.session_projection(session_id=self.session_id)
+
+    def shown(self, projection: SessionProjection) -> SessionProjection:
+        """Record that this terminal shows ``projection``; ``/press`` takes its view numbers."""
         self._numbered_views = tuple(view.event_id for view in projection.views)
         return projection
 
