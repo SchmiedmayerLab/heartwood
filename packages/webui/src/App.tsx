@@ -58,7 +58,7 @@ import { UtilitySheet } from "./components/UtilitySheet";
 import { WorkspaceHeader } from "./components/WorkspaceHeader";
 import { downloadTextFile } from "./downloads";
 import { signOutOfProject } from "./gatewayAccess";
-import { modelProfileLabel, reasoningEffortLabel } from "./modelPresentation";
+import { modelProfileLabel } from "./modelPresentation";
 import {
   requestActivityForCommand,
   type RequestActivity,
@@ -980,11 +980,7 @@ export const App = ({ client, initialSessionId, onSignedOut }: AppProps) => {
           <WorkspaceHeader
             actionModeLabel={activeActionMode?.label ?? "Loading"}
             modelDetail={activeProfile?.model ?? null}
-            reasoningEffortLabel={
-              sessionEffort === null ? null : (
-                reasoningEffortLabel(sessionEffort)
-              )
-            }
+            reasoningEffortLabel={sessionEffort?.label ?? null}
             modelLabel={activeModelLabel}
             modelStatus={modelStatus.kind}
             platformLabel={

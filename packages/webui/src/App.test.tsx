@@ -2808,7 +2808,7 @@ describe("App", () => {
     ).toBeInTheDocument();
     expect(
       within(screen.getByLabelText("Session context")).getByText(
-        "Reasoning effort high (this session)",
+        "high (this session)",
       ),
     ).toBeInTheDocument();
     fireEvent.click(trigger);
@@ -2904,6 +2904,7 @@ describe("App", () => {
       name: "Reasoning effort for this session",
     });
     expect(session).toBeEnabled();
+    expect(session).toHaveTextContent("xhigh, not supported by this route");
     fireEvent.click(session);
     fireEvent.click(
       await screen.findByRole("option", { name: "Use the model profile" }),

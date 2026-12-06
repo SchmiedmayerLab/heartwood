@@ -2436,7 +2436,7 @@ summary:focus-visible {
 .skill-row button,
 .artifact-row button,
 .profile-row > button + button,
-.inline-control button {
+.inline-control button:not([role="combobox"]) {
   width: 36px;
   min-width: 36px;
   height: 36px;

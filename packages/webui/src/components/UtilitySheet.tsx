@@ -540,6 +540,13 @@ const ReasoningEffortControl = ({
       <SelectContent>
         <SelectGroup>
           <SelectItem value={defaultEffort}>{emptyLabel}</SelectItem>
+          {(
+            value !== null && !effort.supported.some((level) => level === value)
+          ) ?
+            <SelectItem value={value}>
+              {value}, not supported by this route
+            </SelectItem>
+          : null}
           {effort.supported.map((level) => (
             <SelectItem key={level} value={level}>
               {level}

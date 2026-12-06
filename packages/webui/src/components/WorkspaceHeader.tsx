@@ -157,7 +157,11 @@ export const WorkspaceHeader = ({
           detail={modelDetail ?? undefined}
         />
         {reasoningEffortLabel ?
-          <ContextFact label="Reasoning effort" value={reasoningEffortLabel} />
+          <ContextFact
+            label="Reasoning effort"
+            labelShown
+            value={reasoningEffortLabel}
+          />
         : null}
         <ContextFact
           label="Action review"
@@ -174,18 +178,24 @@ const ContextFact = ({
   detail,
   icon,
   label,
+  labelShown = false,
   onActivate,
   value,
 }: {
   detail?: string;
   icon?: React.ReactNode;
   label: string;
+  // Shows the label before the value; assistive technology reads it from the term once.
+  labelShown?: boolean;
   onActivate?: () => void;
   value: string;
 }) => {
   const content = (
     <>
       {icon}
+      {labelShown ?
+        <span aria-hidden="true">{label} </span>
+      : null}
       <span title={value}>{value}</span>
     </>
   );

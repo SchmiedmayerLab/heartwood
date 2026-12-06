@@ -6,15 +6,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import type {
-  ModelProfile,
-  ModelSettings,
-  ReasoningEffortState,
-} from "./types";
-
-/** Name the reasoning effort the selected session sends and where it comes from. */
-export const reasoningEffortLabel = (effort: ReasoningEffortState): string =>
-  `Reasoning effort ${effort.label}`;
+import type { ModelProfile, ModelSettings } from "./types";
 
 export const modelProfileLabel = (
   profile: ModelProfile,
