@@ -49,6 +49,7 @@ from heartwood_platform.control.operations import Operations
 from heartwood_platform.control.prices import PriceSheet
 from heartwood_platform.control.project_data import MountedDataset, ProjectData, ProjectDataSettings
 from heartwood_platform.control.registry import NotAMemberError, Project, Registry, Session
+from heartwood_platform.control.requests import RequestLimits, Requests
 from heartwood_platform.control.researchers import read_key, researcher_id
 from heartwood_platform.control.sessions import ProvisionedSession, Sessions, SessionSettings
 from httpx2 import Response
@@ -217,6 +218,17 @@ class Platform:
         self.operations = Operations(
             self.registry, self.journal, launches, self.ledger, _id, clock=lambda: _NOW
         )
+        # The time of platform requests, which tests move forward to expire them.
+        self.now = _NOW
+        self.requests = Requests(
+            self.registry,
+            self.journal,
+            self.operations,
+            self.ledger,
+            _id,
+            RequestLimits(per_session=2, per_requester=3),
+            clock=lambda: self.now,
+        )
         self.client = TestClient(
             create_app(
                 launches,
@@ -231,6 +243,7 @@ class Platform:
                 contexts=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({_DATA, JOBS})),
                 jobs=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({JOBS})),
                 operations=self.operations,
+                requests=self.requests,
             )
         )
 

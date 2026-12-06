@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS session_dataset (
 CREATE TABLE IF NOT EXISTS retiring_session (
     session_id TEXT PRIMARY KEY REFERENCES session (id) ON DELETE CASCADE
 ) STRICT;
+CREATE TABLE IF NOT EXISTS registry_revision (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL
+) STRICT;
 """
 
 
@@ -112,6 +116,53 @@ class RegistryState:
             "SELECT 1 FROM administrator WHERE subject = ?", (subject,)
         ).fetchone()
         return row is not None
+
+    def administrators(self) -> list[str]:
+        """Return the subjects that hold the administrator role."""
+        return [
+            row[0]
+            for row in self.connection.execute("SELECT subject FROM administrator ORDER BY 1")
+        ]
+
+    def owners(self, project: str) -> list[str]:
+        """Return the owners of a project."""
+        return [
+            row[0]
+            for row in self.connection.execute(
+                "SELECT subject FROM member WHERE project_id = ? AND role = 'owner' ORDER BY 1",
+                (project,),
+            )
+        ]
+
+    def has_membership(self, subject: str) -> bool:
+        """Return whether a subject is a member of any project."""
+        row = self.connection.execute(
+            "SELECT 1 FROM member WHERE subject = ? LIMIT 1", (subject,)
+        ).fetchone()
+        return row is not None
+
+    def session_id(self, subject: str, project: str) -> str | None:
+        """Return the identifier of a subject's session in a project, if it has one."""
+        row = self.connection.execute(
+            "SELECT id FROM session WHERE subject = ? AND project_id = ?", (subject, project)
+        ).fetchone()
+        return None if row is None else row[0]
+
+    def revision(self) -> int:
+        """Return the registry revision, which every change to the registry advances."""
+        return _revision(self.connection)
+
+    def advance_revision(self) -> None:
+        """Advance the registry revision in the transaction that changes the registry."""
+        _advance_revision(self.connection)
+
+    def add_member(self, subject: str, project: str, role: Role) -> None:
+        """Make a subject a member of a project with a role."""
+        self.connection.execute(
+            "INSERT INTO member VALUES (?, ?, ?)"
+            " ON CONFLICT (project_id, subject) DO UPDATE SET role = excluded.role",
+            (project, subject, role),
+        )
 
     def role(self, subject: str, project: str) -> Role | None:
         """Return the role of a member in a project, or None for anybody else."""
@@ -215,6 +266,7 @@ class Registry:
         is revoked when the control service starts.
         """
         with self._transaction() as connection:
+            _advance_revision(connection)
             connection.execute("DELETE FROM project")
             for project in projects:
                 connection.execute(
@@ -251,10 +303,15 @@ class Registry:
 
     def set_administrators(self, subjects: Iterable[str]) -> None:
         """Replace the administrators with the subjects that the operator named."""
+        named = set(subjects)
         with self._transaction() as connection:
+            current = {row[0] for row in connection.execute("SELECT subject FROM administrator")}
+            if current == named:
+                return
+            _advance_revision(connection)
             connection.execute("DELETE FROM administrator")
             connection.executemany(
-                "INSERT INTO administrator VALUES (?)", [(subject,) for subject in set(subjects)]
+                "INSERT INTO administrator VALUES (?)", [(subject,) for subject in named]
             )
 
     def subjects(self) -> list[str]:
@@ -360,3 +417,15 @@ class Registry:
             connection.execute(
                 "DELETE FROM session WHERE subject = ? AND project_id = ?", (subject, project)
             )
+
+
+def _revision(connection: sqlite3.Connection) -> int:
+    row = connection.execute("SELECT revision FROM registry_revision WHERE id = 1").fetchone()
+    return 0 if row is None else int(row[0])
+
+
+def _advance_revision(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "INSERT INTO registry_revision VALUES (1, 1)"
+        " ON CONFLICT (id) DO UPDATE SET revision = revision + 1"
+    )

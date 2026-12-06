@@ -12,6 +12,7 @@ import logging
 import ssl
 import sys
 import tempfile
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -49,6 +50,7 @@ from heartwood_platform.control.operations import Amount, Operations, ProjectId,
 from heartwood_platform.control.prices import PriceSheet
 from heartwood_platform.control.project_data import ProjectData, ProjectDataSettings
 from heartwood_platform.control.registry import Project, Registry
+from heartwood_platform.control.requests import RequestLimits, Requests
 from heartwood_platform.control.researchers import read_key, researcher_id
 from heartwood_platform.control.sessions import ApiServerAddress, Sessions, SessionSettings
 
@@ -108,6 +110,14 @@ class InferenceSettings(_Settings):
         if Decimal(self.session_reservation) == 0:
             raise ValueError("session_reservation must be positive")
         return self
+
+
+class RequestSettings(_Settings):
+    """How many platform requests may wait, and how long each waits for its decision."""
+
+    waiting_per_session: int = Field(default=5, ge=1, le=100)
+    waiting_per_requester: int = Field(default=10, ge=1, le=1000)
+    lifetime_hours: int = Field(default=168, ge=1, le=24 * 90)
 
 
 class ApiServerSettings(_Settings):
@@ -177,6 +187,7 @@ class Settings(_Settings):
     administrators: frozenset[Subject] = frozenset()
     # The client of the platform console, whose tokens name the person and no project.
     console_client: str | None = None
+    requests: RequestSettings = RequestSettings()
     synthetic_prices: PriceSheet
     inference: InferenceSettings
     # How project data volumes are filled; without it, sessions get none.
@@ -384,6 +395,13 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
         ),
     )
     launches.reconcile_grants()
+    operations = Operations(
+        registry,
+        journal,
+        launches,
+        ledger,
+        lambda subject: researcher_id(issuer, subject, researcher_key),
+    )
     return create_app(
         launches,
         ResearcherTokens(
@@ -406,12 +424,18 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
         jobs=ServiceTokens(kubernetes.review_token, settings.audience, settings.job_callers)
         if settings.job_callers
         else None,
-        operations=Operations(
+        operations=operations,
+        requests=Requests(
             registry,
             journal,
-            launches,
+            operations,
             ledger,
             lambda subject: researcher_id(issuer, subject, researcher_key),
+            RequestLimits(
+                per_session=settings.requests.waiting_per_session,
+                per_requester=settings.requests.waiting_per_requester,
+                lifetime=timedelta(hours=settings.requests.lifetime_hours),
+            ),
         ),
     )
 

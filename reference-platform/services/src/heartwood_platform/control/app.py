@@ -13,6 +13,9 @@ of each batch task by its project and operation identifier.
 A Heartwood gateway calls with a researcher's exchanged token, which names both, and
 reaches the planning tools over MCP with the same token. The platform console calls with
 a console token, which names the person, for platform operations and the journal.
+Requests that another person decides take either token: a console token, or a project
+token from a session's gateway that names the session's project and an operation
+identifier; decisions on them take a console token.
 """
 
 from __future__ import annotations
@@ -72,6 +75,15 @@ from heartwood_platform.control.planning import MCP_PATH, UNAVAILABLE, create_pl
 from heartwood_platform.control.prices import PriceSheet, UnpricedError, task_rate
 from heartwood_platform.control.project_data import DatasetDeniedError
 from heartwood_platform.control.registry import NotAMemberError
+from heartwood_platform.control.requests import (
+    DecisionBody,
+    Observed,
+    ProposalBody,
+    Requests,
+    SubmissionBody,
+    WithdrawalBody,
+)
+from heartwood_platform.control.requests import OperationId as RequestOperationId
 from heartwood_platform.control.sessions import SessionError
 
 _LOGGER = logging.getLogger(__name__)
@@ -84,6 +96,7 @@ _REQUEST_BYTES = 4096
 OperationId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")]
 _OPERATION_ID = TypeAdapter(OperationId)
 _PLATFORM_OPERATION: TypeAdapter[Operation] = TypeAdapter(Operation)
+_REQUEST_OPERATION_ID = TypeAdapter(RequestOperationId)
 # The longest run of a task that the job service admits, in seconds.
 _MAX_TASK_SECONDS = 7 * 24 * 3600
 
@@ -147,6 +160,7 @@ def create_app(
     contexts: ServiceTokens | None = None,
     jobs: ServiceTokens | None = None,
     operations: Operations | None = None,
+    requests: Requests | None = None,
 ) -> Starlette:
     """Build the application around the launch service, the prices and the verifiers.
 
@@ -156,7 +170,8 @@ def create_app(
     service and the job service for their operation observations. ``jobs`` accepts the
     job service, which reserves and settles the compute budgets of batch tasks.
     ``operations`` applies the platform operations of console tokens and serves the
-    journal to administrators; without it, neither is offered.
+    journal to administrators; without it, neither is offered. ``requests`` proposes,
+    accepts and decides platform requests; without it, none are offered.
     """
     if prices.denomination != ledger.denomination:
         raise ValueError("Price sheet and ledger denominations differ")
@@ -168,7 +183,9 @@ def create_app(
             except AuthenticationError:
                 return _error(401, "authentication failed")
             except OperationRefusedError as refused:
-                return _error(refused.status, refused.reason)
+                return JSONResponse(
+                    {"error": refused.reason, **refused.details}, status_code=refused.status
+                )
             except JournalIntegrityError as error:
                 _LOGGER.error("%s", error)
                 return _error(500, "the operation journal does not verify")
@@ -319,6 +336,79 @@ def create_app(
         entries = operations.journal_entries()
         return JSONResponse({"entries": entries})
 
+    def offered_requests() -> Requests:
+        if requests is None:
+            raise AuthenticationError("no platform requests are offered")
+        return requests
+
+    def request_kinds(request: Request) -> Response:
+        service = offered_requests()
+        caller = researchers.verify_caller(_bearer(request))
+        project = _PROJECT_ID.validate_python(request.path_params["project"])
+        return JSONResponse(
+            {
+                "request_kinds": [
+                    {"kind": kind, "deciding_role": role}
+                    for kind, role in service.offered(caller, project)
+                ]
+            }
+        )
+
+    def propose_request(request: Request, body: bytes) -> Response:
+        service = offered_requests()
+        caller = researchers.verify_caller(_bearer(request))
+        proposed = service.propose(caller, ProposalBody.model_validate_json(body))
+        return JSONResponse(proposed.model_dump(mode="json"))
+
+    def submit_request(request: Request, body: bytes) -> Response:
+        service = offered_requests()
+        caller = researchers.verify_caller(_bearer(request))
+        submitted = service.submit(caller, SubmissionBody.model_validate_json(body))
+        return JSONResponse(service.json(submitted))
+
+    def observed_json(service: Requests, observed: Observed) -> Response:
+        return JSONResponse(
+            {
+                "operation_id": observed.operation_id,
+                "status": observed.status,
+                "reason": observed.reason,
+                "request": None if observed.request is None else service.json(observed.request),
+            }
+        )
+
+    def observe_request(request: Request) -> Response:
+        service = offered_requests()
+        caller = researchers.verify_caller(_bearer(request))
+        operation_id = _REQUEST_OPERATION_ID.validate_python(request.path_params["operation"])
+        project = request.query_params.get("project_id")
+        return observed_json(
+            service,
+            service.observe(
+                caller,
+                operation_id,
+                None if project is None else _PROJECT_ID.validate_python(project),
+            ),
+        )
+
+    def withdraw_request(request: Request, body: bytes) -> Response:
+        service = offered_requests()
+        caller = researchers.verify_caller(_bearer(request))
+        return observed_json(
+            service, service.withdraw(caller, WithdrawalBody.model_validate_json(body))
+        )
+
+    def pending_requests(request: Request) -> Response:
+        service = offered_requests()
+        caller = researchers.verify_caller(_bearer(request))
+        return JSONResponse({"requests": [service.json(item) for item in service.pending(caller)]})
+
+    def decide_request(request: Request, body: bytes) -> Response:
+        service = offered_requests()
+        caller = researchers.verify_caller(_bearer(request))
+        sequence: int = request.path_params["request"]
+        decided = service.decide(caller, sequence, DecisionBody.model_validate_json(body))
+        return JSONResponse(service.json(decided))
+
     def job_request(
         request: Request, body: bytes, *, settlement: bool = False
     ) -> tuple[str, str, JobUsage]:
@@ -432,6 +522,13 @@ def create_app(
             Route("/v1/projects/{project}/membership", bounded(membership), methods=["POST"]),
             Route("/v1/operations", bounded(operation), methods=["POST"]),
             Route("/v1/journal", handled(journal)),
+            Route("/v1/projects/{project}/request-kinds", handled(request_kinds)),
+            Route("/v1/requests/proposals", bounded(propose_request), methods=["POST"]),
+            Route("/v1/requests", bounded(submit_request), methods=["POST"]),
+            Route("/v1/requests", handled(pending_requests)),
+            Route("/v1/requests/withdrawals", bounded(withdraw_request), methods=["POST"]),
+            Route("/v1/requests/operations/{operation}", handled(observe_request)),
+            Route("/v1/requests/{request:int}/decision", bounded(decide_request), methods=["POST"]),
             Route("/v1/projects/{project}/job-quotes", bounded(quote_job), methods=["POST"]),
             Route(
                 "/v1/projects/{project}/job-reservations/{operation}",

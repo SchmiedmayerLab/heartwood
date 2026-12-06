@@ -241,6 +241,14 @@ class Ledger:
         )
 
     @staticmethod
+    def allocated(connection: sqlite3.Connection, project: str, category: Category) -> Decimal:
+        """Return the amount allocated to one budget, read in the caller's transaction."""
+        row = connection.execute(
+            "SELECT allocated FROM budget WHERE id = ?", (budget_id(project, category),)
+        ).fetchone()
+        return Decimal(0) if row is None else Decimal(row[0])
+
+    @staticmethod
     def _balance(connection: sqlite3.Connection, row: tuple[str, str, str, str, int]) -> Balance:
         identifier, project, category, allocated, revision = row
         reserved = spent = estimated = Decimal(0)

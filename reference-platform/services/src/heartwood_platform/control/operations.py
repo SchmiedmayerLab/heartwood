@@ -199,11 +199,26 @@ def authorize(
 class OperationRefusedError(Exception):
     """The operation was refused; ``status`` is the HTTP status that reports it."""
 
-    def __init__(self, status: int, reason: str) -> None:
-        """Refuse with a reason for the caller."""
+    def __init__(self, status: int, reason: str, details: dict[str, object] | None = None) -> None:
+        """Refuse with a reason for the caller and what it may need to propose again."""
         super().__init__(reason)
         self.status = status
         self.reason = reason
+        self.details = details or {}
+
+
+@dataclass(frozen=True)
+class Approval:
+    """A person's approval of a waiting request, applied by the operation it requested.
+
+    ``check`` runs first in the deciding transaction and refuses a request that is no
+    longer waiting, current or the decider's to decide; ``applied`` records the request
+    as applied in the same transaction. ``request`` is the sequence of its waiting entry.
+    """
+
+    request: int
+    check: Callable[[RegistryState], None]
+    applied: Callable[[RegistryState], None]
 
 
 @dataclass
@@ -244,8 +259,22 @@ class Operations:
         """Return the verified journal."""
         return self._journal.entries()
 
-    def run(self, operation: Operation, caller: Researcher | ConsoleUser) -> Result:
-        """Decide and apply an operation, journal it, and return its newest journal entry."""
+    def subject_of(self, researcher: str) -> str | None:
+        """Return the subject of a researcher identifier, or None for nobody known."""
+        return self._subject(researcher)
+
+    def run(
+        self,
+        operation: Operation,
+        caller: Researcher | ConsoleUser,
+        *,
+        approval: Approval | None = None,
+    ) -> Result:
+        """Decide and apply an operation, journal it, and return its newest journal entry.
+
+        With ``approval``, the caller decides a waiting request by applying the operation
+        it requested, and every entry names the request.
+        """
         actor = self._researcher_id(caller.subject)
         channel: Channel = "agent" if isinstance(caller, Researcher) else "console"
         recorded = operation.model_dump(mode="json")
@@ -270,29 +299,23 @@ class Operations:
                 outcome=outcome,
                 reason=reason,
                 decision=decision,
+                request=None if approval is None else approval.request,
             )
             sequence = entry["sequence"]
             assert isinstance(sequence, int)
             return sequence
 
-        refusal: OperationRefusedError | None = None
         with self._registry.change() as state:
-            decision = authorize(operation, caller, actor, state)
-            if not decision.allowed:
-                assert decision.reason is not None
-                refusal = OperationRefusedError(403, decision.reason)
-            elif target is None:
-                refusal = OperationRefusedError(404, "no such researcher")
-            elif operation.kind in REGISTRY_KINDS:
-                try:
-                    self._change(operation, target, state)
-                except OperationRefusedError as refused:
-                    refusal = refused
+            refusal = self._refusal(operation, caller, actor, target, state, approval)
             if refusal is not None:
                 append(state, "refused", refusal.reason)
             else:
+                if operation.kind in REGISTRY_KINDS:
+                    state.advance_revision()
                 # The decision is journaled before anything acts on it.
                 sequence = append(state, "accepted" if acting else "applied")
+                if approval is not None:
+                    approval.applied(state)
         if refusal is not None:
             raise refusal
         assert target is not None
@@ -310,6 +333,31 @@ class Operations:
             return Result(failed, "failed", {"revoked": False})
         assert isinstance(operation, _SessionOperation)
         return self._session(operation, target, complete)
+
+    def _refusal(
+        self,
+        operation: Operation,
+        caller: Researcher | ConsoleUser,
+        actor: str,
+        target: str | None,
+        state: RegistryState,
+        approval: Approval | None,
+    ) -> OperationRefusedError | None:
+        """Decide an operation and apply a registry change; return why it was refused."""
+        try:
+            if approval is not None:
+                approval.check(state)
+            decision = authorize(operation, caller, actor, state)
+            if not decision.allowed:
+                assert decision.reason is not None
+                raise OperationRefusedError(403, decision.reason)
+            if target is None:
+                raise OperationRefusedError(404, "no such researcher")
+            if operation.kind in REGISTRY_KINDS:
+                self._change(operation, target, state)
+        except OperationRefusedError as refused:
+            return refused
+        return None
 
     def _subject(self, researcher: str) -> str | None:
         try:
