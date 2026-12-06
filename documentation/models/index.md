@@ -47,7 +47,8 @@ heartwood doctor
 
 A model route can declare the reasoning-effort levels it accepts, such as `low`, `medium` and `high`.
 An operator declares them for a deployment connection in [`[model_metadata]`](../reference/configuration.md#model-connections); a profile added with `heartwood models add` declares them with `--reasoning-efforts`.
-The **OpenAI API** and **Anthropic** connections carry a built-in list for the OpenAI o3, o3-mini, o4-mini, GPT-5 family, GPT-5 Pro and GPT-6 models and the Anthropic Claude 4.5 and later models, following the model metadata that OpenHands reads through LiteLLM; other models of these connections, such as the Codex variants, accept no selection.
+The **OpenAI API** and **Anthropic** connections carry a built-in list of the models whose levels the model metadata that OpenHands reads through LiteLLM declares: the OpenAI o3, o3-mini and o4-mini models, the GPT-5, GPT-5.1, GPT-5.2, GPT-5.4, GPT-5.5 and GPT-5.6 families, GPT-5, GPT-5.2, GPT-5.4 and GPT-5.5 Pro, GPT-5.3 Codex, the GPT-6 models and `chat-latest`, and the Anthropic Claude Sonnet, Opus and Haiku 4.5, Sonnet and Opus 4.6, Opus 4.7 and 4.8, and the Claude Opus, Sonnet, Haiku, Fable and Mythos 5 models.
+Other models of these connections, such as the other Codex variants, accept no selection.
 A level can be set at two places, and the gateway stores both:
 
 - The model profile's level applies to every session; set it with `heartwood models effort LEVEL`, in **Settings → Models** in the browser, or with `session.select_profile_reasoning_effort("low")` in a notebook.
@@ -55,7 +56,8 @@ A level can be set at two places, and the gateway stores both:
 
 `heartwood models effort default` and `select_profile_reasoning_effort(None)` remove the profile's level; `/effort profile` and `select_reasoning_effort(None)` make the session use the profile's level again.
 A change applies from the next agent turn, and every interface shows the session's level and whether it comes from the session or the model profile.
-The profile's level cannot change, and a model profile cannot be saved, while any session is running, paused or waiting for review, because the change restarts the session services; a session's level cannot change while that session is.
+The profile's level cannot change, and a model profile cannot be saved, while any session of the same Heartwood process is running, paused or waiting for review, because the change restarts the session services; a session's level cannot change while that session is.
+The check covers only the sessions of the process that makes the change: `heartwood models effort` and `heartwood models add` run in their own process and are not refused while a terminal or browser interface has work in progress, and that interface then applies the change at the session's next command.
 
 Heartwood refuses a level the route does not declare, and any level on a route that declares none, with the same message in every interface; it never sends another level instead.
 A ChatGPT subscription route accepts no level, because OpenHands sends none on it.

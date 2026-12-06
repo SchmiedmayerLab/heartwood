@@ -17,15 +17,18 @@ import argparse
 import json
 import socket
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from typing import cast
 from uuid import uuid4
 
 import pytest
 import tomli_w
-from openhands.sdk import LLM
+from openhands.sdk import LLM, Message, TextContent
 from openhands.sdk.llm.options.chat_options import select_chat_options
 from openhands.sdk.llm.options.responses_options import select_responses_options
 
@@ -36,6 +39,7 @@ from heartwood.gateway import (
     ModelProfile,
     ModelSettingsError,
     OpenHandsSdkBackend,
+    ProjectContext,
     RestGateway,
     RestRequest,
     SessionGateway,
@@ -55,6 +59,7 @@ from heartwood.gateway._openhands_sdk import _llm_options
 from heartwood.gateway._subscriptions import OPENAI_SUBSCRIPTION_ENDPOINT
 from heartwood.gateway.platform_fakes import INFERENCE_API_KEY, FakeInference, serve
 from heartwood.notebook import NotebookSession, build_widget_spec
+from heartwood.schemas import ReasoningEffort
 from heartwood.session import CommandKind, EventKind, SessionCommand, SessionEvent, new_command_id
 
 _KEY = "HEARTWOOD_SYNTHETIC_PLATFORM_KEY"
@@ -562,11 +567,19 @@ def test_built_in_level_tables_agree_with_the_bundled_model_map(
 def test_the_openhands_default_is_derived_offline_and_never_recorded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def refuse(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("a model-feature lookup opened a network connection")
+    # Lookups swallow errors, so every attempt is recorded instead of only raised.
+    attempts: list[str] = []
 
-    monkeypatch.setattr(socket.socket, "connect", refuse)
-    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    def record(name: str) -> Callable[..., None]:
+        def attempt(*_args: object, **_kwargs: object) -> None:
+            attempts.append(name)
+            raise OSError("network access is blocked in this test")
+
+        return attempt
+
+    monkeypatch.setattr(socket.socket, "connect", record("connect"))
+    monkeypatch.setattr(socket.socket, "connect_ex", record("connect_ex"))
+    monkeypatch.setattr(socket, "getaddrinfo", record("getaddrinfo"))
     openhands_default_reasoning_effort.cache_clear()
     known = reasoning_effort_projection(
         _built_in_profile("openai", "gpt-5"), BUILT_IN_MODEL_CONNECTIONS
@@ -590,9 +603,16 @@ def test_the_openhands_default_is_derived_offline_and_never_recorded(
     assert (proxied["openhands_default"], proxied["openhands_default_known"]) == (None, False)
     assert "not known in advance" in proxied["summary"]
     assert known["label"] == "not selected (OpenHands default high)"
-    # Providers whose model metadata can come from the endpoint are not looked up.
-    for model in ("huggingface/meta-llama/Llama-3", "ollama_chat/qwen3", "lemonade/x"):
+    # Providers whose model metadata or sign-in can reach the network are not looked up.
+    for model in (
+        "huggingface/meta-llama/Llama-3",
+        "ollama_chat/qwen3",
+        "lemonade/x",
+        "github_copilot/gpt-5",
+        "chatgpt/gpt-5",
+    ):
         assert openhands_default_reasoning_effort(model, None) == (False, None)
+    assert attempts == []
 
 
 def _session_route(session_id: str, level: str | None) -> RestRequest:
@@ -732,3 +752,156 @@ def test_a_stale_session_override_is_refused_until_it_is_cleared(
     assert cleared.message is not None
     assert cleared.message.endswith("/effort LEVEL, or /effort profile")
     assert [body.get("reasoning_effort") for body in fake.chat_requests] == [None]
+
+
+class _CapturingMessages:
+    """A loopback Anthropic Messages endpoint that records each request body and refuses it."""
+
+    def __init__(self) -> None:
+        self.bodies: list[dict[str, object]] = []
+        capture = self.bodies
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("content-length", "0"))
+                capture.append(json.loads(self.rfile.read(length) or b"{}"))
+                self.send_response(400)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    b'{"type":"error","error":{"type":"invalid_request_error","message":"x"}}'
+                )
+
+            def log_message(self, *_args: object) -> None:
+                return None
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+
+
+@pytest.fixture
+def messages(monkeypatch: pytest.MonkeyPatch) -> Iterator[_CapturingMessages]:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    endpoint = _CapturingMessages()
+    try:
+        yield endpoint
+    finally:
+        endpoint.server.shutdown()
+
+
+def _anthropic_request(
+    endpoint: _CapturingMessages, model: str, level: str | None
+) -> dict[str, object]:
+    profile = ModelProfile(
+        profile_id="anthropic",
+        model=f"anthropic/{model}",
+        policy_endpoint="https://api.anthropic.com/v1/messages",
+        base_url=endpoint.base_url,
+        api_key_env="ANTHROPIC_API_KEY",
+        reasoning_effort=cast(ReasoningEffort | None, level),
+    )
+    options = _llm_options(profile, api_key="synthetic", extra_body={})
+    llm = LLM(**{**options, "num_retries": 0})
+    count = len(endpoint.bodies)
+    with suppress(Exception):
+        llm.completion([Message(role="user", content=[TextContent(text="Synthetic request.")])])
+    body = endpoint.bodies[count]
+    return {
+        key: body[key] for key in ("thinking", "output_config", "reasoning_effort") if key in body
+    }
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-sonnet-4-5",  # manual thinking with a token budget
+        "claude-haiku-4-5",  # manual thinking with a token budget
+        "claude-sonnet-4-6",  # output effort next to manual thinking
+        "claude-opus-4-7",  # adaptive thinking with an output effort
+    ],
+)
+def test_a_selected_level_changes_the_anthropic_request_for_each_thinking_mode(
+    messages: _CapturingMessages, model: str
+) -> None:
+    requests = {
+        level: _anthropic_request(messages, model, level) for level in (None, "low", "high")
+    }
+
+    assert requests["low"] != requests["high"]
+    assert requests["low"] != requests[None]
+    # The level reaches Anthropic through its own fields, never as a raw parameter.
+    assert all("reasoning_effort" not in request for request in requests.values())
+
+
+def test_changes_are_refused_while_a_session_waits_for_review(tmp_path: Path) -> None:
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={}, backend_id="deterministic")
+    try:
+        gateway.initialize_project()
+        profile = ModelProfile(
+            profile_id="synthetic-local",
+            model="openai/synthetic-local",
+            policy_endpoint="http://127.0.0.1:8765/v1/chat/completions",
+            base_url="http://127.0.0.1:8765/v1",
+            credential_kind="none",
+            reasoning_efforts=("low", "high"),
+        )
+        gateway.save_model_profile(profile)
+        gateway.select_model_profile(profile.profile_id)
+        waiting = gateway.create_session("Waiting")["session_id"]
+        idle = gateway.create_session("Idle")["session_id"]
+        result = gateway.handle(
+            SessionCommand(
+                command_id="waiting-chat",
+                session_id=waiting,
+                kind=CommandKind.CHAT,
+                actor_id="synthetic-user",
+                created_at="2026-12-01T00:00:00Z",
+                payload={"prompt": "inspect the synthetic project"},
+            )
+        )
+        assert EventKind.CONFIRMATION_REQUESTED in {event.kind for event in result.events}
+
+        refusals = []
+        for change in (
+            lambda: gateway.select_reasoning_effort("low"),
+            lambda: gateway.save_model_profile(replace(profile, reasoning_effort="low")),
+            lambda: gateway.select_session_reasoning_effort(waiting, "low"),
+        ):
+            with pytest.raises(ModelSettingsError) as refused:
+                change()
+            refusals.append(str(refused.value))
+        selected = gateway.select_session_reasoning_effort(idle, "low")
+    finally:
+        gateway.stop()
+
+    assert refusals == [
+        "finish or resolve active session work before changing the reasoning effort",
+        "finish or resolve active session work before saving a model profile",
+        "finish or resolve this session's active work before changing its reasoning effort",
+    ]
+    assert (selected["selected"], selected["source"]) == ("low", "session")
+
+
+def test_an_edited_unknown_session_level_is_refused_at_the_turn(
+    gateway: SessionGateway, inference: tuple[FakeInference, str]
+) -> None:
+    fake, _base_url = inference
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    session_id = gateway.create_session("Edited")["session_id"]
+    metadata = gateway.sessions_root / session_id / "metadata.json"
+    stored = json.loads(metadata.read_text())
+    metadata.write_text(json.dumps({**stored, "reasoning_effort": "turbo"}))
+
+    projection = gateway.session_reasoning_effort(session_id)
+    events = _turn(gateway, session_id, "Answer without tools.")
+
+    refusal = (
+        "unknown reasoning effort: turbo; "
+        "Heartwood recognizes none, minimal, low, medium, high, xhigh, max"
+    )
+    assert projection["summary"].startswith(refusal[:1].upper() + refusal[1:])
+    assert [
+        event.payload.get("reason") for event in events if event.kind == EventKind.ERROR_RECORDED
+    ] == [refusal]
+    assert fake.chat_requests == []

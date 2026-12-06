@@ -2837,6 +2837,7 @@ class SessionGateway:
             model_settings=configuration.model_settings,
             selected_model=configuration.local_model,
             managed_inference=configuration.managed_inference,
+            session_reasoning_effort=configuration.session_reasoning_effort,
             session_id=session_id,
             worker_context=worker_context if self._worker_plan_factory is not None else None,
         )
@@ -2949,6 +2950,7 @@ class SessionGateway:
         session_id: str,
         worker_context: Callable[[], WorkerConversationContext] | None = None,
         managed_inference: bool = False,
+        session_reasoning_effort: str | None = None,
     ) -> AgentBackend:
         backend_id = self.backend_id
         if backend_id in {"deterministic", "deterministic-local"}:
@@ -2990,15 +2992,16 @@ class SessionGateway:
                 max_output_tokens=declared.max_output_tokens or profile.max_output_tokens,
             )
         # A session's override replaces the profile level; the route check covers both.
-        profile = effective_reasoning_profile(
-            profile, self.session_catalog.reasoning_effort(session_id)
-        )
+        # A refused level keeps the profile's own, so the backend is built and refuses turns.
+        effective = effective_reasoning_profile(profile, session_reasoning_effort)
         try:
-            require_supported_reasoning_effort(profile, self._model_connections.values())
+            require_supported_reasoning_effort(effective, self._model_connections.values())
         except ModelSettingsError as error:
             reasoning_effort_error: str | None = str(error)
+            profile = replace(profile, reasoning_effort=None)
         else:
             reasoning_effort_error = None
+            profile = effective
         tool_parser = self.env.get("HEARTWOOD_VLLM_TOOL_PARSER") if managed_inference else None
         native_tool_calling = None if declared is None else declared.supports_tool_calls
         if selected_model is not None:

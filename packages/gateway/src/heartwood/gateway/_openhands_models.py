@@ -77,16 +77,13 @@ def openhands_default_reasoning_effort(model: str, base_url: str | None) -> tupl
     prepare_openhands_import()
     try:
         provider: Any = import_module("openhands.sdk.llm.utils.openhands_provider")
-        litellm: Any = import_module("litellm")
         info: Any = import_module("openhands.sdk.llm.utils.model_info")
         features: Any = import_module("openhands.sdk.llm.utils.model_features")
         llm: Any = import_module("openhands.sdk.llm.llm")
-        routed = provider.litellm_call_kwargs(model, base_url)
-        try:
-            _bare, provider_id, _key, _base = litellm.get_llm_provider(model=routed["model"])
-        except Exception:
-            return False, None
-        if provider_id not in _STATIC_MODEL_INFO_PROVIDERS:
+        routed = str(provider.litellm_call_kwargs(model, base_url)["model"])
+        # The provider is read from the model prefix: resolving it through LiteLLM can
+        # start a provider's sign-in, such as the GitHub Copilot device-code flow.
+        if routed.partition("/")[0] not in _STATIC_MODEL_INFO_PROVIDERS:
             return False, None
         model_info = info.get_litellm_model_info(None, base_url, model)
         supported = features.get_features(model, model_info=model_info).supports_reasoning_effort

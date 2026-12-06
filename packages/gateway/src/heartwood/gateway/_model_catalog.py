@@ -39,6 +39,7 @@ from heartwood.gateway._subscriptions import (
 )
 from heartwood.model_policy import ModelPolicyEngine, PolicyInputError, normalize_endpoint
 from heartwood.schemas import (
+    REASONING_EFFORTS,
     ModelCallDecision,
     ModelConnectionManifest,
     ModelConnectionsManifest,
@@ -413,12 +414,25 @@ _OPENAI_LEVELS: _LevelTable = (
     # (https://platform.openai.com/docs/guides/reasoning; o3 flags none and minimal false).
     (("o3", "o3-mini", "o4-mini"), ("low", "medium", "high")),
     # supports_minimal_reasoning_effort true, none and xhigh false.
-    (("gpt-5", "gpt-5-mini", "gpt-5-nano"), ("minimal", "low", "medium", "high")),
+    (("gpt-5", "gpt-5-chat", "gpt-5-mini", "gpt-5-nano"), ("minimal", "low", "medium", "high")),
+    # reasoning_effort_levels ["medium"].
+    (("chat-latest",), ("medium",)),
     # supports_none_reasoning_effort true, minimal and xhigh false.
     (("gpt-5.1",), ("none", "low", "medium", "high")),
     # none and xhigh true, minimal false.
     (
-        ("gpt-5.2", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.5", "gpt-5.6"),
+        (
+            "gpt-5.2",
+            "gpt-5.3-codex",
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-5.4-nano",
+            "gpt-5.5",
+            "gpt-5.6",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+        ),
         ("none", "low", "medium", "high", "xhigh"),
     ),
     # reasoning_effort_levels ["high"].
@@ -449,6 +463,9 @@ _ANTHROPIC_LEVELS: _LevelTable = (
             "claude-haiku-5-5",
             "claude-fable-5",
             "claude-fable-5-1",
+            "claude-mythos-5",
+            "claude-mythos-5-1",
+            "claude-mythos-preview",
         ),
         ("low", "medium", "high", "xhigh", "max"),
     ),
@@ -500,6 +517,10 @@ def require_supported_reasoning_effort(
     level = profile.reasoning_effort
     if level is None:
         return
+    if level not in REASONING_EFFORTS:
+        # A level stored outside the gateway, such as an edited session file, is refused here.
+        known = ", ".join(REASONING_EFFORTS)
+        raise ModelSettingsError(f"unknown reasoning effort: {level}; Heartwood recognizes {known}")
     supported = route_reasoning_efforts(profile, connections)
     if not supported:
         raise ModelSettingsError(
