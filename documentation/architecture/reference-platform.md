@@ -194,8 +194,13 @@ The control service changes projects, members, roles, allocations and sessions t
 - A project token of a session's gateway names the researcher and the project of its client and makes no direct change.
 
 A project member is a researcher or an owner, and the operator grants the administrator role by subject in the chart values.
-Administrators create projects and set allocations, owners and administrators remove members and set project roles, and members launch, stop and delete their own sessions, administrators any session.
-In the values mode, the default, the chart values replace the registry at every start and only session operations are offered; in the managed mode the chart values seed it once and operations change it afterwards.
+Administrators create projects and set allocations, owners and administrators invite and remove members and set project roles, and members launch, stop and delete their own sessions, administrators any session.
+In the managed mode, the default, the chart values seed the registry once and operations and invitations change it afterwards; in the values mode the chart values replace it at every start and only session operations are offered.
+
+An invitation is a single-use code for a project and a role that the inviting owner or administrator receives once, in the answer to the invitation.
+The registry keeps only its digest, and of an expected email address only the digest; when the realm verifies email addresses, an invitation names the address unless the inviter states that anybody may redeem it.
+A person signs in at the console client and redeems the code with the console token, which makes the token's subject a member; a bound invitation needs that address as the token's verified email claim.
+Invitations expire, and failed redemptions are limited per subject.
 
 The service journals each decision in the transaction that makes it, in the operation journal, whose entries carry the hash of the entry before them.
 Registry changes commit with their entry; member removals and session operations commit an accepted entry before they act and record the outcome in a second entry.
@@ -286,6 +291,7 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Registry source | Replaced from the chart values at each start by default, or managed at runtime with a one-time seed from them | An operator keeps projects and members in values, and a platform that manages them at runtime changes them without a chart upgrade |
 | Platform authorization | One function decides each operation from the registry and the token kind; console tokens name the person and project tokens make no direct change | The console and the agent path share one decision, and no review in the console or in Heartwood grants platform authority |
 | Operation journal | Hash-chained entries in the control service's database, written in the transaction that decides an operation and verified at each start | A changed or removed entry before the newest is detected with the functions that the session audit log uses; the journal is not signed, so a party that can write the database can rewrite it or remove its newest entries |
+| Member invitations | Single-use codes shown once to the inviter, kept as digests, redeemed with a console token and bound to a verified email claim by default when the realm verifies email | A person who is not a member yet joins without a Keycloak user lookup, so the control service keeps only `manage-clients`; the code never reaches an agent or the journal |
 | Platform requests | Changes that another person decides, proposed against the registry state they depend on and recorded by the control service until submission | Project tokens and console tokens share the kinds and deciders, and a registry change between the proposal and the submission refuses the submission, which a call that carries only the change could not show |
 | Membership checks | The data and job services ask the control service on each call, the catalog tools through the launch context | A removed member is refused at once, without waiting for the expiry of tokens that Keycloak issued earlier |
 | Object store | versitygw in the cluster on kind and on GKE | One chart path and no cloud storage API or cloud identity in platform services |

@@ -126,10 +126,10 @@ A member is an OpenID Connect subject in the form the provider issues it: 1 to 2
 
 | Mode | At start | Platform operations |
 |---|---|---|
-| `values` (default) | The chart value `projects` replaces the projects, members, owners and budgets at each start | Session launch, stop and deletion; project, member, role and allocation changes are refused |
-| `managed` | The chart value `projects` seeds the registry and the budgets at the first start; later starts keep the registry's state | Every kind |
+| `managed` (default) | The chart value `projects` seeds the registry and the budgets at the first start; later starts keep the registry's state | Every kind, and invitations |
+| `values` | The chart value `projects` replaces the projects, members, owners and budgets at each start | Session launch, stop and deletion; project, member, invitation, role and allocation changes are refused |
 
-The platform operations add no members to an existing project, so in the managed mode its members are those of the first start, less those removed since, and a later change to `projects` has no effect; an approved `project.request` makes its requester the owner of the new project.
+In the managed mode a later change to `projects` has no effect; members join by [invitation](#invitations), and an approved `project.request` makes its requester the owner of the new project.
 
 A project that `project.create` adds has no bucket, datasets, client scope `project-<id>` or job policy, because the chart creates those from `projects`.
 At each start the service revokes the session of every subject who is no longer a member of its project, as a member removal does.
@@ -144,12 +144,13 @@ The service decides each operation from the registry and the kind of token alone
 |---|---|---|
 | `project.create` | `billing_attribution_ref`, `policy_ref` | Administrators |
 | `allocation.set` | `category` (`inference` or `compute`), `amount` | Administrators |
+| `member.invite` | `role` (`researcher` by default or `owner`), `email` or `any_email` | Administrators and the project's owners, see [Invitations](#invitations) |
 | `member.remove` | `researcher` | Administrators and the project's owners |
 | `role.set` | `researcher`, `role` (`researcher` or `owner`) | Administrators and the project's owners |
 | `session.launch`, `session.stop`, `session.delete` | `researcher`, optional | Administrators for any member's session; members for their own session |
 
 `researcher` names a researcher by researcher identifier; a session operation without it names the caller's own session.
-A token of a project client makes no direct change, and the values mode refuses project, member, role and allocation changes.
+A token of a project client makes no direct change, and the values mode refuses project, member, invitation, role and allocation changes.
 A refused operation answers HTTP 403 with the reason, an operation on a researcher, project or session that does not exist HTTP 404, a `project.create` of an existing project HTTP 409, and an invalid operation HTTP 422.
 An operation that is carried out answers the `sequence` and the `outcome` of its newest journal entry; `session.launch` adds the `session`, and `member.remove` adds `revoked`.
 When the revocation fails, `revoked` is `false` and the outcome `failed`; the next start completes it, and so does a repeated `member.remove` of the former member by an owner or an administrator.
@@ -169,6 +170,7 @@ The requester never decides their own request, and the decider approves or denie
 | Kind | Fields | Decided by | Applied as |
 |---|---|---|---|
 | `project.request` | `project`, `billing_attribution_ref`, `policy_ref` | An administrator | `project.create`, with the requester as the project's owner |
+| `member.invite` | `project`, `role`, `email` or `any_email` | Another owner of the project, or an administrator when the requester is the only owner | `member.invite`, whose code the decider receives |
 | `member.remove` | `project`, `researcher` | Another owner of the project, or an administrator when the requester is the only owner | `member.remove` |
 | `role.set` | `project`, `researcher`, `role` | Another owner of the project, or an administrator when the requester is the only owner | `role.set` |
 | `allocation.request` | `project`, `category`, `amount` | An administrator | `allocation.set` |
@@ -179,7 +181,7 @@ The values mode offers no request kind and refuses every request.
 `GET /v1/projects/{project}/request-kinds` lists the kinds the caller may send for a project, each with its `deciding_role`.
 
 A request starts with a proposal: `POST /v1/requests/proposals` takes `{"change": ...}` and answers `heartwood.platform-change.v1` with the exact change, its effects, the deciding role, the registry revision, the `basis` and its validity of 15 minutes.
-The `basis` is the registry state the change depends on: the deciding role, the named member's role, whether the project exists, or the current allocation.
+The `basis` is the registry state the change depends on: the deciding role, the named member's role and the revision at which their membership began, so a member who left and joined again is another membership, whether the project exists, the current allocation, or whether invitations bind email addresses by default.
 The service records each proposal, at most 20 for each requester, because a submission carries only the change.
 `POST /v1/requests` takes `{"operation_id": ..., "change": ...}` and queues the request while its proposal is valid and the `basis` is unchanged, and each proposal is submitted once.
 Without a valid proposal it answers HTTP 409, and with a changed `basis` HTTP 409 with the `current` state; the requester then proposes again.
@@ -202,11 +204,27 @@ Project tokens send requests only: administrator kinds, session operations and a
 An approval applies the requested operation as the decider's own, checked like a direct operation of the decider, in the transaction that marks the request applied; a stale request answers HTTP 409 with the current state, and its decider can deny it.
 An administrator may deny any waiting request, and an owner's request that no other owner can decide any more is listed to administrators, who can deny it.
 
+#### Invitations
+
+Members join a project by invitation.
+`member.invite` issues an invitation for a project and a role, and its answer carries the `invitation` identifier, the `code` and `expires_at`; an approved invitation request returns them in the answer to the approval.
+Nothing returns the code again: the request's observation, the request listings and the journal never hold it, and the database keeps only its SHA-256 digest.
+An invitation with `email` is bound to that address, of which the database keeps only the digest; one with `any_email` may be redeemed by anybody who presents the code.
+When `keycloak.verifyEmail` is set, the realm verifies email addresses and an invitation names `email` or `any_email`; without it, both may be left out, and the invitation is not bound.
+An invitation is valid for `registry.invitations.lifetimeHours`, 72 by default.
+
+A person who signed in at the console client redeems a code with `POST /v1/invitations/redemption`, which takes `{"code": ...}` with a console token.
+The redemption makes the token's subject a member of the project with the invitation's role, once; a used, expired or unknown code answers HTTP 404, a project token HTTP 403, and a member of the project HTTP 409, which leaves the invitation open.
+An invitation bound to an email address is redeemed only by a token whose `email` claim is that address, compared without regard to case, and whose `email_verified` claim is true; another token answers HTTP 403.
+Each subject may fail 5 redemptions within 15 minutes; further attempts answer HTTP 429 before the code is looked at and are not journaled.
+The values mode refuses invitations and redemptions.
+
 #### Operation Journal
 
 The service journals the decision on each operation that an authenticated caller sends, in the transaction that decides it, in the operation journal in its database.
 An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, the `channel` (`console` for a console token, `agent` for a project token), the `operation`, the `outcome`, the `reason` of a refusal or failure, the `decision` it completes, the `request` it decides, withdraws or expires, the `operation_id`, `session` and `proposal_sha256` of a request, the `previous_hash` of the entry before it and its own `entry_hash`.
 A refused operation has one entry with the outcome `refused`.
+An invitation's entry records `email_bound` instead of the address and the `invitation` identifier; a redemption has an entry with the kind `invitation.redeem` and the redeemer as actor, a refused redemption one with the outcome `refused`, and an invitation that nobody redeemed before its lifetime ended one with the outcome `expired`.
 A submitted request has an entry with the outcome `waiting`, whose sequence is the request's identifier in `POST /v1/requests/{request}/decision`; its decision, withdrawal or expiry appends an entry with the outcome of the applied operation, `denied`, `withdrawn` or `expired`, whose `request` names it.
 Project, role and allocation changes commit with one entry with the outcome `applied`.
 A member removal and a session operation commit an entry with the outcome `accepted` before they act, with the membership removal in the same transaction, and then append a second entry whose `decision` is the sequence of the first and whose outcome is `applied`, `refused` or `failed`.
@@ -245,6 +263,7 @@ A Heartwood gateway reaches its MCP endpoint as the planning service of its `[pl
 | `GET /v1/launch-context` | Heartwood gateway | The launch context of the researcher and project that the token names |
 | `POST /v1/operations` | Platform console | Apply one platform operation, see [Platform Operations](#platform-operations) |
 | `GET /v1/journal` | Platform console | The operation journal, to administrators |
+| `POST /v1/invitations/redemption` | Platform console | Join a project with an invitation code, see [Invitations](#invitations) |
 | `GET /v1/projects/{project}/request-kinds`, `POST /v1/requests/proposals`, `POST /v1/requests`, `GET /v1/requests/operations/{operation_id}`, `POST /v1/requests/withdrawals` | Platform console or Heartwood gateway | Propose, submit, observe and withdraw a request, see [Platform Requests](#platform-requests) |
 | `GET /v1/requests`, `POST /v1/requests/{request}/decision` | Platform console | List and decide waiting requests |
 | `POST /v1/projects/{project}/membership` | Platform service | `{"member": true}` or `{"member": false}` for the subject that the JSON body names, `{"subject": ...}`, for the data service |
