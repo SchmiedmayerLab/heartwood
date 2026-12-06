@@ -1002,6 +1002,10 @@ class McpOutsideAdapter:
                 "the session has several platform request services; enable one of them"
             )
         (bound,) = candidates
+        if self._manager.live_identity(bound) is None:
+            raise ExternalActionError(
+                f"the platform request service {bound.server.label} is no longer enabled"[:512]
+            )
         if "kind" in arguments:
             raise ExternalActionError("a platform request names its kind only as its operation")
         prepared = self.prepare(bound.worker_name, {"change": {"kind": operation, **arguments}})
