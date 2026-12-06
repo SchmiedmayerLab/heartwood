@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterator
@@ -269,11 +270,31 @@ def test_model_preparation_progress_explains_long_running_work() -> None:
     )
 
 
+class _ProgressStream(io.StringIO):
+    """Capture line-mode progress and signal once a waiting update has been written."""
+
+    def __init__(self, waiting_label: str) -> None:
+        super().__init__()
+        self.waiting_label = waiting_label
+        self.reported = threading.Event()
+
+    def write(self, text: str) -> int:
+        written = super().write(text)
+        if self.waiting_label in self.getvalue():
+            self.reported.set()
+        return written
+
+
 def test_line_mode_reports_progress_during_slow_model_preparation(
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    stderr = _ProgressStream("Still preparing and verifying the model")
+    monkeypatch.setattr(sys, "stderr", stderr)
+
     def prepare_model() -> str:
-        time.sleep(0.03)
+        # The operation lasts until the reporter has written an update.
+        assert stderr.reported.wait(timeout=10)
         return "ready"
 
     result = _run_with_progress(
@@ -283,19 +304,24 @@ def test_line_mode_reports_progress_during_slow_model_preparation(
     )
 
     assert result == "ready"
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "Preparing and verifying the model..." in captured.err
-    assert "Still preparing and verifying the model" in captured.err
-    assert "Keep this process running." in captured.err
+    assert capsys.readouterr().out == ""
+    output = stderr.getvalue()
+    assert "Preparing and verifying the model..." in output
+    assert "Still preparing and verifying the model" in output
+    assert "Keep this process running." in output
 
 
 def test_line_mode_reports_elapsed_progress_for_a_slow_turn(
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    stderr = _ProgressStream("Still working on your task")
+    monkeypatch.setattr(sys, "stderr", stderr)
+
     class SlowSession:
         def submit(self, _line: str) -> InteractionResult:
-            time.sleep(0.03)
+            # The turn lasts until the reporter has written an update.
+            assert stderr.reported.wait(timeout=10)
             return InteractionResult(message="complete")
 
     result = _submit_with_progress(
@@ -305,12 +331,12 @@ def test_line_mode_reports_elapsed_progress_for_a_slow_turn(
     )
 
     assert result.message == "complete"
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "Working on your task" in captured.err
-    assert "Still working on your task" in captured.err
-    assert "Response time depends on the selected model and task" in captured.err
-    assert "managed models may take several minutes" not in captured.err
+    assert capsys.readouterr().out == ""
+    output = stderr.getvalue()
+    assert "Working on your task" in output
+    assert "Still working on your task" in output
+    assert "Response time depends on the selected model and task" in output
+    assert "managed models may take several minutes" not in output
 
 
 def test_doctor_is_read_only_and_reports_current_project(

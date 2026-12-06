@@ -9,7 +9,8 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import patch
@@ -248,6 +249,101 @@ def test_terminal_workflow_form_starts_without_an_agent_call(tmp_path: Path) -> 
         asyncio.run(exercise())
     finally:
         gateway.stop()
+
+
+def test_terminal_ignores_a_projection_read_finishing_during_shutdown(tmp_path: Path) -> None:
+    from textual import events
+    from textual.message import Message
+
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={})
+    armed = threading.Event()
+    release = threading.Event()
+    submitted = threading.Event()
+    gated_reader: list[int] = []
+    submit_to_loop = asyncio.run_coroutine_threadsafe
+
+    class GatedSession(InteractiveSession):
+        def replay(self) -> SessionProjection:
+            projection = super().replay()
+            if not armed.is_set():
+                return projection
+            gated_reader.append(threading.get_ident())
+            assert release.wait(timeout=10)
+            # A changed projection must be rendered, which needs the conversation widget.
+            return projection.model_copy(update={"revision": projection.revision + 1})
+
+    def record_submission(
+        coroutine: Coroutine[object, object, object], loop: asyncio.AbstractEventLoop
+    ) -> Future[object]:
+        future = submit_to_loop(coroutine, loop)
+        if threading.get_ident() in gated_reader:
+            submitted.set()
+        return future
+
+    session = GatedSession(gateway, session_id="shutdown")
+    app = HeartwoodTerminalApp(session)
+
+    def finish_read_after_conversation_is_removed(message: Message) -> None:
+        # Runs on the app thread during shutdown: once the widgets are gone, let the
+        # blocked projection read complete and queue its result before shutdown continues.
+        if not (isinstance(message, events.Unmount) and armed.is_set()) or release.is_set():
+            return
+        if not app.default_screen.query("#conversation"):
+            release.set()
+            assert submitted.wait(timeout=10)
+
+    async def exercise() -> None:
+        async with app.run_test(
+            size=(80, 30), message_hook=finish_read_after_conversation_is_removed
+        ) as pilot:
+            await _wait_for_tui(
+                pilot,
+                lambda: app._projection is not None and not app._projection_read_in_flight,
+                description="initial projection read",
+            )
+            armed.set()
+            app._sync_projection()
+            await _wait_for_tui(
+                pilot, lambda: bool(gated_reader), description="gated projection read"
+            )
+
+    try:
+        with patch("asyncio.run_coroutine_threadsafe", record_submission):
+            asyncio.run(exercise())
+    finally:
+        release.set()
+        gateway.stop()
+    assert submitted.is_set()
+
+
+def test_terminal_activity_status_is_not_refreshed_during_shutdown(tmp_path: Path) -> None:
+    from textual import events
+    from textual.message import Message
+
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={})
+    app = HeartwoodTerminalApp(InteractiveSession(gateway, session_id="shutdown"))
+    refreshed: list[bool] = []
+
+    def tick_after_status_is_removed(message: Message) -> None:
+        # Runs on the app thread, as the activity timer does, once shutdown removed #status.
+        if refreshed or not isinstance(message, events.Unmount):
+            return
+        if not app.default_screen.query("#status"):
+            app._refresh_working_status()
+            refreshed.append(True)
+
+    async def exercise() -> None:
+        async with app.run_test(size=(80, 30), message_hook=tick_after_status_is_removed) as pilot:
+            await _wait_for_tui(
+                pilot, lambda: app._projection is not None, description="first projection"
+            )
+            app._set_busy(True, activity=interaction_activity("inspect the project"))
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        gateway.stop()
+    assert refreshed
 
 
 def test_plain_workflow_setup_and_keyboard_stage_controls(tmp_path: Path) -> None:

@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import shlex
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import PurePosixPath
 from typing import ClassVar, cast
 
@@ -379,6 +379,20 @@ class HeartwoodTerminalApp(App[None]):
                 )
         yield Footer()
 
+    def _finish_from_worker(
+        self, callback: Callable[..., None], *args: object, **kwargs: object
+    ) -> None:
+        """Apply a worker result on the app thread unless shutdown has begun.
+
+        Shutdown removes the screen's widgets while thread workers may still be finishing.
+        """
+
+        def finish() -> None:
+            if self.is_running:
+                callback(*args, **kwargs)
+
+        self.call_from_thread(finish)
+
     def on_mount(self) -> None:
         """Render and continuously refresh the gateway-owned projection."""
         self._activity_timer = self.set_interval(
@@ -411,7 +425,7 @@ class HeartwoodTerminalApp(App[None]):
             result = self.session.submit(line)
         except Exception as error:
             result = InteractionResult(message=f"Error: {error}", error=True)
-        self.call_from_thread(self._finish_interaction, result)
+        self._finish_from_worker(self._finish_interaction, result)
 
     def _finish_interaction(self, result: InteractionResult) -> None:
         if result.exit_requested:
@@ -494,9 +508,9 @@ class HeartwoodTerminalApp(App[None]):
         try:
             projection = self.session.replay()
         except Exception:
-            self.call_from_thread(self._finish_projection_read, None)
+            self._finish_from_worker(self._finish_projection_read, None)
             return
-        self.call_from_thread(self._finish_projection_read, projection)
+        self._finish_from_worker(self._finish_projection_read, projection)
 
     def _finish_projection_read(self, projection: SessionProjection | None) -> None:
         self._projection_read_in_flight = False
@@ -608,6 +622,9 @@ class HeartwoodTerminalApp(App[None]):
                 composer.focus()
 
     def _refresh_working_status(self) -> None:
+        # Timers can still fire while shutdown removes the widgets.
+        if not self.is_running:
+            return
         runtime_running = (
             self._projection is not None and self._projection.lifecycle.status == "running"
         )
@@ -794,7 +811,7 @@ class HeartwoodTerminalApp(App[None]):
             tree = self.session.workspace_tree()
             changes = self.session.workspace_changes()
         except Exception as error:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_overview,
                 None,
                 None,
@@ -802,7 +819,7 @@ class HeartwoodTerminalApp(App[None]):
                 generation,
             )
         else:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_overview,
                 tree,
                 changes,
@@ -919,14 +936,14 @@ class HeartwoodTerminalApp(App[None]):
         try:
             response = self.session.workspace_file(path)
         except Exception as error:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_file,
                 None,
                 error,
                 generation,
             )
         else:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_file,
                 response,
                 None,
@@ -990,14 +1007,14 @@ class HeartwoodTerminalApp(App[None]):
         try:
             response = self.session.workspace_diff(path)
         except Exception as error:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_diff,
                 None,
                 error,
                 generation,
             )
         else:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_diff,
                 response,
                 None,
@@ -1065,7 +1082,7 @@ class HeartwoodTerminalApp(App[None]):
             projection = self.session.replay() if show_screen else None
             settings = self.session.action_settings()
         except ActionSettingsError as error:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_action_settings_load,
                 None,
                 error,
@@ -1074,7 +1091,7 @@ class HeartwoodTerminalApp(App[None]):
                 locked_reason=locked_reason,
             )
         except Exception:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_action_settings_load,
                 None,
                 ActionSettingsError("Action review settings are unavailable"),
@@ -1083,7 +1100,7 @@ class HeartwoodTerminalApp(App[None]):
                 locked_reason=locked_reason,
             )
         else:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_action_settings_load,
                 settings,
                 None,
@@ -1147,7 +1164,7 @@ class HeartwoodTerminalApp(App[None]):
             result = self.session.workflow(request)
         except Exception as error:
             result = InteractionResult(message=f"Error: {error}", error=True)
-        self.call_from_thread(self._finish_interaction, result)
+        self._finish_from_worker(self._finish_interaction, result)
 
     def action_replay(self) -> None:
         """Reload the persisted conversation."""
@@ -1207,9 +1224,9 @@ class HeartwoodTerminalApp(App[None]):
         try:
             settings = self.session.select_action_mode(mode)
         except Exception as error:
-            self.call_from_thread(self._finish_action_mode_selection, None, error)
+            self._finish_from_worker(self._finish_action_mode_selection, None, error)
         else:
-            self.call_from_thread(self._finish_action_mode_selection, settings, None)
+            self._finish_from_worker(self._finish_action_mode_selection, settings, None)
 
     def _finish_action_mode_selection(
         self,
