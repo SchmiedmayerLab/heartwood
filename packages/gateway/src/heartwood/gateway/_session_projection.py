@@ -1340,8 +1340,10 @@ def _reduce_error_recorded(reduction: _SessionReduction, event: SessionEvent) ->
         reduction.integrity_message = reduction.integrity_message or error_message
         if tool_call_id := _string(event.payload.get("tool_call_id")):
             reduction.integrity_failed_action_ids.add(tool_call_id)
-    # A worker call that no review could open for yet; it answers no command.
+    # A worker call that no review could open for yet, and a press review the gateway closed
+    # on its own; neither answers a command.
     pending_call = "pending_call" in event.payload
+    press_closed = event.payload.get("press_closed") is True
     refusal = event.payload.get("approval_preflight_refused") is True
     stale_refusal = (
         refusal
@@ -1356,6 +1358,8 @@ def _reduce_error_recorded(reduction: _SessionReduction, event: SessionEvent) ->
         content=(
             "A research service call cannot be reviewed yet"
             if pending_call
+            else "A control press review closed"
+            if press_closed
             else "The control press was refused"
             if event.payload.get("command") == CommandKind.CONTROL_PRESS.value
             else "The task could not be completed"
@@ -1365,6 +1369,7 @@ def _reduce_error_recorded(reduction: _SessionReduction, event: SessionEvent) ->
     if (
         reduction.command_outcome is not None
         and not pending_call
+        and not press_closed
         and (
             not refusal
             or event.payload.get("command_id") == reduction.command_outcome.command_id

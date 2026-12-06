@@ -212,14 +212,20 @@ def close_stale_presses_locked(service: SessionService) -> tuple[SessionEvent, .
             reason = stale.detail
         if reason is not None:
             emitted.append(close_external(service, record, "expired"))
-            emitted.append(_press_closed(service, reason))
+            emitted.append(_press_closed(service, reason, background=True))
     return tuple(emitted)
 
 
-def _press_closed(service: SessionService, reason: str) -> SessionEvent:
+def _press_closed(service: SessionService, reason: str, *, background: bool) -> SessionEvent:
+    """Say why a press review closed; a close outside a decision answers no command."""
     return service._record_event(
         EventKind.ERROR_RECORDED,
-        {"reason": reason, "outside_review": True, "affects_lifecycle": False},
+        {
+            "reason": reason,
+            "outside_review": True,
+            "affects_lifecycle": False,
+            **({"press_closed": True} if background else {}),
+        },
     )
 
 
@@ -385,7 +391,11 @@ def decide_external_action(
             service._record_event(
                 EventKind.ERROR_RECORDED,
                 {
-                    "reason": "outside operation already has a decision",
+                    "reason": (
+                        "the review of this control press closed; press the control again"
+                        if proposal.press is not None and current.phase == "expired"
+                        else "outside operation already has a decision"
+                    ),
                     "outside_review": True,
                     "affects_lifecycle": False,
                 },
@@ -437,6 +447,7 @@ def decide_external_action(
                     error.detail
                     if isinstance(error, _StalePressError)
                     else "the review of this control press expired",
+                    background=False,
                 ),
             )
         # Only a refusal the adapter coded is shown with its detail; other text stays out.
