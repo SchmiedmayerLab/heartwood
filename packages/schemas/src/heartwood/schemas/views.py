@@ -641,6 +641,10 @@ def control_summary(request: ControlRequest) -> str:
 # Profile rules ------------------------------------------------------------------------------
 
 _BOUNDARY = r"(?<![a-z0-9])"
+_TAG = r"[a-z][a-z0-9:-]*"
+_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)"""
+_VALUED_ATTRIBUTE = rf"\s+[a-z_:][a-z0-9_.:-]*\s*=\s*{_VALUE}"
+_ATTRIBUTE = rf"\s+[a-z_:][a-z0-9_.:-]*(?:\s*=\s*{_VALUE})?"
 _URL_PATTERNS = re.compile(
     "|".join(
         (
@@ -655,12 +659,19 @@ _URL_PATTERNS = re.compile(
             _BOUNDARY
             + r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?"
             + r"(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)+",
-            # HTML tags, declarations and autolinks that close with ">", comments,
-            # processing instructions and CDATA. These forms match anywhere.
-            r"<[/!?]?[a-z][^<>]*>",
+            # HTML, matched anywhere: a tag without attributes or with "/" after its name,
+            # a tag with an attribute that has a value, a closing tag, comments,
+            # declarations, processing instructions, CDATA and autolinks. A "<" followed by
+            # prose words and a later ">", as in "x<y and y>z", is not refused.
+            rf"<{_TAG}\s*>",
+            rf"<{_TAG}/[^<>]*>",
+            rf"<{_TAG}(?:{_ATTRIBUTE})*{_VALUED_ATTRIBUTE}(?:{_ATTRIBUTE})*\s*/?>",
+            rf"</{_TAG}\s*>",
             r"<!--",
+            r"<![a-z]",
             r"<\?",
             r"<!\[cdata\[",
+            r"<[a-z][a-z0-9+.-]{1,31}:[^\s<>]*>",
             # Markdown inline and reference links and images, and link definitions.
             r"\]\(",
             r"(?m:^ {0,3}\[[^\]\n]+\]:)",

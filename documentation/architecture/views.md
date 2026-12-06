@@ -80,10 +80,11 @@ The profile refuses every string in their components and data model that contain
 
 It also refuses, wherever they occur in a string:
 
-- an HTML tag, declaration or autolink that closes with `>`, a comment, a processing instruction or CDATA, such as `<b>`, `</b>`, `<svg/onload=1>`, `<!--`, `<?xml` or `<https://example.org>`; and
+- an HTML tag without attributes, with `/` after its name, or with an attribute that has a value, a closing tag, a comment, a declaration, a processing instruction, CDATA or an autolink, such as `<b>`, `</b>`, `<svg/onload=1>`, `<img src=x>`, `<!doctype html>`, `<!--`, `<?xml` or `<https://example.org>`, also across a line break; and
 - Markdown link or image syntax, any `](`, and link reference definitions.
 
-A `<` followed by a letter and later by `>` is refused, as in `x<y and y>z`; a `<` that starts no such form, as in `p<alpha`, `1<x<2` or `x < y` with spaces, is accepted.
+Comparisons such as `x<y and y>z`, `x<y, then z>0`, `a<b => c`, `p<alpha` and `1<x<2` start none of these forms and are accepted.
+A tag whose attributes are only bare words, such as `<details open>`, is accepted for the same reason; it carries no value, and no interface interprets HTML in view text.
 Strings are compared after Unicode compatibility decomposition (NFKD), with accents and other combining marks, format characters and Hangul fillers removed.
 Ordinary colons, as in `File: results.csv`, `Data: 3 samples` or `10:00`, are accepted.
 Only `Reference` targets that trusted code resolves lead anywhere.
