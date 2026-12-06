@@ -602,6 +602,37 @@ def test_the_manifest_replacements_match_the_application_pins(
     assert builder._application_metadata(project, settings)[0] == name
 
 
+def test_the_candidate_environment_locks_every_application_dependency() -> None:
+    # Installers check names and versions but not the extras one application package
+    # requests of another, so a dependency reached only through an extra is checked here.
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    projects = {
+        canonicalize_name(project["name"]): project
+        for project in (
+            tomllib.loads(path.read_text())["project"]
+            for path in [
+                *sorted((_ROOT / "packages").glob("*/pyproject.toml")),
+                _ROOT / "vendor/heartwood-skills/pyproject.toml",
+            ]
+        )
+    }
+    lock = (_ROOT / "images/worker/candidate/runtime-requirements.txt").read_text()
+    locked = {canonicalize_name(name) for name in re.findall(r"^([A-Za-z0-9_.-]+)==", lock, re.M)}
+    required: set[str] = set()
+    for project in projects.values():
+        for requirement in map(Requirement, project.get("dependencies", [])):
+            name = canonicalize_name(requirement.name)
+            if name not in projects:
+                required.add(name)
+                continue
+            for extra in requirement.extras:
+                optional = projects[name]["optional-dependencies"][extra]
+                required.update(canonicalize_name(Requirement(item).name) for item in optional)
+    assert required - projects.keys() - locked == set()
+
+
 @pytest.mark.parametrize("dependency", ["filelock==3.32.1", "filelock>=3", "filelock<4"])
 def test_application_metadata_rejects_unreviewed_dependency_changes(
     builder: ModuleType, tmp_path: Path, dependency: str
