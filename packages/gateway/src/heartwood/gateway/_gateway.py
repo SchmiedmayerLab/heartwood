@@ -300,6 +300,11 @@ _PROJECTED_COMMANDS = frozenset(
         CommandKind.RESUME.value,
     }
 )
+# Commands a session that cannot continue refuses before any service or worker is prepared.
+_UNRECOVERABLE_CHECKED_COMMANDS = _PROJECTED_COMMANDS | {
+    CommandKind.CONTROL_PRESS.value,
+    CommandKind.WORKFLOW.value,
+}
 # Commands that may continue agent execution; pause and denial always remain available.
 _DISPATCH_COMMANDS = frozenset(
     {
@@ -1074,7 +1079,7 @@ class SessionGateway:
         deployment_refusal = (
             self._deployment_change_refusal() if command_kind in _DISPATCH_COMMANDS else None
         )
-        if command_kind in _PROJECTED_COMMANDS:
+        if command_kind in _UNRECOVERABLE_CHECKED_COMMANDS:
             persisted_projection = project_session(
                 FileSessionStore(self.sessions_root, command.session_id).replay_events(),
                 session_id=command.session_id,
