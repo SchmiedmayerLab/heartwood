@@ -80,11 +80,11 @@ The profile refuses every string in their components and data model that contain
 
 It also refuses, wherever they occur in a string:
 
-- an HTML tag without attributes, with `/` after its name, or with an attribute that has a value, a closing tag, a comment, a declaration, a processing instruction, CDATA or an autolink, such as `<b>`, `</b>`, `<svg/onload=1>`, `<img src=x>`, `<!doctype html>`, `<!--`, `<?xml` or `<https://example.org>`, also across a line break; and
+- an HTML tag without attributes or with `/` after its name, any `=` followed by a value between `<` with a letter and the next `>`, an element such as `script`, `style`, `iframe`, `input`, `form`, `img`, `svg`, `details`, `table` or `h1` with any attributes, a closing tag, a comment, a declaration, a processing instruction, CDATA or an autolink, such as `<b>`, `</b>`, `<svg/onload=1>`, `<img 1 src=x>`, `<details open>`, `<!doctype html>`, `<!--`, `<?xml` or `<https://example.org>`, also across a line break; and
 - Markdown link or image syntax, any `](`, and link reference definitions.
 
-Comparisons such as `x<y and y>z`, `x<y, then z>0`, `a<b => c`, `p<alpha` and `1<x<2` start none of these forms and are accepted.
-A tag whose attributes are only bare words, such as `<details open>`, is accepted for the same reason; it carries no value, and no interface interprets HTML in view text.
+Comparisons such as `x<y and y>z`, `x<y, then z>0`, `a<b => c`, `x<=y and z>0`, `p<alpha` and `1<x<2` start none of these forms and are accepted, as is a bare-word form with another name, such as `<b and c>`.
+A comparison that contains an assignment before the closing `>`, such as `n<m, alpha=0.05, d>0.5`, is refused; writing it with spaces, as in `n < m`, avoids that.
 Strings are compared after Unicode compatibility decomposition (NFKD), with accents and other combining marks, format characters and Hangul fillers removed.
 Ordinary colons, as in `File: results.csv`, `Data: 3 samples` or `10:00`, are accepted.
 Only `Reference` targets that trusted code resolves lead anywhere.

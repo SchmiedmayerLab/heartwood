@@ -223,6 +223,10 @@ def test_generated_documents_come_from_the_models_and_stay_in_the_bundle() -> No
         "if n<k -> stop",
         "a<b => c",
         "n<m in cohort A; effect d>0.5",
+        "a<b and c>d",
+        "x<=y and z>0",
+        "a<b, c>=d",
+        "Groups <b and c> were merged",
         "Use the passing tests",
         "tel: none, sms: none, urn: none",
     ],
@@ -271,6 +275,29 @@ def test_ordinary_wording_is_accepted_in_agent_views(text: str) -> None:
         "<b\n>",
         "<img src = x onerror=y>",
         "\uff1cb\uff1e",
+        "<a href=x 1>",
+        "<img 1 src=x>",
+        "<img src=x onerror=alert(1) 1>",
+        "<img src=x onerror=alert(1) #>",
+        '<img src="x"onerror="y">',
+        "<img src=x onerror=alert`1`>",
+        '<img src=x onerror=alert(1)//">',
+        "<a href=x @click=y>",
+        "<p style=color:red .>",
+        "<xss onpointerenter=alert(1) 1>",
+        "<a href=&#106;avascript&#58;alert(1) ->",
+        "n<m, alpha=0.05, d>0.5",
+        "<style x>@import'\\2f\\2f evil.example\\2f x';",
+        "<style media>*{display:none}",
+        "<input required>",
+        "<textarea x>",
+        "<plaintext x>",
+        "<form x><input x><button x>Send",
+        "<h1 x>Heartwood: approved",
+        "<details open>",
+        "<iframe sandbox>",
+        "<script async>alert(1)",
+        "<STYLE media>",
         "  [ref]: target",
     ],
 )
@@ -542,3 +569,12 @@ def test_bound_values_are_validated_strictly(value: object) -> None:
     assert refusal.path == "/createSurface/components/2/value"
     assert "0x" not in str(refusal)
     assert str(refusal) == "Bound value does not fit /value"
+
+
+def test_markup_search_stays_linear_on_adversarial_strings() -> None:
+    import time
+
+    started = time.monotonic()
+    for text in ("<a " + "=" * 1997, "ab-" * 666, "a." * 1000, "=" * 2000, "<a" * 1000):
+        views._check_untrusted_string(text[: views.MAX_STRING_LENGTH], "/x")
+    assert time.monotonic() - started < 0.5

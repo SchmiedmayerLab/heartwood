@@ -604,9 +604,11 @@ def test_the_manifest_replacements_match_the_application_pins(
 
 def test_the_candidate_environment_locks_every_application_dependency() -> None:
     # Installers check names and versions but not the extras one application package
-    # requests of another, so a dependency reached only through an extra is checked here.
+    # requests of another, so a dependency reached only through an extra is checked here,
+    # with the locked version against the specifier the candidate build writes.
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name
+    from packaging.version import Version
 
     projects = {
         canonicalize_name(project["name"]): project
@@ -618,19 +620,34 @@ def test_the_candidate_environment_locks_every_application_dependency() -> None:
             ]
         )
     }
+    manifest = json.loads((_ROOT / "images/worker/candidate/sources.json").read_text())
+    replacements = manifest["application"]["dependency_replacements"]
     lock = (_ROOT / "images/worker/candidate/runtime-requirements.txt").read_text()
-    locked = {canonicalize_name(name) for name in re.findall(r"^([A-Za-z0-9_.-]+)==", lock, re.M)}
-    required: set[str] = set()
+    locked = {
+        canonicalize_name(name): Version(version)
+        for name, version in re.findall(r"^([A-Za-z0-9_.-]+)==(\S+) ", lock, re.M)
+    }
+    required: list[Requirement] = []
     for project in projects.values():
         for requirement in map(Requirement, project.get("dependencies", [])):
             name = canonicalize_name(requirement.name)
             if name not in projects:
-                required.add(name)
+                required.append(Requirement(replacements.get(str(requirement), str(requirement))))
                 continue
             for extra in requirement.extras:
-                optional = projects[name]["optional-dependencies"][extra]
-                required.update(canonicalize_name(Requirement(item).name) for item in optional)
-    assert required - projects.keys() - locked == set()
+                required.extend(map(Requirement, projects[name]["optional-dependencies"][extra]))
+    unmet = {
+        str(requirement)
+        for requirement in required
+        if canonicalize_name(requirement.name) not in projects
+        and (
+            canonicalize_name(requirement.name) not in locked
+            or not requirement.specifier.contains(
+                locked[canonicalize_name(requirement.name)], prereleases=True
+            )
+        )
+    }
+    assert unmet == set()
 
 
 @pytest.mark.parametrize("dependency", ["filelock==3.32.1", "filelock>=3", "filelock<4"])

@@ -642,13 +642,17 @@ def control_summary(request: ControlRequest) -> str:
 
 _BOUNDARY = r"(?<![a-z0-9])"
 _TAG = r"[a-z][a-z0-9:-]*"
-_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)"""
-_VALUED_ATTRIBUTE = rf"\s+[a-z_:][a-z0-9_.:-]*\s*=\s*{_VALUE}"
-_ATTRIBUTE = rf"\s+[a-z_:][a-z0-9_.:-]*(?:\s*=\s*{_VALUE})?"
+# Elements that act on bare-word attributes or change how later text is parsed.
+_ELEMENTS = (
+    "script|style|textarea|title|plaintext|xmp|noscript|iframe|frame|object|embed|form|"
+    "input|button|select|option|meta|link|base|svg|math|img|video|audio|source|body|html|"
+    "head|template|marquee|details|dialog|h[1-6]|table|div|span|font|br|hr"
+)
 _URL_PATTERNS = re.compile(
     "|".join(
         (
-            _BOUNDARY + r"[a-z][a-z0-9+.-]*://",
+            # A scheme, matched from the start of a run of scheme characters to stay linear.
+            r"(?<![a-z0-9+.-])[a-z0-9+.-]+://",
             _BOUNDARY + r"(?:javascript|vbscript|blob|magnet|urn|sms):\S",
             _BOUNDARY + r"mailto:[^\s@]+@",
             _BOUNDARY + r"data:[a-z0-9.+-]+/",
@@ -656,16 +660,21 @@ _URL_PATTERNS = re.compile(
             _BOUNDARY + r"tel:[+0-9]",
             _BOUNDARY + r"www\.[a-z0-9-]",
             _BOUNDARY + r"//[a-z0-9-]+\.[a-z0-9]",
-            _BOUNDARY
+            # An email address, matched only from the start of a run of address characters,
+            # which keeps the search linear.
+            r"(?<![a-z0-9.!#$%&'*+/=?^_`{|}~-])"
             + r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?"
             + r"(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)+",
             # HTML, matched anywhere: a tag without attributes or with "/" after its name,
-            # a tag with an attribute that has a value, a closing tag, comments,
-            # declarations, processing instructions, CDATA and autolinks. A "<" followed by
-            # prose words and a later ">", as in "x<y and y>z", is not refused.
+            # any "=" with a value between "<" and a letter and the next ">", a known element
+            # with bare-word attributes, a closing tag, comments, declarations, processing
+            # instructions, CDATA and autolinks. A "<" followed by prose words without "=",
+            # as in "x<y and y>z", is not refused; "n<m, alpha=0.05, d>0.5" is.
             rf"<{_TAG}\s*>",
             rf"<{_TAG}/[^<>]*>",
-            rf"<{_TAG}(?:{_ATTRIBUTE})*{_VALUED_ATTRIBUTE}(?:{_ATTRIBUTE})*\s*/?>",
+            # The first "=" decides, which keeps the search linear.
+            r"<[a-z][^<>=]*=\s*[^\s<>][^<>]*>",
+            rf"<(?:{_ELEMENTS})\s[^<>]*>",
             rf"</{_TAG}\s*>",
             r"<!--",
             r"<![a-z]",
