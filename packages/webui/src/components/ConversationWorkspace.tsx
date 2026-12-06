@@ -50,6 +50,7 @@ import type {
   ProjectionSuggestion,
   SessionProjection,
 } from "../types";
+import { HeartwoodView, type ViewPress } from "./HeartwoodView";
 import {
   displayBoundedSafeText,
   displaySafeText,
@@ -73,6 +74,8 @@ interface ConversationWorkspaceProps {
   onRetryApproval: (() => void) | null;
   onOpenSettings: () => void;
   onPauseToggle: () => void;
+  /** Sends a press of a control in one of the session's views. */
+  onPress: (press: ViewPress) => void;
   onPrompt: (prompt: string) => void;
   onSubmit: () => void;
 }
@@ -90,6 +93,7 @@ export const ConversationWorkspace = ({
   onRetryApproval,
   onOpenSettings,
   onPauseToggle,
+  onPress,
   onPrompt,
   onSubmit,
 }: ConversationWorkspaceProps) => {
@@ -171,6 +175,22 @@ export const ConversationWorkspace = ({
           actions={completedActions}
           actionPresentation={actionPresentation}
         />
+        {projection !== null && projection.views.length > 0 ?
+          <section
+            aria-labelledby="session-views-heading"
+            className="session-views"
+          >
+            <h2 id="session-views-heading">Views</h2>
+            {projection.views.map((view) => (
+              <HeartwoodView
+                disabled={requestStatus === "busy" || pendingApproval !== null}
+                key={view.eventId}
+                view={view}
+                onPress={onPress}
+              />
+            ))}
+          </section>
+        : null}
         {projection?.streamingText ?
           <StreamingMessage content={projection.streamingText} />
         : null}
@@ -610,6 +630,12 @@ const outsideReviewCopy = {
   },
 } as const;
 
+const pressOrigins = {
+  agent: "an agent view",
+  service: "a service view",
+  system: "a Heartwood view",
+} as const;
+
 const outsideCopyFor = (action: ProjectionActionRecord | undefined) =>
   (
     action?.details.kind === "outside-operation" ||
@@ -640,6 +666,18 @@ const OutsideReview = ({ action }: { action: ProjectionActionRecord }) => {
             <dd>{displaySafeText(details.destination)}</dd>
             <dt>Operation</dt>
             <dd>{displaySafeText(action.toolName)}</dd>
+            {details.press === null ? null : (
+              <>
+                <dt>Requested from</dt>
+                <dd>
+                  {displaySafeText(
+                    `Control ${details.press.controlId} in ${pressOrigins[details.press.origin]}`,
+                  )}
+                </dd>
+                <dt>Pressed by</dt>
+                <dd>{displaySafeText(details.press.actorId)}</dd>
+              </>
+            )}
             <dt>Inputs</dt>
             <dd>
               {details.inputs.length === 0 ?

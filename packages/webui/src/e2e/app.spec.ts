@@ -18,6 +18,7 @@ import {
   syntheticPlatformJob,
   syntheticProjection,
 } from "../test/fixtures";
+import { acceptedViewRecords, projectedView } from "../test/viewFixtures";
 import type {
   ExperimentCollection,
   PlatformCapabilities,
@@ -507,10 +508,108 @@ test("confirms a new project before creating private state", async ({
   ).toBeVisible();
 });
 
+test("renders session views and opens the review of a press", async ({
+  page,
+}) => {
+  await page.goto("/?configured-model=1&views=1");
+  await page.keyboard.press("Escape");
+
+  const views = page.getByRole("region", { name: "Views" });
+  const form = views.getByRole("article", {
+    name: "Agent view: composed by the agent, not verified by Heartwood",
+  });
+  await expect(form.first()).toBeVisible();
+  await expect(
+    views.getByRole("article", {
+      name: "Service view from control-service: not verified by Heartwood",
+    }),
+  ).toBeVisible();
+  await expect(views.getByText("Requests awaiting a decision")).toBeVisible();
+  await expect(views.locator("a, img")).toHaveCount(0);
+  await expectNoAccessibilityViolations(page);
+
+  const request = form.filter({ hasText: "Request more GPU hours" });
+  await request.getByLabel("Additional hours").fill("20");
+  await request
+    .getByRole("checkbox", { name: "Notify me when decided" })
+    .click();
+  const press = request.getByRole("button", { name: "Review request" });
+  await press.scrollIntoViewIfNeeded();
+  const box = await press.boundingBox();
+  if (box === null) throw new Error("The control has no position");
+  const pointer = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  const posted = page.waitForRequest(
+    (sent) =>
+      sent.url().endsWith("/commands") &&
+      (sent.postDataJSON() as { kind?: string }).kind === "control.press",
+  );
+  await page.mouse.click(pointer.x, pointer.y);
+  const command = (await posted).postDataJSON() as {
+    payload: Record<string, unknown>;
+  };
+  expect(command.payload).toEqual({
+    view_event_id: "event-view-agent-request-form",
+    control_id: "submit",
+    scope: "",
+    values: {
+      "/request/hours": "20",
+      "/request/partitions": ["gpu"],
+      "/request/notify": true,
+    },
+  });
+
+  const approval = page.getByRole("region", {
+    name: "Review outside operation",
+  });
+  await expect(
+    approval.getByRole("heading", { name: "Review outside operation" }),
+  ).toBeFocused();
+  await expect(
+    approval.getByText("Control submit in an agent view"),
+  ).toBeVisible();
+  const allow = approval.getByRole("button", { name: /^Allow Once/u });
+  await expect(allow).not.toBeFocused();
+  const allowBox = await allow.boundingBox();
+  if (allowBox === null) throw new Error("The review has no Allow control");
+  const underPointer =
+    pointer.x >= allowBox.x &&
+    pointer.x <= allowBox.x + allowBox.width &&
+    pointer.y >= allowBox.y &&
+    pointer.y <= allowBox.y + allowBox.height;
+  expect(underPointer).toBe(false);
+  await expect(press).toBeDisabled();
+});
+
+for (const [name, colorScheme, width, height] of [
+  ["light mode", "light", 1440, 1000],
+  ["dark mode", "dark", 1440, 1000],
+  ["a phone in light mode", "light", 390, 844],
+  ["a phone in dark mode", "dark", 390, 844],
+] as const)
+  test(`renders every view component accessibly in ${name}`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width, height });
+    await page.goto("/?configured-model=1&views=1");
+    await page.keyboard.press("Escape");
+    const views = page.getByRole("region", { name: "Views" });
+    await expect(
+      views.getByText("Cohort summary", { exact: true }),
+    ).toBeVisible();
+    await expect(page.locator("body")).toHaveJSProperty("scrollWidth", width);
+    await expectNoAccessibilityViolations(page);
+  });
+
 const expectNoAccessibilityViolations = async (page: Page): Promise<void> => {
   const results = await new AccessibilityScanner({ page }).analyze();
   expect(results.violations).toEqual([]);
 };
+
+const viewOrder = (name: string): number =>
+  name.startsWith("agent-") ? 0
+  : name.startsWith("service-") ? 1
+  : 2;
 
 const installGatewayRoutes = async (page: Page): Promise<void> => {
   let projectInitialized: boolean | null = null;
@@ -535,6 +634,28 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
       decision: null,
       decisionScope: "all",
     },
+  });
+  const views = Object.entries(acceptedViewRecords)
+    // Agent and service views first, as an agent presents them during a session.
+    .sort(([left], [right]) => viewOrder(left) - viewOrder(right))
+    .map(([name, record], index) => ({
+      ...projectedView(record, `event-view-${name}`),
+      sequence: 20 + index,
+    }));
+  const pressedOperation = syntheticOutsideOperation();
+  if (pressedOperation.details.kind === "outside-operation") {
+    pressedOperation.details.press = {
+      actorId: "Synthetic Researcher",
+      controlId: "submit",
+      operation: "allocation.increase",
+      origin: "agent",
+      viewEventId: "event-view-agent-request-form",
+    };
+  }
+  let viewsProjection = syntheticProjection({
+    actions: [],
+    pendingApproval: null,
+    views,
   });
   let sessions: SessionSummary[] = [
     summary("session-test", "Synthetic cohort analysis", 7),
@@ -825,6 +946,7 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
             outsideProjection
           : new URL(page.url()).searchParams.has("platform-job") ?
             platformJobProjection
+          : new URL(page.url()).searchParams.has("views") ? viewsProjection
           : sessionProjection,
       });
       return;
@@ -913,6 +1035,23 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
       };
       if (payload.kind === "chat") {
         await new Promise((resolve) => setTimeout(resolve, 1_500));
+      }
+      if (payload.kind === "control.press") {
+        // The gateway opens one outside operation review of the pressed request.
+        viewsProjection = {
+          ...viewsProjection,
+          eventCount: viewsProjection.eventCount + 1,
+          revision: viewsProjection.revision + 1,
+          actions: [pressedOperation],
+          pendingApproval: {
+            groupId: "action-set-press",
+            actions: [pressedOperation],
+            decision: null,
+            decisionScope: "all",
+          },
+        };
+        await json(route, { events: [], projection: viewsProjection });
+        return;
       }
       const resolvesApproval =
         sessionId === "session-test" &&
