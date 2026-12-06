@@ -724,6 +724,7 @@ def test_a_stale_session_override_is_refused_until_it_is_cleared(
         "this model route does not support reasoning-effort selection"
     )
     assert (stale["session_level"], stale["supported"]) == ("high", [])
+    assert stale["label"] == "high (this session, refused by this route)"
     assert stale["summary"].startswith(refusal.capitalize())
     assert [e.payload.get("reason") for e in events if e.kind == EventKind.ERROR_RECORDED] == [
         refusal

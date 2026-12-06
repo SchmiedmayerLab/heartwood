@@ -560,9 +560,11 @@ def reasoning_effort_projection(
         if profile.reasoning_effort is not None
         else None
     )
+    refused = False
     try:
         require_supported_reasoning_effort(effective, connections)
     except ModelSettingsError as error:
+        refused = True
         message = str(error)
         summary = f"{message[:1].upper()}{message[1:]}. Agent turns are refused until it changes."
     else:
@@ -578,7 +580,9 @@ def reasoning_effort_projection(
             else " This model route does not support reasoning-effort selection."
         )
     if source is not None:
-        label = f"{effective.reasoning_effort} ({_SOURCE_LABELS[source]})"
+        label = f"{effective.reasoning_effort} ({_SOURCE_LABELS[source]}" + (
+            ", refused by this route)" if refused else ")"
+        )
     elif not known:
         label = "not selected (default set at request time)"
     elif default is None:
