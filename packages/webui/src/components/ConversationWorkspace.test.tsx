@@ -58,6 +58,20 @@ const review = (pressed: boolean) => {
   };
 };
 
+const inert = (allow: HTMLElement) =>
+  expect(allow).toHaveAttribute("aria-disabled", "true");
+const usable = (allow: HTMLElement) =>
+  expect(allow).not.toHaveAttribute("aria-disabled");
+const elapse = (milliseconds: number) => {
+  act(() => {
+    vi.advanceTimersByTime(milliseconds);
+  });
+};
+// A click that a pointer produced carries a click count; one from assistive technology
+// does not.
+const pointerClick = (element: HTMLElement) =>
+  fireEvent.click(element, { detail: 1 });
+
 describe("review of a control press", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -66,63 +80,97 @@ describe("review of a control press", () => {
     vi.useRealTimers();
   });
 
-  it("keeps Allow inert until the pointer moves and the review settles", () => {
+  it("arms Allow once the mouse travels and the review settles", () => {
     const { allow, onDecision } = review(true);
-    expect(allow).toHaveAttribute("aria-disabled", "true");
+    inert(allow);
+    pointerClick(allow);
     // A pointer event without movement, as a browser repeats after a layout change.
-    fireEvent.pointerMove(window, { movementX: 0, movementY: 0 });
-    act(() => {
-      vi.advanceTimersByTime(1_000);
-    });
-    expect(allow).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(allow);
+    fireEvent.pointerMove(window, { pointerType: "mouse", movementX: 0 });
+    elapse(1_000);
+    inert(allow);
+    fireEvent.pointerMove(window, { pointerType: "mouse", movementX: 3 });
+    inert(allow);
+    fireEvent.pointerMove(window, { pointerType: "mouse", movementX: 6 });
+    usable(allow);
     expect(onDecision).not.toHaveBeenCalled();
-    fireEvent.pointerMove(window, { movementX: 4, movementY: 1 });
-    expect(allow).not.toHaveAttribute("aria-disabled");
-  });
-
-  it("waits for the settle interval after an early movement", () => {
-    const { allow } = review(true);
-    fireEvent.pointerMove(window, { movementX: 4, movementY: 1 });
-    expect(allow).toHaveAttribute("aria-disabled", "true");
-    act(() => {
-      vi.advanceTimersByTime(600);
-    });
-    expect(allow).not.toHaveAttribute("aria-disabled");
-  });
-
-  it("arms Allow for a tap after the interval and takes that tap", () => {
-    const { allow, onDecision } = review(true);
-    // The second tap of a double tap comes before the interval and does nothing.
-    fireEvent.pointerDown(allow, { pointerType: "touch" });
-    fireEvent.click(allow);
-    expect(onDecision).not.toHaveBeenCalled();
-    act(() => {
-      vi.advanceTimersByTime(600);
-    });
-    expect(allow).toHaveAttribute("aria-disabled", "true");
-    // A mouse button press without movement does not arm it.
-    fireEvent.pointerDown(allow, { pointerType: "mouse" });
-    fireEvent.click(allow);
-    expect(onDecision).not.toHaveBeenCalled();
-    fireEvent.pointerDown(allow, { pointerType: "touch" });
-    fireEvent.click(allow);
+    pointerClick(allow);
     expect(onDecision).toHaveBeenCalledOnce();
   });
 
-  it("arms Allow for a keyboard user", () => {
+  it("waits for the interval after an early movement", () => {
+    const { allow } = review(true);
+    fireEvent.pointerMove(window, { pointerType: "mouse", movementX: 9 });
+    inert(allow);
+    elapse(600);
+    usable(allow);
+  });
+
+  it("restarts the interval with every press, so repeated clicks never approve", () => {
+    const { allow, onDecision } = review(true);
+    for (let click = 0; click < 10; click += 1) {
+      fireEvent.pointerMove(window, { pointerType: "mouse", movementX: 1 });
+      fireEvent.pointerDown(allow, { pointerType: "mouse" });
+      pointerClick(allow);
+      elapse(200);
+    }
+    inert(allow);
+    expect(onDecision).not.toHaveBeenCalled();
+    // The last press was 200 milliseconds ago; the interval ends 400 later.
+    fireEvent.pointerMove(window, { pointerType: "mouse", movementX: 9 });
+    elapse(300);
+    inert(allow);
+    elapse(100);
+    usable(allow);
+  });
+
+  it("takes a tap after a quiet interval and never a repeated tap", () => {
+    const { allow, onDecision } = review(true);
+    for (let tap = 0; tap < 8; tap += 1) {
+      fireEvent.pointerDown(allow, { pointerType: "touch" });
+      pointerClick(allow);
+      elapse(250);
+    }
+    inert(allow);
+    expect(onDecision).not.toHaveBeenCalled();
+    elapse(600);
+    // A mouse press without travel does not arm it.
+    fireEvent.pointerDown(allow, { pointerType: "mouse" });
+    pointerClick(allow);
+    expect(onDecision).not.toHaveBeenCalled();
+    elapse(600);
+    fireEvent.pointerDown(allow, { pointerType: "touch" });
+    pointerClick(allow);
+    expect(onDecision).toHaveBeenCalledOnce();
+  });
+
+  it("arms Allow for a keyboard user after the interval", () => {
     const { allow } = review(true);
     fireEvent.keyDown(window, { key: "Tab" });
+    inert(allow);
+    elapse(600);
+    usable(allow);
+  });
+
+  it("takes a click without a pointer after the interval and announces Allow", () => {
+    const { allow, onDecision } = review(true);
+    const status = screen.getByText("", { selector: "[aria-live='polite']" });
     act(() => {
-      vi.advanceTimersByTime(600);
+      allow.click();
     });
-    expect(allow).not.toHaveAttribute("aria-disabled");
+    expect(onDecision).not.toHaveBeenCalled();
+    elapse(600);
+    act(() => {
+      allow.click();
+    });
+    expect(onDecision).toHaveBeenCalledOnce();
+    usable(allow);
+    expect(status).toHaveTextContent("Allow Once is available.");
   });
 
   it("leaves Allow usable in a review the agent proposed", () => {
     const { allow, onDecision } = review(false);
-    expect(allow).not.toHaveAttribute("aria-disabled");
-    fireEvent.click(allow);
+    usable(allow);
+    pointerClick(allow);
     expect(onDecision).toHaveBeenCalledOnce();
   });
 });

@@ -56,7 +56,7 @@ A view the agent or a service composed sits in a dashed frame under a header tha
 Text in a view is plain: a link, address or image appears as text and opens nothing.
 Values you enter stay in the browser until you press a control.
 A control names what it does, such as "Opens a review of platform request allocation.increase"; pressing it opens an outside operation review in the session, and nothing is submitted until you allow it.
-The review of a press lets you allow it after a moment, once you move the mouse, press a key or tap again, so a repeated click or double tap never allows it.
+The review of a press lets you allow it after a moment without clicks, once you move the mouse, press a key or tap again, so repeated clicks or taps never allow it; screen readers announce when it becomes available.
 A view that the browser cannot show displays its digest instead.
 
 ## Work With a Session

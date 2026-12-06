@@ -24,7 +24,13 @@ import {
   Settings,
   TerminalSquare,
 } from "lucide-react";
-import { useEffect, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import {
   actionCountLabel,
   actionArgumentsLabel,
@@ -902,54 +908,81 @@ const RuntimeStatus = ({
   );
 };
 
-/** How long a review opened by a press keeps Allow inert, at least. */
+/** How long a review opened by a press keeps Allow inert without any press. */
 const pressReviewSettleMilliseconds = 600;
+/** How far a mouse travels, in total, to count as placed anew. */
+const pressReviewMouseTravel = 8;
 
 /**
  * Whether Allow may be used in a review. A review that a control press opened appears where
- * the researcher just clicked, so Allow stays inert until the mouse has moved, a touch or
- * pen pointer was placed again, or a key was pressed, after the review appeared, and the
- * settle interval has passed. A second click of the same press never approves it.
+ * the researcher just pressed, so Allow stays inert until 600 milliseconds have passed
+ * without a press since the review appeared, and the researcher has placed the pointer
+ * anew: the mouse travelled 8 pixels since its last press, or a key was pressed, or a
+ * touch or pen pointer comes down after that quiet interval. Every press before that
+ * restarts the interval, so repeated clicks or taps never approve. A click without a
+ * pointer, as assistive technology sends it, arms and approves once the interval passed.
  */
 const useAllowArmed = (
   groupId: string,
   openedByPress: boolean,
-): { armed: boolean; isArmed: () => boolean } => {
-  const [armed, setArmed] = useState<{ groupId: string; armed: boolean }>({
-    groupId,
-    armed: !openedByPress,
-  });
-  // Read at the click itself: a tap arms Allow on its pointerdown and must then reach it.
+): {
+  armed: boolean;
+  /** Whether a click of Allow approves; `fromPointer` is false for a click without one. */
+  takesClick: (fromPointer: boolean) => boolean;
+} => {
+  const [armedGroup, setArmedGroup] = useState<string | null>(null);
+  // Read at the click itself, which can follow the pointerdown that armed Allow.
   const armedGroupRef = useRef<string | null>(null);
+  const quietSinceRef = useRef<number | null>(null);
+  const settled = useCallback(
+    (): boolean =>
+      quietSinceRef.current !== null &&
+      performance.now() - quietSinceRef.current >=
+        pressReviewSettleMilliseconds,
+    [],
+  );
+  const arm = useCallback((): void => {
+    if (armedGroupRef.current === groupId) return;
+    armedGroupRef.current = groupId;
+    setArmedGroup(groupId);
+  }, [groupId]);
   useEffect(() => {
     if (!openedByPress) return undefined;
-    let moved = false;
-    let settled = false;
-    const arm = () => {
-      if (!moved || !settled) return;
-      armedGroupRef.current = groupId;
-      setArmed({ groupId, armed: true });
+    quietSinceRef.current = performance.now();
+    let placed = false;
+    let travel = 0;
+    let timer = 0;
+    const check = () => {
+      if (placed && settled()) arm();
     };
-    const timer = window.setTimeout(() => {
-      settled = true;
-      arm();
-    }, pressReviewSettleMilliseconds);
+    const restart = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(check, pressReviewSettleMilliseconds);
+    };
+    restart();
     const onPointerMove = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse") return;
       // Browsers repeat pointer events without movement when the layout changes.
-      if (event.movementX === 0 && event.movementY === 0) return;
-      moved = true;
-      arm();
+      travel += Math.abs(event.movementX) + Math.abs(event.movementY);
+      if (travel < pressReviewMouseTravel) return;
+      placed = true;
+      check();
     };
-    // A tap places a touch or pen pointer anew without moving it, so after the interval
-    // it counts as a new placement; a mouse must move.
     const onPointerDown = (event: PointerEvent) => {
-      if (event.pointerType === "mouse" || !settled) return;
-      moved = true;
-      arm();
+      if (armedGroupRef.current === groupId) return;
+      // A tap places a touch or pen pointer anew without moving it.
+      if (event.pointerType !== "mouse" && settled()) {
+        arm();
+        return;
+      }
+      quietSinceRef.current = performance.now();
+      placed = false;
+      travel = 0;
+      restart();
     };
     const onKeyDown = () => {
-      moved = true;
-      arm();
+      placed = true;
+      check();
     };
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerdown", onPointerDown, { capture: true });
@@ -962,10 +995,15 @@ const useAllowArmed = (
       });
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [groupId, openedByPress]);
+  }, [arm, groupId, openedByPress, settled]);
   return {
-    armed: !openedByPress || (armed.groupId === groupId && armed.armed),
-    isArmed: () => !openedByPress || armedGroupRef.current === groupId,
+    armed: !openedByPress || armedGroup === groupId,
+    takesClick: (fromPointer) => {
+      if (!openedByPress || armedGroupRef.current === groupId) return true;
+      if (fromPointer || !settled()) return false;
+      arm();
+      return true;
+    },
   };
 };
 
@@ -996,13 +1034,14 @@ const ApprovalRequest = ({
   useEffect(() => {
     headingRef.current?.focus();
   }, [approval.groupId]);
-  const { armed: allowArmed, isArmed: allowIsArmed } = useAllowArmed(
+  const openedByPress = approval.actions.some(
+    (action) =>
+      action.details.kind === "outside-operation" &&
+      action.details.press !== null,
+  );
+  const { armed: allowArmed, takesClick: allowTakesClick } = useAllowArmed(
     approval.groupId,
-    approval.actions.some(
-      (action) =>
-        action.details.kind === "outside-operation" &&
-        action.details.press !== null,
-    ),
+    openedByPress,
   );
   const countLabel = actionCountLabel(approval.actions.length);
   const outsideCopy =
@@ -1109,6 +1148,11 @@ const ApprovalRequest = ({
         </ol>
       </div>
       <div className="approval-actions">
+        {openedByPress && !retained ?
+          <p aria-live="polite" className="visually-hidden">
+            {allowArmed ? `${allowLabel} is available.` : ""}
+          </p>
+        : null}
         <Button
           aria-label={`${rejectLabel} (${countLabel})`}
           disabled={busy || !canDeny}
@@ -1134,9 +1178,12 @@ const ApprovalRequest = ({
             className={allowArmed ? undefined : "approval-allow-inert"}
             disabled={busy || !canApprove}
             size="sm"
-            onClick={() => {
+            onClick={(event) => {
               // An inert Allow stays hit-testable, so a tap can arm it and then press it.
-              if (allowIsArmed()) onDecision("approve", approval);
+              // A click without a pointer, from assistive technology, has no detail.
+              if (allowTakesClick(event.detail !== 0)) {
+                onDecision("approve", approval);
+              }
             }}
           >
             {allowLabel}

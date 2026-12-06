@@ -637,9 +637,13 @@ for (const [width, height] of [
           pointer.y <= allowBox.y + allowBox.height,
       ).toBe(true);
     }
-    // A second click at the same point, as in a double click, approves nothing.
-    await page.mouse.click(pointer.x, pointer.y);
-    await page.mouse.click(pointer.x, pointer.y);
+    // Repeated clicks at the press point, with a pixel of jitter, approve nothing.
+    for (let click = 0; click < 10; click += 1) {
+      await page.mouse.click(pointer.x + (click % 2), pointer.y);
+      // Clicks arrive at a person's pace; the interval they restart is time itself.
+      // eslint-disable-next-line sonarjs/no-fixed-wait-in-tests
+      await page.waitForTimeout(200);
+    }
     await expect(allow).toBeDisabled();
     expect(decisions).toEqual([]);
     await page.mouse.move(pointer.x + 30, pointer.y + 5);
@@ -674,8 +678,13 @@ test.describe("on a touch screen", () => {
     await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
     const allow = page.getByRole("button", { name: /^Allow Once/u });
     await expect(allow).toBeDisabled();
-    // A tap at once, as the second tap of a double tap, approves nothing.
-    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    // Repeated taps where the control was approve nothing.
+    for (let tap = 0; tap < 8; tap += 1) {
+      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+      // eslint-disable-next-line sonarjs/no-fixed-wait-in-tests
+      await page.waitForTimeout(250);
+    }
+    await expect(allow).toBeDisabled();
     // The review arms only after its settle interval, so this test waits for time itself.
     // eslint-disable-next-line sonarjs/no-fixed-wait-in-tests
     await page.waitForTimeout(700);
