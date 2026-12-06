@@ -366,22 +366,23 @@ OpenHands pauses before every action set (`AlwaysConfirm`), and the session serv
 The OpenHands policy-rail and pattern analyzers rate each action from its typed content; a rating can send an action to the researcher but never allow one, and the model's own risk field is not an input.
 A decision applies to the complete action set and is bound to a digest of its exact content ([Action Decisions](sessions-audit.md#action-decisions)).
 
-The gateway classifies each action from its type: a file-editor `view` of a path it resolved inside the project is `read`, a Task Tracker update is `plan`, any other file-editor or terminal action is `workspace`, and everything else is `other`.
+The gateway classifies each action from its type: a file-editor `view` of a path it resolved inside the project is `read`, a Task Tracker update is `plan`, any other file-editor or terminal action is `workspace`, a call of the fixed [`present_view`](views.md#agent-views) tool is `view`, and everything else is `other`.
 Terminal commands are never classified by their text.
 
 | Mode | The gateway allows a set without the researcher when | Available |
 |---|---|---|
 | `review-all` | never | always; every fail-closed path falls back to it |
-| `review-changes` | every action is `read`, or every action is `plan`, with a low or medium analyzer rating | in a sandbox, or locally when the model route needs no credential or is platform-isolated |
-| `review-outside-effects` | every action is `read`, `plan`, or `workspace` with a low or medium rating, in an admitted sandbox | only while the session's worker attempt is active and admitted |
+| `review-changes` | every action is `read`, or every action is `plan`, or the set's one action is `view`, with a low or medium analyzer rating | in a sandbox, or locally when the model route needs no credential or is platform-isolated |
+| `review-outside-effects` | every action is `read`, `plan`, or `workspace` with a low or medium rating, in an admitted sandbox, or the set's one action is `view` with a low or medium rating | only while the session's worker attempt is active and admitted |
 
+A set with a `present_view` call that the view profile or limits refuse is rejected by the gateway in every mode, and the agent receives the refusal.
 A set always waits for the researcher when it contains an outside operation, a result release, or a tool bound to an outside service, when its proposal is not yet durable, when the researcher paused the session or the run stopped, or when the worker's admission failed.
 Any unknown classification or unreadable setting selects researcher review.
 
 The researcher selects a mode with `--review-mode`, `/permissions`, browser settings, or `PUT /settings/actions/review`; without a selection the mode is `review-outside-effects` in a sandbox when the ceiling permits it, and `review-all` otherwise.
 The policy profile's `allowed_action_review_modes` is the ceiling; [Deployment Ceiling](../operate/security.md#deployment-ceiling) describes the built-in defaults and how manifest and project lists combine.
 
-A gateway decision is recorded like a researcher decision: an accepted command and an `approval.recorded` event with the actor `gateway` and the applied mode and rule (`read.file-view`, `plan.task-tracker`, or `sandbox.contained`), followed by the same checkpoint boundary and resolution events.
+A gateway decision is recorded like a researcher decision: an accepted command and an `approval.recorded` event with the actor `gateway` and the applied mode and rule (`read.file-view`, `plan.task-tracker`, `sandbox.contained`, or `present.view`), followed by the same checkpoint boundary and resolution events.
 If the worker reports executing an action without such a record, the session records an error and fences the attempt.
 Under `review-outside-effects`, containment of automatically allowed actions rests on the OpenShell policy and on outside-operation admission, not on per-action review.
 The [action-review evaluation](testing.md#action-review-evaluation) is the evidence a deployment needs before listing a mode.
