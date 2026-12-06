@@ -11,6 +11,7 @@ from __future__ import annotations
 import html
 import importlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, Protocol, cast
@@ -34,7 +35,7 @@ from heartwood.gateway import (
     specialist_review_lines,
 )
 from heartwood.notebook._view_model import NotebookViewModel
-from heartwood.schemas import ProjectReadinessResponse
+from heartwood.schemas import JsonValue, ProjectReadinessResponse
 from heartwood.schemas.planning import PlanningProjection
 
 if TYPE_CHECKING:
@@ -356,21 +357,41 @@ def build_view_specs(view_model: NotebookViewModel) -> tuple[ViewWidgetSpec, ...
     return tuple(build_view_spec(view.record) for view in view_model.views)
 
 
-def render_views(view_model: NotebookViewModel) -> object:
-    """Render the current views with ``ipywidgets`` if installed, otherwise their specifications."""
+def render_views(
+    view_model: NotebookViewModel,
+    *,
+    press: Callable[[str, str, str, dict[str, JsonValue]], object] | None = None,
+) -> object:
+    """Render the current views with ``ipywidgets`` if installed, otherwise their specifications.
+
+    With ``press``, such as ``NotebookSession.press``, a control's button sends the view's
+    event identifier, the control, its template scope and the values of its inputs.
+    """
     from heartwood.notebook._views import render_view
 
     widgets = _load_widgets()
     if widgets is None:
         return build_view_specs(view_model)
-    return _factory(widgets, "VBox")([render_view(view.record) for view in view_model.views])
+
+    def bound(event_id: str) -> Callable[[str, str, dict[str, JsonValue]], object] | None:
+        if press is None:
+            return None
+        return lambda control_id, scope, values: press(event_id, control_id, scope, values)
+
+    return _factory(widgets, "VBox")(
+        [render_view(view.record, press=bound(view.event_id)) for view in view_model.views]
+    )
 
 
-def render_widgets(view_model: NotebookViewModel) -> object:
+def render_widgets(
+    view_model: NotebookViewModel,
+    *,
+    press: Callable[[str, str, str, dict[str, JsonValue]], object] | None = None,
+) -> object:
     """Render ``ipywidgets`` if installed, otherwise return widget specifications.
 
     The current views follow the sections; without ``ipywidgets``, ``build_view_specs``
-    describes them.
+    describes them. ``press`` connects their controls as in ``render_views``.
     """
     widgets = _load_widgets()
     if widgets is None:
@@ -383,7 +404,7 @@ def render_widgets(view_model: NotebookViewModel) -> object:
     ]
     if view_model.views:
         sections.append(html_widget(value="<section><h3>Views</h3></section>"))
-        sections.append(render_views(view_model))
+        sections.append(render_views(view_model, press=press))
     return vbox(sections)
 
 

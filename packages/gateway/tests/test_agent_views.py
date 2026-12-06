@@ -303,7 +303,7 @@ def test_real_sdk_session_presents_a_view_in_every_interface_and_after_replay(
 
         terminal = format_runtime_lines(projection)
         lines = view_lines(view.record)
-        start = terminal.index("Views:") + 1
+        start = terminal.index("View 1") + 1
         assert terminal[start : start + len(lines)] == lines
         notebook = build_view_specs(NotebookViewModel(projection))
         assert notebook == (build_view_spec(view.record),)

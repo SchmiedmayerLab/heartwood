@@ -15,7 +15,7 @@ every line, so their content cannot pass for Heartwood's own output.
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from itertools import count
 
 from heartwood.gateway import display_safe_text
@@ -63,8 +63,9 @@ def view_lines(
 
     ``visible_references`` lists the ``(kind, id)`` targets the viewer may open; every
     other reference renders as unavailable without its title. Controls are numbered in
-    document order. Lines of agent and service views are wrapped to ``width`` columns
-    inside the frame, so the terminal never wraps them out of it.
+    document order, and inputs show the identifier that ``control_press`` takes. Lines
+    of agent and service views are wrapped to ``width`` columns inside the frame, so the
+    terminal never wraps them out of it.
     """
     controls = count(1)
     body = list(_lines(record.root, lambda key: key in visible_references, controls))
@@ -155,22 +156,28 @@ def _lines(
             shown = f"({_text(component.placeholder)})"
         else:
             shown = "(empty)"
-        yield f"{_text(component.label)}: {shown}"
+        yield f"{_text(component.label)} [{_input_name(node)}]: {shown}"
     elif isinstance(component, CheckBoxComponent):
-        yield f"[{'x' if node.input_value is True else ' '}] {_text(component.label)}"
+        mark = "x" if node.input_value is True else " "
+        yield f"[{mark}] {_text(component.label)} [{_input_name(node)}]"
     elif isinstance(component, ChoicePickerComponent):
         selected = node.input_value if isinstance(node.input_value, list) else []
         marks = ("(•)", "( )") if component.variant == "mutuallyExclusive" else ("[x]", "[ ]")
-        if component.label is not None:
-            yield f"{_text(component.label)}:"
+        label = "" if component.label is None else f"{_text(component.label)} "
+        yield f"{label}[{_input_name(node)}]:"
         for option in component.options:
             mark = marks[0] if option.value in selected else marks[1]
-            yield f"  {mark} {_text(option.label)}"
+            yield f"  {mark} {_text(option.label)} = {display_safe_text(option.value)}"
     elif isinstance(component, ControlComponent):
         summary = display_safe_text(control_summary(component.request))
         yield f"{next(controls)}) {_text(component.label)}  [{summary}]"
     elif isinstance(component, StatusComponent):
         yield f"{STATUS_LABELS[component.state]}: {_text(component.label)}"
+
+
+def _input_name(node: ViewNode) -> str:
+    """Name an input as ``/press`` takes it: by identifier, inside a template by its path."""
+    return node.component.identifier if not node.scope else display_safe_text(node.input_path)
 
 
 def _reference(component: ReferenceComponent, visible: Callable[[tuple[str, str]], bool]) -> str:
@@ -216,3 +223,51 @@ def _table(component: TableComponent, rows: tuple[Mapping[str, JsonValue], ...])
         yield f"… {len(ordered) - MAX_TABLE_ROWS} more rows"
     elif not ordered:
         yield "No rows"
+
+
+class PressError(ValueError):
+    """A terminal press that names no control of the view or an input it cannot set."""
+
+
+def control_press(
+    record: ViewRecord, number: int, assignments: Sequence[str]
+) -> tuple[str, str, dict[str, JsonValue]]:
+    """Return the control identifier, template scope and values of a terminal press.
+
+    ``number`` is the control's number in ``view_lines``, and each assignment sets an
+    input by its identifier, or by its data model path inside a template, as
+    ``INPUT=VALUE``: text as written, ``yes`` or ``no`` for a checkbox, and option values
+    separated by commas for a choice. The gateway checks every value again.
+    """
+    controls = [node for node in record.root.walk() if isinstance(node.component, ControlComponent)]
+    if not 1 <= number <= len(controls):
+        raise PressError(f"The view has no control {number}")
+    control = controls[number - 1]
+    inputs: dict[str, list[ViewNode]] = {}
+    for node in record.root.walk():
+        if node.input_path is not None:
+            inputs.setdefault(node.component.identifier, []).append(node)
+            inputs.setdefault(node.input_path, []).append(node)
+    values: dict[str, JsonValue] = {}
+    for assignment in assignments:
+        name, separator, text = assignment.partition("=")
+        found = inputs.get(name, [])
+        if not separator:
+            raise PressError(f"Set an input as INPUT=VALUE: {assignment}")
+        if not found:
+            raise PressError(f"The view has no input {name}")
+        if len(found) != 1:
+            raise PressError(f"Input {name} repeats in a template; name it by its data model path")
+        node = found[0]
+        assert node.input_path is not None
+        component = node.component
+        if isinstance(component, CheckBoxComponent):
+            if text not in {"yes", "no"}:
+                raise PressError(f"Set {name} to yes or no")
+            values[node.input_path] = text == "yes"
+        elif isinstance(component, ChoicePickerComponent):
+            values[node.input_path] = [item for item in text.split(",") if item]
+        else:
+            values[node.input_path] = text
+    assert isinstance(control.component, ControlComponent)
+    return control.component.identifier, control.scope, values
