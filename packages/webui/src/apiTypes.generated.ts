@@ -36,6 +36,7 @@ export type HeartwoodApiContract =
   | ModelRepositoryRequest
   | ModelSelectionRequest
   | ModelSourceRequest
+  | ReasoningEffortRequest
   | ModelTransferExportRequest
   | ModelTransferImportRequest
   | ModelTransferInspectRequest
@@ -98,6 +99,8 @@ export type CredentialIsolationBoundary =
 export type CredentialIsolationStatus =
   "not-configured" | "not-required" | "review-required" | "qualified";
 export type CapabilityTier = "autonomous" | "supervised" | "experimental";
+export type ReasoningEffort =
+  "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ModelSource =
   | "anthropic"
   | "custom"
@@ -473,6 +476,7 @@ export interface ModelSettingsResponse {
   model_source: string | null;
   presets: ModelPresetResponse[];
   profiles: ModelProfileResponse[];
+  reasoning_effort: ReasoningEffortResponse | null;
   schema_version: "heartwood.model-settings.v1";
   source_options: ModelSourceOptionResponse[];
 }
@@ -517,7 +521,17 @@ export interface ModelProfileResponse {
   model: string;
   policy_endpoint: string;
   profile_id: string;
+  reasoning_effort: ReasoningEffort | null;
+  reasoning_efforts: ReasoningEffort[];
   subscription_vendor: string | null;
+}
+/**
+ * Reasoning effort that the active profile sends from the next agent turn.
+ */
+export interface ReasoningEffortResponse {
+  selected: ReasoningEffort | null;
+  summary: string;
+  supported: ReasoningEffort[];
 }
 /**
  * One approachable model-source option.
@@ -1810,6 +1824,8 @@ export interface ModelProfileRequest {
   model: string;
   policy_endpoint: string;
   profile_id: string;
+  reasoning_effort?: string | null;
+  reasoning_efforts?: string[];
   subscription_vendor?: string | null;
 }
 /**
@@ -1830,6 +1846,12 @@ export interface ModelSelectionRequest {
  */
 export interface ModelSourceRequest {
   source_id: ModelSource;
+}
+/**
+ * Select the active profile's reasoning effort; null restores the model default.
+ */
+export interface ReasoningEffortRequest {
+  reasoning_effort: string | null;
 }
 /**
  * Export the selected Heartwood-managed model to one new bundle path.

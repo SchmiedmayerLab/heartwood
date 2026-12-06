@@ -1602,6 +1602,7 @@ class SessionService:
                     "backend_id": self.backend.backend_id,
                     "profile_id": self.backend.model_profile_id,
                     "capability_tier": self.backend.capability_tier,
+                    "reasoning_effort": self.backend.reasoning_effort,
                     **governing,
                     "data_handling": (
                         None

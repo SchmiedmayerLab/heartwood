@@ -327,9 +327,12 @@ class OpenHandsSdkBackend:
         structured_task_outcomes: bool = False,
         review_batch_authorizer: ReviewBatchAuthorizer | None = None,
         managed_inference: bool = False,
+        reasoning_effort_error: str | None = None,
     ) -> None:
         profile.validate()
         self.profile = profile
+        # The gateway's route check; a refused level stops every turn instead of changing.
+        self._reasoning_effort_error = reasoning_effort_error
         self._managed_inference = managed_inference
         self.workspace = workspace.resolve()
         self.verified_skills = tuple(verified_skills)
@@ -392,6 +395,8 @@ class OpenHandsSdkBackend:
     @property
     def configuration_error(self) -> str | None:
         """Return a safe preflight error before recording a route decision."""
+        if self._reasoning_effort_error is not None:
+            return self._reasoning_effort_error
         if self._managed_inference:
             try:
                 require_managed_base_url(self.profile.base_url)
@@ -441,6 +446,11 @@ class OpenHandsSdkBackend:
     def capability_tier(self) -> str:
         """Return the configured model capability tier."""
         return self.profile.capability_tier
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        """Return the level sent with each model call; None leaves the OpenHands default."""
+        return self.profile.reasoning_effort
 
     @property
     def credential_reference(self) -> str | None:
@@ -2552,6 +2562,13 @@ def _llm_options(
         "api_mode": api_mode,
         **_llm_resilience_options(profile),
     }
+    if profile.reasoning_effort is not None:
+        # The route declares the level, so OpenHands sends it even for an alias it
+        # does not recognize instead of dropping it.
+        options.update(
+            reasoning_effort=profile.reasoning_effort,
+            capability_overrides={"supports_reasoning_effort": True},
+        )
     if managed_inference:
         require_managed_base_url(profile.base_url)
         options["api_mode"] = "chat"

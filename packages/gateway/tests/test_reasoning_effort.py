@@ -1,0 +1,449 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Reasoning-effort selection, owned by the gateway and exercised against the inference fake.
+
+The deployment declares the levels of one model route. Selection, refusal, the OpenHands
+model configuration, the request on the wire, and the per-turn session and audit records
+are checked at the gateway; interfaces only present the shared projection.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
+from typing import cast
+from uuid import uuid4
+
+import pytest
+import tomli_w
+from openhands.sdk import LLM
+from openhands.sdk.llm.options.chat_options import select_chat_options
+
+import heartwood.gateway._openhands_sdk as openhands_sdk_module
+from heartwood.cli._interactive import InteractiveSession
+from heartwood.cli._models import _handle_models, configure_models
+from heartwood.gateway import (
+    ModelProfile,
+    ModelSettingsError,
+    OpenHandsSdkBackend,
+    RestGateway,
+    RestRequest,
+    SessionGateway,
+    load_project_deployment,
+)
+from heartwood.gateway._deployment import ProjectDeployment
+from heartwood.gateway._model_catalog import require_supported_reasoning_effort
+from heartwood.gateway._openhands_sdk import _llm_options
+from heartwood.gateway._subscriptions import OPENAI_SUBSCRIPTION_ENDPOINT
+from heartwood.gateway.platform_fakes import INFERENCE_API_KEY, FakeInference, serve
+from heartwood.notebook import NotebookSession
+from heartwood.session import CommandKind, EventKind, SessionCommand, SessionEvent, new_command_id
+
+_KEY = "HEARTWOOD_SYNTHETIC_PLATFORM_KEY"
+_CONNECTION = "synthetic-platform"
+_DECLARED = "synthetic-reasoning"
+_UNDECLARED = "synthetic-plain"
+_LEVELS = ("low", "medium", "high")
+_UNSUPPORTED = "reasoning effort xhigh is unavailable: this model route supports low, medium, high"
+_NO_SUPPORT = (
+    "reasoning effort low is unavailable: "
+    "this model route does not support reasoning-effort selection"
+)
+
+
+@pytest.fixture(autouse=True)
+def _fast_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # OpenHands resolves its sign-in directory under HOME; keep it synthetic.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setattr(openhands_sdk_module, "_AGENT_LLM_LOCAL_MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(openhands_sdk_module, "_AGENT_LLM_RETRY_MIN_WAIT_SECONDS", 0)
+    monkeypatch.setattr(openhands_sdk_module, "_AGENT_LLM_RETRY_MAX_WAIT_SECONDS", 0)
+    monkeypatch.setattr(openhands_sdk_module, "_AGENT_PROGRESS_POLL_SECONDS", 0.01)
+
+
+@pytest.fixture
+def inference() -> Iterator[tuple[FakeInference, str]]:
+    fake = FakeInference(models=(_DECLARED, _UNDECLARED))
+    with serve(fake.app) as origin:
+        yield fake, f"{origin}/v1"
+
+
+@pytest.fixture
+def gateway(tmp_path: Path, inference: tuple[FakeInference, str]) -> Iterator[SessionGateway]:
+    _fake, base_url = inference
+    workspace = tmp_path / "research"
+    workspace.mkdir()
+    state_parent = tmp_path / "protected"
+    state_parent.mkdir(mode=0o700)
+    identity = str(uuid4())
+    record = {
+        "schema_version": "heartwood.project-deployment.v1",
+        "project_id": identity,
+        "workspace": str(workspace),
+        "state_root": str(state_parent / identity),
+        "policy": {
+            "policy_id": "synthetic-platform",
+            "platform_id": "generic",
+            "allowed_model_endpoints": [f"{base_url}/chat/completions"],
+            "allowed_model_catalog_endpoints": [f"{base_url}/models"],
+            "allowed_capability_tiers": ["supervised", "experimental"],
+            "allowed_action_review_modes": ["review-all"],
+            "credential_allowlist": [_KEY],
+            "allowed_data_destinations": ["institution-managed"],
+        },
+        "model_connections": {
+            "schema_version": "heartwood.model-connections.v1",
+            "connections": [
+                {
+                    "connection_id": _CONNECTION,
+                    "label": "Synthetic Platform Models",
+                    "protocol": "openai-compatible",
+                    "model_prefix": "openai/",
+                    "credential_kind": "environment",
+                    "api_key_env": _KEY,
+                    "base_url": base_url,
+                    "catalog_endpoint": f"{base_url}/models",
+                    "policy_endpoint": f"{base_url}/chat/completions",
+                    "data_handling": {
+                        "destination": "institution-managed",
+                        "retention_authority": "institution",
+                        "route": "Synthetic platform inference service",
+                    },
+                }
+            ],
+        },
+        "model_metadata": {
+            "schema_version": "heartwood.platform-model-metadata.v1",
+            "models": [
+                {
+                    "connection_id": _CONNECTION,
+                    "model_id": _DECLARED,
+                    "protocols": ["chat"],
+                    "context_window_tokens": 32_768,
+                    "max_output_tokens": 1_024,
+                    "supports_tool_calls": False,
+                    "reasoning_efforts": list(_LEVELS),
+                },
+                {
+                    "connection_id": _CONNECTION,
+                    "model_id": _UNDECLARED,
+                    "protocols": ["chat"],
+                    "context_window_tokens": 32_768,
+                    "max_output_tokens": 1_024,
+                    "supports_tool_calls": False,
+                },
+            ],
+        },
+    }
+    manifest = tmp_path / "deployment.toml"
+    manifest.write_text(tomli_w.dumps(record))
+    manifest.chmod(0o600)
+    deployment: ProjectDeployment = load_project_deployment(
+        manifest, project_root=workspace, env={}
+    )
+    service = SessionGateway(deployment=deployment, env={_KEY: INFERENCE_API_KEY})
+    try:
+        yield service
+    finally:
+        service.stop()
+
+
+def _profile(**changes: object) -> ModelProfile:
+    profile = ModelProfile(
+        profile_id="custom-route",
+        model="openai/synthetic-alias",
+        policy_endpoint="https://models.example.invalid/v1/chat/completions",
+        base_url="https://models.example.invalid/v1",
+        api_key_env="SYNTHETIC_KEY",
+    )
+    return replace(profile, **changes)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("level", _LEVELS)
+def test_each_declared_level_reaches_the_openhands_model_configuration(level: str) -> None:
+    profile = _profile(reasoning_effort=level, reasoning_efforts=_LEVELS)
+    llm = LLM(**_llm_options(profile, api_key="synthetic", extra_body={}))
+
+    assert llm.reasoning_effort == level
+    # The route declares the level, so OpenHands sends it for an alias it does not know.
+    assert select_chat_options(llm, {}, has_tools=True)["reasoning_effort"] == level
+
+
+def test_a_profile_without_a_level_keeps_the_model_configuration() -> None:
+    options = _llm_options(_profile(), api_key="synthetic", extra_body={})
+    declared_only = _llm_options(
+        _profile(reasoning_efforts=_LEVELS), api_key="synthetic", extra_body={}
+    )
+    llm = LLM(**options)
+
+    assert options == declared_only
+    assert "reasoning_effort" not in options
+    assert "capability_overrides" not in options
+    # Without a selection the OpenHands default applies, as it did before.
+    assert llm.reasoning_effort == LLM(model="openai/synthetic-alias").reasoning_effort
+    assert llm.capability_overrides == {}
+    assert "reasoning_effort" not in select_chat_options(llm, {}, has_tools=True)
+
+
+def test_profiles_reject_unknown_and_repeated_levels() -> None:
+    with pytest.raises(ModelSettingsError, match="unknown reasoning effort: turbo"):
+        _profile(reasoning_effort="turbo").validate()
+    with pytest.raises(ModelSettingsError, match="must not repeat"):
+        _profile(reasoning_efforts=("low", "low")).validate()
+
+
+def _turn(gateway: SessionGateway, session_id: str, prompt: str) -> tuple[SessionEvent, ...]:
+    gateway.handle(
+        SessionCommand(
+            command_id=new_command_id(session_id, CommandKind.CHAT),
+            session_id=session_id,
+            kind=CommandKind.CHAT,
+            actor_id="human",
+            created_at="2026-12-01T00:00:00Z",
+            payload={"prompt": prompt},
+        )
+    )
+    deadline = time.monotonic() + 15
+    while not gateway.wait_for_session_idle(session_id=session_id, timeout=0.05):
+        assert time.monotonic() < deadline, "the turn did not settle"
+    return gateway.replay_events(session_id=session_id)
+
+
+def _recorded_levels(gateway: SessionGateway, session_id: str) -> tuple[list[object], list[object]]:
+    events = [
+        cast(dict[str, object], event.payload["model_profile"]).get("reasoning_effort")
+        for event in gateway.replay_events(session_id=session_id)
+        if event.kind == EventKind.MODEL_CALL_DECISION_RECORDED
+    ]
+    gateway.handle(
+        SessionCommand(
+            command_id=new_command_id(session_id, CommandKind.AUDIT_EXPORT),
+            session_id=session_id,
+            kind=CommandKind.AUDIT_EXPORT,
+            actor_id="human",
+            created_at="2026-12-01T00:00:00Z",
+        )
+    )
+    audit = [
+        record["payload"]["model_profile"]["reasoning_effort"]
+        for line in gateway.audit_export(session_id)["content"].splitlines()
+        if (record := json.loads(line))["event_type"] == "model_call.decision.recorded"
+    ]
+    return events, audit
+
+
+def test_a_selected_level_is_sent_from_the_next_turn_and_recorded_per_turn(
+    gateway: SessionGateway, inference: tuple[FakeInference, str]
+) -> None:
+    fake, _base_url = inference
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    assert gateway.model_settings()["reasoning_effort"] == {
+        "selected": None,
+        "supported": list(_LEVELS),
+        "summary": "Not selected; the OpenHands default applies. Supported: low, medium, high.",
+    }
+    session_id = gateway.create_session("Reasoning effort")["session_id"]
+
+    sequence: list[str | None] = [None, *_LEVELS, None]
+    for index, level in enumerate(sequence):
+        if index:
+            gateway.select_reasoning_effort(level)
+        _turn(gateway, session_id, f"Answer turn {index} without tools.")
+
+    assert [body.get("reasoning_effort") for body in fake.chat_requests] == sequence
+    assert _recorded_levels(gateway, session_id) == (sequence, sequence)
+
+
+def test_unsupported_levels_are_refused_with_one_diagnostic_in_every_interface(
+    gateway: SessionGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    rest = RestGateway(gateway)
+    notebook = NotebookSession(gateway=gateway)
+    terminal = InteractiveSession(gateway=gateway, session_id="terminal")
+
+    with pytest.raises(ModelSettingsError) as refused:
+        gateway.select_reasoning_effort("xhigh")
+    response = rest.handle(
+        RestRequest(
+            method="PUT",
+            path="/settings/models/reasoning-effort",
+            body=json.dumps({"reasoning_effort": "xhigh"}),
+        )
+    )
+    with pytest.raises(ModelSettingsError) as notebook_refused:
+        notebook.select_reasoning_effort("xhigh")
+    result = terminal.submit("/effort xhigh")
+    parser = argparse.ArgumentParser(prog="heartwood models")
+    configure_models(parser)
+    with pytest.raises(SystemExit):
+        _handle_models(parser, gateway, parser.parse_args(["effort", "xhigh"]))
+
+    assert str(refused.value) == _UNSUPPORTED
+    assert response.status_code == 422
+    assert response.body["error"] == _UNSUPPORTED
+    assert str(notebook_refused.value) == _UNSUPPORTED
+    assert (result.error, result.message) == (True, _UNSUPPORTED)
+    assert _UNSUPPORTED in capsys.readouterr().err
+    assert gateway.model_settings()["reasoning_effort"]["selected"] is None  # type: ignore[index]
+
+
+def test_a_route_without_declared_levels_refuses_every_level(gateway: SessionGateway) -> None:
+    gateway.connect_model(_CONNECTION, _UNDECLARED)
+    projection = gateway.model_settings()["reasoning_effort"]
+
+    with pytest.raises(ModelSettingsError) as refused:
+        gateway.select_reasoning_effort("low")
+    profile = gateway.settings_store.load().profile()
+    with pytest.raises(ModelSettingsError) as saved:
+        gateway.save_model_profile(replace(profile, reasoning_effort="low"))
+
+    assert projection == {
+        "selected": None,
+        "supported": [],
+        "summary": "This model route does not support reasoning-effort selection.",
+    }
+    assert str(refused.value) == str(saved.value) == _NO_SUPPORT
+
+
+def test_saving_a_profile_validates_its_level_against_the_deployment_declaration(
+    gateway: SessionGateway,
+) -> None:
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    profile = gateway.settings_store.load().profile()
+
+    with pytest.raises(ModelSettingsError) as unsupported:
+        gateway.save_model_profile(replace(profile, reasoning_effort="xhigh"))
+    with pytest.raises(ModelSettingsError) as replaced:
+        # The deployment declaration replaces levels the profile declares itself.
+        gateway.save_model_profile(
+            replace(profile, reasoning_efforts=("xhigh",), reasoning_effort="xhigh")
+        )
+    with pytest.raises(ModelSettingsError, match="unknown reasoning effort: turbo"):
+        gateway.select_reasoning_effort("turbo")
+    gateway.save_model_profile(replace(profile, reasoning_effort="medium"))
+
+    assert str(unsupported.value) == str(replaced.value) == _UNSUPPORTED
+    assert gateway.model_settings()["reasoning_effort"]["selected"] == "medium"  # type: ignore[index]
+
+
+def test_a_level_changed_in_one_interface_is_shown_in_the_others(
+    gateway: SessionGateway, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    response = RestGateway(gateway).handle(
+        RestRequest(
+            method="PUT",
+            path="/settings/models/reasoning-effort",
+            body=json.dumps({"reasoning_effort": "high"}),
+        )
+    )
+    notebook = NotebookSession(gateway=gateway).reasoning_effort()
+    terminal = InteractiveSession(gateway=gateway, session_id="terminal").submit("/effort")
+    parser = argparse.ArgumentParser(prog="heartwood models")
+    configure_models(parser)
+    assert _handle_models(parser, gateway, parser.parse_args(["effort"])) == 0
+
+    summary = "Sends high. Supported: low, medium, high."
+    assert response.status_code == 200
+    assert response.body["reasoning_effort"] == {
+        "selected": "high",
+        "supported": list(_LEVELS),
+        "summary": summary,
+    }
+    assert notebook == response.body["reasoning_effort"]
+    assert terminal.message is not None
+    assert terminal.message.startswith(f"Reasoning effort: high\n{summary}")
+    assert capsys.readouterr().out == f"Reasoning effort: high\n{summary}\n"
+
+
+def test_a_level_set_outside_the_gateway_command_is_refused_at_the_turn(
+    gateway: SessionGateway, inference: tuple[FakeInference, str]
+) -> None:
+    fake, _base_url = inference
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    settings = gateway.settings_store.load()
+    # Stored settings that bypass the gateway command keep no undeclared level.
+    gateway.settings_store.save(
+        settings.with_profile(replace(settings.profile(), reasoning_effort="xhigh"))
+    )
+    session_id = gateway.create_session("Stale level")["session_id"]
+
+    events = _turn(gateway, session_id, "Answer without tools.")
+
+    assert fake.chat_requests == []
+    assert [
+        event.payload.get("reason") for event in events if event.kind == EventKind.ERROR_RECORDED
+    ] == [_UNSUPPORTED]
+    assert gateway.model_settings()["reasoning_effort"]["summary"] == (  # type: ignore[index]
+        f"{_UNSUPPORTED.capitalize()}. Agent turns are refused until it changes."
+    )
+
+
+def test_the_agent_has_no_tool_or_argument_that_changes_the_level(
+    gateway: SessionGateway,
+) -> None:
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    gateway.select_reasoning_effort("medium")
+    backend = gateway._backend(
+        model_settings=gateway.settings_store.load(),
+        selected_model=None,
+        session_id="agent-tools",
+    )
+    assert isinstance(backend, OpenHandsSdkBackend)
+    conversation = backend._get_conversation()
+    conversation._ensure_agent_ready()  # type: ignore[attr-defined]
+    agent = conversation.state.agent
+    # The definitions the model receives, including every argument it can supply.
+    tool_schemas = json.dumps(
+        [tool.to_openai_tool() for tool in agent.tools_map.values()], default=str
+    )
+
+    assert agent.llm.reasoning_effort == "medium"
+    assert '"command"' in tool_schemas  # the terminal's arguments are part of the check
+    assert "reasoning_effort" not in tool_schemas
+    assert "capability_overrides" not in tool_schemas
+    assert not any("llm" in name.lower() for name in agent.tools_map)
+    backend.close()
+
+
+def test_a_subscription_route_supports_no_level() -> None:
+    # OpenHands sends no reasoning effort on a subscription route, so none can be selected.
+    profile = ModelProfile(
+        profile_id="openai-subscription",
+        model="openai/gpt-synthetic",
+        policy_endpoint=OPENAI_SUBSCRIPTION_ENDPOINT,
+        credential_kind="managed-identity",
+        auth_type="subscription",
+        subscription_vendor="openai",
+        reasoning_effort="low",
+        reasoning_efforts=("low",),
+    )
+    profile.validate()
+
+    with pytest.raises(ModelSettingsError) as refused:
+        require_supported_reasoning_effort(profile, ())
+
+    assert str(refused.value) == _NO_SUPPORT
+
+
+def test_a_level_cannot_change_while_session_work_is_active(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway.connect_model(_CONNECTION, _DECLARED)
+    monkeypatch.setattr(gateway, "_active_service_session_ids", lambda: ("running",))
+
+    with pytest.raises(ModelSettingsError, match="finish or resolve active session work"):
+        gateway.select_reasoning_effort("low")
+
+    assert gateway.model_settings()["reasoning_effort"]["selected"] is None  # type: ignore[index]

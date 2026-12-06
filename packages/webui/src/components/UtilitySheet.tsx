@@ -86,6 +86,7 @@ import type {
   ModelRepositoryRequest,
   ModelSource,
   ModelSettings,
+  ReasoningEffortState,
   ModelTransfer,
   ModelTransferExportRequest,
   ModelTransferImportRequest,
@@ -161,6 +162,7 @@ interface UtilitySheetProps {
   onSaveProfile: () => void;
   onSelectActionMode: (mode: ActionReviewMode) => Promise<void>;
   onSelectProfile: (profileId: string) => void;
+  onSelectReasoningEffort: (level: string | null) => void;
   onSetSkillApproved: (approved: boolean) => void;
   onSetSkillSource: (source: string) => void;
   onStartSubscriptionLogin: (
@@ -494,6 +496,44 @@ const SpecialistsContent = ({ specialistSettings }: UtilitySheetProps) => {
   );
 };
 
+const defaultEffort = "default";
+
+const ReasoningEffortControl = ({
+  effort,
+  lockedReason,
+  onSelect,
+}: {
+  effort: ReasoningEffortState;
+  lockedReason: string | null;
+  onSelect: (level: string | null) => void;
+}) => (
+  <div className="reasoning-effort">
+    <span id="reasoning-effort-label">Reasoning effort</span>
+    <Select
+      disabled={effort.supported.length === 0 || lockedReason !== null}
+      value={effort.selected ?? defaultEffort}
+      onValueChange={(value) =>
+        onSelect(value === defaultEffort ? null : value)
+      }
+    >
+      <SelectTrigger aria-labelledby="reasoning-effort-label">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectGroup>
+          <SelectItem value={defaultEffort}>Default</SelectItem>
+          {effort.supported.map((level) => (
+            <SelectItem key={level} value={level}>
+              {level}
+            </SelectItem>
+          ))}
+        </SelectGroup>
+      </SelectContent>
+    </Select>
+    <small>{lockedReason ?? effort.summary}</small>
+  </div>
+);
+
 const SettingsContent = (props: UtilitySheetProps) => {
   const {
     actions,
@@ -522,6 +562,7 @@ const SettingsContent = (props: UtilitySheetProps) => {
     onSaveProfile,
     onSelectActionMode,
     onSelectProfile,
+    onSelectReasoningEffort,
     onStartSubscriptionLogin,
     onValidateProfile,
   } = props;
@@ -632,6 +673,13 @@ const SettingsContent = (props: UtilitySheetProps) => {
                   </Button>
                 </Tooltip>
               </div>
+              {settings.reasoning_effort ?
+                <ReasoningEffortControl
+                  effort={settings.reasoning_effort}
+                  lockedReason={props.actionModeLockedReason}
+                  onSelect={onSelectReasoningEffort}
+                />
+              : null}
               <div className="validation-status">
                 <Badge variant={isolationStatus?.variant ?? "outline"}>
                   {isolationStatus?.label ?? "Not configured"}

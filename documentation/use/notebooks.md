@@ -84,6 +84,9 @@ session.select_action_review_mode("review-changes")
 
 See [Review Modes](actions-audit.md#review-modes) for what each mode allows and when it is available.
 
+`session.reasoning_effort()` returns the level the active model sends, the levels its route declares, and a summary; `session.select_reasoning_effort("low")` selects a declared level and `session.select_reasoning_effort(None)` removes it.
+See [Reasoning Effort](../models/index.md#reasoning-effort).
+
 ## Read the Session
 
 | Attribute | Contents |

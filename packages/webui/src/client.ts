@@ -47,6 +47,7 @@ import type {
   ModelSelectionRequest,
   ModelSource,
   ModelSourceRequest,
+  ReasoningEffortRequest,
   ModelSettings,
   ModelTransfer,
   ModelTransferExportRequest,
@@ -145,6 +146,7 @@ export interface HeartwoodClient {
   connectModel(request: ModelConnectRequest): Promise<ModelSettings>;
   saveModelProfile(profile: ModelProfileDraft): Promise<ModelSettings>;
   selectModelProfile(profileId: string): Promise<ModelSettings>;
+  selectReasoningEffort(level: string | null): Promise<ModelSettings>;
   removeModelProfile(profileId: string): Promise<ModelSettings>;
   validateModelProfile(profileId?: string): Promise<ModelValidation>;
   getModelArtifacts(): Promise<ModelArtifacts>;
@@ -532,6 +534,21 @@ export class GatewayClient implements HeartwoodClient {
       await authenticatedFetch(
         this.basePath,
         this.url("/settings/models/active"),
+        {
+          body: JSON.stringify(request),
+          headers: { "Content-Type": "application/json" },
+          method: "PUT",
+        },
+      ),
+    );
+  }
+
+  async selectReasoningEffort(level: string | null): Promise<ModelSettings> {
+    const request: ReasoningEffortRequest = { reasoning_effort: level };
+    return parseJsonResponse<ModelSettings>(
+      await authenticatedFetch(
+        this.basePath,
+        this.url("/settings/models/reasoning-effort"),
         {
           body: JSON.stringify(request),
           headers: { "Content-Type": "application/json" },

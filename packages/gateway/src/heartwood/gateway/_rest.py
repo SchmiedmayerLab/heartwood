@@ -67,6 +67,7 @@ from heartwood.schemas import (
     ModelTransferExportRequest,
     ModelTransferImportRequest,
     ModelTransferInspectRequest,
+    ReasoningEffortRequest,
     SessionCreateRequest,
     SessionRenameRequest,
     SkillInspectRequest,
@@ -375,6 +376,8 @@ class RestGateway:
             return self._handle_model_connection(body=request.body)
         if parts == ("settings", "models", "active") and request.method == "PUT":
             return self._handle_model_selection(body=request.body)
+        if parts == ("settings", "models", "reasoning-effort") and request.method == "PUT":
+            return self._handle_reasoning_effort(body=request.body)
         if (
             len(parts) == 4
             and parts[:3] == ("settings", "models", "profiles")
@@ -687,6 +690,16 @@ class RestGateway:
             return payload
         try:
             model_settings = self.gateway.select_model_profile(payload.profile_id)
+        except ModelSettingsError as error:
+            return _error(422, error)
+        return RestResponse(status_code=200, body=_json_object(model_settings))
+
+    def _handle_reasoning_effort(self, *, body: str) -> RestResponse:
+        payload = _request_body(ReasoningEffortRequest, body)
+        if isinstance(payload, RestResponse):
+            return payload
+        try:
+            model_settings = self.gateway.select_reasoning_effort(payload.reasoning_effort)
         except ModelSettingsError as error:
             return _error(422, error)
         return RestResponse(status_code=200, body=_json_object(model_settings))

@@ -437,6 +437,14 @@ _REST_OPERATIONS = (
         errors=(422,),
     ),
     _Operation(
+        "PUT",
+        "/settings/models/reasoning-effort",
+        "Select the active model profile's reasoning effort",
+        api.ModelSettingsResponse,
+        api.ReasoningEffortRequest,
+        errors=(422,),
+    ),
+    _Operation(
         "DELETE",
         "/settings/models/profiles/{profile_id}",
         "Remove a model profile",

@@ -126,6 +126,7 @@ def project_audit_payload(kind: EventKind, payload: dict[str, JsonValue]) -> dic
                         "backend_id",
                         "profile_id",
                         "capability_tier",
+                        "reasoning_effort",
                         "action_review_mode",
                         "policy_sha256",
                     ),

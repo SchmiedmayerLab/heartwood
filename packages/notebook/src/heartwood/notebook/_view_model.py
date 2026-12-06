@@ -52,6 +52,7 @@ from heartwood.schemas import (
     ModelValidationResponse,
     PlatformCapabilitiesResponse,
     ProjectReadinessResponse,
+    ReasoningEffortResponse,
     SkillSettingsResponse,
     SkillSummaryResponse,
     SpecialistSettingsResponse,
@@ -342,6 +343,14 @@ class NotebookSession:
     def select_model_profile(self, profile_id: str) -> ModelSettingsResponse:
         """Select the model profile used by subsequent turns."""
         return self.gateway.select_model_profile(profile_id)
+
+    def reasoning_effort(self) -> ReasoningEffortResponse | None:
+        """Return the reasoning effort the active profile sends from the next agent turn."""
+        return self.gateway.model_settings()["reasoning_effort"]
+
+    def select_reasoning_effort(self, level: str | None) -> ModelSettingsResponse:
+        """Select a level the route supports, or None for the model default."""
+        return self.gateway.select_reasoning_effort(level)
 
     def validate_model_profile(
         self,

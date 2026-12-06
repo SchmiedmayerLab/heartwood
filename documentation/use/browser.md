@@ -47,6 +47,8 @@ The current review mode is shown in the session header; select it, or open **Set
 Unavailable modes are listed with the reason.
 See [Review Modes](actions-audit.md#review-modes).
 
+**Settings → Models** shows the [reasoning effort](../models/index.md#reasoning-effort) of the active model under **Active model**; select a level the route declares, or **Default** to remove the selection.
+
 Where a deployment provides [outside operations](actions-audit.md#outside-operations-and-result-releases), each review of an operation or result release has its own heading and a marked panel that shows what would be sent and where, without opening a disclosure.
 
 ## Work With a Session

@@ -121,6 +121,8 @@ from heartwood.gateway._model_catalog import (
     declared_api_mode,
     declared_input_limit,
     matching_model_connection,
+    reasoning_effort_projection,
+    require_supported_reasoning_effort,
     route_data_handling,
     route_policy_decision,
 )
@@ -218,6 +220,7 @@ from heartwood.schemas import (
     PlatformCapabilitiesResponse,
     PolicyProfile,
     ProjectReadinessResponse,
+    ReasoningEffort,
     SessionListResponse,
     SessionSummaryResponse,
     SignInDisplayResponse,
@@ -404,6 +407,10 @@ class _UnconfiguredAgentBackend:
     @property
     def capability_tier(self) -> str:
         return "supervised"
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        return None
 
     @property
     def credential_reference(self) -> str | None:
@@ -1815,10 +1822,19 @@ class SessionGateway:
             model_source=config.model_source,
         )
         data_handling = self._route_data_handling(settings)
+        try:
+            active = settings.profile()
+        except ModelSettingsError:
+            active = None
         return api_response(
             ModelSettingsResponse,
             {
                 **safe_settings,
+                "reasoning_effort": (
+                    None
+                    if active is None
+                    else reasoning_effort_projection(active, self._model_connections.values())
+                ),
                 "model_source": config.model_source,
                 "source_options": [
                     option.safe_dict(selected=option.source_id == config.model_source)
@@ -2264,6 +2280,8 @@ class SessionGateway:
         """Add or replace a non-secret profile and reset active services."""
         profile = self._declared_request_endpoint(align_model_profile_request_endpoint(profile))
         self._require_listed_platform_model(profile)
+        profile.validate()
+        require_supported_reasoning_effort(profile, self._model_connections.values())
         return self._save_model_profile(profile)
 
     @_serialized_state
@@ -2289,6 +2307,29 @@ class SessionGateway:
     def _select_model_profile(self, profile_id: str) -> ModelSettingsResponse:
         settings = self.settings_store.load().selecting(profile_id)
         self._save_model_selection(self._model_source_for_profile(settings.profile()), settings)
+        self._reset_services()
+        return self.model_settings()
+
+    @gateway_operation
+    @_serialized_state
+    def select_reasoning_effort(self, level: str | None) -> ModelSettingsResponse:
+        """Select the active profile's reasoning effort, or None for the model default.
+
+        Every interface calls this one operation; the level applies from each session's
+        next agent turn, and a level the route does not declare is refused.
+        """
+        if self._active_service_session_ids():
+            # Changing the level restarts session services, which would cancel running work.
+            raise ModelSettingsError(
+                "finish or resolve active session work before changing the reasoning effort"
+            )
+        current = self.settings_store.load()
+        profile = replace(current.profile(), reasoning_effort=cast(ReasoningEffort | None, level))
+        profile.validate()
+        require_supported_reasoning_effort(profile, self._model_connections.values())
+        settings = current.with_profile(profile)
+        self._require_permitted_route(settings, previous=current)
+        self.settings_store.save(settings)
         self._reset_services()
         return self.model_settings()
 
@@ -2892,6 +2933,12 @@ class SessionGateway:
                 max_input_tokens=declared_input_limit(declared) or profile.max_input_tokens,
                 max_output_tokens=declared.max_output_tokens or profile.max_output_tokens,
             )
+        try:
+            require_supported_reasoning_effort(profile, self._model_connections.values())
+        except ModelSettingsError as error:
+            reasoning_effort_error: str | None = str(error)
+        else:
+            reasoning_effort_error = None
         tool_parser = self.env.get("HEARTWOOD_VLLM_TOOL_PARSER") if managed_inference else None
         native_tool_calling = None if declared is None else declared.supports_tool_calls
         if selected_model is not None:
@@ -2936,6 +2983,7 @@ class SessionGateway:
                 workflow_run(FileSessionStore(self.sessions_root, session_id).replay_events())
                 is not None
             ),
+            reasoning_effort_error=reasoning_effort_error,
         )
 
     def _specialist_catalog(self) -> SpecialistCatalog:

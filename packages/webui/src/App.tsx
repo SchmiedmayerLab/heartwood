@@ -884,6 +884,14 @@ export const App = ({ client, initialSessionId, onSignedOut }: AppProps) => {
     }
   };
 
+  const selectReasoningEffort = async (level: string | null) => {
+    try {
+      setModelSettings(await resolvedClient.selectReasoningEffort(level));
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  };
+
   const validateProfile = async (profileId: string | undefined) => {
     const resolvedProfileId = profileId ?? activeProfile?.profile_id;
     if (resolvedProfileId === undefined) return;
@@ -1369,6 +1377,7 @@ export const App = ({ client, initialSessionId, onSignedOut }: AppProps) => {
           onSaveProfile={() => void saveProfile()}
           onSelectActionMode={selectActionMode}
           onSelectProfile={(profileId) => void selectProfile(profileId)}
+          onSelectReasoningEffort={(level) => void selectReasoningEffort(level)}
           onSetSkillApproved={setSkillApproved}
           onSetSkillSource={setSkillSource}
           onValidateProfile={(profileId) => void validateProfile(profileId)}

@@ -93,6 +93,7 @@ export type {
   ModelSelectionRequest,
   ModelSource,
   ModelSourceRequest,
+  ReasoningEffortRequest,
   ModelTransferExportRequest,
   ModelTransferImportRequest,
   ModelTransferInspectRequest,
@@ -138,6 +139,7 @@ export type CredentialIsolation = Api.CredentialIsolationResponse;
 export type ModelPreset = Api.ModelPresetResponse;
 export type ModelSourceOption = Api.ModelSourceOptionResponse;
 export type ModelSettings = Api.ModelSettingsResponse;
+export type ReasoningEffortState = Api.ReasoningEffortResponse;
 export type ModelValidation = Api.ModelValidationResponse;
 export type ModelArtifact = Api.ModelArtifactResponse;
 export type ModelDownload = Api.ModelDownloadResponse;

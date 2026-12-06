@@ -24,7 +24,7 @@ from pydantic import ValidationError
 
 from heartwood.core_adapter import BackendErrorCode, backend_error_message
 from heartwood.gateway._managed_inference import managed_inference_client, require_managed_base_url
-from heartwood.gateway._model_settings import CredentialKind, ModelProfile
+from heartwood.gateway._model_settings import CredentialKind, ModelProfile, ModelSettingsError
 from heartwood.gateway._openhands_models import (
     OpenHandsModelError,
     prepare_openhands_import,
@@ -44,6 +44,8 @@ from heartwood.schemas import (
     ModelDataHandling,
     PlatformModelMetadata,
     PolicyProfile,
+    ReasoningEffort,
+    ReasoningEffortResponse,
 )
 
 type ConnectionProtocol = Literal[
@@ -395,6 +397,75 @@ def route_data_handling(
     """Return the declared handling of the connection that owns a profile's route."""
     connection = matching_model_connection(profile, connections)
     return None if connection is None else connection.data_handling
+
+
+def route_reasoning_efforts(
+    profile: ModelProfile,
+    connections: Iterable[ModelConnection],
+) -> tuple[ReasoningEffort, ...]:
+    """Return the reasoning-effort levels a profile's route declares.
+
+    A deployment declaration for the route's model is authoritative; otherwise the
+    user-configured profile declares the levels. OpenHands sends no level on a
+    subscription route, so such a route supports none.
+    """
+    if profile.auth_type == "subscription":
+        return ()
+    connection = matching_model_connection(profile, connections)
+    declared = None if connection is None else connection.declared_model(profile.model)
+    return profile.reasoning_efforts if declared is None else declared.reasoning_efforts
+
+
+def require_supported_reasoning_effort(
+    profile: ModelProfile,
+    connections: Iterable[ModelConnection],
+) -> None:
+    """Refuse a selected level that the profile's route does not declare.
+
+    Saving, selecting and starting an agent turn share this check, so every interface
+    reports the same diagnostic and no other level is ever substituted.
+    """
+    level = profile.reasoning_effort
+    if level is None:
+        return
+    supported = route_reasoning_efforts(profile, connections)
+    if not supported:
+        raise ModelSettingsError(
+            f"reasoning effort {level} is unavailable: "
+            "this model route does not support reasoning-effort selection"
+        )
+    if level not in supported:
+        raise ModelSettingsError(
+            f"reasoning effort {level} is unavailable: "
+            f"this model route supports {', '.join(supported)}"
+        )
+
+
+def reasoning_effort_projection(
+    profile: ModelProfile,
+    connections: Iterable[ModelConnection],
+) -> ReasoningEffortResponse:
+    """Return the shared presentation of the level sent from the next agent turn."""
+    connections = tuple(connections)
+    supported = route_reasoning_efforts(profile, connections)
+    levels = ", ".join(supported)
+    try:
+        require_supported_reasoning_effort(profile, connections)
+    except ModelSettingsError as error:
+        message = str(error)
+        summary = f"{message[:1].upper()}{message[1:]}. Agent turns are refused until it changes."
+    else:
+        if not supported:
+            summary = "This model route does not support reasoning-effort selection."
+        elif profile.reasoning_effort is None:
+            summary = f"Not selected; the OpenHands default applies. Supported: {levels}."
+        else:
+            summary = f"Sends {profile.reasoning_effort}. Supported: {levels}."
+    return {
+        "selected": profile.reasoning_effort,
+        "supported": list(supported),
+        "summary": summary,
+    }
 
 
 def route_policy_decision(

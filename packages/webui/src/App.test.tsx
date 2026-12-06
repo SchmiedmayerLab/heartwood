@@ -151,6 +151,7 @@ const settings = (): ModelSettings => ({
   credential_isolation: credentialIsolation(),
   data_handling: null,
   data_handling_summary: "Data handling is not declared for this route.",
+  reasoning_effort: null,
 });
 
 const actions = (): ActionSettings => ({
@@ -293,6 +294,7 @@ class FakeClient implements HeartwoodClient {
   artifactFailures = 0;
   activeManagedModel = false;
   savedProfile: ModelProfileDraft | null = null;
+  reasoningEffortSelections: Array<string | null> = [];
   catalogRequest: ModelCatalogRequest | null = null;
   catalogError: Error | null = null;
   validationError: Error | null = null;
@@ -1227,6 +1229,11 @@ class FakeClient implements HeartwoodClient {
       ...this.currentSettings,
       active_profile: profileId,
     };
+    return Promise.resolve(this.currentSettings);
+  }
+
+  selectReasoningEffort(level: string | null): Promise<ModelSettings> {
+    this.reasoningEffortSelections.push(level);
     return Promise.resolve(this.currentSettings);
   }
 
@@ -2720,6 +2727,68 @@ describe("App", () => {
     expect(
       screen.getByText(
         "Restart with heartwood --interface web to start the selected Heartwood-managed model.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the gateway's reasoning effort and sends a selected level", async () => {
+    const client = new FakeClient();
+    client.currentSettings = {
+      ...client.currentSettings,
+      active_profile: "custom-loopback",
+      profiles: [
+        {
+          ...customProfile(),
+          reasoning_effort: "low",
+          reasoning_efforts: ["low", "high"],
+        },
+      ],
+      reasoning_effort: {
+        selected: "low",
+        supported: ["low", "high"],
+        summary: "Sends low. Supported: low, high.",
+      },
+    };
+    render(<App client={client} initialSessionId="session-test" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+
+    const trigger = await screen.findByRole("combobox", {
+      name: "Reasoning effort",
+    });
+    expect(trigger).toHaveTextContent("low");
+    expect(trigger).toBeEnabled();
+    expect(
+      screen.getByText("Sends low. Supported: low, high."),
+    ).toBeInTheDocument();
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole("option", { name: "Default" }));
+    await waitFor(() =>
+      expect(client.reasoningEffortSelections).toEqual([null]),
+    );
+  });
+
+  it("disables reasoning effort for a route without declared levels", async () => {
+    const client = new FakeClient();
+    client.currentSettings = {
+      ...client.currentSettings,
+      active_profile: "custom-loopback",
+      profiles: [customProfile()],
+      reasoning_effort: {
+        selected: null,
+        supported: [],
+        summary:
+          "This model route does not support reasoning-effort selection.",
+      },
+    };
+    render(<App client={client} initialSessionId="session-test" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+
+    expect(
+      await screen.findByRole("combobox", { name: "Reasoning effort" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByText(
+        "This model route does not support reasoning-effort selection.",
       ),
     ).toBeInTheDocument();
   });
@@ -4519,6 +4588,8 @@ const localProfile = (): ModelProfile => ({
   aws_profile_name: null,
   max_input_tokens: null,
   max_output_tokens: null,
+  reasoning_effort: null,
+  reasoning_efforts: [],
   description: "Model runtime managed by Heartwood",
 });
 
@@ -4540,6 +4611,8 @@ const profileResponseFromDraft = (
   aws_profile_name: profile.aws_profile_name ?? null,
   max_input_tokens: profile.max_input_tokens ?? null,
   max_output_tokens: profile.max_output_tokens ?? null,
+  reasoning_effort: null,
+  reasoning_efforts: [],
   description: profile.description ?? null,
 });
 

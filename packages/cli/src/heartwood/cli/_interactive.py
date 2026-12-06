@@ -60,6 +60,7 @@ from heartwood.gateway import (
 )
 from heartwood.schemas import (
     ActionSettingsResponse,
+    ModelSettingsResponse,
     PlanningReference,
     SpecialistSettingsResponse,
     WorkloadPrediction,
@@ -186,6 +187,11 @@ _COMMAND_ACTIVITIES = {
     "/permissions": InteractionActivity(
         label="Updating action review",
         waiting_label="Still updating action review",
+        guidance="Heartwood is waiting for the active project services to close safely.",
+    ),
+    "/effort": InteractionActivity(
+        label="Updating reasoning effort",
+        waiting_label="Still updating reasoning effort",
         guidance="Heartwood is waiting for the active project services to close safely.",
     ),
     "/specialists": InteractionActivity(
@@ -469,6 +475,25 @@ class InteractiveSession:
                     error=True,
                 )
             return InteractionResult(message=format_action_settings(settings))
+        if directive == "/effort" and len(parts) in {1, 2}:
+            try:
+                model_settings = (
+                    self.gateway.model_settings()
+                    if len(parts) == 1
+                    else self.gateway.select_reasoning_effort(
+                        None if parts[1] == "default" else parts[1]
+                    )
+                )
+            except ModelSettingsError as error:
+                return InteractionResult(
+                    message=terminal_safe_text(str(error), preserve_newlines=True),
+                    error=True,
+                )
+            message = format_reasoning_effort(model_settings)
+            effort = model_settings["reasoning_effort"]
+            if effort is not None and effort["supported"]:
+                message += "\nSelect: /effort LEVEL, or /effort default"
+            return InteractionResult(message=message)
         if directive == "/plan" and self.gateway.platform_planning is not None:
             return self._plan(parts[1:])
         if directive == "/help" and len(parts) == 1:
@@ -570,7 +595,7 @@ class InteractiveSession:
 def command_help(*, planning: bool = False) -> str:
     """Return the commands common to terminal clients; /plan only where planning is offered."""
     return (
-        "/allow  /reject  /retry  /permissions  /pause  /resume  /status  "
+        "/allow  /reject  /retry  /permissions  /effort  /pause  /resume  /status  "
         "/specialists  /workflows  /workflow  /experiments  "
         + ("/plan  " if planning else "")
         + "/files  /show  /changes  /replay  /audit-export  /help  /exit"
@@ -879,8 +904,22 @@ def format_model_status(gateway: SessionGateway) -> str:
         (
             f"Model: {terminal_safe_text(profile['model'])}",
             f"Credentials: {validation['credential_status']}",
+            format_reasoning_effort(gateway.model_settings()).splitlines()[0],
             f"Action review: {action_mode_label(validation['action_review_mode'])}",
             f"Policy: {decision['decision']} ({terminal_safe_text(decision['reason'])})",
+        )
+    )
+
+
+def format_reasoning_effort(settings: ModelSettingsResponse) -> str:
+    """Format the gateway's reasoning-effort projection for terminal clients."""
+    projection = settings["reasoning_effort"]
+    if projection is None:
+        return "Reasoning effort: no active model profile"
+    return "\n".join(
+        (
+            f"Reasoning effort: {projection['selected'] or 'default'}",
+            terminal_safe_text(projection["summary"]),
         )
     )
 

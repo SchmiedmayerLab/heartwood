@@ -70,8 +70,9 @@ In a project without Git, it shows only successful file changes from typed file-
 | Command | Result |
 |---|---|
 | `/help` | Show the available commands |
-| `/status` | Show model, credential, policy, and action-review status |
+| `/status` | Show model, credential, reasoning-effort, policy, and action-review status |
 | `/permissions [MODE]` | Show or select the review mode: `review-all`, `review-changes`, or `review-outside-effects` |
+| `/effort [LEVEL]` | Show or select the [reasoning effort](../models/index.md#reasoning-effort) of the active model; `/effort default` removes the selection |
 | `/allow` | Allow the complete pending action set once |
 | `/reject` | Reject the complete pending action set, or withdraw an approval that was recorded but not sent |
 | `/retry` | Resend the approval this terminal recorded but could not send, as the same command |

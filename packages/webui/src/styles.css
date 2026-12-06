@@ -2443,6 +2443,27 @@ summary:focus-visible {
   padding: 0;
 }
 
+.reasoning-effort {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.reasoning-effort > span {
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.reasoning-effort small {
+  color: var(--color-muted-foreground);
+  font-size: 0.73rem;
+  overflow-wrap: anywhere;
+}
+
+.reasoning-effort [role="combobox"] {
+  justify-content: space-between;
+}
+
 .inline-control select,
 .inline-control [role="combobox"] {
   min-width: 0;
