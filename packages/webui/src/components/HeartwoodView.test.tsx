@@ -287,16 +287,15 @@ describe("HeartwoodView", () => {
 
   it("keeps nothing of a replaced view", () => {
     const record = fixture("agent-request-form");
-    const { rerender } = render(
+    const { container, rerender } = render(
       <HeartwoodView
         disabled={false}
         view={projectedView(record, "event-first")}
         onPress={vi.fn()}
       />,
     );
-    fireEvent.change(screen.getByLabelText("Additional hours"), {
-      target: { value: "20" },
-    });
+    const first = screen.getByLabelText("Additional hours");
+    fireEvent.change(first, { target: { value: "20" } });
     rerender(
       <HeartwoodView
         disabled={false}
@@ -304,8 +303,9 @@ describe("HeartwoodView", () => {
         onPress={vi.fn()}
       />,
     );
+    // The replacing view is a new tree; no element of the first one remains.
+    expect(container.contains(first)).toBe(false);
     expect(screen.getByLabelText("Additional hours")).toHaveValue("");
-    expect(document.querySelector('[id^="view-event-first"]')).toBeNull();
   });
 
   it("shows only the digest when a view fails to render", () => {
@@ -401,6 +401,9 @@ describe("HeartwoodView", () => {
     expect(
       [...panels].map((panel) => panel.getAttribute("data-state")),
     ).toEqual(["active", "inactive"]);
+    for (const panel of panels) {
+      expect(panel).toHaveAccessibleName(/^(?:Compute|Storage)$/u);
+    }
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Storage" }));
     expect(
       [...panels].map((panel) => panel.getAttribute("data-state")),

@@ -201,7 +201,6 @@ const credentialPattern = new RegExp(
     .join("|")})(?:e?s)?(?![a-z])`,
   "i",
 );
-// Format characters, combining marks and Hangul fillers removed after NFKD.
 // Format characters, combining marks and Hangul fillers removed after NFKD. Both follow
 // the Unicode version of the runtime, as the Python profile follows its unicodedata.
 const hiddenCharacters = new RegExp(

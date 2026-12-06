@@ -221,36 +221,32 @@ const renderers: {
       </div>
     </Card>
   ),
-  Tabs: function ViewTabs({ node, component }) {
-    const id = useElementId(node);
-    return (
-      <Tabs className="view-tabs" defaultValue="0">
-        <TabsList>
-          {component.tabs.map((tab, index) => (
-            <TabsTrigger
-              id={`${id}-tab-${index}`}
-              // eslint-disable-next-line @eslint-react/no-array-index-key
-              key={index}
-              value={String(index)}
-            >
-              {text(tab.title)}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-        {node.children.map((child, index) => (
-          // Every tab stays mounted and the inactive ones are hidden by style.
-          <TabsContent
-            forceMount
+  Tabs: ({ node, component }) => (
+    <Tabs className="view-tabs" defaultValue="0">
+      <TabsList>
+        {component.tabs.map((tab, index) => (
+          <TabsTrigger
             // eslint-disable-next-line @eslint-react/no-array-index-key
             key={index}
             value={String(index)}
           >
-            <ViewNodeContent node={child} />
-          </TabsContent>
+            {text(tab.title)}
+          </TabsTrigger>
         ))}
-      </Tabs>
-    );
-  },
+      </TabsList>
+      {node.children.map((child, index) => (
+        // Every tab stays mounted and the inactive ones are hidden by style.
+        <TabsContent
+          forceMount
+          // eslint-disable-next-line @eslint-react/no-array-index-key
+          key={index}
+          value={String(index)}
+        >
+          <ViewNodeContent node={child} />
+        </TabsContent>
+      ))}
+    </Tabs>
+  ),
   Divider: ({ component }) => (
     <Separator
       className="view-divider"
