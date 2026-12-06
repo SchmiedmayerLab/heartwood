@@ -2564,10 +2564,13 @@ def _llm_options(
     }
     if profile.reasoning_effort is not None:
         # The route declares the level, so OpenHands sends it even for an alias it
-        # does not recognize instead of dropping it.
+        # does not recognize instead of dropping it. The declaration then also enables
+        # OpenHands' Responses `include: ["reasoning.encrypted_content"]`, which a
+        # compatible service may reject, so encrypted reasoning stays off.
         options.update(
             reasoning_effort=profile.reasoning_effort,
             capability_overrides={"supports_reasoning_effort": True},
+            enable_encrypted_reasoning=False,
         )
     if managed_inference:
         require_managed_base_url(profile.base_url)

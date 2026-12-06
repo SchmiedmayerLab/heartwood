@@ -26,6 +26,7 @@ import pytest
 import tomli_w
 from openhands.sdk import LLM
 from openhands.sdk.llm.options.chat_options import select_chat_options
+from openhands.sdk.llm.options.responses_options import select_responses_options
 
 import heartwood.gateway._openhands_sdk as openhands_sdk_module
 from heartwood.cli._interactive import InteractiveSession
@@ -175,8 +176,18 @@ def test_each_declared_level_reaches_the_openhands_model_configuration(level: st
     llm = LLM(**_llm_options(profile, api_key="synthetic", extra_body={}))
 
     assert llm.reasoning_effort == level
+    assert llm.enable_encrypted_reasoning is False
     # The route declares the level, so OpenHands sends it for an alias it does not know.
     assert select_chat_options(llm, {}, has_tools=True)["reasoning_effort"] == level
+
+
+def test_a_selected_level_on_a_responses_route_requests_no_encrypted_reasoning() -> None:
+    profile = _profile(reasoning_effort="low", reasoning_efforts=_LEVELS)
+    llm = LLM(**_llm_options(profile, api_key="synthetic", extra_body={}, api_mode="responses"))
+    options = select_responses_options(llm, {}, include=None, store=None)
+
+    assert options["reasoning"]["effort"] == "low"
+    assert "include" not in options
 
 
 def test_a_profile_without_a_level_keeps_the_model_configuration() -> None:

@@ -54,6 +54,7 @@ The level cannot change while a session is running, paused or waiting for review
 
 Heartwood refuses a level the route does not declare, and any level on a route that declares none, with the same message in every interface; it never sends another level instead.
 A ChatGPT subscription route accepts no level, because OpenHands sends none on it.
+With a selected level, Heartwood does not request encrypted reasoning content from a Responses route, which some compatible services reject.
 Without a selection, Heartwood sends no level, and OpenHands applies its default where it recognizes the model.
 Selecting another model starts without a level.
 Each agent turn records the selected level, or null without a selection, in the session's model-route decision and in the audit export.
