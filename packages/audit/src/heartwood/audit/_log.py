@@ -23,6 +23,7 @@ from heartwood.persistence import (
     NativeLockUnavailableError,
 )
 from heartwood.schemas import AuditEvent, JsonValue
+from heartwood.schemas.hash_chain import HashChainError, record_hash, verify_hash_chain
 
 
 class AuditIntegrityError(ValueError):
@@ -39,16 +40,9 @@ class AuditVerification:
     size_bytes: int
 
 
-def _canonical_event_payload(event: AuditEvent) -> str:
-    payload = event.model_dump(mode="json")
-    payload["event_hash"] = None
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-
-
 def compute_event_hash(event: AuditEvent) -> str:
     """Return the deterministic SHA-256 hash for an audit event."""
-    digest = hashlib.sha256(_canonical_event_payload(event).encode("utf-8")).hexdigest()
-    return f"sha256:{digest}"
+    return record_hash(event.model_dump(mode="json"), hash_field="event_hash")
 
 
 def prepare_audit_event(
@@ -175,21 +169,20 @@ def verify_audit_events(events: tuple[AuditEvent, ...]) -> AuditVerification:
 
 
 def _verify_audit_chain(events: tuple[AuditEvent, ...]) -> str | None:
-    previous_hash: str | None = None
-    session_id: str | None = None
-    for expected_sequence, event in enumerate(events):
-        if session_id is None:
-            session_id = event.session_id
-        elif event.session_id != session_id:
+    for event in events[1:]:
+        if event.session_id != events[0].session_id:
             raise AuditIntegrityError(f"audit session mismatch at {event.event_id}")
-        if event.sequence != expected_sequence:
-            raise AuditIntegrityError(f"audit sequence gap at {event.event_id}")
-        if event.previous_event_hash != previous_hash:
-            raise AuditIntegrityError(f"audit previous hash mismatch at {event.event_id}")
-        if event.event_hash != compute_event_hash(event):
-            raise AuditIntegrityError(f"audit event hash mismatch at {event.event_id}")
-        previous_hash = event.event_hash
-    return previous_hash
+    try:
+        return verify_hash_chain(
+            [event.model_dump(mode="json") for event in events],
+            sequence_field="sequence",
+            previous_field="previous_event_hash",
+            hash_field="event_hash",
+        )
+    except HashChainError as error:
+        failure = "event hash mismatch" if error.failure == "hash mismatch" else error.failure
+        event_id = events[error.index].event_id
+        raise AuditIntegrityError(f"audit {failure} at {event_id}") from None
 
 
 def verify_audit_jsonl(content: str) -> tuple[tuple[AuditEvent, ...], AuditVerification]:
