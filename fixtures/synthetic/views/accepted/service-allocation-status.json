@@ -1,0 +1,58 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "service",
+    "service_id": "control-service"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "allocation-status",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "heading",
+            "status",
+            "progress",
+            "timeline"
+          ]
+        },
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": "Allocation request status"
+        },
+        {
+          "id": "status",
+          "component": "Status",
+          "state": "running",
+          "label": "Under review"
+        },
+        {
+          "id": "progress",
+          "component": "Progress",
+          "label": "Review steps",
+          "value": 1,
+          "max": 3
+        },
+        {
+          "id": "timeline",
+          "component": "Timeline",
+          "items": [
+            {
+              "title": "Request received",
+              "time": "2026-01-15 09:00"
+            },
+            {
+              "title": "Waiting for the owner"
+            }
+          ]
+        }
+      ],
+      "dataModel": {}
+    }
+  }
+}

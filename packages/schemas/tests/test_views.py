@@ -1,0 +1,436 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""The view profile accepts its fixtures, refuses everything outside it, and stays A2UI 1.0."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from a2ui.core import A2uiError
+from a2ui.core.processing import MessageProcessor, MessageProcessorOptions
+from a2ui.core.validation import STRICT_VALIDATION
+from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
+
+from heartwood.schemas import platform_schema_documents, views
+from heartwood.schemas.views import (
+    VIEW_CATALOG_ID,
+    ReferenceComponent,
+    ViewMessage,
+    ViewOrigin,
+    ViewRecord,
+    ViewRefusedError,
+    validate_view,
+    view_catalog_document,
+    view_profile_schema,
+)
+
+_FIXTURES = Path(__file__).parents[3] / "fixtures" / "synthetic" / "views"
+_A2UI = Path(__file__).parent / "fixtures" / "a2ui-v1.0"
+_A2UI_BASE = "https://a2ui.org/specification/v1_0/"
+_A2UI_SHA256 = {
+    "agent_to_renderer.json": "2f575f783fdda0e4d175fe5d331661655e4a4901613262322792dae7e823761d",
+    "catalog_definition.json": "836a48b2deb7ae76c3b68cb4e79c2faa24cba36d4d5396474894796797364d44",
+    "common_types.json": "c4e78305be1de73eecb37f8179ba169730250611703683af291b18135a6430dc",
+}
+_ACCEPTED = sorted((_FIXTURES / "accepted").glob("*.json"))
+_REFUSED: list[dict[str, Any]] = json.loads((_FIXTURES / "refused.json").read_text())
+_AGENT = ViewOrigin(kind="agent")
+_SYSTEM = ViewOrigin(kind="system")
+
+
+def _a2ui_schema(name: str) -> dict[str, Any]:
+    content = (_A2UI / name).read_bytes()
+    assert hashlib.sha256(content).hexdigest() == _A2UI_SHA256[name]
+    schema: dict[str, Any] = json.loads(content)
+    return schema
+
+
+def _a2ui_validator(schema: str) -> Draft202012Validator:
+    catalog = {**view_catalog_document(), "$id": _A2UI_BASE + "catalog.json"}
+    resources = [
+        (_A2UI_BASE + name, Resource.from_contents(_a2ui_schema(name))) for name in _A2UI_SHA256
+    ]
+    registry = Registry().with_resources(
+        [*resources, (_A2UI_BASE + "catalog.json", Resource.from_contents(catalog))]
+    )
+    return Draft202012Validator(_a2ui_schema(schema), registry=registry)
+
+
+def _a2ui_core_accepts(message: Any) -> bool:  # noqa: ANN401
+    processor = MessageProcessor(
+        [views._a2ui_catalog()],
+        options=MessageProcessorOptions(validation_config=STRICT_VALIDATION),
+    )
+    try:
+        processor.process_messages(message if isinstance(message, list) else [message])
+    except A2uiError:
+        return False
+    return True
+
+
+def _text_view(text: object, **data: object) -> dict[str, Any]:
+    return {
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "summary",
+            "catalogId": VIEW_CATALOG_ID,
+            "components": [
+                {"id": "root", "component": "Column", "children": ["text"]},
+                {"id": "text", "component": "Text", "text": text},
+            ],
+            "dataModel": data,
+        },
+    }
+
+
+def _refused(document: object, origin: ViewOrigin = _AGENT) -> ViewRefusedError:
+    raw = document if isinstance(document, str | bytes) else json.dumps(document)
+    with pytest.raises(ViewRefusedError) as refusal:
+        validate_view(raw, origin)
+    return refusal.value
+
+
+@pytest.mark.parametrize("path", _ACCEPTED, ids=lambda path: path.stem)
+def test_accepted_fixtures_pass_every_layer_and_round_trip(path: Path) -> None:
+    document = json.loads(path.read_text())
+    record = ViewRecord.model_validate_json(path.read_text())
+    assert record.model_dump(mode="json", exclude_unset=True) == document
+    assert validate_view(json.dumps(document["message"]), record.origin) == record
+    assert _a2ui_core_accepts(document["message"])
+    errors = list(_a2ui_validator("agent_to_renderer.json").iter_errors(document["message"]))
+    assert errors == []
+
+
+def test_fixtures_cover_the_catalog_and_every_origin() -> None:
+    records = [ViewRecord.model_validate_json(path.read_text()) for path in _ACCEPTED]
+    used = {node.component.component for record in records for node in record.root.walk()}
+    assert used == set(view_catalog_document()["components"])
+    assert {record.origin.kind for record in records} == {"system", "agent", "service"}
+    system = {path.stem for path in _ACCEPTED if path.stem.startswith("system-")}
+    assert system == {
+        f"system-{name}"
+        for name in (
+            "project-home",
+            "sessions",
+            "members",
+            "allocations",
+            "requests",
+            "audit",
+            "files",
+            "changes",
+            "planning",
+        )
+    }
+
+
+@pytest.mark.parametrize("case", _REFUSED, ids=lambda case: case["name"])
+def test_refused_fixtures_record_what_a2ui_core_accepts(case: dict[str, Any]) -> None:
+    # An a2ui-core update must keep every expectation here before it is adopted.
+    assert _a2ui_core_accepts(case["message"]) == (case["a2ui_core"] == "accepts")
+    refusal = _refused(case["message"], ViewOrigin.model_validate(case["origin"]))
+    assert refusal.code == case["code"]
+    if "path" in case:
+        assert refusal.path == case["path"]
+    if case["a2ui_core"] == "accepts" and not isinstance(case["message"], list):
+        message = case["message"]
+        if set(message) == {"version", "createSurface"}:
+            # The parsed record path, without a2ui-core, refuses the same document.
+            with pytest.raises(ValueError, match=r"."):
+                ViewRecord.model_validate({"origin": case["origin"], "message": message})
+
+
+def test_catalog_is_an_a2ui_catalog_that_a2ui_core_loads() -> None:
+    catalog = view_catalog_document()
+    _a2ui_validator("catalog_definition.json").validate(catalog)
+    assert catalog["catalogId"] == VIEW_CATALOG_ID
+    assert catalog["protocolVersion"] == "1.0"
+    assert catalog["functions"] == {}
+    for name, schema in catalog["components"].items():
+        assert schema["additionalProperties"] is False, name
+        assert schema["properties"]["component"]["const"] == name
+    assert views._a2ui_catalog().catalog_id == VIEW_CATALOG_ID
+    serialized = json.dumps(catalog)
+    for absent in ("Image", "Video", "AudioPlayer", "Icon", "Modal", "Slider", "Button"):
+        assert f'"{absent}"' not in serialized
+    assert "obscured" not in serialized
+    assert "Action" not in serialized
+
+
+def test_generated_documents_come_from_the_models_and_stay_in_the_bundle() -> None:
+    documents = platform_schema_documents()
+    assert documents["view.schema.json"] == view_profile_schema()
+    assert documents["view-catalog.json"] == view_catalog_document()
+    Draft202012Validator.check_schema(view_profile_schema())
+    profile = Draft202012Validator(view_profile_schema())
+    for path in _ACCEPTED:
+        profile.validate(json.loads(path.read_text())["message"])
+    assert not profile.is_valid(_text_view("Summary") | {"extra": True})
+    assert not profile.is_valid(_text_view(None))
+    assert view_profile_schema()["properties"] == ViewMessage.model_json_schema()["properties"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "File: results.csv",
+        "Data: 3 samples",
+        "10:00",
+        "Ratio 2:1 at 09:30:15",
+        "A token budget of 12,000 tokens",
+        "Tokens used: 410",
+        "Secret Santa list",
+        "Keys of the table: arm, n",
+        "p < 0.05 and n<10",
+        "[1] (see above)",
+        "Use the passing tests",
+        "tel: none, sms: none, urn: none",
+    ],
+)
+def test_ordinary_wording_is_accepted_in_agent_views(text: str) -> None:
+    validate_view(json.dumps(_text_view(text)), _AGENT)
+    validate_view(json.dumps(_text_view({"@path": "/note"}, note=text)), _AGENT)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://example.org/a",
+        "see HTTP://Example.org",
+        "ftp://files",
+        "(javascript:alert(1))",
+        "vbscript:run",
+        "blob:abc",
+        "magnet:?xt=1",
+        "urn:isbn:1",
+        "sms:5550100",
+        "mailto:a@b",
+        "data:text/html;base64,AAAA",
+        "file:/etc/passwd",
+        "file:///home",
+        "tel:+15550100",
+        "tel:5550100",
+        "www.example.org",
+        "contact researcher@example.org",
+        "<https:x>",
+        "<b>bold</b>",
+        "x<img src=x>",
+        "<!-- comment -->",
+        "[label](target)",
+        "![image](target)",
+        "[label][ref]",
+        "  [ref]: target",
+    ],
+)
+def test_urls_links_and_markup_are_refused_in_agent_and_service_views(text: str) -> None:
+    for origin in (_AGENT, ViewOrigin(kind="service", service_id="control-service")):
+        assert _refused(_text_view(text), origin).path == "/createSurface/components/1/text"
+        bound = _text_view({"@path": "/note"}, note=text)
+        assert _refused(bound, origin).path == "/createSurface/dataModel/note"
+    validate_view(json.dumps(_text_view(text)), _SYSTEM)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Password",
+        "passwords",
+        "Your API keys",
+        "api-key",
+        "API_KEY",
+        "apikey",
+        "Access-Tokens",
+        "bearer token",
+        "SSH keys",
+        "secret key",
+        "private keys",
+        "client secrets",
+        "one-time code",
+        "Credentials",
+        "passphrase",
+    ],
+)
+def test_credential_phrases_are_refused_in_agent_views(text: str) -> None:
+    refusal = _refused(_text_view(text))
+    assert "credentials" in str(refusal)
+    validate_view(json.dumps(_text_view(text)), _SYSTEM)
+
+
+def _with_component(component: dict[str, Any], **data: object) -> dict[str, Any]:
+    message = _text_view("Summary", **data)
+    message["createSurface"]["components"][0]["children"].append(component["id"])
+    message["createSurface"]["components"].append(component)
+    return message
+
+
+def test_controls_in_agent_views_only_open_platform_request_reviews() -> None:
+    hours = {"id": "hours", "component": "TextField", "label": "Hours", "variant": "number"}
+    request = {
+        "id": "go",
+        "component": "Control",
+        "label": "Request hours",
+        "request": {
+            "kind": "platform-request",
+            "operation": "allocation.increase",
+            "arguments": {"hours": {"@path": "/hours"}, "unit": "gpu-hours", "count": 2},
+        },
+    }
+    message = _with_component({**hours, "value": {"@path": "/hours"}})
+    message["createSurface"]["components"][0]["children"].append("go")
+    message["createSurface"]["components"].append(request)
+    validate_view(json.dumps(message), _AGENT)
+
+    for kind, name in (("command", "command"), ("platform-change", "operation")):
+        changed = copy.deepcopy(message)
+        changed["createSurface"]["components"][-1]["request"] = {"kind": kind, name: "chat"}
+        assert "platform request" in str(_refused(changed))
+        validate_view(json.dumps(changed), _SYSTEM)
+
+    unbound = copy.deepcopy(message)
+    unbound["createSurface"]["components"][-1]["request"]["arguments"] = {
+        "hours": {"@path": "/missing"}
+    }
+    assert "must bind an input" in str(_refused(unbound, _SYSTEM))
+    long_value = _with_component(request, hours="x" * 300)
+    assert "must bind an input" in str(_refused(long_value, _SYSTEM))
+
+
+def test_reason_binds_a_text_field_in_system_views_only() -> None:
+    reason = {
+        "id": "why",
+        "component": "TextField",
+        "label": "Reason",
+        "variant": "longText",
+        "value": {"@path": "/why"},
+    }
+    control: dict[str, Any] = {
+        "id": "go",
+        "component": "Control",
+        "label": "Review",
+        "request": {"kind": "platform-change", "operation": "x.y", "reason": {"@path": "/why"}},
+    }
+    message = _with_component(reason)
+    message["createSurface"]["components"][0]["children"].append("go")
+    message["createSurface"]["components"].append(control)
+    validate_view(json.dumps(message), _SYSTEM)
+    control["request"]["reason"] = {"@path": "/other"}
+    assert "reason must bind a text field" in str(_refused(message, _SYSTEM))
+
+
+def test_limits_on_the_raw_document_are_checked_before_parsing() -> None:
+    assert "bytes" in str(_refused(" " * (views.MAX_VIEW_BYTES + 1)))
+    deep = _text_view("Summary", nested=json.loads("[" * 20 + "]" * 20))
+    assert "nests deeper" in str(_refused(deep))
+    assert "strict JSON" in str(_refused('{"version": "1.0", "version": "1.0"}'))
+    assert "strict JSON" in str(_refused('{"version": NaN}'))
+    assert "UTF-8" in str(_refused(b"\xff"))
+    assert "one createSurface message object" in str(_refused("[]"))
+
+
+def test_limits_on_components_strings_data_model_and_rows() -> None:
+    many = _text_view("Summary")
+    surface = many["createSurface"]
+    surface["components"][0]["children"] = [f"t{index}" for index in range(views.MAX_COMPONENTS)]
+    surface["components"][1:] = [
+        {"id": f"t{index}", "component": "Text", "text": "x"}
+        for index in range(views.MAX_COMPONENTS)
+    ]
+    assert "List should have at most" in str(_refused(many, _SYSTEM))
+
+    nested = _text_view("Summary")
+    components = nested["createSurface"]["components"]
+    components[:] = [
+        {"id": "root" if index == 0 else f"c{index}", "component": "Card", "child": f"c{index + 1}"}
+        for index in range(views.MAX_COMPONENT_DEPTH + 1)
+    ]
+    components.append(
+        {"id": f"c{views.MAX_COMPONENT_DEPTH + 1}", "component": "Text", "text": "deep"}
+    )
+    assert "nest too deeply" in str(_refused(nested, _SYSTEM))
+
+    expanded = _with_component(
+        {"id": "list", "component": "List", "children": {"componentId": "item", "path": "/items"}},
+        items=[{"a": index} for index in range(views.MAX_ROWS)],
+    )
+    expanded["createSurface"]["components"].append(
+        {"id": "item", "component": "List", "children": {"componentId": "cell", "path": "/items"}}
+    )
+    expanded["createSurface"]["components"].append({"id": "cell", "component": "Divider"})
+    assert "too many components" in str(_refused(expanded, _SYSTEM))
+
+    too_long = "x" * (views.MAX_STRING_LENGTH + 1)
+    assert _refused(_text_view(too_long), _SYSTEM).path == "/createSurface/components/1/text"
+    assert "string is too long" in str(_refused(_text_view("x", note=too_long), _SYSTEM))
+    rows = [{"n": index} for index in range(views.MAX_ROWS + 1)]
+    assert "at most 200 items" in str(_refused(_text_view("x", rows=rows), _SYSTEM))
+    deep_data: dict[str, Any] = {}
+    cursor = deep_data
+    for _ in range(views.MAX_DATA_MODEL_DEPTH):
+        cursor["a"] = {}
+        cursor = cursor["a"]
+    assert "nests too deeply" in str(_refused(_text_view("x", deep=deep_data), _SYSTEM))
+    wide = {f"k{index}": "x" * 1500 for index in range(22)}
+    assert "Data model exceeds" in str(_refused(_text_view("x", **wide), _SYSTEM))
+
+
+def test_bindings_resolve_against_template_items_and_inputs_keep_their_value() -> None:
+    record = ViewRecord.model_validate_json(
+        (_FIXTURES / "accepted" / "system-files.json").read_text()
+    )
+    references = [
+        node for node in record.root.walk() if isinstance(node.component, ReferenceComponent)
+    ]
+    assert [node.scope for node in references] == ["/files/0", "/files/1", "/files/2"]
+    assert [
+        views.literal(node.component.title)
+        for node in references
+        if isinstance(node.component, ReferenceComponent)
+    ] == [
+        "data/synthetic_cohort.csv",
+        "results/summary.csv",
+        "notebooks/analysis.ipynb",
+    ]
+    form = ViewRecord.model_validate_json(
+        (_FIXTURES / "accepted" / "agent-request-form.json").read_text()
+    )
+    inputs = {node.input_path: node.input_value for node in form.root.walk() if node.input_path}
+    assert inputs == {
+        "/request/hours": "",
+        "/request/partitions": ["gpu"],
+        "/request/notify": False,
+    }
+    with pytest.raises(TypeError, match="not resolved"):
+        views.literal(views.DataBinding.model_validate({"@path": "/x"}))
+
+
+def test_origin_names_a_service_only_for_service_views() -> None:
+    assert ViewOrigin(kind="service", service_id="control-service").trusted is False
+    assert ViewOrigin(kind="system").trusted is True
+    with pytest.raises(ValueError, match="service"):
+        ViewOrigin(kind="service")
+    with pytest.raises(ValueError, match="service"):
+        ViewOrigin(kind="agent", service_id="control-service")
+
+
+def test_validation_without_the_extra_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def without_a2ui(name: str, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if name.startswith("a2ui"):
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_a2ui)
+    with pytest.raises(RuntimeError, match="a2ui extra"):
+        validate_view(json.dumps(_text_view("Summary")), _SYSTEM)

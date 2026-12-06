@@ -1,0 +1,62 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "system"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "files",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "heading",
+            "files"
+          ]
+        },
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": "Project files"
+        },
+        {
+          "id": "files",
+          "component": "List",
+          "children": {
+            "componentId": "file",
+            "path": "/files"
+          }
+        },
+        {
+          "id": "file",
+          "component": "Reference",
+          "target": {
+            "kind": "file",
+            "id": {
+              "@path": "path"
+            }
+          },
+          "title": {
+            "@path": "path"
+          }
+        }
+      ],
+      "dataModel": {
+        "files": [
+          {
+            "path": "data/synthetic_cohort.csv"
+          },
+          {
+            "path": "results/summary.csv"
+          },
+          {
+            "path": "notebooks/analysis.ipynb"
+          }
+        ]
+      }
+    }
+  }
+}

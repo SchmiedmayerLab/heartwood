@@ -1,0 +1,83 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "system"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "allocations",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "heading",
+            "tabs"
+          ]
+        },
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": "Allocations"
+        },
+        {
+          "id": "tabs",
+          "component": "Tabs",
+          "tabs": [
+            {
+              "title": "Compute",
+              "child": "compute"
+            },
+            {
+              "title": "Storage",
+              "child": "storage"
+            }
+          ]
+        },
+        {
+          "id": "compute",
+          "component": "Column",
+          "children": [
+            "gpu_hours",
+            "gpu_progress"
+          ]
+        },
+        {
+          "id": "gpu_hours",
+          "component": "Metric",
+          "label": "GPU hours remaining",
+          "value": {
+            "@path": "/compute/remaining"
+          },
+          "unit": "h",
+          "comparison": "of 200 h allocated"
+        },
+        {
+          "id": "gpu_progress",
+          "component": "Progress",
+          "label": "GPU hours used",
+          "value": {
+            "@path": "/compute/used"
+          },
+          "min": 0,
+          "max": 200
+        },
+        {
+          "id": "storage",
+          "component": "Metric",
+          "label": "Storage used",
+          "value": 120,
+          "unit": "GB"
+        }
+      ],
+      "dataModel": {
+        "compute": {
+          "remaining": 152.5,
+          "used": 47.5
+        }
+      }
+    }
+  }
+}

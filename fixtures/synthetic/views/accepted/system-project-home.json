@@ -1,0 +1,138 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "system"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "project-home",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "title",
+            "summary",
+            "status_row",
+            "facts",
+            "divider",
+            "recent"
+          ]
+        },
+        {
+          "id": "title",
+          "component": "Text",
+          "text": "Synthetic Cohort Study"
+        },
+        {
+          "id": "summary",
+          "component": "Text",
+          "text": "Project overview for the synthetic cohort.",
+          "variant": "caption"
+        },
+        {
+          "id": "status_row",
+          "component": "Row",
+          "children": [
+            "gateway",
+            "sessions_metric",
+            "storage"
+          ]
+        },
+        {
+          "id": "gateway",
+          "component": "Status",
+          "state": "success",
+          "label": "Gateway ready"
+        },
+        {
+          "id": "sessions_metric",
+          "component": "Metric",
+          "label": "Active sessions",
+          "value": {
+            "@path": "/active_sessions"
+          }
+        },
+        {
+          "id": "storage",
+          "component": "Progress",
+          "label": "Project storage",
+          "value": {
+            "@path": "/storage/used"
+          },
+          "max": 500
+        },
+        {
+          "id": "facts",
+          "component": "Facts",
+          "items": [
+            {
+              "label": "Project",
+              "value": "synthetic-cohort"
+            },
+            {
+              "label": "Data classification",
+              "value": {
+                "@path": "/classification"
+              }
+            },
+            {
+              "label": "Owner",
+              "value": "Researcher A"
+            }
+          ]
+        },
+        {
+          "id": "divider",
+          "component": "Divider"
+        },
+        {
+          "id": "recent",
+          "component": "Card",
+          "child": "recent_list",
+          "title": "Recent sessions"
+        },
+        {
+          "id": "recent_list",
+          "component": "List",
+          "children": {
+            "componentId": "recent_item",
+            "path": "/recent"
+          }
+        },
+        {
+          "id": "recent_item",
+          "component": "Reference",
+          "target": {
+            "kind": "session",
+            "id": {
+              "@path": "id"
+            }
+          },
+          "title": {
+            "@path": "title"
+          }
+        }
+      ],
+      "dataModel": {
+        "active_sessions": 2,
+        "storage": {
+          "used": 120
+        },
+        "classification": "synthetic",
+        "recent": [
+          {
+            "id": "session-0001",
+            "title": "Cohort summary statistics"
+          },
+          {
+            "id": "session-0002",
+            "title": "Model comparison"
+          }
+        ]
+      }
+    }
+  }
+}

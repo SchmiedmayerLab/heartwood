@@ -45,6 +45,7 @@ from heartwood.schemas._upstream import (
     platform_contract_notices,
 )
 from heartwood.schemas.usage import ProjectUsageSummary
+from heartwood.schemas.views import view_catalog_document, view_profile_schema
 
 PLATFORM_CONTRACT_VERSION = "0.2.0"
 MCP_REQUIRED_TOOL_HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
@@ -209,6 +210,8 @@ def platform_schema_documents() -> dict[str, dict[str, Any]]:
             name: model.model_json_schema(mode="validation")
             for name, model in _DRAFT_MODELS.items()
         },
+        "view.schema.json": view_profile_schema(),
+        "view-catalog.json": view_catalog_document(),
     }
     for schema in documents.values():
         schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"

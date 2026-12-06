@@ -1,0 +1,138 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "agent"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "analysis-summary",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "heading",
+            "text",
+            "metrics",
+            "table",
+            "facts",
+            "references"
+          ]
+        },
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": "Cohort summary"
+        },
+        {
+          "id": "text",
+          "component": "Text",
+          "text": "Data: 3 samples per arm. File: results.csv was written at 10:00 with a ratio of 2:1."
+        },
+        {
+          "id": "metrics",
+          "component": "Row",
+          "children": [
+            "participants",
+            "auc"
+          ]
+        },
+        {
+          "id": "participants",
+          "component": "Metric",
+          "label": "Participants",
+          "value": 240
+        },
+        {
+          "id": "auc",
+          "component": "Metric",
+          "label": "Validation AUC",
+          "value": {
+            "@path": "/auc"
+          },
+          "comparison": "+0.03 against the baseline"
+        },
+        {
+          "id": "table",
+          "component": "Table",
+          "columns": [
+            {
+              "key": "arm",
+              "label": "Arm"
+            },
+            {
+              "key": "n",
+              "label": "Participants",
+              "type": "number"
+            },
+            {
+              "key": "mean_age",
+              "label": "Mean age",
+              "type": "number"
+            }
+          ],
+          "rows": {
+            "@path": "/arms"
+          }
+        },
+        {
+          "id": "facts",
+          "component": "Facts",
+          "items": [
+            {
+              "label": "Token budget",
+              "value": "12,000 tokens"
+            },
+            {
+              "label": "Status",
+              "value": "Draft result, not released"
+            }
+          ]
+        },
+        {
+          "id": "references",
+          "component": "List",
+          "children": [
+            "result_file",
+            "experiment"
+          ]
+        },
+        {
+          "id": "result_file",
+          "component": "Reference",
+          "target": {
+            "kind": "file",
+            "id": "results/summary.csv"
+          },
+          "title": "Summary table"
+        },
+        {
+          "id": "experiment",
+          "component": "Reference",
+          "target": {
+            "kind": "experiment",
+            "id": "experiment-run-0001"
+          },
+          "title": "Training run"
+        }
+      ],
+      "dataModel": {
+        "auc": 0.81,
+        "arms": [
+          {
+            "arm": "Control",
+            "n": 120,
+            "mean_age": 54.2
+          },
+          {
+            "arm": "Treatment",
+            "n": 120,
+            "mean_age": 53.8
+          }
+        ]
+      }
+    }
+  }
+}
