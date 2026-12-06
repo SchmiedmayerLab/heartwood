@@ -902,6 +902,53 @@ const RuntimeStatus = ({
   );
 };
 
+/** How long a review opened by a press keeps Allow inert, at least. */
+const pressReviewSettleMilliseconds = 600;
+
+/**
+ * Whether Allow may be used in a review. A review that a control press opened appears where
+ * the researcher just clicked, so Allow stays inert until the pointer has moved, or a key
+ * was pressed, after the review appeared and the settle interval has passed. A second click
+ * of the same press never approves it.
+ */
+const useAllowArmed = (groupId: string, openedByPress: boolean): boolean => {
+  const [armed, setArmed] = useState<{ groupId: string; armed: boolean }>({
+    groupId,
+    armed: !openedByPress,
+  });
+  useEffect(() => {
+    if (!openedByPress) return undefined;
+    let moved = false;
+    let settled = false;
+    const arm = () => {
+      if (moved && settled) setArmed({ groupId, armed: true });
+    };
+    const timer = window.setTimeout(() => {
+      settled = true;
+      arm();
+    }, pressReviewSettleMilliseconds);
+    const onPointerMove = (event: PointerEvent) => {
+      // Browsers repeat pointer events without movement when the layout changes.
+      if (event.movementX === 0 && event.movementY === 0) return;
+      moved = true;
+      arm();
+    };
+    const onKeyDown = () => {
+      moved = true;
+      arm();
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [groupId, openedByPress]);
+  if (!openedByPress) return true;
+  return armed.groupId === groupId && armed.armed;
+};
+
 const ApprovalRequest = ({
   actionPresentation,
   approval,
@@ -929,6 +976,14 @@ const ApprovalRequest = ({
   useEffect(() => {
     headingRef.current?.focus();
   }, [approval.groupId]);
+  const allowArmed = useAllowArmed(
+    approval.groupId,
+    approval.actions.some(
+      (action) =>
+        action.details.kind === "outside-operation" &&
+        action.details.press !== null,
+    ),
+  );
   const countLabel = actionCountLabel(approval.actions.length);
   const outsideCopy =
     approval.actions.length === 1 ? outsideCopyFor(approval.actions[0]) : null;
@@ -1055,7 +1110,7 @@ const ApprovalRequest = ({
           : null
         : <Button
             aria-label={`${allowLabel} (${countLabel})`}
-            disabled={busy || !canApprove}
+            disabled={busy || !canApprove || !allowArmed}
             size="sm"
             onClick={() => onDecision("approve", approval)}
           >

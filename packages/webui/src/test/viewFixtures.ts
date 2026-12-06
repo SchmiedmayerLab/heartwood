@@ -37,6 +37,19 @@ export const refusedViewCases = readJson("refused.json") as Array<{
   message: unknown;
 }>;
 
+/**
+ * The terminal rendering of each accepted fixture, without frame marks or indentation,
+ * as `packages/cli/scripts/export_view_lines.py` writes it.
+ */
+export const terminalLines = Object.fromEntries(
+  Object.entries(
+    readJson("terminal-lines.json") as Record<string, string[]>,
+  ).map(([name, lines]) => [
+    name,
+    lines.map((line) => line.replace(/^[┌│└] ?/u, "").trim()),
+  ]),
+);
+
 /** A projected view of a record, as the session projection lists it. */
 export const projectedView = (
   record: unknown,

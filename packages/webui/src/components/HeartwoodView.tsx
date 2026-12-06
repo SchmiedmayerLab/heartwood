@@ -107,13 +107,31 @@ const referenceLabels = {
 } as const;
 
 /** A resolved display value; validation leaves no binding in a display property. */
+/**
+ * Write a view number as every interface shows it, from its value alone, as
+ * `heartwood.schemas.views.format_number` does: an integral value without a fraction,
+ * any other value in positional notation from its shortest round-trip form.
+ */
+export const formatNumber = (value: number): string => {
+  if (Number.isInteger(value)) return value.toFixed(0);
+  const shortest = String(value);
+  const exponent = shortest.indexOf("e-");
+  if (exponent === -1) return shortest;
+  const sign = shortest.startsWith("-") ? "-" : "";
+  const digits = shortest.slice(sign.length, exponent).replace(".", "");
+  const zeros = Number(shortest.slice(exponent + 2)) - 1;
+  return `${sign}0.${"0".repeat(zeros)}${digits}`;
+};
+
 const text = (value: DynamicString | DynamicNumber | undefined): string =>
-  typeof value === "string" || typeof value === "number" ?
-    displaySafeText(String(value))
+  typeof value === "string" ? displaySafeText(value)
+  : typeof value === "number" ? formatNumber(value)
   : "";
 
 interface ViewContextValue {
   view: ProjectionView;
+  /** Controls that a view lists more than once; the gateway refuses their presses. */
+  repeatedControls: Set<string>;
   prefixId: string;
   positions: Map<ViewNode, number>;
   parsed: ParsedView;
@@ -156,9 +174,23 @@ const cell = (value: JsonValue | undefined): string =>
   : typeof value === "boolean" ?
     value ? "yes"
     : "no"
-  : typeof value === "string" || typeof value === "number" ?
-    displaySafeText(String(value))
+  : typeof value === "string" ? displaySafeText(value)
+  : typeof value === "number" ? formatNumber(value)
   : "";
+
+/** Compare strings by code point, as Python does. */
+const compareCodePoints = (left: string, right: string): number => {
+  let first = 0;
+  let second = 0;
+  while (first < left.length && second < right.length) {
+    const a = left.codePointAt(first) ?? 0;
+    const b = right.codePointAt(second) ?? 0;
+    if (a !== b) return a < b ? -1 : 1;
+    first += a > 0xffff ? 2 : 1;
+    second += b > 0xffff ? 2 : 1;
+  }
+  return Math.sign(left.length - first - (right.length - second));
+};
 
 // Column keys such as "constructor" must not read the prototype.
 const cellValue = (row: Record<string, JsonValue>, key: string): JsonValue =>
@@ -176,6 +208,9 @@ const sortedRows = (node: ViewNode) => {
   present.sort((left, right) => {
     const a = cellValue(left, key) as string | number | boolean;
     const b = cellValue(right, key) as string | number | boolean;
+    if (typeof a === "string" && typeof b === "string") {
+      return compareCodePoints(a, b) * direction;
+    }
     return (
       a < b ? -direction
       : a > b ? direction
@@ -473,13 +508,16 @@ const renderers: {
     );
   },
   Control: function ViewControl({ node, component }) {
-    const { view, parsed, values, disabled, onPress } = useView();
+    const { view, parsed, values, disabled, onPress, repeatedControls } =
+      useView();
     const summaryId = useElementId(node, "-summary");
+    const repeated = repeatedControls.has(controlKey(node));
     // Only platform requests of agent and service views are pressed; the gateway refuses
     // every other press, and system views send none.
     const pressable =
       parsed.origin.kind !== "system" &&
-      component.request.kind === "platform-request";
+      component.request.kind === "platform-request" &&
+      !repeated;
     const press = () => {
       const bound = boundInputPaths(node, parsed.root);
       const inputs = new Map(
@@ -510,10 +548,27 @@ const renderers: {
         </Button>
         <span className="view-caption" id={summaryId}>
           {displaySafeText(controlSummary(component))}
+          {repeated ?
+            ". This control appears more than once in the view, so it cannot be pressed."
+          : null}
         </span>
       </div>
     );
   },
+};
+
+const controlKey = (node: ViewNode): string =>
+  `${node.component.id}\u0000${node.scope}`;
+
+/** The name of a view: its first text, or its surface identifier. */
+const viewTitle = (parsed: ParsedView): string => {
+  for (const node of viewNodes(parsed.root)) {
+    if (node.component.component === "Text") {
+      const title = text(node.component.text).split("\n")[0] ?? "";
+      if (title.trim() !== "") return title.slice(0, 120);
+    }
+  }
+  return displaySafeText(parsed.surfaceId);
 };
 
 const isCatalogComponent = (name: string): name is ViewComponent["component"] =>
@@ -587,9 +642,22 @@ const RenderedView = ({
       new Map([...viewNodes(parsed.root)].map((node, index) => [node, index])),
     [parsed],
   );
+  const repeatedControls = useMemo(() => {
+    const seen = new Set<string>();
+    const repeated = new Set<string>();
+    for (const node of viewNodes(parsed.root)) {
+      if (node.component.component !== "Control") continue;
+      const key = controlKey(node);
+      if (seen.has(key)) repeated.add(key);
+      seen.add(key);
+    }
+    return repeated;
+  }, [parsed]);
+  const originId = useId();
   const context = useMemo<ViewContextValue>(
     () => ({
       view,
+      repeatedControls,
       prefixId,
       positions,
       parsed,
@@ -599,18 +667,28 @@ const RenderedView = ({
       disabled,
       onPress,
     }),
-    [disabled, prefixId, onPress, parsed, positions, values, view],
+    [
+      disabled,
+      prefixId,
+      onPress,
+      parsed,
+      positions,
+      repeatedControls,
+      values,
+      view,
+    ],
   );
   const label = originLabel(parsed.origin);
   return (
     <ViewContext value={context}>
       <article
-        aria-label={label ?? "Heartwood view"}
+        aria-describedby={label === null ? undefined : originId}
+        aria-label={viewTitle(parsed)}
         className="heartwood-view"
         data-origin={parsed.origin.kind}
       >
         {label === null ? null : (
-          <p className="heartwood-view-origin">
+          <p className="heartwood-view-origin" id={originId}>
             <ShieldAlert aria-hidden="true" />
             {displaySafeText(label)}
           </p>

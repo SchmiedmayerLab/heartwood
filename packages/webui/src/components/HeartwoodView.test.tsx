@@ -11,10 +11,11 @@ import {
   acceptedViewRecords,
   projectedView,
   refusedViewCases,
+  terminalLines,
 } from "../test/viewFixtures";
 import type { JsonValue } from "../types";
 import * as profile from "../viewProfile";
-import { HeartwoodView } from "./HeartwoodView";
+import { formatNumber, HeartwoodView } from "./HeartwoodView";
 
 const fixture = (name: string): Record<string, JsonValue> => {
   const record = acceptedViewRecords[name];
@@ -408,5 +409,134 @@ describe("HeartwoodView", () => {
     expect(
       [...panels].map((panel) => panel.getAttribute("data-state")),
     ).toEqual(["inactive", "active"]);
+  });
+
+  // The terminal truncates table cells to 24 columns.
+  const terminalCell = (value: string) =>
+    value.length <= 24 ? value : `${value.slice(0, 23)}…`;
+  const textOf = (element: Element | null) => element?.textContent ?? "";
+
+  it.each(Object.keys(acceptedViewRecords))(
+    "formats the numbers, cells and shares of %s as the terminal does",
+    (name) => {
+      const lines = terminalLines[name] ?? [];
+      const { container } = render(
+        <HeartwoodView
+          disabled={false}
+          view={projectedView(fixture(name))}
+          onPress={vi.fn()}
+        />,
+      );
+      for (const metric of container.querySelectorAll(".view-metric")) {
+        const comparison = metric.querySelector("small");
+        const label = textOf(metric.querySelector("span"));
+        const value = textOf(metric.querySelector("strong"));
+        const suffix = comparison === null ? "" : ` (${textOf(comparison)})`;
+        expect(lines).toContain(`${label}: ${value}${suffix}`);
+      }
+      for (const progress of container.querySelectorAll(
+        ".view-progress > span",
+      )) {
+        expect(lines).toContain(textOf(progress));
+      }
+      for (const table of container.querySelectorAll("table")) {
+        const header = [...table.querySelectorAll("th")].map((cell) =>
+          terminalCell(textOf(cell)),
+        );
+        const start = lines.findIndex(
+          (line) => line.split(/ {2,}/u).join("|") === header.join("|"),
+        );
+        expect(start).toBeGreaterThanOrEqual(0);
+        const rows = [...table.querySelectorAll("tbody tr")].map((row) =>
+          [...row.querySelectorAll("td")].map((cell) =>
+            terminalCell(textOf(cell)),
+          ),
+        );
+        if (rows.length === 1 && rows[0]?.[0] === "No rows") {
+          expect(lines[start + 2]).toBe("No rows");
+          continue;
+        }
+        rows.forEach((cells, index) => {
+          expect(lines[start + 2 + index]?.split(/ {2,}/u)).toEqual(cells);
+        });
+      }
+    },
+  );
+
+  it.each([
+    [12, "12"],
+    [-0, "0"],
+    [0.81, "0.81"],
+    [1e-7, "0.0000001"],
+    [-2.5e-10, "-0.00000000025"],
+    [1e15, "1000000000000000"],
+    [123456789012345.6, "123456789012345.6"],
+  ])("writes %d as %s, as heartwood.schemas.views does", (value, written) => {
+    expect(formatNumber(value)).toBe(written);
+  });
+
+  it("disables a control that a view lists twice", () => {
+    const record = {
+      schema_version: "heartwood.view.v1",
+      origin: { kind: "agent" },
+      message: {
+        version: "1.0",
+        createSurface: {
+          surfaceId: "twice",
+          catalogId: "heartwood.view-catalog.v1",
+          components: [
+            { id: "root", component: "Column", children: ["submit", "submit"] },
+            {
+              id: "submit",
+              component: "Control",
+              label: "Review request",
+              request: {
+                kind: "platform-request",
+                operation: "allocation.increase",
+              },
+            },
+          ],
+          dataModel: {},
+        },
+      },
+    };
+    render(
+      <HeartwoodView
+        disabled={false}
+        view={projectedView(record)}
+        onPress={vi.fn()}
+      />,
+    );
+    for (const control of screen.getAllByRole("button", {
+      name: "Review request",
+    })) {
+      expect(control).toBeDisabled();
+      expect(control).toHaveAccessibleDescription(/appears more than once/u);
+    }
+  });
+
+  it("names each view by its first text", () => {
+    render(
+      <>
+        <HeartwoodView
+          disabled={false}
+          view={projectedView(fixture("system-planning"), "event-a")}
+          onPress={vi.fn()}
+        />
+        <HeartwoodView
+          disabled={false}
+          view={projectedView(fixture("agent-request-form"), "event-b")}
+          onPress={vi.fn()}
+        />
+      </>,
+    );
+    expect(
+      screen.getByRole("article", { name: "Research planning" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("article", { name: "Request more GPU hours" }),
+    ).toHaveAccessibleDescription(
+      "Agent view: composed by the agent, not verified by Heartwood",
+    );
   });
 });
