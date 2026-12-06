@@ -646,7 +646,7 @@ _TAG = r"[a-z][a-z0-9:-]*"
 _ELEMENTS = (
     "script|style|textarea|title|plaintext|xmp|noscript|iframe|frame|object|embed|form|"
     "input|button|select|option|meta|link|base|svg|math|img|video|audio|source|body|html|"
-    "head|template|marquee|details|dialog|h[1-6]|table|div|span|font|br|hr"
+    "head|template|marquee|details|dialog|h[1-6]|table|div|span|font|br|hr|noembed|noframes"
 )
 _URL_PATTERNS = re.compile(
     "|".join(
@@ -665,21 +665,24 @@ _URL_PATTERNS = re.compile(
             r"(?<![a-z0-9.!#$%&'*+/=?^_`{|}~-])"
             + r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?"
             + r"(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)+",
-            # HTML, matched anywhere: a tag without attributes or with "/" after its name,
-            # any "=" with a value between "<" and a letter and the next ">", a known element
-            # with bare-word attributes, a closing tag, comments, declarations, processing
-            # instructions, CDATA and autolinks. A "<" followed by prose words without "=",
-            # as in "x<y and y>z", is not refused; "n<m, alpha=0.05, d>0.5" is.
+            # HTML. A browser opens a tag at the first "<" and a letter after the start of
+            # the string or after the previous ">", and the tag runs to the next ">", with
+            # "<" allowed inside it. Refused: a tag without attributes or with "/" after its
+            # name, a tag with any "=" followed by a value, a known element with any
+            # attributes, a closing tag, comments, declarations, processing instructions,
+            # CDATA, bogus comments and autolinks. A "<" followed by prose words without "=", as in
+            # "x<y and y>z", is not refused; "n<m, alpha=0.05, d>0.5" is.
             rf"<{_TAG}\s*>",
-            rf"<{_TAG}/[^<>]*>",
-            # The first "=" decides, which keeps the search linear.
-            r"<[a-z][^<>=]*=\s*[^\s<>][^<>]*>",
-            rf"<(?:{_ELEMENTS})\s[^<>]*>",
-            rf"</{_TAG}\s*>",
-            r"<!--",
-            r"<![a-z]",
-            r"<\?",
-            r"<!\[cdata\[",
+            rf"<{_TAG}/[^>]*>",
+            # Anchored at the tag a browser opens, and the first "=" decides, which keeps the
+            # search linear.
+            r"(?:^|>)(?:[^<>]|<(?![a-z]))*<[a-z][^>=]*=\s*[^\s>][^>]*>",
+            rf"(?:^|>)(?:[^<>]|<(?![a-z]))*<(?:{_ELEMENTS})\s[^>]*>",
+            r"</[a-z][^>]*>",
+            # Comments, declarations, CDATA and the bogus comments that "<!", "<?" and "</"
+            # before anything but a letter or ">" open.
+            r"<[!?]",
+            r"</[^a-z>]",
             r"<[a-z][a-z0-9+.-]{1,31}:[^\s<>]*>",
             # Markdown inline and reference links and images, and link definitions.
             r"\]\(",
