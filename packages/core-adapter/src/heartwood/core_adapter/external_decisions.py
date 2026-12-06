@@ -194,7 +194,8 @@ class _StalePressError(ExternalActionError):
 def close_stale_presses_locked(service: SessionService) -> tuple[SessionEvent, ...]:
     """Close undecided press reviews that expired or whose view is no longer current.
 
-    A press is never proposed again, so nothing else would close its review.
+    A press is never proposed again, so nothing else would close its review. Each closed
+    review is followed by the reason, so every interface says why it closed.
     """
     emitted: list[SessionEvent] = []
     for record in external_action_records(service.replay_events()).values():
@@ -202,22 +203,41 @@ def close_stale_presses_locked(service: SessionService) -> tuple[SessionEvent, .
             continue
         try:
             _check_press(service, record.proposal)
-            stale = external_now(service.clock) >= record.proposal.expires_at
-        except _StalePressError:
-            stale = True
-        if stale:
+            reason = (
+                "the review of this control press expired"
+                if external_now(service.clock) >= record.proposal.expires_at
+                else None
+            )
+        except _StalePressError as stale:
+            reason = stale.detail
+        if reason is not None:
             emitted.append(close_external(service, record, "expired"))
+            emitted.append(_press_closed(service, reason))
     return tuple(emitted)
+
+
+def _press_closed(service: SessionService, reason: str) -> SessionEvent:
+    return service._record_event(
+        EventKind.ERROR_RECORDED,
+        {"reason": reason, "outside_review": True, "affects_lifecycle": False},
+    )
 
 
 def _check_press(service: SessionService, proposal: ExternalActionProposal) -> None:
     """Apply the current view rules to a press again: its view, origin, control and values.
 
-    The view must still be current, so replacing a view refuses dispatch of its presses.
+    The view must still be current, so replacing a view refuses dispatch of its presses,
+    and the worker attempt it was pressed under must still be live: an attempt never
+    returns after a restart or a revocation, so its presses can never be sent.
     """
     press = proposal.press
     if press is None:
         return
+    lease = service._worker_lease
+    if lease is None or not lease.active or lease.intent != proposal.worker:
+        raise _StalePressError(
+            "the session's worker changed since the press; press the control again"
+        )
     view = next(
         (
             item
@@ -412,17 +432,11 @@ def decide_external_action(
             # A press is not proposed again, so its review closes; a new press opens one.
             return (
                 close_external(service, current, "expired"),
-                service._record_event(
-                    EventKind.ERROR_RECORDED,
-                    {
-                        "reason": (
-                            error.detail
-                            if isinstance(error, _StalePressError)
-                            else "the review of this control press expired"
-                        ),
-                        "outside_review": True,
-                        "affects_lifecycle": False,
-                    },
+                _press_closed(
+                    service,
+                    error.detail
+                    if isinstance(error, _StalePressError)
+                    else "the review of this control press expired",
                 ),
             )
         # Only a refusal the adapter coded is shown with its detail; other text stays out.

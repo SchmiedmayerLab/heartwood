@@ -467,6 +467,8 @@ class SessionService:
                     *self._recover_approval_commands_locked(
                         command, dispatch_refusal=retained_dispatch_refusal
                     ),
+                    # A press review that can no longer be sent closes before any decision.
+                    *close_stale_presses_locked(self),
                 )
             elif command_kind == CommandKind.AUDIT_EXPORT.value:
                 reconciled = self._recover_approval_commands_locked(journal_only=True)
@@ -874,6 +876,11 @@ class SessionService:
         """Open review of a researcher's control press, or record why it was refused."""
         try:
             press = _ControlPressPayload.model_validate(command.payload)
+        except ValidationError:
+            return self._refuse_control_press(
+                "a control press names a view event, a control and input values"
+            )
+        try:
             return propose_control_press_locked(
                 self,
                 view_event_id=press.view_event_id,
@@ -882,28 +889,26 @@ class SessionService:
                 values=press.values,
                 actor_id=command.actor_id,
             )
-        except (ValidationError, ValueError) as error:
+        except ValidationError:
+            return self._refuse_control_press(
+                "the platform request service returned a request the gateway cannot review"
+            )
+        except ValueError as error:
             # Only the gateway's and the profile's own refusal text is shown.
-            reason = (
-                "a control press names a view event, a control and input values"
-                if isinstance(error, ValidationError)
-                else error.detail
-                if isinstance(error, ExternalActionError)
-                else "the control press was refused"
-            )
-            return self._record_event(
-                EventKind.ERROR_RECORDED,
-                {
-                    "command": CommandKind.CONTROL_PRESS.value,
-                    "reason": reason[:512],
-                    **(
-                        {"code": error.code}
-                        if isinstance(error, ExternalActionError) and error.code is not None
-                        else {}
-                    ),
-                    "affects_lifecycle": False,
-                },
-            )
+            if isinstance(error, ExternalActionError):
+                return self._refuse_control_press(error.detail, code=error.code)
+            return self._refuse_control_press("the control press was refused")
+
+    def _refuse_control_press(self, reason: str, *, code: str | None = None) -> SessionEvent:
+        return self._record_event(
+            EventKind.ERROR_RECORDED,
+            {
+                "command": CommandKind.CONTROL_PRESS.value,
+                "reason": reason[:512],
+                **({} if code is None else {"code": code}),
+                "affects_lifecycle": False,
+            },
+        )
 
     def replay_events(self) -> tuple[SessionEvent, ...]:
         """Return events after verifying their one-to-one audit correspondence."""
