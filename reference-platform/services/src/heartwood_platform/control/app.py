@@ -97,6 +97,8 @@ OperationId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9.
 _OPERATION_ID = TypeAdapter(OperationId)
 _PLATFORM_OPERATION: TypeAdapter[Operation] = TypeAdapter(Operation)
 _REQUEST_OPERATION_ID = TypeAdapter(RequestOperationId)
+# A request is named by the sequence of its journal entry, an SQLite integer.
+_REQUEST = TypeAdapter(Annotated[int, Field(ge=0, le=2**63 - 1)])
 # The longest run of a task that the job service admits, in seconds.
 _MAX_TASK_SECONDS = 7 * 24 * 3600
 
@@ -405,7 +407,7 @@ def create_app(
     def decide_request(request: Request, body: bytes) -> Response:
         service = offered_requests()
         caller = researchers.verify_caller(_bearer(request))
-        sequence: int = request.path_params["request"]
+        sequence = _REQUEST.validate_python(request.path_params["request"])
         decided = service.decide(caller, sequence, DecisionBody.model_validate_json(body))
         return JSONResponse(service.json(decided))
 

@@ -8,19 +8,26 @@
 
 from __future__ import annotations
 
+import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 
 import pytest
-from heartwood_platform.common.tokens import ConsoleUser
+from heartwood_platform.common.tokens import ConsoleUser, Researcher
+from heartwood_platform.control import requests as requests_module
 from heartwood_platform.control.journal import Journal
+from heartwood_platform.control.operations import OperationRefusedError
 from heartwood_platform.control.registry import Project
 from heartwood_platform.control.requests import (
     PROPOSAL_SECONDS,
-    Observed,
+    DecisionBody,
+    RequestLimits,
     Requests,
+    SubmissionBody,
     observation,
 )
 from httpx2 import Response
@@ -492,17 +499,37 @@ def test_request_states_map_onto_the_observation_statuses(
         }[decision]
     )
     # A decided request is neither decided again nor withdrawn.
-    again = _decide(platform, _OWNER, request["request"], "approve")
-    assert again.status_code == 409
+    closed = len(platform.journal.entries())
+    for decider, again in ((_OWNER, "approve"), (_OWNER, "deny"), (_ADMIN, "deny")):
+        assert _decide(platform, decider, request["request"], again).status_code == 409
+    late = platform.client.post(
+        "/v1/requests/withdrawals",
+        json={
+            "project_id": "demo",
+            "operation_id": "operation-3",
+            "target_operation_id": "operation-1",
+        },
+        headers=session,
+    )
+    if decision == "withdraw":
+        assert late.status_code == 409
+    else:
+        assert late.status_code == 200, late.text
+        assert late.json()["request"]["state"] == observed["request"]["state"]
+    assert platform.client.get(observe, headers=session).json()["status"] == status
+    assert {entry["outcome"] for entry in platform.journal.entries()[closed:]} <= {"refused"}
     # The observation contract carries the same status for a Heartwood gateway.
-    assert platform.requests is not None
     reported = observation(
-        Observed(observed["operation_id"], observed["status"], observed["reason"]),
+        platform.requests.observe(Researcher(_ALICE, "demo"), "operation-1", "demo"),
         service_id="reference-platform-control",
         project_context_id=request["session"],
         observed_at=platform.now,
     )
     assert reported.status == status
+    assert reported.operation_id == "operation-1"
+    assert reported.backend_operation_ref == f"request-{request['request']}"
+    assert reported.platform_record_ref == f"journal-entry-{request['request']}"
+    assert reported.limitations == (observed["reason"],)
 
 
 def test_a_withdrawal_repeats_its_outcome_and_leaves_a_decided_request(
@@ -517,6 +544,11 @@ def test_a_withdrawal_repeats_its_outcome_and_leaves_a_decided_request(
     assert platform.client.post("/v1/requests/withdrawals", json=body, headers=console).json() == (
         first.json()
     )
+    # A second withdrawal of the same request under a fresh identifier is refused.
+    fresh = {**body, "operation_id": "withdrawal-3"}
+    refused = platform.client.post("/v1/requests/withdrawals", json=fresh, headers=console)
+    assert refused.status_code == 409
+    assert refused.json() == {"error": "the withdrawal withdrawal-1 already names this request"}
     other = {**body, "target_operation_id": "operation-9"}
     assert platform.client.post("/v1/requests/withdrawals", json=other, headers=console).json() == {
         "error": "operation identifier conflict"
@@ -581,3 +613,242 @@ def _kind(entry: dict[str, object]) -> object:
     operation = entry["operation"]
     assert isinstance(operation, dict)
     return operation["kind"]
+
+
+def test_a_withdrawn_entry_names_the_withdrawal(platform: Platform) -> None:
+    console = platform.console(_ALICE)
+    _request(platform, console, _ROLE, operation_id="operation-1")
+    body = {"operation_id": "withdrawal-1", "target_operation_id": "operation-1"}
+    assert platform.client.post("/v1/requests/withdrawals", json=body, headers=console).json()[
+        "reason"
+    ] == ("The request operation-1 is withdrawn.")
+    withdrawn = platform.journal.entries()[-1]
+    assert withdrawn["outcome"] == "withdrawn"
+    assert withdrawn["operation_id"] == "withdrawal-1"
+
+
+# Former members, markers and identifiers
+
+
+def test_a_removed_members_project_token_observes_and_withdraws_nothing(
+    platform: Platform,
+) -> None:
+    session = _session(platform, _BOB)
+    _request(platform, session, _ALLOCATION, operation_id="operation-1")
+    with platform.registry.change() as state:
+        state.remove_member(_BOB, "demo")
+    entries = platform.journal.entries()
+    markers = _markers(platform)
+    for response in (
+        platform.client.get("/v1/requests/operations/unseen-1?project_id=demo", headers=session),
+        platform.client.get("/v1/requests/operations/operation-1?project_id=demo", headers=session),
+        platform.client.post(
+            "/v1/requests/withdrawals",
+            json={
+                "project_id": "demo",
+                "operation_id": "withdrawal-1",
+                "target_operation_id": "operation-1",
+            },
+            headers=session,
+        ),
+        _propose(platform, session, _ALLOCATION),
+    ):
+        assert response.status_code == 403
+        assert response.json() == {"error": "not a member of the project"}
+    assert _markers(platform) == markers
+    assert platform.journal.entries() == entries
+    # The launch context refuses the same token.
+    assert platform.client.get("/v1/launch-context", headers=session).status_code == 403
+
+
+def test_unseen_identifiers_are_recorded_for_members_only_and_bounded(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(requests_module, "_ABSENT_PER_REQUESTER", 3)
+    outsider = platform.console(_OUTSIDER)
+    refused = platform.client.get("/v1/requests/operations/x-1", headers=outsider)
+    assert refused.status_code == 403
+    assert _markers(platform) == {}
+    console = platform.console(_ALICE)
+    for index in range(3):
+        observed = platform.client.get(f"/v1/requests/operations/x-{index}", headers=console)
+        assert observed.json()["status"] == "failed"
+    bounded = platform.client.get("/v1/requests/operations/x-3", headers=console)
+    assert bounded.status_code == 429
+    assert _markers(platform) == {"absent": 3}
+    # A recorded identifier is still reported.
+    assert platform.client.get("/v1/requests/operations/x-0", headers=console).status_code == 200
+
+
+def test_a_proposal_is_submitted_once(platform: Platform) -> None:
+    console = platform.console(_ALICE)
+    request = _request(platform, console, _ROLE, operation_id="operation-1")
+    again = _submit(platform, console, _ROLE, "operation-2")
+    assert again.status_code == 409
+    assert again.json() == {"error": "the change has no valid proposal; propose it again"}
+    # A retry under the same identifier returns the request without a proposal.
+    assert _submit(platform, console, _ROLE, "operation-1").json() == request
+
+
+@pytest.mark.parametrize(("identifier", "status"), [("99999999999999999999999", 422), ("7", 404)])
+def test_a_request_identifier_out_of_range_or_unknown_is_refused(
+    platform: Platform, identifier: str, status: int
+) -> None:
+    response = platform.client.post(
+        f"/v1/requests/{identifier}/decision",
+        json={"decision": "deny"},
+        headers=platform.console(_ADMIN),
+    )
+    assert response.status_code == status
+
+
+# Deciders who change while a request waits
+
+
+def test_a_decider_demoted_while_a_request_waits_cannot_decide_it(platform: Platform) -> None:
+    with platform.registry.change() as state:
+        state.set_role(_ALICE, "demo", "owner")
+    request = _request(platform, platform.console(_BOB), {**_ROLE, "researcher": _id(_FORMER)})
+    with platform.registry.change() as state:
+        state.set_role(_ALICE, "demo", "researcher")
+    refused = _decide(platform, _ALICE, request["request"], "approve")
+    assert refused.status_code == 403
+    assert refused.json() == {"error": "an owner of the project decides this request"}
+    assert _decide(platform, _OWNER, request["request"], "approve").status_code == 200
+
+
+def test_a_request_of_a_removed_requester_is_stale(platform: Platform) -> None:
+    request = _request(platform, platform.console(_BOB), _ALLOCATION)
+    with platform.registry.change() as state:
+        state.remove_member(_BOB, "demo")
+    stale = _decide(platform, _ADMIN, request["request"], "approve")
+    assert stale.status_code == 409
+    assert stale.json()["current"] == {"refused": "not a member of the project"}
+    assert _decide(platform, _ADMIN, request["request"], "deny").status_code == 200
+
+
+def test_an_administrator_denies_a_request_whose_owners_left(platform: Platform) -> None:
+    with platform.registry.change() as state:
+        state.set_role(_ALICE, "demo", "owner")
+    request = _request(platform, _session(platform, _OWNER), _ROLE)
+    assert request["deciding_role"] == "owner"
+    # Without another owner, nobody but an administrator can act on it.
+    with platform.registry.change() as state:
+        state.remove_member(_ALICE, "demo")
+    listed = platform.client.get("/v1/requests", headers=platform.console(_ADMIN)).json()
+    assert [item["request"] for item in listed["requests"]] == [request["request"]]
+    assert listed["requests"][0]["stale"] is True
+    assert listed["requests"][0]["current"] == {
+        "deciding_role": "administrator",
+        "member_role": "researcher",
+    }
+    assert _decide(platform, _ADMIN, request["request"], "approve").status_code == 409
+    denied = _decide(platform, _ADMIN, request["request"], "deny")
+    assert denied.status_code == 200
+    assert denied.json()["state"] == "denied"
+
+
+def test_an_administrator_denies_but_does_not_approve_an_owners_request(
+    platform: Platform,
+) -> None:
+    request = _request(platform, platform.console(_ALICE), _ROLE)
+    assert platform.client.get("/v1/requests", headers=platform.console(_ADMIN)).json() == {
+        "requests": []
+    }
+    assert _decide(platform, _ADMIN, request["request"], "approve").status_code == 403
+    assert _decide(platform, _ADMIN, request["request"], "deny").status_code == 200
+
+
+def test_a_submission_in_the_values_mode_is_refused(tmp_path: Path) -> None:
+    platform = _platform(tmp_path, managed=False)
+    submitted = _submit(platform, platform.console(_ALICE), _ROLE)
+    assert submitted.status_code == 403
+    assert submitted.json() == {"error": "the registry follows the chart values"}
+    assert platform.journal.entries()[-1]["outcome"] == "refused"
+
+
+# Concurrency
+
+
+def test_concurrent_decisions_on_one_request_apply_one(platform: Platform) -> None:
+    request = _request(platform, platform.console(_ALICE), _ROLE)
+    second = Requests(
+        platform.registry,
+        platform.journal,
+        platform.operations,
+        platform.ledger,
+        _id,
+        clock=lambda: platform.now,
+    )
+    start = Barrier(2)
+
+    def decide(service: Requests, subject: str, decision: str) -> str:
+        start.wait()
+        try:
+            body = DecisionBody.model_validate_json(json.dumps({"decision": decision}))
+            return service.decide(ConsoleUser(subject), request["request"], body).state
+        except OperationRefusedError as refused:
+            return str(refused.status)
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [
+            pool.submit(decide, platform.requests, _OWNER, "approve"),
+            pool.submit(decide, second, _ADMIN, "deny"),
+        ]
+        outcomes = sorted(future.result() for future in futures)
+    assert outcomes in (["409", "applied"], ["409", "denied"])
+    closing = [entry for entry in platform.journal.entries() if entry["request"] is not None]
+    assert [entry["outcome"] for entry in closing if entry["outcome"] != "refused"] in (
+        ["applied"],
+        ["denied"],
+    )
+
+
+def test_concurrent_submissions_keep_the_session_limit(platform: Platform) -> None:
+    _session(platform, _ALICE)
+    changes = (_ROLE, _REMOVE, _ALLOCATION)
+    for change in changes:
+        assert _propose(platform, platform.researcher(_ALICE, "demo"), change).status_code == 200
+    second = Requests(
+        platform.registry,
+        platform.journal,
+        platform.operations,
+        platform.ledger,
+        _id,
+        RequestLimits(per_session=2, per_requester=3),
+        clock=lambda: platform.now,
+    )
+    start = Barrier(len(changes))
+
+    def submit(service: Requests, index: int) -> str:
+        body = SubmissionBody.model_validate_json(
+            json.dumps(
+                {
+                    "project_id": "demo",
+                    "operation_id": f"operation-{index}",
+                    "change": changes[index],
+                }
+            )
+        )
+        start.wait()
+        try:
+            return service.submit(Researcher(_ALICE, "demo"), body).state
+        except OperationRefusedError as refused:
+            return str(refused.status)
+
+    with ThreadPoolExecutor(len(changes)) as pool:
+        futures = [
+            pool.submit(submit, platform.requests if index % 2 else second, index)
+            for index in range(len(changes))
+        ]
+        outcomes = sorted(future.result() for future in futures)
+    assert outcomes == ["429", "waiting", "waiting"]
+
+
+def _markers(platform: Platform) -> dict[str, int]:
+    with platform.registry.change() as state:
+        return dict(
+            state.connection.execute(
+                "SELECT kind, count(*) FROM platform_request WHERE kind != 'request' GROUP BY kind"
+            ).fetchall()
+        )

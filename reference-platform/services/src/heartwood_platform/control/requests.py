@@ -85,6 +85,9 @@ STATUSES: dict[State, Literal["queued", "completed", "denied", "cancelled", "fai
 PROPOSAL_SECONDS = 15 * 60
 # Proposals kept for one requester; the oldest are removed first.
 _PROPOSALS_PER_REQUESTER = 20
+# Identifiers one requester may have observed before submitting them. Each stays refused,
+# so further ones are refused instead of replacing them.
+_ABSENT_PER_REQUESTER = 100
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS request_proposal (
@@ -293,12 +296,18 @@ class _Caller:
     named_project: str | None = None
 
     def bind_session(self, state: RegistryState) -> None:
-        """Find the session of a project token's subject and check the project it names."""
+        """Find the session of a project token's subject and check the project it names.
+
+        A project token of somebody who is no longer a member of its project is refused,
+        as the launch context refuses it.
+        """
         if self.project is None:
             return
         self.session = state.session_id(self.subject, self.project)
         if self.named_project not in (None, self.project):
             raise OperationRefusedError(403, "project_id is not the project of the token")
+        if state.role(self.subject, self.project) is None:
+            raise OperationRefusedError(403, "not a member of the project")
 
 
 class Requests:
@@ -356,7 +365,7 @@ class Requests:
         now = self._clock()
         with self._registry.change() as state:
             found.bind_session(state)
-            self._scope(found, change, state)
+            self._scope(found, change)
             assessment = self._assess(change, found.subject, named, state)
             proposed = PlatformChange(
                 kind=change.kind,
@@ -409,7 +418,7 @@ class Requests:
                 existing = self._load(state, found.subject, operation_id)
                 if existing is not None:
                     return self._repeated(existing, recorded)
-                self._scope(found, change, state)
+                self._scope(found, change)
                 assessment = self._assess(change, found.subject, named, state)
                 proposal = self._proposal(state, found.subject, recorded, assessment, now)
                 self._limit(state, found)
@@ -454,6 +463,12 @@ class Requests:
                         (now + self._limits.lifetime).isoformat(),
                     ),
                 )
+                # A proposal is submitted once; a retry under the same identifier returns
+                # the request before it looks for a proposal.
+                state.connection.execute(
+                    "DELETE FROM request_proposal WHERE requester = ? AND change_sha256 = ?",
+                    (found.subject, _digest(recorded)),
+                )
                 created = self._load(state, found.subject, operation_id)
         if refusal is not None:
             raise refusal
@@ -474,13 +489,32 @@ class Requests:
             self._expire(state, now)
             existing = self._load(state, found.subject, operation_id)
             if existing is None:
-                state.connection.execute(
-                    "INSERT INTO platform_request (requester, operation_id, kind)"
-                    " VALUES (?, ?, 'absent')",
-                    (found.subject, operation_id),
-                )
+                self._mark_absent(state, found.subject, operation_id)
                 existing = "absent"
             return self._observed(state, found.subject, operation_id, existing)
+
+    def _mark_absent(self, state: RegistryState, requester: str, operation_id: str) -> None:
+        """Record an identifier observed before it was submitted, so it stays refused.
+
+        Only a member, or a requester who sent a request before, records one, and at
+        most ``_ABSENT_PER_REQUESTER`` of them.
+        """
+        counts = dict(
+            state.connection.execute(
+                "SELECT kind, count(*) FROM platform_request WHERE requester = ? GROUP BY kind",
+                (requester,),
+            ).fetchall()
+        )
+        if not state.has_membership(requester) and not counts.get("request"):
+            raise OperationRefusedError(403, "not a member of a project")
+        if counts.get("absent", 0) >= _ABSENT_PER_REQUESTER:
+            raise OperationRefusedError(
+                429, "the requester observed too many operation identifiers it never submitted"
+            )
+        state.connection.execute(
+            "INSERT INTO platform_request (requester, operation_id, kind) VALUES (?, ?, 'absent')",
+            (requester, operation_id),
+        )
 
     def withdraw(self, caller: Researcher | ConsoleUser, body: WithdrawalBody) -> Observed:
         """Withdraw the caller's waiting request; a decided request stays as it is."""
@@ -506,8 +540,25 @@ class Requests:
             request = self._load(state, found.subject, body.target_operation_id)
             if not isinstance(request, PlatformRequest):
                 raise OperationRefusedError(404, "no such request")
+            # One withdrawal names a request, so withdrawals grow only with requests.
+            earlier = state.connection.execute(
+                "SELECT operation_id FROM platform_request"
+                " WHERE requester = ? AND kind = 'withdrawal' AND target = ?",
+                (found.subject, body.target_operation_id),
+            ).fetchone()
+            if earlier is not None:
+                raise OperationRefusedError(
+                    409, f"the withdrawal {earlier[0]} already names this request"
+                )
             if request.state == "waiting":
-                self._close(state, request, "withdrawn", "the requester withdrew it", found)
+                self._close(
+                    state,
+                    request,
+                    "withdrawn",
+                    "the requester withdrew it",
+                    found,
+                    operation_id=operation_id,
+                )
             state.connection.execute(
                 "INSERT INTO platform_request (requester, operation_id, kind, target)"
                 " VALUES (?, ?, 'withdrawal', ?)",
@@ -551,7 +602,7 @@ class Requests:
             self._expire(state, now)
             request = self._by_sequence(state, sequence)
             if body.decision == "deny":
-                self._check_decider(request, caller.subject, state)
+                self._check_decider(request, caller.subject, state, deny=True)
                 decider = _Caller(caller.subject, "console", None)
                 self._close(state, request, "denied", "the decider denied it", decider)
                 return self._reload(state, request)
@@ -652,11 +703,18 @@ class Requests:
         return replace(request, stale=True, current=current)
 
     def _may_decide(
-        self, request: PlatformRequest, subject: str, state: RegistryState
+        self, request: PlatformRequest, subject: str, state: RegistryState, *, deny: bool = False
     ) -> str | None:
-        """Return why a subject may not decide a request, or None when it may."""
+        """Return why a subject may not decide a request, or None when it may.
+
+        An administrator may deny any waiting request, and decides an owner's request that
+        no other owner can decide any more, so a request whose owners left does not stay
+        waiting until it expires; otherwise approving stays with the request's decider.
+        """
         if subject == request.requester:
             return "a requester cannot decide their own request"
+        if state.is_administrator(subject) and (deny or self._orphaned(request, state)):
+            return None
         if request.deciding_role == "owner":
             if state.role(subject, request.project_id) != "owner":
                 return "an owner of the project decides this request"
@@ -664,10 +722,19 @@ class Requests:
             return "an administrator decides this request"
         return None
 
-    def _check_decider(self, request: PlatformRequest, subject: str, state: RegistryState) -> None:
+    @staticmethod
+    def _orphaned(request: PlatformRequest, state: RegistryState) -> bool:
+        """Return whether no owner other than the requester can decide an owner's request."""
+        return request.deciding_role == "owner" and not any(
+            owner != request.requester for owner in state.owners(request.project_id)
+        )
+
+    def _check_decider(
+        self, request: PlatformRequest, subject: str, state: RegistryState, *, deny: bool = False
+    ) -> None:
         if request.state != "waiting":
             raise OperationRefusedError(409, f"the request is {request.state}")
-        reason = self._may_decide(request, subject, state)
+        reason = self._may_decide(request, subject, state, deny=deny)
         if reason is not None:
             raise OperationRefusedError(403, reason)
 
@@ -689,14 +756,12 @@ class Requests:
             raise OperationRefusedError(422, "a request needs an operation identifier")
         return operation_id
 
-    def _scope(self, caller: _Caller, change: Change, state: RegistryState) -> None:
+    def _scope(self, caller: _Caller, change: Change) -> None:
         """Bind a project token's request to its session and the session's project."""
         if caller.project is None:
             return
         if change.kind != "project.request" and change.project != caller.project:
             raise OperationRefusedError(403, "a session requests changes to its own project")
-        if state.role(caller.subject, caller.project) is None:
-            raise OperationRefusedError(403, "not a member of the project")
         if caller.session is None:
             raise OperationRefusedError(403, "no session in the project")
 
@@ -783,8 +848,18 @@ class Requests:
         outcome: Literal["denied", "withdrawn", "expired"],
         reason: str,
         actor: _Caller,
+        *,
+        operation_id: str | None = None,
     ) -> None:
-        self._append(state, actor, request.change, outcome, reason=reason, request=request.sequence)
+        self._append(
+            state,
+            actor,
+            request.change,
+            outcome,
+            reason=reason,
+            request=request.sequence,
+            operation_id=operation_id,
+        )
         state.connection.execute(
             "UPDATE platform_request SET state = ?, reason = ? WHERE sequence = ?",
             (outcome, reason, request.sequence),
