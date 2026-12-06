@@ -169,12 +169,15 @@ def verify_audit_events(events: tuple[AuditEvent, ...]) -> AuditVerification:
 
 
 def _verify_audit_chain(events: tuple[AuditEvent, ...]) -> str | None:
-    for event in events[1:]:
-        if event.session_id != events[0].session_id:
-            raise AuditIntegrityError(f"audit session mismatch at {event.event_id}")
+    # The first event of another session ends the chain that is verified; a broken link
+    # before it is reported first, as the events are read in order.
+    mismatch = next(
+        (index for index, event in enumerate(events) if event.session_id != events[0].session_id),
+        None,
+    )
     try:
-        return verify_hash_chain(
-            [event.model_dump(mode="json") for event in events],
+        terminal = verify_hash_chain(
+            [event.model_dump(mode="json") for event in events[:mismatch]],
             sequence_field="sequence",
             previous_field="previous_event_hash",
             hash_field="event_hash",
@@ -183,6 +186,9 @@ def _verify_audit_chain(events: tuple[AuditEvent, ...]) -> str | None:
         failure = "event hash mismatch" if error.failure == "hash mismatch" else error.failure
         event_id = events[error.index].event_id
         raise AuditIntegrityError(f"audit {failure} at {event_id}") from None
+    if mismatch is not None:
+        raise AuditIntegrityError(f"audit session mismatch at {events[mismatch].event_id}")
+    return terminal
 
 
 def verify_audit_jsonl(content: str) -> tuple[tuple[AuditEvent, ...], AuditVerification]:

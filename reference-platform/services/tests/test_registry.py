@@ -108,5 +108,5 @@ def test_a_registry_without_member_roles_is_refused(tmp_path: Path) -> None:
     database = tmp_path / "control.sqlite3"
     with sqlite3.connect(database) as connection:
         connection.execute("CREATE TABLE member (project_id TEXT, subject TEXT)")
-    with pytest.raises(ValueError, match="Incompatible registry"):
+    with pytest.raises(ValueError, match="predates member roles"):
         Registry(database)
