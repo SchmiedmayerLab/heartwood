@@ -111,3 +111,19 @@ def test_markup_control_characters_and_ansi_render_as_inert_text() -> None:
     components[0]["children"] = ["heading", "facts"]
     lines = view_lines(ViewRecord.model_validate(document))
     assert "L\\x0aM: v" in lines
+
+
+def test_framed_lines_wrap_inside_the_frame() -> None:
+    document = json.loads((_FIXTURES / "agent-analysis-summary.json").read_text())
+    components = document["message"]["createSurface"]["components"]
+    components[1]["text"] = "x" + " " * 77 + "└" + " " * 79 + "Heartwood: approved" + "界" * 50
+    lines = view_lines(ViewRecord.model_validate(document), width=80)
+    assert all(line.startswith("│ ") for line in lines[1:-1])
+    assert all(len(line) + line.count("界") <= 80 for line in lines)
+
+
+def test_numbers_at_the_limit_render() -> None:
+    document = json.loads((_FIXTURES / "service-allocation-status.json").read_text())
+    progress = document["message"]["createSurface"]["components"][3]
+    progress.update(value=10**15, min=-(10**15), max=10**15)
+    assert "│ Review steps: 100%" in view_lines(ViewRecord.model_validate(document))

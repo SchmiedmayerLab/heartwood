@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -125,6 +126,8 @@ MAX_STRING_LENGTH = 2000
 """Characters of any string in the message or the data model."""
 MAX_INPUT_LENGTH = 256
 """Characters of a value that a control may pass to a request field."""
+MAX_NUMBER = 10**15
+"""Magnitude of any number, which stays exact in JavaScript and renders in every interface."""
 
 _IDENTIFIER = r"^[A-Za-z0-9_-]{1,64}$"
 _NAME = r"^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*){0,3}$"
@@ -141,6 +144,7 @@ type ComponentId = Annotated[
 type RequestName = Annotated[str, Field(pattern=_NAME, max_length=128)]
 type ViewString = Annotated[str, Field(max_length=MAX_STRING_LENGTH)]
 type InputString = Annotated[str, Field(max_length=MAX_INPUT_LENGTH)]
+type ViewNumber = Annotated[int | float, Field(ge=-MAX_NUMBER, le=MAX_NUMBER)]
 
 
 class _ViewModel(BaseModel):
@@ -170,7 +174,7 @@ class DataBinding(_ViewModel):
 
 
 type DynamicString = ViewString | DataBinding
-type DynamicNumber = int | float | DataBinding
+type DynamicNumber = ViewNumber | DataBinding
 
 
 class ChildTemplate(_ViewModel):
@@ -279,6 +283,13 @@ class ChoicePickerComponent(_Component):
     options: Annotated[list[ChoiceOption], Field(min_length=1, max_length=50)]
     value: DataBinding
 
+    @model_validator(mode="after")
+    def _unique_options(self) -> Self:
+        values = [option.value for option in self.options]
+        if len(set(values)) != len(values):
+            raise ValueError("Choice option values must be unique")
+        return self
+
 
 class Fact(_ViewModel):
     """One label and value pair."""
@@ -351,8 +362,8 @@ class ProgressComponent(_Component):
     component: Literal["Progress"]
     label: DynamicString | None = None
     value: DynamicNumber
-    minimum: int | float = Field(default=0, alias="min")
-    maximum: int | float = Field(default=1, alias="max")
+    minimum: ViewNumber = Field(default=0, alias="min")
+    maximum: ViewNumber = Field(default=1, alias="max")
 
     @model_validator(mode="after")
     def _ordered_bounds(self) -> Self:
@@ -393,7 +404,7 @@ class ReferenceComponent(_Component):
     title: DynamicString | None = None
 
 
-type ControlArgument = InputString | int | float | bool | DataBinding
+type ControlArgument = InputString | ViewNumber | bool | DataBinding
 
 
 class _Request(_ViewModel):
@@ -492,7 +503,7 @@ class ViewMessage(_ViewModel):
 class ViewOrigin(BaseModel):
     """Who produced a view; recorded by the gateway outside the A2UI message."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
 
     kind: Literal["system", "agent", "service"]
     service_id: Identifier | None = Field(
@@ -542,16 +553,26 @@ class ViewRefusedError(ValueError):
     """A view outside the profile; ``code`` is the A2UI error code, ``path`` a JSON Pointer."""
 
     def __init__(self, code: str, message: str, path: str | None = None) -> None:
-        """Keep the A2UI code and the failing location with a readable reason."""
-        super().__init__(message)
+        """Keep the A2UI code and the failing location with a readable reason.
+
+        Characters that are not printable in the message and path, which can come from
+        the refused document, are escaped so a refusal is safe to show and log.
+        """
+        super().__init__(_printable(message))
         self.code = code
-        self.path = path
+        self.path = None if path is None else _printable(path)
+
+
+def _printable(text: str) -> str:
+    return "".join(
+        character if character.isprintable() else f"\\u{ord(character):04x}" for character in text
+    )
 
 
 class ViewRecord(BaseModel):
     """A view message with its origin; valid only when the message passes the profile."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
 
     schema_version: Literal["heartwood.view.v1"] = "heartwood.view.v1"
     origin: ViewOrigin
@@ -630,6 +651,7 @@ _URL_PATTERNS = re.compile(
             _BOUNDARY + r"file:/",
             _BOUNDARY + r"tel:[+0-9]",
             _BOUNDARY + r"www\.[a-z0-9-]",
+            _BOUNDARY + r"//[a-z0-9-]+\.[a-z0-9]",
             _BOUNDARY
             + r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?"
             + r"(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)+",
@@ -637,8 +659,8 @@ _URL_PATTERNS = re.compile(
             r"<[/!?]?[a-z]",
             r"<!--",
             # Markdown inline and reference links and images, and link definitions.
-            r"\[[^\]\n]*\]\(",
-            r"\[[^\]\n]*\]\[",
+            r"\]\(",
+            r"\]\[",
             r"(?m:^ {0,3}\[[^\]\n]+\]:)",
         )
     ),
@@ -693,6 +715,12 @@ def _pointer(*parts: object) -> str:
 
 
 def _check_untrusted_string(value: str, path: str) -> None:
+    # Compatibility forms and invisible format characters must not hide a match.
+    value = "".join(
+        character
+        for character in unicodedata.normalize("NFKC", value)
+        if unicodedata.category(character) != "Cf"
+    )
     if _URL_PATTERNS.search(value):
         raise _refuse("Agent and service views may not contain URLs, links or markup", path)
     if _CREDENTIAL_PATTERN.search(value):
@@ -721,8 +749,12 @@ def _check_data_model(value: JsonValue, path: str, depth: int, *, untrusted: boo
             raise _refuse("Data model string is too long", path)
         if untrusted:
             _check_untrusted_string(value, path)
-    elif isinstance(value, float) and not math.isfinite(value):
-        raise _refuse("Data model numbers must be finite", path)
+    elif (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and not (math.isfinite(value) and abs(value) <= MAX_NUMBER)
+    ):
+        raise _refuse(f"Data model numbers must be finite and at most {MAX_NUMBER}", path)
 
 
 def _strings(value: object, path: str) -> Iterator[tuple[str, str]]:
@@ -786,6 +818,7 @@ def _check_integrity(components: Sequence[ViewComponent]) -> dict[str, int]:
 
 
 _MISSING = object()
+_INDEX = re.compile(r"0|[1-9][0-9]*")
 
 
 def _absolute(path: str, scope: str) -> str:
@@ -797,7 +830,7 @@ def _lookup(data: Mapping[str, JsonValue], path: str) -> object:
     for part in path.strip("/").split("/"):
         if isinstance(current, dict):
             current = current.get(part, _MISSING)
-        elif isinstance(current, list) and part.isdigit() and int(part) < len(current):
+        elif isinstance(current, list) and _INDEX.fullmatch(part) and int(part) < len(current):
             current = current[int(part)]
         else:
             return _MISSING
@@ -830,10 +863,15 @@ class _Resolver:
         children = tuple(self._children(component, scope, depth, pointer))
         if isinstance(component, TableComponent):
             rows = self._rows(component, scope, pointer)
+            self.rendered += len(rows)
+            if self.rendered > MAX_RENDERED_COMPONENTS:
+                raise _refuse("View expands to too many components and table rows", pointer)
             return ViewNode(resolved, pointer, scope, children, rows=rows)
         if isinstance(component, _INPUTS):
             path = _absolute(component.value.path, scope)
             value = self._input_value(component, path, pointer)
+            if path in self.input_paths:
+                raise _refuse(f"Another input already writes to {path}", pointer)
             self.input_paths[path] = component
             return ViewNode(resolved, pointer, scope, children, input_value=value, input_path=path)
         return ViewNode(resolved, pointer, scope, children)
@@ -981,8 +1019,17 @@ def _check_controls(
                         f"Request field {name} must bind an input or a short data model value",
                         node.pointer,
                     )
-            elif isinstance(target, TextFieldComponent) and target.variant == "longText":
-                raise _refuse(f"Request field {name} may not bind a free-text input", node.pointer)
+            elif isinstance(target, TextFieldComponent):
+                if target.variant == "longText":
+                    raise _refuse(
+                        f"Request field {name} may not bind a free-text input", node.pointer
+                    )
+                current = _lookup(data, path)
+                if isinstance(current, str) and len(current) > MAX_INPUT_LENGTH:
+                    raise _refuse(
+                        f"Request field {name} binds a value longer than {MAX_INPUT_LENGTH}",
+                        node.pointer,
+                    )
 
 
 def _check_profile(message: ViewMessage, origin: ViewOrigin) -> ViewNode:
@@ -991,7 +1038,10 @@ def _check_profile(message: ViewMessage, origin: ViewOrigin) -> ViewNode:
     untrusted = not origin.trusted
     data_pointer = _pointer("createSurface", "dataModel")
     _check_data_model(surface.data_model, data_pointer, 0, untrusted=untrusted)
-    data_bytes = len(_compact_json(surface.data_model))
+    try:
+        data_bytes = len(_compact_json(surface.data_model))
+    except UnicodeEncodeError:
+        raise _refuse("Data model strings must be valid Unicode", data_pointer) from None
     if data_bytes > MAX_DATA_MODEL_BYTES:
         raise _refuse(f"Data model exceeds {MAX_DATA_MODEL_BYTES} bytes", data_pointer)
     indexes = _check_integrity(surface.components)
@@ -1050,7 +1100,10 @@ def _refuse_constant(name: str) -> None:
 
 
 def _parse(document: str | bytes) -> dict[str, Any]:
-    raw = document.encode() if isinstance(document, str) else document
+    try:
+        raw = document.encode() if isinstance(document, str) else document
+    except UnicodeEncodeError:
+        raise _refuse("View is not valid Unicode", None) from None
     if len(raw) > MAX_VIEW_BYTES:
         raise _refuse(f"View exceeds {MAX_VIEW_BYTES} bytes", None)
     try:
@@ -1063,6 +1116,10 @@ def _parse(document: str | bytes) -> dict[str, Any]:
         parsed = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_refuse_constant)
     except ValueError as error:
         raise _refuse(f"View is not strict JSON: {error}", None) from None
+    try:
+        _compact_json(parsed)
+    except UnicodeEncodeError:
+        raise _refuse("View strings must be valid Unicode", None) from None
     if not isinstance(parsed, dict):
         raise _refuse("A view is one createSurface message object", None)
     other = sorted(set(parsed) - {"version", "createSurface"})
@@ -1132,8 +1189,10 @@ def validate_view(document: str | bytes, origin: ViewOrigin) -> ViewRecord:
             f"View is outside the profile: {first['msg']}",
             _validation_pointer(parsed, tuple(first["loc"])),
         ) from None
-    _check_profile(message, origin)
-    return ViewRecord(origin=origin, message=message)
+    root = _check_profile(message, origin)
+    record = ViewRecord.model_construct(origin=origin, message=message)
+    record._root = root
+    return record
 
 
 # Generated documents ------------------------------------------------------------------------

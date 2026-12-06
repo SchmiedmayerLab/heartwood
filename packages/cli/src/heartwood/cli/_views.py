@@ -14,6 +14,7 @@ every line, so their content cannot pass for Heartwood's own output.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Callable, Collection, Iterator, Mapping
 from itertools import count
 
@@ -53,20 +54,39 @@ _FRAME = "│ "
 
 
 def view_lines(
-    record: ViewRecord, *, visible_references: Collection[tuple[str, str]] = ()
+    record: ViewRecord,
+    *,
+    visible_references: Collection[tuple[str, str]] = (),
+    width: int = 80,
 ) -> tuple[str, ...]:
     """Render a recorded view as terminal lines.
 
     ``visible_references`` lists the ``(kind, id)`` targets the viewer may open; every
     other reference renders as unavailable without its title. Controls are numbered in
-    document order.
+    document order. Lines of agent and service views are wrapped to ``width`` columns
+    inside the frame, so the terminal never wraps them out of it.
     """
     controls = count(1)
     body = list(_lines(record.root, lambda key: key in visible_references, controls))
     label = origin_label(record.origin)
     if label is None:
         return tuple(body)
-    return (f"┌ {display_safe_text(label)}", *(_FRAME + line for line in body), "└")
+    framed = (_FRAME + part for line in body for part in _wrap(line, width - len(_FRAME)))
+    return (f"┌ {display_safe_text(label)}", *framed, "└")
+
+
+def _wrap(line: str, width: int) -> Iterator[str]:
+    """Split a line into parts of at most ``width`` terminal columns."""
+    part: list[str] = []
+    used = 0
+    for character in line:
+        columns = 2 if unicodedata.east_asian_width(character) in {"W", "F"} else 1
+        if part and used + columns > width:
+            yield "".join(part)
+            part, used = [], 0
+        part.append(character)
+        used += columns
+    yield "".join(part)
 
 
 def _text(value: object) -> str:

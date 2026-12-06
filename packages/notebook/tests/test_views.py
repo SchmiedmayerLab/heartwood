@@ -104,12 +104,12 @@ def test_references_show_a_title_only_when_visible() -> None:
 
 def test_agent_and_service_views_are_framed_and_named() -> None:
     agent = build_view_spec(_record("agent-analysis-summary"))
-    assert agent.framed
+    assert agent.frame == "origin"
     assert "Agent view: composed by the agent" in agent.children[0].html
     service = build_view_spec(_record("service-allocation-status"))
     assert "Service view from control-service" in service.children[0].html
     system = build_view_spec(_record("system-audit"))
-    assert not system.framed
+    assert system.frame == ""
     assert "view:" not in _markup(system).lower()
 
 
@@ -121,3 +121,19 @@ def test_strings_are_escaped_and_control_characters_visible() -> None:
     markup = _markup(build_view_spec(ViewRecord.model_validate(document)))
     assert "&lt;script&gt;x&lt;/script&gt; \\x1b[31m &amp; [l](t)" in markup
     assert "<script>" not in markup
+
+
+def test_input_labels_never_reach_typeset_widget_descriptions() -> None:
+    widgets = pytest.importorskip("ipywidgets")
+    pending = [render_view(_record("agent-request-form")), render_view(_record("system-members"))]
+    labels = []
+    while pending:
+        widget = pending.pop()
+        pending.extend(getattr(widget, "children", ()))
+        if isinstance(widget, widgets.Button):
+            continue
+        assert getattr(widget, "description", "") == ""
+        if isinstance(widget, widgets.HTML):
+            labels.append(widget.value)
+    assert "Additional hours" in labels
+    assert "Notify me when decided" in labels

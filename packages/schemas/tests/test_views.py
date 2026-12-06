@@ -434,3 +434,37 @@ def test_validation_without_the_extra_fails_closed(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(builtins, "__import__", without_a2ui)
     with pytest.raises(RuntimeError, match="a2ui extra"):
         validate_view(json.dumps(_text_view("Summary")), _SYSTEM)
+
+
+def test_invalid_unicode_and_refusal_text_fail_as_refusals() -> None:
+    assert "valid Unicode" in str(_refused('{"version": "1.0"}\ud800'))
+    surrogate = json.dumps(_text_view("x", note="\ud800"))
+    assert "valid Unicode" in str(_refused(surrogate, _SYSTEM))
+    escape = _refused(json.dumps({"version": "1.0", "\x1b[2J": {}}), _SYSTEM)
+    assert escape.path == "/\\u001b[2J"
+    assert "\x1b" not in str(escape)
+
+
+@pytest.mark.parametrize(
+    "text", ["\uff50assword", "pass\u200bword", "\uff41\uff50\uff49 \uff4b\uff45\uff59"]
+)
+def test_compatibility_forms_cannot_hide_a_credential_phrase(text: str) -> None:
+    assert "credentials" in str(_refused(_text_view(text)))
+
+
+def test_table_rows_count_toward_the_expansion_limit() -> None:
+    table = {
+        "id": "cell",
+        "component": "Table",
+        "columns": [{"key": "n", "label": "N", "type": "number"}],
+        "rows": {"@path": "/rows"},
+    }
+    message = _with_component(
+        {"id": "list", "component": "List", "children": {"componentId": "cell", "path": "/items"}},
+        items=[{} for _ in range(6)],
+        rows=[{"n": index} for index in range(views.MAX_ROWS)],
+    )
+    message["createSurface"]["components"].append(table)
+    assert "table rows" in str(_refused(message, _SYSTEM))
+    message["createSurface"]["dataModel"]["items"] = [{} for _ in range(4)]
+    validate_view(json.dumps(message), _SYSTEM)

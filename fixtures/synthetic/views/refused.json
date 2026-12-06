@@ -1177,6 +1177,308 @@
     }
   },
   {
+    "name": "two-inputs-on-one-path",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "note",
+              "short",
+              "go"
+            ]
+          },
+          {
+            "id": "note",
+            "component": "TextField",
+            "label": "Note",
+            "variant": "longText",
+            "value": {
+              "@path": "/x"
+            }
+          },
+          {
+            "id": "short",
+            "component": "TextField",
+            "label": "Short",
+            "value": {
+              "@path": "/x"
+            }
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Request",
+            "request": {
+              "kind": "platform-request",
+              "operation": "allocation.increase",
+              "arguments": {
+                "note": {
+                  "@path": "/x"
+                }
+              }
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "non-canonical-array-index",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "items",
+              "go"
+            ]
+          },
+          {
+            "id": "items",
+            "component": "List",
+            "children": {
+              "componentId": "item",
+              "path": "/items"
+            }
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Request",
+            "request": {
+              "kind": "platform-request",
+              "operation": "allocation.increase",
+              "arguments": {
+                "note": {
+                  "@path": "/items/00/x"
+                }
+              }
+            }
+          },
+          {
+            "id": "item",
+            "component": "TextField",
+            "label": "Note",
+            "variant": "longText",
+            "value": {
+              "@path": "x"
+            }
+          }
+        ],
+        "dataModel": {
+          "items": [
+            {
+              "x": ""
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "prefilled-value-longer-than-a-request-field",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "short",
+              "go"
+            ]
+          },
+          {
+            "id": "short",
+            "component": "TextField",
+            "label": "Short",
+            "value": {
+              "@path": "/x"
+            }
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Request",
+            "request": {
+              "kind": "platform-request",
+              "operation": "allocation.increase",
+              "arguments": {
+                "note": {
+                  "@path": "/x"
+                }
+              }
+            }
+          }
+        ],
+        "dataModel": {
+          "x": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      }
+    }
+  },
+  {
+    "name": "protocol-relative-link",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Open //example.org/results"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "nested-markdown-link",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "[a [b] c](target)"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "number-beyond-the-limit",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "metric"
+            ]
+          },
+          {
+            "id": "metric",
+            "component": "Metric",
+            "label": "Large",
+            "value": {
+              "@path": "/n"
+            }
+          }
+        ],
+        "dataModel": {
+          "n": 1e+16
+        }
+      }
+    }
+  },
+  {
+    "name": "component-cycle",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "RECURSION_LIMIT_EXCEEDED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "outer",
+              "inner"
+            ]
+          },
+          {
+            "id": "outer",
+            "component": "Card",
+            "child": "inner"
+          },
+          {
+            "id": "inner",
+            "component": "Card",
+            "child": "outer"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
     "name": "basic-catalog-image",
     "origin": {
       "kind": "system"

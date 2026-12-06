@@ -8,10 +8,11 @@
 
 A view becomes a tree of ``ViewWidgetSpec`` entries, which ``render_view`` turns into
 ``ipywidgets`` when they are installed. HTML entries are built only from escaped text:
-every string passes ``display_safe_text`` and ``html.escape``. Widget descriptions and
-options are plain text. Inputs keep their values in the widget; controls render as
-disabled buttons until the notebook bridge sends the control command. Agent and service
-views sit in a dashed frame under a header naming their origin.
+every string passes ``display_safe_text`` and ``html.escape``. Input labels are escaped
+HTML beside the input, because ipywidgets typesets input descriptions as math; options,
+tab titles and button text are plain text. Inputs keep their values in the widget;
+controls render as disabled buttons until the notebook bridge sends the control command.
+Agent and service views sit in a dashed frame under a header naming their origin.
 """
 
 from __future__ import annotations
@@ -74,7 +75,7 @@ class ViewWidgetSpec:
 
     ``html`` holds escaped markup for ``html`` entries; ``description`` is a plain-text
     label; ``value`` the current input or progress value; ``options`` and ``titles`` the
-    plain-text choices and tab titles; ``framed`` marks an agent or service view frame.
+    plain-text choices and tab titles; ``frame`` marks a card or an agent or service view.
     """
 
     kind: WidgetKind
@@ -87,7 +88,7 @@ class ViewWidgetSpec:
     minimum: float = 0
     maximum: float = 1
     tooltip: str = ""
-    framed: bool = False
+    frame: Literal["", "card", "origin"] = ""
     children: tuple[ViewWidgetSpec, ...] = ()
 
 
@@ -100,7 +101,7 @@ def build_view_spec(
     if label is None:
         return body
     header = ViewWidgetSpec("html", html=f"<p><strong>{_escape(label)}</strong></p>")
-    return ViewWidgetSpec("box", framed=True, children=(header, body))
+    return ViewWidgetSpec("box", frame="origin", children=(header, body))
 
 
 def render_view(
@@ -137,7 +138,7 @@ def _spec(node: ViewNode, visible: Collection[tuple[str, str]]) -> ViewWidgetSpe
             if component.title is None
             else (_html(f"<h4>{_escape(literal(component.title))}</h4>"),)
         )
-        return ViewWidgetSpec("box", framed=True, children=(*title, *children))
+        return ViewWidgetSpec("box", frame="card", children=(*title, *children))
     if isinstance(component, TabsComponent):
         titles = tuple(_plain(tab.title) for tab in component.tabs)
         return ViewWidgetSpec("tabs", titles=titles, children=children)
@@ -263,37 +264,34 @@ def _widget(spec: ViewWidgetSpec, module: ModuleType) -> object:
         return _factory(module, name)(**kwargs)
 
     if spec.kind in {"box", "row"}:
-        layout = make("Layout", border="2px dashed" if spec.framed else "", padding="4px")
+        border = {"origin": "2px dashed", "card": "1px solid"}.get(spec.frame, "")
+        layout = make("Layout", border=border, padding="4px")
         return make("VBox" if spec.kind == "box" else "HBox", children=children, layout=layout)
     if spec.kind == "tabs":
         return make("Tab", children=children, titles=spec.titles)
     if spec.kind == "html":
         return make("HTML", value=spec.html)
+    if spec.kind == "button":
+        # Button text is plain text; widget descriptions of inputs are typeset as math.
+        return make("Button", description=spec.description, tooltip=spec.tooltip, disabled=True)
     if spec.kind in {"text", "textarea"}:
-        return make(
+        widget = make(
             "Textarea" if spec.kind == "textarea" else "Text",
             value=spec.value,
             placeholder=spec.placeholder,
-            description=spec.description,
         )
-    if spec.kind == "checkbox":
-        return make("Checkbox", value=spec.value, description=spec.description)
-    if spec.kind == "choice":
+    elif spec.kind == "checkbox":
+        widget = make("Checkbox", value=spec.value, indent=False)
+    elif spec.kind == "choice":
         choice = spec.value[0] if isinstance(spec.value, list) and spec.value else None
-        return make(
-            "RadioButtons", options=spec.options, value=choice, description=spec.description
-        )
-    if spec.kind == "choices":
+        widget = make("RadioButtons", options=spec.options, value=choice)
+    elif spec.kind == "choices":
         choices = tuple(spec.value) if isinstance(spec.value, list) else ()
-        return make(
-            "SelectMultiple", options=spec.options, value=choices, description=spec.description
-        )
-    if spec.kind == "progress":
-        return make(
-            "FloatProgress",
-            value=spec.value,
-            min=spec.minimum,
-            max=spec.maximum,
-            description=spec.description,
-        )
-    return make("Button", description=spec.description, tooltip=spec.tooltip, disabled=True)
+        widget = make("SelectMultiple", options=spec.options, value=choices)
+    else:
+        widget = make("FloatProgress", value=spec.value, min=spec.minimum, max=spec.maximum)
+    if not spec.description:
+        return widget
+    # Labels go into escaped HTML because ipywidgets typesets input descriptions as math.
+    label = make("HTML", value=_escape(spec.description))
+    return make("HBox", children=[label, widget])
