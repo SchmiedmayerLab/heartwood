@@ -27,6 +27,7 @@ from heartwood.cli._launch import _run_interaction, _wait_for_runtime
 from heartwood.core_adapter import SessionRecoveryError
 from heartwood.gateway import ModelSettings, ProjectContext, SessionGateway
 from heartwood.gateway._managed_inference import (
+    _TRANSPORT_ORIGIN,
     MANAGED_MODEL_BASE_URL,
     MANAGED_RUNTIME_SOCKET_ENV,
     ManagedInferenceError,
@@ -169,6 +170,11 @@ def test_catalog_readiness_and_real_sdk_use_socket_while_tcp_is_squatted(
     monkeypatch.setattr(litellm, "client_session", None)
     monkeypatch.setattr(litellm, "aclient_session", None)
     monkeypatch.setattr("heartwood.gateway._managed_inference._binding", None)
+    built_in = next(c for c in BUILT_IN_MODEL_CONNECTIONS if c.connection_id == "heartwood")
+    # The test reserves another port below; the shipped route constants must agree.
+    assert built_in.base_url == MANAGED_MODEL_BASE_URL == _TRANSPORT_ORIGIN + "/v1"
+    assert built_in.catalog_endpoint == MANAGED_MODEL_BASE_URL + "/models"
+    assert built_in.policy_endpoint == MANAGED_MODEL_BASE_URL + "/chat/completions"
     with socket.socket() as squatter:
         # Squat a free port and reserve it as the managed route, so concurrent runs and
         # other local services cannot collide with a fixed port.
@@ -185,7 +191,7 @@ def test_catalog_readiness_and_real_sdk_use_socket_while_tcp_is_squatted(
         assert not managed_local_runtime_active(selection, {})
         assert managed_local_runtime_active(selection, env)
         connection = replace(
-            next(c for c in BUILT_IN_MODEL_CONNECTIONS if c.connection_id == "heartwood"),
+            built_in,
             base_url=base_url,
             catalog_endpoint=base_url + "/models",
             policy_endpoint=base_url + "/chat/completions",

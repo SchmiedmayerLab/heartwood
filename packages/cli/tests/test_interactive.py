@@ -316,6 +316,36 @@ def test_terminal_ignores_a_projection_read_finishing_during_shutdown(tmp_path: 
     assert submitted.is_set()
 
 
+def test_terminal_activity_status_is_not_refreshed_during_shutdown(tmp_path: Path) -> None:
+    from textual import events
+    from textual.message import Message
+
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={})
+    app = HeartwoodTerminalApp(InteractiveSession(gateway, session_id="shutdown"))
+    refreshed: list[bool] = []
+
+    def tick_after_status_is_removed(message: Message) -> None:
+        # Runs on the app thread, as the activity timer does, once shutdown removed #status.
+        if refreshed or not isinstance(message, events.Unmount):
+            return
+        if not app.default_screen.query("#status"):
+            app._refresh_working_status()
+            refreshed.append(True)
+
+    async def exercise() -> None:
+        async with app.run_test(size=(80, 30), message_hook=tick_after_status_is_removed) as pilot:
+            await _wait_for_tui(
+                pilot, lambda: app._projection is not None, description="first projection"
+            )
+            app._set_busy(True, activity=interaction_activity("inspect the project"))
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        gateway.stop()
+    assert refreshed
+
+
 def test_plain_workflow_setup_and_keyboard_stage_controls(tmp_path: Path) -> None:
     (tmp_path / "data sample.csv").write_text("x\n1\n")
     (tmp_path / "dictionary.json").write_text("{}")

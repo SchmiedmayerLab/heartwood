@@ -622,6 +622,9 @@ class HeartwoodTerminalApp(App[None]):
                 composer.focus()
 
     def _refresh_working_status(self) -> None:
+        # Timers can still fire while shutdown removes the widgets.
+        if not self.is_running:
+            return
         runtime_running = (
             self._projection is not None and self._projection.lifecycle.status == "running"
         )
