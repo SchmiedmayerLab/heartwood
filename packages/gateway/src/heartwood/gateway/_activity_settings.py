@@ -57,6 +57,8 @@ class ActivityListenerDeployment(BaseModel):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_mode = ssl.CERT_REQUIRED
+        # Without session tickets, every connection verifies the client certificate again.
+        context.num_tickets = 0
         context.load_cert_chain(self.certificate_file, self.key_file)
         context.load_verify_locations(cafile=self.client_ca_file)
         return context

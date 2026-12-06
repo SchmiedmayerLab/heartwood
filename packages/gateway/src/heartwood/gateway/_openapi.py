@@ -792,6 +792,10 @@ def activity_listener_openapi(*, api_version: str | None = None) -> dict[str, An
     )
     error = {"content": {"application/json": {"schema": refs[GatewayError, "serialization"]}}}
     unavailable = {"description": "The gateway is shutting down or stopped.", **error}
+    unknown = {
+        "description": "A session journal cannot be read; activity is unknown and nothing closes.",
+        **error,
+    }
     return {
         "openapi": "3.1.0",
         "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
@@ -822,6 +826,7 @@ def activity_listener_openapi(*, api_version: str | None = None) -> dict[str, An
                                 }
                             },
                         },
+                        "500": unknown,
                         "503": unavailable,
                     },
                 }
@@ -852,6 +857,7 @@ def activity_listener_openapi(*, api_version: str | None = None) -> dict[str, An
                         },
                         "413": {"description": "The request body exceeds 4 KiB.", **error},
                         "422": {"description": "The request fails validation.", **error},
+                        "500": unknown,
                         "503": unavailable,
                     },
                 }

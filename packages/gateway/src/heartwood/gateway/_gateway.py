@@ -945,14 +945,18 @@ class SessionGateway:
             # served session's report is complete and other sessions keep their turn.
             with self._state_lock:
                 service = self._services.get(session_id)
+                # A worker that still closes or is being revoked can still run its turn.
+                served = (
+                    service is not None
+                    or session_id in self._releasing
+                    or session_id in self._reconciling
+                )
                 events = (
                     FileSessionStore(self.sessions_root, session_id).replay_events()
                     if service is None
                     else service.replay_complete_reports()
                 )
-            signals.append(
-                session_signals(events, session_id=session_id, served=service is not None)
-            )
+            signals.append(session_signals(events, session_id=session_id, served=served))
         operations = self._operations
         return ActivityState(
             observed_at=operations.clock(),

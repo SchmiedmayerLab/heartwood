@@ -46,12 +46,14 @@ class GatewayOperations:
         *,
         on_enter: Callable[[], None] | None = None,
         clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._condition = Condition()
         self._active: dict[int, int] = {}
         self._closing = False
         self._on_enter = on_enter
         self.clock = clock
+        self.monotonic = monotonic
         self._commands = 0
         self._deciding = False
         self._drained_until: float | None = None
@@ -113,33 +115,34 @@ class GatewayOperations:
     ) -> tuple[str, tuple[str, ...], float | None]:
         """Close command admission when no command runs and ``busy`` reports nothing.
 
-        No command is admitted between the check and the close. Returns the outcome,
-        the reasons for ``busy``, and the time admission reopens after ``drained``.
+        No command is admitted between the check and the close, and drains run one at a
+        time. A check that fails leaves admission open. Returns the outcome, the reasons
+        for ``busy``, and the wall-clock time admission reopens after ``drained``.
         """
         with self._condition:
+            self._condition.wait_for(lambda: not self._deciding)
             if self._closing:
                 raise GatewayClosedError("gateway is shutting down or stopped")
             if self._commands:
                 self._drained_until = None
                 return "busy", ("command",), None
             self._deciding = True
-        reasons: tuple[str, ...] = ()
+        drained = False
         try:
             reasons = busy()
+            drained = not reasons
         finally:
             with self._condition:
                 self._deciding = False
-                self._drained_until = (
-                    None if reasons or self._closing else self.clock() + reopen_after
-                )
+                drained = drained and not self._closing
+                self._drained_until = self.monotonic() + reopen_after if drained else None
                 self._condition.notify_all()
-                drained_until = self._drained_until
-        if drained_until is None:
+        if not drained:
             return "busy", reasons, None
-        return "drained", (), drained_until
+        return "drained", (), self.clock() + reopen_after
 
     def _drained_locked(self) -> bool:
-        if self._drained_until is not None and self.clock() >= self._drained_until:
+        if self._drained_until is not None and self.monotonic() >= self._drained_until:
             self._drained_until = None
         return self._drained_until is not None
 

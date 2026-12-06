@@ -502,7 +502,8 @@ The report contains counts, ages and times only, and no session identifier, conv
 ```
 
 The gateway answers `heartwood.gateway-drain.v1`.
-`drained` means session command admission is closed and nothing runs; `reopens_at` is when admission reopens unless the gateway stops first, after the manifest's `reopen_after_seconds`.
+`drained` means session command admission is closed and none of the signals above is active; `reopens_at` is when admission reopens unless the gateway stops first, after the manifest's `reopen_after_seconds`.
+Other gateway calls, such as settings changes, model downloads and audit checkpoints, are not signals.
 `busy` lists its reasons: `command`, `agent-turn`, `review`, `outside-operation`, `client-connection`, or `recent-activity` when nothing runs but the gateway's idle time is below the idle limit.
 Open reviews older than the review limit do not count, so a gateway whose only activity is such reviews drains; the reviews stay in the session journal for the next launch.
 Without a review limit, every open review keeps the gateway busy.
@@ -512,6 +513,8 @@ The check and the close are one step under the gateway's command admission:
 - A command in progress makes the answer `busy` with `command`.
 - A command that arrives while the check runs waits for the answer; after `busy` it runs, after `drained` it is refused with `HW-INGRESS-006`.
 - A command that finished before the check counts as activity, so a drain with an idle limit answers `busy` with `recent-activity`.
+- Drains run one at a time; a second drain waits for the first answer and then checks again.
+- A check that fails, for example on a session journal that cannot be read, leaves admission open, and both calls answer `500`, so the platform treats the activity as unknown.
 
 While drained, session commands receive `503` with `HW-INGRESS-006` and the activity report shows `admission` `drained`; reads, event streams and settings stay available.
 A later `busy` answer, or the reopening time, reopens admission.

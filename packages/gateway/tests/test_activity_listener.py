@@ -83,6 +83,9 @@ def test_every_other_caller_is_refused(
         for method, path in (("GET", "/platform/activity"), ("POST", "/platform/drain")):
             with pytest.raises(httpx.TransportError):
                 connection.request(method, f"{listener}{path}", json=_DRAIN)
+    with _client(credentials, "control") as control:
+        # The refused drain closed nothing.
+        assert control.get(f"{listener}/platform/activity").json()["admission"] == "open"
 
 
 def test_the_listener_is_off_without_the_manifest_table(tmp_path: Path) -> None:

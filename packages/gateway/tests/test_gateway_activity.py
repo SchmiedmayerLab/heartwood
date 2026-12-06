@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from threading import Event
+from threading import Condition, Event
 
 import pytest
 
@@ -32,7 +32,7 @@ from heartwood.core_adapter.external_actions import (
 )
 from heartwood.gateway import ProjectContext, RestGateway, RestRequest, SessionGateway
 from heartwood.gateway._gateway_activity import ActivityState
-from heartwood.gateway._lifecycle import GatewayDrainedError
+from heartwood.gateway._lifecycle import GatewayDrainedError, GatewayOperations
 from heartwood.schemas.gateway_activity import GatewayActivity, GatewayDrainRequest
 from heartwood.session import CommandKind, SessionCommand
 from packages.gateway.tests.outside_retry_fixtures import OutsideService, outside_review
@@ -78,6 +78,7 @@ def _drain(idle: int = 0, review: int | None = None) -> GatewayDrainRequest:
 def _with_clock(gateway: SessionGateway) -> _Clock:
     clock = _Clock()
     gateway._operations.clock = clock
+    gateway._operations.monotonic = clock
     gateway._operations.started_at = clock.now
     return clock
 
@@ -238,12 +239,27 @@ def test_a_command_admitted_before_a_review_limit_drain_keeps_the_gateway_busy(
         gateway.stop()
 
 
+class _ParkingCondition(Condition):
+    """Signal when a caller waits, so a test knows a command is held by a drain."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parked = Event()
+
+    def wait_for[T](self, predicate: Callable[[], T], timeout: float | None = None) -> T:
+        if not predicate():
+            self.parked.set()
+        return super().wait_for(predicate, timeout)
+
+
 @pytest.mark.parametrize("outcome", ["drained", "busy"])
 def test_a_command_during_the_drain_check_waits_for_its_outcome(
     gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     checking, release = Event(), Event()
     check = gateway._activity_state
+    condition = _ParkingCondition()
+    gateway._operations._condition = condition
 
     def blocked_check() -> ActivityState:
         checking.set()
@@ -252,15 +268,16 @@ def test_a_command_during_the_drain_check_waits_for_its_outcome(
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         monkeypatch.setattr(gateway, "_activity_state", blocked_check)
-        drain = executor.submit(
-            gateway.drain, _drain(review=None if outcome == "busy" else 0), reopen_after=60
-        )
+        drain = executor.submit(gateway.drain, _drain(), reopen_after=60)
         assert checking.wait(timeout=5)
         monkeypatch.setattr(gateway, "_activity_state", check)
         if outcome == "busy":
             # An open stream makes the check answer busy.
             stream = gateway.websocket(session_id="session-1")
         command = executor.submit(gateway.handle, _command(CommandKind.CHAT, prompt="Plan"))
+        # The command arrived before the answer and waits for it.
+        assert condition.parked.wait(timeout=5)
+        assert not command.done()
         release.set()
         result = drain.result(timeout=5)
         if outcome == "drained":
@@ -272,6 +289,49 @@ def test_a_command_during_the_drain_check_waits_for_its_outcome(
             assert result.reasons == ("client-connection",)
             assert command.result(timeout=5).events
             stream.close()
+
+
+def test_drains_run_one_at_a_time() -> None:
+    operations = GatewayOperations()
+    condition = _ParkingCondition()
+    operations._condition = condition
+    first_checking, release = Event(), Event()
+    active: list[int] = []
+    overlaps: list[int] = []
+
+    def check(blocking: bool) -> tuple[str, ...]:
+        active.append(1)
+        overlaps.append(len(active))
+        if blocking:
+            first_checking.set()
+            assert release.wait(timeout=5)
+        active.pop()
+        return ("client-connection",) if blocking else ()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(operations.drain, lambda: check(True), reopen_after=60)
+        assert first_checking.wait(timeout=5)
+        second = executor.submit(operations.drain, lambda: check(False), reopen_after=60)
+        assert condition.parked.wait(timeout=5)
+        assert overlaps == [1]
+        release.set()
+        assert first.result(timeout=5)[0] == "busy"
+        assert second.result(timeout=5)[0] == "drained"
+    assert overlaps == [1, 1]
+    assert operations.drained
+
+
+def test_a_failed_drain_check_leaves_admission_open() -> None:
+    operations = GatewayOperations()
+
+    def unreadable() -> tuple[str, ...]:
+        raise OSError("synthetic unreadable journal")
+
+    with pytest.raises(OSError, match="unreadable"):
+        operations.drain(unreadable, reopen_after=60)
+    assert not operations.drained
+    with operations.command():
+        assert operations.commands == 1
 
 
 def test_a_live_client_connection_keeps_the_gateway_busy(gateway: SessionGateway) -> None:

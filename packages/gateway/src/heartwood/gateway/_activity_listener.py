@@ -122,6 +122,12 @@ class ActivityListenerApp:
                 send, status_code=503, body={"error": "gateway is shutting down or stopped"}
             )
             return
+        except Exception:
+            # An unreadable session journal leaves the activity unknown; nothing is closed.
+            await _send_json_response(
+                send, status_code=500, body={"error": "gateway activity is unavailable"}
+            )
+            return
         await _send_json_response(send, status_code=200, body=body)
 
 
