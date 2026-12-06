@@ -7,8 +7,9 @@
 """Authentication of the callers of a platform service.
 
 Researchers present a Keycloak access token that a project client obtained by token
-exchange for this service. Platform components present a projected service account
-token whose audience is this service.
+exchange for this service, and the control service also accepts one that the console
+client obtained. Platform components present a projected service account token whose
+audience is this service.
 """
 
 from __future__ import annotations
@@ -42,11 +43,19 @@ class Researcher:
     project: str
 
 
+@dataclass(frozen=True)
+class ConsoleUser:
+    """A person signed in to the platform console, who names the project in each request."""
+
+    subject: str
+
+
 class ResearcherTokens:
     """Verifies exchanged Keycloak access tokens.
 
     The project comes from the authorized party: every exchanged token names the
-    project client that requested it, and no other client can obtain such a token.
+    project client that requested it, and no other client can obtain such a token. A
+    token of the console client names no project.
     """
 
     def __init__(
@@ -55,12 +64,19 @@ class ResearcherTokens:
         audience: str,
         fetch_keys: Callable[[], dict[str, Any]],
         clock: Callable[[], float] = time.monotonic,
+        *,
+        console_client: str | None = None,
     ) -> None:
-        """Verify tokens of one issuer for one audience with the issuer's key set."""
+        """Verify tokens of one issuer for one audience with the issuer's key set.
+
+        ``console_client`` is the client identifier of the platform console, whose tokens
+        ``verify_caller`` accepts; without it, only project tokens are accepted.
+        """
         self._issuer = issuer
         self._audience = audience
         self._fetch_keys = fetch_keys
         self._clock = clock
+        self._console_client = console_client
         self._keys: dict[str, jwt.PyJWK] = {}
         self._fetched_at: float | None = None
         self._lock = threading.Lock()
@@ -80,7 +96,17 @@ class ResearcherTokens:
                 raise AuthenticationError("unknown signing key") from None
 
     def verify(self, token: str) -> Researcher:
-        """Return the researcher and project that a token is bound to."""
+        """Return the researcher and project that a project token is bound to."""
+        caller = self._caller(token)
+        if not isinstance(caller, Researcher):
+            raise AuthenticationError("token is not bound to a project")
+        return caller
+
+    def verify_caller(self, token: str) -> Researcher | ConsoleUser:
+        """Return the researcher of a project token or the person of a console token."""
+        return self._caller(token)
+
+    def _caller(self, token: str) -> Researcher | ConsoleUser:
         try:
             header = jwt.get_unverified_header(token)
             key_id = header.get("kid")
@@ -102,9 +128,13 @@ class ResearcherTokens:
         if claims.get("typ") != "Bearer":
             raise AuthenticationError("token is not an access token")
         client = claims["azp"]
-        match = _PROJECT_CLIENT.fullmatch(client) if isinstance(client, str) else None
         subject = claims["sub"]
-        if match is None or not isinstance(subject, str) or not subject:
+        if not isinstance(subject, str) or not subject or not isinstance(client, str):
+            raise AuthenticationError("token is not bound to a project")
+        if self._console_client is not None and client == self._console_client:
+            return ConsoleUser(subject=subject)
+        match = _PROJECT_CLIENT.fullmatch(client)
+        if match is None:
             raise AuthenticationError("token is not bound to a project")
         return Researcher(subject=subject, project=match.group(1))
 

@@ -1,0 +1,367 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Platform operations: typed changes to the registry and to sessions, and who may make them.
+
+``authorize`` decides every operation from the registry and the kind of the caller's
+token alone, whatever the console or Heartwood reviewed before. A console token names the
+person, who names the project in the operation; a project token names the researcher and
+the project of its client and makes no direct change. Each decision, applied or refused,
+is one entry of the operation journal. Operations that change only the registry or the
+ledger commit with their entry in one transaction; session operations act on the cluster
+and the identity provider first, and their entry records the outcome.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Annotated, Literal
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from heartwood_platform.common.tokens import ConsoleUser, Researcher
+from heartwood_platform.control.budgets import Allocation, Category, Ledger
+from heartwood_platform.control.journal import Channel, Journal, Outcome
+from heartwood_platform.control.launch import LaunchService, NoSessionError
+from heartwood_platform.control.litellm import InferenceGatewayError
+from heartwood_platform.control.openshell import ProviderError
+from heartwood_platform.control.registry import (
+    ExistingProjectError,
+    NotAMemberError,
+    Project,
+    Registry,
+    RegistryState,
+    Role,
+)
+from heartwood_platform.control.researchers import RESEARCHER_ID_PATTERN
+from heartwood_platform.control.sessions import SessionError
+
+# Researcher identifiers and projects become part of redirect URIs and object names.
+ResearcherId = Annotated[str, StringConstraints(pattern=RESEARCHER_ID_PATTERN)]
+ProjectId = Annotated[str, StringConstraints(pattern=r"^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$")]
+# The form of the references in a launch context.
+Reference = Annotated[str, StringConstraints(pattern=r"^\S{1,512}$")]
+# An amount in the denomination of the price sheet, with at most 18 integer and 12
+# fractional digits.
+Amount = Annotated[str, StringConstraints(pattern=r"^(0|[1-9][0-9]{0,17})(\.[0-9]{1,12})?$")]
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class _Operation(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    project: ProjectId
+
+
+class CreateProject(_Operation):
+    """Add a project without members; an administrator operation."""
+
+    kind: Literal["project.create"]
+    billing_attribution_ref: Reference
+    policy_ref: Reference
+
+
+class RemoveMember(_Operation):
+    """Remove a member from a project and revoke the member's session in it."""
+
+    kind: Literal["member.remove"]
+    researcher: ResearcherId
+
+
+class SetRole(_Operation):
+    """Give a member of a project the researcher or the owner role."""
+
+    kind: Literal["role.set"]
+    researcher: ResearcherId
+    role: Role
+
+
+class SetAllocation(_Operation):
+    """Set the amount allocated to a project's budget; an administrator operation."""
+
+    kind: Literal["allocation.set"]
+    category: Category
+    amount: Amount
+
+
+class _SessionOperation(_Operation):
+    # The researcher whose session it is; without it, the caller's own session.
+    researcher: ResearcherId | None = None
+
+
+class LaunchSession(_SessionOperation):
+    """Prepare a session for its gateway, creating it at the first launch."""
+
+    kind: Literal["session.launch"]
+
+
+class StopSession(_SessionOperation):
+    """Remove a session's gateway Secret and redirect URI until its next launch."""
+
+    kind: Literal["session.stop"]
+
+
+class DeleteSession(_SessionOperation):
+    """Remove a session with its namespace, keys and reservation."""
+
+    kind: Literal["session.delete"]
+
+
+Operation = Annotated[
+    CreateProject
+    | RemoveMember
+    | SetRole
+    | SetAllocation
+    | LaunchSession
+    | StopSession
+    | DeleteSession,
+    Field(discriminator="kind"),
+]
+Kind = Literal[
+    "project.create",
+    "member.remove",
+    "role.set",
+    "allocation.set",
+    "session.launch",
+    "session.stop",
+    "session.delete",
+]
+KINDS: tuple[Kind, ...] = (
+    "project.create",
+    "member.remove",
+    "role.set",
+    "allocation.set",
+    "session.launch",
+    "session.stop",
+    "session.delete",
+)
+# Kinds that change projects, members, roles or allocations, which follow the chart
+# values in the values mode.
+REGISTRY_KINDS: frozenset[str] = frozenset(
+    {"project.create", "member.remove", "role.set", "allocation.set"}
+)
+_ADMINISTRATOR_KINDS = frozenset({"project.create", "allocation.set"})
+_OWNER_KINDS = frozenset({"member.remove", "role.set"})
+
+
+@dataclass(frozen=True)
+class Decision:
+    """Whether a caller may make an operation directly, and why not."""
+
+    allowed: bool
+    reason: str | None = None
+
+
+_ALLOWED = Decision(allowed=True)
+
+
+def authorize(
+    operation: Operation, caller: Researcher | ConsoleUser, actor: str, state: RegistryState
+) -> Decision:
+    """Decide an operation from the caller's token kind and the registry alone.
+
+    ``actor`` is the caller's researcher identifier, which a session operation compares
+    with the researcher it names.
+    """
+    if isinstance(caller, Researcher):
+        return Decision(False, "a project token makes no direct change")
+    if operation.kind in REGISTRY_KINDS and not state.managed:
+        return Decision(False, "the registry follows the chart values")
+    if state.is_administrator(caller.subject):
+        return _ALLOWED
+    if operation.kind in _ADMINISTRATOR_KINDS:
+        return Decision(False, "the operation needs the administrator role")
+    role = state.role(caller.subject, operation.project)
+    if role is None:
+        return Decision(False, "not a member of the project")
+    if operation.kind in _OWNER_KINDS:
+        return (
+            _ALLOWED if role == "owner" else Decision(False, "the operation needs the owner role")
+        )
+    assert isinstance(operation, _SessionOperation)
+    if operation.researcher not in (None, actor):
+        return Decision(False, "the session belongs to another researcher")
+    return _ALLOWED
+
+
+class OperationRefusedError(Exception):
+    """The operation was refused; ``status`` is the HTTP status that reports it."""
+
+    def __init__(self, status: int, reason: str) -> None:
+        """Refuse with a reason for the caller."""
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+@dataclass
+class Result:
+    """The journal entry of an applied operation and what the operation reports."""
+
+    sequence: int
+    details: dict[str, object] = field(default_factory=dict)
+
+
+class Operations:
+    """Authorizes, journals and applies platform operations."""
+
+    def __init__(
+        self,
+        registry: Registry,
+        journal: Journal,
+        launches: LaunchService,
+        ledger: Ledger,
+        researcher_id: Callable[[str], str],
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        """Apply operations to the registry, the ledger and the sessions of ``launches``."""
+        self._registry = registry
+        self._journal = journal
+        self._launches = launches
+        self._ledger = ledger
+        self._researcher_id = researcher_id
+        self._clock = clock
+
+    def is_administrator(self, subject: str) -> bool:
+        """Return whether the operator granted a subject the administrator role."""
+        with self._registry.change() as state:
+            return state.is_administrator(subject)
+
+    def journal_entries(self) -> list[dict[str, object]]:
+        """Return the verified journal."""
+        return self._journal.entries()
+
+    def run(self, operation: Operation, caller: Researcher | ConsoleUser) -> Result:
+        """Decide and apply an operation, journal it, and return its journal entry."""
+        actor = self._researcher_id(caller.subject)
+        channel: Channel = "session" if isinstance(caller, Researcher) else "console"
+        recorded = operation.model_dump(mode="json")
+        # The researcher an operation names is resolved before the transaction, which
+        # holds the database's write lock.
+        named = getattr(operation, "researcher", None)
+        target = caller.subject if named in (None, actor) else self._subject(named)
+
+        def append(state: RegistryState, outcome: Outcome, reason: str | None = None) -> int:
+            entry = self._journal.append(
+                state.connection,
+                recorded_at=self._clock(),
+                actor=actor,
+                channel=channel,
+                operation=recorded,
+                outcome=outcome,
+                reason=reason,
+            )
+            sequence = entry["sequence"]
+            assert isinstance(sequence, int)
+            return sequence
+
+        refusal: OperationRefusedError | None = None
+        sequence = -1
+        with self._registry.change() as state:
+            decision = authorize(operation, caller, actor, state)
+            if not decision.allowed:
+                assert decision.reason is not None
+                refusal = OperationRefusedError(403, decision.reason)
+            elif target is None:
+                refusal = OperationRefusedError(404, "no such researcher")
+            elif operation.kind in REGISTRY_KINDS:
+                try:
+                    self._change(operation, target, state)
+                except OperationRefusedError as refused:
+                    refusal = refused
+            if refusal is not None:
+                append(state, "refused", refusal.reason)
+            elif operation.kind in REGISTRY_KINDS:
+                sequence = append(state, "applied")
+        if refusal is not None:
+            raise refusal
+        assert target is not None
+        if isinstance(operation, RemoveMember):
+            return Result(sequence, {"revoked": self._revoke(target, operation.project)})
+        if operation.kind in REGISTRY_KINDS:
+            return Result(sequence)
+        assert isinstance(operation, _SessionOperation)
+        return self._session(operation, target, append)
+
+    def _subject(self, researcher: str) -> str | None:
+        try:
+            return self._launches.subject_of(researcher)
+        except NotAMemberError:
+            return None
+
+    def _change(self, operation: Operation, subject: str, state: RegistryState) -> None:
+        try:
+            if isinstance(operation, CreateProject):
+                state.create_project(
+                    Project(
+                        operation.project, operation.billing_attribution_ref, operation.policy_ref
+                    )
+                )
+            elif isinstance(operation, SetAllocation):
+                if not state.has_project(operation.project):
+                    raise OperationRefusedError(404, "unknown project")
+                self._ledger.set_allocation(
+                    state.connection,
+                    Allocation(operation.project, operation.category, Decimal(operation.amount)),
+                )
+            elif isinstance(operation, RemoveMember):
+                state.remove_member(subject, operation.project)
+            elif isinstance(operation, SetRole):
+                state.set_role(subject, operation.project, operation.role)
+        except ExistingProjectError:
+            raise OperationRefusedError(409, "the project exists") from None
+        except NotAMemberError:
+            raise OperationRefusedError(404, "not a member of the project") from None
+
+    def _revoke(self, subject: str, project: str) -> bool:
+        """Revoke a former member's session; the next start retries a failed revocation."""
+        try:
+            self._launches.delete(subject, project, revoke=True)
+        except (httpx.HTTPError, SessionError, InferenceGatewayError, ProviderError) as error:
+            _LOGGER.warning(
+                "the revocation of a removed member's session failed and is retried at the"
+                " next start: %s",
+                type(error).__name__,
+            )
+            return False
+        return True
+
+    def _session(
+        self,
+        operation: _SessionOperation,
+        subject: str,
+        append: Callable[[RegistryState, Outcome, str | None], int],
+    ) -> Result:
+        details: dict[str, object] = {}
+        try:
+            if isinstance(operation, LaunchSession):
+                details["session"] = self._launches.prepare(subject, operation.project).session
+            elif isinstance(operation, StopSession):
+                self._launches.stop(subject, operation.project)
+            else:
+                self._launches.delete(subject, operation.project)
+        except (NoSessionError, NotAMemberError) as error:
+            reason = (
+                "no session" if isinstance(error, NoSessionError) else "not a member of the project"
+            )
+            with self._registry.change() as state:
+                append(state, "refused", reason)
+            raise OperationRefusedError(
+                404 if isinstance(error, NoSessionError) else 403, reason
+            ) from None
+        except BaseException:
+            with self._registry.change() as state:
+                append(state, "failed", None)
+            raise
+        with self._registry.change() as state:
+            sequence = append(state, "applied", None)
+        return Result(sequence, details)

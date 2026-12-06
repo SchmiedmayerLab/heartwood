@@ -65,6 +65,9 @@ class SessionNamespaces(Protocol):
     def write_gateway_secret(self, session: str, files: dict[str, str]) -> None:
         """Replace the configuration Secret of a session's Heartwood gateway."""
 
+    def remove_gateway_secret(self, session: str) -> None:
+        """Delete the configuration Secret of a session's Heartwood gateway."""
+
     def remove(self, session: str) -> None:
         """Delete everything of a session."""
 
@@ -257,15 +260,14 @@ class LaunchService:
     def _dataset_selection(self, project: str) -> str | None:
         return self._project_data.selection(project) if self._project_data else None
 
-    def reconcile_dataset_grants(self) -> None:
-        """Revoke active sessions on membership removal or dataset replacement at startup."""
+    def reconcile_grants(self) -> None:
+        """Revoke the sessions of former members and of replaced datasets at startup.
+
+        This also completes a revocation that failed when a member was removed.
+        """
         failures: list[Exception] = []
         for subject, project, selection, member, retiring in self._registry.session_grants():
-            if (
-                retiring
-                or selection != self._dataset_selection(project)
-                or (selection and not member)
-            ):
+            if retiring or not member or selection != self._dataset_selection(project):
                 try:
                     self.delete(subject, project, revoke=True)
                 except (
@@ -276,7 +278,7 @@ class LaunchService:
                 ) as error:
                     failures.append(error)
         if failures:
-            raise ExceptionGroup("could not retire all expired dataset sessions", failures)
+            raise ExceptionGroup("could not retire all revoked sessions", failures)
 
     def _prepare(
         self, found: Project, subject: str, project: str, *, rotate_model_key: bool = False
@@ -367,6 +369,23 @@ class LaunchService:
             },
         )
         return launch
+
+    def stop(self, subject: str, project: str) -> None:
+        """Stop a session until its next launch, keeping its namespace, keys and reservation.
+
+        The gateway Secret and the redirect URI are removed, so the gateway can neither
+        start again nor sign a researcher in; the next launch writes both again.
+        """
+        with self._serialized(subject, project):
+            session = self._registry.session(subject, project)
+            if session is None:
+                raise NoSessionError
+            self._sessions.remove_gateway_secret(session.id)
+            self._clients.remove_redirect_uri(project, self._redirect_uri(session))
+
+    def is_member(self, subject: str, project: str) -> bool:
+        """Return whether a subject is a member of a project."""
+        return self._registry.is_member(subject, project)
 
     def context(self, subject: str, project: str) -> PlatformLaunchContext:
         """Return the launch context of a member's existing session."""

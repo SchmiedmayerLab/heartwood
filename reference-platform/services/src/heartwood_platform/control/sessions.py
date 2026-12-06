@@ -480,6 +480,12 @@ class Sessions:
         if not created:
             raise SessionError("the gateway Secret was created by another party")
 
+    def remove_gateway_secret(self, session: str) -> None:
+        """Delete the configuration Secret of a session's Heartwood gateway, if it exists."""
+        self._kubernetes.delete(
+            "Secret", gateway_account(session), self._settings.gateway_namespace
+        )
+
     def remove(self, session: str) -> None:
         """Delete everything of a session, whether or not it was fully provisioned."""
         namespace = self._settings.gateway_namespace

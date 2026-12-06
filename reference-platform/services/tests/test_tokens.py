@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives import serialization
 from fakes import AUDIENCE, HUB, ISSUER, SigningKey, TokenReviews
 from heartwood_platform.common.tokens import (
     AuthenticationError,
+    ConsoleUser,
     Researcher,
     ResearcherTokens,
     ServiceTokens,
@@ -42,6 +43,22 @@ def test_exchanged_token_yields_subject_and_project(
 ) -> None:
     assert tokens.verify(key.token()) == Researcher(subject="researcher-1", project="demo")
     assert tokens.verify(key.token(aud=[AUDIENCE])).project == "demo"
+
+
+def test_a_console_token_names_the_person_and_no_project(key: SigningKey) -> None:
+    console = ResearcherTokens(ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console")
+    token = key.token(azp="heartwood-console")
+
+    assert console.verify_caller(token) == ConsoleUser(subject="researcher-1")
+    assert console.verify_caller(key.token()) == Researcher(subject="researcher-1", project="demo")
+    # Services that need a project, and a verifier without a console client, refuse it.
+    with pytest.raises(AuthenticationError):
+        console.verify(token)
+    with pytest.raises(AuthenticationError):
+        ResearcherTokens(ISSUER, AUDIENCE, key.key_set).verify_caller(token)
+    for changes in ({"aud": "heartwood-data"}, {"typ": "ID"}, {"sub": ""}):
+        with pytest.raises(AuthenticationError):
+            console.verify_caller(key.token(azp="heartwood-console", **changes))
 
 
 @pytest.mark.parametrize(

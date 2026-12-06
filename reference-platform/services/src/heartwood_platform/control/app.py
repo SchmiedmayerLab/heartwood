@@ -11,7 +11,8 @@ components call with a service account token and name the researcher by identifi
 and the project in the path. The job service reserves and settles the compute budget
 of each batch task by its project and operation identifier.
 A Heartwood gateway calls with a researcher's exchanged token, which names both, and
-reaches the planning tools over MCP with the same token.
+reaches the planning tools over MCP with the same token. The platform console calls with
+a console token, which names the person, for platform operations and the journal.
 """
 
 from __future__ import annotations
@@ -37,7 +38,12 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from heartwood_platform.common.subjects import Subject
-from heartwood_platform.common.tokens import AuthenticationError, ResearcherTokens, ServiceTokens
+from heartwood_platform.common.tokens import (
+    AuthenticationError,
+    ConsoleUser,
+    ResearcherTokens,
+    ServiceTokens,
+)
 from heartwood_platform.control.budgets import (
     EndedHolderError,
     InsufficientBudgetError,
@@ -46,6 +52,7 @@ from heartwood_platform.control.budgets import (
     budget_id,
 )
 from heartwood_platform.control.inference import InferenceSetupError
+from heartwood_platform.control.journal import JournalIntegrityError
 from heartwood_platform.control.launch import (
     LaunchService,
     NoClientError,
@@ -54,17 +61,18 @@ from heartwood_platform.control.launch import (
 )
 from heartwood_platform.control.litellm import InferenceGatewayError
 from heartwood_platform.control.openshell import ProviderError
+from heartwood_platform.control.operations import (
+    Operation,
+    OperationRefusedError,
+    Operations,
+    ProjectId,
+    ResearcherId,
+)
 from heartwood_platform.control.planning import MCP_PATH, UNAVAILABLE, create_planning_app
 from heartwood_platform.control.prices import PriceSheet, UnpricedError, task_rate
 from heartwood_platform.control.project_data import DatasetDeniedError
 from heartwood_platform.control.registry import NotAMemberError
-from heartwood_platform.control.researchers import RESEARCHER_ID_PATTERN
 from heartwood_platform.control.sessions import SessionError
-
-# Researcher identifiers and projects become part of redirect URIs and object names.
-ResearcherId = Annotated[str, StringConstraints(pattern=RESEARCHER_ID_PATTERN)]
-ProjectId = Annotated[str, StringConstraints(pattern=r"^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$")]
-
 
 _LOGGER = logging.getLogger(__name__)
 _RESEARCHER = TypeAdapter(ResearcherId)
@@ -75,6 +83,7 @@ _REQUEST_BYTES = 4096
 # The operation identifiers of the job service, which name a job's reservation.
 OperationId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")]
 _OPERATION_ID = TypeAdapter(OperationId)
+_PLATFORM_OPERATION: TypeAdapter[Operation] = TypeAdapter(Operation)
 # The longest run of a task that the job service admits, in seconds.
 _MAX_TASK_SECONDS = 7 * 24 * 3600
 
@@ -137,6 +146,7 @@ def create_app(
     operators: ServiceTokens | None = None,
     contexts: ServiceTokens | None = None,
     jobs: ServiceTokens | None = None,
+    operations: Operations | None = None,
 ) -> Starlette:
     """Build the application around the launch service, the prices and the verifiers.
 
@@ -145,6 +155,8 @@ def create_app(
     services that read the launch context of a researcher and project, such as the data
     service and the job service for their operation observations. ``jobs`` accepts the
     job service, which reserves and settles the compute budgets of batch tasks.
+    ``operations`` applies the platform operations of console tokens and serves the
+    journal to administrators; without it, neither is offered.
     """
     if prices.denomination != ledger.denomination:
         raise ValueError("Price sheet and ledger denominations differ")
@@ -155,6 +167,11 @@ def create_app(
                 return endpoint(request)
             except AuthenticationError:
                 return _error(401, "authentication failed")
+            except OperationRefusedError as refused:
+                return _error(refused.status, refused.reason)
+            except JournalIntegrityError as error:
+                _LOGGER.error("%s", error)
+                return _error(500, "the operation journal does not verify")
             except NotAMemberError:
                 return _error(403, "not a member of the project")
             except DatasetDeniedError:
@@ -276,6 +293,30 @@ def create_app(
         # A service needs the identity of the session's launch context, and no billing data.
         return JSONResponse({"project_context_id": context.project_context_id})
 
+    def membership(request: Request, body: bytes) -> Response:
+        if contexts is None:
+            raise AuthenticationError("no service may read memberships")
+        contexts.verify(_bearer(request))
+        project = _PROJECT_ID.validate_python(request.path_params["project"])
+        read = ContextRequest.model_validate_json(body)
+        return JSONResponse({"member": launches.is_member(read.subject, project)})
+
+    def operation(request: Request, body: bytes) -> Response:
+        if operations is None:
+            raise AuthenticationError("no platform operations are offered")
+        caller = researchers.verify_caller(_bearer(request))
+        result = operations.run(_PLATFORM_OPERATION.validate_json(body), caller)
+        return JSONResponse({"sequence": result.sequence, "outcome": "applied", **result.details})
+
+    def journal(request: Request) -> Response:
+        if operations is None:
+            raise AuthenticationError("no platform operations are offered")
+        caller = researchers.verify_caller(_bearer(request))
+        if not isinstance(caller, ConsoleUser) or not operations.is_administrator(caller.subject):
+            return _error(403, "the journal needs the administrator role")
+        entries = operations.journal_entries()
+        return JSONResponse({"entries": entries})
+
     def job_request(
         request: Request, body: bytes, *, settlement: bool = False
     ) -> tuple[str, str, JobUsage]:
@@ -386,6 +427,9 @@ def create_app(
                 bounded(service_context),
                 methods=["POST"],
             ),
+            Route("/v1/projects/{project}/membership", bounded(membership), methods=["POST"]),
+            Route("/v1/operations", bounded(operation), methods=["POST"]),
+            Route("/v1/journal", handled(journal)),
             Route("/v1/projects/{project}/job-quotes", bounded(quote_job), methods=["POST"]),
             Route(
                 "/v1/projects/{project}/job-reservations/{operation}",

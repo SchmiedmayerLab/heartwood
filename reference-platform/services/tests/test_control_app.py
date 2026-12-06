@@ -40,10 +40,12 @@ from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
 from heartwood_platform.control.inference import ManagedInference, RouteModel, SessionRoute
+from heartwood_platform.control.journal import Journal
 from heartwood_platform.control.keycloak import Keycloak
 from heartwood_platform.control.launch import LaunchService, session_holder
 from heartwood_platform.control.litellm import LiteLLM, Spend
 from heartwood_platform.control.openshell import OpenShellProviders, ProviderRoute
+from heartwood_platform.control.operations import Operations
 from heartwood_platform.control.prices import PriceSheet
 from heartwood_platform.control.project_data import MountedDataset, ProjectData, ProjectDataSettings
 from heartwood_platform.control.registry import NotAMemberError, Project, Registry, Session
@@ -211,10 +213,16 @@ class Platform:
                 clock=lambda: _NOW,
             ),
         )
+        self.journal = Journal(directory / "control.sqlite3")
+        self.operations = Operations(
+            self.registry, self.journal, launches, self.ledger, _id, clock=lambda: _NOW
+        )
         self.client = TestClient(
             create_app(
                 launches,
-                ResearcherTokens(ISSUER, AUDIENCE, self.key.key_set),
+                ResearcherTokens(
+                    ISSUER, AUDIENCE, self.key.key_set, console_client="heartwood-console"
+                ),
                 ServiceTokens(self.reviews.review, AUDIENCE, frozenset({HUB})),
                 prices,
                 self.ledger,
@@ -222,6 +230,7 @@ class Platform:
                 operators=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({OPERATOR})),
                 contexts=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({_DATA, JOBS})),
                 jobs=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({JOBS})),
+                operations=self.operations,
             )
         )
 
@@ -236,6 +245,10 @@ class Platform:
 
     def researcher(self, subject: str, project: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.key.token(sub=subject, azp=f'hw-proj-{project}')}"}
+
+    def console(self, subject: str) -> dict[str, str]:
+        """Return the headers of a console token of a person."""
+        return {"Authorization": f"Bearer {self.key.token(sub=subject, azp='heartwood-console')}"}
 
 
 @pytest.fixture
@@ -646,6 +659,9 @@ def test_deletion_during_a_launch_waits_and_then_removes_everything(tmp_path: Pa
         def write_gateway_secret(self, session: str, files: dict[str, str]) -> None:
             del session, files
             events.append("secret written")
+
+        def remove_gateway_secret(self, session: str) -> None:
+            del session
 
         def remove(self, session: str) -> None:
             del session
@@ -1074,7 +1090,7 @@ def test_mounted_versions_are_scoped_to_members_and_revoked_with_the_session(
     platform.registry.synchronize(
         [Project("other", "grant-other", "policy-1", frozenset({_ALICE}))]
     )
-    platform.launches.reconcile_dataset_grants()
+    platform.launches.reconcile_grants()
     assert platform.registry.session_ids() == [second["session"]]
     assert not platform.kubernetes.kind("PersistentVolumeClaim", first["namespace"])
     assert platform.kubernetes.kind("PersistentVolumeClaim", second["namespace"])
@@ -1097,7 +1113,7 @@ def test_mount_recovery_and_replacement_use_distinct_session_claims(tmp_path: Pa
     assert launch["project_data"]["claim_uid"] == claim["metadata"]["uid"]
     # Startup reads the persisted old selection and the replacement operator settings.
     platform.mount_settings.mounted_datasets["demo"] = new
-    platform.launches.reconcile_dataset_grants()
+    platform.launches.reconcile_grants()
     assert not platform.kubernetes.kind("PersistentVolumeClaim", namespace)
     assert platform.registry.session_ids() == []
     assert (
@@ -1123,14 +1139,14 @@ def test_dataset_revocation_retires_namespace_before_binding_cleanup_and_retries
         "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/heartwood-openshell-node-reader",
     )
     platform.kubernetes.failing.add(binding)
-    with pytest.raises(ExceptionGroup, match="retire all expired dataset sessions"):
-        platform.launches.reconcile_dataset_grants()
+    with pytest.raises(ExceptionGroup, match="retire all revoked sessions"):
+        platform.launches.reconcile_grants()
     assert f"/api/v1/namespaces/{namespace}" not in platform.kubernetes.objects
     assert not platform.kubernetes.kind("PersistentVolumeClaim", namespace)
     assert Registry(tmp_path / "control.sqlite3").session_ids() == [launch["session"]]
     platform.kubernetes.failing.remove(binding)
     # Restoring the same grant during a failed retirement must not resurrect the session.
     platform.mount_settings.mounted_datasets["demo"] = old
-    platform.launches.reconcile_dataset_grants()
+    platform.launches.reconcile_grants()
     assert platform.registry.session_ids() == []
     assert platform.launch(_BOB, "demo")["namespace"] != namespace

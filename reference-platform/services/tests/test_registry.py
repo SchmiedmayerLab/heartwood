@@ -71,3 +71,29 @@ def test_concurrent_launches_share_one_session(registry: Registry) -> None:
         )
 
     assert len({session.id for session in sessions if session is not None}) == 1
+
+
+def test_owners_are_members_with_the_owner_role(tmp_path: Path) -> None:
+    registry = Registry(tmp_path / "control.sqlite3")
+    registry.synchronize(
+        [
+            Project(
+                "demo", "grant", "policy", frozenset({"alice", "bob"}), frozenset({"bob", "carol"})
+            )
+        ]
+    )
+
+    with registry.change() as state:
+        roles = {subject: state.role(subject, "demo") for subject in ("alice", "bob", "carol")}
+        assert state.role("mallory", "demo") is None
+    assert roles == {"alice": "researcher", "bob": "owner", "carol": "owner"}
+    assert [project.id for project in registry.projects_of("carol")] == ["demo"]
+
+
+def test_a_failed_change_leaves_the_registry_unchanged(registry: Registry) -> None:
+    with pytest.raises(RuntimeError), registry.change() as state:
+        state.remove_member("bob", "demo")
+        raise RuntimeError
+    assert registry.is_member("bob", "demo")
+    with pytest.raises(NotAMemberError), registry.change() as state:
+        state.set_role("mallory", "demo", "owner")
