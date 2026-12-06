@@ -72,6 +72,7 @@ from openhands.sdk.skills import Skill
 from openhands.sdk.subagent import AgentDefinition, register_agent_if_absent
 from openhands.sdk.tool.builtins import ThinkAction
 from openhands.sdk.tool.builtins.finish import FinishTool
+from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.schema import Observation
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools import TaskTrackerTool, TerminalTool
@@ -111,6 +112,7 @@ from heartwood.core_adapter import (
     ToolExecution,
     pending_action_group,
 )
+from heartwood.core_adapter.agent_views import PRESENT_VIEW_TOOL
 from heartwood.gateway._access import CAPABILITY_ENVIRONMENT
 from heartwood.gateway._managed_inference import (
     ManagedInferenceError,
@@ -160,6 +162,7 @@ from heartwood.gateway._subscriptions import (
     create_openai_subscription_llm,
 )
 from heartwood.gateway._terminal_environment import terminal_environment
+from heartwood.gateway._view_tool import present_view_tool
 from heartwood.gateway._worker_events import AdmittedWorkerWorkspace
 from heartwood.schemas import ActionReviewMode, JsonValue
 from heartwood.schemas.evaluation import EvaluationRuntimeObservation
@@ -736,8 +739,13 @@ class OpenHandsSdkBackend:
         session_id: str,
         action_group_id: str,
         approved: bool,
+        reason: str | None = None,
     ) -> tuple[BackendEvent, ...]:
-        """Resolve the complete OpenHands pending action set."""
+        """Resolve the complete OpenHands pending action set.
+
+        A rejection sends ``reason`` to the agent as the result of every action in the
+        set, or a generic rejection without one.
+        """
         pending_group = self.pending_action_group(session_id=session_id)
         if pending_group is None or pending_group.group_id != action_group_id:
             return (
@@ -751,7 +759,9 @@ class OpenHandsSdkBackend:
             return (_backend_error(error),)
         if not approved:
             try:
-                conversation.reject_pending_actions("User rejected the pending action set")
+                conversation.reject_pending_actions(
+                    reason or "User rejected the pending action set"
+                )
                 if not isinstance(conversation, RemoteConversation):
                     _conversation_state(conversation).rebuild_view()
             except Exception as error:
@@ -1038,6 +1048,9 @@ class OpenHandsSdkBackend:
             tools.append(specialist_tool)
         if self._structured_task_outcomes:
             tools.append(Tool(name="FinishTool", params={"response_schema": TaskOutcome}))
+        if self._worker_context is None:
+            # A worker's agent server registers the session's client tools itself.
+            tools.extend(register_client_tools([present_view_tool()]))
         settings = _agent_settings(
             llm=llm,
             tools=tools,
@@ -2242,6 +2255,11 @@ def _review_class(
     action = event.action
     if _is_task_tracker_action(event):
         return "plan"
+    if (
+        event.tool_name == event.tool_call.name == PRESENT_VIEW_TOOL
+        and type(action).__name__ == f"ClientAction_{PRESENT_VIEW_TOOL}"
+    ):
+        return "view"
     if isinstance(action, FileEditorAction):
         if (
             action.command == "view"

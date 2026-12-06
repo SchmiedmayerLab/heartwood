@@ -1,0 +1,224 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Views the agent presents in its session through the fixed ``present_view`` tool.
+
+A call carries one A2UI ``createSurface`` message. The session validates it with the
+view profile for origin ``agent`` and the view limits before any decision applies, so a
+refused call never runs: its action set is rejected with the refusal as the agent's
+result, and no view is recorded. A call that ran is recorded as one ``view.presented``
+event. The session's current views follow from these events alone: a later view of the
+same origin and surface identifier replaces the earlier one, and a view of another
+origin never does.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Final
+
+from heartwood.core_adapter._facade import PendingActionGroup, ProposedToolCall
+from heartwood.schemas import JsonValue
+from heartwood.schemas.views import ViewOrigin, ViewRecord, ViewRefusedError, validate_view
+from heartwood.session import EventKind, SessionEvent
+
+PRESENT_VIEW_TOOL: Final = "present_view"
+"""The fixed client tool through which the agent presents a view."""
+
+PRESENT_VIEW_RULE: Final = "present.view"
+"""The review rule that allows a valid ``present_view`` call alone in its action set."""
+
+MAX_CURRENT_VIEWS: Final = 8
+"""Current views one origin may hold in a session."""
+
+MAX_VIEWS_PER_TURN: Final = 4
+"""Views the agent may present between two researcher messages."""
+
+AGENT_ORIGIN: Final = ViewOrigin(kind="agent")
+
+# Fields OpenHands adds to every client tool call and keeps in its arguments.
+_SDK_FIELDS: Final = frozenset({"summary", "security_risk"})
+
+
+@dataclass(frozen=True, slots=True)
+class PresentedView:
+    """One recorded view, named by the event that recorded it."""
+
+    event_id: str
+    sequence: int
+    tool_call_id: str
+    view_sha256: str
+    record: ViewRecord
+
+    @property
+    def key(self) -> tuple[str, str | None, str]:
+        """Identify the view within its session: its origin and surface identifier."""
+        origin = self.record.origin
+        return origin.kind, origin.service_id, self.record.message.create_surface.surface_id
+
+
+@dataclass(frozen=True, slots=True)
+class ViewRefusal:
+    """Why a ``present_view`` call is refused; the agent receives ``text`` as its result."""
+
+    tool_call_id: str
+    code: str
+    path: str | None
+    message: str
+
+    @property
+    def text(self) -> str:
+        """Return the readable result with the A2UI error code and failing location."""
+        location = "" if self.path is None else f" at {self.path}"
+        return f"Heartwood refused the present_view call: {self.code}{location}: {self.message}"
+
+    def payload(self) -> dict[str, JsonValue]:
+        """Return the refusal as recorded with the decision that rejects its action set."""
+        return {
+            "tool_call_id": self.tool_call_id,
+            "code": self.code,
+            "path": self.path,
+            "message": self.message,
+        }
+
+
+def view_digest(record: ViewRecord) -> str:
+    """Return the SHA-256 digest of a view record's canonical JSON."""
+    return hashlib.sha256(_canonical(record)).hexdigest()
+
+
+def agent_view(arguments: dict[str, JsonValue]) -> ViewRecord:
+    """Validate the arguments of a ``present_view`` call as a view of origin ``agent``.
+
+    Raise ``ViewRefusedError`` with the A2UI error code when the call names an argument
+    the tool does not define or its view is outside the profile.
+    """
+    unknown = set(arguments) - _SDK_FIELDS - {"view"}
+    if unknown or "view" not in arguments:
+        raise ViewRefusedError(
+            "VALIDATION_FAILED", "The call must pass exactly one view argument", None
+        )
+    try:
+        document = json.dumps(arguments["view"], allow_nan=False)
+    except ValueError:
+        raise ViewRefusedError("VALIDATION_FAILED", "The view is not valid JSON", None) from None
+    return validate_view(document, AGENT_ORIGIN)
+
+
+def presented_view_payload(tool_call_id: str, record: ViewRecord) -> dict[str, JsonValue]:
+    """Return the payload of the ``view.presented`` event for a call that ran."""
+    content: JsonValue = json.loads(_canonical(record))
+    return {"tool_call_id": tool_call_id, "view_sha256": view_digest(record), "record": content}
+
+
+def presented_views(events: Sequence[SessionEvent]) -> tuple[PresentedView, ...]:
+    """Return every recorded view in journal order."""
+    return tuple(
+        PresentedView(
+            event_id=event.event_id,
+            sequence=event.sequence,
+            tool_call_id=str(event.payload["tool_call_id"]),
+            view_sha256=str(event.payload["view_sha256"]),
+            record=ViewRecord.model_validate(event.payload["record"]),
+        )
+        for event in events
+        if event.kind == EventKind.VIEW_PRESENTED
+    )
+
+
+def current_views(events: Sequence[SessionEvent]) -> tuple[PresentedView, ...]:
+    """Return the session's current views, the most recently presented last."""
+    current: dict[tuple[str, str | None, str], PresentedView] = {}
+    for view in presented_views(events):
+        current.pop(view.key, None)
+        current[view.key] = view
+    return tuple(current.values())
+
+
+def view_refusal(group: PendingActionGroup, events: Sequence[SessionEvent]) -> ViewRefusal | None:
+    """Return why the set's first refused ``present_view`` call is refused, if any.
+
+    Each call is checked against the profile and against the limits as they would stand
+    after the set's earlier calls ran.
+    """
+    calls = [action for action in group.actions if action.tool_name == PRESENT_VIEW_TOOL]
+    if not calls:
+        return None
+    current = {view.key for view in current_views(events) if view.record.origin == AGENT_ORIGIN}
+    presented = _presented_this_turn(events)
+    for action in calls:
+        refusal = _refusal(action, current, presented)
+        if refusal is not None:
+            return refusal
+        presented += 1
+    return None
+
+
+def _refusal(
+    action: ProposedToolCall, current: set[tuple[str, str | None, str]], presented: int
+) -> ViewRefusal | None:
+    def refused(code: str, message: str, path: str | None = None) -> ViewRefusal:
+        return ViewRefusal(action.tool_call_id, code, path, message)
+
+    try:
+        record = agent_view(action.arguments)
+    except ViewRefusedError as error:
+        return refused(error.code, str(error), error.path)
+    if presented >= MAX_VIEWS_PER_TURN:
+        return refused(
+            "VALIDATION_FAILED",
+            f"The agent may present at most {MAX_VIEWS_PER_TURN} views between two "
+            "researcher messages",
+        )
+    key = ("agent", None, record.message.create_surface.surface_id)
+    if key not in current and len(current) >= MAX_CURRENT_VIEWS:
+        return refused(
+            "VALIDATION_FAILED",
+            f"The session already shows {MAX_CURRENT_VIEWS} agent views; reuse the surfaceId "
+            "of a view to replace it",
+            "/createSurface/surfaceId",
+        )
+    current.add(key)
+    return None
+
+
+def _presented_this_turn(events: Sequence[SessionEvent]) -> int:
+    count = 0
+    for event in reversed(events):
+        if event.kind == EventKind.USER_MESSAGE_RECORDED:
+            break
+        if event.kind == EventKind.VIEW_PRESENTED:
+            count += 1
+    return count
+
+
+def _canonical(record: ViewRecord) -> bytes:
+    return json.dumps(
+        record.model_dump(mode="json", by_alias=True, exclude_none=True),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode()
+
+
+__all__ = [
+    "MAX_CURRENT_VIEWS",
+    "MAX_VIEWS_PER_TURN",
+    "PRESENT_VIEW_RULE",
+    "PRESENT_VIEW_TOOL",
+    "PresentedView",
+    "ViewRefusal",
+    "agent_view",
+    "current_views",
+    "presented_view_payload",
+    "presented_views",
+    "view_digest",
+    "view_refusal",
+]

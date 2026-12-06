@@ -1999,7 +1999,7 @@ dependencies = [
     { name = "heartwood-audit" },
     { name = "heartwood-model-policy" },
     { name = "heartwood-persistence" },
-    { name = "heartwood-schemas" },
+    { name = "heartwood-schemas", extra = ["a2ui"] },
     { name = "heartwood-session" },
 ]
 
@@ -2010,7 +2010,7 @@ requires-dist = [
     { name = "heartwood-audit", editable = "packages/audit" },
     { name = "heartwood-model-policy", editable = "packages/model-policy" },
     { name = "heartwood-persistence", editable = "packages/persistence" },
-    { name = "heartwood-schemas", editable = "packages/schemas" },
+    { name = "heartwood-schemas", extras = ["a2ui"], editable = "packages/schemas" },
     { name = "heartwood-session", editable = "packages/session" },
 ]
 

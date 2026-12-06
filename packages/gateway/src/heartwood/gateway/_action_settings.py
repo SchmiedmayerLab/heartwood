@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import cast
 
 from heartwood.core_adapter.action_review import REVIEW_MODES
+from heartwood.core_adapter.agent_views import PRESENT_VIEW_RULE
 from heartwood.schemas import ActionReviewMode
 
 ACTION_MODE_SCOPE_DESCRIPTION = (
@@ -52,19 +53,21 @@ ACTION_MODE_OPTIONS: tuple[ActionModeOption, ...] = (
         mode="review-changes",
         label="Review Changes",
         description=(
-            "Heartwood allows viewing project files and plan updates. "
+            "Heartwood allows viewing project files, plan updates, "
+            "and a view the agent presents on its own (rule present.view). "
             "You decide on every command, file change, and anything else."
         ),
-        automatic=("read.file-view", "plan.task-tracker"),
+        automatic=("read.file-view", "plan.task-tracker", PRESENT_VIEW_RULE),
     ),
     ActionModeOption(
         mode="review-outside-effects",
         label="Review Outside Effects",
         description=(
-            "Commands and file changes that stay inside the isolated worker run without asking. "
+            "Commands and file changes that stay inside the isolated worker run without asking, "
+            "and so does a view the agent presents on its own (rule present.view). "
             "You decide on anything that leaves it."
         ),
-        automatic=("sandbox.contained",),
+        automatic=("sandbox.contained", PRESENT_VIEW_RULE),
     ),
 )
 

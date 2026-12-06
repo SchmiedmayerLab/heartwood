@@ -18,6 +18,7 @@ from typing import cast
 
 from pydantic import ValidationError
 
+from heartwood.cli._views import view_lines
 from heartwood.cli._workspace_presentation import (
     format_workspace_changes,
     format_workspace_diff,
@@ -822,6 +823,9 @@ def format_runtime_lines(projection: SessionProjection) -> tuple[str, ...]:
                     f"    Unverified review proposal: {terminal_safe_text(candidate.summary)}"
                     for candidate in item.review_proposals.candidates
                 )
+    if projection.views:
+        lines.append("Views:")
+        lines.extend(line for view in projection.views for line in view_lines(view.record))
     if projection.suggestions:
         lines.append("Suggested next steps:")
         lines.extend(

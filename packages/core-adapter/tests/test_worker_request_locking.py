@@ -76,7 +76,12 @@ class BlockingBackend(DeterministicAgentBackend):
         return super().submit_turn(session_id=session_id, prompt=prompt)
 
     def resolve_confirmation(
-        self, *, session_id: str, action_group_id: str, approved: bool
+        self,
+        *,
+        session_id: str,
+        action_group_id: str,
+        approved: bool,
+        reason: str | None = None,  # noqa: ARG002
     ) -> tuple[BackendEvent, ...]:
         self._stall("resolve_confirmation")
         return super().resolve_confirmation(

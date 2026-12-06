@@ -183,6 +183,7 @@ from heartwood.gateway._subscriptions import (
     SubscriptionError,
     SubscriptionProvider,
 )
+from heartwood.gateway._view_tool import present_view_tool
 from heartwood.gateway._workspace import WorkspaceInspector
 from heartwood.gateway.worker_sessions import (
     ManagedWorkerSession,
@@ -465,6 +466,7 @@ class _UnconfiguredAgentBackend:
         session_id: str,  # noqa: ARG002
         action_group_id: str,  # noqa: ARG002
         approved: bool,  # noqa: ARG002
+        reason: str | None = None,  # noqa: ARG002
     ) -> tuple[BackendEvent, ...]:
         return (
             BackendErrorEvent(
@@ -2791,7 +2793,10 @@ class SessionGateway:
                         policy=service.policy_profile,
                         skills=self.skill_manager,
                         specialists=backend.specialist_catalog,
-                        client_tools=() if mcp_adapter is None else mcp_adapter.client_tools,
+                        client_tools=(
+                            present_view_tool(),
+                            *(() if mcp_adapter is None else mcp_adapter.client_tools),
+                        ),
                     ),
                     self._worker_plan_factory,
                 )

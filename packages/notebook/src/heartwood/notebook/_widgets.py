@@ -13,7 +13,7 @@ import importlib
 import json
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from heartwood.gateway import (
     SPECIALIST_RESULT_LABEL,
@@ -36,6 +36,9 @@ from heartwood.gateway import (
 from heartwood.notebook._view_model import NotebookViewModel
 from heartwood.schemas import ProjectReadinessResponse
 from heartwood.schemas.planning import PlanningProjection
+
+if TYPE_CHECKING:
+    from heartwood.notebook._views import ViewWidgetSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,8 +348,30 @@ def render_policy(readiness: ProjectReadinessResponse) -> object:
     return _factory(widgets, "HTML")(value=_section_html(spec.title, spec.items))
 
 
+def build_view_specs(view_model: NotebookViewModel) -> tuple[ViewWidgetSpec, ...]:
+    """Describe the session's current views as widgets, the most recently presented last."""
+    # The view renderer builds on this module's widget loading, so it is imported here.
+    from heartwood.notebook._views import build_view_spec
+
+    return tuple(build_view_spec(view.record) for view in view_model.views)
+
+
+def render_views(view_model: NotebookViewModel) -> object:
+    """Render the current views with ``ipywidgets`` if installed, otherwise their specifications."""
+    from heartwood.notebook._views import render_view
+
+    widgets = _load_widgets()
+    if widgets is None:
+        return build_view_specs(view_model)
+    return _factory(widgets, "VBox")([render_view(view.record) for view in view_model.views])
+
+
 def render_widgets(view_model: NotebookViewModel) -> object:
-    """Render ``ipywidgets`` if installed, otherwise return widget specifications."""
+    """Render ``ipywidgets`` if installed, otherwise return widget specifications.
+
+    The current views follow the sections; without ``ipywidgets``, ``build_view_specs``
+    describes them.
+    """
     widgets = _load_widgets()
     if widgets is None:
         return build_widget_spec(view_model)
@@ -356,6 +381,9 @@ def render_widgets(view_model: NotebookViewModel) -> object:
         html_widget(value=_section_html(spec.title, spec.items))
         for spec in build_widget_spec(view_model)
     ]
+    if view_model.views:
+        sections.append(html_widget(value="<section><h3>Views</h3></section>"))
+        sections.append(render_views(view_model))
     return vbox(sections)
 
 

@@ -57,6 +57,13 @@ from heartwood.core_adapter.action_review import (
     automatic_review,
     effective_review_mode,
 )
+from heartwood.core_adapter.agent_views import (
+    PRESENT_VIEW_TOOL,
+    ViewRefusal,
+    agent_view,
+    presented_view_payload,
+    view_refusal,
+)
 from heartwood.core_adapter.approval_evidence import approval_authorizes_action, refused_commands
 from heartwood.core_adapter.checkpoint_evidence import SessionCheckpointEvidence
 from heartwood.core_adapter.external_actions import (
@@ -580,13 +587,15 @@ class SessionService:
                 lambda: self.backend.pending_action_group(session_id=self.store.session_id),
                 stale=None,
             )
-            if group is None or self._automatic_review_locked(group) is None:
+            decision = None if group is None else self._automatic_review_locked(group)
+            if group is None or decision is None:
                 break
+            refused = isinstance(decision, ViewRefusal)
             command = SessionCommand(
                 session_id=self.store.session_id,
-                command_id=f"automatic-review-{group.group_id}",
+                command_id=f"{'view-refusal' if refused else 'automatic-review'}-{group.group_id}",
                 actor_id=AUTOMATIC_REVIEW_ACTOR,
-                kind=CommandKind.APPROVE,
+                kind=CommandKind.DENY if refused else CommandKind.APPROVE,
                 created_at=self.clock(),
                 payload={"target_type": "action-set", "target_id": group.group_id},
             )
@@ -609,7 +618,9 @@ class SessionService:
                 # its dispatch is journaled, a run may have started even if the group still looks
                 # pending, so the outcome is unknown and never "not applied".
                 requested = (
-                    self._record_review_not_applied(command.command_id, group.group_id)
+                    self._record_review_not_applied(
+                        command.command_id, group.group_id, _kind_value(command.kind)
+                    )
                     if not _dispatch_started(self.replay_events(), command.command_id)
                     else self._record_unknown_approval_outcome(
                         _ApprovalIntent(
@@ -634,12 +645,14 @@ class SessionService:
             emitted.extend(requested)
         return tuple(emitted)
 
-    def _record_review_not_applied(self, command_id: str, group_id: str) -> SessionEvent:
+    def _record_review_not_applied(
+        self, command_id: str, group_id: str, command_kind: str = CommandKind.APPROVE.value
+    ) -> SessionEvent:
         """Withdraw a gateway decision; its recorded approval then authorizes nothing."""
         return self._record_event(
             EventKind.ERROR_RECORDED,
             {
-                "command": CommandKind.APPROVE.value,
+                "command": command_kind,
                 "command_id": command_id,
                 "group_id": group_id,
                 "automatic_review": _REVIEW_NOT_APPLIED,
@@ -648,8 +661,14 @@ class SessionService:
             },
         )
 
-    def _automatic_review_locked(self, group: PendingActionGroup) -> AutomaticReview | None:
-        """Apply the review rules to the backend's current group; any doubt asks the researcher."""
+    def _automatic_review_locked(
+        self, group: PendingActionGroup
+    ) -> AutomaticReview | ViewRefusal | None:
+        """Apply the review rules to the backend's current group; any doubt asks the researcher.
+
+        A set with a ``present_view`` call that the view profile or limits refuse is
+        refused in every mode, so it never runs and the agent receives the refusal.
+        """
         try:
             events = self.replay_events()
             if (
@@ -657,7 +676,13 @@ class SessionService:
                 or not self._pending_proposal_is_durable(group)
                 # A pause, a stopped run or an unrecoverable outcome is the researcher's to end.
                 or not session_activity(events).awaits_decision
-                or any(
+            ):
+                return None
+            refusal = view_refusal(group, events)
+            if refusal is not None:
+                return refusal
+            if (
+                any(
                     outside.proposal.group_id == group.group_id
                     for outside in external_action_records(events).values()
                 )
@@ -1747,8 +1772,24 @@ class SessionService:
                     },
                 ),
             )
-        review = self._automatic_review_locked(pending_group) if automatic else None
-        if automatic and review is None:
+        automatic_decision = self._automatic_review_locked(pending_group) if automatic else None
+        review = (
+            automatic_decision
+            if isinstance(automatic_decision, AutomaticReview) and approved
+            else None
+        )
+        refusal = (
+            automatic_decision
+            if isinstance(automatic_decision, ViewRefusal)
+            else None
+            if automatic
+            else view_refusal(pending_group, self.replay_events())
+        )
+        if refusal is not None:
+            # A set with a refused view never runs, whoever decides it; the agent receives
+            # the refusal in place of a result.
+            approved = False
+        if automatic and review is None and refusal is None:
             return (
                 self._record_event(
                     EventKind.ERROR_RECORDED,
@@ -1795,6 +1836,7 @@ class SessionService:
                     "decision": decision,
                     "dispatch_journaled": True,
                     **({"review": {"mode": review.mode, "rule": review.rule}} if review else {}),
+                    **({"refusal": refusal.payload()} if refusal else {}),
                     **self._evidence_policy(),
                     "tool_call_ids": [action.tool_call_id for action in pending_group.actions],
                 },
@@ -1814,6 +1856,7 @@ class SessionService:
                 session_id=command.session_id,
                 action_group_id=action_group_id,
                 approved=approved,
+                **({} if refusal is None else {"reason": refusal.text}),
             ),
             stale=_WORKER_STOPPED,
         )
@@ -1847,6 +1890,34 @@ class SessionService:
                 )
             )
         return tuple(events)
+
+    def _record_presented_view(self, tool_call_id: str) -> tuple[SessionEvent, ...]:
+        """Record the view of a ``present_view`` call that ran, from its reviewed arguments.
+
+        Its action set passed the view profile and limits before it was decided, so a
+        refusal here leaves no view, as one before the decision would.
+        """
+        proposal = next(
+            (
+                event
+                for event in self.replay_events()
+                if event.kind == EventKind.TOOL_CALL_PROPOSED
+                and event.payload.get("tool_call_id") == tool_call_id
+            ),
+            None,
+        )
+        arguments = None if proposal is None else proposal.payload.get("arguments")
+        if not isinstance(arguments, dict):
+            return ()
+        try:
+            record = agent_view(arguments)
+        except ValueError:
+            return ()
+        return (
+            self._record_event(
+                EventKind.VIEW_PRESENTED, presented_view_payload(tool_call_id, record)
+            ),
+        )
 
     def _translate_confirmation_result(
         self, stream: tuple[BackendEvent, ...], *, command_id: str, group_id: str
@@ -2117,6 +2188,8 @@ class SessionService:
                             },
                         )
                     )
+                    if execution.tool_name == PRESENT_VIEW_TOOL and execution.exit_code == 0:
+                        translated.extend(self._record_presented_view(execution.tool_call_id))
                     if live and self._workflow_evaluator is not None:
                         current = workflow_run(self.replay_events())
                         if current is not None:
@@ -2795,7 +2868,7 @@ class SessionService:
     ) -> None:
         """Finish an interrupted gateway decision only if its rule still allows the group."""
         try:
-            if self._automatic_review_locked(group) is None:
+            if not isinstance(self._automatic_review_locked(group), AutomaticReview):
                 raise SessionRecoveryError("the review rule no longer allows the action set")
             boundary = next(
                 event
