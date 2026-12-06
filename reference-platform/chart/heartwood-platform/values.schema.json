@@ -249,7 +249,8 @@
       "additionalProperties": false,
       "required": [
         "mode",
-        "administrators"
+        "administrators",
+        "requests"
       ],
       "properties": {
         "mode": {
@@ -266,6 +267,32 @@
             "minLength": 1,
             "maxLength": 255,
             "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}]([^\\p{Cc}\\p{Cf}\\p{Cs}]*[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}])?$"
+          }
+        },
+        "requests": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "waitingPerSession",
+            "waitingPerRequester",
+            "lifetimeHours"
+          ],
+          "properties": {
+            "waitingPerSession": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "waitingPerRequester": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "lifetimeHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2160
+            }
           }
         }
       }

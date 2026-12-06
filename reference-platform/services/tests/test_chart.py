@@ -1231,3 +1231,9 @@ def test_the_values_mode_is_the_default() -> None:
     )
     assert configuration["registry_mode"] == "values"
     assert configuration["administrators"] == []
+    # Requests wait in bounded numbers, for a week at most.
+    assert configuration["requests"] == {
+        "waiting_per_session": 5,
+        "waiting_per_requester": 10,
+        "lifetime_hours": 168,
+    }
