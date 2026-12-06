@@ -479,7 +479,7 @@ reopen_after_seconds = 120
 | `host`, `port` | Address and port the listener binds; a bind failure stops the launch |
 | `certificate_file`, `key_file` | Absolute PEM files of the listener's certificate chain and private key; the key must be unreadable by group and others |
 | `client_ca_file` | Absolute PEM file of the certificate authorities that issue the platform client's certificate |
-| `client_subject` | The client certificate's exact subject as an RFC 4514 distinguished name |
+| `client_subject` | The client certificate's exact subject as an RFC 4514 distinguished name: the most specific attribute first, such as `CN=heartwood-control,O=Heartwood`, with no space after a comma; `openssl x509 -noout -subject -nameopt RFC2253 -in client.crt` prints it after `subject=` |
 | `reopen_after_seconds` | Optional; seconds after a `drained` answer until session commands are admitted again if the gateway keeps running, from 1 to 3600; default 120 |
 
 The three files follow the [rules for operator files](#identity), and the gateway does not start when they do not load as a TLS 1.3 server context.

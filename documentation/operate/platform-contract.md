@@ -501,8 +501,9 @@ The report contains counts, ages and times only, and no session identifier, conv
 }
 ```
 
+The idle limit is at least one second, and both limits are at most thirty days.
 The gateway answers `heartwood.gateway-drain.v1`.
-`drained` means session command admission is closed and none of the signals above is active; `reopens_at` is when admission reopens unless the gateway stops first, after the manifest's `reopen_after_seconds`.
+`drained` means session command admission is closed and nothing keeps the gateway busy under the request's limits; `reopens_at` is when admission reopens unless the gateway stops first, after the manifest's `reopen_after_seconds`.
 Other gateway calls, such as settings changes, model downloads and audit checkpoints, are not signals.
 `busy` lists its reasons: `command`, `agent-turn`, `review`, `outside-operation`, `client-connection`, or `recent-activity` when nothing runs but the gateway's idle time is below the idle limit.
 Open reviews older than the review limit do not count, so a gateway whose only activity is such reviews drains; the reviews stay in the session journal for the next launch.
