@@ -734,6 +734,7 @@ The classes are not an ordered permission hierarchy, an allowance for one class 
 | `workload-prediction.schema.json`, `platform-estimate.schema.json` | Predictions and platform estimates with coverage, units and validity | Draft |
 | `operation-set.schema.json`, `researcher-decision.schema.json`, `platform-authorization.schema.json`, `operation-observation.schema.json`, `planning-overview.schema.json` | Reviewed proposals, decisions, platform authorization and observed operations | Draft |
 | `operation-capabilities.schema.json`, `operation-proposal.schema.json` | Operations, permissions and optional capabilities a platform job service declares, and its proposal for a submission | Draft |
+| `view.schema.json`, `view-catalog.json` | The [interface view](../architecture/views.md) profile `heartwood.view.v1` and its A2UI catalog `heartwood.view-catalog.v1` | Draft |
 
 The bundle does not export the deployment manifest or the worker profile; [Configuration and State](../reference/configuration.md#deployment-manifest) specifies them.
 
