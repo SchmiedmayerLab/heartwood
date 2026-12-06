@@ -187,7 +187,8 @@ def platform(cluster: Cluster, probe_image: str) -> Iterator[Platform]:
                 console,
             )
         finally:
-            for subject in (FIRST, THIRD):
+            # The second researcher's session is launched by a test; a failing test leaves it.
+            for subject in (FIRST, SECOND, THIRD):
                 request(cluster, pod, "DELETE", launch_url(subject, "demo"), spawner_token(cluster))
 
 
@@ -311,8 +312,8 @@ def test_a_member_rejoins_by_an_invitation_bound_to_their_verified_email(
     # other cluster tests rely on, as it was.
     assert claims(second)["email"] == _email("researcher-two")
     assert claims(second)["email_verified"] is True
-    # The second researcher, whom no other test in this module uses, leaves demo; an
-    # earlier run may have left them out already.
+    # The second researcher, whose membership the other tests of this module set up
+    # themselves, leaves demo; an earlier run may have left them out already.
     status, removed = request(
         platform.cluster,
         platform.pod,
@@ -412,13 +413,6 @@ def test_a_session_requests_an_allocation_that_an_administrator_denies(
         second.session,
     )
     assert journal["entries"][-1]["request"] == waiting["sequence"]
-    request(
-        platform.cluster,
-        platform.pod,
-        "DELETE",
-        launch_url(SECOND, "demo"),
-        spawner_token(platform.cluster),
-    )
 
 
 def test_a_project_token_makes_no_direct_change_and_reads_no_journal(platform: Platform) -> None:
