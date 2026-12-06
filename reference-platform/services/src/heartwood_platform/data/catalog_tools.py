@@ -14,8 +14,9 @@ returns the kept observation, and one with another request is refused. The read-
 failed, so that identifier is refused afterwards.
 
 Calls come with a researcher's token exchanged for the data service; the project is the
-token's, and the researcher must be a member. Each observation names the launch context
-of the researcher's session, which the control service reports.
+token's, and the control service's registry must list the researcher as a member. Each
+observation names the launch context of the researcher's session, which the control
+service reports.
 """
 
 from __future__ import annotations
@@ -149,10 +150,12 @@ class Operations:
 class _ExchangedTokens(TokenVerifier):
     """Accepts exchanged researcher tokens of members of the token's project."""
 
-    def __init__(self, researchers: ResearcherTokens, catalog: Catalog) -> None:
+    def __init__(
+        self, researchers: ResearcherTokens, membership: Callable[[str, str], bool]
+    ) -> None:
         super().__init__()
         self._researchers = researchers
-        self._catalog = catalog
+        self._membership = membership
 
     async def verify_token(self, token: str) -> AccessToken | None:
         """Return the researcher and project of a token of a project member."""
@@ -160,7 +163,13 @@ class _ExchangedTokens(TokenVerifier):
             researcher = await run_in_threadpool(self._researchers.verify, token)
         except (AuthenticationError, httpx.HTTPError):
             return None
-        if not self._catalog.is_member(researcher.subject, researcher.project):
+        try:
+            member = await run_in_threadpool(
+                self._membership, researcher.subject, researcher.project
+            )
+        except (httpx.HTTPError, PermissionError):
+            return None
+        if not member:
             return None
         return AccessToken(
             token=token,
@@ -185,6 +194,7 @@ def create_catalog_app(
     researchers: ResearcherTokens,
     operations: Operations,
     launch_context: Callable[[str, str], str],
+    membership: Callable[[str, str], bool],
     *,
     hostname: str,
     mount_path: str,
@@ -197,7 +207,7 @@ def create_catalog_app(
     """
     server = FastMCP(
         "Heartwood data catalog",
-        auth=_ExchangedTokens(researchers, catalog),
+        auth=_ExchangedTokens(researchers, membership),
         mask_error_details=True,
     )
 

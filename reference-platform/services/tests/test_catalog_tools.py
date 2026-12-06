@@ -31,7 +31,7 @@ from heartwood_platform.data.catalog_tools import (
 )
 from mcp.types import CallToolResult
 from starlette.testclient import TestClient
-from test_data_service import _ALICE, _BOB, _catalog
+from test_data_service import _ALICE, _BOB, _catalog, members
 
 from heartwood.schemas import PlatformOperationObservation
 
@@ -45,6 +45,8 @@ class Catalog:
         self.key = SigningKey()
         self.contexts = {(_ALICE, "demo"): "session-alice-demo", (_BOB, "demo"): "session-bob"}
         self.unavailable = False
+        self.members = members()
+        self.registry_unavailable = False
         catalog = _catalog() if document is None else CatalogModel.model_validate(document)
         researchers = ResearcherTokens(ISSUER, "heartwood-data", self.key.key_set)
         tools = create_catalog_app(
@@ -52,6 +54,7 @@ class Catalog:
             researchers,
             Operations(directory / "data.sqlite3"),
             self.context,
+            self.membership,
             hostname=_HOST,
             mount_path="/data",
             clock=lambda: _NOW,
@@ -63,10 +66,16 @@ class Catalog:
             ObjectAccess(
                 "https://store:7070", "us-east-1", lambda: Credentials("a", "b"), lambda: _NOW
             ),
+            self.membership,
             hostname=_HOST,
             platform_id="reference-platform",
             catalog_tools=tools,
         )
+
+    def membership(self, subject: str, project: str) -> bool:
+        if self.registry_unavailable:
+            raise httpx.ConnectError("control service unreachable")
+        return subject in self.members.get(project, set())
 
     def context(self, subject: str, project: str) -> str:
         if self.unavailable:
@@ -337,6 +346,21 @@ def test_tokens_of_other_audiences_clients_or_non_members_are_refused(
     response = _rpc(client, service.headers(**claims), "tools/list", {})
     assert response.status_code == 401
     assert _rpc(client, _ACCEPT, "tools/list", {}).status_code == 401
+
+
+def test_a_member_removed_at_the_control_service_is_refused_with_a_valid_token(
+    catalog: tuple[Catalog, TestClient],
+) -> None:
+    service, client = catalog
+    bob, alice = service.headers(_BOB), service.headers()
+    assert _rpc(client, bob, "tools/list", {}).status_code == 200
+
+    service.members["demo"].discard(_BOB)
+
+    assert _rpc(client, bob, "tools/list", {}).status_code == 401
+    assert _rpc(client, alice, "tools/list", {}).status_code == 200
+    service.registry_unavailable = True
+    assert _rpc(client, alice, "tools/list", {}).status_code == 401
 
 
 def test_a_repeated_operation_returns_the_kept_observation_and_another_request_is_refused(
