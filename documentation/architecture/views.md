@@ -75,18 +75,22 @@ The profile refuses every string in their components and data model that contain
 
 - a URL with `scheme://`, or `javascript:`, `vbscript:`, `blob:`, `magnet:`, `urn:` or `sms:` followed by a non-space character;
 - `mailto:` followed by an address, `data:` followed by a media type and `/`, `file:/`, or `tel:` followed by `+` or a digit;
-- a `www.` or email autolink literal;
-- an HTML tag, comment or declaration, which covers CommonMark autolinks;
-- a protocol-relative link such as `//example.org/path`; or
-- Markdown link or image syntax: any `](` or `][`, and link definitions.
+- a `www.` or email autolink literal; or
+- a protocol-relative link such as `//example.org/path`.
 
-Strings are compared after Unicode compatibility normalization (NFKC), with format characters, combining marks and Hangul fillers removed.
+It also refuses, wherever they occur in a string:
+
+- a CommonMark HTML tag, comment, processing instruction, declaration or autolink, such as `<b>`, `</b>`, `<!--`, `<?xml` or `<https://example.org>`; and
+- Markdown link or image syntax, any `](`, and link reference definitions.
+
+A `<` that does not start one of these forms, as in `p<alpha` or `x < y`, is accepted.
+Strings are compared after Unicode compatibility decomposition (NFKD), with accents and other combining marks, format characters and Hangul fillers removed.
 Ordinary colons, as in `File: results.csv`, `Data: 3 samples` or `10:00`, are accepted.
 Only `Reference` targets that trusted code resolves lead anywhere.
 
 The profile has no secret input kind.
-It refuses every string in agent and service views that contains a credential phrase from a fixed list, such as password, passphrase, API key, access token, bearer token, private key or credential, matched case-insensitively from the start of a word, with plurals and with space, hyphen and underscore variants.
-Ordinary wording such as a token budget is accepted.
+It refuses every string in agent and service views that contains a credential phrase from a fixed list, such as password, passphrase, API key, access token, bearer token, private key or credential, matched case-insensitively as whole words with plurals, and with the words of a phrase joined by any punctuation or none, as in `api.key` or `apikey`.
+Ordinary wording such as a token budget, session tokens, credentialed access or ID tokenization is accepted.
 
 ### Controls
 

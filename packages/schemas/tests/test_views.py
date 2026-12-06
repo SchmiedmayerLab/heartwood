@@ -75,6 +75,9 @@ def _a2ui_core_accepts(message: Any) -> bool:  # noqa: ANN401
         processor.process_messages(message if isinstance(message, list) else [message])
     except A2uiError:
         return False
+    except TypeError:
+        # a2ui-core raises plain errors on some malformed documents.
+        return False
     return True
 
 
@@ -191,7 +194,17 @@ def test_generated_documents_come_from_the_models_and_stay_in_the_bundle() -> No
         "Secret Santa list",
         "Keys of the table: arm, n",
         "p < 0.05 and n<10",
+        "p<alpha",
+        "x < y and y > z",
         "[1] (see above)",
+        "Cells [a][b] were merged",
+        "Credentialed access was granted",
+        "Credentialing review",
+        "ID tokenization finished",
+        "Access keywords: cohort, arm",
+        "Pincode 560001",
+        "Session tokens: 4,210",
+        "API tokens used: 3",
         "Use the passing tests",
         "tel: none, sms: none, urn: none",
     ],
@@ -227,7 +240,11 @@ def test_ordinary_wording_is_accepted_in_agent_views(text: str) -> None:
         "<!-- comment -->",
         "[label](target)",
         "![image](target)",
-        "[label][ref]",
+        "<script>alert(1)</script>",
+        "</b>",
+        "<!doctype html>",
+        "<?xml version",
+        "<img src=x onerror=y>",
         "  [ref]: target",
     ],
 )
@@ -257,6 +274,11 @@ def test_urls_links_and_markup_are_refused_in_agent_and_service_views(text: str)
         "one-time code",
         "Credentials",
         "passphrase",
+        "api.key",
+        "api/key",
+        "api\u2013key",
+        "p\u00e4ssword",
+        "PIN code",
     ],
 )
 def test_credential_phrases_are_refused_in_agent_views(text: str) -> None:
@@ -477,3 +499,14 @@ def test_table_rows_count_toward_the_expansion_limit() -> None:
     assert "table rows" in str(_refused(message, _SYSTEM))
     message["createSurface"]["dataModel"]["items"] = [{} for _ in range(4)]
     validate_view(json.dumps(message), _SYSTEM)
+
+
+@pytest.mark.parametrize("value", ["1", True])
+def test_bound_values_are_validated_strictly(value: object) -> None:
+    message = _with_component(
+        {"id": "progress", "component": "Progress", "value": {"@path": "/v"}}, v=value
+    )
+    refusal = _refused(message, _SYSTEM)
+    assert refusal.path == "/createSurface/components/2/value"
+    assert "0x" not in str(refusal)
+    assert str(refusal) == "Bound value does not fit /value"

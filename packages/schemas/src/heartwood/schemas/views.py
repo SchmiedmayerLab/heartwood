@@ -655,12 +655,19 @@ _URL_PATTERNS = re.compile(
             _BOUNDARY
             + r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?"
             + r"(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)+",
-            # HTML tags, comments and declarations, which include CommonMark autolinks.
-            r"<[/!?]?[a-z]",
+            # CommonMark HTML: open and closing tags, comments, processing instructions,
+            # declarations and CDATA, plus autolinks. These forms match anywhere.
+            r"<[a-z][a-z0-9-]*"
+            r"(?:\s+[a-z_:][a-z0-9_.:-]*(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))?)*"
+            r"\s*/?>",
+            r"</[a-z][a-z0-9-]*\s*>",
             r"<!--",
+            r"<\?",
+            r"<![a-z]",
+            r"<!\[cdata\[",
+            r"<[a-z][a-z0-9+.-]{1,31}:[^\s<>]*>",
             # Markdown inline and reference links and images, and link definitions.
             r"\]\(",
-            r"\]\[",
             r"(?m:^ {0,3}\[[^\]\n]+\]:)",
         )
     ),
@@ -671,7 +678,6 @@ CREDENTIAL_PHRASES = (
     "access key",
     "access token",
     "api key",
-    "api token",
     "auth token",
     "bearer token",
     "client secret",
@@ -687,24 +693,30 @@ CREDENTIAL_PHRASES = (
     "recovery code",
     "refresh token",
     "secret key",
-    "session token",
     "shared secret",
     "signing key",
     "ssh key",
 )
-"""Phrases that agent and service views may not contain; matched from the start of a word."""
+"""Phrases that agent and service views may not contain, as whole words with plurals.
+
+Words of a phrase may be joined by any run of non-alphanumeric characters, or by none
+except in "pin code".
+"""
 
 _CREDENTIAL_PATTERN = re.compile(
     _BOUNDARY
     + "(?:"
-    + "|".join(r"[\s_-]*".join(map(re.escape, phrase.split())) for phrase in CREDENTIAL_PHRASES)
-    + ")",
+    + "|".join(
+        # "pincode" is a postal code, so that phrase needs a separator.
+        (r"[\W_]+" if phrase == "pin code" else r"[\W_]*").join(map(re.escape, phrase.split()))
+        for phrase in CREDENTIAL_PHRASES
+    )
+    + r")(?:e?s)?(?![a-z0-9])",
     re.IGNORECASE,
 )
 
 _FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
 _IDENTIFIER_PATTERN = re.compile(_IDENTIFIER)
-_COMPONENT_ADAPTER: TypeAdapter[ViewComponent] = TypeAdapter(ViewComponent)
 
 
 def _refuse(message: str, path: str | None, code: str = "VALIDATION_FAILED") -> ViewRefusedError:
@@ -716,11 +728,11 @@ def _pointer(*parts: object) -> str:
 
 
 def _check_untrusted_string(value: str, path: str) -> None:
-    # Compatibility forms, invisible format characters, combining marks and fillers must
-    # not hide a match.
+    # Compatibility forms, accents, invisible format characters, combining marks and
+    # fillers must not hide a match.
     value = "".join(
         character
-        for character in unicodedata.normalize("NFKC", value)
+        for character in unicodedata.normalize("NFKD", value)
         if unicodedata.category(character) not in {"Cf", "Mn", "Me"} and character not in _FILLERS
     )
     if _URL_PATTERNS.search(value):
@@ -920,13 +932,11 @@ class _Resolver:
             key: value if key in keep else substitute(value) for key, value in document.items()
         }
         try:
-            return _COMPONENT_ADAPTER.validate_python(resolved)
+            return type(component).model_validate(resolved, strict=True)
         except ValidationError as error:
-            first = error.errors()[0]
-            location = "/".join(str(part) for part in first["loc"][1:])
+            location = _validation_pointer(resolved, tuple(error.errors()[0]["loc"]))
             raise _refuse(
-                f"Bound value does not fit {location or 'the component'}: {first['msg']}",
-                pointer,
+                f"Bound value does not fit {location or 'the component'}", pointer + location
             ) from None
 
     def _rows(
@@ -1177,6 +1187,8 @@ def _check_a2ui_core(message: dict[str, Any]) -> None:
             f"/createSurface{path}" if path.startswith(("/components/", "/dataModel")) else None
         )
         raise _refuse(str(error)[:500], pointer, error.code or "VALIDATION_FAILED") from None
+    except Exception:  # Any other a2ui-core failure is a refusal, never a pass.
+        raise _refuse("A2UI validation failed on this document", None) from None
 
 
 def validate_view(document: str | bytes, origin: ViewOrigin) -> ViewRecord:

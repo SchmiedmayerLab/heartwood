@@ -464,36 +464,6 @@
     }
   },
   {
-    "name": "markdown-reference-link",
-    "origin": {
-      "kind": "agent"
-    },
-    "a2ui_core": "accepts",
-    "code": "VALIDATION_FAILED",
-    "message": {
-      "version": "1.0",
-      "createSurface": {
-        "surfaceId": "refused",
-        "catalogId": "heartwood.view-catalog.v1",
-        "components": [
-          {
-            "id": "root",
-            "component": "Column",
-            "children": [
-              "text"
-            ]
-          },
-          {
-            "id": "text",
-            "component": "Text",
-            "text": "See [results][1]"
-          }
-        ],
-        "dataModel": {}
-      }
-    }
-  },
-  {
     "name": "html-tag",
     "origin": {
       "kind": "agent"
@@ -1508,6 +1478,38 @@
         "dataModel": {
           "n": 1e+16
         }
+      }
+    }
+  },
+  {
+    "name": "component-id-of-wrong-type",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": [
+              "text"
+            ],
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {}
       }
     }
   },
