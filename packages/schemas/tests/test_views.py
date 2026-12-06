@@ -440,13 +440,22 @@ def test_invalid_unicode_and_refusal_text_fail_as_refusals() -> None:
     assert "valid Unicode" in str(_refused('{"version": "1.0"}\ud800'))
     surrogate = json.dumps(_text_view("x", note="\ud800"))
     assert "valid Unicode" in str(_refused(surrogate, _SYSTEM))
+    assert "finite" in str(_refused(json.dumps(_text_view("x"))[:-2] + ', "n": 1e400}}', _SYSTEM))
     escape = _refused(json.dumps({"version": "1.0", "\x1b[2J": {}}), _SYSTEM)
     assert escape.path == "/\\u001b[2J"
     assert "\x1b" not in str(escape)
 
 
 @pytest.mark.parametrize(
-    "text", ["\uff50assword", "pass\u200bword", "\uff41\uff50\uff49 \uff4b\uff45\uff59"]
+    "text",
+    [
+        "\uff50assword",
+        "pass\u200bword",
+        "pass\ufe0fword",
+        "pass\u034fword",
+        "pa\u115fssword",
+        "\uff41\uff50\uff49 \uff4b\uff45\uff59",
+    ],
 )
 def test_compatibility_forms_cannot_hide_a_credential_phrase(text: str) -> None:
     assert "credentials" in str(_refused(_text_view(text)))

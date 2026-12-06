@@ -80,7 +80,7 @@ The profile refuses every string in their components and data model that contain
 - a protocol-relative link such as `//example.org/path`; or
 - Markdown link or image syntax: any `](` or `][`, and link definitions.
 
-Strings are compared after Unicode compatibility normalization (NFKC) and with invisible format characters removed.
+Strings are compared after Unicode compatibility normalization (NFKC), with format characters, combining marks and Hangul fillers removed.
 Ordinary colons, as in `File: results.csv`, `Data: 3 samples` or `10:00`, are accepted.
 Only `Reference` targets that trusted code resolves lead anywhere.
 
@@ -100,7 +100,7 @@ A `Control` carries one typed request and has no A2UI action:
 
 Request arguments are short literals or bindings to an input or to a short data model value.
 A text field bound to a request field takes at most 256 characters, and a multiple-selection choice picker passes the list of chosen option values.
-No argument may bind a `longText` text field, and no two inputs write to the same data model path.
+No argument may bind a `longText` text field, and no input writes to the path of another input or within it.
 Only system views may bind a free-text `reason`, and it must bind a text field.
 Input components write only to the view's local data model; their values reach nothing until a person presses a control that binds them.
 

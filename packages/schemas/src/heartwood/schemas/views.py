@@ -702,6 +702,7 @@ _CREDENTIAL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
 _IDENTIFIER_PATTERN = re.compile(_IDENTIFIER)
 _COMPONENT_ADAPTER: TypeAdapter[ViewComponent] = TypeAdapter(ViewComponent)
 
@@ -715,11 +716,12 @@ def _pointer(*parts: object) -> str:
 
 
 def _check_untrusted_string(value: str, path: str) -> None:
-    # Compatibility forms and invisible format characters must not hide a match.
+    # Compatibility forms, invisible format characters, combining marks and fillers must
+    # not hide a match.
     value = "".join(
         character
         for character in unicodedata.normalize("NFKC", value)
-        if unicodedata.category(character) != "Cf"
+        if unicodedata.category(character) not in {"Cf", "Mn", "Me"} and character not in _FILLERS
     )
     if _URL_PATTERNS.search(value):
         raise _refuse("Agent and service views may not contain URLs, links or markup", path)
@@ -870,8 +872,11 @@ class _Resolver:
         if isinstance(component, _INPUTS):
             path = _absolute(component.value.path, scope)
             value = self._input_value(component, path, pointer)
-            if path in self.input_paths:
-                raise _refuse(f"Another input already writes to {path}", pointer)
+            if any(
+                other == path or other.startswith(f"{path}/") or path.startswith(f"{other}/")
+                for other in self.input_paths
+            ):
+                raise _refuse(f"Another input already writes to or within {path}", pointer)
             self.input_paths[path] = component
             return ViewNode(resolved, pointer, scope, children, input_value=value, input_path=path)
         return ViewNode(resolved, pointer, scope, children)
@@ -1120,6 +1125,8 @@ def _parse(document: str | bytes) -> dict[str, Any]:
         _compact_json(parsed)
     except UnicodeEncodeError:
         raise _refuse("View strings must be valid Unicode", None) from None
+    except ValueError:
+        raise _refuse("View numbers must be finite", None) from None
     if not isinstance(parsed, dict):
         raise _refuse("A view is one createSurface message object", None)
     other = sorted(set(parsed) - {"version", "createSurface"})

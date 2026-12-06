@@ -1348,6 +1348,75 @@
     }
   },
   {
+    "name": "input-inside-another-input",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "pick",
+              "note",
+              "go"
+            ]
+          },
+          {
+            "id": "pick",
+            "component": "ChoicePicker",
+            "label": "Pick",
+            "variant": "multipleSelection",
+            "options": [
+              {
+                "label": "A",
+                "value": "a"
+              }
+            ],
+            "value": {
+              "@path": "/x"
+            }
+          },
+          {
+            "id": "note",
+            "component": "TextField",
+            "label": "Note",
+            "variant": "longText",
+            "value": {
+              "@path": "/x/0"
+            }
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Request",
+            "request": {
+              "kind": "platform-request",
+              "operation": "allocation.increase",
+              "arguments": {
+                "note": {
+                  "@path": "/x"
+                }
+              }
+            }
+          }
+        ],
+        "dataModel": {
+          "x": [
+            "a"
+          ]
+        }
+      }
+    }
+  },
+  {
     "name": "protocol-relative-link",
     "origin": {
       "kind": "agent"
