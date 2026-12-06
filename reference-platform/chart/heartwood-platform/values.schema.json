@@ -250,7 +250,8 @@
       "required": [
         "mode",
         "administrators",
-        "requests"
+        "requests",
+        "invitations"
       ],
       "properties": {
         "mode": {
@@ -294,6 +295,20 @@
               "maximum": 2160
             }
           }
+        },
+        "invitations": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lifetimeHours"
+          ],
+          "properties": {
+            "lifetimeHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 720
+            }
+          }
         }
       }
     },
@@ -329,6 +344,9 @@
         "url": {
           "type": "string",
           "pattern": "^(https://[^/]+)?$"
+        },
+        "verifyEmail": {
+          "type": "boolean"
         }
       }
     },

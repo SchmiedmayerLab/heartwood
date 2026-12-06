@@ -68,11 +68,11 @@ projects: []
 
 # The registry of the control service.
 registry:
-  # values: projects replaces projects, members, owners and budgets at every start, and
-  # platform operations change sessions only. managed: projects seeds them at the first
-  # start, platform operations change them afterwards, and later changes to projects
-  # have no effect.
-  mode: values
+  # managed: projects seeds projects, members, owners and budgets at the first start,
+  # platform operations and invitations change them afterwards, and later changes to
+  # projects have no effect. values: projects replaces them at every start, and platform
+  # operations change sessions only.
+  mode: managed
   # Keycloak subject identifiers that hold the administrator role, in both modes.
   administrators: []
   # Requests that another person decides: how many may wait for each session and each
@@ -81,6 +81,9 @@ registry:
     waitingPerSession: 5
     waitingPerRequester: 10
     lifetimeHours: 168
+  # Invitations of new members: how many hours a code may be redeemed.
+  invitations:
+    lifetimeHours: 72
 
 # The platform console's Keycloak client heartwood-console.
 console:
@@ -310,6 +313,10 @@ keycloak:
   # Public HTTPS URL of Keycloak and the base of every token issuer.
   # Empty selects the in-cluster Service URL, served with the certificate of the platform CA.
   url: ""
+  # Whether the realm verifies email addresses, which needs an SMTP server in the realm.
+  # Invitations then name the expected verified email address unless the inviter states
+  # that anybody may redeem them.
+  verifyEmail: false
 
 versitygw:
   storage: 5Gi

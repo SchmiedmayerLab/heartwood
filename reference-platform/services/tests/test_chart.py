@@ -1223,17 +1223,45 @@ def test_chart_passes_worker_runtime_inventory_to_control(tmp_path: Path) -> Non
     )
 
 
-def test_the_values_mode_is_the_default() -> None:
+def test_the_managed_mode_is_the_default() -> None:
     configuration = json.loads(
         _named(_render("values.yaml"), "ConfigMap", "heartwood-control")["data"][
             "configuration.json"
         ]
     )
-    assert configuration["registry_mode"] == "values"
+    assert configuration["registry_mode"] == "managed"
     assert configuration["administrators"] == []
+    # Invitations last three days and bind no email address while the realm does not
+    # verify email addresses.
+    assert configuration["invitations"] == {"lifetime_hours": 72, "email_by_default": False}
     # Requests wait in bounded numbers, for a week at most.
     assert configuration["requests"] == {
         "waiting_per_session": 5,
         "waiting_per_requester": 10,
         "lifetime_hours": 168,
     }
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_a_realm_that_verifies_email_binds_invitations_to_email_by_default(verify: bool) -> None:
+    output = subprocess.run(
+        [
+            *_TEMPLATE,
+            "--values",
+            str(_CHART / "values-kind.yaml"),
+            "--set",
+            f"keycloak.verifyEmail={str(verify).lower()}",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    objects = [item for item in yaml.safe_load_all(output) if item is not None]
+    realm = json.loads(
+        _named(objects, "ConfigMap", "keycloak-realm")["data"]["heartwood-realm.json"]
+    )
+    configuration = json.loads(
+        _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    )
+    assert realm["verifyEmail"] is verify
+    assert configuration["invitations"]["email_by_default"] is verify
