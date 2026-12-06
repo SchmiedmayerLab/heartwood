@@ -164,7 +164,7 @@ Without expanding anything, the review shows:
 
 A review that a [control press](../architecture/views.md#control-presses) in an agent view opened names you as the requester, the control and the view's origin, and states that the gateway sends it for you.
 Its result release also shows the size and digest of the control and request it passes to the agent with your input values; the agent receives neither before you approve that release.
-A press review that expires, or whose view the agent replaces, closes without sending anything; press the control again for a new review.
+A press review that expires, whose view the agent replaces, or that was open when the gateway restarted closes without sending anything and says why; press the control again for a new review.
 
 For a [platform job](../operate/platform-contract.md#platform-job-operations), the review also shows the platform's description of the job with its runtime profile, resource limits, data scope and results destination, the plan estimate it refers to or why there is none, the platform project context, and that approval is not admission.
 A cancellation names the earlier job it cancels and states that it undoes no completed work or incurred charges.
