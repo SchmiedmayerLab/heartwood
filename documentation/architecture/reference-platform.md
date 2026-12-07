@@ -179,6 +179,20 @@ Researchers receive no Kubernetes API access.
 Idle culling stops the gateway pod and keeps the volume claim, the session namespace and the OpenShell gateway, so the next start continues the same session.
 Deleting the named server deletes the session, settles its inference reservation and removes its namespace.
 
+### Hosted Gateway Launch
+
+When its configuration names the installation's Gateway (Kubernetes Gateway API), the control service runs each session's gateway itself instead of the Hub:
+
+1. A `session.launch` operation prepares the session as in the Hub flow.
+2. The control service creates the gateway's volume claim and pod, a Service that selects the pod, and an `HTTPRoute` from the session's own host to that Service, all named after the session.
+3. The gateway serves at the root of its session host and signs the researcher in at `<origin>/oauth_callback`.
+4. `session.stop` deletes the route, the Service and the pod and keeps the volume claim; `session.delete` also deletes the claim.
+
+The control service checks each running gateway's [activity report](../operate/platform-contract.md#activity-and-drain) over mutual TLS and stops gateways that stayed idle beyond the project's idle limit, whose only activity is reviews older than the project's review limit, or that reached the project's maximum session duration.
+Before a stop it asks the gateway to drain, and a `busy` answer defers an idle stop; at the maximum duration the gateway stops after a bounded drain grace whatever it answers.
+Each stop is a `session.stop` journal entry with the platform as actor.
+After a restart the control service applies the Services and routes of running gateways again and leaves their pods running.
+
 ### Token Exchange
 
 For platform calls the gateway requests a standard token exchange (RFC 8693) with the scope `svc-<service>` and the audience `heartwood-<service>`, for the control, data and job services, and keeps each exchanged token in memory per scope and audience until shortly before it expires.
@@ -293,6 +307,8 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Researcher names | A keyed identifier of issuer and subject in Hub user names, paths and redirect URIs | Subjects stay out of URLs and access logs |
 | Registry source | Replaced from the chart values at each start by default, or managed at runtime with a one-time seed from them | An operator keeps projects and members in values, and a platform that manages them at runtime changes them without a chart upgrade |
 | Platform authorization | One function decides each operation from the registry and the token kind; console tokens name the person and project tokens make no direct change | The console and the agent path share one decision, and no review in the console or in Heartwood grants platform authority |
+| Gateway launch | The control service creates each session's gateway pod, claim, Service and `HTTPRoute` under names derived from the session | A launch interrupted at any step and repeated yields one of each, and the registry stays the only record of sessions |
+| Idle shutdown | The gateway's own activity report and a drain before each stop, plus a maximum session duration from the pod's age | An agent turn without browser traffic counts as activity, a researcher's command is never cut off between check and stop, and a gateway that never reports idle still stops |
 | Operation journal | Hash-chained entries in the control service's database, written in the transaction that decides an operation and verified at each start | A changed or removed entry before the newest is detected with the functions that the session audit log uses; the journal is not signed, so a party that can write the database can rewrite it or remove its newest entries |
 | Member invitations | Single-use codes shown once to the inviter, kept as digests, redeemed with a console token and bound to a verified email claim by default with `keycloak.verifyEmail` | A person who is not a member yet joins without a Keycloak user lookup, so the control service keeps only `manage-clients`; the code never reaches an agent or the journal |
 | Platform requests | Changes that another person decides, proposed against the registry state they depend on and recorded by the control service until submission | Project tokens and console tokens share the kinds and deciders, and a registry change between the proposal and the submission refuses the submission, which a call that carries only the change could not show |

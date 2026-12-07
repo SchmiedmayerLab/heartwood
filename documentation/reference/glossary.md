@@ -108,6 +108,9 @@ SPDX-License-Identifier: MIT
 **Funnel**
 : An open-source implementation of the GA4GH Task Execution Service; the Kubernetes reference platform runs one Funnel server per project as the executor of batch tasks.
 
+**Gateway API**
+: The Kubernetes routing API whose `Gateway` objects receive traffic and whose `HTTPRoute` objects route hosts and paths to Services; the reference platform's control service creates one `HTTPRoute` per running session.
+
 **GGUF**
 : A single-file model format commonly used with llama.cpp and quantized CPU inference.
 

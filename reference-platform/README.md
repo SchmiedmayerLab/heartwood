@@ -155,15 +155,48 @@ The service decides each operation from the registry and the kind of token alone
 `researcher` names a researcher by researcher identifier; a session operation without it names the caller's own session.
 A token of a project client makes no direct change, and the values mode refuses project, member, invitation, role and allocation changes.
 A refused operation answers HTTP 403 with the reason, an operation on a researcher, project or session that does not exist HTTP 404, a `project.create` of an existing project HTTP 409, and an invalid operation HTTP 422.
-An operation that is carried out answers the `sequence` and the `outcome` of its newest journal entry; `session.launch` adds the `session`, and `member.remove` adds `revoked`.
+An operation that is carried out answers the `sequence` and the `outcome` of its newest journal entry; `session.launch` adds the `session` and, when the service runs the gateways, the session's `origin`, and `member.remove` adds `revoked`.
 When the revocation fails, `revoked` is `false` and the outcome `failed`; the next start completes it, and so does a repeated `member.remove` of the former member by an owner or an administrator.
 
-`session.stop` removes only the session's gateway Secret and its redirect URI; the namespace, the keys and the reservation stay.
-A gateway that is running keeps serving its signed-in researcher, because the Hub owns the gateway pod and the control service cannot stop it; a gateway that stops cannot start again until the next launch, and the next spawn from the Hub writes both again.
+`session.stop` removes the session's gateway Secret and its redirect URI; the namespace, the keys and the reservation stay.
+When the service runs the gateways, as [Hosted Gateways](#hosted-gateways) describes, it also deletes the gateway's route, Service and pod and keeps its volume claim, and `session.delete` removes the volume claim too.
+Otherwise the Hub owns the gateway pod: a gateway that is running keeps serving its signed-in researcher, a gateway that stops cannot start again until the next launch, and the next spawn from the Hub writes both again.
 `member.remove` deletes the membership and marks the member's session in the project for revocation in one transaction, then revokes the session: it removes the namespace with the OpenShell gateway and the sandboxes, which deletes the member's session workspace in that project, settles and deletes the LiteLLM keys, deletes the gateway Secret and ServiceAccount, removes the redirect URI and deletes the session record.
-The volume claim `hw-home-<session>` of the gateway pod stays, because the Hub owns it.
+The volume claim `hw-home-<session>` of a gateway pod that the Hub started stays, because the Hub owns it.
 A launch checks the membership under the session's lock, so a launch that saw the membership before the removal is revoked after it.
 Keycloak still issues and accepts the former member's exchanged tokens until they expire, because it does not consult the registry; the control, data and job services check membership with the registry on every call and refuse them.
+
+#### Hosted Gateways
+
+With the `gateways` table in its configuration, the control service runs each session's Heartwood gateway itself, and the Hub's launch call answers HTTP 409.
+`session.launch` prepares the session as before and then creates four objects in `heartwood-sessions`, each named after the session:
+
+| Object | Name | Content |
+|---|---|---|
+| Volume claim | `hw-home-<session>` | The research and state directories of the gateway |
+| Pod | `hw-gw-<session>` | The hosted gateway image with the ServiceAccount and Secret `hw-gw-<session>`, the host name `hw-gw-<session>` under the Service `hw-gateways`, the web port 8888 and the activity port 8444 |
+| Service | `hw-gw-<session>` | Port 8888 of the session's gateway pod, selected by its session and role labels |
+| `HTTPRoute` | `hw-gw-<session>` | The session's host to that Service, attached to the installation's Gateway, with one path match of `/` |
+
+Each session has its own host from `origin_template`, such as `https://<session>.sessions.example.org`, so pages of different sessions are different browser origins.
+The gateway serves at the root of that origin, accepts proxy headers only from `trusted_proxy_sources`, and its redirect URI is `<origin>/oauth_callback`.
+Because every name derives from the session, a launch that stops at any step and runs again finds what it created and adds only what is missing; a running pod stays as it is, and a pod that finished or is being deleted is replaced.
+At each start the service applies the Service and route of every running gateway of a session again without touching its pod, and stops the gateway pods of sessions it no longer has.
+
+The service reads each running gateway's activity report every `sweep_seconds` from its [activity listener](../documentation/operate/platform-contract.md#activity-and-drain), at `hw-gw-<session>.hw-gateways.heartwood-sessions.svc:8444`.
+It verifies the gateway's serving certificate against the platform CA and presents the client certificate of `activity`, whose authority and subject each gateway's manifest names.
+The limits come from the project's `session_limits`, or from `gateways.limits`:
+
+| Limit | Default | Rule |
+|---|---|---|
+| `idle_seconds` | 3600 | A gateway whose own idle time reached the limit is asked to drain and stopped when it answers `drained` |
+| `review_seconds` | 86400 | A gateway whose only activity is open reviews older than the limit is asked to drain with the limit and stopped when it answers `drained`; the reviews stay in the session journal for the next launch |
+| `maximum_seconds` | 43200 | A gateway whose pod is that old is asked to drain and stopped when it answers `drained`, or after `drain_grace_seconds` (300) whatever it answers |
+
+A `busy` answer keeps the gateway running until a later check.
+A gateway whose listener does not answer is not stopped for idleness, and the maximum duration still applies.
+Each stop is journaled as `session.stop` with the actor and channel `platform` and the rule (`idle`, `review-limit` or `maximum-duration`) as reason, and it keeps the volume claim, the namespace and the OpenShell gateway.
+Exhausting the session's inference reservation stops no gateway; the session's key budget stops its model calls.
 
 #### Platform Requests
 
@@ -256,7 +289,7 @@ The journal entries of such a request carry the gateway's operation identifier a
 #### Operation Journal
 
 The service journals the decision on each operation that an authenticated caller sends, in the transaction that decides it, in the operation journal in its database.
-An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, the `channel` (`console` for a console token, `agent` for a project token), the `operation`, the `outcome`, the `reason` of a refusal or failure, the `decision` it completes, the `request` it decides, withdraws or expires, the `operation_id`, `session` and `proposal_sha256` of a request, the `previous_hash` of the entry before it and its own `entry_hash`.
+An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, or `platform` for the service's own decisions, the `channel` (`console` for a console token, `agent` for a project token, `platform` for the service's own decisions), the `operation`, the `outcome`, the `reason` of a refusal or failure, the `decision` it completes, the `request` it decides, withdraws or expires, the `operation_id`, `session` and `proposal_sha256` of a request, the `previous_hash` of the entry before it and its own `entry_hash`.
 A refused operation has one entry with the outcome `refused`.
 An invitation's entry records `email_bound` instead of the address and the `invitation` identifier; a revocation has an entry with the kind `invitation.revoke`, a redemption one with the kind `invitation.redeem` and the redeemer as actor, a refused redemption one with the outcome `refused`, and an invitation that nobody redeemed before its lifetime ended one with the outcome `expired`.
 A submitted request has an entry with the outcome `waiting`, whose sequence is the request's identifier in `POST /v1/requests/{request}/decision`; its decision, withdrawal or expiry appends an entry with the outcome of the applied operation, `denied`, `withdrawn` or `expired`, whose `request` names it.
