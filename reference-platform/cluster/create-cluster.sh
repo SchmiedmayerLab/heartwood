@@ -37,6 +37,16 @@ agent_sandbox_sha256="725fafdabe6aac202a89dc57f1cfe0e2e92f3164c8c2bd343fffca52f7
 registry_image="registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c"
 registry="${name}-registry.internal"
 
+# A cluster or registry left from an earlier run, for example after kind delete cluster
+# without delete-cluster.sh, would stop this script after the new cluster exists and
+# leave it without a network or registry, so the script refuses before it creates anything.
+clusters="$(kind get clusters)"
+if grep --quiet --line-regexp --fixed-strings -- "${name}" <<<"${clusters}" ||
+  docker container inspect "${name}-registry" >/dev/null 2>&1; then
+  echo "A kind cluster or registry named ${name} exists; remove both with delete-cluster.sh ${name}." >&2
+  exit 1
+fi
+
 downloads="$(mktemp -d)"
 trap 'rm -rf "${downloads}"' EXIT
 
