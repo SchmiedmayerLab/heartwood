@@ -184,9 +184,13 @@ Deleting the named server deletes the session, settles its inference reservation
 When its configuration names the installation's Gateway (Kubernetes Gateway API), the control service runs each session's gateway itself instead of the Hub:
 
 1. A `session.launch` operation prepares the session as in the Hub flow.
-2. The control service creates the gateway's volume claim and pod, a Service that selects the pod, and an `HTTPRoute` from the session's own host to that Service, all named after the session.
+2. The control service creates the gateway's volume claim and pod, a Service that selects the pod, a `BackendTLSPolicy` with which the Gateway data plane verifies the gateway's serving certificate against the platform CA, and an `HTTPRoute` from the session's own host to that Service, all named after the session.
 3. The gateway serves at the root of its session host and signs the researcher in at `<origin>/oauth_callback`.
-4. `session.stop` deletes the route, the Service and the pod and keeps the volume claim; `session.delete` also deletes the claim.
+4. `session.stop` deletes the route, the policy, the Service and the pod and keeps the volume claim; `session.delete` also deletes the claim.
+
+Admission policies pin each route to its session's host, the installation's Gateway, the path `/` and the session's Service, each policy to the gateway's name and the platform CA, and each pod to the shape of a Hub gateway pod without the JupyterHub fields; ReferenceGrants are refused in `heartwood-sessions`.
+A gateway's web port accepts connections from the Gateway data plane only, and its activity port from the control service only.
+The local cluster runs Envoy Gateway; a managed Gateway that supports `BackendTLSPolicy` with a ConfigMap authority in the Service's namespace can take its place.
 
 The control service checks each running gateway's [activity report](../operate/platform-contract.md#activity-and-drain) over mutual TLS and stops gateways that stayed idle beyond the project's idle limit, whose only activity is reviews older than the project's review limit, or that reached the project's maximum session duration, and gateways whose pod failed.
 Before a stop it asks the gateway to drain, and a `busy` answer defers an idle stop; at the maximum duration the gateway stops after a bounded drain grace whatever it answers.

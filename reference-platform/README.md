@@ -169,16 +169,19 @@ Keycloak still issues and accepts the former member's exchanged tokens until the
 #### Hosted Gateways
 
 With the `gateways` table in its configuration, the control service runs each session's Heartwood gateway itself, and the Hub's launch call answers HTTP 409.
-`session.launch` prepares the session as before and then creates four objects in `heartwood-sessions`, each named after the session:
+The chart renders that table with `control.gateways.enabled`, which is off by default.
+`session.launch` prepares the session as before and then creates five objects in `heartwood-sessions`, each named after the session:
 
 | Object | Name | Content |
 |---|---|---|
 | Volume claim | `hw-home-<session>` | The research and state directories of the gateway |
 | Pod | `hw-gw-<session>` | The hosted gateway image with the ServiceAccount and Secret `hw-gw-<session>`, the host name `hw-gw-<session>` under the Service `hw-gateways`, the web port 8888 and the activity port 8444 |
 | Service | `hw-gw-<session>` | Port 8888 of the session's gateway pod, selected by its session and role labels |
+| `BackendTLSPolicy` | `hw-gw-<session>` | The data plane's verification of the gateway's serving certificate for `hw-gw-<session>.hw-gateways.heartwood-sessions.svc` against the platform CA in the ConfigMap `platform-ca` of `heartwood-sessions` |
 | `HTTPRoute` | `hw-gw-<session>` | The session's host to that Service, attached to the installation's Gateway, with one path match of `/` |
 
-Each session has its own host from `origin_template`, such as `https://<session>.sessions.example.org`, so pages of different sessions are different browser origins.
+Each session has its own host `<session>.<control.gateways.sessionDomain>`, so pages of different sessions are different browser origins.
+The data plane needs the policy, because the gateway serves only HTTPS.
 The gateway serves at the root of that origin, accepts proxy headers only from `trusted_proxy_sources`, and its redirect URI is `<origin>/oauth_callback`.
 Because every name derives from the session, a launch that stops at any step and runs again finds what it created and adds only what is missing; a running pod stays as it is, and a pod that finished or is being deleted is replaced.
 A launch returns once the pod exists, before the gateway is ready.
@@ -186,9 +189,10 @@ A running gateway keeps the files of its Secret from its start, so a rotated cli
 At each start the service applies the Service and route of every running gateway of a session again without touching its pod, and stops the gateway pods of sessions that its registry does not hold, for example after its database was restored; their claims stay, because they hold research data, and the service logs a warning that names each session.
 
 The service reads each running gateway's activity report every `sweep_seconds` from its [activity listener](../documentation/operate/platform-contract.md#activity-and-drain), at `hw-gw-<session>.hw-gateways.heartwood-sessions.svc:8444`.
-It verifies the gateway's serving certificate against the platform CA and presents the client certificate of `activity`; each gateway's manifest names that certificate's authority and the subject the service reads from it.
+It verifies the gateway's serving certificate against the platform CA and presents its client certificate from the Secret `heartwood-activity-client`; each gateway's manifest names that certificate's authority and the subject the service reads from it.
+Helm creates the certificate and an authority of its own at the first installation and keeps the Secret on upgrades; the authority's key is not kept, so nothing can issue another client certificate that the gateways accept.
 The service reads the certificate, its key and the authority once at start.
-Each field of a project's `session_limits` replaces the same field of `gateways.limits`, and `session_limits` needs the `gateways` table:
+Each field of a project's `projects[].sessionLimits` replaces the same field of `control.gateways.limits`, and `sessionLimits` needs `control.gateways.enabled`:
 
 | Limit | Default | Rule |
 |---|---|---|
@@ -881,6 +885,7 @@ The data service accepts connections from `heartwood-sessions` and from the cont
 The policy `heartwood-jobs` lets the job service accept connections on port 8443 from `heartwood-sessions` only.
 The proxy accepts researchers' HTTPS connections on port 8443 from anywhere and configuration from the Hub on port 8001, and the Hub accepts TLS connections from the proxy.
 A gateway pod accepts connections on port 8888 from the proxy and the Hub, so gateways reach each other only through the proxy, where each gateway verifies its researcher.
+With `control.gateways.enabled`, a gateway pod also accepts connections on port 8888 from the pods of the Gateway data plane that `control.gateways.dataPlane` selects, and on its activity port 8444 from the control service only.
 
 ### Session Roles and Admission Policies
 
@@ -890,7 +895,7 @@ RBAC cannot name namespaces that are created at run time, so ValidatingAdmission
 
 `heartwood-control-scope` applies to the ServiceAccount `heartwood-control`:
 
-- It writes only in session namespaces, ServiceAccounts and Secrets named `hw-gw-<session>` in `heartwood-sessions`, the subjects of the ClusterRoleBinding `heartwood-openshell-node-reader`, and token reviews.
+- It writes only in session namespaces, ServiceAccounts and Secrets named `hw-gw-<session>` in `heartwood-sessions`, with `control.gateways.enabled` also pods, Services, routes and BackendTLSPolicies named `hw-gw-<session>` and volume claims named `hw-home-<session>` there, the subjects of the ClusterRoleBinding `heartwood-openshell-node-reader`, and token reviews.
 - It creates and deletes only namespaces named `hw-s-<session>`, and a new one carries the label `heartwood.platform/session` and `pod-security.kubernetes.io/enforce=restricted`, at the latest version of that standard.
 - It writes only Secrets of the type `Opaque`.
 - A RoleBinding pairs a fixed ClusterRole with its only allowed subject:
@@ -924,6 +929,15 @@ The policy expects the Job controller to act as the ServiceAccount `kube-system:
 
 `heartwood-session-services` applies to every Service in a namespace that carries the label `heartwood.platform/session`:
 the Service has the type `ClusterIP` and no external address.
+
+With `control.gateways.enabled`, two further policies apply in `heartwood-sessions`.
+`heartwood-control-gateways` applies to the pods and volume claims of the ServiceAccount `heartwood-control` with every check that `heartwood-hub-pods` makes of the Hub's gateway pods, apart from those that concern JupyterHub: the pod carries only its session labels and no annotation, sets only the environment variable `HOME`, uses no host port, and serves its manifest at the root of `https://<session>.<control.gateways.sessionDomain>` with the fixed arguments.
+`heartwood-session-routes` applies to every principal:
+
+- A route is named `hw-gw-<session>`, carries the one host `<session>.<control.gateways.sessionDomain>`, attaches to the installation's Gateway, has one rule with the path match `/` and no header, query or method match, no filter, and one backend, the Service `hw-gw-<session>` of the same namespace at port 8888.
+- A BackendTLSPolicy is named `hw-gw-<session>`, targets the Service `hw-gw-<session>`, and verifies the host name `hw-gw-<session>.hw-gateways.heartwood-sessions.svc` against the ConfigMap `platform-ca` alone.
+- A Service of the control service is named `hw-gw-<session>` and selects only that session's gateway pod at port 8888.
+- No ReferenceGrant is admitted, so no route of another namespace reaches these Services.
 
 ### OpenShell Objects
 
@@ -1064,6 +1078,9 @@ It has no GPU, so an executor container runs there as on any other node.
 The control plane node then carries no taint, so every other workload runs there.
 The local volumes of the cluster are bound to one node, so a worker and an executor of one task on different nodes cannot both start.
 The platform stage of the Kubernetes qualification creates its cluster with this option.
+With `--gateway-api`, `create-cluster.sh` also installs Envoy Gateway v1.10.0 from its pinned release manifest, with the Gateway API resources, and the GatewayClass `heartwood`, whose data plane Service `heartwood-sessions-gateway` in `envoy-gateway-system` receives the session hosts `<session>.sessions.heartwood.test` through the cluster's DNS.
+On such a cluster, `install-chart.sh heartwood --values reference-platform/chart/heartwood-platform/values-kind-gateways.yaml` lets the control service run the session gateways behind the chart's Gateway, with an idle limit of 60 seconds, and `test_hosted_gateways.py` checks them; the module is skipped on other installations.
+It launches a session with a console token and checks its five objects, the sign-in at the session host through the route, the refusal of a second researcher there, the activity report over mutual TLS from the control service, the network policies of both ports after their positive controls, the admission of the gateway pods, routes, Services and BackendTLSPolicies with one refusal for each condition, the restore of a deleted route after a restart of the control service without a restart of the gateway, a launch interrupted by such a restart, and the idle stop with its journal entries and the kept volume.
 `network-policy-controls.sh` runs a reachable-connection control and two blocked-connection controls, one denied by an ingress policy and one by an egress policy.
 A blocked control passes only after three consecutive connection timeouts.
 The reachable control then runs again, and after the policies are deleted both blocked pods must connect.
