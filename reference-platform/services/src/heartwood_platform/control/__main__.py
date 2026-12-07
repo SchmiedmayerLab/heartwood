@@ -93,7 +93,7 @@ class SessionLimitSettings(_Settings):
     idle_seconds: int = Field(default=3600, ge=1, le=2_592_000)
     # Without a review limit, an open review keeps a gateway until the maximum duration.
     review_seconds: int | None = Field(default=21_600, ge=0, le=2_592_000)
-    maximum_seconds: int = Field(default=43_200, ge=1, le=2_592_000)
+    maximum_seconds: int = Field(default=43_200, ge=1, le=_LONGEST_SESSION_SECONDS)
     # After the maximum duration, how long a busy gateway has before it stops anyway.
     drain_grace_seconds: int = Field(default=300, ge=0, le=86_400)
 
@@ -407,7 +407,8 @@ def _activity_client(settings: ActivityClientSettings, ca_file: Path) -> httpx.C
     context = ssl.create_default_context(cafile=ca_file)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(settings.certificate_file, settings.key_file)
-    # A short timeout bounds a sweep over gateways whose listeners do not answer.
+    # A short timeout for each connection, read and write keeps a sweep over gateways
+    # whose listeners do not answer short.
     return httpx.Client(verify=context, timeout=5)
 
 

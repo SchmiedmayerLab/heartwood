@@ -174,10 +174,18 @@ class GatewayCuller:
                 ):
                     continue
             except Exception as error:
-                _LOGGER.warning("a gateway check or stop failed: %s", type(error).__name__)
+                _LOGGER.warning(
+                    "a check or stop of the gateway of session %s failed: %s",
+                    running.session,
+                    type(error).__name__,
+                )
                 continue
             stopped.append((session.id, reason))
         return stopped
+
+    def _current(self, running: RunningGateway) -> bool:
+        """Return whether the judged pod still runs, so a drain reaches no replacement."""
+        return self._gateways.pod_uid(running.session) == running.uid
 
     def _reason(self, running: RunningGateway, limits: SessionLimits) -> StopReason | None:
         session = running.session
@@ -187,6 +195,8 @@ class GatewayCuller:
                 return "maximum-duration"
             # Nothing keeps a gateway past the maximum but the drain grace.
             try:
+                if not self._current(running):
+                    return None
                 drained = self._activity.drain(session, _drain_request(1, 0))
             except ActivityUnavailableError as error:
                 _LOGGER.info("a gateway past its maximum duration did not answer: %s", error)
@@ -205,6 +215,8 @@ class GatewayCuller:
         else:
             return None
         try:
+            if not self._current(running):
+                return None
             answer = self._activity.drain(
                 session, _drain_request(limits.idle_seconds, limits.review_seconds)
             )

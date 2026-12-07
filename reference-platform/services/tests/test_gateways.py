@@ -518,6 +518,15 @@ def test_a_gateway_replaced_during_a_sweep_is_not_stopped(
     monkeypatch.setattr(GatewayPods, "running", lambda _self: judged)
     assert culling.culler.sweep() == []
     assert culling.running() == {session}
+    # The replacement receives no drain, and no stop is journaled.
+    assert culling.activity.drains == []
+    assert all(entry["actor"] != "platform" for entry in platform.journal.entries())
+
+
+def test_a_stop_of_a_replaced_gateway_is_refused(platform: Platform) -> None:
+    session = _launch(platform)
+    assert not platform.operations.platform_stop(_ALICE, "demo", "idle", "uid-of-another-pod")
+    assert f"hw-gw-{session}" in _objects(platform, _PODS)
     entry = platform.journal.entries()[-1]
     assert (entry["actor"], entry["outcome"]) == ("platform", "refused")
     assert entry["reason"] == "the gateway was stopped or replaced"
@@ -556,11 +565,19 @@ def test_session_limits_stop_gateways_before_their_certificates_expire() -> None
         SessionLimitSettings(maximum_seconds=27 * 86_400, drain_grace_seconds=1)
 
 
-def test_an_origin_template_with_another_field_is_refused() -> None:
+@pytest.mark.parametrize(
+    "template",
+    [
+        "https://{session}.{x}.test",
+        "https://{session}.{session.x}.test",
+        "https://{session!r}.test",
+        "https://{session[0]}.test",
+        "https://{session:>20}.test",
+    ],
+)
+def test_an_origin_template_with_another_field_is_refused(template: str) -> None:
     with pytest.raises(ValueError, match="other than session"):
         GatewayPods(
             Kubernetes(httpx.Client()),
-            GatewayPodSettings(
-                **{**SETTINGS.__dict__, "origin_template": "https://{session}.{x}.test"}
-            ),
+            GatewayPodSettings(**{**SETTINGS.__dict__, "origin_template": template}),
         )

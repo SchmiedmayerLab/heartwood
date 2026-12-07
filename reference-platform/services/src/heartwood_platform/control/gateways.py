@@ -16,6 +16,7 @@ creates the pod.
 
 from __future__ import annotations
 
+import string
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -137,12 +138,15 @@ class GatewayPods:
         self._settings = settings
         self._sleep = sleep
         self._clock = clock
+        fields = [
+            (name, spec, conversion)
+            for _, name, spec, conversion in string.Formatter().parse(settings.origin_template)
+            if name is not None
+        ]
+        if any(field != ("session", "", None) for field in fields):
+            raise ValueError("the origin template has a field other than session")
         if "{session}" not in (urlsplit(settings.origin_template).hostname or ""):
             raise ValueError("the origin template names the session in its host")
-        try:
-            settings.origin_template.format(session="session")
-        except (IndexError, KeyError, ValueError):
-            raise ValueError("the origin template has a field other than session") from None
 
     def origin(self, session: str) -> str:
         """Return the browser-visible origin of a session's gateway."""

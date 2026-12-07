@@ -196,7 +196,7 @@ The limits come from the project's `session_limits`, or from `gateways.limits`:
 | `maximum_seconds` | 43200 | A gateway whose pod is that old is asked to drain and stopped when it answers `drained`, or after `drain_grace_seconds` (300) whatever it answers |
 
 The maximum duration and the drain grace together are at most 27 days, so a gateway stops while its 30-day serving certificate is valid.
-A stop by the platform stops only the pod whose activity it judged; when the researcher stopped and launched the session meanwhile, the stop is journaled as `refused`.
+A stop by the platform stops only the pod it judged, and sends no drain to another; when the researcher stopped and launched the session meanwhile, the stop is journaled as `refused`.
 
 A `busy` answer keeps the gateway running until a later check.
 A gateway whose listener does not answer is not stopped for idleness, and the maximum duration still applies.
