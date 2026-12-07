@@ -14,6 +14,7 @@ import logging
 import ssl
 import sys
 import tempfile
+import threading
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -21,7 +22,8 @@ from typing import Any, Literal, Self
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from cryptography import x509
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.applications import Starlette
 
 from heartwood_platform.common.kubernetes import Kubernetes, in_cluster_client
@@ -31,12 +33,20 @@ from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
+from heartwood_platform.control.gateways import (
+    ACTIVITY_PORT,
+    GatewayPods,
+    GatewayPodSettings,
+    ParentGateway,
+)
 from heartwood_platform.control.hosted import (
     WORKER_WORKSPACE,
+    ActivityListener,
     HostedGateway,
     HostedGatewaySettings,
     sandbox_digests,
 )
+from heartwood_platform.control.idle import ActivityClient, GatewayCuller, SessionLimits
 from heartwood_platform.control.inference import (
     InferenceSetupError,
     ManagedInference,
@@ -74,6 +84,23 @@ class KeycloakSettings(_Settings):
     client_secret_file: Path
 
 
+class SessionLimitSettings(_Settings):
+    """How long a project's gateways may stay idle, keep only open reviews, or run at all."""
+
+    idle_seconds: int = Field(default=3600, ge=1, le=2_592_000)
+    # Without a review limit, an open review keeps a gateway until the maximum duration.
+    review_seconds: int | None = Field(default=86_400, ge=0, le=2_592_000)
+    maximum_seconds: int = Field(default=43_200, ge=1, le=2_592_000)
+    # After the maximum duration, how long a busy gateway has before it stops anyway.
+    drain_grace_seconds: int = Field(default=300, ge=0, le=86_400)
+
+    def limits(self) -> SessionLimits:
+        """Return the limits for the culler."""
+        return SessionLimits(
+            self.idle_seconds, self.review_seconds, self.maximum_seconds, self.drain_grace_seconds
+        )
+
+
 class ProjectSettings(_Settings):
     """One project of the registry."""
 
@@ -84,6 +111,8 @@ class ProjectSettings(_Settings):
     owners: frozenset[Subject] = frozenset()
     # The amounts allocated to each category of the project's work.
     budgets: dict[Category, Amount] = Field(default_factory=dict)
+    # The project's session limits; without them, the deployment's apply.
+    session_limits: SessionLimitSettings | None = None
 
 
 class RouteModelSettings(_Settings):
@@ -164,6 +193,52 @@ class GatewayTlsSettings(_Settings):
     service: str = Field(pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 
+class ParentGatewaySettings(_Settings):
+    """The installation's Gateway, to which every session route attaches."""
+
+    name: str = Field(pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+    namespace: str = Field(pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+    section: str | None = Field(default=None, pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+class ActivityClientSettings(_Settings):
+    """The client certificate with which the control service calls the activity listeners."""
+
+    certificate_file: Path
+    key_file: Path
+    # The authority of the client certificate, which each gateway receives.
+    ca_file: Path
+    # The client certificate's subject, in RFC 4514 form, which each gateway expects.
+    subject: str
+
+    @field_validator("subject")
+    @classmethod
+    def _subject(cls, subject: str) -> str:
+        if not x509.Name.from_rfc4514_string(subject).rdns:
+            raise ValueError("the subject names at least one attribute")
+        return subject
+
+
+class GatewaySettings(_Settings):
+    """How the control service runs each session's hosted gateway itself."""
+
+    image: str = Field(pattern=r"^[^@\s]+@sha256:[0-9a-f]{64}$")
+    # The origin of a session, with ``{session}`` in its host, such as
+    # ``https://{session}.sessions.example.org``.
+    origin_template: str = Field(pattern=r"^https://[^/\s]*\{session\}[^/\s]*$")
+    parent: ParentGatewaySettings
+    # The addresses of the Gateway data plane, from which a gateway accepts proxy headers.
+    trusted_proxy_sources: tuple[str, ...] = Field(min_length=1)
+    resources: dict[str, dict[str, str]]
+    init_resources: dict[str, dict[str, str]]
+    storage_capacity: str = Field(pattern=r"^[1-9][0-9]*(Mi|Gi|Ti)$")
+    storage_class: str | None = None
+    activity: ActivityClientSettings
+    limits: SessionLimitSettings = SessionLimitSettings()
+    # How often the control service checks the running gateways.
+    sweep_seconds: float = Field(default=60.0, ge=1, le=3600)
+
+
 class Settings(_Settings):
     """The configuration file of the control service."""
 
@@ -204,6 +279,8 @@ class Settings(_Settings):
     inference: InferenceSettings
     # How project data volumes are filled; without it, sessions get none.
     project_data: ProjectDataSettings | None = None
+    # How the control service runs the sessions' gateways; without it, a spawner does.
+    gateways: GatewaySettings | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
@@ -314,8 +391,16 @@ def load_registry(
     registry.mark_seeded()
 
 
-def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
-    """Assemble the application from its configuration."""
+def _activity_client(settings: ActivityClientSettings, ca_file: Path) -> httpx.Client:
+    """Return a client that trusts the platform CA alone and presents the client certificate."""
+    context = ssl.create_default_context(cafile=ca_file)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(settings.certificate_file, settings.key_file)
+    return httpx.Client(verify=context, timeout=30)
+
+
+def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, GatewayCuller | None]:
+    """Assemble the application, and the culler of the gateways it runs, from its configuration."""
     ledger = Ledger(settings.database, settings.synthetic_prices.denomination)
     registry = Registry(settings.database, managed=settings.registry_mode == "managed")
     journal = Journal(settings.database)
@@ -366,12 +451,41 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
         registry.session_ids,
     )
     supervisor, sandbox = sandbox_digests(openshell_objects)
+    configured = settings.gateways
+    gateways = (
+        None
+        if configured is None
+        else GatewayPods(
+            kubernetes,
+            GatewayPodSettings(
+                namespace=namespaces.gateway_namespace,
+                service=settings.gateway_tls.service,
+                image=configured.image,
+                origin_template=configured.origin_template,
+                parent=ParentGateway(
+                    configured.parent.name, configured.parent.namespace, configured.parent.section
+                ),
+                trusted_proxy_sources=configured.trusted_proxy_sources,
+                resources=configured.resources,
+                init_resources=configured.init_resources,
+                storage_capacity=configured.storage_capacity,
+                storage_class=configured.storage_class,
+            ),
+        )
+    )
     hosted = HostedGateway(
         settings.hosted,
         issuer=settings.keycloak.issuer,
         supervisor=supervisor,
         sandbox=sandbox,
         models=route_models(settings),
+        activity=None
+        if configured is None
+        else ActivityListener(
+            ACTIVITY_PORT,
+            configured.activity.subject,
+            configured.activity.ca_file.read_text(encoding="utf-8"),
+        ),
     )
     project_data = (
         None
@@ -405,8 +519,11 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
             settings.gateway_tls.service,
             namespaces.gateway_namespace,
         ),
+        gateways=gateways,
     )
     launches.reconcile_grants()
+    # Running gateways keep their pods across a restart of the control service.
+    launches.reconcile_gateways()
     operations = Operations(
         registry,
         journal,
@@ -425,7 +542,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
             ),
         ),
     )
-    return create_app(
+    application = create_app(
         launches,
         ResearcherTokens(
             settings.keycloak.issuer,
@@ -461,13 +578,38 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
             ),
         ),
     )
+    if configured is None or gateways is None:
+        return application, None
+    limits = {
+        project.id: project.session_limits.limits()
+        for project in settings.projects
+        if project.session_limits is not None
+    }
+    culler = GatewayCuller(
+        gateways,
+        ActivityClient(
+            _activity_client(configured.activity, namespaces.platform_ca_file),
+            gateways.activity_host,
+        ),
+        registry.sessions,
+        lambda project: limits.get(project, configured.limits.limits()),
+        operations,
+    )
+    return application, culler
 
 
 def main() -> None:
     """Serve the control service with the configuration file named on the command line."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     settings = Settings.model_validate_json(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    application = build(settings, Kubernetes(in_cluster_client()))
+    application, culler = build(settings, Kubernetes(in_cluster_client()))
+    if culler is not None and settings.gateways is not None:
+        threading.Thread(
+            target=culler.run,
+            args=(settings.gateways.sweep_seconds, threading.Event()),
+            name="gateway-culler",
+            daemon=True,
+        ).start()
     serve(application, settings.tls)
 
 

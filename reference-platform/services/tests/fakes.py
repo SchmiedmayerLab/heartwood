@@ -297,6 +297,8 @@ class FakeKubernetes:
         self.deletions: list[tuple[str, str | None]] = []
         # Every created object as the request carried it.
         self.posted: list[dict[str, Any]] = []
+        # The creation time that the API server records for each new object.
+        self.created_at = "2026-11-19T12:00:00Z"
 
     def client(self) -> httpx.Client:
         transport = httpx.MockTransport(self._handle)
@@ -331,6 +333,7 @@ class FakeKubernetes:
                 return httpx.Response(409)
             self._created += 1
             body["metadata"]["uid"] = f"uid-{self._created}"
+            body["metadata"].setdefault("creationTimestamp", self.created_at)
             if body.get("kind") == "Job" and self.job_outcomes:
                 outcome = self.job_outcomes.pop(0)
                 body["status"] = {"conditions": [{"type": outcome, "status": "True"}]}

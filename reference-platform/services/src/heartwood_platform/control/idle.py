@@ -1,0 +1,214 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Idle shutdown of hosted gateways from their own activity reports.
+
+The control service reads each running gateway's ``heartwood.gateway-activity.v1`` from
+its activity listener over mutual TLS and asks the gateway to drain before it stops it:
+
+- a gateway whose measured idle time reached the project's idle limit, or whose only
+  activity is open reviews older than the project's review limit, is stopped after it
+  answers ``drained``; ``busy`` keeps it running;
+- a gateway that reached the project's maximum session duration is asked to drain and
+  stopped once it answers ``drained`` or the drain grace has passed, whatever it reports.
+
+A gateway whose listener does not answer is not stopped for idleness; the maximum
+duration still applies. Each stop is a ``session.stop`` journal entry with the platform
+as actor and the rule as reason.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Literal, Protocol
+
+import httpx
+from pydantic import ValidationError
+
+from heartwood.schemas.gateway_activity import (
+    GatewayActivity,
+    GatewayDrainRequest,
+    GatewayDrainResult,
+)
+from heartwood_platform.control.gateways import ACTIVITY_PORT, GatewayPods, RunningGateway
+from heartwood_platform.control.registry import Session
+
+_LOGGER = logging.getLogger(__name__)
+
+StopReason = Literal["idle", "review-limit", "maximum-duration"]
+
+
+@dataclass(frozen=True)
+class SessionLimits:
+    """How long a project's gateways may stay idle, keep only reviews, or run at all."""
+
+    idle_seconds: int
+    # Without a review limit, an open review keeps the gateway until the maximum duration.
+    review_seconds: int | None
+    maximum_seconds: int
+    # After the maximum duration, how long a busy gateway has before it stops anyway.
+    drain_grace_seconds: int
+
+
+class ActivityUnavailableError(Exception):
+    """The gateway's activity listener did not answer with a valid message."""
+
+
+class ActivityClient:
+    """Calls the activity listeners of the session gateways."""
+
+    def __init__(self, client: httpx.Client, host: Callable[[str], str]) -> None:
+        """Use ``client``, which presents the control service's client certificate.
+
+        ``host`` returns the name under which a session's gateway serves its listener,
+        which its serving certificate carries.
+        """
+        self._client = client
+        self._host = host
+
+    def _url(self, session: str, path: str) -> str:
+        return f"https://{self._host(session)}:{ACTIVITY_PORT}{path}"
+
+    def activity(self, session: str) -> GatewayActivity:
+        """Return the activity report of a session's gateway."""
+        try:
+            response = self._client.get(self._url(session, "/platform/activity"))
+            response.raise_for_status()
+            return GatewayActivity.model_validate_json(response.content)
+        except (httpx.HTTPError, ValidationError) as error:
+            raise ActivityUnavailableError(type(error).__name__) from None
+
+    def drain(self, session: str, request: GatewayDrainRequest) -> GatewayDrainResult:
+        """Ask a session's gateway to close command admission and return its answer."""
+        try:
+            response = self._client.post(
+                self._url(session, "/platform/drain"),
+                content=request.model_dump_json(),
+                headers={"Content-Type": "application/json"},
+            )
+            response.raise_for_status()
+            return GatewayDrainResult.model_validate_json(response.content)
+        except (httpx.HTTPError, ValidationError) as error:
+            raise ActivityUnavailableError(type(error).__name__) from None
+
+
+class PlatformStops(Protocol):
+    """Journals and carries out a stop that the platform decided."""
+
+    def platform_stop(self, subject: str, project: str, reason: StopReason) -> object:
+        """Stop a session's gateway with the platform as actor."""
+
+
+def _drain_request(idle_seconds: int, review_seconds: int | None) -> GatewayDrainRequest:
+    return GatewayDrainRequest(
+        schema_version="heartwood.gateway-drain-request.v1",
+        idle_limit_seconds=idle_seconds,
+        review_limit_seconds=review_seconds,
+    )
+
+
+def _only_old_reviews(report: GatewayActivity, review_seconds: int | None) -> bool:
+    """Return whether open reviews older than the review limit are the only activity."""
+    return (
+        review_seconds is not None
+        and report.open_reviews > 0
+        and (report.oldest_review_age_seconds or 0) >= review_seconds
+        and not (
+            report.commands
+            or report.running_turns
+            or report.outside_operations.submitting
+            or report.outside_operations.unknown
+            or report.client_connections
+        )
+    )
+
+
+class GatewayCuller:
+    """Decides which running gateways stop, and stops them through the journal."""
+
+    def __init__(
+        self,
+        gateways: GatewayPods,
+        activity: ActivityClient,
+        sessions: Callable[[], list[Session]],
+        limits: Callable[[str], SessionLimits],
+        stops: PlatformStops,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        """Cull the gateways of ``sessions`` under each project's ``limits``."""
+        self._gateways = gateways
+        self._activity = activity
+        self._sessions = sessions
+        self._limits = limits
+        self._stops = stops
+        self._clock = clock
+
+    def sweep(self) -> list[tuple[str, StopReason]]:
+        """Check every running gateway once and return the sessions it stopped."""
+        sessions = {session.id: session for session in self._sessions()}
+        stopped: list[tuple[str, StopReason]] = []
+        for running in self._gateways.running():
+            session = sessions.get(running.session)
+            if session is None:
+                # A pod without a session, such as one left by a deletion that failed.
+                self._gateways.stop(running.session)
+                continue
+            reason = self._reason(running, self._limits(session.project))
+            if reason is None:
+                continue
+            try:
+                self._stops.platform_stop(session.subject, session.project, reason)
+            except Exception as error:
+                # The next sweep tries again.
+                _LOGGER.warning("a platform stop failed: %s", type(error).__name__)
+                continue
+            stopped.append((session.id, reason))
+        return stopped
+
+    def _reason(self, running: RunningGateway, limits: SessionLimits) -> StopReason | None:
+        session = running.session
+        age = self._clock() - running.created_at
+        if age >= timedelta(seconds=limits.maximum_seconds):
+            if age >= timedelta(seconds=limits.maximum_seconds + limits.drain_grace_seconds):
+                return "maximum-duration"
+            # Nothing keeps a gateway past the maximum but the drain grace.
+            try:
+                drained = self._activity.drain(session, _drain_request(1, 0))
+            except ActivityUnavailableError:
+                return None
+            return "maximum-duration" if drained.status == "drained" else None
+        try:
+            report = self._activity.activity(session)
+        except ActivityUnavailableError as error:
+            _LOGGER.info("the activity of a gateway is unknown: %s", error)
+            return None
+        reason: StopReason
+        if report.idle_seconds >= limits.idle_seconds:
+            reason = "idle"
+        elif _only_old_reviews(report, limits.review_seconds):
+            reason = "review-limit"
+        else:
+            return None
+        try:
+            answer = self._activity.drain(
+                session, _drain_request(limits.idle_seconds, limits.review_seconds)
+            )
+        except ActivityUnavailableError:
+            return None
+        return reason if answer.status == "drained" else None
+
+    def run(self, interval_seconds: float, stopped: threading.Event) -> None:
+        """Sweep every interval until ``stopped`` is set."""
+        while not stopped.wait(interval_seconds):
+            try:
+                self.sweep()
+            except Exception as error:
+                # The Kubernetes API or the registry failed; the next sweep tries again.
+                _LOGGER.warning("a gateway sweep failed: %s", type(error).__name__)

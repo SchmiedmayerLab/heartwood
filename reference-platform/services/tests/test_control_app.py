@@ -39,6 +39,7 @@ from heartwood_platform.control.__main__ import Settings
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
+from heartwood_platform.control.gateways import GatewayPods, GatewayPodSettings
 from heartwood_platform.control.inference import ManagedInference, RouteModel, SessionRoute
 from heartwood_platform.control.invitations import InvitationPolicy, Invitations
 from heartwood_platform.control.journal import Journal
@@ -125,6 +126,7 @@ class Platform:
         prices: PriceSheet | None = None,
         *,
         grants: dict[str, MountedDataset] | None = None,
+        gateways: GatewayPodSettings | None = None,
     ) -> None:
         self.key = SigningKey()
         self.keycloak = FakeKeycloak()
@@ -214,6 +216,9 @@ class Platform:
                 "heartwood-sessions",
                 clock=lambda: _NOW,
             ),
+            gateways=None
+            if gateways is None
+            else GatewayPods(Kubernetes(self.kubernetes.client()), gateways),
         )
         self.journal = Journal(directory / "control.sqlite3")
         # The time of platform requests and invitations, which tests move forward.

@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from heartwood_platform.common.tokens import ConsoleUser, Researcher
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
+from heartwood_platform.control.idle import StopReason
 from heartwood_platform.control.invitations import Invitations
 from heartwood_platform.control.journal import Channel, Journal, Outcome
 from heartwood_platform.control.launch import LaunchService, NoSessionError
@@ -129,7 +130,7 @@ class LaunchSession(_SessionOperation):
 
 
 class StopSession(_SessionOperation):
-    """Remove a session's gateway Secret and redirect URI until its next launch."""
+    """Stop a session's gateway until its next launch, keeping its volumes and namespace."""
 
     kind: Literal["session.stop"]
 
@@ -399,6 +400,44 @@ class Operations:
         assert isinstance(operation, _SessionOperation)
         return self._session(operation, target, complete)
 
+    def platform_stop(self, subject: str, project: str, reason: StopReason) -> Result:
+        """Stop a session's gateway with the platform as actor, journaled like a person's stop.
+
+        The accepted entry and the outcome entry carry the actor ``platform``, the channel
+        ``platform`` and the rule that stopped the gateway as their reason.
+        """
+        recorded = {
+            "kind": "session.stop",
+            "project": project,
+            "researcher": self._researcher_id(subject),
+        }
+
+        def append(outcome: Outcome, decision: int | None = None, why: str = reason) -> int:
+            with self._registry.change() as state:
+                entry = self._journal.append(
+                    state.connection,
+                    recorded_at=self._clock(),
+                    actor="platform",
+                    channel="platform",
+                    operation=recorded,
+                    outcome=outcome,
+                    reason=why,
+                    decision=decision,
+                )
+            sequence = entry["sequence"]
+            assert isinstance(sequence, int)
+            return sequence
+
+        accepted = append("accepted")
+        try:
+            self._launches.stop(subject, project)
+        except NoSessionError:
+            return Result(append("refused", accepted, "no session"), "refused")
+        except BaseException:
+            append("failed", accepted)
+            raise
+        return Result(append("applied", accepted))
+
     def _refusal(
         self,
         operation: Operation,
@@ -515,7 +554,11 @@ class Operations:
         details: dict[str, object] = {}
         try:
             if isinstance(operation, LaunchSession):
-                details["session"] = self._launches.prepare(subject, operation.project).session
+                session = self._launches.launch(subject, operation.project).session
+                details["session"] = session
+                origin = self._launches.origin(session)
+                if origin is not None:
+                    details["origin"] = origin
             elif isinstance(operation, StopSession):
                 self._launches.stop(subject, operation.project)
             else:

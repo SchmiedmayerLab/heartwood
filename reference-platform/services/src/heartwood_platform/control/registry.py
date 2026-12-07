@@ -422,6 +422,14 @@ class Registry:
             ).fetchall()
         return [Session(row[0], row[1], row[2], datetime.fromisoformat(row[3])) for row in rows]
 
+    def sessions(self) -> list[Session]:
+        """Return every session."""
+        with self._transaction() as connection:
+            rows = connection.execute(
+                "SELECT id, subject, project_id, created_at FROM session ORDER BY id"
+            ).fetchall()
+        return [Session(row[0], row[1], row[2], datetime.fromisoformat(row[3])) for row in rows]
+
     def session_ids(self) -> list[str]:
         """Return the identifiers of all sessions."""
         with self._transaction() as connection:
