@@ -173,3 +173,11 @@ claim, Service, route and BackendTLSPolicy.
 {{- end -}}
 {{- range $index, $resource := $resources }}{{ if $index }}, {{ end }}'{{ $resource }}'{{ end -}}
 {{- end }}
+
+{{- /* The data plane addresses of control.gateways, which may not be empty. */ -}}
+{{- define "heartwood.trustedProxySources" -}}
+{{- if not .trustedProxySources -}}
+{{- fail "control.gateways.trustedProxySources must name the addresses of the Gateway data plane" -}}
+{{- end -}}
+{{- .trustedProxySources | toJson -}}
+{{- end }}

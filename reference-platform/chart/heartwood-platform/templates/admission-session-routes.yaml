@@ -74,7 +74,8 @@ spec:
         && (has(object.spec.parentRefs[0].namespace) && object.spec.parentRefs[0].namespace == {{ $parent.namespace | default .Release.Namespace | toJson }})
         && (!has(object.spec.parentRefs[0].group) || object.spec.parentRefs[0].group == 'gateway.networking.k8s.io')
         && (!has(object.spec.parentRefs[0].kind) || object.spec.parentRefs[0].kind == 'Gateway')
-        && (!has(object.spec.parentRefs[0].sectionName) || object.spec.parentRefs[0].sectionName == {{ $parent.listener | toJson }})
+        && has(object.spec.parentRefs[0].sectionName) && object.spec.parentRefs[0].sectionName == {{ $parent.listener | toJson }}
+        && !has(object.spec.useDefaultGateways)
         && !has(object.spec.parentRefs[0].port)
         && size(object.spec.rules) == 1
         && !has(object.spec.rules[0].filters)

@@ -70,7 +70,7 @@ def test_the_overlay_configures_the_control_service_to_run_the_gateways(
         "https",
     )
     assert gateways.trusted_proxy_sources == ("10.244.0.0/16",)
-    assert gateways.limits.idle_seconds == 60
+    assert gateways.limits.idle_seconds == 300
     assert str(gateways.activity.certificate_file).startswith("/etc/heartwood-control/activity/")
     spec = _named(objects, "StatefulSet", "heartwood-control")["spec"]["template"]["spec"]
     mounts = {mount["name"]: mount for mount in spec["containers"][0]["volumeMounts"]}
@@ -145,17 +145,21 @@ def test_the_gateway_ports_admit_only_the_data_plane_and_the_control_service(
     for rule in policy["spec"]["ingress"]:
         for port in rule["ports"]:
             by_port.setdefault(port["port"], []).extend(rule["from"])
-    assert {
-        "namespaceSelector": {
-            "matchLabels": {"kubernetes.io/metadata.name": "envoy-gateway-system"}
-        },
-        "podSelector": {
-            "matchLabels": {
-                "app.kubernetes.io/name": "envoy",
-                "gateway.envoyproxy.io/owning-gateway-name": "heartwood-sessions",
-            }
-        },
-    } in by_port[8888]
+    # The data plane alone, and neither the Hub nor its proxy.
+    assert by_port[8888] == [
+        {
+            "namespaceSelector": {
+                "matchLabels": {"kubernetes.io/metadata.name": "envoy-gateway-system"}
+            },
+            "podSelector": {
+                "matchLabels": {
+                    "app.kubernetes.io/name": "envoy",
+                    "gateway.envoyproxy.io/owning-gateway-name": "heartwood-sessions",
+                    "gateway.envoyproxy.io/owning-gateway-namespace": "heartwood-platform",
+                }
+            },
+        }
+    ]
     (control,) = by_port[8444]
     assert control["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "control"
     assert control["namespaceSelector"]["matchLabels"] == {
@@ -200,6 +204,8 @@ def test_a_project_carries_its_session_limits() -> None:
         ("control.gateways.sessionDomain=", "sessionDomain"),
         ("control.gateways.gateway.className=", "className"),
         ("control.gateways.gateway.namespace=elsewhere", "another namespace"),
+        ("control.gateways.dataPlane.podLabels=null", "podLabels"),
+        ("control.gateways.trustedProxySources=null", "trustedProxySources"),
     ],
 )
 def test_incomplete_gateway_values_fail_the_rendering(setting: str, message: str) -> None:

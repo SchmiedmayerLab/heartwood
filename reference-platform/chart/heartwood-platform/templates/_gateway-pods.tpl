@@ -61,10 +61,11 @@ spec:
         !variables.pod || (variables.session.matches('^[a-z0-9]{1,40}$')
         && has(object.spec.serviceAccountName)
         && object.spec.serviceAccountName == 'hw-gw-' + variables.session
-        && object.metadata.labels['heartwood.platform/role'] == 'hosted-gateway')
-      message: a gateway pod carries its session label and the role hosted-gateway, and uses the ServiceAccount hw-gw-<session>
-    # The proxy and the Hub reach a gateway by its name under the gateways' Service, which
-    # its serving certificate carries.
+        && object.metadata.labels['heartwood.platform/role'] == 'hosted-gateway'{{ if not $hub }}
+        && object.metadata.name == 'hw-gw-' + variables.session{{ end }})
+      message: a gateway pod carries its session label and the role hosted-gateway, and uses the ServiceAccount hw-gw-<session>{{ if not $hub }}, whose name it has{{ end }}
+    # Clients reach a gateway by its name under the gateways' Service, which its serving
+    # certificate carries.
     - expression: >-
         !variables.pod || (has(object.spec.hostname) && object.spec.hostname == 'hw-gw-' + variables.session
         && has(object.spec.subdomain) && object.spec.subdomain == {{ include "heartwood.gatewayService" $c | toJson }}
