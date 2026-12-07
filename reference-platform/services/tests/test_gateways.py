@@ -16,7 +16,7 @@ from typing import Any
 import httpx
 import pytest
 from heartwood_platform.common.kubernetes import Kubernetes
-from heartwood_platform.control.__main__ import GatewaySettings
+from heartwood_platform.control.__main__ import GatewaySettings, SessionLimitSettings
 from heartwood_platform.control.gateways import (
     GatewayPods,
     GatewayPodSettings,
@@ -229,7 +229,7 @@ def test_a_restart_restores_routes_without_restarting_running_pods(platform: Pla
     del platform.kubernetes.objects[f"{_ROUTES}/{name}"]
     # A pod whose session no longer exists, such as after a failed deletion.
     orphan = GatewayPods(Kubernetes(platform.kubernetes.client()), SETTINGS).pod("0123456789abcdef")
-    orphan["metadata"]["creationTimestamp"] = "2026-11-19T11:00:00Z"
+    orphan["metadata"] |= {"creationTimestamp": "2026-11-19T11:00:00Z", "uid": "uid-orphan"}
     platform.kubernetes.objects[f"{_PODS}/hw-gw-0123456789abcdef"] = orphan
 
     platform.launches.reconcile_gateways()
@@ -500,4 +500,67 @@ def test_gateway_settings_name_the_session_in_the_origin_host() -> None:
     with pytest.raises(ValidationError):
         GatewaySettings.model_validate(
             values | {"activity": values["activity"] | {"subject": "not a name"}}
+        )
+
+
+def test_a_gateway_replaced_during_a_sweep_is_not_stopped(
+    culling: Culling, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    platform = culling.platform
+    session = _launch(platform)
+    culling.activity.reports[session] = _report(idle_seconds=600)
+    pods = GatewayPods(Kubernetes(platform.kubernetes.client()), SETTINGS)
+    judged = pods.running()
+
+    # The researcher stops and launches again after the culler listed the pod.
+    _run(platform, "session.stop")
+    _launch(platform)
+    monkeypatch.setattr(GatewayPods, "running", lambda _self: judged)
+    assert culling.culler.sweep() == []
+    assert culling.running() == {session}
+    entry = platform.journal.entries()[-1]
+    assert (entry["actor"], entry["outcome"]) == ("platform", "refused")
+    assert entry["reason"] == "the gateway was stopped or replaced"
+
+
+def test_a_failing_gateway_leaves_the_others_to_the_sweep(culling: Culling) -> None:
+    platform = culling.platform
+    alice, bob = _launch(platform, _ALICE), _launch(platform, _BOB)
+    for session in (alice, bob):
+        culling.activity.reports[session] = _report(idle_seconds=600)
+    # Alice's stop fails at the Kubernetes API; Bob's gateway is still stopped.
+    platform.kubernetes.failing.add(("DELETE", f"{_ROUTES}/hw-gw-{alice}"))
+    assert culling.culler.sweep() == [(bob, "idle")]
+    outcomes = [entry["outcome"] for entry in platform.journal.entries()[-4:]]
+    assert outcomes == ["accepted", "failed", "accepted", "applied"]
+    assert culling.running() == {alice}
+    platform.kubernetes.failing.clear()
+    assert culling.culler.sweep() == [(alice, "idle")]
+
+
+def test_a_launch_replaces_a_pod_that_is_being_deleted(platform: Platform) -> None:
+    session = _launch(platform)
+    pod_path = f"{_PODS}/hw-gw-{session}"
+    first = platform.kubernetes.objects[pod_path]["metadata"]["uid"]
+    platform.kubernetes.objects[pod_path]["metadata"]["deletionTimestamp"] = "2026-11-19T12:01:00Z"
+    gateways = GatewayPods(Kubernetes(platform.kubernetes.client()), SETTINGS)
+    # A pod that is being deleted no longer counts as running.
+    assert gateways.running() == []
+    _launch(platform)
+    assert platform.kubernetes.objects[pod_path]["metadata"]["uid"] != first
+
+
+def test_session_limits_stop_gateways_before_their_certificates_expire() -> None:
+    SessionLimitSettings(maximum_seconds=27 * 86_400, drain_grace_seconds=0)
+    with pytest.raises(ValidationError):
+        SessionLimitSettings(maximum_seconds=27 * 86_400, drain_grace_seconds=1)
+
+
+def test_an_origin_template_with_another_field_is_refused() -> None:
+    with pytest.raises(ValueError, match="other than session"):
+        GatewayPods(
+            Kubernetes(httpx.Client()),
+            GatewayPodSettings(
+                **{**SETTINGS.__dict__, "origin_template": "https://{session}.{x}.test"}
+            ),
         )

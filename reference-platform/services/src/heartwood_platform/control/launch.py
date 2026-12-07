@@ -202,7 +202,7 @@ class LaunchService:
         self._project_data = project_data
         self._certificates = certificates
         self._gateways = gateways
-        # A launch waits for the session's gateway. A deletion that ran meanwhile
+        # A launch waits for the session's namespace. A deletion that ran meanwhile
         # would leave what the launch writes afterwards, so both hold one lock for
         # each researcher and project.
         self._locks: dict[tuple[str, str], threading.Lock] = {}
@@ -417,17 +417,24 @@ class LaunchService:
         )
         return launch
 
-    def stop(self, subject: str, project: str) -> None:
+    def stop(self, subject: str, project: str, *, pod: str | None = None) -> None:
         """Stop a session until its next launch, keeping its namespace, keys and reservation.
 
         The gateway's route, Service and pod are deleted when the service runs them, and
         its volume claim stays. The gateway Secret and the redirect URI are removed, so
         the gateway can neither start again nor sign a researcher in; the next launch
-        writes both again.
+        writes both again. With ``pod``, only that gateway pod is stopped: a session whose
+        gateway was stopped or replaced meanwhile answers ``NoSessionError``.
         """
         with self._serialized(subject, project):
             session = self._registry.session(subject, project)
             if session is None:
+                raise NoSessionError
+            if (
+                pod is not None
+                and self._gateways is not None
+                and self._gateways.pod_uid(session.id) != pod
+            ):
                 raise NoSessionError
             if self._gateways is not None:
                 self._gateways.stop(session.id)
@@ -451,7 +458,8 @@ class LaunchService:
 
         Each session of a current member is prepared again under its lock, which writes
         the new secret into its gateway Secret. A running gateway keeps the previous
-        secret, which Keycloak no longer accepts, until its server starts again. A
+        secret, which Keycloak no longer accepts, until its server starts again; a gateway
+        that the control service runs starts again at its next stop and launch. A
         session that cannot be prepared is reported, and the others are still rewritten.
         """
         if not self._registry.has_project(project):

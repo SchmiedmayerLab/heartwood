@@ -400,11 +400,13 @@ class Operations:
         assert isinstance(operation, _SessionOperation)
         return self._session(operation, target, complete)
 
-    def platform_stop(self, subject: str, project: str, reason: StopReason) -> Result:
+    def platform_stop(self, subject: str, project: str, reason: StopReason, pod: str) -> bool:
         """Stop a session's gateway with the platform as actor, journaled like a person's stop.
 
         The accepted entry and the outcome entry carry the actor ``platform``, the channel
-        ``platform`` and the rule that stopped the gateway as their reason.
+        ``platform`` and the rule that stopped the gateway as their reason. Only the pod
+        with the UID ``pod``, which the rule judged, is stopped; a stop of a gateway that
+        was replaced meanwhile is refused. Return whether the gateway was stopped.
         """
         recorded = {
             "kind": "session.stop",
@@ -430,13 +432,15 @@ class Operations:
 
         accepted = append("accepted")
         try:
-            self._launches.stop(subject, project)
+            self._launches.stop(subject, project, pod=pod)
         except NoSessionError:
-            return Result(append("refused", accepted, "no session"), "refused")
+            append("refused", accepted, "the gateway was stopped or replaced")
+            return False
         except BaseException:
             append("failed", accepted)
             raise
-        return Result(append("applied", accepted))
+        append("applied", accepted)
+        return True
 
     def _refusal(
         self,

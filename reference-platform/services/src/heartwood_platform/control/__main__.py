@@ -84,15 +84,26 @@ class KeycloakSettings(_Settings):
     client_secret_file: Path
 
 
+_LONGEST_SESSION_SECONDS = 27 * 86_400
+
+
 class SessionLimitSettings(_Settings):
     """How long a project's gateways may stay idle, keep only open reviews, or run at all."""
 
     idle_seconds: int = Field(default=3600, ge=1, le=2_592_000)
     # Without a review limit, an open review keeps a gateway until the maximum duration.
-    review_seconds: int | None = Field(default=86_400, ge=0, le=2_592_000)
+    review_seconds: int | None = Field(default=21_600, ge=0, le=2_592_000)
     maximum_seconds: int = Field(default=43_200, ge=1, le=2_592_000)
     # After the maximum duration, how long a busy gateway has before it stops anyway.
     drain_grace_seconds: int = Field(default=300, ge=0, le=86_400)
+
+    @model_validator(mode="after")
+    def _within_certificate(self) -> Self:
+        # A gateway's serving certificate is valid for 30 days from its launch; a gateway
+        # stops well before, so the data plane and the culler can still verify it.
+        if self.maximum_seconds + self.drain_grace_seconds > _LONGEST_SESSION_SECONDS:
+            raise ValueError("the maximum duration and the drain grace exceed 27 days")
+        return self
 
     def limits(self) -> SessionLimits:
         """Return the limits for the culler."""
@@ -396,7 +407,8 @@ def _activity_client(settings: ActivityClientSettings, ca_file: Path) -> httpx.C
     context = ssl.create_default_context(cafile=ca_file)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(settings.certificate_file, settings.key_file)
-    return httpx.Client(verify=context, timeout=30)
+    # A short timeout bounds a sweep over gateways whose listeners do not answer.
+    return httpx.Client(verify=context, timeout=5)
 
 
 def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, GatewayCuller | None]:

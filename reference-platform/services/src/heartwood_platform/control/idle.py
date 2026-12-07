@@ -102,8 +102,8 @@ class ActivityClient:
 class PlatformStops(Protocol):
     """Journals and carries out a stop that the platform decided."""
 
-    def platform_stop(self, subject: str, project: str, reason: StopReason) -> object:
-        """Stop a session's gateway with the platform as actor."""
+    def platform_stop(self, subject: str, project: str, reason: StopReason, pod: str) -> bool:
+        """Stop a session's gateway pod ``pod`` (its UID) and return whether it stopped."""
 
 
 def _drain_request(idle_seconds: int, review_seconds: int | None) -> GatewayDrainRequest:
@@ -152,22 +152,29 @@ class GatewayCuller:
 
     def sweep(self) -> list[tuple[str, StopReason]]:
         """Check every running gateway once and return the sessions it stopped."""
+        # Pods are listed before sessions: a session exists before its pod and outlives
+        # it, so a pod listed here without a session has none.
+        gateways = self._gateways.running()
         sessions = {session.id: session for session in self._sessions()}
         stopped: list[tuple[str, StopReason]] = []
-        for running in self._gateways.running():
-            session = sessions.get(running.session)
-            if session is None:
-                # A pod without a session, such as one left by a deletion that failed.
-                self._gateways.stop(running.session)
-                continue
-            reason = self._reason(running, self._limits(session.project))
-            if reason is None:
-                continue
+        for running in gateways:
+            # A failure with one gateway leaves the others to this sweep and itself to the
+            # next one.
             try:
-                self._stops.platform_stop(session.subject, session.project, reason)
+                session = sessions.get(running.session)
+                if session is None:
+                    # A pod without a session, such as one left by a deletion that failed.
+                    self._gateways.stop(running.session)
+                    continue
+                reason = self._reason(running, self._limits(session.project))
+                if reason is None:
+                    continue
+                if not self._stops.platform_stop(
+                    session.subject, session.project, reason, running.uid
+                ):
+                    continue
             except Exception as error:
-                # The next sweep tries again.
-                _LOGGER.warning("a platform stop failed: %s", type(error).__name__)
+                _LOGGER.warning("a gateway check or stop failed: %s", type(error).__name__)
                 continue
             stopped.append((session.id, reason))
         return stopped
@@ -181,7 +188,8 @@ class GatewayCuller:
             # Nothing keeps a gateway past the maximum but the drain grace.
             try:
                 drained = self._activity.drain(session, _drain_request(1, 0))
-            except ActivityUnavailableError:
+            except ActivityUnavailableError as error:
+                _LOGGER.info("a gateway past its maximum duration did not answer: %s", error)
                 return None
             return "maximum-duration" if drained.status == "drained" else None
         try:
