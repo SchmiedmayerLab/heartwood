@@ -1,0 +1,119 @@
+{{- /*
+This source file is part of the Heartwood open-source project
+
+SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+
+SPDX-License-Identifier: MIT
+*/ -}}
+
+{{- /*
+Pins the routing objects of the sessions namespace to one session each. A route sends
+its session's host, and only that host, from the installation's Gateway to the session's
+Service, with a path match of / and no other match, no filter and one backend. Its
+BackendTLSPolicy verifies that Service's gateway under the gateway's own name against
+the platform CA. The control service's Services select only their session's gateway
+pod. ReferenceGrants, which would let routes of other namespaces reach these Services,
+are refused there.
+*/ -}}
+{{- $gateways := .Values.control.gateways -}}
+{{- if $gateways.enabled }}
+{{- $parent := $gateways.gateway -}}
+{{- $sessions := .Values.sessions.namespace -}}
+{{- $service := include "heartwood.gatewayService" . -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: heartwood-session-routes
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $sessions }}
+    resourceRules:
+      - apiGroups: [gateway.networking.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [httproutes, backendtlspolicies, referencegrants]
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [services]
+  variables:
+    - name: resource
+      expression: request.resource.resource
+    - name: session
+      expression: >-
+        object.metadata.name.matches('^hw-gw-[a-z0-9]{1,40}$') ? object.metadata.name.substring(6) : ''
+    - name: control
+      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:heartwood-control'
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+  validations:
+    - expression: variables.resource != 'referencegrants'
+      message: no ReferenceGrant is admitted in {{ $sessions }}
+    - expression: >-
+        variables.resource != 'services' || !variables.control
+        || (variables.session != ''
+        && variables.labels == {'heartwood.platform/session': variables.session, 'heartwood.platform/role': 'hosted-gateway'}
+        && (!has(object.spec.type) || object.spec.type == 'ClusterIP')
+        && !has(object.spec.externalIPs) && !has(object.spec.externalName)
+        && object.spec.selector == {'heartwood.platform/session': variables.session, 'heartwood.platform/role': 'hosted-gateway'}
+        && size(object.spec.ports) == 1 && object.spec.ports[0].port == 8888
+        && (!has(object.spec.ports[0].targetPort) || object.spec.ports[0].targetPort == 8888)
+        && (!has(object.spec.ports[0].protocol) || object.spec.ports[0].protocol == 'TCP'))
+      message: a Service of the control service is named hw-gw-<session> and selects only that session's gateway pod at port 8888
+    - expression: >-
+        variables.resource != 'httproutes'
+        || (variables.session != ''
+        && object.spec.hostnames == [variables.session + '.{{ $gateways.sessionDomain }}']
+        && size(object.spec.parentRefs) == 1
+        && object.spec.parentRefs[0].name == {{ $parent.name | toJson }}
+        && (has(object.spec.parentRefs[0].namespace) && object.spec.parentRefs[0].namespace == {{ $parent.namespace | default .Release.Namespace | toJson }})
+        && (!has(object.spec.parentRefs[0].group) || object.spec.parentRefs[0].group == 'gateway.networking.k8s.io')
+        && (!has(object.spec.parentRefs[0].kind) || object.spec.parentRefs[0].kind == 'Gateway')
+        && (!has(object.spec.parentRefs[0].sectionName) || object.spec.parentRefs[0].sectionName == {{ $parent.listener | toJson }})
+        && !has(object.spec.parentRefs[0].port)
+        && size(object.spec.rules) == 1
+        && !has(object.spec.rules[0].filters)
+        && size(object.spec.rules[0].matches) == 1
+        && object.spec.rules[0].matches[0].path.type == 'PathPrefix'
+        && object.spec.rules[0].matches[0].path.value == '/'
+        && !has(object.spec.rules[0].matches[0].headers)
+        && !has(object.spec.rules[0].matches[0].queryParams)
+        && !has(object.spec.rules[0].matches[0].method)
+        && size(object.spec.rules[0].backendRefs) == 1
+        && object.spec.rules[0].backendRefs[0].name == 'hw-gw-' + variables.session
+        && object.spec.rules[0].backendRefs[0].port == 8888
+        && (!has(object.spec.rules[0].backendRefs[0].group) || object.spec.rules[0].backendRefs[0].group == '')
+        && (!has(object.spec.rules[0].backendRefs[0].kind) || object.spec.rules[0].backendRefs[0].kind == 'Service')
+        && (!has(object.spec.rules[0].backendRefs[0].namespace) || object.spec.rules[0].backendRefs[0].namespace == '{{ $sessions }}')
+        && !has(object.spec.rules[0].backendRefs[0].filters))
+      message: a route is named hw-gw-<session> and sends only that session's host, at the path /, from the installation's Gateway to the session's Service without matches on headers, queries or methods and without filters
+    - expression: >-
+        variables.resource != 'backendtlspolicies'
+        || (variables.session != ''
+        && size(object.spec.targetRefs) == 1
+        && object.spec.targetRefs[0].group == '' && object.spec.targetRefs[0].kind == 'Service'
+        && object.spec.targetRefs[0].name == 'hw-gw-' + variables.session
+        && !has(object.spec.targetRefs[0].sectionName)
+        && object.spec.validation.hostname == 'hw-gw-' + variables.session + '.{{ $service }}.{{ $sessions }}.svc'
+        && has(object.spec.validation.caCertificateRefs)
+        && object.spec.validation.caCertificateRefs == [{'group': '', 'kind': 'ConfigMap', 'name': 'platform-ca'}]
+        && !has(object.spec.validation.wellKnownCACertificates)
+        && !has(object.spec.validation.subjectAltNames)
+        && !has(object.spec.options))
+      message: a BackendTLSPolicy is named hw-gw-<session> and verifies that session's Service under the gateway's name against the platform CA
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: heartwood-session-routes
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  policyName: heartwood-session-routes
+  validationActions: [Deny]
+{{- end }}

@@ -240,6 +240,35 @@
               "maxLength": 255,
               "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}]([^\\p{Cc}\\p{Cf}\\p{Cs}]*[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}])?$"
             }
+          },
+          "sessionLimits": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "idleSeconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2592000
+              },
+              "reviewSeconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 2592000
+              },
+              "maximumSeconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2332800
+              },
+              "drainGraceSeconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 86400
+              }
+            }
           }
         }
       }
@@ -404,7 +433,8 @@
         "administrators",
         "requests",
         "invitations",
-        "consoleOrigin"
+        "consoleOrigin",
+        "gateways"
       ],
       "properties": {
         "platformId": {
@@ -506,6 +536,148 @@
         "consoleOrigin": {
           "type": "string",
           "pattern": "^https://[^/\\s]+$"
+        },
+        "gateways": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "sessionDomain",
+            "gateway",
+            "dataPlane",
+            "trustedProxySources",
+            "resources",
+            "storage",
+            "limits",
+            "sweepSeconds"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "sessionDomain": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+)?$"
+            },
+            "gateway": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "create",
+                "name",
+                "namespace",
+                "className",
+                "listener"
+              ],
+              "properties": {
+                "create": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+                },
+                "namespace": {
+                  "type": "string",
+                  "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)?$"
+                },
+                "className": {
+                  "type": "string"
+                },
+                "listener": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+                }
+              }
+            },
+            "dataPlane": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "namespace",
+                "podLabels"
+              ],
+              "properties": {
+                "namespace": {
+                  "type": "string",
+                  "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)?$"
+                },
+                "podLabels": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "trustedProxySources": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "resources": {
+              "type": "object"
+            },
+            "storage": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "capacity",
+                "storageClassName"
+              ],
+              "properties": {
+                "capacity": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"
+                },
+                "storageClassName": {
+                  "type": "string"
+                }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "idleSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2592000
+                },
+                "reviewSeconds": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 2592000
+                },
+                "maximumSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2332800
+                },
+                "drainGraceSeconds": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 86400
+                }
+              },
+              "required": [
+                "idleSeconds",
+                "reviewSeconds",
+                "maximumSeconds",
+                "drainGraceSeconds"
+              ]
+            },
+            "sweepSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600
+            }
+          }
         }
       }
     },

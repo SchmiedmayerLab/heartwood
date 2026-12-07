@@ -1,0 +1,16 @@
+{{- /*
+This source file is part of the Heartwood open-source project
+
+SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+
+SPDX-License-Identifier: MIT
+*/ -}}
+
+{{- /*
+Confines the gateway pods and volume claims that the control service creates in the
+sessions namespace with the checks of the Hub's gateway pods that do not concern
+JupyterHub.
+*/ -}}
+{{- if .Values.control.gateways.enabled }}
+{{ include "heartwood.gatewayPodPolicy" (dict "context" . "name" "heartwood-control-gateways" "account" "heartwood-control" "hub" false) }}
+{{- end }}

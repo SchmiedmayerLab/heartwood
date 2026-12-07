@@ -110,6 +110,46 @@ control:
   # The platform console's Keycloak client heartwood-console: the HTTPS origin to which
   # Keycloak returns the console's sign-in, at /oauth/callback.
   consoleOrigin: "https://console.heartwood-platform.svc.cluster.local"
+  # The control service runs each session's Heartwood gateway itself, behind the
+  # Kubernetes Gateway API, and the Hub's launch call answers 409. Each session has the
+  # host <session>.<sessionDomain>. The cluster needs a Gateway API implementation that
+  # supports BackendTLSPolicy.
+  gateways:
+    enabled: false
+    sessionDomain: ""
+    # The Gateway to which every session route attaches. With create, the chart renders
+    # it in the release namespace with a wildcard certificate of the platform CA for the
+    # session hosts on its listener https; otherwise the operator provides it.
+    gateway:
+      create: false
+      name: heartwood-sessions
+      namespace: ""
+      className: ""
+      listener: https
+    # The pods of the Gateway data plane, which alone reach a gateway's web port.
+    dataPlane:
+      namespace: ""
+      podLabels: {}
+    # The addresses from which the data plane connects, whose proxy headers the gateways
+    # accept.
+    trustedProxySources: []
+    resources:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        cpu: "2"
+        memory: 2Gi
+    storage:
+      capacity: 1Gi
+      storageClassName: ""
+    # Idle shutdown: the default limits of every project, in seconds.
+    limits:
+      idleSeconds: 3600
+      reviewSeconds: 21600
+      maximumSeconds: 43200
+      drainGraceSeconds: 300
+    sweepSeconds: 60
 
 # Synthetic prices of the control service's estimates, for development and tests.
 # They are not the prices of any provider.
