@@ -45,6 +45,8 @@ _ROUTES = "httproutes.gateway.networking.k8s.io"
 _POLICIES = "backendtlspolicies.gateway.networking.k8s.io"
 _KINDS = ("pod", "persistentvolumeclaim", "service", _ROUTES, _POLICIES)
 _CONTROL_POD = "heartwood-control-0"
+# The interpreter of the platform services image.
+_PYTHON = "/opt/heartwood-platform/.venv/bin/python"
 
 
 def _json(cluster: Cluster, *arguments: str) -> Any:  # noqa: ANN401
@@ -69,11 +71,26 @@ def _gateways_enabled(cluster: Cluster) -> bool:
     return "gateways" in json.loads(configuration["data"]["configuration.json"])
 
 
+def _operation(cluster: Cluster, pod: str, kind: str) -> tuple[int, Any]:
+    """Send a session operation of the first researcher with a new console token.
+
+    Console tokens expire within minutes, so each operation signs in again.
+    """
+    return request(
+        cluster,
+        pod,
+        "POST",
+        f"{CONTROL}/v1/operations",
+        _console_token(cluster, pod),
+        {"kind": kind, "project": "demo"},
+        max_time=300,
+    )
+
+
 @dataclass
 class Session:
     cluster: Cluster
     pod: str
-    console: str
     session: str
     origin: str
 
@@ -81,16 +98,8 @@ class Session:
     def name(self) -> str:
         return f"hw-gw-{self.session}"
 
-    def operation(self, kind: str, console: str | None = None) -> tuple[int, Any]:
-        return request(
-            self.cluster,
-            self.pod,
-            "POST",
-            f"{CONTROL}/v1/operations",
-            console or self.console,
-            {"kind": kind, "project": "demo"},
-            max_time=300,
-        )
+    def operation(self, kind: str) -> tuple[int, Any]:
+        return _operation(self.cluster, self.pod, kind)
 
     def objects(self) -> dict[str, list[dict[str, Any]]]:
         """The objects of each gateway kind that carry the session's label."""
@@ -127,20 +136,11 @@ class Session:
         )
 
 
-def _launch(cluster: Cluster, pod: str, console: str) -> Session:
-    status, answer = request(
-        cluster,
-        pod,
-        "POST",
-        f"{CONTROL}/v1/operations",
-        console,
-        {"kind": "session.launch", "project": "demo"},
-        max_time=300,
-    )
+def _launch(cluster: Cluster, pod: str) -> Session:
+    status, answer = _operation(cluster, pod, "session.launch")
     assert status == 200, answer
-    launched = Session(cluster, pod, console, answer["session"], answer["origin"])
+    launched = Session(cluster, pod, answer["session"], answer["origin"])
     assert launched.origin == f"https://{launched.session}.{_DOMAIN}"
-    launched.wait_ready()
     return launched
 
 
@@ -149,16 +149,12 @@ def gateway(cluster: Cluster, probe_image: str) -> Iterator[Session]:
     if not _gateways_enabled(cluster):
         pytest.skip("the chart was installed without control.gateways")
     with probe(cluster, "hw-gateways-probe", probe_image) as pod:
-        console = _console_token(cluster, pod)
-        launched = _launch(cluster, pod, console)
+        launched = _launch(cluster, pod)
         try:
+            launched.wait_ready()
             yield launched
         finally:
             launched.operation("session.delete")
-
-
-def _get(browser: Browser, url: str) -> tuple[int, str, str]:
-    return browser.get(url)
 
 
 def _served(session: Session, browser: Browser) -> tuple[int, str, str]:
@@ -166,7 +162,7 @@ def _served(session: Session, browser: Browser) -> tuple[int, str, str]:
 
     def routed() -> tuple[int, str, str] | None:
         try:
-            answer = _get(browser, f"{session.origin}/")
+            answer = browser.get(f"{session.origin}/")
         except AssertionError:
             return None
         return answer if answer[0] in {302, 303, 307} else None
@@ -229,22 +225,17 @@ def test_a_launch_creates_one_of_each_gateway_object(gateway: Session) -> None:
         _POLICIES: [gateway.name],
     }
 
-    def accepted() -> bool:
-        route = _json(gateway.cluster, f"--namespace={SESSIONS}", _ROUTES, gateway.name)
-        policy = _json(gateway.cluster, f"--namespace={SESSIONS}", _POLICIES, gateway.name)
-        conditions = [
-            condition
-            for status in (
-                route["status"].get("parents", []),
-                policy["status"].get("ancestors", []),
-            )
-            for parent in status
-            for condition in parent["conditions"]
-        ]
-        wanted = {("Accepted", "True"), ("ResolvedRefs", "True")}
-        return wanted <= {(c["type"], c["status"]) for c in conditions}
+    def accepted(kind: str, field: str) -> bool:
+        found = _json(gateway.cluster, f"--namespace={SESSIONS}", kind, gateway.name)
+        conditions = {
+            (condition["type"], condition["status"])
+            for parent in found.get("status", {}).get(field, [])
+            for condition in parent.get("conditions", [])
+        }
+        return {("Accepted", "True"), ("ResolvedRefs", "True")} <= conditions
 
-    _poll("the route and the BackendTLSPolicy being accepted", accepted)
+    _poll("the route being accepted", lambda: accepted(_ROUTES, "parents"))
+    _poll("the BackendTLSPolicy being accepted", lambda: accepted(_POLICIES, "ancestors"))
 
 
 def test_the_researcher_opens_the_gateway_at_the_session_host(gateway: Session) -> None:
@@ -297,7 +288,7 @@ def _activity_from_control(gateway: Session) -> dict[str, Any]:
     )
     host = f"{gateway.name}.hw-gateways.{SESSIONS}.svc"
     result = gateway.cluster.kubectl(
-        "exec", f"--namespace={PLATFORM}", _CONTROL_POD, "--", "python", "-c", script, host
+        "exec", f"--namespace={PLATFORM}", _CONTROL_POD, "--", _PYTHON, "-I", "-c", script, host
     )
     assert result.returncode == 0, result.stderr[-500:]
     report = json.loads(result.stdout)
@@ -338,7 +329,7 @@ def test_the_activity_listener_refuses_a_client_without_the_certificate(gateway:
     )
     host = f"{gateway.name}.hw-gateways.{SESSIONS}.svc"
     result = gateway.cluster.kubectl(
-        "exec", f"--namespace={PLATFORM}", _CONTROL_POD, "--", "python", "-c", script, host
+        "exec", f"--namespace={PLATFORM}", _CONTROL_POD, "--", _PYTHON, "-I", "-c", script, host
     )
     # The listener closes the connection before it reads a request.
     assert result.returncode != 0 or result.stdout.strip() == "0", result.stdout
@@ -460,7 +451,6 @@ def test_a_reference_grant_is_refused_in_the_sessions_namespace(gateway: Session
 
 def test_services_and_backend_policies_are_pinned_to_their_session(gateway: Session) -> None:
     other = "0123456789abcdef"
-    service = _json(gateway.cluster, f"--namespace={SESSIONS}", "service", gateway.name)
     labels = {"heartwood.platform/session": other, "heartwood.platform/role": "hosted-gateway"}
     own: dict[str, Any] = {
         "apiVersion": "v1",
@@ -472,7 +462,6 @@ def test_services_and_backend_policies_are_pinned_to_their_session(gateway: Sess
         },
     }
     assert _as_control(gateway.cluster, own) == (0, "")
-    del service
     _refused(
         gateway.cluster,
         {
@@ -550,7 +539,7 @@ def test_the_control_service_creates_only_gateway_pods_of_the_admitted_shape(
     containers = [own(c) for c in spec["containers"]]
     init = [own(c) for c in spec["initContainers"]]
     metadata: dict[str, Any] = {
-        "name": "hw-gw-shape",
+        "name": gateway.name,
         "namespace": SESSIONS,
         "labels": running["metadata"]["labels"],
     }
@@ -564,7 +553,10 @@ def test_the_control_service_creates_only_gateway_pods_of_the_admitted_shape(
         }
 
     main = containers[0]
-    assert _as_control(gateway.cluster, changed()) == (0, "")
+    # The running pod's shape passes admission and is refused only because it exists.
+    returncode, refusal = _as_control(gateway.cluster, changed())
+    assert returncode != 0
+    assert "already exists" in refusal, refusal
     cases = [
         (
             "hosted gateway image",
@@ -710,10 +702,13 @@ def test_the_control_service_creates_only_gateway_pods_of_the_admitted_shape(
                 }
             ),
         ),
+        # The restricted Pod Security Standard of the namespace refuses it first.
         (
-            "no host port",
+            "PodSecurity",
             changed(containers=[{**main, "ports": [{"containerPort": 8888, "hostPort": 8888}]}]),
         ),
+        # Another session's name: one pod per session.
+        ("whose name it has", changed(metadata={**metadata, "name": "hw-gw-0000000000000000"})),
     ]
     for message, document in cases:
         returncode, refusal = _as_control(gateway.cluster, document)
@@ -767,7 +762,9 @@ def test_a_launch_interrupted_by_a_restart_yields_one_gateway(gateway: Session) 
     assert status == 200, answer
     _poll("the stopped pod's removal", lambda: gateway.pod_object() is None)
     with private_file(
-        gateway.cluster, gateway.pod, f"Authorization: Bearer {gateway.console}"
+        gateway.cluster,
+        gateway.pod,
+        f"Authorization: Bearer {_console_token(gateway.cluster, gateway.pod)}",
     ) as headers:
         launching = subprocess.Popen(
             [
@@ -809,7 +806,8 @@ def test_a_launch_interrupted_by_a_restart_yields_one_gateway(gateway: Session) 
             _restart_control(gateway.cluster)
         finally:
             launching.wait(timeout=360)
-    relaunched = _launch(gateway.cluster, gateway.pod, gateway.console)
+    relaunched = _launch(gateway.cluster, gateway.pod)
+    relaunched.wait_ready()
     assert relaunched.session == gateway.session
     objects = gateway.objects()
     assert {kind: len(items) for kind, items in objects.items()} == dict.fromkeys(_KINDS, 1)
@@ -817,8 +815,8 @@ def test_a_launch_interrupted_by_a_restart_yields_one_gateway(gateway: Session) 
 
 
 def test_an_idle_gateway_is_stopped_and_keeps_its_volume(gateway: Session) -> None:
-    """The overlay's idle limit is 60 s with a sweep every 10 s."""
-    _poll("the idle stop", lambda: gateway.pod_object() is None, timeout=300)
+    """The overlay's idle limit is 300 s with a sweep every 10 s."""
+    _poll("the idle stop", lambda: gateway.pod_object() is None, timeout=600)
     objects = gateway.objects()
     assert [item["metadata"]["name"] for item in objects["persistentvolumeclaim"]] == [
         f"hw-home-{gateway.session}"
@@ -829,7 +827,11 @@ def test_an_idle_gateway_is_stopped_and_keeps_its_volume(gateway: Session) -> No
     namespace = gateway.cluster.kubectl("get", "namespace", f"hw-s-{gateway.session}")
     assert namespace.returncode == 0
     status, journal = request(
-        gateway.cluster, gateway.pod, "GET", f"{CONTROL}/v1/journal", gateway.console
+        gateway.cluster,
+        gateway.pod,
+        "GET",
+        f"{CONTROL}/v1/journal",
+        _console_token(gateway.cluster, gateway.pod),
     )
     assert status == 200, journal
     stops = [
