@@ -1,0 +1,843 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Hosted gateways that the control service runs behind the Gateway API.
+
+The tests need a cluster that create-cluster.sh created with --gateway-api and the chart
+installed with values-kind-gateways.yaml; on another installation they are skipped. The
+first researcher, an administrator, launches a session in project demo with a console
+token. The researcher's browser, curl in a probe pod, reaches the gateway at the
+session's own host through the chart's Gateway, which Envoy Gateway serves. The data
+plane applies a changed route or policy after a few seconds, so every check of what it
+serves polls.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from hub import Browser
+from identity import (
+    CONTROL,
+    PLATFORM,
+    SESSIONS,
+    curl,
+    private_file,
+    probe,
+    request,
+)
+from kube import CONTROL as CONTROL_ACCOUNT
+from kube import Cluster
+from test_platform_operations import _console_token
+
+_DOMAIN = "sessions.heartwood.test"
+_ROUTES = "httproutes.gateway.networking.k8s.io"
+_POLICIES = "backendtlspolicies.gateway.networking.k8s.io"
+_KINDS = ("pod", "persistentvolumeclaim", "service", _ROUTES, _POLICIES)
+_CONTROL_POD = "heartwood-control-0"
+
+
+def _json(cluster: Cluster, *arguments: str) -> Any:  # noqa: ANN401
+    result = cluster.kubectl("get", *arguments, "--output=json")
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def _poll[T](describe: str, check: Callable[[], T | None], timeout: float = 240) -> T:
+    deadline = time.monotonic() + timeout
+    while True:
+        found = check()
+        if found:
+            return found
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{describe} did not happen within {timeout:g} s")
+        time.sleep(3)
+
+
+def _gateways_enabled(cluster: Cluster) -> bool:
+    configuration = _json(cluster, f"--namespace={PLATFORM}", "configmap", "heartwood-control")
+    return "gateways" in json.loads(configuration["data"]["configuration.json"])
+
+
+@dataclass
+class Session:
+    cluster: Cluster
+    pod: str
+    console: str
+    session: str
+    origin: str
+
+    @property
+    def name(self) -> str:
+        return f"hw-gw-{self.session}"
+
+    def operation(self, kind: str, console: str | None = None) -> tuple[int, Any]:
+        return request(
+            self.cluster,
+            self.pod,
+            "POST",
+            f"{CONTROL}/v1/operations",
+            console or self.console,
+            {"kind": kind, "project": "demo"},
+            max_time=300,
+        )
+
+    def objects(self) -> dict[str, list[dict[str, Any]]]:
+        """The objects of each gateway kind that carry the session's label."""
+        return {
+            kind: _json(
+                self.cluster,
+                f"--namespace={SESSIONS}",
+                kind,
+                f"--selector=heartwood.platform/session={self.session}",
+            )["items"]
+            for kind in _KINDS
+        }
+
+    def pod_object(self) -> dict[str, Any] | None:
+        result = self.cluster.kubectl(
+            "get", f"--namespace={SESSIONS}", "pod", self.name, "--output=json"
+        )
+        return json.loads(result.stdout) if result.returncode == 0 else None
+
+    def wait_ready(self) -> None:
+        _poll(
+            "the gateway pod becoming ready",
+            lambda: (
+                self.cluster.kubectl(
+                    "wait",
+                    f"--namespace={SESSIONS}",
+                    "--for=condition=Ready",
+                    f"pod/{self.name}",
+                    "--timeout=10s",
+                ).returncode
+                == 0
+            ),
+            timeout=600,
+        )
+
+
+def _launch(cluster: Cluster, pod: str, console: str) -> Session:
+    status, answer = request(
+        cluster,
+        pod,
+        "POST",
+        f"{CONTROL}/v1/operations",
+        console,
+        {"kind": "session.launch", "project": "demo"},
+        max_time=300,
+    )
+    assert status == 200, answer
+    launched = Session(cluster, pod, console, answer["session"], answer["origin"])
+    assert launched.origin == f"https://{launched.session}.{_DOMAIN}"
+    launched.wait_ready()
+    return launched
+
+
+@pytest.fixture(scope="module")
+def gateway(cluster: Cluster, probe_image: str) -> Iterator[Session]:
+    if not _gateways_enabled(cluster):
+        pytest.skip("the chart was installed without control.gateways")
+    with probe(cluster, "hw-gateways-probe", probe_image) as pod:
+        console = _console_token(cluster, pod)
+        launched = _launch(cluster, pod, console)
+        try:
+            yield launched
+        finally:
+            launched.operation("session.delete")
+
+
+def _get(browser: Browser, url: str) -> tuple[int, str, str]:
+    return browser.get(url)
+
+
+def _served(session: Session, browser: Browser) -> tuple[int, str, str]:
+    """Wait until the data plane routes the session host to the gateway."""
+
+    def routed() -> tuple[int, str, str] | None:
+        try:
+            answer = _get(browser, f"{session.origin}/")
+        except AssertionError:
+            return None
+        return answer if answer[0] in {302, 303, 307} else None
+
+    return _poll("the route serving the session host", routed)
+
+
+def _sign_in(session: Session, browser: Browser) -> tuple[int, str, str]:
+    """Sign in at the gateway through Keycloak; return the gateway's callback answer."""
+    _, location, _ = _served(session, browser)
+    status, location, _ = browser.get(location)
+    assert status in {302, 303, 307}, status
+    expected = f"{session.origin}/oauth_callback"
+    assert parse_qs(urlsplit(location).query).get("redirect_uri") == [expected]
+    callback = browser.keycloak(location)
+    assert callback.partition("?")[0] == expected
+    return browser.get(callback, "--header", "Sec-Fetch-Site: cross-site")
+
+
+def _api(
+    browser: Browser,
+    url: str,
+    method: str,
+    capability: str | None,
+    body: dict[str, Any] | None = None,
+) -> tuple[int, Any]:
+    lines = ["Accept: application/json"]
+    if capability is not None:
+        lines.append(f"X-Heartwood-Capability: {capability}")
+    if body is not None:
+        lines.append("Content-Type: application/json")
+    with private_file(browser.cluster, browser.pod, "\n".join(lines)) as headers:
+        arguments = ["--cookie", browser.jar, "--cookie-jar", browser.jar, "--request", method]
+        arguments += ["--header", f"@{headers}", "--write-out", "\n%{http_code}"]
+        if body is not None:
+            arguments += ["--data-binary", "@-"]
+        output = curl(
+            browser.cluster,
+            browser.pod,
+            *arguments,
+            url,
+            text_input=json.dumps(body) if body is not None else "",
+        )
+    text, _, status = output.rpartition("\n")
+    try:
+        return int(status), json.loads(text)
+    except ValueError:
+        return int(status), text[:300]
+
+
+def test_a_launch_creates_one_of_each_gateway_object(gateway: Session) -> None:
+    objects = gateway.objects()
+    assert {
+        kind: [item["metadata"]["name"] for item in items] for kind, items in objects.items()
+    } == {
+        "pod": [gateway.name],
+        "persistentvolumeclaim": [f"hw-home-{gateway.session}"],
+        "service": [gateway.name],
+        _ROUTES: [gateway.name],
+        _POLICIES: [gateway.name],
+    }
+
+    def accepted() -> bool:
+        route = _json(gateway.cluster, f"--namespace={SESSIONS}", _ROUTES, gateway.name)
+        policy = _json(gateway.cluster, f"--namespace={SESSIONS}", _POLICIES, gateway.name)
+        conditions = [
+            condition
+            for status in (
+                route["status"].get("parents", []),
+                policy["status"].get("ancestors", []),
+            )
+            for parent in status
+            for condition in parent["conditions"]
+        ]
+        wanted = {("Accepted", "True"), ("ResolvedRefs", "True")}
+        return wanted <= {(c["type"], c["status"]) for c in conditions}
+
+    _poll("the route and the BackendTLSPolicy being accepted", accepted)
+
+
+def test_the_researcher_opens_the_gateway_at_the_session_host(gateway: Session) -> None:
+    browser = Browser(gateway.cluster, gateway.pod, "researcher-one")
+    status, location, _ = _sign_in(gateway, browser)
+    assert status in {302, 303}, status
+    token = parse_qs(urlsplit(location).fragment)["launch"][0]
+    status, answer = _api(browser, f"{gateway.origin}/launch", "POST", None, {"token": token})
+    assert status == 200, answer
+    capability = answer["capability"]
+    status, sessions = _api(browser, f"{gateway.origin}/sessions", "GET", capability)
+    assert status == 200, sessions
+
+
+def test_a_second_researcher_is_refused_at_the_first_researchers_host(gateway: Session) -> None:
+    second = Browser(gateway.cluster, gateway.pod, "researcher-two")
+    status, _, body = _sign_in(gateway, second)
+    assert status == 403
+    assert "HW-INGRESS-004" in body
+
+
+def _connect(cluster: Cluster, pod: str, address: str, port: int) -> bool:
+    """Return whether a TCP connection from a probe pod succeeds within five seconds."""
+    result = cluster.kubectl(
+        "exec",
+        f"--namespace={SESSIONS}",
+        pod,
+        "--",
+        "/agnhost",
+        "connect",
+        f"{address}:{port}",
+        "--timeout=5s",
+    )
+    return result.returncode == 0
+
+
+def _activity_from_control(gateway: Session) -> dict[str, Any]:
+    """Read the gateway's activity report from the control service's pod with its certificate."""
+    script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from heartwood_platform.control.__main__ import ActivityClientSettings, _activity_client\n"
+        "from heartwood_platform.control.idle import ActivityClient\n"
+        "base = Path('/etc/heartwood-control/activity')\n"
+        "settings = ActivityClientSettings(certificate_file=base / 'tls.crt',"
+        " key_file=base / 'tls.key', ca_file=base / 'ca.crt')\n"
+        "client = _activity_client(settings, Path('/etc/heartwood-control/platform-ca/ca.crt'))\n"
+        "host = sys.argv[1]\n"
+        "print(ActivityClient(client, lambda _: host).activity('').model_dump_json())\n"
+    )
+    host = f"{gateway.name}.hw-gateways.{SESSIONS}.svc"
+    result = gateway.cluster.kubectl(
+        "exec", f"--namespace={PLATFORM}", _CONTROL_POD, "--", "python", "-c", script, host
+    )
+    assert result.returncode == 0, result.stderr[-500:]
+    report = json.loads(result.stdout)
+    assert isinstance(report, dict)
+    return report
+
+
+def test_the_control_service_reads_the_activity_over_mutual_tls(gateway: Session) -> None:
+    report = _activity_from_control(gateway)
+    assert report["schema_version"] == "heartwood.gateway-activity.v1"
+    assert report["admission"] == "open"
+
+
+def test_the_gateway_ports_refuse_pods_other_than_the_data_plane_and_the_control_service(
+    gateway: Session,
+) -> None:
+    pod = gateway.pod_object()
+    assert pod is not None
+    address = pod["status"]["podIP"]
+    # Positive controls first: the data plane reaches the web port through the route, and
+    # the control service the activity port.
+    browser = Browser(gateway.cluster, gateway.pod, "researcher-one")
+    _served(gateway, browser)
+    _activity_from_control(gateway)
+    for port in (8888, 8444):
+        assert not _connect(gateway.cluster, gateway.pod, address, port), port
+
+
+def test_the_activity_listener_refuses_a_client_without_the_certificate(gateway: Session) -> None:
+    """From the control service's pod, which may connect, without a client certificate."""
+    script = (
+        "import ssl, socket, sys\n"
+        "context = ssl.create_default_context(cafile='/etc/heartwood-control/platform-ca/ca.crt')\n"
+        "with socket.create_connection((sys.argv[1], 8444), timeout=10) as raw:\n"
+        "    with context.wrap_socket(raw, server_hostname=sys.argv[1]) as tls:\n"
+        "        tls.sendall(b'GET /platform/activity HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n')\n"
+        "        print(len(tls.recv(4096)))\n"
+    )
+    host = f"{gateway.name}.hw-gateways.{SESSIONS}.svc"
+    result = gateway.cluster.kubectl(
+        "exec", f"--namespace={PLATFORM}", _CONTROL_POD, "--", "python", "-c", script, host
+    )
+    # The listener closes the connection before it reads a request.
+    assert result.returncode != 0 or result.stdout.strip() == "0", result.stdout
+
+
+def _as_control(cluster: Cluster, document: dict[str, Any]) -> tuple[int, str]:
+    result = cluster.kubectl(
+        "create",
+        "--dry-run=server",
+        f"--as={CONTROL_ACCOUNT}",
+        "--filename",
+        "-",
+        document=document,
+    )
+    return result.returncode, result.stderr
+
+
+def _refused(cluster: Cluster, document: dict[str, Any], message: str) -> None:
+    returncode, refusal = _as_control(cluster, document)
+    assert returncode != 0, "the object was admitted"
+    assert message in refusal, refusal
+
+
+_ROUTE = "sends only that session's host"
+_POLICY = "verifies that session's Service under the gateway's name"
+_SERVICE = "selects only that session's gateway pod"
+
+
+def test_routes_are_pinned_to_their_session(gateway: Session) -> None:
+    route = _json(gateway.cluster, f"--namespace={SESSIONS}", _ROUTES, gateway.name)
+    spec = route["spec"]
+    other = "0123456789abcdef"
+    base = {
+        "apiVersion": route["apiVersion"],
+        "kind": "HTTPRoute",
+        "metadata": {"name": f"hw-gw-{other}", "namespace": SESSIONS},
+    }
+
+    def case(**changes: Any) -> dict[str, Any]:  # noqa: ANN401
+        rule = {**spec["rules"][0], **changes.pop("rule", {})}
+        return {
+            **base,
+            "spec": {
+                **spec,
+                **changes,
+                "rules": [rule],
+                "hostnames": changes.get("hostnames", [f"{other}.{_DOMAIN}"]),
+            },
+        }
+
+    backend = {**spec["rules"][0]["backendRefs"][0], "name": f"hw-gw-{other}"}
+    # The route of a session named like its host and Service is admitted.
+    assert _as_control(gateway.cluster, case(rule={"backendRefs": [backend]})) == (0, "")
+    cases = [
+        # Another session's host.
+        case(hostnames=[f"{gateway.session}.{_DOMAIN}"], rule={"backendRefs": [backend]}),
+        # Another session's Service.
+        case(rule={"backendRefs": [{**backend, "name": gateway.name}]}),
+        # A backend in another namespace.
+        case(rule={"backendRefs": [{**backend, "namespace": PLATFORM}]}),
+        case(
+            rule={
+                "backendRefs": [backend],
+                "filters": [
+                    {
+                        "type": "RequestHeaderModifier",
+                        "requestHeaderModifier": {
+                            "set": [{"name": "X-Forwarded-For", "value": "10.0.0.1"}]
+                        },
+                    }
+                ],
+            }
+        ),
+        case(
+            rule={
+                "backendRefs": [backend],
+                "matches": [
+                    {
+                        "path": {"type": "PathPrefix", "value": "/"},
+                        "headers": [{"name": "X-Session", "value": "a"}],
+                    }
+                ],
+            }
+        ),
+        case(
+            rule={
+                "backendRefs": [backend],
+                "matches": [{"path": {"type": "PathPrefix", "value": "/api"}}],
+            }
+        ),
+        case(
+            parentRefs=[{**spec["parentRefs"][0], "name": "other-gateway"}],
+            rule={"backendRefs": [backend]},
+        ),
+    ]
+    for document in cases:
+        _refused(gateway.cluster, document, _ROUTE)
+
+
+def test_a_reference_grant_is_refused_in_the_sessions_namespace(gateway: Session) -> None:
+    grant = {
+        "apiVersion": "gateway.networking.k8s.io/v1beta1",
+        "kind": "ReferenceGrant",
+        "metadata": {"name": "hw-gw-grant", "namespace": SESSIONS},
+        "spec": {
+            "from": [
+                {"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": PLATFORM}
+            ],
+            "to": [{"group": "", "kind": "Service"}],
+        },
+    }
+    # Refused for any principal, also the cluster administrator.
+    result = gateway.cluster.kubectl(
+        "create", "--dry-run=server", "--filename", "-", document=grant
+    )
+    assert result.returncode != 0
+    assert "no ReferenceGrant is admitted" in result.stderr
+
+
+def test_services_and_backend_policies_are_pinned_to_their_session(gateway: Session) -> None:
+    other = "0123456789abcdef"
+    service = _json(gateway.cluster, f"--namespace={SESSIONS}", "service", gateway.name)
+    labels = {"heartwood.platform/session": other, "heartwood.platform/role": "hosted-gateway"}
+    own: dict[str, Any] = {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": f"hw-gw-{other}", "namespace": SESSIONS, "labels": labels},
+        "spec": {
+            "selector": labels,
+            "ports": [{"name": "https", "port": 8888, "targetPort": 8888}],
+        },
+    }
+    assert _as_control(gateway.cluster, own) == (0, "")
+    del service
+    _refused(
+        gateway.cluster,
+        {
+            **own,
+            "spec": {
+                **own["spec"],
+                "selector": {**labels, "heartwood.platform/session": gateway.session},
+            },
+        },
+        _SERVICE,
+    )
+    _refused(
+        gateway.cluster,
+        {
+            **own,
+            "spec": {
+                **own["spec"],
+                "ports": [{"name": "activity", "port": 8444, "targetPort": 8444}],
+            },
+        },
+        _SERVICE,
+    )
+    policy = _json(gateway.cluster, f"--namespace={SESSIONS}", _POLICIES, gateway.name)
+    own_policy = {
+        "apiVersion": policy["apiVersion"],
+        "kind": "BackendTLSPolicy",
+        "metadata": {"name": f"hw-gw-{other}", "namespace": SESSIONS},
+        "spec": {
+            "targetRefs": [{"group": "", "kind": "Service", "name": f"hw-gw-{other}"}],
+            "validation": {
+                **policy["spec"]["validation"],
+                "hostname": f"hw-gw-{other}.hw-gateways.{SESSIONS}.svc",
+            },
+        },
+    }
+    assert _as_control(gateway.cluster, own_policy) == (0, "")
+    for changed in (
+        {
+            "validation": {
+                **own_policy["spec"]["validation"],
+                "hostname": f"{gateway.name}.hw-gateways.{SESSIONS}.svc",
+            }
+        },
+        {
+            "validation": {
+                **own_policy["spec"]["validation"],
+                "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "other-ca"}],
+            }
+        },
+        {"targetRefs": [{"group": "", "kind": "Service", "name": gateway.name}]},
+    ):
+        _refused(
+            gateway.cluster, {**own_policy, "spec": {**own_policy["spec"], **changed}}, _POLICY
+        )
+
+
+def test_the_control_service_creates_only_gateway_pods_of_the_admitted_shape(
+    gateway: Session,
+) -> None:
+    running = gateway.pod_object()
+    assert running is not None
+    spec = {key: value for key, value in running["spec"].items() if key != "nodeName"}
+
+    def own(container: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **container,
+            "volumeMounts": [
+                mount
+                for mount in container["volumeMounts"]
+                if not mount["name"].startswith("kube-api")
+            ],
+        }
+
+    spec["volumes"] = [v for v in spec["volumes"] if not v["name"].startswith("kube-api")]
+    containers = [own(c) for c in spec["containers"]]
+    init = [own(c) for c in spec["initContainers"]]
+    metadata: dict[str, Any] = {
+        "name": "hw-gw-shape",
+        "namespace": SESSIONS,
+        "labels": running["metadata"]["labels"],
+    }
+
+    def changed(**changes: Any) -> dict[str, Any]:  # noqa: ANN401
+        return {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": changes.pop("metadata", metadata),
+            "spec": {**spec, "containers": containers, "initContainers": init, **changes},
+        }
+
+    main = containers[0]
+    assert _as_control(gateway.cluster, changed()) == (0, "")
+    cases = [
+        (
+            "hosted gateway image",
+            changed(containers=[{**main, "image": "registry.k8s.io/pause:3.10.1"}]),
+        ),
+        (
+            "fixed arguments",
+            changed(
+                containers=[
+                    {**main, "args": ["sh", "-c", "cat /etc/heartwood/deployment/client-secret"]}
+                ]
+            ),
+        ),
+        ("fixed arguments", changed(containers=[{**main, "command": ["sh", "-c", "env"]}])),
+        (
+            "exactly the volumes and paths",
+            changed(
+                containers=[
+                    {
+                        **main,
+                        "volumeMounts": [
+                            *main["volumeMounts"],
+                            {"name": "source", "mountPath": "/source"},
+                        ],
+                    }
+                ]
+            ),
+        ),
+        (
+            "mounts only its session's Secret",
+            changed(
+                volumes=[
+                    v
+                    if v["name"] != "source"
+                    else {"name": "source", "secret": {"secretName": "hw-gw-0000000000000000"}}
+                    for v in spec["volumes"]
+                ]
+            ),
+        ),
+        ("hw-gw-<session>", changed(serviceAccountName="default")),
+        ("host name hw-gw-<session>", changed(hostname="hw-gw-0000000000000000")),
+        ("host name hw-gw-<session>", changed(subdomain="other")),
+        ("PodSecurity", changed(hostNetwork=True)),
+        (
+            "no exec probe",
+            changed(containers=[{**main, "livenessProbe": {"exec": {"command": ["true"]}}}]),
+        ),
+        # An environment variable of JupyterHub's servers, admitted only for the Hub.
+        (
+            "sets only HOME",
+            changed(
+                containers=[
+                    {**main, "env": [*main["env"], {"name": "JUPYTERHUB_API_TOKEN", "value": "x"}]}
+                ]
+            ),
+        ),
+        (
+            "sets only HOME",
+            changed(
+                containers=[
+                    {
+                        **main,
+                        "env": [
+                            *main["env"],
+                            {
+                                "name": "LEAK",
+                                "valueFrom": {"secretKeyRef": {"name": gateway.name, "key": "x"}},
+                            },
+                        ],
+                    }
+                ]
+            ),
+        ),
+        (
+            "no lifecycle hook",
+            changed(
+                containers=[{**main, "lifecycle": {"postStart": {"exec": {"command": ["true"]}}}}]
+            ),
+        ),
+        (
+            "default termination message",
+            changed(
+                containers=[
+                    {**main, "terminationMessagePath": "/etc/heartwood/deployment/client-secret"}
+                ]
+            ),
+        ),
+        (
+            "exactly the volumes and paths",
+            changed(
+                containers=[
+                    {
+                        **main,
+                        "volumeMounts": [
+                            {**m, "name": "work", "subPath": "deployment"}
+                            if m["mountPath"] == "/research"
+                            else m
+                            for m in main["volumeMounts"]
+                        ],
+                    }
+                ]
+            ),
+        ),
+        (
+            "exactly the volumes and paths",
+            changed(
+                initContainers=[
+                    {
+                        **init[0],
+                        "volumeMounts": [
+                            {**m, "name": "home"} if m["mountPath"] == "/etc/heartwood/work" else m
+                            for m in init[0]["volumeMounts"]
+                        ],
+                    }
+                ]
+            ),
+        ),
+        ("configuration script", changed(initContainers=[{**init[0], "restartPolicy": "Always"}])),
+        ("cluster's DNS", changed(hostAliases=[{"ip": "10.0.0.1", "hostnames": ["keycloak"]}])),
+        (
+            "its ServiceAccount token",
+            changed(
+                volumes=[
+                    *spec["volumes"],
+                    {
+                        "name": "kube-api-access-x",
+                        "projected": {"sources": [{"secret": {"name": gateway.name}}]},
+                    },
+                ]
+            ),
+        ),
+        (
+            "no annotation",
+            changed(metadata={**metadata, "annotations": {"k8s.v1.cni.cncf.io/networks": "other"}}),
+        ),
+        # A label of JupyterHub's servers, admitted only for the Hub.
+        (
+            "only its session labels",
+            changed(
+                metadata={
+                    **metadata,
+                    "labels": {**metadata["labels"], "hub.jupyter.org/username": "x"},
+                }
+            ),
+        ),
+        (
+            "no host port",
+            changed(containers=[{**main, "ports": [{"containerPort": 8888, "hostPort": 8888}]}]),
+        ),
+    ]
+    for message, document in cases:
+        returncode, refusal = _as_control(gateway.cluster, document)
+        assert returncode != 0, message
+        assert message in refusal, refusal
+    claim = {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {"name": f"hw-home-{gateway.session}x", "namespace": SESSIONS},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "resources": {"requests": {"storage": "1Gi"}},
+            "dataSource": {"kind": "PersistentVolumeClaim", "name": f"hw-home-{gateway.session}"},
+        },
+    }
+    _refused(gateway.cluster, claim, "name no data source")
+
+
+def _restart_control(cluster: Cluster) -> None:
+    result = cluster.kubectl("delete", f"--namespace={PLATFORM}", "pod", _CONTROL_POD, "--wait")
+    assert result.returncode == 0, result.stderr
+    status = cluster.kubectl(
+        "rollout",
+        "status",
+        f"--namespace={PLATFORM}",
+        "statefulset/heartwood-control",
+        "--timeout=300s",
+    )
+    assert status.returncode == 0, status.stderr
+
+
+def test_a_restart_restores_the_route_without_restarting_the_gateway(gateway: Session) -> None:
+    before = gateway.pod_object()
+    assert before is not None
+    deleted = gateway.cluster.kubectl("delete", f"--namespace={SESSIONS}", _ROUTES, gateway.name)
+    assert deleted.returncode == 0, deleted.stderr
+    _restart_control(gateway.cluster)
+    _poll("the restored route", lambda: gateway.objects()[_ROUTES])
+    after = gateway.pod_object()
+    assert after is not None
+    assert after["metadata"]["uid"] == before["metadata"]["uid"]
+    assert (
+        after["status"]["containerStatuses"][0]["restartCount"]
+        == (before["status"]["containerStatuses"][0]["restartCount"])
+    )
+    _served(gateway, Browser(gateway.cluster, gateway.pod, "researcher-one"))
+
+
+def test_a_launch_interrupted_by_a_restart_yields_one_gateway(gateway: Session) -> None:
+    status, answer = gateway.operation("session.stop")
+    assert status == 200, answer
+    _poll("the stopped pod's removal", lambda: gateway.pod_object() is None)
+    with private_file(
+        gateway.cluster, gateway.pod, f"Authorization: Bearer {gateway.console}"
+    ) as headers:
+        launching = subprocess.Popen(
+            [
+                "kubectl",
+                "--context",
+                gateway.cluster.context,
+                "exec",
+                f"--namespace={SESSIONS}",
+                gateway.pod,
+                "--",
+                "curl",
+                "--silent",
+                "--max-time",
+                "300",
+                "--cacert",
+                "/etc/platform-ca/ca.crt",
+                "--header",
+                f"@{headers}",
+                "--header",
+                "Content-Type: application/json",
+                "--data-binary",
+                json.dumps({"kind": "session.launch", "project": "demo"}),
+                f"{CONTROL}/v1/operations",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            # The launch rewrites the gateway Secret before it creates the claim and the pod.
+            _poll(
+                "the launch writing the gateway Secret",
+                lambda: (
+                    gateway.cluster.kubectl(
+                        "get", f"--namespace={SESSIONS}", "secret", gateway.name
+                    ).returncode
+                    == 0
+                ),
+            )
+            _restart_control(gateway.cluster)
+        finally:
+            launching.wait(timeout=360)
+    relaunched = _launch(gateway.cluster, gateway.pod, gateway.console)
+    assert relaunched.session == gateway.session
+    objects = gateway.objects()
+    assert {kind: len(items) for kind, items in objects.items()} == dict.fromkeys(_KINDS, 1)
+    _served(gateway, Browser(gateway.cluster, gateway.pod, "researcher-one"))
+
+
+def test_an_idle_gateway_is_stopped_and_keeps_its_volume(gateway: Session) -> None:
+    """The overlay's idle limit is 60 s with a sweep every 10 s."""
+    _poll("the idle stop", lambda: gateway.pod_object() is None, timeout=300)
+    objects = gateway.objects()
+    assert [item["metadata"]["name"] for item in objects["persistentvolumeclaim"]] == [
+        f"hw-home-{gateway.session}"
+    ]
+    assert not objects["service"]
+    assert not objects[_ROUTES]
+    assert not objects[_POLICIES]
+    namespace = gateway.cluster.kubectl("get", "namespace", f"hw-s-{gateway.session}")
+    assert namespace.returncode == 0
+    status, journal = request(
+        gateway.cluster, gateway.pod, "GET", f"{CONTROL}/v1/journal", gateway.console
+    )
+    assert status == 200, journal
+    stops = [
+        entry
+        for entry in journal["entries"]
+        if entry["actor"] == "platform" and entry["session"] == gateway.session
+    ]
+    assert [(entry["outcome"], entry["reason"]) for entry in stops][-2:] == [
+        ("accepted", "idle"),
+        ("applied", "idle"),
+    ]
