@@ -46,6 +46,7 @@ _PODS = f"/api/v1/namespaces/{_NAMESPACE}/pods"
 _CLAIMS = f"/api/v1/namespaces/{_NAMESPACE}/persistentvolumeclaims"
 _SERVICES = f"/api/v1/namespaces/{_NAMESPACE}/services"
 _ROUTES = f"/apis/gateway.networking.k8s.io/v1/namespaces/{_NAMESPACE}/httproutes"
+_POLICIES = f"/apis/gateway.networking.k8s.io/v1/namespaces/{_NAMESPACE}/backendtlspolicies"
 SETTINGS = GatewayPodSettings(
     namespace=_NAMESPACE,
     service="hw-gateways",
@@ -140,6 +141,14 @@ def test_a_launch_runs_the_pod_claim_service_and_route_of_the_session(platform: 
             "backendRefs": [{"group": "", "kind": "Service", "name": name, "port": 8888}],
         }
     ]
+    # The data plane verifies the gateway's certificate against the platform CA.
+    assert _objects(platform, _POLICIES)[name]["spec"] == {
+        "targetRefs": [{"group": "", "kind": "Service", "name": name}],
+        "validation": {
+            "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "platform-ca"}],
+            "hostname": f"{name}.hw-gateways.heartwood-sessions.svc",
+        },
+    }
     # The project client accepts the session host's callback.
     client = platform.keycloak.by_client_id("hw-proj-demo")
     assert f"{origin}/oauth_callback" in client["redirectUris"]
@@ -164,6 +173,7 @@ def test_the_spawner_prepares_no_session_while_the_service_runs_the_gateways(
         ("POST", _CLAIMS),
         ("POST", _PODS),
         ("PATCH", f"{_SERVICES}/{{name}}"),
+        ("PATCH", f"{_POLICIES}/{{name}}"),
         ("PATCH", f"{_ROUTES}/{{name}}"),
     ],
 )
@@ -181,7 +191,7 @@ def test_a_launch_interrupted_at_each_step_and_repeated_yields_one_of_each(
 
     assert _launch(platform) == session.id
     assert _launch(platform) == session.id
-    for collection in (_PODS, _CLAIMS, _SERVICES, _ROUTES):
+    for collection in (_PODS, _CLAIMS, _SERVICES, _ROUTES, _POLICIES):
         assert len(_objects(platform, collection)) == 1, collection
 
 
@@ -205,6 +215,7 @@ def test_stop_deletes_the_route_service_and_pod_and_keeps_the_volume(platform: P
     assert name not in _objects(platform, _PODS)
     assert name not in _objects(platform, _SERVICES)
     assert name not in _objects(platform, _ROUTES)
+    assert name not in _objects(platform, _POLICIES)
     assert f"hw-home-{session}" in _objects(platform, _CLAIMS)
     assert f"/api/v1/namespaces/hw-s-{session}" in platform.kubernetes.objects
     deleted = [path for path, _ in platform.kubernetes.deletions]
@@ -219,7 +230,7 @@ def test_delete_removes_the_volume_claim_too(platform: Platform) -> None:
     session = _launch(platform)
     response = _run(platform, "session.delete")
     assert response.status_code == 200, response.text
-    for collection in (_PODS, _CLAIMS, _SERVICES, _ROUTES):
+    for collection in (_PODS, _CLAIMS, _SERVICES, _ROUTES, _POLICIES):
         assert _objects(platform, collection) == {}, collection
     assert platform.registry.session(_ALICE, "demo") is None
     assert f"/api/v1/namespaces/hw-s-{session}" not in platform.kubernetes.objects
@@ -460,9 +471,7 @@ def test_the_activity_client_calls_the_listener_of_the_session(platform: Platfor
         )
 
     gateways = GatewayPods(Kubernetes(httpx.Client()), SETTINGS)
-    client = ActivityClient(
-        httpx.Client(transport=httpx.MockTransport(handle)), gateways.activity_host
-    )
+    client = ActivityClient(httpx.Client(transport=httpx.MockTransport(handle)), gateways.pod_host)
     assert client.activity("abc").idle_seconds == 5
     request = GatewayDrainRequest(
         schema_version="heartwood.gateway-drain-request.v1", idle_limit_seconds=60

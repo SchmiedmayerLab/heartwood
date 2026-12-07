@@ -4,12 +4,14 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""The hosted gateway of a session: its pod, volume claim, Service and route.
+"""The hosted gateway of a session: its pod, volume claim, Service, route and backend TLS.
 
 Each object carries a name derived from the session alone, so a launch that is
 interrupted at any step and repeated finds the objects it created and adds only the
-missing ones: one pod, one claim, one Service and one route. A stop deletes the route,
-the Service and the pod and keeps the claim, so the next launch continues on the same
+missing ones: one pod, one claim, one Service, one route and one backend TLS policy. The
+policy makes the Gateway data plane verify the gateway's serving certificate against
+the platform CA under the gateway's own name. A stop deletes the route, the policy, the
+Service and the pod and keeps the claim, so the next launch continues on the same
 volume. The pod mounts the session's gateway Secret, which the launch writes before it
 creates the pod.
 """
@@ -84,6 +86,9 @@ class GatewayPodSettings:
     storage_class: str | None = None
     # How long a launch waits for the previous pod of a session to disappear.
     removal_timeout_seconds: float = 120.0
+    # The ConfigMap with the platform CA certificate as ca.crt in the namespace, against
+    # which the Gateway data plane verifies each gateway.
+    ca_config_map: str = "platform-ca"
     container_security_context: dict[str, Any] = field(
         default_factory=lambda: {
             "capabilities": {"drop": ["ALL"]},
@@ -161,8 +166,8 @@ class GatewayPods:
         """Return the sign-in callback of a session's gateway."""
         return self.origin(session) + CALLBACK_PATH
 
-    def activity_host(self, session: str) -> str:
-        """Return the name under which the gateway pod serves its activity listener."""
+    def pod_host(self, session: str) -> str:
+        """Return the name of a gateway pod that its serving certificate carries."""
         settings = self._settings
         return f"{gateway_host(session)}.{settings.service}.{settings.namespace}.svc"
 
@@ -334,6 +339,23 @@ class GatewayPods:
             },
         }
 
+    def backend_tls(self, session: str) -> dict[str, Any]:
+        """Return the policy with which the data plane verifies the gateway's certificate."""
+        return {
+            "apiVersion": f"{_ROUTES}/v1",
+            "kind": "BackendTLSPolicy",
+            "metadata": self._metadata(session, gateway_account(session)),
+            "spec": {
+                "targetRefs": [{"group": "", "kind": "Service", "name": gateway_account(session)}],
+                "validation": {
+                    "caCertificateRefs": [
+                        {"group": "", "kind": "ConfigMap", "name": self._settings.ca_config_map}
+                    ],
+                    "hostname": self.pod_host(session),
+                },
+            },
+        }
+
     def _replace_finished(self, session: str) -> None:
         """Remove a pod that no longer runs, so the launch creates it again."""
         namespace = self._settings.namespace
@@ -360,8 +382,10 @@ class GatewayPods:
         self.restore(session)
 
     def restore(self, session: str) -> None:
-        """Apply the Service and the route of a session's gateway, without touching its pod."""
+        """Apply the Service, backend TLS and route of a gateway, without touching its pod."""
         self._kubernetes.apply(self.service(session))
+        # The policy comes before the route, so no request reaches the gateway unverified.
+        self._kubernetes.apply(self.backend_tls(session))
         self._kubernetes.apply(self.route(session))
 
     def pod_uid(self, session: str) -> str | None:
@@ -372,11 +396,12 @@ class GatewayPods:
         return str(pod["metadata"]["uid"])
 
     def stop(self, session: str) -> None:
-        """Delete the route, the Service and the pod of a session; the claim stays."""
+        """Delete the route, backend TLS, Service and pod of a session; the claim stays."""
         namespace = self._settings.namespace
         name = gateway_account(session)
         # The route goes first, so no new connection reaches the stopping pod.
         self._kubernetes.delete("HTTPRoute", name, namespace)
+        self._kubernetes.delete("BackendTLSPolicy", name, namespace)
         self._kubernetes.delete("Service", name, namespace)
         self._kubernetes.delete("Pod", name, namespace)
 
