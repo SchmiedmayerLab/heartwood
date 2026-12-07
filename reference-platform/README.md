@@ -169,7 +169,23 @@ Keycloak still issues and accepts the former member's exchanged tokens until the
 #### Hosted Gateways
 
 With the `gateways` table in its configuration, the control service runs each session's Heartwood gateway itself, and the Hub's launch call answers HTTP 409.
-The chart renders that table with `control.gateways.enabled`, which is off by default.
+The chart renders that table with `control.gateways.enabled`, which is off by default, from these values:
+
+| Value | Content |
+|---|---|
+| `control.gateways.sessionDomain` | The DNS domain of the session hosts |
+| `control.gateways.gateway.create` | Whether the chart renders the Gateway; otherwise the operator provides it |
+| `control.gateways.gateway.name`, `gateway.namespace` | The Gateway to which the routes attach; with `create`, in the release namespace |
+| `control.gateways.gateway.className` | The GatewayClass of the chart's Gateway |
+| `control.gateways.gateway.listener` | The listener of the Gateway that every route names |
+| `control.gateways.dataPlane.namespace`, `dataPlane.podLabels` | The pods of the Gateway data plane, which alone reach a gateway's web port |
+| `control.gateways.trustedProxySources` | The addresses of the data plane, from which a gateway accepts proxy headers |
+| `control.gateways.resources`, `storage` | The resources of a gateway container and the size and StorageClass of its volume claim |
+| `control.gateways.limits`, `sweepSeconds` | The idle shutdown below |
+
+With `gateway.create`, the chart's Gateway serves HTTPS on port 443 for `*.<sessionDomain>` with a certificate of the platform CA in the Secret `heartwood-sessions-tls` and accepts routes from `heartwood-sessions` only.
+The certificate is valid for 825 days and kept on upgrades while the CA and the domain stay; deleting the Secret and upgrading the chart issues a new one.
+
 `session.launch` prepares the session as before and then creates five objects in `heartwood-sessions`, each named after the session:
 
 | Object | Name | Content |
@@ -939,7 +955,8 @@ With `control.gateways.enabled`, two further policies apply in `heartwood-sessio
 - A route is named `hw-gw-<session>`, carries the one host `<session>.<control.gateways.sessionDomain>`, attaches to the listener `control.gateways.gateway.listener` of the installation's Gateway and to no default Gateway, has one rule with the path match `/` and no header, query or method match, no filter, and one backend, the Service `hw-gw-<session>` of the same namespace at port 8888.
 - A BackendTLSPolicy is named `hw-gw-<session>`, targets the Service `hw-gw-<session>`, and verifies the host name `hw-gw-<session>.hw-gateways.heartwood-sessions.svc` against the ConfigMap `platform-ca` alone.
 - A Service of the control service is named `hw-gw-<session>` and selects only that session's gateway pod at port 8888.
-- No ReferenceGrant is admitted, so no route of another namespace reaches these Services.
+- The control service's Services, routes and BackendTLSPolicies carry no annotation, and its Services name no application protocol.
+- No Gateway API object other than an HTTPRoute or a BackendTLSPolicy is admitted, so neither another route kind nor a ReferenceGrant, which would let routes of other namespaces reach these Services.
 
 ### OpenShell Objects
 
@@ -1082,7 +1099,7 @@ The local volumes of the cluster are bound to one node, so a worker and an execu
 The platform stage of the Kubernetes qualification creates its cluster with this option.
 With `--gateway-api`, `create-cluster.sh` also installs Envoy Gateway v1.10.0 from its pinned release manifest, with the controller and data plane images pinned by digest and the Gateway API resources, and the GatewayClass `heartwood`, whose data plane Service `heartwood-sessions-gateway` in `envoy-gateway-system` receives the session hosts `<session>.sessions.heartwood.test` through the cluster's DNS.
 On such a cluster, `install-chart.sh heartwood --values reference-platform/chart/heartwood-platform/values-kind-gateways.yaml` lets the control service run the session gateways behind the chart's Gateway, with an idle limit of 300 seconds, and `test_hosted_gateways.py` checks them; the module is skipped on other installations.
-It launches a session with a console token and checks its five objects, the sign-in at the session host through the route, the refusal of a second researcher there, the activity report over mutual TLS from the control service, the network policies of both ports after their positive controls, the admission of the gateway pods, routes, Services and BackendTLSPolicies with one refusal for each condition, the restore of a deleted route after a restart of the control service without a restart of the gateway, a launch interrupted by such a restart, and the idle stop with its journal entries and the kept volume.
+It launches a session with a console token and checks its five objects, the sign-in at the session host through the route, the refusal of a second researcher there, the activity report over mutual TLS from the control service, the network policies of both ports after their positive controls, the admission of the gateway pods, routes, Services and BackendTLSPolicies with one refusal for each condition, the restore of a deleted route after a restart of the control service without a restart of the gateway, a launch interrupted by a restart right after it wrote the gateway Secret, and the idle stop with its journal entries and the kept volume.
 `network-policy-controls.sh` runs a reachable-connection control and two blocked-connection controls, one denied by an ingress policy and one by an egress policy.
 A blocked control passes only after three consecutive connection timeouts.
 The reachable control then runs again, and after the policies are deleted both blocked pods must connect.
