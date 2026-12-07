@@ -44,7 +44,9 @@ agent_sandbox_url="https://github.com/kubernetes-sigs/agent-sandbox/releases/dow
 agent_sandbox_sha256="725fafdabe6aac202a89dc57f1cfe0e2e92f3164c8c2bd343fffca52f7039d96"
 envoy_gateway_url="https://github.com/envoyproxy/gateway/releases/download/v1.10.0/install.yaml"
 envoy_gateway_sha256="f87f4d59b983aa760da52a2a0002c612028106fe69beefdf3d30cfb03905944e"
-# The data plane image that Envoy Gateway v1.10.0 deploys by default, pinned by digest.
+# The controller image that the manifest names by tag, and the data plane image that
+# Envoy Gateway v1.10.0 deploys by default, each pinned by the digest of its index.
+envoy_gateway_image="docker.io/envoyproxy/gateway:v1.10.0@sha256:c2243d43518bed91d3ed8c2db849a4b7a14ac9b96eb019f2ab104bb1ca8572b1"
 envoy_proxy_image="docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded"
 registry_image="registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c"
 registry="${name}-registry.internal"
@@ -66,6 +68,18 @@ fetch calico.yaml "${calico_url}" "${calico_sha256}"
 fetch agent-sandbox.yaml "${agent_sandbox_url}" "${agent_sandbox_sha256}"
 if [[ "${gateway_api}" == true ]]; then
   fetch envoy-gateway.yaml "${envoy_gateway_url}" "${envoy_gateway_sha256}"
+  # The verified manifest names the controller image by tag three times: in its
+  # Deployment, in its certificate Job and as the shutdown manager of the data plane pods.
+  manifest="${downloads}/envoy-gateway.yaml"
+  if [[ "$(grep -c '^ *image: envoyproxy/gateway:v1.10.0$' "${manifest}")" != 3 ]]; then
+    echo "The Envoy Gateway manifest does not name its controller image as expected" >&2
+    exit 1
+  fi
+  sed -i.tag "s|^\( *image: \)envoyproxy/gateway:v1.10.0$|\1${envoy_gateway_image}|" "${manifest}"
+  if grep -q 'envoyproxy/gateway:v1.10.0$' "${manifest}"; then
+    echo "The Envoy Gateway manifest still names its controller image by tag" >&2
+    exit 1
+  fi
 fi
 
 config="${cluster_dir}/kind-config.yaml"
