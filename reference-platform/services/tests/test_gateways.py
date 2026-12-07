@@ -230,16 +230,22 @@ def test_a_restart_restores_routes_without_restarting_running_pods(platform: Pla
     name = f"hw-gw-{session}"
     uid = platform.kubernetes.objects[f"{_PODS}/{name}"]["metadata"]["uid"]
     del platform.kubernetes.objects[f"{_ROUTES}/{name}"]
-    # A pod whose session no longer exists, such as after a failed deletion.
-    orphan = GatewayPods(Kubernetes(platform.kubernetes.client()), SETTINGS).pod("0123456789abcdef")
+    # A pod and claim whose session the registry lost, such as after a database restore.
+    pods = GatewayPods(Kubernetes(platform.kubernetes.client()), SETTINGS)
+    orphan = pods.pod("0123456789abcdef")
     orphan["metadata"] |= {"creationTimestamp": "2026-11-19T11:00:00Z", "uid": "uid-orphan"}
     platform.kubernetes.objects[f"{_PODS}/hw-gw-0123456789abcdef"] = orphan
+    platform.kubernetes.objects[f"{_CLAIMS}/hw-home-0123456789abcdef"] = pods.claim(
+        "0123456789abcdef"
+    )
 
     platform.launches.reconcile_gateways()
 
     assert platform.kubernetes.objects[f"{_PODS}/{name}"]["metadata"]["uid"] == uid
     assert name in _objects(platform, _ROUTES)
     assert set(_objects(platform, _PODS)) == {name}
+    # The claim holds research data and stays for the operator.
+    assert "hw-home-0123456789abcdef" in _objects(platform, _CLAIMS)
     assert f"{_PODS}/{name}" not in [path for path, _ in platform.kubernetes.deletions]
 
 
@@ -667,12 +673,15 @@ def test_a_failed_pod_is_stopped_as_a_platform_stop(culling: Culling) -> None:
     assert entry["session"] == session
 
 
-def test_an_orphan_gateway_loses_its_claim_too(culling: Culling) -> None:
+def test_an_orphan_gateway_stops_and_keeps_its_claim(culling: Culling) -> None:
     platform = culling.platform
     session = _launch(platform)
+    # The registry lost the session, for example after its database was restored.
     platform.registry.delete_session(_ALICE, "demo")
     assert culling.culler.sweep() == []
-    assert f"hw-home-{session}" not in _objects(platform, _CLAIMS)
+    assert culling.running() == set()
+    assert f"hw-home-{session}" in _objects(platform, _CLAIMS)
+    assert all(entry["actor"] != "platform" for entry in platform.journal.entries())
 
 
 def test_a_launch_counts_as_activity(platform: Platform) -> None:
@@ -718,3 +727,27 @@ def test_the_culler_sweeps_until_it_is_stopped(
     culling.culler.run(0.0, stopped)
     # A failed sweep does not end the loop.
     assert len(sweeps) == 3
+
+
+def test_a_replaced_pod_is_checked_again_without_the_retry_wait(culling: Culling) -> None:
+    platform = culling.platform
+    session = _launch(platform)
+    culling.activity.reports[session] = _report(idle_seconds=600)
+    platform.kubernetes.failing.add(("DELETE", f"{_ROUTES}/hw-gw-{session}"))
+    assert culling.culler.sweep() == []
+    platform.kubernetes.failing.clear()
+    # The researcher stops and launches again, so the new pod is not held back.
+    _run(platform, "session.stop")
+    _launch(platform)
+    culling.activity.reports[session] = _report(idle_seconds=600)
+    culling.now = _NOW + timedelta(seconds=60)
+    assert culling.culler.sweep() == [(session, "idle")]
+
+
+def test_a_stop_forgets_the_launch(platform: Platform) -> None:
+    session = _launch(platform)
+    _run(platform, "session.stop")
+    assert platform.launches.launched_at(session) is None
+    _launch(platform)
+    _run(platform, "session.delete")
+    assert platform.launches.launched_at(session) is None

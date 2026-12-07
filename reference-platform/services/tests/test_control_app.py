@@ -218,7 +218,10 @@ class Platform:
             ),
             gateways=None
             if gateways is None
-            else GatewayPods(Kubernetes(self.kubernetes.client()), gateways),
+            # A launch that waits for a stopping pod does not sleep in tests.
+            else GatewayPods(
+                Kubernetes(self.kubernetes.client()), gateways, sleep=lambda _seconds: None
+            ),
         )
         self.journal = Journal(directory / "control.sqlite3")
         # The time of platform requests and invitations, which tests move forward.

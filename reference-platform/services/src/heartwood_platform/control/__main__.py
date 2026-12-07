@@ -113,6 +113,18 @@ class SessionLimitSettings(_Settings):
         )
 
 
+class ProjectSessionLimitSettings(_Settings):
+    """A project's session limits; each field it leaves out follows ``gateways.limits``.
+
+    The fields are checked together with the deployment's after they are merged.
+    """
+
+    idle_seconds: int | None = Field(default=None, ge=1, le=2_592_000)
+    review_seconds: int | None = Field(default=None, ge=0, le=2_592_000)
+    maximum_seconds: int | None = Field(default=None, ge=1, le=_LONGEST_SESSION_SECONDS)
+    drain_grace_seconds: int | None = Field(default=None, ge=0, le=86_400)
+
+
 class ProjectSettings(_Settings):
     """One project of the registry."""
 
@@ -124,7 +136,7 @@ class ProjectSettings(_Settings):
     # The amounts allocated to each category of the project's work.
     budgets: dict[Category, Amount] = Field(default_factory=dict)
     # The project's session limits; each field it leaves out follows ``gateways.limits``.
-    session_limits: SessionLimitSettings | None = None
+    session_limits: ProjectSessionLimitSettings | None = None
 
 
 class RouteModelSettings(_Settings):
@@ -331,7 +343,7 @@ class Settings(_Settings):
 
 
 def merged_limits(
-    deployment: SessionLimitSettings, project: SessionLimitSettings | None
+    deployment: SessionLimitSettings, project: ProjectSessionLimitSettings | None
 ) -> SessionLimitSettings:
     """Return a project's limits: the fields it sets, and the deployment's for the others."""
     if project is None:

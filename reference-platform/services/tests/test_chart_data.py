@@ -468,6 +468,10 @@ def test_project_session_limits_follow_the_deployment_limits_field_by_field(
     assert limits("created-at-runtime") == SessionLimits(
         idle_seconds=3600, review_seconds=None, maximum_seconds=7200, drain_grace_seconds=300
     )
+    # A project's fields are checked only together with the deployment's.
+    configuration["gateways"]["limits"] = {"drain_grace_seconds": 0}
+    configuration["projects"][0]["session_limits"] = {"maximum_seconds": 27 * 86_400}
+    ControlSettings.model_validate_json(json.dumps(configuration))
     # A project's fields that break the bound together with the deployment's are refused.
     configuration["gateways"]["limits"] = {"drain_grace_seconds": 86_400}
     configuration["projects"][0]["session_limits"] = {"maximum_seconds": 26 * 86_400 + 1}

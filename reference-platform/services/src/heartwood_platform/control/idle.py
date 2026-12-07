@@ -162,8 +162,8 @@ class GatewayCuller:
         self._stops = stops
         self._clock = clock
         self._launched = launched
-        # When a stop of a session's gateway last failed.
-        self._failed: dict[str, datetime] = {}
+        # The pod UID and the time of the last failed stop of each session's gateway.
+        self._failed: dict[str, tuple[str, datetime]] = {}
 
     def sweep(self) -> list[tuple[str, StopReason]]:
         """Check every running gateway once and return the sessions it stopped."""
@@ -173,18 +173,30 @@ class GatewayCuller:
         sessions = {session.id: session for session in self._sessions()}
         stopped: list[tuple[str, StopReason]] = []
         now = self._clock()
+        # Records of gateways that are gone or were replaced no longer hold anything back.
+        current = {running.session: running.uid for running in gateways}
+        self._failed = {
+            session: (uid, at)
+            for session, (uid, at) in self._failed.items()
+            if current.get(session) == uid
+        }
         for running in gateways:
             failed = self._failed.get(running.session)
-            if failed is not None and now - failed < RETRY_AFTER:
+            if failed is not None and now - failed[1] < RETRY_AFTER:
                 continue
             # A failure with one gateway leaves the others to this sweep and itself to a
             # later one.
             try:
                 session = sessions.get(running.session)
                 if session is None:
-                    # The session was deleted, and session identifiers are never reused,
-                    # so its gateway and claim go.
-                    self._gateways.remove(running.session)
+                    # The registry has no such session, for example after its database
+                    # was restored. The gateway stops, and its claim, which holds research
+                    # data, stays for the operator.
+                    _LOGGER.warning(
+                        "the gateway of session %s has no session and stops; its claim stays",
+                        running.session,
+                    )
+                    self._gateways.stop(running.session)
                     continue
                 reason = (
                     "pod-failed"
@@ -198,7 +210,7 @@ class GatewayCuller:
                 ):
                     continue
             except Exception as error:
-                self._failed[running.session] = now
+                self._failed[running.session] = (running.uid, now)
                 _LOGGER.warning(
                     "a check or stop of the gateway of session %s failed: %s",
                     running.session,

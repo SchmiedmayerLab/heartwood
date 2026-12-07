@@ -183,7 +183,7 @@ The gateway serves at the root of that origin, accepts proxy headers only from `
 Because every name derives from the session, a launch that stops at any step and runs again finds what it created and adds only what is missing; a running pod stays as it is, and a pod that finished or is being deleted is replaced.
 A launch returns once the pod exists, before the gateway is ready.
 A running gateway keeps the files of its Secret from its start, so a rotated client secret reaches it at its next stop and launch.
-At each start the service applies the Service and route of every running gateway of a session again without touching its pod, and removes the gateway pods and claims of sessions it no longer has, because session identifiers are never reused.
+At each start the service applies the Service and route of every running gateway of a session again without touching its pod, and stops the gateway pods of sessions that its registry does not hold, for example after its database was restored; their claims stay, because they hold research data, and the service logs a warning that names each session.
 
 The service reads each running gateway's activity report every `sweep_seconds` from its [activity listener](../documentation/operate/platform-contract.md#activity-and-drain), at `hw-gw-<session>.hw-gateways.heartwood-sessions.svc:8444`.
 It verifies the gateway's serving certificate against the platform CA and presents the client certificate of `activity`; each gateway's manifest names that certificate's authority and the subject the service reads from it.
@@ -201,6 +201,7 @@ A stop by the platform stops only the pod it judged, and sends no drain to anoth
 
 A `busy` answer keeps the gateway running until a later check.
 A launch counts as activity, so a gateway launched within the idle limit is not stopped for idleness, also when its pod kept running.
+The service keeps the time of each launch in memory, so a restart forgets it, and it keeps the time of a failed stop for the pod it concerns.
 A gateway whose listener does not answer is not stopped for idleness, and the maximum duration still applies, also to a pod that never becomes ready, such as one whose image cannot be pulled.
 A gateway whose pod failed or exited is stopped at the next check.
 Each stop is journaled as `session.stop` with the actor and channel `platform`, the `session`, and the rule (`idle`, `review-limit`, `maximum-duration` or `pod-failed`) as reason, and it keeps the volume claim, the namespace and the OpenShell gateway.

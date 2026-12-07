@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -36,6 +37,8 @@ from heartwood_platform.control.project_data import (
 )
 from heartwood_platform.control.registry import NotAMemberError, Project, Registry, Session
 from heartwood_platform.control.sessions import ProvisionedSession, SessionError
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class ProjectClients(Protocol):
@@ -297,7 +300,7 @@ class LaunchService:
         return None if self._gateways is None else self._gateways.origin(session)
 
     def reconcile_gateways(self) -> None:
-        """Keep the running gateways of current sessions and remove those of no session.
+        """Keep the running gateways of current sessions and stop those of no session.
 
         The Service and route of a running gateway are applied again, and its pod stays
         as it is, so a restart of the control service restarts no gateway.
@@ -309,8 +312,13 @@ class LaunchService:
             if running.session in sessions:
                 self._gateways.restore(running.session)
             else:
-                # Session identifiers are never reused, so the claim goes too.
-                self._gateways.remove(running.session)
+                # The registry has no such session, for example after its database was
+                # restored, so the claim, which holds research data, stays.
+                _LOGGER.warning(
+                    "the gateway of session %s has no session and stops; its claim stays",
+                    running.session,
+                )
+                self._gateways.stop(running.session)
 
     def _dataset_selection(self, project: str) -> str | None:
         return self._project_data.selection(project) if self._project_data else None
@@ -446,6 +454,7 @@ class LaunchService:
                 raise NoSessionError
             if self._gateways is not None:
                 self._gateways.stop(session.id)
+                self._launched.pop(session.id, None)
             self._sessions.remove_gateway_secret(session.id)
             self._clients.remove_redirect_uri(project, self._redirect_uri(session))
 
@@ -523,6 +532,7 @@ class LaunchService:
             if self._gateways is not None:
                 # The gateway stops first, so it serves nothing of a session being deleted.
                 self._gateways.remove(session.id)
+                self._launched.pop(session.id, None)
             if revoke:
                 self._registry.mark_retiring(session.id)
                 # Expired access must end even if later accounting or identity cleanup fails.
