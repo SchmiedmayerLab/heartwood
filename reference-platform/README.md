@@ -162,7 +162,7 @@ When the revocation fails, `revoked` is `false` and the outcome `failed`; the ne
 When the service runs the gateways, as [Hosted Gateways](#hosted-gateways) describes, it also deletes the gateway's route, Service and pod and keeps its volume claim, and `session.delete` removes the volume claim too.
 Otherwise the Hub owns the gateway pod: a gateway that is running keeps serving its signed-in researcher, a gateway that stops cannot start again until the next launch, and the next spawn from the Hub writes both again.
 `member.remove` deletes the membership and marks the member's session in the project for revocation in one transaction, then revokes the session: it removes the namespace with the OpenShell gateway and the sandboxes, which deletes the member's session workspace in that project, settles and deletes the LiteLLM keys, deletes the gateway Secret and ServiceAccount, removes the redirect URI and deletes the session record.
-The volume claim `hw-home-<session>` of a gateway pod that the Hub started stays, because the Hub owns it.
+The volume claim `hw-home-<session>` of a gateway pod that the Hub started stays, because the Hub owns it; when the service runs the gateways, the removal, and the revocation at start, delete the claim with the gateway.
 A launch checks the membership under the session's lock, so a launch that saw the membership before the removal is revoked after it.
 Keycloak still issues and accepts the former member's exchanged tokens until they expire, because it does not consult the registry; the control, data and job services check membership with the registry on every call and refuse them.
 
@@ -183,11 +183,12 @@ The gateway serves at the root of that origin, accepts proxy headers only from `
 Because every name derives from the session, a launch that stops at any step and runs again finds what it created and adds only what is missing; a running pod stays as it is, and a pod that finished or is being deleted is replaced.
 A launch returns once the pod exists, before the gateway is ready.
 A running gateway keeps the files of its Secret from its start, so a rotated client secret reaches it at its next stop and launch.
-At each start the service applies the Service and route of every running gateway of a session again without touching its pod, and stops the gateway pods of sessions it no longer has.
+At each start the service applies the Service and route of every running gateway of a session again without touching its pod, and removes the gateway pods and claims of sessions it no longer has, because session identifiers are never reused.
 
 The service reads each running gateway's activity report every `sweep_seconds` from its [activity listener](../documentation/operate/platform-contract.md#activity-and-drain), at `hw-gw-<session>.hw-gateways.heartwood-sessions.svc:8444`.
-It verifies the gateway's serving certificate against the platform CA and presents the client certificate of `activity`, whose authority and subject each gateway's manifest names.
-The limits come from the project's `session_limits`, or from `gateways.limits`:
+It verifies the gateway's serving certificate against the platform CA and presents the client certificate of `activity`; each gateway's manifest names that certificate's authority and the subject the service reads from it.
+The service reads the certificate, its key and the authority once at start.
+Each field of a project's `session_limits` replaces the same field of `gateways.limits`, and `session_limits` needs the `gateways` table:
 
 | Limit | Default | Rule |
 |---|---|---|
@@ -199,8 +200,11 @@ The maximum duration and the drain grace together are at most 27 days, so a gate
 A stop by the platform stops only the pod it judged, and sends no drain to another; when the researcher stopped and launched the session meanwhile, the stop is journaled as `refused`.
 
 A `busy` answer keeps the gateway running until a later check.
-A gateway whose listener does not answer is not stopped for idleness, and the maximum duration still applies.
-Each stop is journaled as `session.stop` with the actor and channel `platform` and the rule (`idle`, `review-limit` or `maximum-duration`) as reason, and it keeps the volume claim, the namespace and the OpenShell gateway.
+A launch counts as activity, so a gateway launched within the idle limit is not stopped for idleness, also when its pod kept running.
+A gateway whose listener does not answer is not stopped for idleness, and the maximum duration still applies, also to a pod that never becomes ready, such as one whose image cannot be pulled.
+A gateway whose pod failed or exited is stopped at the next check.
+Each stop is journaled as `session.stop` with the actor and channel `platform`, the `session`, and the rule (`idle`, `review-limit`, `maximum-duration` or `pod-failed`) as reason, and it keeps the volume claim, the namespace and the OpenShell gateway.
+A stop that fails is tried again after 15 minutes.
 Exhausting the session's inference reservation stops no gateway; the session's key budget stops its model calls.
 
 #### Platform Requests

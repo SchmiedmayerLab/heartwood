@@ -188,7 +188,7 @@ When its configuration names the installation's Gateway (Kubernetes Gateway API)
 3. The gateway serves at the root of its session host and signs the researcher in at `<origin>/oauth_callback`.
 4. `session.stop` deletes the route, the Service and the pod and keeps the volume claim; `session.delete` also deletes the claim.
 
-The control service checks each running gateway's [activity report](../operate/platform-contract.md#activity-and-drain) over mutual TLS and stops gateways that stayed idle beyond the project's idle limit, whose only activity is reviews older than the project's review limit, or that reached the project's maximum session duration.
+The control service checks each running gateway's [activity report](../operate/platform-contract.md#activity-and-drain) over mutual TLS and stops gateways that stayed idle beyond the project's idle limit, whose only activity is reviews older than the project's review limit, or that reached the project's maximum session duration, and gateways whose pod failed.
 Before a stop it asks the gateway to drain, and a `busy` answer defers an idle stop; at the maximum duration the gateway stops after a bounded drain grace whatever it answers.
 Each stop is a `session.stop` journal entry with the platform as actor.
 After a restart the control service applies the Services and routes of running gateways again and leaves their pods running.
