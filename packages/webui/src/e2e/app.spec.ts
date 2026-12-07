@@ -637,6 +637,18 @@ for (const [width, height] of [
           pointer.y <= allowBox.y + allowBox.height,
       ).toBe(true);
     }
+    // A double click at the press point leaves focus off the inert Allow, so Space and
+    // Enter approve nothing.
+    await page.mouse.dblclick(pointer.x, pointer.y);
+    await expect(allow).not.toBeFocused();
+    await page.keyboard.press("Space");
+    await page.keyboard.press("Enter");
+    // eslint-disable-next-line sonarjs/no-fixed-wait-in-tests
+    await page.waitForTimeout(700);
+    await page.keyboard.press("Space");
+    await page.keyboard.press("Enter");
+    await expect(allow).not.toBeFocused();
+    expect(decisions).toEqual([]);
     // Repeated clicks at the press point, with a pixel of jitter, approve nothing.
     for (let click = 0; click < 10; click += 1) {
       await page.mouse.click(pointer.x + (click % 2), pointer.y);
@@ -648,6 +660,10 @@ for (const [width, height] of [
     expect(decisions).toEqual([]);
     await page.mouse.move(pointer.x + 30, pointer.y + 5);
     await expect(allow).toBeEnabled();
+    // The deliberate keyboard path still approves: focus Allow, then press Enter.
+    await allow.focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => decisions).toEqual(["approve"]);
   });
 
 test.describe("on a touch screen", () => {

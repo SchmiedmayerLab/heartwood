@@ -255,9 +255,11 @@ A record that the browser refuses, or that fails to render, shows only its diges
 Text renders as React text nodes, so links, URLs, email addresses, Markdown images and markup appear as the characters they are.
 Input values stay in the view's component and reach nothing until a press; a view that a later view replaces is rendered anew, without the earlier values.
 A `platform-request` control of an agent or service view sends `control.press` with the values of the inputs it binds, and the review that the gateway opens takes keyboard focus on its heading; controls of system views are shown with their effect and disabled.
-The review of a press can appear where the researcher clicked, so its Allow control stays inert until 600 milliseconds have passed without a press since the review appeared, and the pointer was placed anew: the mouse travelled 8 pixels since its last press, a key was pressed, or a touch or pen pointer comes down after that interval, which also presses Allow.
+The review of a press can appear where the researcher clicked, so its Allow control stays inert until 600 milliseconds have passed without a press since the review appeared.
+A pointer click then needs the pointer placed anew: the mouse travelled 8 pixels since its last press, or a touch or pen pointer comes down after that interval, which also presses Allow.
 Every press before that restarts the interval, so repeated clicks or taps where the control was approve nothing.
-A click without a pointer, as assistive technology sends it, presses Allow once the interval has passed, and a polite status announces when Allow becomes available.
+A press of the inert Allow does not focus it, and a refused click returns focus to the review heading, so a later Space or Enter cannot approve it either.
+A click without a pointer, from the keyboard on a focused Allow or from assistive technology, presses Allow once the interval has passed, and a polite status announces when Allow becomes available.
 A control that a view lists more than once at the same template item is shown disabled with a note, because the gateway refuses its press.
 Each view is named by its first text, or by its surface identifier; the name of an agent or service view starts with its origin label.
 The browser does not use A2UI's own web renderer: the profile allows one `createSurface` message and no actions, functions or data model updates, so the parts that renderer adds are not needed.

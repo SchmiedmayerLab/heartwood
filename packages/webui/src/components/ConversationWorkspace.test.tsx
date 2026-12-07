@@ -143,12 +143,15 @@ describe("review of a control press", () => {
     expect(onDecision).toHaveBeenCalledOnce();
   });
 
-  it("arms Allow for a keyboard user after the interval", () => {
-    const { allow } = review(true);
+  it("shows Allow to a keyboard user after the interval, not to the pointer", () => {
+    const { allow, onDecision } = review(true);
     fireEvent.keyDown(window, { key: "Tab" });
     inert(allow);
     elapse(600);
     usable(allow);
+    // The pointer is still where the control was, so its click is refused.
+    pointerClick(allow);
+    expect(onDecision).not.toHaveBeenCalled();
   });
 
   it("takes a click without a pointer after the interval and announces Allow", () => {
@@ -165,6 +168,35 @@ describe("review of a control press", () => {
     expect(onDecision).toHaveBeenCalledOnce();
     usable(allow);
     expect(status).toHaveTextContent("Allow Once is available.");
+  });
+
+  it("neither focuses the inert Allow nor leaves focus on it", () => {
+    const { allow, onDecision } = review(true);
+    const heading = screen.getByRole("heading", {
+      name: "Review outside operation",
+    });
+    // A press of the inert Allow does not focus it.
+    expect(fireEvent.mouseDown(allow)).toBe(false);
+    expect(fireEvent.pointerDown(allow, { pointerType: "mouse" })).toBe(false);
+    act(() => {
+      allow.focus();
+    });
+    pointerClick(allow);
+    expect(onDecision).not.toHaveBeenCalled();
+    expect(heading).toHaveFocus();
+  });
+
+  it("approves from the keyboard once Allow is focused after the interval", () => {
+    const { allow, onDecision } = review(true);
+    elapse(600);
+    act(() => {
+      allow.focus();
+    });
+    fireEvent.keyDown(allow, { key: "Enter" });
+    act(() => {
+      allow.click();
+    });
+    expect(onDecision).toHaveBeenCalledOnce();
   });
 
   it("leaves Allow usable in a review the agent proposed", () => {
