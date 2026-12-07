@@ -473,29 +473,32 @@ def test_the_control_service_keeps_annotations_that_another_party_set(gateway: S
             },
             "spec": route["spec"],
         }
-        result = gateway.cluster.kubectl(
-            "apply",
-            "--server-side",
-            "--field-manager=heartwood-control",
-            "--force-conflicts",
-            "--dry-run=server",
-            "--filename",
-            "-",
-            actor=CONTROL_ACCOUNT,
-            document=applied,
-        )
-        assert result.returncode == 0, result.stderr
-        # Its own change of the annotations is refused.
-        for change in ("metadata.example/owner=control", "metadata.example/owner-"):
-            result = gateway.cluster.kubectl(
-                "annotate",
-                *target,
-                change,
-                "--overwrite",
+
+        def apply(document: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+            # The service writes with server-side apply and has no right to read routes.
+            return gateway.cluster.kubectl(
+                "apply",
+                "--server-side",
+                "--field-manager=heartwood-control",
+                "--force-conflicts",
                 "--dry-run=server",
+                "--filename",
+                "-",
                 actor=CONTROL_ACCOUNT,
+                document=document,
             )
-            assert result.returncode != 0, change
+
+        result = apply(applied)
+        assert result.returncode == 0, result.stderr
+        # Its own change of the other party's annotation, or an added one, is refused.
+        for annotations in (
+            {"metadata.example/owner": "control"},
+            {"metadata.example/added": "control"},
+        ):
+            result = apply(
+                {**applied, "metadata": {**applied["metadata"], "annotations": annotations}}
+            )
+            assert result.returncode != 0, annotations
             assert _ANNOTATED in result.stderr, result.stderr
     finally:
         gateway.cluster.kubectl("annotate", *target, "metadata.example/owner-")
