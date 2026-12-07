@@ -202,6 +202,8 @@ class LaunchService:
         self._project_data = project_data
         self._certificates = certificates
         self._gateways = gateways
+        # When each session was last launched, which the culler counts as activity.
+        self._launched: dict[str, datetime] = {}
         # A launch waits for the session's namespace. A deletion that ran meanwhile
         # would leave what the launch writes afterwards, so both hold one lock for
         # each researcher and project.
@@ -283,14 +285,19 @@ class LaunchService:
             launch = self._prepare(self._registry.project(subject, project), subject, project)
             if self._gateways is not None:
                 self._gateways.start(launch.session)
+                self._launched[launch.session] = self._clock()
             return launch
+
+    def launched_at(self, session: str) -> datetime | None:
+        """Return when this process last launched a session's gateway."""
+        return self._launched.get(session)
 
     def origin(self, session: str) -> str | None:
         """Return the browser-visible origin of a session's gateway, if the service runs it."""
         return None if self._gateways is None else self._gateways.origin(session)
 
     def reconcile_gateways(self) -> None:
-        """Keep the running gateways of current sessions and stop those of no session.
+        """Keep the running gateways of current sessions and remove those of no session.
 
         The Service and route of a running gateway are applied again, and its pod stays
         as it is, so a restart of the control service restarts no gateway.
@@ -302,7 +309,8 @@ class LaunchService:
             if running.session in sessions:
                 self._gateways.restore(running.session)
             else:
-                self._gateways.stop(running.session)
+                # Session identifiers are never reused, so the claim goes too.
+                self._gateways.remove(running.session)
 
     def _dataset_selection(self, project: str) -> str | None:
         return self._project_data.selection(project) if self._project_data else None

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -23,11 +24,13 @@ from heartwood_platform.control.gateways import (
     ParentGateway,
 )
 from heartwood_platform.control.idle import (
+    RETRY_AFTER,
     ActivityClient,
     ActivityUnavailableError,
     GatewayCuller,
     SessionLimits,
 )
+from heartwood_platform.control.sessions import SessionError
 from httpx2 import Response
 from pydantic import ValidationError
 from test_control_app import _ALICE, _BOB, _HUB, _NOW, Platform, _id
@@ -490,17 +493,21 @@ def test_gateway_settings_name_the_session_in_the_origin_host() -> None:
             "certificate_file": "/run/activity/tls.crt",
             "key_file": "/run/activity/tls.key",
             "ca_file": "/run/activity/ca.crt",
-            "subject": "CN=heartwood-control,O=Heartwood",
         },
     }
     assert GatewaySettings.model_validate(values).limits.idle_seconds == 3600
-    for origin in ("https://sessions.example.test", "https://x.test/{session}"):
+    GatewaySettings.model_validate(
+        values | {"origin_template": "https://{session}.sessions.example.test:8443"}
+    )
+    for origin in (
+        "https://sessions.example.test",
+        "https://x.test/{session}",
+        "https://{session}.Sessions.example.test",
+        "https://{session}.*.example.test",
+        "https://user@{session}.sessions.example.test",
+    ):
         with pytest.raises(ValidationError):
             GatewaySettings.model_validate(values | {"origin_template": origin})
-    with pytest.raises(ValidationError):
-        GatewaySettings.model_validate(
-            values | {"activity": values["activity"] | {"subject": "not a name"}}
-        )
 
 
 def test_a_gateway_replaced_during_a_sweep_is_not_stopped(
@@ -515,7 +522,7 @@ def test_a_gateway_replaced_during_a_sweep_is_not_stopped(
     # The researcher stops and launches again after the culler listed the pod.
     _run(platform, "session.stop")
     _launch(platform)
-    monkeypatch.setattr(GatewayPods, "running", lambda _self: judged)
+    monkeypatch.setattr(GatewayPods, "gateways", lambda _self: judged)
     assert culling.culler.sweep() == []
     assert culling.running() == {session}
     # The replacement receives no drain, and no stop is journaled.
@@ -544,6 +551,9 @@ def test_a_failing_gateway_leaves_the_others_to_the_sweep(culling: Culling) -> N
     assert outcomes == ["accepted", "failed", "accepted", "applied"]
     assert culling.running() == {alice}
     platform.kubernetes.failing.clear()
+    # A failed stop is tried again after a while, so it journals at that rate.
+    assert culling.culler.sweep() == []
+    culling.now += RETRY_AFTER
     assert culling.culler.sweep() == [(alice, "idle")]
 
 
@@ -581,3 +591,130 @@ def test_an_origin_template_with_another_field_is_refused(template: str) -> None
             Kubernetes(httpx.Client()),
             GatewayPodSettings(**{**SETTINGS.__dict__, "origin_template": template}),
         )
+
+
+class FakeTime:
+    """A monotonic clock that only the injected sleep advances."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps = 0
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps += 1
+        self.now += seconds
+
+
+def _timed(platform: Platform, time: FakeTime, timeout: float = 120.0) -> GatewayPods:
+    settings = GatewayPodSettings(**{**SETTINGS.__dict__, "removal_timeout_seconds": timeout})
+    return GatewayPods(
+        Kubernetes(platform.kubernetes.client()), settings, sleep=time.sleep, clock=lambda: time.now
+    )
+
+
+def test_a_launch_waits_while_the_previous_pod_stops(platform: Platform) -> None:
+    session = _launch(platform)
+    pod_path = f"{_PODS}/hw-gw-{session}"
+    first = platform.kubernetes.objects[pod_path]["metadata"]["uid"]
+    platform.kubernetes.objects[pod_path]["status"] = {"phase": "Succeeded"}
+    platform.kubernetes.terminating[pod_path] = 3
+    time = FakeTime()
+    _timed(platform, time).start(session)
+    # Three deletions find it stopping, a fourth removes it, and a fifth confirms absence.
+    assert time.sleeps == 4
+    assert platform.kubernetes.objects[pod_path]["metadata"]["uid"] != first
+
+
+def test_a_launch_fails_when_the_previous_pod_does_not_stop_in_time(platform: Platform) -> None:
+    session = _launch(platform)
+    pod_path = f"{_PODS}/hw-gw-{session}"
+    platform.kubernetes.objects[pod_path]["status"] = {"phase": "Failed"}
+    platform.kubernetes.terminating[pod_path] = 1000
+    time = FakeTime()
+    with pytest.raises(SessionError, match="still stopping"):
+        _timed(platform, time, timeout=10.0).start(session)
+    assert time.now >= 10.0
+    assert time.sleeps == 10
+
+
+def test_a_platform_stop_of_a_terminating_pod_is_refused(platform: Platform) -> None:
+    session = _launch(platform)
+    pod_path = f"{_PODS}/hw-gw-{session}"
+    uid = platform.kubernetes.objects[pod_path]["metadata"]["uid"]
+    platform.kubernetes.objects[pod_path]["metadata"]["deletionTimestamp"] = "2026-11-19T12:01:00Z"
+    assert not platform.operations.platform_stop(_ALICE, "demo", "idle", uid)
+    assert platform.journal.entries()[-1]["outcome"] == "refused"
+
+
+def test_a_failed_pod_is_stopped_as_a_platform_stop(culling: Culling) -> None:
+    platform = culling.platform
+    session = _launch(platform)
+    platform.kubernetes.objects[f"{_PODS}/hw-gw-{session}"]["status"] = {"phase": "Failed"}
+    pods = GatewayPods(Kubernetes(platform.kubernetes.client()), SETTINGS)
+    assert pods.running() == []
+    assert culling.culler.sweep() == [(session, "pod-failed")]
+    assert culling.activity.drains == []
+    assert _objects(platform, _PODS) == {}
+    assert _objects(platform, _ROUTES) == {}
+    assert f"hw-home-{session}" in _objects(platform, _CLAIMS)
+    entry = platform.journal.entries()[-1]
+    assert (entry["actor"], entry["reason"], entry["outcome"]) == (
+        "platform",
+        "pod-failed",
+        "applied",
+    )
+    # The journal names the session of a platform stop.
+    assert entry["session"] == session
+
+
+def test_an_orphan_gateway_loses_its_claim_too(culling: Culling) -> None:
+    platform = culling.platform
+    session = _launch(platform)
+    platform.registry.delete_session(_ALICE, "demo")
+    assert culling.culler.sweep() == []
+    assert f"hw-home-{session}" not in _objects(platform, _CLAIMS)
+
+
+def test_a_launch_counts_as_activity(platform: Platform) -> None:
+    session = _launch(platform)
+    culling = Culling(platform)
+    culling.culler = GatewayCuller(
+        GatewayPods(Kubernetes(platform.kubernetes.client()), SETTINGS),
+        culling.activity,  # type: ignore[arg-type]
+        platform.registry.sessions,
+        lambda _project: _LIMITS,
+        platform.operations,
+        clock=lambda: culling.now,
+        launched=lambda _session: _NOW,
+    )
+    culling.activity.reports[session] = _report(idle_seconds=600)
+    culling.now = _NOW + timedelta(seconds=59)
+    assert culling.culler.sweep() == []
+    culling.now = _NOW + timedelta(seconds=60)
+    assert culling.culler.sweep() == [(session, "idle")]
+
+
+def test_the_launch_service_records_each_launch(platform: Platform) -> None:
+    session = _launch(platform)
+    assert platform.launches.launched_at(session) == _NOW
+    assert platform.launches.launched_at("0123456789abcdef") is None
+
+
+def test_the_culler_sweeps_until_it_is_stopped(
+    culling: Culling, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stopped = threading.Event()
+    sweeps: list[int] = []
+
+    def sweep() -> list[tuple[str, str]]:
+        sweeps.append(1)
+        if len(sweeps) == 2:
+            raise RuntimeError("the Kubernetes API failed")
+        if len(sweeps) == 3:
+            stopped.set()
+        return []
+
+    monkeypatch.setattr(culling.culler, "sweep", sweep)
+    culling.culler.run(0.0, stopped)
+    # A failed sweep does not end the loop.
+    assert len(sweeps) == 3

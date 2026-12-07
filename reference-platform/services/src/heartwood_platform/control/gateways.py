@@ -97,13 +97,18 @@ class GatewayPodSettings:
     )
 
 
+_FINISHED = frozenset({"Succeeded", "Failed"})
+
+
 @dataclass(frozen=True)
 class RunningGateway:
-    """A gateway pod of a session and when the cluster created it."""
+    """A gateway pod of a session, when the cluster created it, and whether it finished."""
 
     session: str
     uid: str
     created_at: datetime
+    # The pod failed or exited and serves nothing until the next launch replaces it.
+    finished: bool = False
 
 
 def claim_name(session: str) -> str:
@@ -138,12 +143,12 @@ class GatewayPods:
         self._settings = settings
         self._sleep = sleep
         self._clock = clock
-        fields = [
+        replacements = [
             (name, spec, conversion)
             for _, name, spec, conversion in string.Formatter().parse(settings.origin_template)
             if name is not None
         ]
-        if any(field != ("session", "", None) for field in fields):
+        if any(replacement != ("session", "", None) for replacement in replacements):
             raise ValueError("the origin template has a field other than session")
         if "{session}" not in (urlsplit(settings.origin_template).hostname or ""):
             raise ValueError("the origin template names the session in its host")
@@ -281,9 +286,6 @@ class GatewayPods:
             "metadata": self._metadata(session, gateway_account(session)),
             "spec": {
                 "type": "ClusterIP",
-                # The gateway serves HTTPS with its per-session certificate; how the Gateway
-                # data plane originates and verifies TLS to it depends on the Gateway API
-                # implementation that the chart installs.
                 "selector": self._labels(session),
                 "ports": [
                     {
@@ -291,7 +293,6 @@ class GatewayPods:
                         "port": WEB_PORT,
                         "targetPort": WEB_PORT,
                         "protocol": "TCP",
-                        "appProtocol": "https",
                     }
                 ],
             },
@@ -341,7 +342,7 @@ class GatewayPods:
         if existing is None:
             return
         metadata, phase = existing["metadata"], existing.get("status", {}).get("phase")
-        if metadata.get("deletionTimestamp") is None and phase not in {"Succeeded", "Failed"}:
+        if metadata.get("deletionTimestamp") is None and phase not in _FINISHED:
             return
         # A stopping or finished pod is removed; the claim stays.
         deadline = self._clock() + self._settings.removal_timeout_seconds
@@ -364,9 +365,11 @@ class GatewayPods:
         self._kubernetes.apply(self.route(session))
 
     def pod_uid(self, session: str) -> str | None:
-        """Return the UID of a session's gateway pod, or None without one."""
+        """Return the UID of a session's gateway pod, or None without one or while it stops."""
         pod = self._kubernetes.get("Pod", gateway_account(session), self._settings.namespace)
-        return None if pod is None else str(pod["metadata"]["uid"])
+        if pod is None or pod["metadata"].get("deletionTimestamp") is not None:
+            return None
+        return str(pod["metadata"]["uid"])
 
     def stop(self, session: str) -> None:
         """Delete the route, the Service and the pod of a session; the claim stays."""
@@ -385,6 +388,10 @@ class GatewayPods:
         )
 
     def running(self) -> list[RunningGateway]:
+        """Return the gateway pods of the namespace that run or wait to run."""
+        return [gateway for gateway in self.gateways() if not gateway.finished]
+
+    def gateways(self) -> list[RunningGateway]:
         """Return the gateway pods of the namespace that are not being deleted."""
         pods = self._kubernetes.list("Pod", self._settings.namespace, f"{ROLE_LABEL}={ROLE}")
         running = []
@@ -402,6 +409,7 @@ class GatewayPods:
                     session,
                     metadata["uid"],
                     datetime.fromisoformat(metadata["creationTimestamp"]),
+                    finished=pod.get("status", {}).get("phase") in _FINISHED,
                 )
             )
         return running

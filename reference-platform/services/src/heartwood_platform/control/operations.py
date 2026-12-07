@@ -406,8 +406,10 @@ class Operations:
         The accepted entry and the outcome entry carry the actor ``platform``, the channel
         ``platform`` and the rule that stopped the gateway as their reason. Only the pod
         with the UID ``pod``, which the rule judged, is stopped; a stop of a gateway that
-        was replaced meanwhile is refused. Return whether the gateway was stopped.
+        was replaced meanwhile is refused. Return whether the gateway was stopped. The
+        entries name the session.
         """
+        found = self._registry.session(subject, project)
         recorded = {
             "kind": "session.stop",
             "project": project,
@@ -425,6 +427,7 @@ class Operations:
                     outcome=outcome,
                     reason=why,
                     decision=decision,
+                    session=None if found is None else found.id,
                 )
             sequence = entry["sequence"]
             assert isinstance(sequence, int)

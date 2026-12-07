@@ -15,6 +15,7 @@ import ssl
 import sys
 import tempfile
 import threading
+from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -23,7 +24,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from cryptography import x509
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.applications import Starlette
 
 from heartwood_platform.common.kubernetes import Kubernetes, in_cluster_client
@@ -122,7 +123,7 @@ class ProjectSettings(_Settings):
     owners: frozenset[Subject] = frozenset()
     # The amounts allocated to each category of the project's work.
     budgets: dict[Category, Amount] = Field(default_factory=dict)
-    # The project's session limits; without them, the deployment's apply.
+    # The project's session limits; each field it leaves out follows ``gateways.limits``.
     session_limits: SessionLimitSettings | None = None
 
 
@@ -217,17 +218,16 @@ class ActivityClientSettings(_Settings):
 
     certificate_file: Path
     key_file: Path
-    # The authority of the client certificate, which each gateway receives.
+    # The authority of the client certificate, which each gateway receives with the
+    # certificate's subject.
     ca_file: Path
-    # The client certificate's subject, in RFC 4514 form, which each gateway expects.
-    subject: str
 
-    @field_validator("subject")
-    @classmethod
-    def _subject(cls, subject: str) -> str:
-        if not x509.Name.from_rfc4514_string(subject).rdns:
-            raise ValueError("the subject names at least one attribute")
-        return subject
+    def subject(self) -> str:
+        """Return the client certificate's subject in RFC 4514 form."""
+        certificate = x509.load_pem_x509_certificate(self.certificate_file.read_bytes())
+        if not certificate.subject.rdns:
+            raise ValueError("the activity client certificate has an empty subject")
+        return certificate.subject.rfc4514_string()
 
 
 class GatewaySettings(_Settings):
@@ -236,7 +236,9 @@ class GatewaySettings(_Settings):
     image: str = Field(pattern=r"^[^@\s]+@sha256:[0-9a-f]{64}$")
     # The origin of a session, with ``{session}`` in its host, such as
     # ``https://{session}.sessions.example.org``.
-    origin_template: str = Field(pattern=r"^https://[^/\s]*\{session\}[^/\s]*$")
+    origin_template: str = Field(
+        pattern=r"^https://[a-z0-9.-]*\{session\}[a-z0-9.-]*(:[0-9]{1,5})?$"
+    )
     parent: ParentGatewaySettings
     # The addresses of the Gateway data plane, from which a gateway accepts proxy headers.
     trusted_proxy_sources: tuple[str, ...] = Field(min_length=1)
@@ -316,11 +318,39 @@ class Settings(_Settings):
                 "session_reservation must exceed the largest cost of one request, "
                 f"{headroom} for the route's models"
             )
+        if self.gateways is None and any(p.session_limits is not None for p in self.projects):
+            raise ValueError("session_limits need the gateways setting")
+        if self.gateways is not None:
+            for project in self.projects:
+                merged_limits(self.gateways.limits, project.session_limits)
         try:
             self.redirect_uri_template.format(researcher="researcher", project="project")
         except (IndexError, KeyError) as error:
             raise ValueError("redirect_uri_template has an unknown field") from error
         return self
+
+
+def merged_limits(
+    deployment: SessionLimitSettings, project: SessionLimitSettings | None
+) -> SessionLimitSettings:
+    """Return a project's limits: the fields it sets, and the deployment's for the others."""
+    if project is None:
+        return deployment
+    return SessionLimitSettings.model_validate(
+        deployment.model_dump() | project.model_dump(include=project.model_fields_set)
+    )
+
+
+def project_limits(
+    settings: GatewaySettings, projects: tuple[ProjectSettings, ...]
+) -> Callable[[str], SessionLimits]:
+    """Return the limits of each project, and the deployment's for a project not in values."""
+    limits = {
+        project.id: merged_limits(settings.limits, project.session_limits).limits()
+        for project in projects
+    }
+    default = settings.limits.limits()
+    return lambda project: limits.get(project, default)
 
 
 def route_models(settings: Settings) -> tuple[RouteModel, ...]:
@@ -496,7 +526,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         if configured is None
         else ActivityListener(
             ACTIVITY_PORT,
-            configured.activity.subject,
+            configured.activity.subject(),
             configured.activity.ca_file.read_text(encoding="utf-8"),
         ),
     )
@@ -593,11 +623,6 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
     )
     if configured is None or gateways is None:
         return application, None
-    limits = {
-        project.id: project.session_limits.limits()
-        for project in settings.projects
-        if project.session_limits is not None
-    }
     culler = GatewayCuller(
         gateways,
         ActivityClient(
@@ -605,8 +630,9 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             gateways.activity_host,
         ),
         registry.sessions,
-        lambda project: limits.get(project, configured.limits.limits()),
+        project_limits(configured, settings.projects),
         operations,
+        launched=launches.launched_at,
     )
     return application, culler
 
