@@ -424,6 +424,13 @@ def test_routes_are_pinned_to_their_session(gateway: Session) -> None:
             parentRefs=[{**spec["parentRefs"][0], "name": "other-gateway"}],
             rule={"backendRefs": [backend]},
         ),
+        # Every listener of the Gateway instead of the configured one.
+        case(
+            parentRefs=[{k: v for k, v in spec["parentRefs"][0].items() if k != "sectionName"}],
+            rule={"backendRefs": [backend]},
+        ),
+        # Any default Gateway as well.
+        case(useDefaultGateways="All", rule={"backendRefs": [backend]}),
     ]
     for document in cases:
         _refused(gateway.cluster, document, _ROUTE)

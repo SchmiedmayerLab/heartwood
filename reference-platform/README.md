@@ -192,7 +192,7 @@ The service reads each running gateway's activity report every `sweep_seconds` f
 It verifies the gateway's serving certificate against the platform CA and presents its client certificate from the Secret `heartwood-activity-client`; each gateway's manifest names that certificate's authority and the subject the service reads from it.
 Helm creates the certificate and an authority of its own at the first installation and keeps the Secret on upgrades; the authority's key is not kept, so nothing can issue another client certificate that the gateways accept.
 The certificate is valid for 825 days.
-Deleting the Secret and upgrading the chart creates a new certificate and authority, which running gateways accept only after their next stop and launch.
+Deleting the Secret and upgrading the chart creates a new certificate and authority; the control service uses them after its next restart, and running gateways accept them only after their next stop and launch.
 The service reads the certificate, its key and the authority once at start.
 Each field of a project's `projects[].sessionLimits` replaces the same field of `control.gateways.limits`, and `sessionLimits` needs `control.gateways.enabled`:
 

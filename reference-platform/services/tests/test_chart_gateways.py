@@ -204,8 +204,8 @@ def test_a_project_carries_its_session_limits() -> None:
         ("control.gateways.sessionDomain=", "sessionDomain"),
         ("control.gateways.gateway.className=", "className"),
         ("control.gateways.gateway.namespace=elsewhere", "another namespace"),
-        ("control.gateways.dataPlane.podLabels=null", "podLabels"),
-        ("control.gateways.trustedProxySources=null", "trustedProxySources"),
+        ("control.gateways.dataPlane.podLabels={}", "podLabels must select"),
+        ("control.gateways.trustedProxySources=[]", "trustedProxySources must name"),
     ],
 )
 def test_incomplete_gateway_values_fail_the_rendering(setting: str, message: str) -> None:
@@ -216,7 +216,7 @@ def test_incomplete_gateway_values_fail_the_rendering(setting: str, message: str
             str(_CHART / "values-kind.yaml"),
             "--values",
             str(_CHART / "values-kind-gateways.yaml"),
-            "--set",
+            "--set-json" if setting.endswith(("{}", "[]")) else "--set",
             setting,
         ],
         capture_output=True,
