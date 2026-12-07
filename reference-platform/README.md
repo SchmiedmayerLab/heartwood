@@ -955,7 +955,8 @@ With `control.gateways.enabled`, two further policies apply in `heartwood-sessio
 - A route is named `hw-gw-<session>`, carries the one host `<session>.<control.gateways.sessionDomain>`, attaches to the listener `control.gateways.gateway.listener` of the installation's Gateway and to no default Gateway, has one rule with the path match `/` and no header, query or method match, no filter, and one backend, the Service `hw-gw-<session>` of the same namespace at port 8888.
 - A BackendTLSPolicy is named `hw-gw-<session>`, targets the Service `hw-gw-<session>`, and verifies the host name `hw-gw-<session>.hw-gateways.heartwood-sessions.svc` against the ConfigMap `platform-ca` alone.
 - A Service of the control service is named `hw-gw-<session>` and selects only that session's gateway pod at port 8888.
-- The control service's Services, routes and BackendTLSPolicies carry no annotation, and its Services name no application protocol.
+- The control service creates its Services, routes and BackendTLSPolicies without annotations and changes none of those that another party set later, and its Services name no application protocol.
+  A mutating webhook that adds annotations to these objects at their creation makes the rule refuse them.
 - No Gateway API object other than an HTTPRoute or a BackendTLSPolicy is admitted, so neither another route kind nor a ReferenceGrant, which would let routes of other namespaces reach these Services.
 
 ### OpenShell Objects

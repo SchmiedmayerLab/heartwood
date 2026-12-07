@@ -178,6 +178,15 @@ def test_the_admission_policies_pin_the_session_routes(objects: list[dict[str, A
         "operations": ["CREATE", "UPDATE"],
         "resources": ["*"],
     } in rules
+    # The control service creates its objects without annotations and leaves those that
+    # another party set on an update.
+    (annotations,) = [
+        validation["expression"]
+        for validation in routes["spec"]["validations"]
+        if "annotations" in validation["expression"]
+    ]
+    assert "request.operation == 'CREATE'" in annotations
+    assert "object.metadata.?annotations == oldObject.metadata.?annotations" in annotations
     pods = _named(objects, "ValidatingAdmissionPolicy", "heartwood-control-gateways")
     (condition,) = pods["spec"]["matchConditions"]
     assert condition["expression"].endswith(":heartwood-control'")

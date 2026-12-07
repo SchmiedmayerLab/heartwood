@@ -370,7 +370,7 @@ def _refused(cluster: Cluster, document: dict[str, Any], message: str) -> None:
 _ROUTE = "sends only that session's host"
 _POLICY = "verifies that session's Service under the gateway's name"
 _SERVICE = "selects only that session's gateway pod"
-_ANNOTATED = "carry no annotation"
+_ANNOTATED = "without annotations and changes none"
 _ANNOTATIONS = {"metadata.example/annotation": "x"}
 
 
@@ -453,6 +453,52 @@ def test_routes_are_pinned_to_their_session(gateway: Session) -> None:
     annotated = case(rule={"backendRefs": [backend]})
     annotated["metadata"] = {**annotated["metadata"], "annotations": _ANNOTATIONS}
     _refused(gateway.cluster, annotated, _ANNOTATED)
+
+
+def test_the_control_service_keeps_annotations_that_another_party_set(gateway: Session) -> None:
+    """Another party annotates the session's route; the service's re-apply keeps it."""
+    route = _json(gateway.cluster, f"--namespace={SESSIONS}", _ROUTES, gateway.name)
+    target = (f"--namespace={SESSIONS}", f"{_ROUTES}/{gateway.name}")
+    annotated = gateway.cluster.kubectl("annotate", *target, "metadata.example/owner=other")
+    assert annotated.returncode == 0, annotated.stderr
+    try:
+        # The control service applies the route as at a restore, without annotations.
+        applied = {
+            "apiVersion": route["apiVersion"],
+            "kind": "HTTPRoute",
+            "metadata": {
+                "name": gateway.name,
+                "namespace": SESSIONS,
+                "labels": route["metadata"]["labels"],
+            },
+            "spec": route["spec"],
+        }
+        result = gateway.cluster.kubectl(
+            "apply",
+            "--server-side",
+            "--field-manager=heartwood-control",
+            "--force-conflicts",
+            "--dry-run=server",
+            "--filename",
+            "-",
+            actor=CONTROL_ACCOUNT,
+            document=applied,
+        )
+        assert result.returncode == 0, result.stderr
+        # Its own change of the annotations is refused.
+        for change in ("metadata.example/owner=control", "metadata.example/owner-"):
+            result = gateway.cluster.kubectl(
+                "annotate",
+                *target,
+                change,
+                "--overwrite",
+                "--dry-run=server",
+                actor=CONTROL_ACCOUNT,
+            )
+            assert result.returncode != 0, change
+            assert _ANNOTATED in result.stderr, result.stderr
+    finally:
+        gateway.cluster.kubectl("annotate", *target, "metadata.example/owner-")
 
 
 def test_a_reference_grant_is_refused_in_the_sessions_namespace(gateway: Session) -> None:
