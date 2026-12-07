@@ -154,7 +154,8 @@ def gateway(cluster: Cluster, probe_image: str) -> Iterator[Session]:
             launched.wait_ready()
             yield launched
         finally:
-            launched.operation("session.delete")
+            status, answer = launched.operation("session.delete")
+            assert status == 200, answer
 
 
 def _served(session: Session, browser: Browser) -> tuple[int, str, str]:
@@ -257,19 +258,23 @@ def test_a_second_researcher_is_refused_at_the_first_researchers_host(gateway: S
     assert "HW-INGRESS-004" in body
 
 
-def _connect(cluster: Cluster, pod: str, address: str, port: int) -> bool:
-    """Return whether a TCP connection from a probe pod succeeds within five seconds."""
+def _connect(cluster: Cluster, pod: str, target: str) -> str:
+    """Connect from a probe pod; return "connected", "timeout" or "error".
+
+    A policy drops packets, so only a timeout counts as blocked, as in
+    network-policy-controls.sh; any other failure is inconclusive.
+    """
     result = cluster.kubectl(
-        "exec",
-        f"--namespace={SESSIONS}",
-        pod,
-        "--",
-        "/agnhost",
-        "connect",
-        f"{address}:{port}",
-        "--timeout=5s",
+        "exec", f"--namespace={SESSIONS}", pod, "--", "/agnhost", "connect", target, "--timeout=3s"
     )
-    return result.returncode == 0
+    if result.returncode == 0:
+        return "connected"
+    return "timeout" if "TIMEOUT" in result.stdout + result.stderr else "error"
+
+
+def _blocked(cluster: Cluster, pod: str, target: str) -> bool:
+    """Return whether three consecutive connections time out, so one lost packet is no block."""
+    return all(_connect(cluster, pod, target) == "timeout" for _ in range(3))
 
 
 def _activity_from_control(gateway: Session) -> dict[str, Any]:
@@ -308,13 +313,15 @@ def test_the_gateway_ports_refuse_pods_other_than_the_data_plane_and_the_control
     pod = gateway.pod_object()
     assert pod is not None
     address = pod["status"]["podIP"]
-    # Positive controls first: the data plane reaches the web port through the route, and
-    # the control service the activity port.
+    # Positive controls first: the data plane reaches the web port through the route, the
+    # control service the activity port, and the probe pod a target that its policies allow.
     browser = Browser(gateway.cluster, gateway.pod, "researcher-one")
     _served(gateway, browser)
     _activity_from_control(gateway)
+    reachable = f"heartwood-control.{PLATFORM}.svc.cluster.local:8443"
+    assert _connect(gateway.cluster, gateway.pod, reachable) == "connected"
     for port in (8888, 8444):
-        assert not _connect(gateway.cluster, gateway.pod, address, port), port
+        assert _blocked(gateway.cluster, gateway.pod, f"{address}:{port}"), port
 
 
 def test_the_activity_listener_refuses_a_client_without_the_certificate(gateway: Session) -> None:
@@ -322,17 +329,24 @@ def test_the_activity_listener_refuses_a_client_without_the_certificate(gateway:
     script = (
         "import ssl, socket, sys\n"
         "context = ssl.create_default_context(cafile='/etc/heartwood-control/platform-ca/ca.crt')\n"
-        "with socket.create_connection((sys.argv[1], 8444), timeout=10) as raw:\n"
-        "    with context.wrap_socket(raw, server_hostname=sys.argv[1]) as tls:\n"
-        "        tls.sendall(b'GET /platform/activity HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n')\n"
-        "        print(len(tls.recv(4096)))\n"
+        "try:\n"
+        "    with socket.create_connection((sys.argv[1], 8444), timeout=10) as raw:\n"
+        "        with context.wrap_socket(raw, server_hostname=sys.argv[1]) as tls:\n"
+        "            tls.sendall(b'GET /platform/activity HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n')\n"
+        "            data = tls.recv(4096)\n"
+        "    print('closed' if not data else 'answered')\n"
+        "except (ssl.SSLError, ConnectionResetError, BrokenPipeError) as error:\n"
+        "    print('refused', type(error).__name__, error)\n"
     )
     host = f"{gateway.name}.hw-gateways.{SESSIONS}.svc"
     result = gateway.cluster.kubectl(
         "exec", f"--namespace={PLATFORM}", _CONTROL_POD, "--", _PYTHON, "-I", "-c", script, host
     )
-    # The listener closes the connection before it reads a request.
-    assert result.returncode != 0 or result.stdout.strip() == "0", result.stdout
+    # The TLS handshake verified the server; the listener then refuses the connection for
+    # the missing client certificate, or closes it before it reads a request.
+    assert result.returncode == 0, result.stderr[-500:]
+    outcome = result.stdout.strip()
+    assert outcome == "closed" or outcome.startswith("refused"), outcome
 
 
 def _as_control(cluster: Cluster, document: dict[str, Any]) -> tuple[int, str]:
@@ -356,6 +370,8 @@ def _refused(cluster: Cluster, document: dict[str, Any], message: str) -> None:
 _ROUTE = "sends only that session's host"
 _POLICY = "verifies that session's Service under the gateway's name"
 _SERVICE = "selects only that session's gateway pod"
+_ANNOTATED = "carry no annotation"
+_ANNOTATIONS = {"metadata.example/annotation": "x"}
 
 
 def test_routes_are_pinned_to_their_session(gateway: Session) -> None:
@@ -434,6 +450,9 @@ def test_routes_are_pinned_to_their_session(gateway: Session) -> None:
     ]
     for document in cases:
         _refused(gateway.cluster, document, _ROUTE)
+    annotated = case(rule={"backendRefs": [backend]})
+    annotated["metadata"] = {**annotated["metadata"], "annotations": _ANNOTATIONS}
+    _refused(gateway.cluster, annotated, _ANNOTATED)
 
 
 def test_a_reference_grant_is_refused_in_the_sessions_namespace(gateway: Session) -> None:
@@ -453,7 +472,29 @@ def test_a_reference_grant_is_refused_in_the_sessions_namespace(gateway: Session
         "create", "--dry-run=server", "--filename", "-", document=grant
     )
     assert result.returncode != 0
-    assert "no ReferenceGrant is admitted" in result.stderr
+    assert "and no ReferenceGrant" in result.stderr, result.stderr
+
+
+def test_other_gateway_api_kinds_are_refused_in_the_sessions_namespace(gateway: Session) -> None:
+    route = {
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "GRPCRoute",
+        "metadata": {"name": f"{gateway.name}-grpc", "namespace": SESSIONS},
+        "spec": {
+            "parentRefs": [{"name": "heartwood-sessions", "namespace": PLATFORM}],
+            "hostnames": [f"{gateway.session}.{_DOMAIN}"],
+            "rules": [{"backendRefs": [{"name": gateway.name, "port": 8888}]}],
+        },
+    }
+    for actor in (None, CONTROL_ACCOUNT):
+        arguments = ["create", "--dry-run=server", "--filename", "-"]
+        result = gateway.cluster.kubectl(*arguments, actor=actor, document=route)
+        assert result.returncode != 0
+        # The control service has no right to create one; the administrator is refused
+        # at admission.
+        assert "only HTTPRoutes and BackendTLSPolicies" in result.stderr or (
+            actor is not None and "forbidden" in result.stderr.lower()
+        ), result.stderr
 
 
 def test_services_and_backend_policies_are_pinned_to_their_session(gateway: Session) -> None:
@@ -491,6 +532,23 @@ def test_services_and_backend_policies_are_pinned_to_their_session(gateway: Sess
         },
         _SERVICE,
     )
+    # A port protocol that a data plane could read as an instruction.
+    _refused(
+        gateway.cluster,
+        {
+            **own,
+            "spec": {
+                **own["spec"],
+                "ports": [{**own["spec"]["ports"][0], "appProtocol": "kubernetes.io/h2c"}],
+            },
+        },
+        _SERVICE,
+    )
+    _refused(
+        gateway.cluster,
+        {**own, "metadata": {**own["metadata"], "annotations": _ANNOTATIONS}},
+        _ANNOTATED,
+    )
     policy = _json(gateway.cluster, f"--namespace={SESSIONS}", _POLICIES, gateway.name)
     own_policy = {
         "apiVersion": policy["apiVersion"],
@@ -523,6 +581,11 @@ def test_services_and_backend_policies_are_pinned_to_their_session(gateway: Sess
         _refused(
             gateway.cluster, {**own_policy, "spec": {**own_policy["spec"], **changed}}, _POLICY
         )
+    _refused(
+        gateway.cluster,
+        {**own_policy, "metadata": {**own_policy["metadata"], "annotations": _ANNOTATIONS}},
+        _ANNOTATED,
+    )
 
 
 def test_the_control_service_creates_only_gateway_pods_of_the_admitted_shape(

@@ -68,6 +68,8 @@ fetch calico.yaml "${calico_url}" "${calico_sha256}"
 fetch agent-sandbox.yaml "${agent_sandbox_url}" "${agent_sandbox_sha256}"
 if [[ "${gateway_api}" == true ]]; then
   fetch envoy-gateway.yaml "${envoy_gateway_url}" "${envoy_gateway_sha256}"
+  # The manifest also names envoyproxy/ratelimit by tag, which Envoy Gateway deploys only
+  # for a Gateway with rate limits; the chart's Gateway has none.
   # The verified manifest names the controller image by tag three times: in its
   # Deployment, in its certificate Job and as the shutdown manager of the data plane pods.
   manifest="${downloads}/envoy-gateway.yaml"
