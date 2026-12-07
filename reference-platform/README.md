@@ -181,6 +181,8 @@ With the `gateways` table in its configuration, the control service runs each se
 Each session has its own host from `origin_template`, such as `https://<session>.sessions.example.org`, so pages of different sessions are different browser origins.
 The gateway serves at the root of that origin, accepts proxy headers only from `trusted_proxy_sources`, and its redirect URI is `<origin>/oauth_callback`.
 Because every name derives from the session, a launch that stops at any step and runs again finds what it created and adds only what is missing; a running pod stays as it is, and a pod that finished or is being deleted is replaced.
+A launch returns once the pod exists, before the gateway is ready.
+A running gateway keeps the files of its Secret from its start, so a rotated client secret reaches it at its next stop and launch.
 At each start the service applies the Service and route of every running gateway of a session again without touching its pod, and stops the gateway pods of sessions it no longer has.
 
 The service reads each running gateway's activity report every `sweep_seconds` from its [activity listener](../documentation/operate/platform-contract.md#activity-and-drain), at `hw-gw-<session>.hw-gateways.heartwood-sessions.svc:8444`.
@@ -190,8 +192,11 @@ The limits come from the project's `session_limits`, or from `gateways.limits`:
 | Limit | Default | Rule |
 |---|---|---|
 | `idle_seconds` | 3600 | A gateway whose own idle time reached the limit is asked to drain and stopped when it answers `drained` |
-| `review_seconds` | 86400 | A gateway whose only activity is open reviews older than the limit is asked to drain with the limit and stopped when it answers `drained`; the reviews stay in the session journal for the next launch |
+| `review_seconds` | 21600 | A gateway whose only activity is open reviews older than the limit is asked to drain with the limit and stopped when it answers `drained`; the reviews stay in the session journal for the next launch |
 | `maximum_seconds` | 43200 | A gateway whose pod is that old is asked to drain and stopped when it answers `drained`, or after `drain_grace_seconds` (300) whatever it answers |
+
+The maximum duration and the drain grace together are at most 27 days, so a gateway stops while its 30-day serving certificate is valid.
+A stop by the platform stops only the pod whose activity it judged; when the researcher stopped and launched the session meanwhile, the stop is journaled as `refused`.
 
 A `busy` answer keeps the gateway running until a later check.
 A gateway whose listener does not answer is not stopped for idleness, and the maximum duration still applies.
@@ -289,7 +294,7 @@ The journal entries of such a request carry the gateway's operation identifier a
 #### Operation Journal
 
 The service journals the decision on each operation that an authenticated caller sends, in the transaction that decides it, in the operation journal in its database.
-An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, or `platform` for the service's own decisions, the `channel` (`console` for a console token, `agent` for a project token, `platform` for the service's own decisions), the `operation`, the `outcome`, the `reason` of a refusal or failure, the `decision` it completes, the `request` it decides, withdraws or expires, the `operation_id`, `session` and `proposal_sha256` of a request, the `previous_hash` of the entry before it and its own `entry_hash`.
+An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, or `platform` for the service's own decisions, the `channel` (`console` for a console token, `agent` for a project token, `platform` for the service's own decisions), the `operation`, the `outcome`, the `reason` of a refusal or failure, or the rule of a stop by the platform, the `decision` it completes, the `request` it decides, withdraws or expires, the `operation_id`, `session` and `proposal_sha256` of a request, the `previous_hash` of the entry before it and its own `entry_hash`.
 A refused operation has one entry with the outcome `refused`.
 An invitation's entry records `email_bound` instead of the address and the `invitation` identifier; a revocation has an entry with the kind `invitation.revoke`, a redemption one with the kind `invitation.redeem` and the redeemer as actor, a refused redemption one with the outcome `refused`, and an invitation that nobody redeemed before its lifetime ended one with the outcome `expired`.
 A submitted request has an entry with the outcome `waiting`, whose sequence is the request's identifier in `POST /v1/requests/{request}/decision`; its decision, withdrawal or expiry appends an entry with the outcome of the applied operation, `denied`, `withdrawn` or `expired`, whose `request` names it.
