@@ -108,7 +108,7 @@ A `keycloak.url` with another host name needs a certificate for that name, which
 
 The realm import creates the client scopes `svc-control`, `svc-data` and `svc-jobs`, each with one audience, and one scope `project-<id>` for each project.
 It creates the client `heartwood-control` with the role `manage-clients` and the optional scope `kc-admin-api`, the audience clients `heartwood-data` and `heartwood-jobs`, and the public client `heartwood-cli`.
-It creates the confidential client `heartwood-console` of the platform console, with the authorization code flow, the redirect URI `<console.publicOrigin>/oauth/callback`, standard token exchange and the optional scope `svc-control`; Helm generates its secret in the Secret `heartwood-console-keycloak`.
+It creates the confidential client `heartwood-console` of the platform console, with the authorization code flow, the redirect URI `<control.consoleOrigin>/oauth/callback`, standard token exchange and the optional scope `svc-control`; Helm generates its secret in the Secret `heartwood-console-keycloak`.
 It creates one account for each entry in `researchers`, with the entry's `subject` as the identifier of the account and the subject of its tokens.
 The accounts are synthetic, and `projects[].members` names them by subject.
 Helm generates the password of each account at the first installation and stores it in the Secret `keycloak-researchers` under the user name.
@@ -122,9 +122,9 @@ An account added to `researchers` after the first installation gets a password i
 The control service keeps the project registry in a SQLite database on its volume: projects with their billing binding and policy, their members with the role `researcher` or `owner`, the administrators, and one session for each researcher and project.
 A member is an OpenID Connect subject in the form the provider issues it: 1 to 255 characters without control or format characters and without leading or trailing whitespace.
 `projects[].members` names a project's researchers and `projects[].owners` its owners; a subject in both is an owner.
-`registry.administrators` names the subjects that hold the administrator role, and the service replaces the administrators with it at each start.
+`control.administrators` names the subjects that hold the administrator role, and the service replaces the administrators with it at each start.
 
-`registry.mode` selects the source of projects, members, owners and budgets:
+`control.registryMode` selects the source of projects, members, owners and budgets:
 
 | Mode | At start | Platform operations |
 |---|---|---|
@@ -237,8 +237,8 @@ The `operation_id` is the requester's own: the same identifier with the same cha
 The service records such an identifier only for a member or a requester with an earlier request, and at most 100 for each requester over the registry's lifetime, because each stays refused; further ones answer HTTP 429.
 A refused submission is recorded under its identifier with its reason, so reading it again reports the refusal and records no such identifier; a repeated submission with the same change is refused again as it was, with the note that the identifier is spent and a new attempt needs a new identifier.
 At the limit, a gateway whose submission was lost before the service received it gets a tool error from the observation tool and keeps that outcome unknown, so it holds that session's further calls to the request tools; the requester continues in another Heartwood session.
-At most `registry.requests.waitingPerRequester` requests of one requester and `registry.requests.waitingPerSession` requests of one session wait at once; another submission answers HTTP 429.
-A request that nobody decides within `registry.requests.lifetimeHours` expires.
+At most `control.requests.waitingPerRequester` requests of one requester and `control.requests.waitingPerSession` requests of one session wait at once; another submission answers HTTP 429.
+A request that nobody decides within `control.requests.lifetimeHours` expires.
 
 The endpoints also accept the project token of a session, for the session's project only and only while the token's subject is a member of it.
 A body with a project token carries the Heartwood operation binding, `project_id` with the session's project and `operation_id`; without it the service refuses the request with HTTP 403.
@@ -262,7 +262,7 @@ An invitation with `email` is bound to that address, of which the invitation kee
 An invitation request holds the address while it waits, for its decider, who sees it in `GET /v1/requests`, and for its requester in the console; a session sees only `email_bound`, and the request drops the address when it is decided, withdrawn or expires.
 Removed values are overwritten in the database file.
 With `keycloak.verifyEmail` set, an invitation names `email` or `any_email`; without it, both may be left out, and the invitation is not bound.
-An invitation is valid for `registry.invitations.lifetimeHours`, 72 by default.
+An invitation is valid for `control.invitations.lifetimeHours`, 72 by default.
 `invitation.revoke` with the `invitation` identifier revokes an open invitation of the project, for its owners and administrators, and `GET /v1/projects/{project}/invitations` lists the open ones to them with their identifier, role, `email_bound`, inviter and expiry, without codes or addresses.
 
 `keycloak.verifyEmail` sets the realm's `verifyEmail` and the control service's default binding.

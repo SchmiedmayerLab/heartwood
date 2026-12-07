@@ -244,87 +244,6 @@
         }
       }
     },
-    "registry": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "mode",
-        "administrators",
-        "requests",
-        "invitations"
-      ],
-      "properties": {
-        "mode": {
-          "enum": [
-            "managed",
-            "values"
-          ]
-        },
-        "administrators": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 255,
-            "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}]([^\\p{Cc}\\p{Cf}\\p{Cs}]*[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}])?$"
-          }
-        },
-        "requests": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "waitingPerSession",
-            "waitingPerRequester",
-            "lifetimeHours"
-          ],
-          "properties": {
-            "waitingPerSession": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 100
-            },
-            "waitingPerRequester": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 1000
-            },
-            "lifetimeHours": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 2160
-            }
-          }
-        },
-        "invitations": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "lifetimeHours"
-          ],
-          "properties": {
-            "lifetimeHours": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 720
-            }
-          }
-        }
-      }
-    },
-    "console": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "publicOrigin"
-      ],
-      "properties": {
-        "publicOrigin": {
-          "type": "string",
-          "pattern": "^https://[^/\\s]+$"
-        }
-      }
-    },
     "postgresql": {
       "type": "object",
       "additionalProperties": false,
@@ -480,7 +399,12 @@
         "serviceCallers",
         "operatorCallers",
         "inference",
-        "contextCallers"
+        "contextCallers",
+        "registryMode",
+        "administrators",
+        "requests",
+        "invitations",
+        "consoleOrigin"
       ],
       "properties": {
         "platformId": {
@@ -522,6 +446,66 @@
             "type": "string",
             "pattern": "^system:serviceaccount:[a-z0-9-]+:[a-z0-9-]+$"
           }
+        },
+        "registryMode": {
+          "enum": [
+            "managed",
+            "values"
+          ]
+        },
+        "administrators": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}]([^\\p{Cc}\\p{Cf}\\p{Cs}]*[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}])?$"
+          }
+        },
+        "requests": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "waitingPerSession",
+            "waitingPerRequester",
+            "lifetimeHours"
+          ],
+          "properties": {
+            "waitingPerSession": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "waitingPerRequester": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "lifetimeHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2160
+            }
+          }
+        },
+        "invitations": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lifetimeHours"
+          ],
+          "properties": {
+            "lifetimeHours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 720
+            }
+          }
+        },
+        "consoleOrigin": {
+          "type": "string",
+          "pattern": "^https://[^/\\s]+$"
         }
       }
     },
