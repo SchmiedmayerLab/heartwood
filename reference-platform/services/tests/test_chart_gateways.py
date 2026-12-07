@@ -173,9 +173,11 @@ def test_the_admission_policies_pin_the_session_routes(objects: list[dict[str, A
     assert "sessions.heartwood.test" in text
     assert "hw-gateways.heartwood-sessions.svc" in text
     rules = routes["spec"]["matchConstraints"]["resourceRules"]
-    assert {"httproutes", "backendtlspolicies", "referencegrants"} <= {
-        resource for rule in rules for resource in rule["resources"]
-    }
+    # Every Gateway API resource, so other route kinds and ReferenceGrants are refused.
+    assert {"apiGroups": ["gateway.networking.k8s.io"], "apiVersions": ["*"]} | {
+        "operations": ["CREATE", "UPDATE"],
+        "resources": ["*"],
+    } in rules
     pods = _named(objects, "ValidatingAdmissionPolicy", "heartwood-control-gateways")
     (condition,) = pods["spec"]["matchConditions"]
     assert condition["expression"].endswith(":heartwood-control'")

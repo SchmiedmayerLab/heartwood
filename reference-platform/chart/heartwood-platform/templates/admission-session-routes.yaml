@@ -7,13 +7,14 @@ SPDX-License-Identifier: MIT
 */ -}}
 
 {{- /*
-Pins the routing objects of the sessions namespace to one session each. A route sends
+Pins the routing objects of the sessions namespace to one session each, and admits no
+Gateway API object there other than HTTPRoutes and BackendTLSPolicies. A route sends
 its session's host, and only that host, from the installation's Gateway to the session's
 Service, with a path match of / and no other match, no filter and one backend. Its
 BackendTLSPolicy verifies that Service's gateway under the gateway's own name against
 the platform CA. The control service's Services select only their session's gateway
 pod. ReferenceGrants, which would let routes of other namespaces reach these Services,
-are refused there.
+other route kinds and Gateways are refused there.
 */ -}}
 {{- $gateways := .Values.control.gateways -}}
 {{- if $gateways.enabled }}
@@ -36,7 +37,7 @@ spec:
       - apiGroups: [gateway.networking.k8s.io]
         apiVersions: ["*"]
         operations: [CREATE, UPDATE]
-        resources: [httproutes, backendtlspolicies, referencegrants]
+        resources: ["*"]
       - apiGroups: [""]
         apiVersions: ["*"]
         operations: [CREATE, UPDATE]
@@ -52,8 +53,13 @@ spec:
     - name: labels
       expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
   validations:
-    - expression: variables.resource != 'referencegrants'
-      message: no ReferenceGrant is admitted in {{ $sessions }}
+    - expression: >-
+        request.resource.group != 'gateway.networking.k8s.io'
+        || variables.resource in ['httproutes', 'backendtlspolicies']
+      message: only HTTPRoutes and BackendTLSPolicies of the Gateway API are admitted in {{ $sessions }}, and no ReferenceGrant
+    - expression: >-
+        !variables.control || !has(object.metadata.annotations)
+      message: the control service's Services, routes and BackendTLSPolicies carry no annotation
     - expression: >-
         variables.resource != 'services' || !variables.control
         || (variables.session != ''
@@ -62,6 +68,7 @@ spec:
         && !has(object.spec.externalIPs) && !has(object.spec.externalName)
         && object.spec.selector == {'heartwood.platform/session': variables.session, 'heartwood.platform/role': 'hosted-gateway'}
         && size(object.spec.ports) == 1 && object.spec.ports[0].port == 8888
+        && !has(object.spec.ports[0].appProtocol)
         && (!has(object.spec.ports[0].targetPort) || object.spec.ports[0].targetPort == 8888)
         && (!has(object.spec.ports[0].protocol) || object.spec.ports[0].protocol == 'TCP'))
       message: a Service of the control service is named hw-gw-<session> and selects only that session's gateway pod at port 8888
