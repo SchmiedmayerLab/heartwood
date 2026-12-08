@@ -73,6 +73,7 @@ import type {
   ModelConnectRequest,
   ModelProfile,
   ModelProfileDraft,
+  ReasoningEffortState,
   ModelSource,
   ModelSettings,
   ModelTransfer,
@@ -195,6 +196,10 @@ export const App = ({ client, initialSessionId, onSignedOut }: AppProps) => {
   const [profileDraft, setProfileDraft] =
     useState<ModelProfileDraft>(emptyProfile);
   const [validation, setValidation] = useState<ModelValidation | null>(null);
+  const [loadedSessionEffort, setLoadedSessionEffort] = useState<{
+    sessionId: string;
+    effort: ReasoningEffortState | null;
+  } | null>(null);
   const [validationFailureKey, setValidationFailureKey] = useState<
     string | null
   >(null);
@@ -884,6 +889,53 @@ export const App = ({ client, initialSessionId, onSignedOut }: AppProps) => {
     }
   };
 
+  const sessionEffort =
+    (
+      sessionId !== null &&
+      modelSettings?.reasoning_effort != null &&
+      loadedSessionEffort?.sessionId === sessionId
+    ) ?
+      loadedSessionEffort.effort
+    : null;
+
+  useEffect(() => {
+    if (sessionId === null || modelSettings?.reasoning_effort == null) return;
+    let active = true;
+    void resolvedClient
+      .getSessionReasoningEffort(sessionId)
+      .then((effort) => {
+        if (active) setLoadedSessionEffort({ sessionId, effort });
+      })
+      .catch(() => {
+        if (active) setLoadedSessionEffort({ sessionId, effort: null });
+      });
+    return () => {
+      active = false;
+    };
+  }, [modelSettings, resolvedClient, sessionId]);
+
+  const selectSessionReasoningEffort = async (level: string | null) => {
+    if (sessionId === null) return;
+    const selectedSessionId = sessionId;
+    try {
+      const effort = await resolvedClient.selectSessionReasoningEffort(
+        selectedSessionId,
+        level,
+      );
+      setLoadedSessionEffort({ sessionId: selectedSessionId, effort });
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  };
+
+  const selectReasoningEffort = async (level: string | null) => {
+    try {
+      setModelSettings(await resolvedClient.selectReasoningEffort(level));
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  };
+
   const validateProfile = async (profileId: string | undefined) => {
     const resolvedProfileId = profileId ?? activeProfile?.profile_id;
     if (resolvedProfileId === undefined) return;
@@ -928,6 +980,7 @@ export const App = ({ client, initialSessionId, onSignedOut }: AppProps) => {
           <WorkspaceHeader
             actionModeLabel={activeActionMode?.label ?? "Loading"}
             modelDetail={activeProfile?.model ?? null}
+            reasoningEffortLabel={sessionEffort?.label ?? null}
             modelLabel={activeModelLabel}
             modelStatus={modelStatus.kind}
             platformLabel={
@@ -1369,6 +1422,11 @@ export const App = ({ client, initialSessionId, onSignedOut }: AppProps) => {
           onSaveProfile={() => void saveProfile()}
           onSelectActionMode={selectActionMode}
           onSelectProfile={(profileId) => void selectProfile(profileId)}
+          onSelectReasoningEffort={(level) => void selectReasoningEffort(level)}
+          onSelectSessionReasoningEffort={(level) =>
+            void selectSessionReasoningEffort(level)
+          }
+          sessionEffort={sessionEffort}
           onSetSkillApproved={setSkillApproved}
           onSetSkillSource={setSkillSource}
           onValidateProfile={(profileId) => void validateProfile(profileId)}

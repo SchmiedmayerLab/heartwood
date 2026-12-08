@@ -34,6 +34,7 @@ from heartwood.gateway import (
     PlanningStateError,
     ProjectionActionRecord,
     ProjectionApprovalGroup,
+    SessionCatalogError,
     SessionGateway,
     SessionProjection,
     WorkspaceInspectionError,
@@ -61,6 +62,7 @@ from heartwood.gateway import (
 from heartwood.schemas import (
     ActionSettingsResponse,
     PlanningReference,
+    ReasoningEffortResponse,
     SpecialistSettingsResponse,
     WorkloadPrediction,
     WorkspaceChangesResponse,
@@ -188,6 +190,11 @@ _COMMAND_ACTIVITIES = {
         waiting_label="Still updating action review",
         guidance="Heartwood is waiting for the active project services to close safely.",
     ),
+    "/effort": InteractionActivity(
+        label="Updating reasoning effort",
+        waiting_label="Still updating reasoning effort",
+        guidance="Heartwood is waiting for the active project services to close safely.",
+    ),
     "/specialists": InteractionActivity(
         label="Loading research specialists",
         waiting_label="Still loading research specialists",
@@ -287,6 +294,14 @@ class InteractiveSession:
         """Return one shared bounded project diff."""
         return self.gateway.workspace_diff(session_id=self.session_id, path=path)
 
+    def reasoning_effort(self) -> ReasoningEffortResponse:
+        """Return the level this session sends from its next agent turn, and its source."""
+        return self.gateway.session_reasoning_effort(self.session_id)
+
+    def select_reasoning_effort(self, level: str | None) -> ReasoningEffortResponse:
+        """Override the profile's level for this session, or None to use the profile again."""
+        return self.gateway.select_session_reasoning_effort(self.session_id, level, register=True)
+
     def select_action_mode(self, value: str) -> ActionSettingsResponse:
         """Select an action-review mode; the gateway applies ceiling and timing rules."""
         return self.gateway.select_action_review_mode(value)
@@ -349,7 +364,9 @@ class InteractiveSession:
             )
         if directive == "/status" and len(parts) == 1:
             try:
-                return InteractionResult(message=format_model_status(self.gateway))
+                return InteractionResult(
+                    message=format_model_status(self.gateway, session_id=self.session_id)
+                )
             except ModelSettingsError as error:
                 return InteractionResult(
                     message=terminal_safe_text(str(error), preserve_newlines=True)
@@ -469,6 +486,22 @@ class InteractiveSession:
                     error=True,
                 )
             return InteractionResult(message=format_action_settings(settings))
+        if directive == "/effort" and len(parts) in {1, 2}:
+            try:
+                effort = (
+                    self.reasoning_effort()
+                    if len(parts) == 1
+                    else self.select_reasoning_effort(None if parts[1] == "profile" else parts[1])
+                )
+            except (ModelSettingsError, SessionCatalogError) as error:
+                return InteractionResult(
+                    message=terminal_safe_text(str(error), preserve_newlines=True),
+                    error=True,
+                )
+            message = format_reasoning_effort(effort)
+            if effort["supported"] or effort["session_level"] is not None:
+                message += "\nSelect for this session: /effort LEVEL, or /effort profile"
+            return InteractionResult(message=message)
         if directive == "/plan" and self.gateway.platform_planning is not None:
             return self._plan(parts[1:])
         if directive == "/help" and len(parts) == 1:
@@ -570,7 +603,7 @@ class InteractiveSession:
 def command_help(*, planning: bool = False) -> str:
     """Return the commands common to terminal clients; /plan only where planning is offered."""
     return (
-        "/allow  /reject  /retry  /permissions  /pause  /resume  /status  "
+        "/allow  /reject  /retry  /permissions  /effort  /pause  /resume  /status  "
         "/specialists  /workflows  /workflow  /experiments  "
         + ("/plan  " if planning else "")
         + "/files  /show  /changes  /replay  /audit-export  /help  /exit"
@@ -870,7 +903,7 @@ def format_action_record_lines(action: ProjectionActionRecord) -> tuple[str, ...
     return tuple(lines)
 
 
-def format_model_status(gateway: SessionGateway) -> str:
+def format_model_status(gateway: SessionGateway, *, session_id: str) -> str:
     """Format the active model route without exposing credentials."""
     validation = gateway.validate_model_profile()
     profile = validation["profile"]
@@ -879,9 +912,26 @@ def format_model_status(gateway: SessionGateway) -> str:
         (
             f"Model: {terminal_safe_text(profile['model'])}",
             f"Credentials: {validation['credential_status']}",
+            format_reasoning_effort(gateway.session_reasoning_effort(session_id)).splitlines()[0],
             f"Action review: {action_mode_label(validation['action_review_mode'])}",
             f"Policy: {decision['decision']} ({terminal_safe_text(decision['reason'])})",
         )
+    )
+
+
+def reasoning_effort_label(projection: ReasoningEffortResponse | None) -> str:
+    """Return the gateway's one-line level and source for terminal clients."""
+    if projection is None:
+        return "Reasoning effort: no active model profile"
+    return f"Reasoning effort: {terminal_safe_text(projection['label'])}"
+
+
+def format_reasoning_effort(projection: ReasoningEffortResponse | None) -> str:
+    """Format the gateway's reasoning-effort projection for terminal clients."""
+    if projection is None:
+        return reasoning_effort_label(None)
+    return "\n".join(
+        (reasoning_effort_label(projection), terminal_safe_text(projection["summary"]))
     )
 
 

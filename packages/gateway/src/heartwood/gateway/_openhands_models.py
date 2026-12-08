@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
+from functools import cache
 from importlib import import_module
-from typing import Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 
 class OpenHandsModelError(RuntimeError):
@@ -54,6 +55,42 @@ def model_uses_responses_api(model: str) -> bool:
         return bool(module.get_features(model).supports_responses_api)
     except Exception as error:
         raise OpenHandsModelError("OpenHands model capabilities are unavailable") from error
+
+
+# LiteLLM providers whose model metadata comes only from its bundled model map. Other
+# providers, such as Hugging Face, Ollama or a LiteLLM proxy, may ask the endpoint.
+_STATIC_MODEL_INFO_PROVIDERS = frozenset(
+    {"anthropic", "azure", "bedrock", "gemini", "openai", "openrouter"}
+)
+
+
+@cache
+def openhands_default_reasoning_effort(model: str, base_url: str | None) -> tuple[bool, str | None]:
+    """Return whether the level OpenHands sends without a selection is known offline, and it.
+
+    Without a selection Heartwood sends no level, and OpenHands sends its own default
+    when its model features report reasoning-effort support. Those features come from
+    the SDK table and LiteLLM's model metadata. Only providers whose metadata is bundled
+    are looked up; for any other provider, whose metadata may come from the endpoint,
+    the default is reported as unknown instead of contacting it.
+    """
+    prepare_openhands_import()
+    try:
+        provider: Any = import_module("openhands.sdk.llm.utils.openhands_provider")
+        info: Any = import_module("openhands.sdk.llm.utils.model_info")
+        features: Any = import_module("openhands.sdk.llm.utils.model_features")
+        llm: Any = import_module("openhands.sdk.llm.llm")
+        routed = str(provider.litellm_call_kwargs(model, base_url)["model"])
+        # The provider is read from the model prefix: resolving it through LiteLLM can
+        # start a provider's sign-in, such as the GitHub Copilot device-code flow.
+        if routed.partition("/")[0] not in _STATIC_MODEL_INFO_PROVIDERS:
+            return False, None
+        model_info = info.get_litellm_model_info(None, base_url, model)
+        supported = features.get_features(model, model_info=model_info).supports_reasoning_effort
+        default = llm.LLM.model_fields["reasoning_effort"].default
+    except Exception as error:
+        raise OpenHandsModelError("OpenHands model capabilities are unavailable") from error
+    return True, (str(default) if supported and default is not None else None)
 
 
 def request_endpoint_for_model(

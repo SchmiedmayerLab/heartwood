@@ -3325,6 +3325,10 @@ class _RecordingBackend:
         return "supervised"
 
     @property
+    def reasoning_effort(self) -> str | None:
+        return None
+
+    @property
     def credential_reference(self) -> str | None:
         return None
 
@@ -3701,6 +3705,7 @@ def test_destination_restriction_denies_an_undeclared_route_before_model_work(
         "backend_id": "deterministic-local",
         "profile_id": "deterministic-local",
         "capability_tier": "supervised",
+        "reasoning_effort": None,
         "action_review_mode": "review-all",
         "data_handling": None,
     }

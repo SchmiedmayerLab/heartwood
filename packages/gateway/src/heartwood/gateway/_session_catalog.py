@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -76,6 +76,8 @@ class _SessionMetadata:
     title: str
     created_at: str
     updated_at: str
+    # The session's reasoning-effort override; None falls back to the model profile.
+    reasoning_effort: str | None = None
 
 
 class SessionCatalog:
@@ -168,11 +170,7 @@ class SessionCatalog:
             native_file_lock(store.session_dir / ".metadata.lock"),
         ):
             current = _read_metadata(metadata_path)
-            metadata = _SessionMetadata(
-                title=_validate_title(title),
-                created_at=current.created_at,
-                updated_at=_utc_timestamp(),
-            )
+            metadata = replace(current, title=_validate_title(title), updated_at=_utc_timestamp())
             _write_metadata(metadata_path, metadata)
         events, recovery_required = _catalog_events(store)
         return _summary(
@@ -181,6 +179,28 @@ class SessionCatalog:
             events=events,
             recovery_required=recovery_required,
         )
+
+    def reasoning_effort(self, session_id: str) -> str | None:
+        """Return the session's reasoning-effort override without registering the session."""
+        metadata_path = _session_store(self.workspace, session_id).session_dir / "metadata.json"
+        if not metadata_path.is_file():
+            return None
+        return _read_metadata(metadata_path).reasoning_effort
+
+    def select_reasoning_effort(self, session_id: str, level: str | None) -> None:
+        """Store or clear the session's reasoning-effort override."""
+        store = _session_store(self.workspace, session_id)
+        if not store.session_dir.is_dir() or store.session_dir.is_symlink():
+            msg = f"unknown session: {session_id}"
+            raise SessionNotFoundError(msg)
+        self.ensure(session_id)
+        metadata_path = store.session_dir / "metadata.json"
+        with (
+            session_writer_admission(self.workspace),
+            native_file_lock(store.session_dir / ".metadata.lock"),
+        ):
+            current = _read_metadata(metadata_path)
+            _write_metadata(metadata_path, replace(current, reasoning_effort=level))
 
 
 def _summary(
@@ -323,13 +343,17 @@ def _read_metadata(path: Path) -> _SessionMetadata:
     title = payload.get("title")
     created_at = payload.get("created_at")
     updated_at = payload.get("updated_at")
-    if not all(isinstance(value, str) for value in (title, created_at, updated_at)):
+    reasoning_effort = payload.get("reasoning_effort")
+    if not all(isinstance(value, str) for value in (title, created_at, updated_at)) or not (
+        reasoning_effort is None or (isinstance(reasoning_effort, str) and reasoning_effort)
+    ):
         msg = f"invalid session metadata in {path}"
         raise SessionCatalogError(msg)
     return _SessionMetadata(
         title=_validate_title(str(title)),
         created_at=str(created_at),
         updated_at=str(updated_at),
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -340,6 +364,8 @@ def _write_metadata(path: Path, metadata: _SessionMetadata) -> None:
         "created_at": metadata.created_at,
         "updated_at": metadata.updated_at,
     }
+    if metadata.reasoning_effort is not None:
+        payload["reasoning_effort"] = metadata.reasoning_effort
     write_private_json_atomic(path, payload)
 
 

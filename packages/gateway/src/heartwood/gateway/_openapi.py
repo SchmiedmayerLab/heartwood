@@ -437,6 +437,14 @@ _REST_OPERATIONS = (
         errors=(422,),
     ),
     _Operation(
+        "PUT",
+        "/settings/models/reasoning-effort",
+        "Select the active model profile's reasoning effort",
+        api.ModelSettingsResponse,
+        api.ReasoningEffortRequest,
+        errors=(422,),
+    ),
+    _Operation(
         "DELETE",
         "/settings/models/profiles/{profile_id}",
         "Remove a model profile",
@@ -469,6 +477,21 @@ _REST_OPERATIONS = (
         "/sessions/{session_id}/workspace/diff",
         "Preview a file diff",
         api.WorkspaceDiffResponse,
+        errors=(404, 422),
+    ),
+    _Operation(
+        "GET",
+        "/sessions/{session_id}/reasoning-effort",
+        "Read a session's reasoning effort and its source",
+        api.ReasoningEffortResponse,
+        errors=(422,),
+    ),
+    _Operation(
+        "PUT",
+        "/sessions/{session_id}/reasoning-effort",
+        "Select or clear a session's reasoning-effort override",
+        api.ReasoningEffortResponse,
+        api.ReasoningEffortRequest,
         errors=(404, 422),
     ),
     _Operation(

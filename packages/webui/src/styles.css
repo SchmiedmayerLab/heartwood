@@ -2436,11 +2436,32 @@ summary:focus-visible {
 .skill-row button,
 .artifact-row button,
 .profile-row > button + button,
-.inline-control button {
+.inline-control button:not([role="combobox"]) {
   width: 36px;
   min-width: 36px;
   height: 36px;
   padding: 0;
+}
+
+.reasoning-effort {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.reasoning-effort > span {
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.reasoning-effort small {
+  color: var(--color-muted-foreground);
+  font-size: 0.73rem;
+  overflow-wrap: anywhere;
+}
+
+.reasoning-effort [role="combobox"] {
+  justify-content: space-between;
 }
 
 .inline-control select,
@@ -2448,6 +2469,19 @@ summary:focus-visible {
   min-width: 0;
   flex: 1;
   justify-content: space-between;
+}
+
+/* The select grows into the row from zero width and shortens a long model name. */
+.inline-control [role="combobox"] {
+  width: 0;
+  height: 36px;
+}
+
+.inline-control [data-slot="select-value"] {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .validation-status {

@@ -74,6 +74,7 @@ import type {
   WorkspaceDiff,
   WorkspaceFile,
   WorkspaceTree,
+  ReasoningEffortState,
 } from "./types";
 
 const settings = (): ModelSettings => ({
@@ -151,6 +152,7 @@ const settings = (): ModelSettings => ({
   credential_isolation: credentialIsolation(),
   data_handling: null,
   data_handling_summary: "Data handling is not declared for this route.",
+  reasoning_effort: null,
 });
 
 const actions = (): ActionSettings => ({
@@ -293,6 +295,9 @@ class FakeClient implements HeartwoodClient {
   artifactFailures = 0;
   activeManagedModel = false;
   savedProfile: ModelProfileDraft | null = null;
+  reasoningEffortSelections: Array<string | null> = [];
+  sessionEffort: ReasoningEffortState | null = null;
+  sessionEffortSelections: Array<[string, string | null]> = [];
   catalogRequest: ModelCatalogRequest | null = null;
   catalogError: Error | null = null;
   validationError: Error | null = null;
@@ -1228,6 +1233,26 @@ class FakeClient implements HeartwoodClient {
       active_profile: profileId,
     };
     return Promise.resolve(this.currentSettings);
+  }
+
+  selectReasoningEffort(level: string | null): Promise<ModelSettings> {
+    this.reasoningEffortSelections.push(level);
+    return Promise.resolve(this.currentSettings);
+  }
+
+  getSessionReasoningEffort(): Promise<ReasoningEffortState> {
+    const effort = this.sessionEffort ?? this.currentSettings.reasoning_effort;
+    return effort === null ?
+        Promise.reject(new Error("No active model profile"))
+      : Promise.resolve(effort);
+  }
+
+  selectSessionReasoningEffort(
+    sessionId: string,
+    level: string | null,
+  ): Promise<ReasoningEffortState> {
+    this.sessionEffortSelections.push([sessionId, level]);
+    return this.getSessionReasoningEffort();
   }
 
   removeModelProfile(profileId: string): Promise<ModelSettings> {
@@ -2722,6 +2747,175 @@ describe("App", () => {
         "Restart with heartwood --interface web to start the selected Heartwood-managed model.",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("shows the gateway's reasoning effort and sends a selected level", async () => {
+    const client = new FakeClient();
+    client.currentSettings = {
+      ...client.currentSettings,
+      active_profile: "custom-loopback",
+      profiles: [
+        {
+          ...customProfile(),
+          reasoning_effort: "low",
+          reasoning_efforts: ["low", "high"],
+        },
+      ],
+      reasoning_effort: {
+        selected: "low",
+        source: "profile",
+        profile_level: "low",
+        session_level: null,
+        supported: ["low", "high"],
+        openhands_default: "high",
+        openhands_default_known: true,
+        label: "low (model profile)",
+        summary: "Sends low, from the model profile. Supported: low, high.",
+      },
+    };
+    client.sessionEffort = {
+      selected: "high",
+      source: "session",
+      profile_level: "low",
+      session_level: "high",
+      supported: ["low", "high"],
+      openhands_default: "high",
+      openhands_default_known: true,
+      label: "high (this session)",
+      summary: "Sends high, set for this session. Supported: low, high.",
+    };
+    render(<App client={client} initialSessionId="session-test" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+
+    const trigger = await screen.findByRole("combobox", {
+      name: "Reasoning effort for the model profile",
+    });
+    expect(trigger).toHaveTextContent("low");
+    expect(trigger).toBeEnabled();
+    expect(
+      screen.getByText(
+        "Sends low, from the model profile. Supported: low, high.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Active model profile")).toHaveAttribute(
+      "title",
+      "custom-loopback · openai/custom-model",
+    );
+    const sessionTrigger = screen.getByRole("combobox", {
+      name: "Reasoning effort for this session",
+    });
+    expect(sessionTrigger).toHaveTextContent("high");
+    expect(
+      screen.getByText(
+        "Sends high, set for this session. Supported: low, high.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByLabelText("Session context")).getByText(
+        "high (this session)",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(trigger);
+    fireEvent.click(
+      await screen.findByRole("option", {
+        name: "Default, OpenHands sends high",
+      }),
+    );
+    await waitFor(() =>
+      expect(client.reasoningEffortSelections).toEqual([null]),
+    );
+    fireEvent.click(sessionTrigger);
+    fireEvent.click(
+      await screen.findByRole("option", {
+        name: "Use the model profile, low",
+      }),
+    );
+    await waitFor(() =>
+      expect(client.sessionEffortSelections).toEqual([["session-test", null]]),
+    );
+  });
+
+  it("disables reasoning effort for a route without declared levels", async () => {
+    const client = new FakeClient();
+    client.currentSettings = {
+      ...client.currentSettings,
+      active_profile: "custom-loopback",
+      profiles: [customProfile()],
+      reasoning_effort: {
+        selected: null,
+        source: null,
+        profile_level: null,
+        session_level: null,
+        supported: [],
+        openhands_default: null,
+        openhands_default_known: true,
+        label: "not selected (none sent)",
+        summary:
+          "This model route does not support reasoning-effort selection.",
+      },
+    };
+    render(<App client={client} initialSessionId="session-test" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+
+    expect(
+      await screen.findByRole("combobox", {
+        name: "Reasoning effort for the model profile",
+      }),
+    ).toBeDisabled();
+    expect(
+      await screen.findByRole("combobox", {
+        name: "Reasoning effort for this session",
+      }),
+    ).toBeDisabled();
+    expect(
+      screen.getAllByText(
+        "This model route does not support reasoning-effort selection.",
+      ),
+    ).toHaveLength(2);
+  });
+
+  it("keeps a stale session level clearable on a route without levels", async () => {
+    const client = new FakeClient();
+    const none = {
+      selected: null,
+      source: null,
+      profile_level: null,
+      session_level: null,
+      supported: [],
+      openhands_default: null,
+      openhands_default_known: true,
+      label: "not selected (none sent)",
+      summary: "This model route does not support reasoning-effort selection.",
+    } satisfies ReasoningEffortState;
+    client.currentSettings = {
+      ...client.currentSettings,
+      active_profile: "custom-loopback",
+      profiles: [customProfile()],
+      reasoning_effort: none,
+    };
+    client.sessionEffort = {
+      ...none,
+      selected: "xhigh",
+      source: "session",
+      session_level: "xhigh",
+      label: "xhigh (this session)",
+      summary: "Reasoning effort xhigh is unavailable.",
+    };
+    render(<App client={client} initialSessionId="session-test" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+
+    const session = await screen.findByRole("combobox", {
+      name: "Reasoning effort for this session",
+    });
+    expect(session).toBeEnabled();
+    expect(session).toHaveTextContent("xhigh, not supported by this route");
+    fireEvent.click(session);
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Use the model profile" }),
+    );
+    await waitFor(() =>
+      expect(client.sessionEffortSelections).toEqual([["session-test", null]]),
+    );
   });
 
   it("signs in with ChatGPT through the OpenHands device flow", async () => {
@@ -4519,6 +4713,8 @@ const localProfile = (): ModelProfile => ({
   aws_profile_name: null,
   max_input_tokens: null,
   max_output_tokens: null,
+  reasoning_effort: null,
+  reasoning_efforts: [],
   description: "Model runtime managed by Heartwood",
 });
 
@@ -4540,6 +4736,8 @@ const profileResponseFromDraft = (
   aws_profile_name: profile.aws_profile_name ?? null,
   max_input_tokens: profile.max_input_tokens ?? null,
   max_output_tokens: profile.max_output_tokens ?? null,
+  reasoning_effort: null,
+  reasoning_efforts: [],
   description: profile.description ?? null,
 });
 

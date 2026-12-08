@@ -272,6 +272,8 @@ def _action_items(view_model: NotebookViewModel) -> tuple[str, ...]:
 
 def _runtime_items(view_model: NotebookViewModel) -> tuple[str, ...]:
     items = [f"Status: {view_model.researcher_status.label}"]
+    if view_model.reasoning_effort is not None:
+        items.append(f"Reasoning effort: {view_model.reasoning_effort['summary']}")
     if view_model.researcher_notice is not None:
         items.append(f"{view_model.researcher_notice.label}: {view_model.researcher_notice.detail}")
     if view_model.usage is not None:

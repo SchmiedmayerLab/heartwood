@@ -313,7 +313,7 @@ The declaration is part of each attempt's input identity.
 ### Model Connections
 
 The `[model_connections]` table supplies platform model connections in the [`heartwood.model-connections.v1`](../operate/platform-contract.md#contract-artifacts) format.
-The optional `[model_metadata]` table declares the protocol, limits and tool support of models in the `heartwood.platform-model-metadata.v1` format, for model aliases the OpenHands model table does not recognize.
+The optional `[model_metadata]` table declares the protocol, limits, tool support and accepted reasoning-effort levels of models in the `heartwood.platform-model-metadata.v1` format, for model aliases the OpenHands model table does not recognize.
 
 ```toml
 [model_connections]
@@ -345,11 +345,13 @@ protocols = ["chat"]
 context_window_tokens = 131072
 max_output_tokens = 8192
 supports_tool_calls = true
+reasoning_efforts = ["low", "medium", "high"]
 ```
 
 Each connection appears with the institution-managed providers in browser settings, `heartwood models list` and `heartwood setup --deployment MANIFEST`.
 A connection identifier must use lowercase letters, digits, hyphens and underscores and must differ from Heartwood's built-in connection and model-source identifiers, because it becomes the project's model source once a model is selected.
 A declared model with a supported protocol is selected at the `supervised` capability tier.
+`reasoning_efforts` lists the [reasoning-effort levels](../models/index.md#reasoning-effort) the route accepts, each once, from `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`; an omitted or empty list declares that the route accepts no selection.
 The gateway validates connections as described in [Inference](../operate/platform-contract.md#inference).
 Each declaration must name a connection in `[model_connections]` and declare its model once, and `[model_metadata]` requires `[model_connections]`.
 `[policy]` must still permit each connection's endpoints, credential reference and data destination.

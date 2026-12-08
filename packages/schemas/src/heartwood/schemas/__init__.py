@@ -70,6 +70,8 @@ from heartwood.schemas._api import (
     PolicyDecisionResponse,
     ProjectReadinessResponse,
     ReadinessCheckResponse,
+    ReasoningEffortRequest,
+    ReasoningEffortResponse,
     SessionCreateRequest,
     SessionListResponse,
     SessionRenameRequest,
@@ -139,6 +141,7 @@ from heartwood.schemas._platform_contract import (
     validate_platform_document,
 )
 from heartwood.schemas._platform_metadata import (
+    REASONING_EFFORTS,
     DataClassification,
     DataEligibilityObservation,
     McpDiscoveryObservation,
@@ -146,6 +149,7 @@ from heartwood.schemas._platform_metadata import (
     PlatformMcpServiceProfile,
     PlatformModelMetadata,
     PlatformModelMetadataManifest,
+    ReasoningEffort,
 )
 from heartwood.schemas._records import (
     ActionReviewMode,
@@ -171,6 +175,7 @@ from heartwood.schemas._records import (
 
 __all__ = [
     "PLATFORM_CONTRACT_VERSION",
+    "REASONING_EFFORTS",
     "ActionModeOptionResponse",
     "ActionPresentationResponse",
     "ActionReviewMode",
@@ -278,6 +283,9 @@ __all__ = [
     "ProjectReadinessResponse",
     "ProposedOperation",
     "ReadinessCheckResponse",
+    "ReasoningEffort",
+    "ReasoningEffortRequest",
+    "ReasoningEffortResponse",
     "ResearcherDecision",
     "RetentionAuthority",
     "ReviewedOperationSet",

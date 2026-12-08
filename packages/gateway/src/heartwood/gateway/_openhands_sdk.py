@@ -134,6 +134,7 @@ from heartwood.gateway._openhands_failures import (
 )
 from heartwood.gateway._openhands_models import (
     OpenHandsModelError,
+    openhands_default_reasoning_effort,
     request_endpoint_for_model,
 )
 from heartwood.gateway._openhands_persistence import ContentMinimizedLocalFileStore
@@ -327,9 +328,12 @@ class OpenHandsSdkBackend:
         structured_task_outcomes: bool = False,
         review_batch_authorizer: ReviewBatchAuthorizer | None = None,
         managed_inference: bool = False,
+        reasoning_effort_error: str | None = None,
     ) -> None:
         profile.validate()
         self.profile = profile
+        # The gateway's route check; a refused level stops every turn instead of changing.
+        self._reasoning_effort_error = reasoning_effort_error
         self._managed_inference = managed_inference
         self.workspace = workspace.resolve()
         self.verified_skills = tuple(verified_skills)
@@ -392,6 +396,8 @@ class OpenHandsSdkBackend:
     @property
     def configuration_error(self) -> str | None:
         """Return a safe preflight error before recording a route decision."""
+        if self._reasoning_effort_error is not None:
+            return self._reasoning_effort_error
         if self._managed_inference:
             try:
                 require_managed_base_url(self.profile.base_url)
@@ -441,6 +447,11 @@ class OpenHandsSdkBackend:
     def capability_tier(self) -> str:
         """Return the configured model capability tier."""
         return self.profile.capability_tier
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        """Return the level sent with each model call; None leaves the OpenHands default."""
+        return self.profile.reasoning_effort
 
     @property
     def credential_reference(self) -> str | None:
@@ -2552,12 +2563,36 @@ def _llm_options(
         "api_mode": api_mode,
         **_llm_resilience_options(profile),
     }
+    if profile.reasoning_effort is not None:
+        # A selected level never asks a Responses route for encrypted reasoning content,
+        # which some compatible services reject.
+        options.update(reasoning_effort=profile.reasoning_effort, enable_encrypted_reasoning=False)
+        if not _openhands_recognizes_reasoning_effort(profile):
+            # The route declares the level for an alias OpenHands does not recognize, so
+            # OpenHands is told it is supported instead of dropping it. A model it does
+            # recognize keeps its own handling: the declaration would also make LiteLLM
+            # forward a raw `reasoning_effort` next to Anthropic's `output_config.effort`.
+            options["capability_overrides"] = {"supports_reasoning_effort": True}
     if managed_inference:
         require_managed_base_url(profile.base_url)
         options["api_mode"] = "chat"
     if profile.is_local:
         options.update(input_cost_per_token=0.0, output_cost_per_token=0.0)
-    return {key: value for key, value in options.items() if value is not None}
+    result = {key: value for key, value in options.items() if value is not None}
+    if profile.reasoning_effort is not None:
+        # OpenHands' manual-thinking path otherwise sends its fixed thinking budget, capped
+        # at the output limit, for every level; without it LiteLLM maps the level instead.
+        result["extended_thinking_budget"] = None
+    return result
+
+
+def _openhands_recognizes_reasoning_effort(profile: ModelProfile) -> bool:
+    """Return whether OpenHands itself reports reasoning-effort support for the model."""
+    try:
+        known, default = openhands_default_reasoning_effort(profile.model, profile.base_url)
+    except OpenHandsModelError:
+        return False
+    return known and default is not None
 
 
 def _llm_max_message_chars(profile: ModelProfile) -> int:

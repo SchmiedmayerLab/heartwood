@@ -82,12 +82,15 @@ _GATEWAY_METHODS = {
     ("POST", "/settings/models/profiles"): "save_model_profile",
     ("POST", "/settings/models/connect"): "connect_model",
     ("PUT", "/settings/models/active"): "select_model_profile",
+    ("PUT", "/settings/models/reasoning-effort"): "select_reasoning_effort",
     ("DELETE", "/settings/models/profiles/{profile_id}"): "remove_model_profile",
     ("GET", "/sessions/{session_id}/workspace/tree"): "workspace_tree",
     ("GET", "/sessions/{session_id}/workspace/file"): "workspace_file",
     ("GET", "/sessions/{session_id}/workspace/changes"): "workspace_changes",
     ("GET", "/sessions/{session_id}/workspace/diff"): "workspace_diff",
     ("GET", "/sessions/{session_id}/audit-export"): "audit_export",
+    ("GET", "/sessions/{session_id}/reasoning-effort"): "session_reasoning_effort",
+    ("PUT", "/sessions/{session_id}/reasoning-effort"): "select_session_reasoning_effort",
     ("POST", "/sessions/{session_id}/commands"): "handle",
     ("GET", "/sessions/{session_id}/projection"): "session_projection",
     ("GET", "/sessions/{session_id}/events"): "session_snapshot",
@@ -132,6 +135,7 @@ _REQUEST_EXAMPLES: dict[str, dict[str, Any]] = {
     "SubscriptionDeviceLoginRequest": {"connection_id": "synthetic", "terms_accepted": True},
     "SubscriptionDevicePollRequest": {"connection_id": "synthetic", "login_id": "synthetic"},
     "ModelSelectionRequest": {"profile_id": "synthetic"},
+    "ReasoningEffortRequest": {"reasoning_effort": "low"},
     "SkillInspectRequest": {"name": "synthetic"},
     "McpServerAddRequest": {
         "server_id": "synthetic",
@@ -229,7 +233,7 @@ def test_inventory_covers_runtime_static_routes_and_behavioral_cases() -> None:
                     for item in candidate.elts
                 ):
                     assert "/" + "/".join(ast.literal_eval(candidate)) in documented
-    resources = {"audit-export", "commands", "projection", "events"}
+    resources = {"audit-export", "commands", "projection", "events", "reasoning-effort"}
     actual = {
         node.comparators[0].value
         for node in ast.walk(source)
@@ -265,7 +269,7 @@ def test_openapi_resolves_references_and_declares_path_parameters() -> None:
                 if parameter["in"] == "path" and parameter["required"]
             }
             assert declared == set(re.findall(r"{([^}]+)}", path))
-    assert len(operation_ids) == len(set(operation_ids)) == 66
+    assert len(operation_ids) == len(set(operation_ids)) == 69
     for schema in document["components"]["schemas"].values():
         Draft202012Validator.check_schema(schema)
     for reference in _references(document):

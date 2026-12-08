@@ -43,6 +43,32 @@ heartwood models list
 heartwood doctor
 ```
 
+## Reasoning Effort
+
+A model route can declare the reasoning-effort levels it accepts, such as `low`, `medium` and `high`.
+An operator declares them for a deployment connection in [`[model_metadata]`](../reference/configuration.md#model-connections); a profile added with `heartwood models add` declares them with `--reasoning-efforts`.
+The **OpenAI API** and **Anthropic** connections carry a built-in list of the models whose levels the model metadata that OpenHands reads through LiteLLM declares: OpenAI `o3`, `o3-mini`, `o4-mini`, `gpt-5`, `gpt-5-chat`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro`, `gpt-5.1`, `gpt-5.2`, `gpt-5.2-pro`, `gpt-5.3-codex`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.4-nano`, `gpt-5.4-pro`, `gpt-5.5`, `gpt-5.5-pro`, `gpt-5.6`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`, `gpt-6.1-sol` and `chat-latest`, and Anthropic `claude-sonnet-4-5`, `claude-opus-4-5`, `claude-haiku-4-5`, `claude-sonnet-4-6`, `claude-opus-4-6`, `claude-opus-4-7`, `claude-opus-4-8`, `claude-opus-5`, `claude-opus-5-5`, `claude-sonnet-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5`, `claude-fable-5-1`, `claude-mythos-5`, `claude-mythos-5-1` and `claude-mythos-preview`, each also with a dated snapshot suffix.
+Other models of these connections, such as the other Codex variants, accept no selection.
+A level can be set at two places, and the gateway stores both:
+
+- The model profile's level applies to every session; set it with `heartwood models effort LEVEL`, in **Settings → Models** in the browser, or with `session.select_profile_reasoning_effort("low")` in a notebook.
+- A session's level replaces the profile's level for that session only; set it with `/effort LEVEL` in the terminal, in **Settings → Models** for the open session in the browser, or with `session.select_reasoning_effort("low")` in a notebook.
+
+`heartwood models effort default` and `select_profile_reasoning_effort(None)` remove the profile's level; `/effort profile` and `select_reasoning_effort(None)` make the session use the profile's level again.
+A change applies from the next agent turn, and every interface shows the session's level and whether it comes from the session or the model profile.
+The profile's level cannot change, and a model profile cannot be saved, while any session of the same Heartwood process is running, paused or waiting for review, because the change restarts the session services; a session's level cannot change while that session is.
+The check covers only the sessions of the process that makes the change: `heartwood models effort` and `heartwood models add` run in their own process and are not refused while a terminal or browser interface has work in progress, and that interface then applies the change at the session's next command.
+
+Heartwood refuses a level the route does not declare, and any level on a route that declares none, with the same message in every interface; it never sends another level instead.
+A ChatGPT subscription route accepts no level, because OpenHands sends none on it.
+With a selected level, Heartwood does not request encrypted reasoning content from a Responses route, which some compatible services reject.
+Without a selection, Heartwood sends no level, and OpenHands sends its own default, `high`, where its model features report support.
+Every interface shows that derived default, computed from the OpenHands model table and the model metadata bundled with LiteLLM without contacting the endpoint.
+For a LiteLLM proxy route, or a provider such as Hugging Face or Ollama whose model metadata can come from the endpoint, the default is shown as not known in advance.
+Selecting another model starts the profile without a level; a session's own level stays and is refused at the next turn if the new route does not declare it, until it is changed or cleared.
+Each agent turn records the level Heartwood sends, or null when it sends none, in the session's model-route decision and in the audit export; the derived OpenHands default is shown but never recorded as sent.
+The agent has no tool that changes the level.
+
 The model route also limits the [review modes](../use/actions-audit.md#review-modes): with an API key, subscription or mounted secret in a local launch, every action set waits for you; a credential-free route such as a Heartwood-managed model allows **Review Changes**.
 
 ## Models in an Operator-Bound Deployment

@@ -22,6 +22,7 @@ from pydantic import (
 )
 
 from heartwood.schemas._connections import DataDestination, RetentionAuthority
+from heartwood.schemas._platform_metadata import ReasoningEffort
 from heartwood.schemas._records import ActionReviewMode, CapabilityTier
 from heartwood.schemas.experiments import ExperimentCollection, ExperimentExport
 from heartwood.schemas.planning import PlanningEstimateRequest, PlanningProjection
@@ -93,6 +94,8 @@ __all__ = [
     "PolicyDecisionResponse",
     "ProjectReadinessResponse",
     "ReadinessCheckResponse",
+    "ReasoningEffortRequest",
+    "ReasoningEffortResponse",
     "SessionCreateRequest",
     "SessionListResponse",
     "SessionRenameRequest",
@@ -267,7 +270,15 @@ class ModelProfileRequest(ApiRequest):
     aws_profile_name: str | None = None
     max_input_tokens: int | None = Field(default=None, ge=1)
     max_output_tokens: int | None = Field(default=None, ge=1)
+    reasoning_effort: str | None = Field(default=None, min_length=1)
+    reasoning_efforts: list[str] = Field(default_factory=list)
     description: str | None = None
+
+
+class ReasoningEffortRequest(ApiRequest):
+    """Select a profile or session reasoning effort; null removes the selection."""
+
+    reasoning_effort: str | None = Field(min_length=1)
 
 
 class SubscriptionDeviceLoginRequest(ApiRequest):
@@ -645,6 +656,8 @@ class ModelProfileResponse(_ApiResponse):
     aws_profile_name: str | None
     max_input_tokens: int | None
     max_output_tokens: int | None
+    reasoning_effort: ReasoningEffort | None
+    reasoning_efforts: list[ReasoningEffort]
     description: str | None
     credential_status: NotRequired[CredentialStatus]
 
@@ -912,6 +925,23 @@ class ModelSourceOptionResponse(_ApiResponse):
     selected: bool
 
 
+class ReasoningEffortResponse(_ApiResponse):
+    """Reasoning effort sent from the next agent turn of a session or of the profile."""
+
+    # The level Heartwood sends: the session's override, otherwise the profile's level.
+    selected: ReasoningEffort | None
+    source: Literal["session", "profile"] | None
+    profile_level: ReasoningEffort | None
+    session_level: ReasoningEffort | None
+    supported: list[ReasoningEffort]
+    # Derived, never recorded: the level OpenHands sends when Heartwood sends none.
+    openhands_default: str | None
+    openhands_default_known: bool
+    # A short level and source for status lines, such as "low (this session)".
+    label: str
+    summary: str
+
+
 class ModelSettingsResponse(_ApiResponse):
     """Complete API-safe model configuration."""
 
@@ -927,6 +957,7 @@ class ModelSettingsResponse(_ApiResponse):
     credential_isolation: CredentialIsolationResponse
     data_handling: ModelDataHandlingResponse | None
     data_handling_summary: str
+    reasoning_effort: ReasoningEffortResponse | None
 
 
 class PolicyDecisionResponse(_ApiResponse):
@@ -1238,6 +1269,7 @@ type ApiResponse = (
     | ModelValidationResponse
     | PlatformCapabilitiesResponse
     | ProjectReadinessResponse
+    | ReasoningEffortResponse
     | SessionListResponse
     | SessionSummaryResponse
     | SignInDisplayResponse
@@ -1279,6 +1311,7 @@ type PublicApiContract = (
     | ModelRepositoryRequest
     | ModelSelectionRequest
     | ModelSourceRequest
+    | ReasoningEffortRequest
     | ModelTransferExportRequest
     | ModelTransferImportRequest
     | ModelTransferInspectRequest

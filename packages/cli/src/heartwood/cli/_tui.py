@@ -46,6 +46,7 @@ from heartwood.cli._interactive import (
     format_conversation_lines,
     format_runtime_lines,
     interaction_activity,
+    reasoning_effort_label,
 )
 from heartwood.cli._workflow_screen import WorkflowScreen
 from heartwood.cli._workspace_presentation import (
@@ -328,6 +329,7 @@ class HeartwoodTerminalApp(App[None]):
         self._rendered_sequence: int | None = None
         self._retired_stream_epochs: set[str] = set()
         self._mode_label = "Action Review"
+        self._effort_label = "Reasoning effort: loading"
         self._review_group_id = ""
         self._review_retained = False
         self._workspace_revision: int | None = None
@@ -1062,6 +1064,10 @@ class HeartwoodTerminalApp(App[None]):
     ) -> None:
         projection: SessionProjection | None = None
         try:
+            effort_label = reasoning_effort_label(self.session.reasoning_effort())
+        except Exception:
+            effort_label = "Reasoning effort: unavailable"
+        try:
             projection = self.session.replay() if show_screen else None
             settings = self.session.action_settings()
         except ActionSettingsError as error:
@@ -1072,6 +1078,7 @@ class HeartwoodTerminalApp(App[None]):
                 projection=projection,
                 show_screen=show_screen,
                 locked_reason=locked_reason,
+                effort_label=effort_label,
             )
         except Exception:
             self.call_from_thread(
@@ -1081,6 +1088,7 @@ class HeartwoodTerminalApp(App[None]):
                 projection=projection,
                 show_screen=show_screen,
                 locked_reason=locked_reason,
+                effort_label=effort_label,
             )
         else:
             self.call_from_thread(
@@ -1090,6 +1098,7 @@ class HeartwoodTerminalApp(App[None]):
                 projection=projection,
                 show_screen=show_screen,
                 locked_reason=locked_reason,
+                effort_label=effort_label,
             )
 
     def _finish_action_settings_load(
@@ -1100,7 +1109,9 @@ class HeartwoodTerminalApp(App[None]):
         projection: SessionProjection | None,
         show_screen: bool,
         locked_reason: str | None,
+        effort_label: str,
     ) -> None:
+        self._effort_label = effort_label
         if projection is not None:
             self._apply_projection(projection)
         if error is not None:
@@ -1237,7 +1248,7 @@ class HeartwoodTerminalApp(App[None]):
 
     def _idle_status(self, state: str) -> str:
         display_state = "Ready" if state == "ready" else state
-        return f"{display_state} · {self._mode_label}"
+        return f"{display_state} · {self._mode_label}; {self._effort_label}"
 
 
 def run_terminal(

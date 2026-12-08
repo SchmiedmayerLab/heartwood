@@ -120,7 +120,10 @@ from heartwood.gateway._model_catalog import (
     data_handling_summary,
     declared_api_mode,
     declared_input_limit,
+    effective_reasoning_profile,
     matching_model_connection,
+    reasoning_effort_projection,
+    require_supported_reasoning_effort,
     route_data_handling,
     route_policy_decision,
 )
@@ -218,6 +221,8 @@ from heartwood.schemas import (
     PlatformCapabilitiesResponse,
     PolicyProfile,
     ProjectReadinessResponse,
+    ReasoningEffort,
+    ReasoningEffortResponse,
     SessionListResponse,
     SessionSummaryResponse,
     SignInDisplayResponse,
@@ -258,7 +263,13 @@ from heartwood.schemas.workflows import (
     WorkflowRun,
     WorkflowStageEvaluation,
 )
-from heartwood.session import CommandKind, EventKind, SessionCommand, SessionEvent
+from heartwood.session import (
+    CommandKind,
+    EventKind,
+    SessionCommand,
+    SessionEvent,
+    validate_session_id,
+)
 from heartwood.skills import (
     SkillArtifactStore,
     SkillCatalogError,
@@ -372,6 +383,8 @@ class _ServiceConfiguration:
     local_model: LocalModelSelection | None
     managed_inference: bool
     data_handling: ModelDataHandling | None
+    # The session's override; a change replaces that session's service at its next command.
+    session_reasoning_effort: str | None = None
 
 
 class _UnconfiguredAgentBackend:
@@ -404,6 +417,10 @@ class _UnconfiguredAgentBackend:
     @property
     def capability_tier(self) -> str:
         return "supervised"
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        return None
 
     @property
     def credential_reference(self) -> str | None:
@@ -864,7 +881,9 @@ class SessionGateway:
                     if retained is None or retained.phase == "revoked":
                         self._unreconciled.discard(session_id)
                         continue
-                    service = self._default_service(session_id, self._service_configuration())
+                    service = self._default_service(
+                        session_id, self._service_configuration(session_id)
+                    )
                 except Exception:
                     unresolved[session_id] = "worker-revocation"
                     self._unreconciled.add(session_id)
@@ -1815,10 +1834,19 @@ class SessionGateway:
             model_source=config.model_source,
         )
         data_handling = self._route_data_handling(settings)
+        try:
+            active = settings.profile()
+        except ModelSettingsError:
+            active = None
         return api_response(
             ModelSettingsResponse,
             {
                 **safe_settings,
+                "reasoning_effort": (
+                    None
+                    if active is None
+                    else reasoning_effort_projection(active, self._model_connections.values())
+                ),
                 "model_source": config.model_source,
                 "source_options": [
                     option.safe_dict(selected=option.source_id == config.model_source)
@@ -2264,10 +2292,13 @@ class SessionGateway:
         """Add or replace a non-secret profile and reset active services."""
         profile = self._declared_request_endpoint(align_model_profile_request_endpoint(profile))
         self._require_listed_platform_model(profile)
+        profile.validate()
+        require_supported_reasoning_effort(profile, self._model_connections.values())
         return self._save_model_profile(profile)
 
     @_serialized_state
     def _save_model_profile(self, profile: ModelProfile) -> ModelSettingsResponse:
+        self._require_no_active_sessions("saving a model profile")
         if profile.profile_id in _RESERVED_MODEL_PROFILE_IDS:
             raise ModelSettingsError(
                 f"model profile id is reserved by Heartwood: {profile.profile_id}"
@@ -2291,6 +2322,69 @@ class SessionGateway:
         self._save_model_selection(self._model_source_for_profile(settings.profile()), settings)
         self._reset_services()
         return self.model_settings()
+
+    @gateway_operation
+    @_serialized_state
+    def select_reasoning_effort(self, level: str | None) -> ModelSettingsResponse:
+        """Select the active profile's reasoning effort, or None for the model default.
+
+        Every interface calls this one operation; the level applies from each session's
+        next agent turn, and a level the route does not declare is refused.
+        """
+        self._require_no_active_sessions("changing the reasoning effort")
+        current = self.settings_store.load()
+        profile = replace(current.profile(), reasoning_effort=cast(ReasoningEffort | None, level))
+        profile.validate()
+        require_supported_reasoning_effort(profile, self._model_connections.values())
+        settings = current.with_profile(profile)
+        self._require_permitted_route(settings, previous=current)
+        self.settings_store.save(settings)
+        self._reset_services()
+        return self.model_settings()
+
+    @gateway_operation
+    def session_reasoning_effort(self, session_id: str) -> ReasoningEffortResponse:
+        """Return the level a session sends from its next agent turn, and its source.
+
+        A session without stored metadata, such as one no command has created yet, uses
+        the profile's level.
+        """
+        validate_session_id(session_id)
+        profile = self.settings_store.load().profile()
+        return reasoning_effort_projection(
+            profile,
+            self._model_connections.values(),
+            session_level=self.session_catalog.reasoning_effort(session_id),
+        )
+
+    @gateway_operation
+    @_serialized_state
+    def select_session_reasoning_effort(
+        self, session_id: str, level: str | None, *, register: bool = False
+    ) -> ReasoningEffortResponse:
+        """Override the profile's level for one session, or None to use the profile again.
+
+        The override applies from the session's next agent turn, when the session's
+        changed service configuration replaces its service, and is checked against the
+        active route as a profile level is; other sessions are unaffected. A local
+        interface that owns the session passes ``register`` so a session no command has
+        created yet is registered once the level is accepted.
+        """
+        if not register:
+            self.session_catalog.get(session_id)
+        if session_id in self._active_service_session_ids():
+            raise ModelSettingsError(
+                "finish or resolve this session's active work before changing its reasoning effort"
+            )
+        profile = self.settings_store.load().profile()
+        if level is not None:
+            effective = effective_reasoning_profile(profile, level)
+            effective.validate()
+            require_supported_reasoning_effort(effective, self._model_connections.values())
+        if register:
+            self.session_catalog.ensure(session_id)
+        self.session_catalog.select_reasoning_effort(session_id, level)
+        return self.session_reasoning_effort(session_id)
 
     @gateway_operation
     @_serialized_state
@@ -2655,7 +2749,7 @@ class SessionGateway:
         self._settle_releases_locked()
         if session_id in self._releasing:
             raise _SessionReleasingError(session_id)
-        configuration = self._service_configuration()
+        configuration = self._service_configuration(session_id)
         service = self._services.get(session_id)
         if service is not None and self._service_configurations.get(session_id) != configuration:
             self._retire_service_locked(session_id)
@@ -2695,7 +2789,7 @@ class SessionGateway:
         worker = None if service is None else self._worker_sessions.get(id(service))
         return worker is not None and worker.replaceable
 
-    def _service_configuration(self) -> _ServiceConfiguration:
+    def _service_configuration(self, session_id: str | None = None) -> _ServiceConfiguration:
         config = self.config_store.load()
         model_settings = (
             config.model_settings
@@ -2709,6 +2803,9 @@ class SessionGateway:
             local_model=config.local_model,
             managed_inference=config.model_source == "heartwood",
             data_handling=self._route_data_handling(model_settings),
+            session_reasoning_effort=(
+                None if session_id is None else self.session_catalog.reasoning_effort(session_id)
+            ),
         )
 
     def _default_service(
@@ -2740,6 +2837,7 @@ class SessionGateway:
             model_settings=configuration.model_settings,
             selected_model=configuration.local_model,
             managed_inference=configuration.managed_inference,
+            session_reasoning_effort=configuration.session_reasoning_effort,
             session_id=session_id,
             worker_context=worker_context if self._worker_plan_factory is not None else None,
         )
@@ -2852,6 +2950,7 @@ class SessionGateway:
         session_id: str,
         worker_context: Callable[[], WorkerConversationContext] | None = None,
         managed_inference: bool = False,
+        session_reasoning_effort: str | None = None,
     ) -> AgentBackend:
         backend_id = self.backend_id
         if backend_id in {"deterministic", "deterministic-local"}:
@@ -2892,6 +2991,17 @@ class SessionGateway:
                 max_input_tokens=declared_input_limit(declared) or profile.max_input_tokens,
                 max_output_tokens=declared.max_output_tokens or profile.max_output_tokens,
             )
+        # A session's override replaces the profile level; the route check covers both.
+        # A refused level keeps the profile's own, so the backend is built and refuses turns.
+        effective = effective_reasoning_profile(profile, session_reasoning_effort)
+        try:
+            require_supported_reasoning_effort(effective, self._model_connections.values())
+        except ModelSettingsError as error:
+            reasoning_effort_error: str | None = str(error)
+            profile = replace(profile, reasoning_effort=None)
+        else:
+            reasoning_effort_error = None
+            profile = effective
         tool_parser = self.env.get("HEARTWOOD_VLLM_TOOL_PARSER") if managed_inference else None
         native_tool_calling = None if declared is None else declared.supports_tool_calls
         if selected_model is not None:
@@ -2936,6 +3046,7 @@ class SessionGateway:
                 workflow_run(FileSessionStore(self.sessions_root, session_id).replay_events())
                 is not None
             ),
+            reasoning_effort_error=reasoning_effort_error,
         )
 
     def _specialist_catalog(self) -> SpecialistCatalog:
@@ -3563,6 +3674,11 @@ class SessionGateway:
             if profile.credential_kind == "environment" and profile.api_key_env is not None
         )
         return bindings
+
+    def _require_no_active_sessions(self, change: str) -> None:
+        """Refuse a model change that restarts session services while one has work."""
+        if self._active_service_session_ids():
+            raise ModelSettingsError(f"finish or resolve active session work before {change}")
 
     @_serialized_state
     def _active_service_session_ids(self) -> tuple[str, ...]:

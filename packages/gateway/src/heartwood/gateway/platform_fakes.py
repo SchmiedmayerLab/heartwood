@@ -989,6 +989,8 @@ class FakeInference:
         # A scripted failure answers Chat Completions; the model list stays available.
         self.failure: InferenceFailure | None = None
         self.available = True
+        # Accepted Chat Completions bodies, so a test can inspect the request parameters.
+        self.chat_requests: list[dict[str, object]] = []
         self.app = Starlette(
             routes=[
                 Route("/v1/models", self._models, methods=["GET"]),
@@ -1018,6 +1020,7 @@ class FakeInference:
         model = body.get("model")
         if model not in self.models:
             return _inference_error("model-denied")
+        self.chat_requests.append(body)
         if body.get("stream") is True:
             return StreamingResponse(self._chunks(model), media_type="text/event-stream")
         return JSONResponse(

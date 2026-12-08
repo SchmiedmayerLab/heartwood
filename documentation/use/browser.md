@@ -47,6 +47,9 @@ The current review mode is shown in the session header; select it, or open **Set
 Unavailable modes are listed with the reason.
 See [Review Modes](actions-audit.md#review-modes).
 
+The session header shows the [reasoning effort](../models/index.md#reasoning-effort) the open session sends and whether it comes from the session or the model profile.
+**Settings → Models** sets it under **Active model**: **Reasoning effort for this session** replaces the profile's level for the open session, and **Reasoning effort for the model profile** sets the level for every session.
+
 Where a deployment provides [outside operations](actions-audit.md#outside-operations-and-result-releases), each review of an operation or result release has its own heading and a marked panel that shows what would be sent and where, without opening a disclosure.
 
 ## Work With a Session
