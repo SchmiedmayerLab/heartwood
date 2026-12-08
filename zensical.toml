@@ -58,6 +58,7 @@ nav = [
     { "Architecture" = [
         { "Product Boundaries" = "architecture/index.md" },
         { "System Architecture" = "architecture/system.md" },
+        { "Interface Views" = "architecture/views.md" },
         { "Skill Trust and Distribution" = "architecture/skills.md" },
         { "Sessions and Audit" = "architecture/sessions-audit.md" },
         { "Experiment Records" = "architecture/experiments.md" },

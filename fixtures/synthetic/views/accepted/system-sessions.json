@@ -1,0 +1,99 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "system"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "sessions",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "heading",
+            "table",
+            "open_row"
+          ]
+        },
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": "Sessions"
+        },
+        {
+          "id": "table",
+          "component": "Table",
+          "columns": [
+            {
+              "key": "id",
+              "label": "Session"
+            },
+            {
+              "key": "title",
+              "label": "Title"
+            },
+            {
+              "key": "state",
+              "label": "State"
+            },
+            {
+              "key": "events",
+              "label": "Events",
+              "type": "number"
+            }
+          ],
+          "rows": {
+            "@path": "/sessions"
+          },
+          "sort": {
+            "column": "id",
+            "direction": "descending"
+          }
+        },
+        {
+          "id": "open_row",
+          "component": "List",
+          "children": {
+            "componentId": "open",
+            "path": "/sessions"
+          }
+        },
+        {
+          "id": "open",
+          "component": "Control",
+          "label": {
+            "@path": "title"
+          },
+          "request": {
+            "kind": "command",
+            "command": "session.open",
+            "arguments": {
+              "session_id": {
+                "@path": "id"
+              }
+            }
+          }
+        }
+      ],
+      "dataModel": {
+        "sessions": [
+          {
+            "id": "session-0001",
+            "title": "Cohort summary statistics",
+            "state": "idle",
+            "events": 42
+          },
+          {
+            "id": "session-0002",
+            "title": "Model comparison",
+            "state": "running",
+            "events": 17
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,20 @@
+SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+SPDX-License-Identifier: MIT
+
+A2UI protocol version 1.0 JSON Schemas
+License: Apache-2.0; see LICENSE.txt, the repository licence at the same commit.
+The schema files carry no copyright header; the repository's source files carry
+"Copyright 2024 Google LLC".
+
+The schemas are unmodified upstream files. They are not Heartwood protocol definitions.
+Source: https://github.com/a2ui-project/a2ui/tree/7a776e7a476b61215ec68c6511f3b8f1921d6e24/specification/v1_0/json
+Commit: 7a776e7a476b61215ec68c6511f3b8f1921d6e24 (tag python/a2ui-core/v0.7.1)
+SHA-256:
+  agent_to_renderer.json   2f575f783fdda0e4d175fe5d331661655e4a4901613262322792dae7e823761d
+  catalog_definition.json  836a48b2deb7ae76c3b68cb4e79c2faa24cba36d4d5396474894796797364d44
+  common_types.json        c4e78305be1de73eecb37f8179ba169730250611703683af291b18135a6430dc
+  LICENSE.txt              8c8b5b632d56c4c1658296963c693db5396772a33caaddb9a22593c4155c437a
+
+Tests register the Heartwood catalog as catalog.json next to these schemas, as the
+A2UI specification test runner does, and check every accepted view fixture and the
+catalog document against them.

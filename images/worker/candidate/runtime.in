@@ -4,6 +4,7 @@
 
 # Qualification environment for Heartwood source and the reviewed candidate wheels.
 # The public application lock is independent of this environment.
+a2ui-core==0.7.1
 anthropic==0.125.0
 botocore==1.44.12
 certifi==2026.11.20

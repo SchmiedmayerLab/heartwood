@@ -24,7 +24,7 @@ dependencies = [
     "heartwood-core-adapter",
     "heartwood-model-policy",
     "heartwood-persistence",
-    "heartwood-schemas",
+    "heartwood-schemas[a2ui]",
     "heartwood-session",
     "heartwood-skills",
     "httpx==0.29.0",
