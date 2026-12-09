@@ -839,6 +839,7 @@ The Hub's tests in `test_hub_spawning.py`, `test_hosted_recovery.py`, `test_host
 
 `create-cluster.sh` installs Calico and the Agent Sandbox controller from pinned manifests whose SHA-256 digests it verifies.
 It also starts a registry on the kind network.
+It refuses to start when a kind cluster or a registry of the same name exists, for example after `kind delete cluster`, which leaves the registry; `delete-cluster.sh` removes both.
 The nodes reach it as `<name>-registry.internal`, a host name with a dot, which the worker deployment requires of an image repository.
 `push-image.sh` pushes a local image to that registry and prints the reference by digest under which the cluster pulls it.
 Given a repository as a third argument, it copies an image named by digest from a remote registry to that repository in the cluster's registry, with every platform of its index, and prints the reference under the same digest.
