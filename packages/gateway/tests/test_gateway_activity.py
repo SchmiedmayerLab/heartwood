@@ -692,14 +692,16 @@ def test_a_local_model_import_keeps_the_gateway_busy_without_blocking_a_drain(
         raise _Started
 
     monkeypatch.setattr("heartwood.gateway._local_model_lifecycle.import_local_model", copy)
-    with ThreadPoolExecutor(max_workers=1) as executor:
+    # A session exists, so the activity check reads a journal under the state lock.
+    gateway.handle(_command(CommandKind.CHAT, prompt=_PROMPT))
+    with ThreadPoolExecutor(max_workers=2) as executor:
         importing = executor.submit(starts["local import"])
         try:
             assert entered.wait(timeout=5)
             clock.advance(_HOUR)
             # The copy holds no gateway lock, so the report and the drain answer at once.
-            report = gateway.activity()
-            drain = gateway.drain(_drain(), reopen_after=60)
+            report = executor.submit(gateway.activity).result(timeout=2)
+            drain = gateway.drain(_drain(review=0), reopen_after=60)
         finally:
             release.set()
         with pytest.raises(_Started):
@@ -710,8 +712,9 @@ def test_a_local_model_import_keeps_the_gateway_busy_without_blocking_a_drain(
 
     clock.advance(30)
 
-    finished = gateway.activity()
-    assert (finished.model_transfers, finished.idle_seconds) == (0, 30)
+    assert gateway.activity().model_transfers == 0
+    # The import's end starts the idle time.
+    assert gateway.drain(_drain(idle=60, review=0), reopen_after=60).reasons == ("recent-activity",)
 
 
 def _blocking_outside(sent: Event, release: Event) -> Callable[..., ExternalActionObservation]:
