@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -31,12 +31,14 @@ from heartwood.gateway import (
     ProjectionTask,
     ProjectionUsage,
     ProjectionView,
+    SessionEndNotice,
     SessionGateway,
     SessionProjection,
     approval_retry_unavailable_reason,
     retained_approval,
     retained_approval_notice,
     retained_approval_sendable,
+    session_end_notice,
 )
 from heartwood.schemas import (
     ActionSettingsResponse,
@@ -81,6 +83,13 @@ class NotebookViewModel:
     """Notebook presentation of one authoritative gateway projection."""
 
     projection: SessionProjection
+    # When the presentation was made, which decides whether the session end notice shows.
+    now: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    @property
+    def session_end_notice(self) -> SessionEndNotice | None:
+        """Return the notice of the platform's session end, from its notice time."""
+        return session_end_notice(self.projection.session_end, self.now)
 
     @property
     def workflow(self) -> WorkflowRun | None:
@@ -670,9 +679,11 @@ _RETAINED_APPROVAL_CHOICES = (
 )
 
 
-def build_view_model(projection: SessionProjection) -> NotebookViewModel:
+def build_view_model(
+    projection: SessionProjection, now: datetime | None = None
+) -> NotebookViewModel:
     """Wrap the gateway-owned projection without reducing session events."""
-    return NotebookViewModel(projection=projection)
+    return NotebookViewModel(projection=projection, now=now or datetime.now(UTC))
 
 
 def _utc_now() -> str:

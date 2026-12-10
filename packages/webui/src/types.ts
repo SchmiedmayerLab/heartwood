@@ -58,6 +58,7 @@ export type ProjectionActionRecord = Projection.ProjectionActionRecord;
 export type ProjectionApprovalGroup = Projection.ProjectionApprovalGroup;
 export type ProjectionView = Projection.ProjectionView;
 export type ProjectionModelContext = Projection.ProjectionModelContext;
+export type ProjectionSessionEnd = Projection.ProjectionSessionEnd;
 export type ProjectionLifecycle = Projection.ProjectionLifecycleState;
 export type ProjectionLifecycleStatus = ProjectionLifecycle["status"];
 export type ProjectionResearcherStatus = Projection.ProjectionResearcherStatus;

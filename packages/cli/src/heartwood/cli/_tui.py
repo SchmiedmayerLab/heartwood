@@ -11,7 +11,8 @@ from __future__ import annotations
 import os
 import shlex
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import ClassVar, cast
 
@@ -66,6 +67,7 @@ from heartwood.gateway import (
     outside_review_title,
     retained_approval_notice,
     retained_approval_sendable,
+    session_end_notice,
     specialist_review_lines,
 )
 from heartwood.gateway import (
@@ -308,8 +310,12 @@ class HeartwoodTerminalApp(App[None]):
     def __init__(
         self,
         session: InteractiveSession,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         super().__init__()
+        self._clock = clock
+        # Whether the shown session end notice is the final one, once a notice was shown.
+        self._session_end_final: bool | None = None
         for theme in (HEARTWOOD_DARK_THEME, HEARTWOOD_LIGHT_THEME):
             self.register_theme(theme)
         self.theme = HEARTWOOD_DARK_THEME.name
@@ -471,7 +477,7 @@ class HeartwoodTerminalApp(App[None]):
 
     def _sync_projection_details(self, projection: SessionProjection) -> None:
         details = self.query_one("#projection-details", RichLog)
-        lines = format_runtime_lines(self.session.shown(projection))
+        lines = format_runtime_lines(self.session.shown(projection), now=self._clock())
         details.clear()
         details.display = bool(lines)
         for line in lines:
@@ -524,6 +530,16 @@ class HeartwoodTerminalApp(App[None]):
         ):
             return
         approval = projection.pending_approval
+        # The session end notice changes with time alone, so it renders the details again.
+        end = session_end_notice(projection.session_end, self._clock())
+        if end is not None and end.final is not self._session_end_final:
+            self._session_end_final = end.final
+            self.notify(
+                end.detail,
+                title=end.label,
+                severity="error" if end.final else "warning",
+                timeout=30,
+            )
         signature = (
             projection.revision,
             projection.stream_revision,
@@ -532,6 +548,7 @@ class HeartwoodTerminalApp(App[None]):
             projection.lifecycle.status,
             None if approval is None else approval.group_id,
             0 if approval is None else len(approval.actions),
+            end,
         )
         if force or signature != self._projection_signature:
             was_running = (

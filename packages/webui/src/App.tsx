@@ -49,6 +49,7 @@ import { useColorTheme } from "./colorTheme";
 import { ConversationWorkspace } from "./components/ConversationWorkspace";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { ResearchWorkspace } from "./components/ResearchWorkspace";
+import { SessionEndNotice } from "./components/SessionEndNotice";
 import {
   SessionRail,
   SessionRailContent,
@@ -1012,6 +1013,10 @@ export const App = ({ client, initialSessionId, onSignedOut }: AppProps) => {
                 setConnectionRetry((current) => current + 1);
               }}
             />
+          : null}
+
+          {projection?.sessionEnd ?
+            <SessionEndNotice end={projection.sessionEnd} />
           : null}
 
           <Tabs
