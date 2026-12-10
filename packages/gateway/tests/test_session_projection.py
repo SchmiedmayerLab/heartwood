@@ -2354,3 +2354,12 @@ def test_the_session_end_notice_shows_from_its_notice_time_and_turns_final_near_
     early = session_end_notice(short, short.notice_at)
     assert early is not None
     assert early.final
+
+
+def test_the_session_end_notice_names_the_day_of_an_end_more_than_12_hours_ahead() -> None:
+    long = projection_session_end(datetime(2026, 11, 20, tzinfo=UTC), 20 * 3600)
+    near = session_end_notice(long, long.ends_at - timedelta(minutes=10))
+    far = session_end_notice(long, long.notice_at)
+    assert near is not None
+    assert far is not None
+    assert near.label == far.label == "Session Ends at 20 Nov 00:00 UTC"

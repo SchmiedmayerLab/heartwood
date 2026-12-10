@@ -48,12 +48,14 @@ describe("session end notice", () => {
     vi.useFakeTimers();
     vi.setSystemTime(minutesBefore(15.1));
     const { container } = render(<SessionEndNotice end={end} />);
-    expect(screen.queryByRole("status")).toBeNull();
+    // The live region exists before its notice time, so its first content is announced.
+    const status = screen.getByRole("status");
+    expect(status).toBeEmptyDOMElement();
 
     act(() => {
       vi.advanceTimersByTime(15_000);
     });
-    const status = screen.getByRole("status");
+    expect(screen.getByRole("status")).toBe(status);
     expect(status).toHaveTextContent(/^Session Ends at /u);
     expect(status).not.toHaveTextContent("left");
     expect(container).toHaveTextContent("15 minutes left");
@@ -69,8 +71,23 @@ describe("session end notice", () => {
     act(() => {
       vi.advanceTimersByTime(9 * 60_000);
     });
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(status).toBeEmptyDOMElement();
     expect(screen.getByRole("alert")).toHaveTextContent(/^Session Ends at /u);
     expect(container).toHaveTextContent("5 minutes left");
+  });
+
+  it("names the day of an end whose notice can start more than 12 hours ahead", () => {
+    const long: ProjectionSessionEnd = {
+      ...end,
+      noticeAt: "2026-11-19T04:00:00Z",
+    };
+    const short = sessionEndPresentation(end, minutesBefore(10));
+    const named = sessionEndPresentation(long, minutesBefore(10));
+    expect(short?.label).not.toMatch(/Nov/u);
+    expect(named?.label).toMatch(/Nov/u);
+    // The label does not change as the end comes closer.
+    expect(sessionEndPresentation(long, minutesBefore(19 * 60))?.label).toBe(
+      named?.label,
+    );
   });
 });

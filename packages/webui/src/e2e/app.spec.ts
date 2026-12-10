@@ -774,6 +774,13 @@ test.describe("with a session end set by the platform", () => {
       expect(await background(notice.locator(".."))).toBe(
         await token("--color-warning-surface"),
       );
+      // The notice stays above every workspace tab.
+      await page.getByRole("tab", { name: "Files" }).click();
+      await expect(page.getByRole("tab", { name: "Files" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      await expect(notice).toBeVisible();
 
       await page.clock.fastForward("08:00");
       const final = page

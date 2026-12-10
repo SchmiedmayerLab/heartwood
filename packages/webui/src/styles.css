@@ -772,6 +772,11 @@ summary:focus-visible {
   gap: 8px;
 }
 
+/* The status region stays mounted; it is empty and hidden while the final alert shows. */
+.connection-notice > .session-end-status:empty {
+  display: none;
+}
+
 .session-end-remaining {
   flex: 0 0 auto;
   font-weight: 600;

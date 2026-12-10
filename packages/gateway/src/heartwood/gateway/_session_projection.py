@@ -388,6 +388,7 @@ class ProjectionResearcherNotice(_ProjectionRecord):
 
 # The notice of the session end turns urgent this long before the end.
 _FINAL_SESSION_END_NOTICE = timedelta(minutes=5)
+_LONG_NOTICE = timedelta(hours=12)
 
 
 class ProjectionSessionEnd(_ProjectionRecord):
@@ -441,8 +442,10 @@ def session_end_notice(end: ProjectionSessionEnd | None, now: datetime) -> Sessi
             final=True,
         )
     minutes = math.ceil((end.ends_at - now).total_seconds() / 60)
+    # A notice that can start more than 12 hours ahead names the day too.
+    time_format = "%d %b %H:%M UTC" if end.ends_at - end.notice_at > _LONG_NOTICE else "%H:%M UTC"
     return SessionEndNotice(
-        f"Session Ends at {end.ends_at.astimezone(UTC).strftime('%H:%M UTC')}",
+        f"Session Ends at {end.ends_at.astimezone(UTC).strftime(time_format)}",
         "The platform stops this session at its maximum duration, also while the agent "
         "works. Files and the session history stay for the next launch.",
         remaining=f"{minutes} minute{'' if minutes == 1 else 's'} left",

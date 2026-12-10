@@ -11,6 +11,7 @@ import type { ProjectionSessionEnd } from "../types";
 
 // How often the notice checks the time.
 const TICK_MILLISECONDS = 15_000;
+const LONG_NOTICE_MILLISECONDS = 12 * 60 * 60_000;
 
 interface SessionEndPresentation {
   label: string;
@@ -37,7 +38,11 @@ export const sessionEndPresentation = (
     };
   }
   const minutes = Math.ceil((endsAt - now) / 60_000);
-  const at = new Date(endsAt).toLocaleTimeString([], {
+  // A notice that can start more than 12 hours ahead names the day too.
+  const at = new Date(endsAt).toLocaleString([], {
+    ...(endsAt - Date.parse(end.noticeAt) > LONG_NOTICE_MILLISECONDS ?
+      { month: "short", day: "numeric" }
+    : {}),
     hour: "2-digit",
     minute: "2-digit",
   });
@@ -68,26 +73,34 @@ const useNow = (): number => {
 export const SessionEndNotice = ({ end }: { end: ProjectionSessionEnd }) => {
   const now = useNow();
   const notice = sessionEndPresentation(end, now);
-  if (notice === null) return null;
-  // The live region holds only what changes with the stage: the final notice replaces
-  // the first one as an alert, so it is announced again, and the minutes left are outside.
+  const copy =
+    notice === null ? null : (
+      <>
+        <strong>{notice.label}</strong>
+        <span>{notice.detail}</span>
+      </>
+    );
+  // The status region exists from the start and is filled at the notice time, so screen
+  // readers announce it. The final notice is an alert of its own, announced once more.
+  // Only the stage changes these regions; the minutes left are outside them.
   return (
     <div
       className={
-        notice.final ?
+        notice === null ? undefined
+        : notice.final ?
           "connection-notice session-end final"
         : "connection-notice session-end"
       }
     >
-      <div
-        className="connection-notice-copy"
-        key={notice.final ? "final" : "notice"}
-        role={notice.final ? "alert" : "status"}
-      >
-        <strong>{notice.label}</strong>
-        <span>{notice.detail}</span>
+      <div className="connection-notice-copy session-end-status" role="status">
+        {notice?.final === false ? copy : null}
       </div>
-      {notice.remaining === null ? null : (
+      {notice?.final ?
+        <div className="connection-notice-copy" role="alert">
+          {copy}
+        </div>
+      : null}
+      {notice?.remaining == null ? null : (
         <span className="session-end-remaining">{notice.remaining}</span>
       )}
     </div>
