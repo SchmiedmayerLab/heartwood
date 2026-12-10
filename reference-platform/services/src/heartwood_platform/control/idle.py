@@ -60,6 +60,8 @@ class SessionLimits:
     maximum_seconds: int
     # After the maximum duration, how long a busy gateway has before it stops anyway.
     drain_grace_seconds: int
+    # How long before the maximum duration the researcher sees a notice of the end.
+    notice_seconds: int
 
 
 class ActivityUnavailableError(Exception):

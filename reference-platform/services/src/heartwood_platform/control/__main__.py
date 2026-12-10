@@ -97,6 +97,8 @@ class SessionLimitSettings(_Settings):
     maximum_seconds: int = Field(default=43_200, ge=1, le=_LONGEST_SESSION_SECONDS)
     # After the maximum duration, how long a busy gateway has before it stops anyway.
     drain_grace_seconds: int = Field(default=300, ge=0, le=86_400)
+    # How long before the maximum duration the researcher sees a notice of the end.
+    notice_seconds: int = Field(default=900, ge=1, le=86_400)
 
     @model_validator(mode="after")
     def _within_certificate(self) -> Self:
@@ -109,7 +111,11 @@ class SessionLimitSettings(_Settings):
     def limits(self) -> SessionLimits:
         """Return the limits for the culler."""
         return SessionLimits(
-            self.idle_seconds, self.review_seconds, self.maximum_seconds, self.drain_grace_seconds
+            self.idle_seconds,
+            self.review_seconds,
+            self.maximum_seconds,
+            self.drain_grace_seconds,
+            self.notice_seconds,
         )
 
 
@@ -123,6 +129,7 @@ class ProjectSessionLimitSettings(_Settings):
     review_seconds: int | None = Field(default=None, ge=0, le=2_592_000)
     maximum_seconds: int | None = Field(default=None, ge=1, le=_LONGEST_SESSION_SECONDS)
     drain_grace_seconds: int | None = Field(default=None, ge=0, le=86_400)
+    notice_seconds: int | None = Field(default=None, ge=1, le=86_400)
 
 
 class ProjectSettings(_Settings):
@@ -575,6 +582,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             namespaces.gateway_namespace,
         ),
         gateways=gateways,
+        limits=None if configured is None else project_limits(configured, settings.projects),
     )
     launches.reconcile_grants()
     # Running gateways keep their pods across a restart of the control service.

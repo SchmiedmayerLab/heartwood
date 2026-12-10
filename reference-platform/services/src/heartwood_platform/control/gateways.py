@@ -395,6 +395,17 @@ class GatewayPods:
             return None
         return str(pod["metadata"]["uid"])
 
+    def started_at(self, session: str) -> datetime | None:
+        """Return when the cluster created a session's pod, if a launch would keep it."""
+        pod = self._kubernetes.get("Pod", gateway_account(session), self._settings.namespace)
+        if (
+            pod is None
+            or pod["metadata"].get("deletionTimestamp") is not None
+            or pod.get("status", {}).get("phase") in _FINISHED
+        ):
+            return None
+        return datetime.fromisoformat(pod["metadata"]["creationTimestamp"])
+
     def stop(self, session: str) -> None:
         """Delete the route, backend TLS, Service and pod of a session; the claim stays."""
         namespace = self._settings.namespace

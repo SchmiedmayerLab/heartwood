@@ -70,7 +70,7 @@ def test_the_overlay_configures_the_control_service_to_run_the_gateways(
         "https",
     )
     assert gateways.trusted_proxy_sources == ("10.244.0.0/16",)
-    assert gateways.limits.idle_seconds == 300
+    assert (gateways.limits.idle_seconds, gateways.limits.notice_seconds) == (300, 300)
     assert str(gateways.activity.certificate_file).startswith("/etc/heartwood-control/activity/")
     spec = _named(objects, "StatefulSet", "heartwood-control")["spec"]["template"]["spec"]
     mounts = {mount["name"]: mount for mount in spec["containers"][0]["volumeMounts"]}

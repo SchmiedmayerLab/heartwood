@@ -143,12 +143,14 @@ control:
     storage:
       capacity: 1Gi
       storageClassName: ""
-    # Idle shutdown: the default limits of every project, in seconds.
+    # Idle shutdown and the maximum duration: the default limits of every project, in seconds.
     limits:
       idleSeconds: 3600
       reviewSeconds: 21600
       maximumSeconds: 43200
       drainGraceSeconds: 300
+      # How long before the maximum duration the researcher sees a notice of the end.
+      noticeSeconds: 900
     sweepSeconds: 60
 
 # Synthetic prices of the control service's estimates, for development and tests.

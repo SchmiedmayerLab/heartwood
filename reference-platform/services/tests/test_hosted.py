@@ -20,6 +20,7 @@ from heartwood_platform.control.hosted import (
     ActivityListener,
     HostedGateway,
     HostedGatewaySettings,
+    SessionEnd,
     _table,
     sandbox_digests,
 )
@@ -71,26 +72,32 @@ _LAUNCH = PlatformLaunchContext(
 )
 
 
-def _files(
-    session: str = "abc123",
-    subject: str = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001",
-    project_data: ProjectDataVolume | None = None,
-) -> dict[str, str]:
+def hosted_gateway() -> HostedGateway:
+    """Return the renderer of the files of a hosted gateway with synthetic settings."""
     supervisor, sandbox = sandbox_digests(_OBJECTS.read_text(encoding="utf-8"))
-    gateway = HostedGateway(
+    return HostedGateway(
         HostedGatewaySettings.model_validate(HOSTED),
         issuer="https://keycloak.example.test/realms/heartwood",
         supervisor=supervisor,
         sandbox=sandbox,
         models=MODELS,
     )
-    return gateway.files(
+
+
+def _files(
+    session: str = "abc123",
+    subject: str = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001",
+    project_data: ProjectDataVolume | None = None,
+    session_end: SessionEnd | None = None,
+) -> dict[str, str]:
+    return hosted_gateway().files(
         session=session,
         subject=subject,
         client_id="hw-proj-demo",
         namespace=f"hw-s-{session}",
         launch_context=_LAUNCH,
         project_data=project_data,
+        session_end=session_end,
     )
 
 
@@ -354,3 +361,10 @@ def test_a_gateway_of_the_control_service_serves_the_activity_listener() -> None
     assert files["activity-ca.crt"] == "activity CA"
     assert "activity_listener" not in tomllib.loads(_files()["deployment.toml"])
     assert "activity-ca.crt" not in _files()
+
+
+def test_the_manifest_names_the_session_end_that_the_control_service_set() -> None:
+    end = SessionEnd(datetime(2026, 11, 19, 23, 30, tzinfo=UTC), 900)
+    manifest = tomllib.loads(_files(session_end=end)["deployment.toml"])
+    assert manifest["session_end"] == {"ends_at": "2026-11-19T23:30:00Z", "notice_seconds": 900}
+    assert "session_end" not in tomllib.loads(_files()["deployment.toml"])

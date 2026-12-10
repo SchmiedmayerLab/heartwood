@@ -14,7 +14,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Protocol
 
@@ -25,7 +25,8 @@ from heartwood.schemas import PlatformLaunchContext
 from heartwood_platform.control.budgets import InsufficientBudgetError, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
 from heartwood_platform.control.gateways import GatewayPods
-from heartwood_platform.control.hosted import HostedGateway
+from heartwood_platform.control.hosted import HostedGateway, SessionEnd
+from heartwood_platform.control.idle import SessionLimits
 from heartwood_platform.control.inference import SessionRoute
 from heartwood_platform.control.keycloak import project_client
 from heartwood_platform.control.litellm import InferenceGatewayError, Spend
@@ -175,6 +176,7 @@ class LaunchService:
         project_data: ProjectData | None = None,
         certificates: GatewayCertificates | None = None,
         gateways: GatewayPods | None = None,
+        limits: Callable[[str], SessionLimits] | None = None,
     ) -> None:
         """Launch sessions of one platform; ``hosted`` renders their gateways' files.
 
@@ -189,8 +191,12 @@ class LaunchService:
         ``project_data`` fills their project data volumes, and ``certificates`` signs a new
         serving certificate of the gateway at each launch. With ``gateways``, a launch
         also runs the session's gateway pod, Service and route, and a stop deletes them;
-        without it, a spawner prepares each session and runs its gateway.
+        without it, a spawner prepares each session and runs its gateway. ``limits``
+        returns each project's session limits, from which a gateway's manifest names
+        when the platform stops it; the service needs them to run gateways.
         """
+        if gateways is not None and limits is None:
+            raise ValueError("running the gateways needs the session limits")
         self._registry = registry
         self._clients = clients
         self._sessions = sessions
@@ -205,6 +211,7 @@ class LaunchService:
         self._project_data = project_data
         self._certificates = certificates
         self._gateways = gateways
+        self._limits = limits
         # When each session was last launched, which the culler counts as activity.
         self._launched: dict[str, datetime] = {}
         # A launch waits for the session's namespace. A deletion that ran meanwhile
@@ -412,6 +419,7 @@ class LaunchService:
                 namespace=launch.namespace,
                 launch_context=launch.launch_context,
                 project_data=volume,
+                session_end=self._session_end(session.id, project),
             )
         )
         tls = {} if self._certificates is None else self._certificates.issue(session.id)
@@ -432,6 +440,21 @@ class LaunchService:
             },
         )
         return launch
+
+    def _session_end(self, session: str, project: str) -> SessionEnd | None:
+        """Return when the platform stops a session's gateway at the maximum duration.
+
+        The duration counts from the pod's creation, as the culler counts it: a running
+        pod keeps its start, and a new pod starts with this launch, a moment before the
+        cluster records its creation.
+        """
+        if self._gateways is None or self._limits is None:
+            return None
+        limits = self._limits(project)
+        started = self._gateways.started_at(session) or self._clock()
+        return SessionEnd(
+            started + timedelta(seconds=limits.maximum_seconds), limits.notice_seconds
+        )
 
     def stop(self, subject: str, project: str, *, pod: str | None = None) -> None:
         """Stop a session until its next launch, keeping its namespace, keys and reservation.

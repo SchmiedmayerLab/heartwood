@@ -194,6 +194,7 @@ The local cluster runs Envoy Gateway; a managed Gateway that supports `BackendTL
 
 The control service checks each running gateway's [activity report](../operate/platform-contract.md#activity-and-drain) over mutual TLS and stops gateways that stayed idle beyond the project's idle limit, whose only activity is reviews older than the project's review limit, or that reached the project's maximum session duration, and gateways whose pod failed.
 Before a stop it asks the gateway to drain, and a `busy` answer defers an idle stop; at the maximum duration the gateway stops after a bounded drain grace whatever it answers.
+The gateway's manifest names the end of the maximum duration, so the researcher's interfaces show a notice before it.
 Each stop is a `session.stop` journal entry with the platform as actor.
 After a restart the control service applies the Services and routes of running gateways again and leaves their pods running.
 

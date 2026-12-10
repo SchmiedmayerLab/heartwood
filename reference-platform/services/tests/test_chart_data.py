@@ -439,7 +439,7 @@ def test_project_session_limits_follow_the_deployment_limits_field_by_field(
     configuration = json.loads(
         _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
     )
-    configuration["projects"][0]["session_limits"] = {"idle_seconds": 120}
+    configuration["projects"][0]["session_limits"] = {"idle_seconds": 120, "notice_seconds": 600}
     with pytest.raises(ValueError, match="session_limits need the gateways setting"):
         ControlSettings.model_validate_json(json.dumps(configuration))
 
@@ -463,10 +463,18 @@ def test_project_session_limits_follow_the_deployment_limits_field_by_field(
     limits = project_limits(settings.gateways, settings.projects)
     project = settings.projects[0].id
     assert limits(project) == SessionLimits(
-        idle_seconds=120, review_seconds=None, maximum_seconds=7200, drain_grace_seconds=300
+        idle_seconds=120,
+        review_seconds=None,
+        maximum_seconds=7200,
+        drain_grace_seconds=300,
+        notice_seconds=600,
     )
     assert limits("created-at-runtime") == SessionLimits(
-        idle_seconds=3600, review_seconds=None, maximum_seconds=7200, drain_grace_seconds=300
+        idle_seconds=3600,
+        review_seconds=None,
+        maximum_seconds=7200,
+        drain_grace_seconds=300,
+        notice_seconds=900,
     )
     # A project's fields are checked only together with the deployment's.
     configuration["gateways"]["limits"] = {"drain_grace_seconds": 0}

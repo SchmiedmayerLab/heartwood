@@ -89,7 +89,7 @@ SPDX-License-Identifier: MIT
 {{- /* Session limits in the form of the control service's configuration. */ -}}
 {{- define "heartwood.sessionLimits" -}}
 {{- $limits := dict -}}
-{{- range $name, $key := dict "idleSeconds" "idle_seconds" "reviewSeconds" "review_seconds" "maximumSeconds" "maximum_seconds" "drainGraceSeconds" "drain_grace_seconds" -}}
+{{- range $name, $key := dict "idleSeconds" "idle_seconds" "reviewSeconds" "review_seconds" "maximumSeconds" "maximum_seconds" "drainGraceSeconds" "drain_grace_seconds" "noticeSeconds" "notice_seconds" -}}
 {{- if hasKey $ $name -}}
 {{- $_ := set $limits $key (index $ $name) -}}
 {{- end -}}
