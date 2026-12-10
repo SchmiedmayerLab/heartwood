@@ -751,7 +751,9 @@ test.describe("with a session end set by the platform", () => {
       const notice = page
         .getByRole("status")
         .filter({ hasText: /Session Ends at 12:00\sAM/u });
-      await expect(notice).toContainText("In 13 minutes");
+      // The minutes left change outside the live region, so it is not read again each minute.
+      await expect(notice).not.toContainText("minutes left");
+      await expect(notice.locator("..")).toContainText("13 minutes left");
       await expect(page.getByText("Live Updates Unavailable")).toHaveCount(0);
       await expect(page.locator("body")).toHaveJSProperty("scrollWidth", width);
       await expectNoAccessibilityViolations(page);
@@ -769,17 +771,18 @@ test.describe("with a session end set by the platform", () => {
           probe.remove();
           return color;
         }, name);
-      expect(await background(notice)).toBe(
+      expect(await background(notice.locator(".."))).toBe(
         await token("--color-warning-surface"),
       );
 
       await page.clock.fastForward("08:00");
       const final = page
         .getByRole("alert")
-        .filter({ hasText: "Session Ends in 5 Minutes" });
+        .filter({ hasText: /Session Ends at 12:00\sAM/u });
       await expect(final).toBeVisible();
       await expect(notice).toHaveCount(0);
-      expect(await background(final)).toBe(
+      await expect(final.locator("..")).toContainText("5 minutes left");
+      expect(await background(final.locator(".."))).toBe(
         await token("--color-destructive-surface"),
       );
       await expectNoAccessibilityViolations(page);

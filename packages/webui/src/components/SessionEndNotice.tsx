@@ -15,44 +15,39 @@ const TICK_MILLISECONDS = 15_000;
 interface SessionEndPresentation {
   label: string;
   detail: string;
+  // The time left, which changes every minute and stays outside the live region.
+  remaining: string | null;
   final: boolean;
 }
 
 /** Present the platform's session end at `now`, or nothing before its notice time. */
 export const sessionEndPresentation = (
-  end: ProjectionSessionEnd | null,
+  end: ProjectionSessionEnd,
   now: number,
 ): SessionEndPresentation | null => {
-  if (end === null || now < Date.parse(end.noticeAt)) return null;
+  if (now < Date.parse(end.noticeAt)) return null;
   const endsAt = Date.parse(end.endsAt);
   if (now >= endsAt) {
     return {
       label: "Session Ending",
       detail:
         "The maximum session duration was reached, and the platform stops this session.",
+      remaining: null,
       final: true,
     };
   }
   const minutes = Math.ceil((endsAt - now) / 60_000);
-  const remaining = `${minutes} minute${minutes === 1 ? "" : "s"}`;
   const at = new Date(endsAt).toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
   });
-  const final = now >= Date.parse(end.finalNoticeAt);
-  const kept =
-    "the platform stops this session, also while the agent works. Files and the session history stay for the next launch.";
-  return final ?
-      {
-        label: `Session Ends in ${minutes} Minute${minutes === 1 ? "" : "s"}`,
-        detail: `At ${at} ${kept}`,
-        final,
-      }
-    : {
-        label: `Session Ends at ${at}`,
-        detail: `In ${remaining} ${kept}`,
-        final,
-      };
+  return {
+    label: `Session Ends at ${at}`,
+    detail:
+      "The platform stops this session at its maximum duration, also while the agent works. Files and the session history stay for the next launch.",
+    remaining: `${minutes} minute${minutes === 1 ? "" : "s"} left`,
+    final: now >= Date.parse(end.finalNoticeAt),
+  };
 };
 
 /** The current time, renewed while the component is mounted. */
@@ -74,7 +69,8 @@ export const SessionEndNotice = ({ end }: { end: ProjectionSessionEnd }) => {
   const now = useNow();
   const notice = sessionEndPresentation(end, now);
   if (notice === null) return null;
-  // The final notice replaces the first one as an alert, so it is announced again.
+  // The live region holds only what changes with the stage: the final notice replaces
+  // the first one as an alert, so it is announced again, and the minutes left are outside.
   return (
     <div
       className={
@@ -82,13 +78,18 @@ export const SessionEndNotice = ({ end }: { end: ProjectionSessionEnd }) => {
           "connection-notice session-end final"
         : "connection-notice session-end"
       }
-      key={notice.final ? "final" : "notice"}
-      role={notice.final ? "alert" : "status"}
     >
-      <div className="connection-notice-copy">
+      <div
+        className="connection-notice-copy"
+        key={notice.final ? "final" : "notice"}
+        role={notice.final ? "alert" : "status"}
+      >
         <strong>{notice.label}</strong>
         <span>{notice.detail}</span>
       </div>
+      {notice.remaining === null ? null : (
+        <span className="session-end-remaining">{notice.remaining}</span>
+      )}
     </div>
   );
 };

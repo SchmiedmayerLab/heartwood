@@ -29,37 +29,48 @@ describe("session end notice", () => {
     const first = sessionEndPresentation(end, minutesBefore(12));
     expect(first?.final).toBe(false);
     expect(first?.label).toMatch(/^Session Ends at /u);
-    expect(first?.detail).toContain("In 12 minutes");
+    expect(first?.remaining).toBe("12 minutes left");
     expect(sessionEndPresentation(end, minutesBefore(4))).toMatchObject({
       final: true,
-      label: "Session Ends in 4 Minutes",
+      label: first?.label,
+      remaining: "4 minutes left",
     });
-    expect(sessionEndPresentation(end, minutesBefore(0.5))?.label).toBe(
-      "Session Ends in 1 Minute",
+    expect(sessionEndPresentation(end, minutesBefore(0.5))?.remaining).toBe(
+      "1 minute left",
     );
-    expect(sessionEndPresentation(end, minutesBefore(0))?.label).toBe(
-      "Session Ending",
-    );
+    expect(sessionEndPresentation(end, minutesBefore(0))).toMatchObject({
+      label: "Session Ending",
+      remaining: null,
+    });
   });
 
-  it("appears as status at its notice time and again as an alert near the end", () => {
+  it("announces the notice at its notice time and again near the end, not each minute", () => {
     vi.useFakeTimers();
     vi.setSystemTime(minutesBefore(15.1));
-    render(<SessionEndNotice end={end} />);
+    const { container } = render(<SessionEndNotice end={end} />);
     expect(screen.queryByRole("status")).toBeNull();
 
     act(() => {
       vi.advanceTimersByTime(15_000);
     });
-    expect(screen.getByRole("status")).toHaveTextContent("In 15 minutes");
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent(/^Session Ends at /u);
+    expect(status).not.toHaveTextContent("left");
+    expect(container).toHaveTextContent("15 minutes left");
+
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    // The countdown changes, and the live region keeps its element and its text.
+    expect(container).toHaveTextContent("14 minutes left");
+    expect(screen.getByRole("status")).toBe(status);
     expect(screen.queryByRole("alert")).toBeNull();
 
     act(() => {
-      vi.advanceTimersByTime(10 * 60_000);
+      vi.advanceTimersByTime(9 * 60_000);
     });
     expect(screen.queryByRole("status")).toBeNull();
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Session Ends in 5 Minutes",
-    );
+    expect(screen.getByRole("alert")).toHaveTextContent(/^Session Ends at /u);
+    expect(container).toHaveTextContent("5 minutes left");
   });
 });

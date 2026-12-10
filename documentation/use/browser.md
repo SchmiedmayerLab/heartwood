@@ -74,7 +74,7 @@ A view that the browser cannot show displays its digest instead.
 
 Status labels are the same as in the other interfaces: ready, working, waiting for review, paused, complete, rejected, and recovery required.
 When a request cannot be applied, the browser shows a separate notice without changing the session state.
-When the platform ends sessions at a set time, a notice below the session header shows that time from the platform's notice period on, and again more prominently in the last five minutes; the terminal shows the same notice, and the notebook shows it in its status.
+When the platform ends sessions at a maximum duration, a notice below the session header shows the end in your local time and the minutes left from the platform's notice period on, and again more prominently in the last five minutes; the terminal shows the same notice with the end in UTC, and the notebook shows it in its status.
 OpenHands identifiers stay under **Technical details**.
 
 Responses support headings, lists, tables, quotations, links, and code.

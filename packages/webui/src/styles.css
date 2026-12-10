@@ -772,6 +772,11 @@ summary:focus-visible {
   gap: 8px;
 }
 
+.session-end-remaining {
+  flex: 0 0 auto;
+  font-weight: 600;
+}
+
 .connection-notice-copy strong {
   flex: 0 0 auto;
 }
@@ -3036,6 +3041,12 @@ summary:focus-visible {
 }
 
 @media (max-width: 600px) {
+  .connection-notice.session-end {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+
   .connection-notice.session-end .connection-notice-copy {
     flex-direction: column;
     gap: 2px;
