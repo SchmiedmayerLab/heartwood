@@ -101,6 +101,7 @@ Nothing is sent to the platform before you approve the review, and the agent rec
 | `view.subagents` | Specialist work and its parent lineage |
 | `view.suggestions` | Up to two editable next-step requests, the same as in the terminal and browser |
 | `view.experiments` | Experiment records of the active session's workflow |
+| `view.session_end_notice` | The notice of the platform's session end from its notice time, with its label, detail and the minutes left, or `None` |
 
 `session.specialist_settings()` returns the same [specialist](specialists.md) catalog as the other interfaces.
 

@@ -221,7 +221,8 @@ Each field of a project's `projects[].sessionLimits` replaces the same field of 
 
 The maximum duration and the drain grace together are at most 27 days, so a gateway stops while its 30-day serving certificate is valid.
 At each launch the service writes the end of the maximum duration into the gateway's manifest as its [`[session_end]`](../documentation/reference/configuration.md#session-end), counted from the creation of a running pod that the launch keeps, or from the launch for a new pod, a moment before the cluster records the pod's creation.
-A running gateway keeps the end from its start, so changed limits reach its notice at its next stop and launch.
+A running gateway keeps the end from its start, while the culler applies changed limits at once.
+A lowered maximum duration can therefore stop a running gateway before its notice shows, and a raised one leaves its notice, which then reads that the session is ending, until its next stop and launch.
 A stop by the platform stops only the pod it judged, and sends no drain to another; when the researcher stopped and launched the session meanwhile, the stop is journaled as `refused`.
 
 A `busy` answer keeps the gateway running until a later check.
