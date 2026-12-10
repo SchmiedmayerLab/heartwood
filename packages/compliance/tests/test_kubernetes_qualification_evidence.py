@@ -251,10 +251,12 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
     platform = stages["platform"]
     ignored = {item.removeprefix("--ignore=" + prefix) for item in platform[1:]}
     named = [
-        item.removeprefix(prefix) for stage in ("hosted", "end-to-end") for item in stages[stage]
+        item.removeprefix(prefix)
+        for stage in ("hosted", "end-to-end", "gateways")
+        for item in stages[stage]
     ]
 
-    assert set(stages) == {"platform", "hosted", "end-to-end", "worker"}
+    assert set(stages) == {"platform", "hosted", "end-to-end", "gateways", "worker"}
     # The platform stage runs every module that another stage does not.
     assert platform[0] == "../tests/cluster"
     assert all(item.startswith("--ignore=" + prefix) for item in platform[1:])
