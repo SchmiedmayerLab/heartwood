@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Callable, Iterator
@@ -30,7 +31,13 @@ from heartwood.core_adapter.external_actions import (
     ExternalActionObservation,
     ExternalActionProposal,
 )
-from heartwood.gateway import ProjectContext, RestGateway, RestRequest, SessionGateway
+from heartwood.gateway import (
+    ModelArtifact,
+    ProjectContext,
+    RestGateway,
+    RestRequest,
+    SessionGateway,
+)
 from heartwood.gateway._gateway_activity import ActivityState
 from heartwood.gateway._lifecycle import (
     GatewayClosedError,
@@ -352,6 +359,57 @@ def test_a_live_client_connection_keeps_the_gateway_busy(gateway: SessionGateway
     clock.advance(30)
 
     assert gateway.activity().idle_seconds == 30
+    assert gateway.drain(_drain(idle=60), reopen_after=60).reasons == ("recent-activity",)
+
+
+def test_a_model_download_keeps_the_gateway_busy_until_it_ends(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _with_clock(gateway)
+    entered, release = Event(), Event()
+
+    def download(_artifact: ModelArtifact, *, cache_dir: Path, **_: object) -> Path:
+        del cache_dir
+        entered.set()
+        assert release.wait(timeout=5)
+        raise ConnectionError("synthetic interrupted download")
+
+    monkeypatch.setattr("heartwood.gateway._model_artifacts.download_model_artifact", download)
+    content = b"synthetic weights"
+    manager = gateway.local_model_manager
+    manager.start_model(
+        ModelArtifact(
+            artifact_id="synthetic-model",
+            runtime_profile="llama-cpp-cpu",
+            purpose="Synthetic download.",
+            source_repository="example/synthetic-model",
+            source_path="model.gguf",
+            source_revision="0123456789abcdef",
+            artifact_format="GGUF",
+            artifact_size_bytes=len(content),
+            minimum_free_bytes=2 * len(content),
+            artifact_sha256=hashlib.sha256(content).hexdigest(),
+            license_posture="Synthetic test fixture.",
+            model_alias="synthetic-model",
+        )
+    )
+    try:
+        assert entered.wait(timeout=5)
+        clock.advance(_HOUR)
+        downloading = gateway.activity()
+        drain = gateway.drain(_drain(), reopen_after=60)
+    finally:
+        release.set()
+        manager.close(timeout=5)
+    assert downloading.model_downloads == 1
+    assert downloading.idle_seconds == 0
+    assert drain.reasons == ("model-download",)
+
+    clock.advance(30)
+    finished = gateway.activity()
+
+    assert finished.model_downloads == 0
+    assert finished.idle_seconds == 30
     assert gateway.drain(_drain(idle=60), reopen_after=60).reasons == ("recent-activity",)
 
 

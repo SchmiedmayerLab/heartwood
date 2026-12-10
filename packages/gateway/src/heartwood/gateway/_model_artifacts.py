@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from importlib import import_module
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from types import TracebackType
 from typing import Any, Literal, Protocol, cast
 
@@ -240,6 +240,7 @@ class LocalModelDownloadManager:
         snapshot_catalog: ModelSnapshotCatalog,
         cache_dir: Path,
         on_ready: DownloadReadyCallback,
+        clock: Callable[[], float] = time,
     ) -> None:
         self.artifact_catalog = artifact_catalog
         self.snapshot_catalog = snapshot_catalog
@@ -249,6 +250,9 @@ class LocalModelDownloadManager:
         self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
         self._closed = False
+        self._clock = clock
+        self.last_finished_at: float | None = None
+        """When a download last finished or failed, for the gateway's idle time."""
 
     def start(self, model_id: str) -> ModelDownload:
         """Start or return one recommended artifact or snapshot download."""
@@ -312,6 +316,11 @@ class LocalModelDownloadManager:
         with self._lock:
             return tuple(self._downloads.values())
 
+    def downloading(self) -> int:
+        """Return the number of downloads in progress, including selection of a ready one."""
+        with self._lock:
+            return sum(download.status == "downloading" for download in self._downloads.values())
+
     def _download(self, model: ModelArtifact | ModelSnapshot) -> None:
         model_id, total, runtime_profile = self._metadata(model)
         try:
@@ -352,9 +361,11 @@ class LocalModelDownloadManager:
                     bytes_total=total,
                     error=_safe_download_error(error),
                 )
+                self.last_finished_at = self._clock()
             return
         with self._lock:
             self._downloads[model_id] = result
+            self.last_finished_at = self._clock()
 
     def _record_progress(self, model_id: str, downloaded: int, total: int) -> None:
         with self._lock:

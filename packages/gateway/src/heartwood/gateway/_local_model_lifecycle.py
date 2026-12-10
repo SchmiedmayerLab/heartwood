@@ -95,6 +95,7 @@ class LocalModelLifecycle:
         state_lock: AbstractContextManager[object],
         authorize_selection: Callable[[ModelSettings], None],
         on_selection_changed: Callable[[], None],
+        clock: Callable[[], float],
     ) -> None:
         self.project = project
         self.env = env
@@ -147,6 +148,7 @@ class LocalModelLifecycle:
             snapshot_catalog=self.snapshot_catalog,
             cache_dir=self.model_cache_dir,
             on_ready=self.select_downloaded_local_model,
+            clock=clock,
         )
         self.model_transfer_manager = ModelTransferManager(
             models_dir=self.model_cache_dir,

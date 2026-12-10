@@ -735,6 +735,7 @@ class SessionGateway:
             state_lock=self._state_lock,
             authorize_selection=self._require_permitted_route,
             on_selection_changed=self._reset_services,
+            clock=lambda: self._operations.clock(),
         )
         self.local_model_manager = self.local_models.local_model_manager
         self.model_transfer_manager = self.local_models.model_transfer_manager
@@ -964,6 +965,7 @@ class SessionGateway:
             commands=operations.commands,
             last_command_at=operations.last_command_at,
             sessions=tuple(signals),
+            model_downloads=self.local_model_manager.downloading(),
             client_connections=self._streams.connection_count(),
             last_activity_at=max(
                 moment
@@ -971,6 +973,7 @@ class SessionGateway:
                     operations.started_at,
                     operations.last_command_end,
                     self._streams.last_closed_at,
+                    self.local_model_manager.last_finished_at,
                     *(session.last_event_at for session in signals),
                 )
                 if moment is not None
