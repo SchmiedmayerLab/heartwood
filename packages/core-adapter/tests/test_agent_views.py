@@ -35,14 +35,17 @@ from heartwood.core_adapter import (
 )
 from heartwood.core_adapter.agent_views import (
     MAX_CURRENT_VIEWS,
+    MAX_VIEW_REPAIRS,
     MAX_VIEWS_PER_TURN,
     PRESENT_VIEW_TOOL,
+    ViewRefusal,
     agent_view,
     current_views,
     presented_views,
     view_digest,
 )
 from heartwood.core_adapter.external_actions import ExternalActionAdapter
+from heartwood.core_adapter.session_activity import session_activity
 from heartwood.schemas import ActionReviewMode
 from heartwood.schemas.views import ViewOrigin, ViewRecord
 from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand, SessionEvent
@@ -95,6 +98,27 @@ class _ViewBackend(DeterministicAgentBackend):
         self.reasons: list[str | None] = []
         self.executed: list[str] = []
         self.exit_code = 0
+        self.resumed = 0
+        self.unconfigured_after_proposal = False
+        self.resume_failure: BackendEvent | Exception | None = None
+        self._configuration_error: str | None = None
+
+    @property
+    def configuration_error(self) -> str | None:
+        return self._configuration_error
+
+    @property
+    def continuation_requires_model_authorization(self) -> bool:
+        return True
+
+    def resume(self, *, session_id: str) -> tuple[BackendEvent, ...]:  # noqa: ARG002
+        """Continue the turn: the agent proposes its next scripted set."""
+        self.resumed += 1
+        if isinstance(self.resume_failure, Exception):
+            raise self.resume_failure
+        if self.resume_failure is not None:
+            return (self.resume_failure,)
+        return self._propose()
 
     def pending_action_group(self, *, session_id: str) -> PendingActionGroup | None:  # noqa: ARG002
         return pending_action_group(self._group)
@@ -108,6 +132,8 @@ class _ViewBackend(DeterministicAgentBackend):
         if not self._script:
             return ()
         self._group = self._script.pop(0)
+        if self.unconfigured_after_proposal:
+            self._configuration_error = "the model route is no longer configured"
         group = pending_action_group(self._group)
         assert group is not None
         return (
@@ -287,7 +313,12 @@ def test_a_refused_view_never_runs_and_returns_its_error_code(
     (reason,) = backend.reasons
     assert reason is not None
     assert reason.startswith(f"Heartwood refused the present_view call: {code}")
-    assert reason.endswith("No action in this set ran.")
+    # A malformed view is a format error, which the agent may correct in the same turn.
+    assert reason.endswith(
+        "No action in this set ran. Correct the view and call present_view again."
+    )
+    assert (refusal["format_error"], refusal["repair"]) == (True, 1)
+    assert backend.resumed == 1
     assert backend.executed == []
     assert presented_views(events) == ()
     # The audit keeps the code of the refusal; its message stays in the session journal.
@@ -299,8 +330,137 @@ def test_a_refused_view_never_runs_and_returns_its_error_code(
     audited = refused.payload["refusal"]
     assert isinstance(audited, dict)
     assert (audited["tool_call_id"], audited["code"]) == ("view-1", code)
+    assert (audited["format_error"], audited["repair"]) == (True, 1)
     assert "message" not in audited
     assert "path" not in audited
+
+
+def _repairs(events: tuple[SessionEvent, ...]) -> list[int | None]:
+    return [
+        refusal.repair
+        for decision in _decisions(events)
+        if (refusal := ViewRefusal.from_payload(decision.get("refusal"))) is not None
+    ]
+
+
+def _repair_routes(events: tuple[SessionEvent, ...]) -> list[JsonValue]:
+    return [
+        event.payload["decision"]
+        for event in events
+        if event.kind == EventKind.MODEL_CALL_DECISION_RECORDED
+        and str(cast(dict[str, JsonValue], event.payload["decision"])["decision_id"]).startswith(
+            "view-refusal-"
+        )
+    ]
+
+
+def test_a_malformed_view_is_repaired_in_the_same_turn(tmp_path: Path) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    service = _service(tmp_path, backend, "review-changes")
+    _chat(service)
+
+    events = service.replay_events()
+    refusal, approval = _decisions(events)
+    assert (refusal["decision"], approval["decision"]) == ("denied", "approved")
+    assert _repairs(events) == [1]
+    # The continuation is journaled as a model route decision of the refusal's command.
+    (route,) = _repair_routes(events)
+    assert cast(dict[str, JsonValue], route)["decision"] == "allow"
+    assert backend.resumed == 1
+    assert [view.tool_call_id for view in presented_views(events)] == ["view-2"]
+
+
+def test_view_repairs_stop_at_the_bound_and_restart_with_the_next_turn(tmp_path: Path) -> None:
+    attempts = MAX_VIEW_REPAIRS + 1
+    backend = _ViewBackend(
+        *((_view_call(f"view-{index}", "not a view"),) for index in range(attempts)),
+        (_view_call("view-next", "not a view"),),
+    )
+    service = _service(tmp_path, backend, "review-changes")
+    _chat(service)
+
+    events = service.replay_events()
+    assert _repairs(events) == [*range(1, attempts), None]
+    assert len(_repair_routes(events)) == MAX_VIEW_REPAIRS
+    assert backend.resumed == MAX_VIEW_REPAIRS
+    assert backend.reasons[-1] is not None
+    assert backend.reasons[-1].endswith("No action in this set ran.")
+
+    _chat(service, "chat-2")
+    assert _repairs(service.replay_events())[attempts:] == [1]
+
+
+def test_a_repair_that_the_model_route_refuses_does_not_continue(tmp_path: Path) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    backend.unconfigured_after_proposal = True
+    service = _service(tmp_path, backend, "review-changes")
+    _chat(service)
+
+    events = service.replay_events()
+    # The continuation is authorized before the refusal is sent, so the refusal asks for
+    # no repair.
+    assert _repairs(events) == [None]
+    assert backend.resumed == 0
+    assert backend.reasons[-1] is not None
+    assert backend.reasons[-1].endswith("No action in this set ran.")
+    assert any(
+        event.kind == EventKind.ERROR_RECORDED
+        and event.payload.get("reason") == "the model route is no longer configured"
+        for event in events
+    )
+    assert presented_views(events) == ()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("synthetic worker failure"),
+        BackendErrorEvent(error_code=BackendErrorCode.INVALID_STATE),
+    ],
+)
+def test_a_continuation_that_fails_keeps_the_delivered_refusal(
+    tmp_path: Path, failure: BackendEvent | Exception
+) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    backend.resume_failure = failure
+    service = _service(tmp_path, backend, "review-changes")
+    _chat(service)
+
+    events = service.replay_events()
+    (decision,) = _decisions(events)
+    assert (decision["decision"], _repairs(events)) == ("denied", [1])
+    assert backend.resumed == 1
+    assert backend.pending_action_group(session_id=_SESSION) is None
+    (error,) = [event.payload for event in events if event.kind == EventKind.ERROR_RECORDED]
+    assert error["command_id"] == decision["command_id"]
+    assert error["group_id"] == decision["group_id"]
+    assert error["affects_lifecycle"] is False
+    assert "automatic_review" not in error
+    assert not service.store.unresolved_command_ids()
+
+
+def test_a_fatal_continuation_error_keeps_its_meaning(tmp_path: Path) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    backend.resume_failure = BackendErrorEvent(
+        error_code=BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL
+    )
+    service = _service(tmp_path, backend, "review-changes")
+    _chat(service)
+
+    events = service.replay_events()
+    assert _repairs(events) == [1]
+    (error,) = [event.payload for event in events if event.kind == EventKind.ERROR_RECORDED]
+    assert error["code"] == BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL.value
+    assert "group_id" not in error
+    assert session_activity(events).fatal
 
 
 def test_a_researcher_approval_of_a_refused_view_rejects_it(
@@ -319,8 +479,12 @@ def test_a_researcher_approval_of_a_refused_view_rejects_it(
     (decision,) = _decisions(service.replay_events())
     assert (decision["actor_id"], decision["decision"]) == ("human", "denied")
     assert isinstance(decision["refusal"], dict)
+    # A refusal in a decision of the researcher ends the turn.
+    assert decision["refusal"]["repair"] is None
+    assert backend.resumed == 0
     assert backend.executed == []
     assert backend.reasons[0] is not None
+    assert backend.reasons[0].endswith("No action in this set ran.")
     assert presented_views(service.replay_events()) == ()
 
 
@@ -385,6 +549,9 @@ def test_views_beyond_the_turn_limit_are_refused(tmp_path: Path) -> None:
     assert isinstance(refusal, dict)
     assert refusal["tool_call_id"] == f"view-{MAX_VIEWS_PER_TURN}"
     assert str(refusal["message"]).startswith(f"The agent may present at most {MAX_VIEWS_PER_TURN}")
+    # A view limit is not a format error, so the turn ends.
+    assert (refusal["format_error"], refusal["repair"]) == (False, None)
+    assert backend.resumed == 0
 
     # A researcher message starts a new turn.
     backend._script.append((_view_call("view-next", _message("surface-0")),))
@@ -415,6 +582,8 @@ def test_new_views_beyond_the_current_limit_are_refused_and_replacements_are_not
         if isinstance(refusal := decision.get("refusal"), dict)
     ]
     assert [refusal["tool_call_id"] for refusal in refusals] == [f"view-{MAX_CURRENT_VIEWS}"]
+    assert (refusals[0]["format_error"], refusals[0]["repair"]) == (False, None)
+    assert backend.resumed == 0
 
 
 def test_the_audit_export_keeps_the_digest_and_the_presenting_event_only(
@@ -490,6 +659,7 @@ def test_a_set_with_outside_work_and_a_refused_view_waits_and_is_refused(
     assert (decision["actor_id"], decision["decision"]) == ("human", "denied")
     assert backend.executed == []
     assert backend.reasons[0] is not None
+    assert backend.resumed == 0
 
 
 def test_an_interrupted_refusal_still_returns_the_refusal_after_restart(tmp_path: Path) -> None:
@@ -516,6 +686,8 @@ def test_an_interrupted_refusal_still_returns_the_refusal_after_restart(tmp_path
         (reason,) = backend.reasons
         assert reason is not None
         assert reason.startswith("Heartwood refused the present_view call: VALIDATION_FAILED")
+        # Recovery delivers the refusal without continuing the run.
+        assert backend.resumed == 0
         assert not restarted.store.unresolved_command_ids()
         assert presented_views(restarted.replay_events()) == ()
     finally:

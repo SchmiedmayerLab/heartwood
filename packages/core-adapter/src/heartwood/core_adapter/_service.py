@@ -15,7 +15,7 @@ import os
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -63,6 +63,7 @@ from heartwood.core_adapter.agent_views import (
     agent_view,
     presented_view_payload,
     view_refusal,
+    view_repair,
 )
 from heartwood.core_adapter.approval_evidence import approval_authorizes_action, refused_commands
 from heartwood.core_adapter.checkpoint_evidence import SessionCheckpointEvidence
@@ -1790,10 +1791,25 @@ class SessionService:
             if automatic
             else view_refusal(pending_group, self.replay_events())
         )
+        events: list[SessionEvent] = []
         if refusal is not None:
             # A set with a refused view never runs, whoever decides it; the agent receives
             # the refusal in place of a result.
             approved = False
+            if automatic:
+                # The gateway's own refusal of a malformed view lets the agent repair it in a
+                # continued run, authorized like a resumed turn before the refusal is sent.
+                refusal = view_repair(refusal, self.replay_events())
+                if (
+                    refusal.repair is not None
+                    and self.backend.continuation_requires_model_authorization
+                ):
+                    authorized, authorization_events = self._authorize_backend(
+                        command, purpose=f"view repair through {self.backend.backend_id}"
+                    )
+                    events.extend(authorization_events)
+                    if not authorized:
+                        refusal = replace(refusal, repair=None)
         if automatic and review is None and refusal is None:
             return (
                 self._record_event(
@@ -1805,7 +1821,6 @@ class SessionService:
                     },
                 ),
             )
-        events: list[SessionEvent] = []
         if approved and self.backend.continuation_requires_model_authorization:
             authorized, authorization_events = self._authorize_backend(
                 command,
@@ -1869,14 +1884,15 @@ class SessionService:
             backend_events, command_id=command.command_id, group_id=pending_group.group_id
         )
         events.extend(translated)
+        resolved = not refused and _backend_confirmation_resolved(
+            backend_events,
+            group_id=pending_group.group_id,
+            tool_call_ids=tuple(action.tool_call_id for action in pending_group.actions),
+            approved=approved,
+        )
         if (
             not refused
-            and not _backend_confirmation_resolved(
-                backend_events,
-                group_id=pending_group.group_id,
-                tool_call_ids=tuple(action.tool_call_id for action in pending_group.actions),
-                approved=approved,
-            )
+            and not resolved
             and not _approval_failed(
                 self.replay_events(), command.command_id, pending_group.group_id
             )
@@ -1894,7 +1910,56 @@ class SessionService:
                     },
                 )
             )
+        if resolved and refusal is not None and refusal.repair is not None:
+            events.extend(self._continue_view_repair(command, pending_group.group_id))
         return tuple(events)
+
+    def _continue_view_repair(self, command: SessionCommand, group_id: str) -> list[SessionEvent]:
+        """Continue the agent's run after the refusal of a view reached it.
+
+        The refusal stays delivered whatever happens here: a continuation that fails is
+        recorded as an error of the refusal's command that leaves the session's state as
+        it was, and the turn ends.
+        """
+        reason: str | None = None
+        code: str | None = None
+        try:
+            backend_events = self._worker_request(
+                lambda: self.backend.resume(session_id=command.session_id),
+                stale=_WORKER_STOPPED,
+            )
+        except Exception:
+            backend_events, reason = (), "the run did not continue after the refused view"
+        # A fatal error, or an earlier outcome that is unknown, keeps its ordinary meaning;
+        # only an error that ends the continuation alone is bound to the refusal's command.
+        bound = [
+            event
+            for event in backend_events
+            if isinstance(event, BackendErrorEvent)
+            and not backend_error_is_fatal(event.error_code.value)
+            and event.error_code != BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+        ]
+        if bound:
+            code = bound[0].error_code.value
+            reason = backend_error_message(bound[0].error_code)
+        events = self._translate_backend_events(
+            tuple(event for event in backend_events if event not in bound)
+        )
+        if reason is not None:
+            events.append(
+                self._record_event(
+                    EventKind.ERROR_RECORDED,
+                    {
+                        "command": _kind_value(command.kind),
+                        "command_id": command.command_id,
+                        "group_id": group_id,
+                        **({} if code is None else {"code": code}),
+                        "reason": reason,
+                        "affects_lifecycle": False,
+                    },
+                )
+            )
+        return events
 
     def _record_presented_view(self, tool_call_id: str) -> tuple[SessionEvent, ...]:
         """Record the view of a ``present_view`` call that ran, from its reviewed arguments.
@@ -2767,7 +2832,12 @@ class SessionService:
                             session_id=self.store.session_id,
                             action_group_id=intent.group_id,
                             approved=intent.approved,
-                            **({} if view_refused is None else {"reason": view_refused.text}),
+                            # The run is not continued here, so the text asks for no repair.
+                            **(
+                                {}
+                                if view_refused is None
+                                else {"reason": replace(view_refused, repair=None).text}
+                            ),
                         ),
                         stale=_WORKER_STOPPED,
                     )
