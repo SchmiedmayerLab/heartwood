@@ -357,7 +357,7 @@ def test_membership_is_read_only_by_services_that_read_launch_contexts(
         )
 
 
-def test_a_session_launches_again_until_it_is_deleted(platform_demo: Platform) -> None:
+def test_a_relaunch_keeps_the_session_and_a_deletion_removes_it(platform_demo: Platform) -> None:
     platform = platform_demo
     session = platform.launch(_ALICE, "demo")["session"]
 

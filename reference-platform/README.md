@@ -154,7 +154,7 @@ A refused operation answers HTTP 403 with the reason, an operation on a research
 An operation that is carried out answers the `sequence` and the `outcome` of its newest journal entry; `session.launch` adds the `session`, and `member.remove` adds `revoked`.
 When the revocation fails, `revoked` is `false` and the outcome `failed`; the next start completes it, and so does a repeated `member.remove` of the former member by an owner or an administrator.
 
-Stopping a session's gateway is not a platform operation: the Hub owns the gateway pod and stops it.
+The Hub owns each session's gateway pod, and starts and stops it.
 `member.remove` deletes the membership and marks the member's session in the project for revocation in one transaction, then revokes the session: it removes the namespace with the OpenShell gateway and the sandboxes, which deletes the member's session workspace in that project, settles and deletes the LiteLLM keys, deletes the gateway Secret and ServiceAccount, removes the redirect URI and deletes the session record.
 The volume claim `hw-home-<session>` of the gateway pod stays, because the Hub owns it.
 A launch checks the membership under the session's lock, so a launch that saw the membership before the removal is revoked after it.
