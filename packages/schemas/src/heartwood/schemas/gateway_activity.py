@@ -73,7 +73,10 @@ class GatewayActivity(_ActivityRecord):
     )
     outside_operations: OutsideOperationCounts
     model_downloads: _Count = Field(
-        description="Heartwood-managed model downloads in progress, including their selection."
+        description=(
+            "Heartwood-managed model downloads, including their selection, and model bundle "
+            "imports and exports in progress."
+        )
     )
     client_connections: _Count = Field(description="Open session event streams.")
     idle_seconds: _Seconds = Field(

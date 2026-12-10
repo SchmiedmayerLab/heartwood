@@ -153,6 +153,7 @@ class LocalModelLifecycle:
         self.model_transfer_manager = ModelTransferManager(
             models_dir=self.model_cache_dir,
             on_import_ready=self.select_transferred_local_model,
+            clock=clock,
         )
 
     def model_artifacts(self) -> ModelArtifactsResponse:

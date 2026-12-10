@@ -44,6 +44,7 @@ from heartwood.gateway._lifecycle import (
     GatewayDrainedError,
     GatewayOperations,
 )
+from heartwood.gateway._local_models import LocalModelChoice
 from heartwood.schemas.gateway_activity import GatewayActivity, GatewayDrainRequest
 from heartwood.session import CommandKind, SessionCommand
 from packages.gateway.tests.outside_retry_fixtures import OutsideService, outside_review
@@ -362,21 +363,28 @@ def test_a_live_client_connection_keeps_the_gateway_busy(gateway: SessionGateway
     assert gateway.drain(_drain(idle=60), reopen_after=60).reasons == ("recent-activity",)
 
 
+@pytest.mark.parametrize("stage", ["download", "selection"])
 def test_a_model_download_keeps_the_gateway_busy_until_it_ends(
-    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     clock = _with_clock(gateway)
     entered, release = Event(), Event()
 
-    def download(_artifact: ModelArtifact, *, cache_dir: Path, **_: object) -> Path:
-        del cache_dir
+    def block() -> None:
         entered.set()
         assert release.wait(timeout=5)
-        raise ConnectionError("synthetic interrupted download")
+
+    def download(_artifact: ModelArtifact, *, cache_dir: Path, **_: object) -> Path:
+        if stage == "download":
+            block()
+            raise ConnectionError("synthetic interrupted download")
+        return cache_dir / "model.gguf"
 
     monkeypatch.setattr("heartwood.gateway._model_artifacts.download_model_artifact", download)
     content = b"synthetic weights"
     manager = gateway.local_model_manager
+    # The selection of a finished download runs while the download still counts.
+    manager.on_ready = lambda _model_id, _path, _runtime: block()
     manager.start_model(
         ModelArtifact(
             artifact_id="synthetic-model",
@@ -410,6 +418,65 @@ def test_a_model_download_keeps_the_gateway_busy_until_it_ends(
 
     assert finished.model_downloads == 0
     assert finished.idle_seconds == 30
+    assert manager.statuses()[0].status == ("error" if stage == "download" else "ready")
+    assert gateway.drain(_drain(idle=60), reopen_after=60).reasons == ("recent-activity",)
+
+
+def test_a_model_bundle_export_keeps_the_gateway_busy_until_it_ends(
+    gateway: SessionGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _with_clock(gateway)
+    entered, release = Event(), Event()
+
+    def export(_choice: LocalModelChoice, **_: object) -> Path:
+        entered.set()
+        assert release.wait(timeout=5)
+        raise OSError("synthetic full disk")
+
+    monkeypatch.setattr("heartwood.gateway._model_transfer.export_model_bundle", export)
+    content = b"GGUF synthetic weights"
+    source = tmp_path / "source.gguf"
+    source.write_bytes(content)
+    choice = LocalModelChoice(
+        model_id="synthetic-transfer-model",
+        label="Synthetic transfer model",
+        purpose="Synthetic transfer.",
+        runtime="llama-cpp",
+        source_repository="example/synthetic-transfer-model",
+        source_revision="a" * 40,
+        source_path="model.gguf",
+        size_bytes=len(content),
+        minimum_free_bytes=len(content),
+        license_posture="Apache-2.0",
+        catalog_source="catalog",
+        context_window=32_768,
+        artifact_sha256=hashlib.sha256(content).hexdigest(),
+        minimum_resource_envelope="Synthetic resources.",
+        recommended_resource_envelope="Synthetic resources.",
+        license_id="Apache-2.0",
+        precision="Q4_K_M",
+        recommended_ram_bytes=1_024,
+        recommended_disk_bytes=1_024,
+        maximum_context_window=32_768,
+        recommended_cpu_count=1,
+    )
+    manager = gateway.model_transfer_manager
+    manager.start_export(choice=choice, model_path=source, bundle_path=tmp_path / "model.zip")
+    try:
+        assert entered.wait(timeout=5)
+        clock.advance(_HOUR)
+        exporting = gateway.activity()
+        drain = gateway.drain(_drain(), reopen_after=60)
+    finally:
+        release.set()
+        manager.close(timeout=5)
+    assert exporting.model_downloads == 1
+    assert exporting.idle_seconds == 0
+    assert drain.reasons == ("model-download",)
+
+    clock.advance(30)
+
+    assert gateway.activity().idle_seconds == 30
     assert gateway.drain(_drain(idle=60), reopen_after=60).reasons == ("recent-activity",)
 
 

@@ -74,7 +74,7 @@ class ActivityState:
     client_connections: int
     last_activity_at: float
     """The latest of the start, a finished command, a closed stream, a finished model
-    download and a journaled event."""
+    download or bundle transfer and a journaled event."""
 
     @property
     def running_turns(self) -> int:
