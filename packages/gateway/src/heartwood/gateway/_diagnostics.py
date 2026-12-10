@@ -289,7 +289,7 @@ _DIAGNOSTICS: dict[str, DiagnosticDefinition] = {
     "gateway-drained": DiagnosticDefinition(
         "HW-INGRESS-006",
         "The platform is stopping this idle gateway",
-        "Send the command again after the session restarts.",
+        "Send the command or start the model transfer again after the session restarts.",
         "/reference/troubleshooting/#hw-ingress-006-the-platform-is-stopping-this-idle-gateway",
     ),
     "installed-skills": DiagnosticDefinition(

@@ -473,7 +473,7 @@ The listener accepts only TLS 1.3 connections with a client certificate from the
   "open_reviews": 1,
   "oldest_review_age_seconds": 104400,
   "outside_operations": {"submitting": 0, "unknown": 0},
-  "model_downloads": 0,
+  "model_transfers": 0,
   "client_connections": 0,
   "idle_seconds": 0
 }
@@ -485,7 +485,7 @@ The listener accepts only TLS 1.3 connections with a client certificate from the
 | `running_turns` | A session that this gateway serves has an agent turn in progress |
 | `open_reviews` | A session's review waits for a decision, including reviews retained from an earlier gateway run |
 | `outside_operations` | An outside operation is `submitting` or has an `unknown` outcome |
-| `model_downloads` | A Heartwood-managed model download that the gateway started is in progress, including the selection of the downloaded model, or a model bundle import or export is in progress |
+| `model_transfers` | A Heartwood-managed model download that the gateway started is in progress, including the selection of the downloaded model, or a model bundle import or export is in progress |
 | `client_connections` | A browser, terminal or notebook event stream is open |
 
 Any of these keeps `idle_seconds` at zero.
@@ -507,7 +507,7 @@ The idle limit is at least one second, and both limits are at most thirty days.
 The gateway answers `heartwood.gateway-drain.v1`.
 `drained` means session command admission is closed and nothing keeps the gateway busy under the request's limits; `reopens_at` is when admission reopens unless the gateway stops first, after the manifest's `reopen_after_seconds`.
 Other gateway calls, such as settings changes and audit checkpoints, are not signals.
-`busy` lists its reasons: `command`, `agent-turn`, `review`, `outside-operation`, `model-download`, `client-connection`, or `recent-activity` when nothing runs but the gateway's idle time is below the idle limit.
+`busy` lists its reasons: `command`, `agent-turn`, `review`, `outside-operation`, `model-transfer`, `client-connection`, or `recent-activity` when nothing runs but the gateway's idle time is below the idle limit.
 Open reviews older than the review limit do not count, so a gateway whose only activity is such reviews drains; the reviews stay in the session journal for the next launch.
 Without a review limit, every open review keeps the gateway busy.
 
@@ -519,8 +519,8 @@ The check and the close are one step under the gateway's command admission:
 - Drains run one at a time; a second drain waits for the first answer and then checks again.
 - A check that fails, for example on a session journal that cannot be read, leaves admission open, and both calls answer `500`, so the platform treats the activity as unknown.
 
-While drained, session commands receive `503` with `HW-INGRESS-006` and the activity report shows `admission` `drained`; reads, event streams and settings stay available.
-A model download or a model bundle import or export can still start while drained, and the activity report counts it.
+While drained, session commands receive `503` with `HW-INGRESS-006` and the activity report shows `admission` `drained`; reads, event streams and settings that start no model transfer stay available.
+A model download or a model bundle import or export does not start while drained and receives `503` with `HW-INGRESS-006`; one that started before the drain keeps the gateway busy.
 A later `busy` answer, or the reopening time, reopens admission.
 Each new drain checks again, and a `drained` answer sets a new reopening time.
 Stopping a drained gateway follows the ordinary [shutdown](../architecture/system.md#process-ownership).

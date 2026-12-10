@@ -736,6 +736,7 @@ class SessionGateway:
             authorize_selection=self._require_permitted_route,
             on_selection_changed=self._reset_services,
             clock=lambda: self._operations.clock(),
+            admit_transfer=lambda: self._operations.model_transfer(),
         )
         self.local_model_manager = self.local_models.local_model_manager
         self.model_transfer_manager = self.local_models.model_transfer_manager
@@ -965,7 +966,7 @@ class SessionGateway:
             commands=operations.commands,
             last_command_at=operations.last_command_at,
             sessions=tuple(signals),
-            model_downloads=(
+            model_transfers=(
                 self.local_model_manager.downloading() + self.model_transfer_manager.running()
             ),
             client_connections=self._streams.connection_count(),

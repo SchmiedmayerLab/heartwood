@@ -31,7 +31,7 @@ type DrainReason = Literal[
     "agent-turn",
     "review",
     "outside-operation",
-    "model-download",
+    "model-transfer",
     "client-connection",
     "recent-activity",
 ]
@@ -72,7 +72,7 @@ class GatewayActivity(_ActivityRecord):
         description="Age of the oldest open review; absent without one."
     )
     outside_operations: OutsideOperationCounts
-    model_downloads: _Count = Field(
+    model_transfers: _Count = Field(
         description=(
             "Heartwood-managed model downloads, including their selection, and model bundle "
             "imports and exports in progress."
@@ -96,7 +96,7 @@ class GatewayActivity(_ActivityRecord):
             or self.open_reviews
             or self.outside_operations.submitting
             or self.outside_operations.unknown
-            or self.model_downloads
+            or self.model_transfers
             or self.client_connections
         )
         if active and self.idle_seconds:

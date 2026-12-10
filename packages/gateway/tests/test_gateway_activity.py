@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from threading import Condition, Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,6 +34,7 @@ from heartwood.core_adapter.external_actions import (
 )
 from heartwood.gateway import (
     ModelArtifact,
+    ModelDownload,
     ProjectContext,
     RestGateway,
     RestRequest,
@@ -409,14 +411,14 @@ def test_a_model_download_keeps_the_gateway_busy_until_it_ends(
     finally:
         release.set()
         manager.close(timeout=5)
-    assert downloading.model_downloads == 1
+    assert downloading.model_transfers == 1
     assert downloading.idle_seconds == 0
-    assert drain.reasons == ("model-download",)
+    assert drain.reasons == ("model-transfer",)
 
     clock.advance(30)
     finished = gateway.activity()
 
-    assert finished.model_downloads == 0
+    assert finished.model_transfers == 0
     assert finished.idle_seconds == 30
     assert manager.statuses()[0].status == ("error" if stage == "download" else "ready")
     assert gateway.drain(_drain(idle=60), reopen_after=60).reasons == ("recent-activity",)
@@ -470,14 +472,58 @@ def test_a_model_bundle_export_keeps_the_gateway_busy_until_it_ends(
     finally:
         release.set()
         manager.close(timeout=5)
-    assert exporting.model_downloads == 1
+    assert exporting.model_transfers == 1
     assert exporting.idle_seconds == 0
-    assert drain.reasons == ("model-download",)
+    assert drain.reasons == ("model-transfer",)
 
     clock.advance(30)
 
     assert gateway.activity().idle_seconds == 30
     assert gateway.drain(_drain(idle=60), reopen_after=60).reasons == ("recent-activity",)
+
+
+def test_a_drained_gateway_starts_no_model_download_and_keeps_settings_reads(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[object] = []
+
+    def start(model: object) -> ModelDownload:
+        started.append(model)
+        return ModelDownload(
+            model_id="synthetic-model", status="downloading", bytes_downloaded=0, bytes_total=1
+        )
+
+    monkeypatch.setattr(gateway.local_model_manager, "start_model", start)
+    monkeypatch.setattr(
+        gateway.local_models,
+        "_require_downloadable_local_model",
+        lambda _model_id: SimpleNamespace(download_model=lambda: "synthetic-model"),
+    )
+    clock = _with_clock(gateway)
+    clock.advance(_HOUR)
+    assert gateway.drain(_drain(idle=_HOUR), reopen_after=60).status == "drained"
+
+    with pytest.raises(GatewayDrainedError) as refused:
+        gateway.download_local_model("synthetic-model")
+    response = RestGateway(gateway).handle(
+        RestRequest(
+            method="POST",
+            path="/settings/models/downloads",
+            body=json.dumps({"model_id": "synthetic-model"}),
+        )
+    )
+
+    assert refused.value.code == "HW-INGRESS-006"
+    assert "starts no model download or transfer" in refused.value.detail
+    assert response.status_code == 503
+    assert response.body["code"] == "HW-INGRESS-006"
+    assert started == []
+    # Settings that start nothing stay available.
+    assert gateway.model_artifacts()["downloads"] == []
+
+    clock.advance(60)
+    assert gateway.download_local_model("synthetic-model")["status"] == "downloading"
+    assert started == ["synthetic-model"]
 
 
 def _blocking_outside(sent: Event, release: Event) -> Callable[..., ExternalActionObservation]:

@@ -96,6 +96,7 @@ class LocalModelLifecycle:
         authorize_selection: Callable[[ModelSettings], None],
         on_selection_changed: Callable[[], None],
         clock: Callable[[], float],
+        admit_transfer: Callable[[], AbstractContextManager[None]],
     ) -> None:
         self.project = project
         self.env = env
@@ -106,6 +107,7 @@ class LocalModelLifecycle:
         self._state_lock = state_lock
         self._authorize_selection = authorize_selection
         self._on_selection_changed = on_selection_changed
+        self._admit_transfer = admit_transfer
         self._gpu_environment: GpuEnvironment | None = None
         self._verified_local_artifacts: set[tuple[Path, int, int, str]] = set()
         downloadable_choices = catalog_model_choices(
@@ -315,10 +317,9 @@ class LocalModelLifecycle:
     def download_local_model(self, model_id: str) -> ModelDownloadResponse:
         """Start a known local-model download into project storage."""
         choice = self._require_downloadable_local_model(model_id)
-        return api_response(
-            ModelDownloadResponse,
-            self.local_model_manager.start_model(choice.download_model()).safe_dict(),
-        )
+        with self._admit_transfer():
+            download = self.local_model_manager.start_model(choice.download_model())
+        return api_response(ModelDownloadResponse, download.safe_dict())
 
     def download_custom_local_model(
         self,
@@ -328,10 +329,9 @@ class LocalModelLifecycle:
     ) -> ModelDownloadResponse:
         """Resolve and start one user-selected Hugging Face model download."""
         choice = self._custom_local_model_choice(repository, revision=revision)
-        return api_response(
-            ModelDownloadResponse,
-            self.local_model_manager.start_model(choice.download_model()).safe_dict(),
-        )
+        with self._admit_transfer():
+            download = self.local_model_manager.start_model(choice.download_model())
+        return api_response(ModelDownloadResponse, download.safe_dict())
 
     def download_local_model_now(
         self,
@@ -437,12 +437,14 @@ class LocalModelLifecycle:
         choice = self._local_model_choices.get(selected.artifact_id)
         if choice is None:
             choice = selected.to_choice()
-        transfer = self.model_transfer_manager.start_export(
-            choice=choice,
-            model_path=selected.resolved_path(self.project),
-            bundle_path=path,
-            warnings=self._model_transfer_warnings(choice),
-        )
+        warnings = self._model_transfer_warnings(choice)
+        with self._admit_transfer():
+            transfer = self.model_transfer_manager.start_export(
+                choice=choice,
+                model_path=selected.resolved_path(self.project),
+                bundle_path=path,
+                warnings=warnings,
+            )
         return api_response(ModelTransferResponse, transfer.safe_dict())
 
     def import_local_model_bundle(
@@ -459,11 +461,11 @@ class LocalModelLifecycle:
                 "model bundle manifest changed after review; inspect the bundle again"
             )
         choice = self._trusted_transferred_model_choice(plan.model)
-        transfer = self.model_transfer_manager.start_import(
-            plan=plan,
-            approved=approved,
-            warnings=self._model_transfer_warnings(choice),
-        )
+        warnings = self._model_transfer_warnings(choice)
+        with self._admit_transfer():
+            transfer = self.model_transfer_manager.start_import(
+                plan=plan, approved=approved, warnings=warnings
+            )
         return api_response(ModelTransferResponse, transfer.safe_dict())
 
     def cancel_model_transfer(self, transfer_id: str) -> ModelTransferResponse:

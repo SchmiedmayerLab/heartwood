@@ -70,7 +70,7 @@ class ActivityState:
     commands: int
     last_command_at: float | None
     sessions: Sequence[SessionSignals]
-    model_downloads: int
+    model_transfers: int
     client_connections: int
     last_activity_at: float
     """The latest of the start, a finished command, a closed stream, a finished model
@@ -105,7 +105,7 @@ class ActivityState:
             or ages
             or operations.submitting
             or operations.unknown
-            or self.model_downloads
+            or self.model_transfers
             or self.client_connections
         )
         return GatewayActivity(
@@ -117,7 +117,7 @@ class ActivityState:
             open_reviews=len(ages),
             oldest_review_age_seconds=int(max(ages)) if ages else None,
             outside_operations=operations,
-            model_downloads=self.model_downloads,
+            model_transfers=self.model_transfers,
             client_connections=self.client_connections,
             idle_seconds=0 if active else self._idle_seconds(),
         )
@@ -143,8 +143,8 @@ class ActivityState:
         operations = self.outside_operations
         if operations.submitting or operations.unknown:
             reasons.append("outside-operation")
-        if self.model_downloads:
-            reasons.append("model-download")
+        if self.model_transfers:
+            reasons.append("model-transfer")
         if self.client_connections:
             reasons.append("client-connection")
         if not reasons and self._idle_seconds() < idle_limit_seconds:

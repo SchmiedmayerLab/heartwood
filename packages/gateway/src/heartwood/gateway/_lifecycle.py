@@ -23,13 +23,16 @@ class GatewayClosedError(RuntimeError):
 class GatewayDrainedError(GatewayClosedError):
     """Raised for a session command while a platform drain holds command admission closed."""
 
-    def __init__(self) -> None:
-        diagnostic = diagnostic_for("gateway-drained")
-        self.code = diagnostic.code
-        self.detail = (
+    def __init__(
+        self,
+        detail: str = (
             "the platform is stopping this idle gateway and accepts no commands; "
             "send the command again after the session restarts"
-        )
+        ),
+    ) -> None:
+        diagnostic = diagnostic_for("gateway-drained")
+        self.code = diagnostic.code
+        self.detail = detail
         super().__init__(f"{self.code}: {self.detail}")
 
 
@@ -97,6 +100,22 @@ class GatewayOperations:
             with self._condition:
                 self._commands -= 1
                 self.last_command_end = self.clock()
+
+    @contextmanager
+    def model_transfer(self) -> Iterator[None]:
+        """Admit the start of a model download or bundle transfer unless a drain closed it.
+
+        The start runs while admission is held, so a drain that follows counts the
+        transfer, and a start never falls between a drain's check and its close.
+        """
+        with self._condition:
+            self._condition.wait_for(lambda: not self._deciding)
+            if self._drained_locked():
+                raise GatewayDrainedError(
+                    "the platform is stopping this idle gateway and starts no model download "
+                    "or transfer; start it again after the session restarts"
+                )
+            yield
 
     @property
     def commands(self) -> int:
