@@ -660,9 +660,6 @@ def test_deletion_during_a_launch_waits_and_then_removes_everything(tmp_path: Pa
             del session, files
             events.append("secret written")
 
-        def remove_gateway_secret(self, session: str) -> None:
-            del session
-
         def remove(self, session: str) -> None:
             del session
             events.append("removed")

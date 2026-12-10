@@ -65,9 +65,6 @@ class SessionNamespaces(Protocol):
     def write_gateway_secret(self, session: str, files: dict[str, str]) -> None:
         """Replace the configuration Secret of a session's Heartwood gateway."""
 
-    def remove_gateway_secret(self, session: str) -> None:
-        """Delete the configuration Secret of a session's Heartwood gateway."""
-
     def remove(self, session: str) -> None:
         """Delete everything of a session."""
 
@@ -370,19 +367,6 @@ class LaunchService:
             },
         )
         return launch
-
-    def stop(self, subject: str, project: str) -> None:
-        """Stop a session until its next launch, keeping its namespace, keys and reservation.
-
-        The gateway Secret and the redirect URI are removed, so the gateway can neither
-        start again nor sign a researcher in; the next launch writes both again.
-        """
-        with self._serialized(subject, project):
-            session = self._registry.session(subject, project)
-            if session is None:
-                raise NoSessionError
-            self._sessions.remove_gateway_secret(session.id)
-            self._clients.remove_redirect_uri(project, self._redirect_uri(session))
 
     def is_member(self, subject: str, project: str) -> bool:
         """Return whether a subject is a member of a project."""
