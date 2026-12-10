@@ -485,11 +485,11 @@ The listener accepts only TLS 1.3 connections with a client certificate from the
 | `running_turns` | A session that this gateway serves has an agent turn in progress |
 | `open_reviews` | A session's review waits for a decision, including reviews retained from an earlier gateway run |
 | `outside_operations` | An outside operation is `submitting` or has an `unknown` outcome |
-| `model_transfers` | A Heartwood-managed model download that the gateway started is in progress, including the selection of the downloaded model, or a model bundle import or export is in progress |
+| `model_transfers` | A Heartwood-managed model download that the gateway started is in progress, including the selection of the downloaded model, or a local model import or a model bundle import or export is in progress |
 | `client_connections` | A browser, terminal or notebook event stream is open |
 
 Any of these keeps `idle_seconds` at zero.
-Otherwise `idle_seconds` is the time since the latest of the gateway's start, the end of the last session command, the close of the last event stream, the end of the last model download, bundle import or bundle export and the last journaled session event, so a turn that ends without a command starts the idle time when it ends.
+Otherwise `idle_seconds` is the time since the latest of the gateway's start, the end of the last session command, the close of the last event stream, the end of the last model download, local import, bundle import or bundle export and the last journaled session event, so a turn that ends without a command starts the idle time when it ends.
 The gateway measures the time itself, so the platform's clock does not affect it.
 The report contains counts, ages and times only, and no session identifier, conversation content, file name, token or project data.
 
@@ -520,7 +520,7 @@ The check and the close are one step under the gateway's command admission:
 - A check that fails, for example on a session journal that cannot be read, leaves admission open, and both calls answer `500`, so the platform treats the activity as unknown.
 
 While drained, session commands receive `503` with `HW-INGRESS-006` and the activity report shows `admission` `drained`; reads, event streams and settings that start no model transfer stay available.
-A model download or a model bundle import or export does not start while drained and receives `503` with `HW-INGRESS-006`; one that started before the drain keeps the gateway busy.
+A model download, a local model import or a model bundle import or export does not start while drained and receives `503` with `HW-INGRESS-006`; one that started before the drain keeps the gateway busy.
 A later `busy` answer, or the reopening time, reopens admission.
 Each new drain checks again, and a `drained` answer sets a new reopening time.
 Stopping a drained gateway follows the ordinary [shutdown](../architecture/system.md#process-ownership).

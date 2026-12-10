@@ -288,6 +288,7 @@ class LocalModelDownloadManager:
                 self._downloads[model_id] = replace(
                     download, status="error", error="Unable to start the model download worker."
                 )
+                self.last_finished_at = self._clock()
                 raise
             self._threads = [worker for worker in self._threads if worker.is_alive()]
             self._threads.append(thread)

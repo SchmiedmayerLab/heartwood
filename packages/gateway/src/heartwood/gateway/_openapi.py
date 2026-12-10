@@ -838,9 +838,10 @@ def activity_listener_openapi(*, api_version: str | None = None) -> dict[str, An
                     "operationId": "post_platform_drain",
                     "summary": "Close session command admission if the gateway is idle",
                     "description": (
-                        "The check and the close are one step. A session command that "
-                        "arrives meanwhile waits for the answer; after drained it is refused "
-                        "with HW-INGRESS-006 until admission reopens at reopens_at."
+                        "The check and the close are one step. A session command or the "
+                        "start of a model download, import or bundle transfer that arrives "
+                        "meanwhile waits for the answer; after drained it is refused with "
+                        "HW-INGRESS-006 until admission reopens at reopens_at."
                     ),
                     "requestBody": {
                         "required": True,

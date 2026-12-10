@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from threading import Condition, Event
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -184,7 +185,8 @@ def test_an_open_review_keeps_the_gateway_busy_until_the_review_limit(
 ) -> None:
     clock = _with_clock(gateway)
     gateway.handle(_command(CommandKind.CHAT, prompt=_PROMPT))
-    clock.advance(2 * _HOUR)
+    # The review's age is measured from its event's recorded wall-clock time.
+    clock.now = time.time() + 2 * _HOUR
 
     report = gateway.activity()
     assert report.open_reviews == 1
@@ -524,6 +526,192 @@ def test_a_drained_gateway_starts_no_model_download_and_keeps_settings_reads(
     clock.advance(60)
     assert gateway.download_local_model("synthetic-model")["status"] == "downloading"
     assert started == ["synthetic-model"]
+
+
+class _Started(Exception):  # noqa: N818
+    """Raised by a patched start once it is reached, in place of a real transfer."""
+
+
+def _transfer_starts(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> dict[str, Callable[[], object]]:
+    """Return each model transfer start, with its preconditions satisfied and its work patched.
+
+    Every start raises ``_Started`` once it reaches the manager or the copy.
+    """
+    models = gateway.local_models
+
+    def started(*_args: object, **_kwargs: object) -> None:
+        raise _Started
+
+    monkeypatch.setattr(gateway.local_model_manager, "start_model", started)
+    monkeypatch.setattr(gateway.model_transfer_manager, "start_export", started)
+    monkeypatch.setattr(gateway.model_transfer_manager, "start_import", started)
+    monkeypatch.setattr("heartwood.gateway._local_model_lifecycle.import_local_model", started)
+    choice = SimpleNamespace(download_model=lambda: "synthetic-model")
+    monkeypatch.setattr(models, "_require_downloadable_local_model", lambda _model_id: choice)
+    monkeypatch.setattr(models, "_custom_local_model_choice", lambda *_a, **_k: choice)
+    monkeypatch.setattr(models, "_model_transfer_warnings", lambda _choice: ())
+    monkeypatch.setattr(models, "_trusted_transferred_model_choice", lambda model: model)
+    selected = SimpleNamespace(
+        artifact_id="synthetic-model",
+        to_choice=lambda: choice,
+        resolved_path=lambda _project: tmp_path / "model.gguf",
+    )
+    monkeypatch.setattr(
+        models, "config_store", SimpleNamespace(load=lambda: SimpleNamespace(local_model=selected))
+    )
+    monkeypatch.setattr(
+        "heartwood.gateway._local_model_lifecycle.inspect_model_bundle",
+        lambda _path: SimpleNamespace(manifest_sha256="digest", model=choice),
+    )
+    return {
+        "download": lambda: gateway.download_local_model("synthetic-model"),
+        "custom download": lambda: gateway.download_custom_local_model("example/model"),
+        "bundle export": lambda: gateway.export_local_model(tmp_path / "model.zip"),
+        "bundle import": lambda: gateway.import_local_model_bundle(
+            tmp_path / "model.zip", approved=True, manifest_sha256="digest"
+        ),
+        "local import": lambda: gateway.import_local_model(
+            tmp_path / "model.gguf",
+            source_repository="example/model",
+            source_revision="a" * 40,
+            license_posture="Apache-2.0",
+            context_window=32_768,
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "start", ["download", "custom download", "bundle export", "bundle import", "local import"]
+)
+def test_a_drained_gateway_refuses_every_model_transfer_start(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, start: str
+) -> None:
+    starts = _transfer_starts(gateway, monkeypatch, tmp_path)
+    clock = _with_clock(gateway)
+    clock.advance(_HOUR)
+    assert gateway.drain(_drain(idle=_HOUR), reopen_after=60).status == "drained"
+
+    with pytest.raises(GatewayDrainedError) as refused:
+        starts[start]()
+
+    assert "starts no model download or transfer" in refused.value.detail
+    clock.advance(60)
+    with pytest.raises(_Started):
+        starts[start]()
+
+
+@pytest.mark.parametrize("outcome", ["drained", "busy"])
+def test_a_transfer_start_during_the_drain_check_waits_for_its_outcome(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
+) -> None:
+    starts = _transfer_starts(gateway, monkeypatch, tmp_path)
+    checking, release = Event(), Event()
+    check = gateway._activity_state
+    condition = _ParkingCondition()
+    gateway._operations._condition = condition
+
+    def blocked_check() -> ActivityState:
+        checking.set()
+        assert release.wait(timeout=5)
+        return check()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        monkeypatch.setattr(gateway, "_activity_state", blocked_check)
+        drain = executor.submit(gateway.drain, _drain(), reopen_after=60)
+        assert checking.wait(timeout=5)
+        monkeypatch.setattr(gateway, "_activity_state", check)
+        if outcome == "busy":
+            stream = gateway.websocket(session_id="session-1")
+        start = executor.submit(starts["download"])
+        # The start arrived before the answer and waits for it.
+        assert condition.parked.wait(timeout=5)
+        assert not start.done()
+        release.set()
+        result = drain.result(timeout=5)
+        if outcome == "drained":
+            assert result.status == "drained"
+            with pytest.raises(GatewayDrainedError):
+                start.result(timeout=5)
+        else:
+            assert result.reasons == ("client-connection",)
+            with pytest.raises(_Started):
+                start.result(timeout=5)
+            stream.close()
+
+
+def test_a_model_bundle_import_keeps_the_gateway_busy_until_it_ends(
+    gateway: SessionGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _with_clock(gateway)
+    entered, release = Event(), Event()
+
+    def import_bundle(*_args: object, **_kwargs: object) -> object:
+        entered.set()
+        assert release.wait(timeout=5)
+        raise OSError("synthetic full disk")
+
+    monkeypatch.setattr("heartwood.gateway._model_transfer.import_model_bundle", import_bundle)
+    monkeypatch.setattr("heartwood.gateway._model_transfer._manifest_digest", lambda _m: "digest")
+    plan = SimpleNamespace(
+        model=SimpleNamespace(model_id="synthetic-model", label="Synthetic model"),
+        manifest=SimpleNamespace(total_size_bytes=1),
+        bundle_path=tmp_path / "model.zip",
+    )
+    manager = gateway.model_transfer_manager
+    manager.start_import(plan=cast(Any, plan), approved=True)
+    try:
+        assert entered.wait(timeout=5)
+        clock.advance(_HOUR)
+        importing = gateway.activity()
+        drain = gateway.drain(_drain(), reopen_after=60)
+    finally:
+        release.set()
+        manager.close(timeout=5)
+    assert importing.model_transfers == 1
+    assert importing.idle_seconds == 0
+    assert drain.reasons == ("model-transfer",)
+
+    clock.advance(30)
+
+    assert gateway.activity().idle_seconds == 30
+    assert manager.statuses()[0].status == "error"
+
+
+def test_a_local_model_import_keeps_the_gateway_busy_without_blocking_a_drain(
+    gateway: SessionGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    starts = _transfer_starts(gateway, monkeypatch, tmp_path)
+    clock = _with_clock(gateway)
+    entered, release = Event(), Event()
+
+    def copy(*_args: object, **_kwargs: object) -> object:
+        entered.set()
+        assert release.wait(timeout=5)
+        raise _Started
+
+    monkeypatch.setattr("heartwood.gateway._local_model_lifecycle.import_local_model", copy)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        importing = executor.submit(starts["local import"])
+        try:
+            assert entered.wait(timeout=5)
+            clock.advance(_HOUR)
+            # The copy holds no gateway lock, so the report and the drain answer at once.
+            report = gateway.activity()
+            drain = gateway.drain(_drain(), reopen_after=60)
+        finally:
+            release.set()
+        with pytest.raises(_Started):
+            importing.result(timeout=5)
+    assert report.model_transfers == 1
+    assert report.idle_seconds == 0
+    assert drain.reasons == ("model-transfer",)
+
+    clock.advance(30)
+
+    finished = gateway.activity()
+    assert (finished.model_transfers, finished.idle_seconds) == (0, 30)
 
 
 def _blocking_outside(sent: Event, release: Event) -> Callable[..., ExternalActionObservation]:

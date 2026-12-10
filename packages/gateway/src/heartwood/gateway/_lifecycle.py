@@ -21,7 +21,7 @@ class GatewayClosedError(RuntimeError):
 
 
 class GatewayDrainedError(GatewayClosedError):
-    """Raised for a session command while a platform drain holds command admission closed."""
+    """Raised for a command or model transfer start while a platform drain closed admission."""
 
     def __init__(
         self,
@@ -34,6 +34,12 @@ class GatewayDrainedError(GatewayClosedError):
         self.code = diagnostic.code
         self.detail = detail
         super().__init__(f"{self.code}: {self.detail}")
+
+
+_TRANSFER_REFUSED = (
+    "the platform is stopping this idle gateway and starts no model download or transfer; "
+    "start it again after the session restarts"
+)
 
 
 class GatewayOperations:
@@ -58,6 +64,8 @@ class GatewayOperations:
         self.clock = clock
         self.monotonic = monotonic
         self._commands = 0
+        self._imports = 0
+        self.last_import_end: float | None = None
         self._deciding = False
         self._drained_until: float | None = None
         self.started_at = clock()
@@ -111,11 +119,33 @@ class GatewayOperations:
         with self._condition:
             self._condition.wait_for(lambda: not self._deciding)
             if self._drained_locked():
-                raise GatewayDrainedError(
-                    "the platform is stopping this idle gateway and starts no model download "
-                    "or transfer; start it again after the session restarts"
-                )
+                raise GatewayDrainedError(_TRANSFER_REFUSED)
             yield
+
+    @contextmanager
+    def local_import(self) -> Iterator[None]:
+        """Admit and count a model import that copies files in the calling request.
+
+        Like a session command, it waits while a drain decides, is refused after
+        ``drained``, and keeps the gateway busy until it returns.
+        """
+        with self._condition:
+            self._condition.wait_for(lambda: not self._deciding)
+            if self._drained_locked():
+                raise GatewayDrainedError(_TRANSFER_REFUSED)
+            self._imports += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._imports -= 1
+                self.last_import_end = self.clock()
+
+    @property
+    def imports(self) -> int:
+        """Return the number of model imports in progress in requests."""
+        with self._condition:
+            return self._imports
 
     @property
     def commands(self) -> int:

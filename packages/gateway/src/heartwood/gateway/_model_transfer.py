@@ -407,6 +407,7 @@ class ModelTransferManager:
                 self._transfers[transfer.transfer_id] = replace(
                     transfer, status="error", error="Unable to start the model transfer worker."
                 )
+                self.last_finished_at = self._clock()
                 raise
             self._threads = [worker for worker in self._threads if worker.is_alive()]
             self._threads.append(thread)

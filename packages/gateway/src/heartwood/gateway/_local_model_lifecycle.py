@@ -367,7 +367,11 @@ class LocalModelLifecycle:
         license_posture: str,
         context_window: int,
     ) -> LocalModelImportResponse:
-        """Import and select a reviewed local GGUF file or vLLM snapshot."""
+        """Import and select a reviewed local GGUF file or vLLM snapshot.
+
+        The copy goes to a private staging directory outside the state lock; only the
+        selection takes it.
+        """
         imported = import_local_model(
             source,
             models_dir=self.model_cache_dir,
@@ -377,19 +381,20 @@ class LocalModelLifecycle:
             context_window=context_window,
         )
         choice = imported.model
-        previous_config = self.config_store.load() if self.config_store.configured else None
-        self._local_model_choices[choice.model_id] = choice
-        self._downloadable_local_model_choices[choice.model_id] = choice
         runtime_profile = "llama-cpp-cpu" if choice.runtime == "llama-cpp" else "vllm-cuda"
-        try:
-            self.select_downloaded_local_model(choice.model_id, imported.path, runtime_profile)
-        except Exception:
-            self._local_model_choices.pop(choice.model_id, None)
-            self._downloadable_local_model_choices.pop(choice.model_id, None)
-            self.config_store.restore(previous_config)
-            shutil.rmtree(imported.storage_root, ignore_errors=True)
-            raise
-        selected = self.config_store.load().local_model
+        with self._state_lock:
+            previous_config = self.config_store.load() if self.config_store.configured else None
+            self._local_model_choices[choice.model_id] = choice
+            self._downloadable_local_model_choices[choice.model_id] = choice
+            try:
+                self.select_downloaded_local_model(choice.model_id, imported.path, runtime_profile)
+            except Exception:
+                self._local_model_choices.pop(choice.model_id, None)
+                self._downloadable_local_model_choices.pop(choice.model_id, None)
+                self.config_store.restore(previous_config)
+                shutil.rmtree(imported.storage_root, ignore_errors=True)
+                raise
+            selected = self.config_store.load().local_model
         selected_for_project = selected is not None and selected.artifact_id == choice.model_id
         return api_response(
             LocalModelImportResponse,

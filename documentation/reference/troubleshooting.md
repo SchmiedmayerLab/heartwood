@@ -656,7 +656,7 @@ The discovery document's authorization, token and key endpoints must lie on the 
 
 ### `HW-INGRESS-006`: The Platform Is Stopping This Idle Gateway
 
-The platform found the gateway idle and [drained](../operate/platform-contract.md#activity-and-drain) it before stopping it, so the gateway accepts no session commands and starts no model download, bundle import or bundle export.
+The platform found the gateway idle and [drained](../operate/platform-contract.md#activity-and-drain) it before stopping it, so the gateway accepts no session commands and starts no model download, local model import, bundle import or bundle export.
 The command or transfer was not recorded and nothing ran.
 Send it again after the session restarts.
 If the platform does not stop the gateway, admission reopens after the manifest's `reopen_after_seconds`, and the command or transfer is accepted again.
