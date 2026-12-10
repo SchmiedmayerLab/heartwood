@@ -12,6 +12,7 @@ import secrets
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -41,6 +42,7 @@ from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
 from heartwood_platform.control.gateways import GatewayPods, GatewayPodSettings
 from heartwood_platform.control.hosted import HostedGateway
+from heartwood_platform.control.idle import SessionLimits
 from heartwood_platform.control.inference import ManagedInference, RouteModel, SessionRoute
 from heartwood_platform.control.invitations import InvitationPolicy, Invitations
 from heartwood_platform.control.journal import Journal
@@ -129,6 +131,7 @@ class Platform:
         grants: dict[str, MountedDataset] | None = None,
         gateways: GatewayPodSettings | None = None,
         hosted: HostedGateway | None = None,
+        limits: Callable[[str], SessionLimits] | None = None,
     ) -> None:
         self.key = SigningKey()
         self.keycloak = FakeKeycloak()
@@ -225,7 +228,7 @@ class Platform:
             else GatewayPods(
                 Kubernetes(self.kubernetes.client()), gateways, sleep=lambda _seconds: None
             ),
-            limits=lambda _project: SessionLimitSettings().limits(),
+            limits=limits or (lambda _project: SessionLimitSettings().limits()),
         )
         self.journal = Journal(directory / "control.sqlite3")
         # The time of platform requests and invitations, which tests move forward.

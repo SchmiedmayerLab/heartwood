@@ -217,10 +217,11 @@ Each field of a project's `projects[].sessionLimits` replaces the same field of 
 | `idle_seconds` | 3600 | A gateway whose own idle time reached the limit is asked to drain and stopped when it answers `drained` |
 | `review_seconds` | 21600 | A gateway whose only activity is open reviews older than the limit is asked to drain with the limit and stopped when it answers `drained`; the reviews stay in the session journal for the next launch |
 | `maximum_seconds` | 43200 | A gateway whose pod is that old is asked to drain and stopped when it answers `drained`, or after `drain_grace_seconds` (300) whatever it answers |
-| `notice_seconds` | 900 | How long before the maximum duration the researcher's terminal, browser and notebook show a notice of the end |
+| `notice_seconds` | 900 | How long before the maximum duration the researcher's terminal, browser and notebook show a notice of the end; shorter than `maximum_seconds` |
 
 The maximum duration and the drain grace together are at most 27 days, so a gateway stops while its 30-day serving certificate is valid.
 At each launch the service writes the end of the maximum duration into the gateway's manifest as its [`[session_end]`](../documentation/reference/configuration.md#session-end), counted from the creation of a running pod that the launch keeps, or from the launch for a new pod, a moment before the cluster records the pod's creation.
+A running gateway keeps the end from its start, so changed limits reach its notice at its next stop and launch.
 A stop by the platform stops only the pod it judged, and sends no drain to another; when the researcher stopped and launched the session meanwhile, the stop is journaled as `refused`.
 
 A `busy` answer keeps the gateway running until a later check.

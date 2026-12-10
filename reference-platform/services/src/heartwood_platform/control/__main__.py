@@ -106,6 +106,9 @@ class SessionLimitSettings(_Settings):
         # stops well before, so the data plane and the culler can still verify it.
         if self.maximum_seconds + self.drain_grace_seconds > _LONGEST_SESSION_SECONDS:
             raise ValueError("the maximum duration and the drain grace exceed 27 days")
+        # A notice as long as the session would show from its start.
+        if self.notice_seconds >= self.maximum_seconds:
+            raise ValueError("the notice time must be shorter than the maximum duration")
         return self
 
     def limits(self) -> SessionLimits:
@@ -564,6 +567,8 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
     )
     researcher_key = read_key(settings.researcher_id_key_file).encode()
     issuer = settings.keycloak.issuer
+    # The launch writes the end that the culler enforces, from the same limits.
+    limits = None if configured is None else project_limits(configured, settings.projects)
     launches = LaunchService(
         registry,
         keycloak,
@@ -582,7 +587,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             namespaces.gateway_namespace,
         ),
         gateways=gateways,
-        limits=None if configured is None else project_limits(configured, settings.projects),
+        limits=limits,
     )
     launches.reconcile_grants()
     # Running gateways keep their pods across a restart of the control service.
@@ -641,7 +646,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             ),
         ),
     )
-    if configured is None or gateways is None:
+    if configured is None or gateways is None or limits is None:
         return application, None
     culler = GatewayCuller(
         gateways,
@@ -650,7 +655,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             gateways.pod_host,
         ),
         registry.sessions,
-        project_limits(configured, settings.projects),
+        limits,
         operations,
         launched=launches.launched_at,
     )

@@ -225,26 +225,39 @@ def _session_end(platform: Platform, session: str) -> object:
 def test_the_manifest_ends_the_session_at_the_maximum_duration_from_the_pod_start(
     tmp_path: Path,
 ) -> None:
-    platform = Platform(tmp_path, gateways=SETTINGS, hosted=hosted_gateway())
-    # A new pod starts with the launch: the default maximum duration is 12 hours.
-    session = _launch(platform)
-    assert _session_end(platform, session) == {
-        "ends_at": "2026-11-20T00:00:00Z",
-        "notice_seconds": 900,
-    }
-    # A relaunch keeps the running pod, and with it the end from the pod's creation.
-    platform.kubernetes.objects[f"{_PODS}/hw-gw-{session}"]["metadata"]["creationTimestamp"] = (
-        "2026-11-19T10:00:00Z"
+    # The project's own limits name the end; other projects keep the deployment's.
+    project = SessionLimitSettings(maximum_seconds=7200, notice_seconds=600).limits()
+    platform = Platform(
+        tmp_path,
+        gateways=SETTINGS,
+        hosted=hosted_gateway(),
+        limits=lambda name: project if name == "demo" else SessionLimitSettings().limits(),
     )
+    # A new pod starts with the launch.
+    session = _launch(platform)
+    from_launch = {"ends_at": "2026-11-19T14:00:00Z", "notice_seconds": 600}
+    assert _session_end(platform, session) == from_launch
+    pod = platform.kubernetes.objects[f"{_PODS}/hw-gw-{session}"]
+    # A relaunch keeps the running pod, and with it the end from the pod's creation.
+    pod["metadata"]["creationTimestamp"] = "2026-11-19T10:00:00Z"
     _launch(platform)
     assert _session_end(platform, session) == {
-        "ends_at": "2026-11-19T22:00:00Z",
-        "notice_seconds": 900,
+        "ends_at": "2026-11-19T12:00:00Z",
+        "notice_seconds": 600,
     }
-    # A finished pod is replaced, so the end counts from the new launch again.
-    platform.kubernetes.objects[f"{_PODS}/hw-gw-{session}"]["status"] = {"phase": "Failed"}
+    # A finished pod and a stopping one are replaced, so the end counts from the launch.
+    pod["status"] = {"phase": "Failed"}
     _launch(platform)
-    assert _session_end(platform, session) == {
+    assert _session_end(platform, session) == from_launch
+    pod = platform.kubernetes.objects[f"{_PODS}/hw-gw-{session}"]
+    pod["metadata"]["creationTimestamp"] = "2026-11-19T10:00:00Z"
+    pod["metadata"]["deletionTimestamp"] = "2026-11-19T11:59:00Z"
+    _launch(platform)
+    assert _session_end(platform, session) == from_launch
+    # Another project's session ends after the deployment's maximum duration.
+    other = _run(platform, "session.launch", project="other")
+    assert other.status_code == 200, other.text
+    assert _session_end(platform, other.json()["session"]) == {
         "ends_at": "2026-11-20T00:00:00Z",
         "notice_seconds": 900,
     }
@@ -658,6 +671,12 @@ def test_session_limits_stop_gateways_before_their_certificates_expire() -> None
     SessionLimitSettings(maximum_seconds=27 * 86_400, drain_grace_seconds=0)
     with pytest.raises(ValidationError):
         SessionLimitSettings(maximum_seconds=27 * 86_400, drain_grace_seconds=1)
+
+
+def test_the_end_notice_is_shorter_than_the_maximum_duration() -> None:
+    SessionLimitSettings(maximum_seconds=901, notice_seconds=900)
+    with pytest.raises(ValidationError, match="notice time"):
+        SessionLimitSettings(maximum_seconds=600)
 
 
 @pytest.mark.parametrize(
