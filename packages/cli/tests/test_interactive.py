@@ -1900,15 +1900,15 @@ def test_the_terminal_announces_the_session_end_and_keeps_the_review_as_it_count
             def titles() -> list[str]:
                 return [notification.title for notification in app._notifications]
 
+            def shows(text: str) -> Callable[[], bool]:
+                return lambda: text in details()
+
             assert "Session Ends" not in details()
             assert titles() == []
             for minutes in (12, 11):
                 now[0] = _SESSION_END.ends_at - timedelta(minutes=minutes)
-                await _wait_for_tui(
-                    pilot,
-                    lambda minutes=minutes: f"{minutes} minutes left" in details(),
-                    description=f"the notice with {minutes} minutes left",
-                )
+                left = f"{minutes} minutes left"
+                await _wait_for_tui(pilot, shows(left), description=f"the notice with {left}")
                 # The countdown leaves the review, its selection and the focus as they are.
                 assert options.highlighted == 1
                 assert options.has_focus
