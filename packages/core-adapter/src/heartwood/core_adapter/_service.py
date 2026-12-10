@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 from collections import deque
@@ -159,6 +160,7 @@ class _ApprovalIntent:
     dispatch_journaled: bool = False
 
 
+_LOGGER = logging.getLogger(__name__)
 _REVIEW_NOT_APPLIED = "not-applied"
 _COMMANDS_REVIEW_MAY_FOLLOW = frozenset(
     {
@@ -1919,47 +1921,58 @@ class SessionService:
 
         The refusal stays delivered whatever happens here: a continuation that fails is
         recorded as an error of the refusal's command that leaves the session's state as
-        it was, and the turn ends.
+        it was, and the turn ends. A failure that cannot be recorded is logged.
         """
-        reason: str | None = None
-        code: str | None = None
+
+        def failed(reason: str, error: BackendErrorEvent | None = None) -> SessionEvent:
+            return self._record_event(
+                EventKind.ERROR_RECORDED,
+                {
+                    "backend_id": self.backend.backend_id,
+                    "command": _kind_value(command.kind),
+                    "command_id": command.command_id,
+                    "group_id": group_id,
+                    **({} if error is None else {"code": error.error_code.value}),
+                    **(
+                        {}
+                        if error is None or error.source_event_id is None
+                        else {"source_event_id": error.source_event_id}
+                    ),
+                    "reason": reason,
+                    "affects_lifecycle": False,
+                },
+            )
+
         try:
             backend_events = self._worker_request(
                 lambda: self.backend.resume(session_id=command.session_id),
                 stale=_WORKER_STOPPED,
             )
-        except Exception:
-            backend_events, reason = (), "the run did not continue after the refused view"
-        # A fatal error, or an earlier outcome that is unknown, keeps its ordinary meaning;
-        # only an error that ends the continuation alone is bound to the refusal's command.
-        bound = [
-            event
-            for event in backend_events
-            if isinstance(event, BackendErrorEvent)
-            and not backend_error_is_fatal(event.error_code.value)
-            and event.error_code != BackendErrorCode.ACTION_OUTCOME_UNKNOWN
-        ]
-        if bound:
-            code = bound[0].error_code.value
-            reason = backend_error_message(bound[0].error_code)
-        events = self._translate_backend_events(
-            tuple(event for event in backend_events if event not in bound)
-        )
-        if reason is not None:
-            events.append(
-                self._record_event(
-                    EventKind.ERROR_RECORDED,
-                    {
-                        "command": _kind_value(command.kind),
-                        "command_id": command.command_id,
-                        "group_id": group_id,
-                        **({} if code is None else {"code": code}),
-                        "reason": reason,
-                        "affects_lifecycle": False,
-                    },
-                )
+            # A fatal error, or an earlier outcome that is unknown, keeps its ordinary
+            # meaning; only an error that ends the continuation alone is bound to the
+            # refusal's command.
+            bound = [
+                event
+                for event in backend_events
+                if isinstance(event, BackendErrorEvent)
+                and not backend_error_is_fatal(event.error_code.value)
+                and event.error_code != BackendErrorCode.ACTION_OUTCOME_UNKNOWN
+            ]
+            events = self._translate_backend_events(
+                tuple(event for event in backend_events if event not in bound)
             )
-        return events
+            if bound:
+                events.append(failed(backend_error_message(bound[0].error_code), bound[0]))
+            return events
+        except Exception as error:
+            try:
+                return [failed("the run did not continue after the refused view")]
+            except Exception:
+                _LOGGER.warning(
+                    "the continuation after a refused view failed and was not recorded: %s",
+                    type(error).__name__,
+                )
+                return []
 
     def _record_presented_view(self, tool_call_id: str) -> tuple[SessionEvent, ...]:
         """Record the view of a ``present_view`` call that ran, from its reviewed arguments.

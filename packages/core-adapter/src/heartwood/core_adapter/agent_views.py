@@ -75,8 +75,8 @@ class ViewRefusal:
     path: str | None
     message: str
     format_error: bool = False
-    """Whether the agent can correct the view: the profile refused it before the turn's
-    view limit was reached."""
+    """Whether the agent can correct the call: the profile refused the view, or the view
+    needs the surfaceId of a current view, before the turn's view limit was reached."""
     repair: int | None = None
     """The repair this refusal starts, counted from one within the turn."""
 
@@ -240,11 +240,14 @@ def _refusal(
         )
     key = _key(record)
     if key not in current and len(current) >= MAX_CURRENT_VIEWS:
-        return refused(
+        # The agent can satisfy this limit by replacing a view, so it may repair the call.
+        return ViewRefusal(
+            action.tool_call_id,
             "VALIDATION_FAILED",
+            "/createSurface/surfaceId",
             f"The session already shows {MAX_CURRENT_VIEWS} agent views; reuse the surfaceId "
             "of a view to replace it",
-            "/createSurface/surfaceId",
+            format_error=True,
         )
     current.add(key)
     return None
@@ -254,7 +257,8 @@ def view_repair(refusal: ViewRefusal, events: Sequence[SessionEvent]) -> ViewRef
     """Return the refusal with the repair it starts, if the agent may still repair the view.
 
     Only a format error is repaired, and at most ``MAX_VIEW_REPAIRS`` times between two
-    researcher messages; the view limits and an unexpected validation failure end the turn.
+    researcher messages; the turn's view limit and an unexpected validation failure end
+    the turn.
     """
     if not refusal.format_error:
         return refusal

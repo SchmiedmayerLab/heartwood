@@ -171,7 +171,7 @@ A set that also holds an outside operation, a result release or a tool bound to 
 
 ### View Repair
 
-A view that the profile refuses is a format error, which the agent can correct.
+A view that the profile refuses is a format error, which the agent can correct, and so is a new view beyond the current-view limit, which the agent can turn into a replacement by reusing a `surfaceId`.
 When the gateway itself refuses a set for a format error, it continues the agent's run, so the model receives the refusal as the call's result and can call `present_view` again with a corrected view.
 The refusal text then ends with `Correct the view and call present_view again.`
 
@@ -179,12 +179,14 @@ The refusal text then ends with `Correct the view and call present_view again.`
 |---|---|---|
 | The call does not pass exactly one `view` argument, or the view is not JSON | `VALIDATION_FAILED` | Yes, unless the turn already presented its 4 views |
 | `validate_view` refuses the view, including its document limits | `VALIDATION_FAILED`, `INTEGRITY_ERROR` or the `a2ui-core` code | Yes, unless the turn already presented its 4 views |
-| A view limit: views between two researcher messages or current views | `VALIDATION_FAILED` | No |
+| A new view beyond the 8 current views | `VALIDATION_FAILED` | Yes, unless the turn already presented its 4 views |
+| The 4 views between two researcher messages are already presented | `VALIDATION_FAILED` | No; no call can succeed before the researcher writes |
 | Validation fails unexpectedly | `VALIDATION_FAILED` | No |
 
 The gateway continues at most two runs between two researcher messages; a later refusal ends the turn, and the agent reads it when the researcher next writes.
 A refusal in a decision of the researcher, for a set that waited because it holds outside work, ends the turn, and so does a researcher's rejection of a valid view.
-The decision's `refusal` records `format_error` and `repair`, the number of the repair within the turn, or `null` when the refusal asks for no repair.
+The decision's `refusal` records `format_error` and `repair`, the number of the repair the decision started within the turn, or `null` when the refusal asks for no repair.
+`repair` is recorded with the decision before the refusal is delivered, so a repair counts toward the bound even when no continuation follows, such as after a restart that interrupted the delivery or a continuation that failed.
 
 The continuation is authorized like a resumed turn, before the refusal is sent.
 The gateway records a model route decision for the refusal's command, the workflow's run and stage limits apply, and a refused authorization ends the turn with a refusal that asks for no repair.
