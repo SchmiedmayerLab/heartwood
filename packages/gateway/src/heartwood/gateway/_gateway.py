@@ -171,10 +171,12 @@ from heartwood.gateway._session_catalog import (
     SessionCatalogError,
 )
 from heartwood.gateway._session_projection import (
+    ProjectionSessionEnd,
     SessionLifecycle,
     SessionProjection,
     command_unavailable_reason,
     project_session,
+    projection_session_end,
 )
 from heartwood.gateway._skill_settings import SkillManager, SkillSettingsError
 from heartwood.gateway._startup import InterfaceKind, StartupPlan, plan_startup
@@ -1789,6 +1791,7 @@ class SessionGateway:
                 stream_epoch=self._stream_epoch,
                 stream_revision=self._stream_revisions.get(session_id, 0),
                 parallel_reviews_available=self._parallel_review_preparer is not None,
+                session_end=self._session_end(),
             )
 
     @gateway_operation
@@ -3264,6 +3267,7 @@ class SessionGateway:
                     stream_epoch=self._stream_epoch,
                     stream_revision=self._stream_revisions.get(session_id, 0),
                     parallel_reviews_available=self._parallel_review_preparer is not None,
+                    session_end=self._session_end(),
                 ),
             )
 
@@ -3338,6 +3342,11 @@ class SessionGateway:
             return read_manifest_sha256(deployment.manifest) == deployment.manifest_sha256
         except DeploymentError:
             return False
+
+    def _session_end(self) -> ProjectionSessionEnd | None:
+        """Return when the platform stops this gateway, as its manifest sets it."""
+        end = None if self._deployment is None else self._deployment.session_end
+        return None if end is None else projection_session_end(end.ends_at, end.notice_seconds)
 
     @_serialized_state
     def _deployment_change_refusal(self) -> str | None:

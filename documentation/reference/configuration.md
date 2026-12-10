@@ -152,6 +152,7 @@ checkpoint_evidence = false
 | `[identity]` | Optional OpenID Connect client and researcher; required by `identity-proxy` ingress and refused with every other mode; see [Identity](#identity) |
 | `[planning]` | Optional planning service and platform launch context; requires `[identity]`; see [Planning Service](#planning-service) |
 | `[activity_listener]` | Optional listener for the platform's activity and drain calls; see [Activity Listener](#activity-listener) |
+| `[session_end]` | Optional time at which the platform stops the gateway; see [Session End](#session-end) |
 
 Any other key, at any level, is rejected.
 The manifest must be an absolute path that traverses no symbolic link, lie outside the research directory and the state root, be a regular file of at most 64 KiB owned by root or the gateway user, and not be writable by group or others.
@@ -485,6 +486,25 @@ reopen_after_seconds = 120
 
 The three files follow the [rules for operator files](#identity), and the gateway does not start when they do not load as a TLS 1.3 server context.
 [Activity Listener](../operate/security.md#activity-listener) describes the caller authentication.
+
+### Session End
+
+The `[session_end]` table names the time at which the platform stops the gateway, such as the end of a maximum session duration.
+Without it, sessions have no set end.
+
+```toml
+[session_end]
+ends_at = "2026-03-02T22:00:00Z"
+notice_seconds = 900
+```
+
+| Key | Requirement |
+|---|---|
+| `ends_at` | Time with a UTC offset, as a TOML date-time or an RFC 3339 string |
+| `notice_seconds` | Seconds before `ends_at` from which the terminal, browser and notebook show a notice of the end, from 1 to 86400 |
+
+The session projection carries the end as `sessionEnd`, with `endsAt`, `noticeAt` and `finalNoticeAt`; from `finalNoticeAt`, five minutes before the end or at `noticeAt` if that is later, the interfaces show the notice again more prominently.
+The gateway does not stop itself at that time; the platform stops it.
 
 ## Credential Binding Names
 

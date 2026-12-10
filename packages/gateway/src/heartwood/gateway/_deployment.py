@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from heartwood.adapters.platform import select_platform_adapter
 from heartwood.gateway._activity_settings import ActivityListenerDeployment
@@ -73,6 +73,7 @@ _OPTIONAL_FIELDS = {
     "planning",
     "identity",
     "activity_listener",
+    "session_end",
 }
 
 
@@ -92,6 +93,16 @@ class DeploymentRequirements(BaseModel):
     # A separately mediated executor: the complete agent worker runs in the sandbox.
     isolated_worker: bool = False
     checkpoint_evidence: bool = False
+
+
+class SessionEndDeployment(BaseModel):
+    """The manifest's ``[session_end]`` table: when the platform stops this gateway."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ends_at: AwareDatetime
+    # How long before the end the interfaces show the researcher a notice.
+    notice_seconds: int = Field(ge=1, le=86_400)
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +125,8 @@ class ProjectDeployment:
     platform_launch: PlatformLaunchContext | None = None
     # The platform's activity and drain listener; absent, the gateway serves no listener.
     activity_listener: ActivityListenerDeployment | None = None
+    # When the platform stops the gateway; absent, the session has no set end.
+    session_end: SessionEndDeployment | None = None
     manifest: Path | None = None
     manifest_sha256: str | None = None
 
@@ -332,6 +345,7 @@ def _read_manifest(
             if "activity_listener" in record
             else None
         ),
+        session_end=_session_end(record["session_end"]) if "session_end" in record else None,
         manifest=resolved,
         manifest_sha256=hashlib.sha256(content.encode()).hexdigest(),
     )
@@ -357,6 +371,20 @@ def _identity(table: object, project: ProjectContext) -> IdentityDeployment:
     if identity.ca_file is not None:
         validate_operator_file(identity.ca_file, project)
     return identity
+
+
+def _session_end(table: object) -> SessionEndDeployment:
+    """Load the session end table."""
+    try:
+        return SessionEndDeployment.model_validate(table)
+    except ValidationError as error:
+        details = "; ".join(
+            f"{'.'.join(str(part) for part in item['loc']) or 'session_end'}: {item['msg']}"
+            for item in error.errors(include_input=False, include_url=False)
+        )
+        raise DeploymentError(
+            "deployment-manifest", f"invalid session_end table: {details}"
+        ) from None
 
 
 def _activity_listener(table: object, project: ProjectContext) -> ActivityListenerDeployment:
