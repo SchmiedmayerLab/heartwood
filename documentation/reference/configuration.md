@@ -489,7 +489,7 @@ The three files follow the [rules for operator files](#identity), and the gatewa
 
 ### Session End
 
-The `[session_end]` table names the time at which the platform stops the gateway, such as the end of a maximum session duration.
+The `[session_end]` table names the end of the platform's maximum session duration, at which the platform stops the gateway.
 Without it, sessions have no set end.
 
 ```toml

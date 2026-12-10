@@ -856,7 +856,7 @@ def format_runtime_lines(
     lines.extend(format_workflow_lines(projection))
     end = session_end_notice(projection.session_end, now or datetime.now(UTC))
     if end is not None:
-        lines.append(f"Notice: {end.label}: {end.detail}")
+        lines.append(f"Notice: {end.text()}")
     if projection.researcher_notice is not None:
         lines.append(
             f"Notice: {terminal_safe_text(projection.researcher_notice.label)}: "

@@ -415,7 +415,18 @@ class SessionEndNotice:
 
     label: str
     detail: str
+    # The time left, which changes every minute; None once the end is reached.
+    remaining: str | None
     final: bool
+
+    @property
+    def message(self) -> str:
+        """Return the time left and the detail."""
+        return self.detail if self.remaining is None else f"{self.remaining}. {self.detail}"
+
+    def text(self) -> str:
+        """Return the notice as one line."""
+        return f"{self.label}: {self.message}"
 
 
 def session_end_notice(end: ProjectionSessionEnd | None, now: datetime) -> SessionEndNotice | None:
@@ -426,24 +437,16 @@ def session_end_notice(end: ProjectionSessionEnd | None, now: datetime) -> Sessi
         return SessionEndNotice(
             "Session Ending",
             "The maximum session duration was reached, and the platform stops this session.",
+            remaining=None,
             final=True,
         )
     minutes = math.ceil((end.ends_at - now).total_seconds() / 60)
-    at = end.ends_at.astimezone(UTC).strftime("%H:%M UTC")
-    kept = (
-        "the platform stops this session, also while the agent works. "
-        "Files and the session history stay for the next launch."
-    )
-    if now >= end.final_notice_at:
-        return SessionEndNotice(
-            f"Session Ends in {minutes} Minute{'' if minutes == 1 else 's'}",
-            f"At {at} {kept}",
-            final=True,
-        )
     return SessionEndNotice(
-        f"Session Ends at {at}",
-        f"In {minutes} minute{'' if minutes == 1 else 's'} {kept}",
-        final=False,
+        f"Session Ends at {end.ends_at.astimezone(UTC).strftime('%H:%M UTC')}",
+        "The platform stops this session at its maximum duration, also while the agent "
+        "works. Files and the session history stay for the next launch.",
+        remaining=f"{minutes} minute{'' if minutes == 1 else 's'} left",
+        final=now >= end.final_notice_at,
     )
 
 

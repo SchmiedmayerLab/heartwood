@@ -2334,18 +2334,21 @@ def test_the_session_end_notice_shows_from_its_notice_time_and_turns_final_near_
     assert first is not None
     assert not first.final
     assert first.label == "Session Ends at 00:00 UTC"
-    assert "In 15 minutes" in first.detail
+    assert first.remaining == "15 minutes left"
+    assert first.text().startswith("Session Ends at 00:00 UTC: 15 minutes left. The platform")
     final = at(4.5)
     assert final is not None
     assert final.final
-    assert final.label == "Session Ends in 5 Minutes"
+    # The label stays the same, so an interface can announce the final notice once.
+    assert (final.label, final.detail) == (first.label, first.detail)
+    assert final.remaining == "5 minutes left"
     one = at(0.5)
     assert one is not None
-    assert one.label == "Session Ends in 1 Minute"
+    assert one.remaining == "1 minute left"
     ended = at(0)
     assert ended is not None
     assert ended.final
-    assert ended.label == "Session Ending"
+    assert (ended.label, ended.remaining) == ("Session Ending", None)
     # A notice time shorter than the final one makes the first notice final.
     short = projection_session_end(end.ends_at, 120)
     early = session_end_notice(short, short.notice_at)

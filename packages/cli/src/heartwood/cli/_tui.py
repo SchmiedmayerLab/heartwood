@@ -56,6 +56,7 @@ from heartwood.cli._workspace_presentation import (
 )
 from heartwood.gateway import (
     ActionSettingsError,
+    SessionEndNotice,
     SessionProjection,
     action_arguments_label,
     action_mode_label,
@@ -314,7 +315,8 @@ class HeartwoodTerminalApp(App[None]):
     ) -> None:
         super().__init__()
         self._clock = clock
-        # Whether the shown session end notice is the final one, once a notice was shown.
+        # The session end notice last rendered, and whether the last announced one was final.
+        self._session_end: SessionEndNotice | None = None
         self._session_end_final: bool | None = None
         for theme in (HEARTWOOD_DARK_THEME, HEARTWOOD_LIGHT_THEME):
             self.register_theme(theme)
@@ -530,12 +532,11 @@ class HeartwoodTerminalApp(App[None]):
         ):
             return
         approval = projection.pending_approval
-        # The session end notice changes with time alone, so it renders the details again.
         end = session_end_notice(projection.session_end, self._clock())
         if end is not None and end.final is not self._session_end_final:
             self._session_end_final = end.final
             self.notify(
-                end.detail,
+                end.message,
                 title=end.label,
                 severity="error" if end.final else "warning",
                 timeout=30,
@@ -548,7 +549,6 @@ class HeartwoodTerminalApp(App[None]):
             projection.lifecycle.status,
             None if approval is None else approval.group_id,
             0 if approval is None else len(approval.actions),
-            end,
         )
         if force or signature != self._projection_signature:
             was_running = (
@@ -572,6 +572,11 @@ class HeartwoodTerminalApp(App[None]):
             self._sync_runtime_status(projection)
         else:
             self._projection = projection
+            if end != self._session_end:
+                # The notice changes with time alone; only the details render again, so
+                # the review, its selection and the focus stay as they are.
+                self._sync_projection_details(projection)
+        self._session_end = end
         if projection.workspace_revision != self._workspace_revision:
             self._workspace_revision = projection.workspace_revision
             self._request_workspace_overview()

@@ -1849,19 +1849,17 @@ def test_plain_output_shows_the_session_end_from_its_notice_time() -> None:
     projection = SessionProjection(
         session_id="ending", event_count=0, revision=-1, session_end=_SESSION_END
     )
-    before = "\n".join(
-        format_projection_lines(projection, now=_SESSION_END.ends_at - timedelta(minutes=20))
-    )
-    assert "Session Ends" not in before
-    notice = "\n".join(
-        format_projection_lines(projection, now=_SESSION_END.ends_at - timedelta(minutes=12))
-    )
-    assert "Notice: Session Ends at 00:00 UTC: " in notice
-    assert "In 12 minutes" in notice
-    final = "\n".join(
-        format_projection_lines(projection, now=_SESSION_END.ends_at - timedelta(minutes=3))
-    )
-    assert "Notice: Session Ends in 3 Minutes: " in final
+
+    def rendered(minutes: int) -> str:
+        return "\n".join(
+            format_projection_lines(
+                projection, now=_SESSION_END.ends_at - timedelta(minutes=minutes)
+            )
+        )
+
+    assert "Session Ends" not in rendered(20)
+    assert "Notice: Session Ends at 00:00 UTC: 12 minutes left. The platform stops" in rendered(12)
+    assert "Notice: Session Ends at 00:00 UTC: 3 minutes left. " in rendered(3)
 
 
 class _EndingSession(InteractiveSession):
@@ -1871,16 +1869,29 @@ class _EndingSession(InteractiveSession):
         return super().replay().model_copy(update={"session_end": _SESSION_END})
 
 
-def test_the_terminal_announces_the_session_end_and_again_near_it(tmp_path: Path) -> None:
-    gateway = SessionGateway(project=ProjectContext(tmp_path), env={})
+def test_the_terminal_announces_the_session_end_and_keeps_the_review_as_it_counts_down(
+    tmp_path: Path,
+) -> None:
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={}, backend_id="deterministic")
+    gateway.start()
     now = [_SESSION_END.ends_at - timedelta(minutes=20)]
 
     async def exercise() -> None:
         app = HeartwoodTerminalApp(_EndingSession(gateway, session_id="ending"), lambda: now[0])
         async with app.run_test(size=(100, 30)) as pilot:
+            composer = app.query_one("#composer", Input)
+            await _wait_for_tui(pilot, lambda: composer.has_focus, description="the composer")
+            composer.value = "inspect the synthetic workspace"
+            await pilot.press("enter")
+            options = app.query_one("#approval-options", OptionList)
             await _wait_for_tui(
-                pilot, lambda: app._projection is not None, description="the projection"
+                pilot,
+                lambda: app.query_one("#approval", Vertical).display and options.has_focus,
+                description="the action review",
             )
+            # The researcher moves to Allow Once and has not decided yet.
+            await pilot.press("down")
+            assert options.highlighted == 1
 
             def details() -> str:
                 log = app.query_one("#projection-details", RichLog)
@@ -1891,23 +1902,24 @@ def test_the_terminal_announces_the_session_end_and_again_near_it(tmp_path: Path
 
             assert "Session Ends" not in details()
             assert titles() == []
-            now[0] = _SESSION_END.ends_at - timedelta(minutes=12)
-            await _wait_for_tui(
-                pilot, lambda: "In 12 minutes" in details(), description="the first notice"
-            )
-            assert titles() == ["Session Ends at 00:00 UTC"]
-            now[0] = _SESSION_END.ends_at - timedelta(minutes=11)
-            await _wait_for_tui(
-                pilot, lambda: "In 11 minutes" in details(), description="the countdown"
-            )
+            for minutes in (12, 11):
+                now[0] = _SESSION_END.ends_at - timedelta(minutes=minutes)
+                await _wait_for_tui(
+                    pilot,
+                    lambda minutes=minutes: f"{minutes} minutes left" in details(),
+                    description=f"the notice with {minutes} minutes left",
+                )
+                # The countdown leaves the review, its selection and the focus as they are.
+                assert options.highlighted == 1
+                assert options.has_focus
             assert titles() == ["Session Ends at 00:00 UTC"]
             now[0] = _SESSION_END.ends_at - timedelta(minutes=4)
             await _wait_for_tui(
-                pilot,
-                lambda: "Session Ends in 4 Minutes" in details(),
-                description="the final notice",
+                pilot, lambda: "4 minutes left" in details(), description="the final notice"
             )
-            assert titles()[-1] == "Session Ends in 4 Minutes"
+            assert titles() == ["Session Ends at 00:00 UTC", "Session Ends at 00:00 UTC"]
+            assert [n.severity for n in app._notifications] == ["warning", "error"]
+            assert options.highlighted == 1
 
     try:
         asyncio.run(exercise())

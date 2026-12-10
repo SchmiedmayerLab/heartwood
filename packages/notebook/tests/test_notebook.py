@@ -1363,7 +1363,7 @@ def test_the_status_shows_the_session_end_from_its_notice_time() -> None:
         )
 
     assert not any(item.startswith("Session Ends") for item in runtime(20))
-    assert runtime(10)[1].startswith("Session Ends at 00:00 UTC: In 10 minutes the platform stops")
-    assert runtime(2)[1].startswith("Session Ends in 2 Minutes: ")
+    assert runtime(10)[1].startswith("Session Ends at 00:00 UTC: 10 minutes left. The platform")
+    assert runtime(2)[1].startswith("Session Ends at 00:00 UTC: 2 minutes left. ")
     plain = SessionProjection(session_id="plain", event_count=0, revision=-1)
     assert build_view_model(plain).session_end_notice is None
