@@ -267,21 +267,12 @@ class LongChecks:
 def long_checks(cluster: Cluster, probe_pod: str) -> Iterator[LongChecks]:
     """Open the event streams and start the long agent turn, together."""
     with ExitStack() as stack:
-        # Both gateways run before the turn starts, so the turn's time counts only the checks.
-        turn_gateway = stack.enter_context(_gateway(cluster, probe_pod, "researcher-two", "other"))
+        # A sign-in is no activity, so each gateway goes straight to its work after its
+        # launch: the first opens its streams, the second starts its turn. The turn's time
+        # counts only the checks.
         gateway = stack.enter_context(
             _gateway(cluster, probe_pod, "researcher-one", "other", delete=False)
         )
-        turn_gateway.connect(_ROUTE, _MODEL)
-        before = len(turn_gateway.events())
-        turn_gateway.command("chat", {"prompt": _command_script(_TURN_SECONDS)})
-        group = turn_gateway.wait(lambda events: pending_group(events[before:]))
-        # The command can start before the approval answers.
-        started = time.monotonic()
-        turn_gateway.command("approve", {"target_type": "action-set", "target_id": group})
-        uid = turn_gateway.uid()
-        assert uid is not None
-
         gateway.create_conversation()
         headers = stack.enter_context(
             private_file(
@@ -299,6 +290,17 @@ def long_checks(cluster: Cluster, probe_pod: str) -> Iterator[LongChecks]:
             gateway, headers, ["--http1.1"], events.replace("https://", "wss://", 1)
         )
         stack.callback(websocket.close)
+
+        turn_gateway = stack.enter_context(_gateway(cluster, probe_pod, "researcher-two", "other"))
+        turn_gateway.connect(_ROUTE, _MODEL)
+        before = len(turn_gateway.events())
+        turn_gateway.command("chat", {"prompt": _command_script(_TURN_SECONDS)})
+        group = turn_gateway.wait(lambda events: pending_group(events[before:]))
+        # The command can start before the approval answers.
+        started = time.monotonic()
+        turn_gateway.command("approve", {"target_type": "action-set", "target_id": group})
+        uid = turn_gateway.uid()
+        assert uid is not None
         yield LongChecks(Streams(gateway, sse, websocket), Turn(turn_gateway, started, uid))
 
 
