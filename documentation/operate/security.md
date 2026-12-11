@@ -277,6 +277,7 @@ It replaces the launch link: every API request, server-sent event stream and Web
 
 A browser that opens the gateway's URL is redirected to `identity/login` and from there to the provider's authorization endpoint with a `state`, a `nonce` and a PKCE challenge.
 The gateway seals these values into the `heartwood-sign-in` cookie with a key that exists only in its process, and keeps no record of a sign-in in progress.
+A gateway at the root of an `https` public origin names its cookies `__Host-heartwood-sign-in` and `__Host-heartwood-login`, so the browser accepts them only from that origin; a gateway under a base path or on an `http` origin uses the names without the prefix.
 The provider returns the browser to `oauth_callback`, which accepts the request only with that cookie, unaltered, at most ten minutes old, with a `state` equal to the sealed one and not used before.
 The gateway then redeems the code with its client secret, verifies the ID token and removes the cookie.
 The gateway accepts RS256 and ES256 signatures made with the provider's published keys, and requires the configured issuer, an audience that names its client, an unexpired lifetime, the `nonce` of this sign-in and the bound subject.
@@ -355,7 +356,7 @@ A deployment with `[identity]` should therefore also configure a worker.
 - A restart of the gateway ends every sign-in, and the researcher signs in again.
 - The gateway holds at most eight sign-ins and drops the oldest beyond that.
 - A sign-in completes only in the browser that started it; a second sign-in started in the same browser replaces the first.
-- The `heartwood-login` cookie that the callback sets for one minute authorizes nothing; it lets the page load once so that it can exchange the launch token.
+- The login cookie that the callback sets for one minute authorizes nothing; it lets the page load once so that it can exchange the launch token.
 - The launch token in the URL fragment and the capability in the browser's session storage are readable by every script on the gateway's origin.
 - Gateways of several researchers that share one origin under different paths are therefore separated only while nothing else on that origin serves pages a researcher controls.
 - Static responses forbid framing, so another page cannot embed the gateway; a script on the same origin can still open the gateway in another window and read its launch token.

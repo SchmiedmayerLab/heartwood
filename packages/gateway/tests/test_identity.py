@@ -1942,6 +1942,46 @@ def test_the_lifespan_runs_the_session_checks_at_the_manifest_interval(tmp_path:
     assert not any(thread.name == "heartwood-session-checks" for thread in threading.enumerate())
 
 
+@pytest.mark.parametrize(
+    ("origin", "base", "prefix"),
+    [
+        ("https://research.example.test", "/", "__Host-"),
+        ("https://research.example.test", _BASE, ""),
+        ("http://127.0.0.1:8765", "/", ""),
+    ],
+    ids=["https-root", "https-base-path", "loopback"],
+)
+def test_gateway_cookies_take_the_host_prefix_only_at_the_root_of_an_https_origin(
+    tmp_path: Path, origin: str, base: str, prefix: str
+) -> None:
+    provider = _Provider()
+    access = _access(tmp_path, provider, ingress=_ingress(origin=origin, base=base))
+    attributes = f"Path={base}; HttpOnly; SameSite=Lax" + (
+        "; Secure" if origin.startswith("https://") else ""
+    )
+
+    started = _get(access, "/identity/login")
+    assert started.cookies[0].startswith(f"{prefix}heartwood-sign-in=")
+    assert started.cookies[0].endswith(f"; Max-Age=600; {attributes}")
+    completed = _finish(access, started, provider.authorize(started.location))
+    assert completed.status_code == 302
+    assert completed.cookies == (
+        f"{prefix}heartwood-sign-in=; Max-Age=0; {attributes}",
+        f"{prefix}heartwood-login=1; Max-Age=60; {attributes}",
+    )
+    assert _route(access, "/", cookie=f"{prefix}heartwood-login=1") is None
+    # The marker under the other name does not let the index document through.
+    other = "heartwood-login=1" if prefix else "__Host-heartwood-login=1"
+    assert _route(access, "/", cookie=other) == _get(access, "/")
+    # The callback reads the sign-in cookie only under the name the gateway set.
+    renamed = _sealed(started).replace(f"{prefix}heartwood-sign-in=", "renamed=")
+    again = _get(access, "/identity/login")
+    callback = provider.authorize(again.location)
+    response = _route(access, "/oauth_callback", callback, cookie=renamed)
+    assert response is not None
+    assert response.status_code == 403
+
+
 def test_the_index_document_is_served_only_after_the_sign_in_marker(tmp_path: Path) -> None:
     provider = _Provider()
     ingress = _ingress(origin="http://research.example.test", base="/")

@@ -62,6 +62,9 @@ CALLBACK_PATH = IDENTITY_CALLBACK_PATH
 SIGN_IN_COOKIE = "heartwood-sign-in"
 # Lets the index document load once after a sign-in; it authorizes nothing.
 LOGIN_COOKIE = "heartwood-login"
+# A gateway at the root of an https origin gives both cookies this prefix, with which a
+# browser accepts them only from that origin, with Secure and Path=/ and without Domain.
+_HOST_COOKIE_PREFIX = "__Host-"
 
 # Asymmetric signatures only: a token never selects an unsigned or shared-secret algorithm.
 _ALGORITHMS = ("RS256", "ES256")
@@ -262,9 +265,13 @@ class IdentityAccess:
             raise IngressConfigurationError(
                 "identity-proxy ingress requires an ASCII external origin and base path"
             )
+        secure = ingress.external_origin.startswith("https://")
         self._cookie_attributes = f"Path={ingress.external_base_path}; HttpOnly; SameSite=Lax" + (
-            "; Secure" if ingress.external_origin.startswith("https://") else ""
+            "; Secure" if secure else ""
         )
+        prefix = _HOST_COOKIE_PREFIX if secure and ingress.external_base_path == "/" else ""
+        self._sign_in_cookie = f"{prefix}{SIGN_IN_COOKIE}"
+        self._login_cookie = f"{prefix}{LOGIN_COOKIE}"
         self._check_seconds = float(deployment.session_check_seconds)
         # The key lives as long as the process, so a restart ends every sign-in in progress.
         self._seal = Fernet(Fernet.generate_key())
@@ -507,7 +514,10 @@ class IdentityAccess:
     ) -> AccessResponse | None:
         """Start a sign-in, complete one, or send the index document's reader to sign in."""
         if method == "POST" and path == "/logout":
-            cookies = (self._cookie(LOGIN_COOKIE, "", 0), self._cookie(SIGN_IN_COOKIE, "", 0))
+            cookies = (
+                self._cookie(self._login_cookie, "", 0),
+                self._cookie(self._sign_in_cookie, "", 0),
+            )
             with self._lock:
                 for value in headers.get(CAPABILITY_HEADER, ()):
                     if self._logins.pop(value.strip(), None) is not None:
@@ -524,7 +534,7 @@ class IdentityAccess:
             return AccessResponse(error.status_code, check_id="gateway-identity-provider")
         except _SignInRefusedError:
             return AccessResponse(403, check_id=self.refusal_check)
-        if path == "/" and _cookie_value(headers, LOGIN_COOKIE) != "1":
+        if path == "/" and _cookie_value(headers, self._login_cookie) != "1":
             return AccessResponse(302, location=f"{self._base_url}{LOGIN_PATH}")
         return None
 
@@ -729,7 +739,9 @@ class IdentityAccess:
         return AccessResponse(
             302,
             location=f"{endpoint}{'&' if '?' in endpoint else '?'}{query}",
-            cookies=(self._cookie(SIGN_IN_COOKIE, sealed.decode(), _SIGN_IN_LIFETIME_SECONDS),),
+            cookies=(
+                self._cookie(self._sign_in_cookie, sealed.decode(), _SIGN_IN_LIFETIME_SECONDS),
+            ),
         )
 
     def _complete_sign_in(
@@ -779,8 +791,8 @@ class IdentityAccess:
             302,
             location=f"{self._base_url}/#{urlencode({'launch': launch_token})}",
             cookies=(
-                self._cookie(SIGN_IN_COOKIE, "", 0),
-                self._cookie(LOGIN_COOKIE, "1", _LAUNCH_LIFETIME_SECONDS),
+                self._cookie(self._sign_in_cookie, "", 0),
+                self._cookie(self._login_cookie, "1", _LAUNCH_LIFETIME_SECONDS),
             ),
         )
 
@@ -795,7 +807,7 @@ class IdentityAccess:
         """
         try:
             now = self._clock()
-            sealed = _cookie_value(headers, SIGN_IN_COOKIE).encode()
+            sealed = _cookie_value(headers, self._sign_in_cookie).encode()
             started, nonce, verifier = json.loads(
                 self._seal.decrypt_at_time(sealed, _SIGN_IN_LIFETIME_SECONDS, int(now))
             )
