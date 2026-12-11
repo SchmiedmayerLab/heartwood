@@ -280,8 +280,9 @@ def token_request(
     *,
     endpoint: str = "token",
     basic: tuple[str, str] | None = None,
+    realm_endpoint: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Send a form to an endpoint of the realm.
+    """Send a form to an endpoint of the realm, or to ``realm_endpoint`` when given.
 
     With ``basic``, the client authenticates with HTTP Basic, as the gateway does, and
     the header reaches curl through a file that only the probe reads.
@@ -296,14 +297,17 @@ def token_request(
                 private_file(cluster, pod, f"Authorization: Basic {credentials}")
             )
             arguments += ["--header", f"@{path}"]
-        output = curl(cluster, pod, *arguments, f"{REALM}/{endpoint}", text_input=urlencode(form))
+        url = realm_endpoint or f"{REALM}/{endpoint}"
+        output = curl(cluster, pod, *arguments, url, text_input=urlencode(form))
     text, _, status = output.rpartition("\n")
     body = json.loads(text)
     assert isinstance(body, dict)
     return int(status), body
 
 
-def device_sign_in(cluster: Cluster, pod: str, *, username: str, scope: str) -> dict[str, Any]:
+def device_sign_in(
+    cluster: Cluster, pod: str, *, username: str, scope: str, password: str | None = None
+) -> dict[str, Any]:
     """Sign a researcher in with the device authorization grant of the command line client.
 
     The researcher approves the code in a browser, here curl with a cookie jar, and the
@@ -319,7 +323,8 @@ def device_sign_in(cluster: Cluster, pod: str, *, username: str, scope: str) -> 
         page = curl(cluster, pod, *cookies, grant["verification_uri_complete"])
         form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
         assert form is not None, page[:400]
-        password = secret(cluster, PLATFORM, "keycloak-researchers", username)
+        if password is None:
+            password = secret(cluster, PLATFORM, "keycloak-researchers", username)
         page = curl(
             cluster,
             pod,

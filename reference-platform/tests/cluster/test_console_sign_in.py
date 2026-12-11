@@ -15,8 +15,11 @@ bound to 60 seconds. The test of the gateways' re-check after a console sign-out
 from __future__ import annotations
 
 import json
+import secrets
 import time
+import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import console
@@ -26,12 +29,15 @@ from hub import Browser
 from identity import (
     CONTROL,
     FIRST,
+    KEYCLOAK,
     PLATFORM,
+    claims,
     device_sign_in,
     load_researcher_identifiers,
     probe,
     request,
     researcher,
+    token_request,
 )
 from kube import Cluster
 from test_platform_operations import _console_token
@@ -168,6 +174,24 @@ def test_a_non_member_is_refused_at_the_control_service(cluster: Cluster, pod: s
     assert (status, answer) == (403, {"error": "the session belongs to another researcher"})
 
 
+def _waiting_request(cluster: Cluster, pod: str) -> int:
+    """Submit an allocation request of the second researcher, which an administrator decides."""
+    token = _console_token(cluster, pod, "researcher-two")
+    change = {"kind": "allocation.request", "project": "demo", "category": "compute"}
+    change["amount"] = f"{secrets.randbelow(1000) + 60}"
+    status, answer = request(
+        cluster, pod, "POST", f"{CONTROL}/v1/requests/proposals", token, {"change": change}
+    )
+    assert status == 200, answer
+    body = {"change": change, "operation_id": str(uuid.uuid4())}
+    status, answer = request(cluster, pod, "POST", f"{CONTROL}/v1/requests", token, body)
+    assert status == 200, answer
+    assert answer["state"] == "waiting"
+    sequence = answer["request"]
+    assert isinstance(sequence, int)
+    return sequence
+
+
 def test_an_old_sign_in_is_refused_until_a_fresh_one(cluster: Cluster, pod: str) -> None:
     bound = _bound(cluster)
     browser = Browser(cluster, pod, "researcher-one")
@@ -177,6 +201,10 @@ def test_an_old_sign_in_is_refused_until_a_fresh_one(cluster: Cluster, pod: str)
         browser, "/api/operations", _ALLOCATION, csrf=console.csrf(browser)
     )
     assert status == 200, answer
+    waiting = _waiting_request(cluster, pod)
+    decision = f"/api/requests/{waiting}/decision"
+    # A command line token of the administrator, taken before the bound passes.
+    device = device_sign_in(cluster, pod, username="researcher-one", scope="openid svc-console")
     time.sleep(bound + 2)
     status, answer = console.change(
         browser, "/api/operations", _ALLOCATION, csrf=console.csrf(browser)
@@ -185,10 +213,17 @@ def test_an_old_sign_in_is_refused_until_a_fresh_one(cluster: Cluster, pod: str)
     assert answer["code"] == "sign-in-not-recent"
     assert answer["sign_in_url"] == f"{CONSOLE}/oauth/sign-in?fresh=1"
     status, answer = console.change(
-        browser, "/api/requests/0/decision", {"decision": "deny"}, csrf=console.csrf(browser)
+        browser, decision, {"decision": "deny"}, csrf=console.csrf(browser)
     )
     assert status == 403, answer
     assert answer["code"] == "sign-in-not-recent"
+    # The cached command line token is refused the same way, with the fresh sign-in.
+    status, answer = request(
+        cluster, pod, "POST", f"{CONSOLE}{decision}", device["access_token"], {"decision": "deny"}
+    )
+    assert status == 403, answer
+    assert answer["code"] == "sign-in-not-recent"
+    assert answer["sign_in_url"] == f"{CONSOLE}/oauth/sign-in?fresh=1"
     # The fresh sign-in shows the password form within the live Keycloak session.
     status, started, _ = console.fetch(browser, f"{CONSOLE}/oauth/sign-in?fresh=1")
     assert status == 302
@@ -200,11 +235,11 @@ def test_an_old_sign_in_is_refused_until_a_fresh_one(cluster: Cluster, pod: str)
         browser, "/api/operations", _ALLOCATION, csrf=console.csrf(browser)
     )
     assert status == 200, answer
-    # The decision passes the bound now and finds no such request.
     status, answer = console.change(
-        browser, "/api/requests/0/decision", {"decision": "deny"}, csrf=console.csrf(browser)
+        browser, decision, {"decision": "deny"}, csrf=console.csrf(browser)
     )
-    assert (status, answer) == (404, {"error": "no such request"})
+    assert status == 200, answer
+    assert answer["state"] == "denied"
 
 
 def test_a_command_line_token_for_the_console_alone_is_accepted(cluster: Cluster, pod: str) -> None:
@@ -221,6 +256,88 @@ def test_a_command_line_token_for_the_console_alone_is_accepted(cluster: Cluster
     # A project token is for that project's gateways alone.
     project = device_sign_in(cluster, pod, username="researcher-one", scope="openid project-demo")
     assert requests(project["access_token"])[0] == 401
+
+
+@contextmanager
+def _runtime_account(cluster: Cluster, pod: str) -> Iterator[tuple[str, str]]:
+    """Create an account through Keycloak's admin API, as an administrator would.
+
+    Such an account has the realm's default roles, which add the ``account`` audience to
+    tokens of clients with full scope. The test signs in with a temporary administrator
+    client that ``kc.sh bootstrap-admin`` creates in the master realm, and removes the
+    account and the client afterwards. Yields the user name and password.
+    """
+    client_id = f"hw-test-admin-{secrets.token_hex(4)}"
+    client_secret = secrets.token_urlsafe(24)
+    created = cluster.kubectl(
+        "exec",
+        "--stdin",
+        f"--namespace={PLATFORM}",
+        "deployment/keycloak",
+        "--",
+        "sh",
+        "-c",
+        "read -r SECRET && export SECRET && /opt/keycloak/bin/kc.sh bootstrap-admin service"
+        f" --client-id {client_id} --client-secret:env=SECRET --no-prompt",
+        text_input=f"{client_secret}\n",
+    )
+    assert created.returncode == 0, created.stderr[-500:]
+    status, issued = token_request(
+        cluster,
+        pod,
+        {"grant_type": "client_credentials"},
+        basic=(client_id, client_secret),
+        realm_endpoint=f"{KEYCLOAK}/realms/master/protocol/openid-connect/token",
+    )
+    assert status == 200, issued.get("error")
+    admin = issued["access_token"]
+    username = f"researcher-runtime-{secrets.token_hex(4)}"
+    password = secrets.token_urlsafe(18)
+    user = {
+        "username": username,
+        "enabled": True,
+        "email": f"{username}@example.invalid",
+        "emailVerified": True,
+        "firstName": "Synthetic",
+        "lastName": "Researcher",
+        "credentials": [{"type": "password", "value": password, "temporary": False}],
+    }
+    users = f"{KEYCLOAK}/admin/realms/heartwood/users"
+    status, answer = request(cluster, pod, "POST", users, admin, user)
+    assert status == 201, answer
+    try:
+        yield username, password
+    finally:
+        status, found = request(
+            cluster, pod, "GET", f"{users}?username={username}&exact=true", admin
+        )
+        for item in found if status == 200 else []:
+            request(cluster, pod, "DELETE", f"{users}/{item['id']}", admin)
+        clients = f"{KEYCLOAK}/admin/realms/master/clients"
+        status, found = request(cluster, pod, "GET", f"{clients}?clientId={client_id}", admin)
+        for item in found if status == 200 else []:
+            request(cluster, pod, "DELETE", f"{clients}/{item['id']}", admin)
+
+
+def test_an_account_created_at_run_time_signs_in_at_the_console_and_the_command_line(
+    cluster: Cluster, pod: str
+) -> None:
+    with _runtime_account(cluster, pod) as (username, password):
+        browser = Browser(cluster, pod, username, password=password)
+        _served(browser)
+        console.sign_in(browser)
+        status, _, text = console.fetch(browser, f"{CONSOLE}/api/requests")
+        assert status == 200, text
+        assert json.loads(text) == {"requests": []}
+        tokens = device_sign_in(
+            cluster, pod, username=username, scope="openid svc-console", password=password
+        )
+        # Without full scope, the command line token names the console alone.
+        assert claims(tokens["access_token"])["aud"] in ("heartwood-console", ["heartwood-console"])
+        status, answer = request(
+            cluster, pod, "GET", f"{CONSOLE}/api/requests", tokens["access_token"]
+        )
+        assert (status, answer) == (200, {"requests": []})
 
 
 def test_a_sign_out_ends_the_keycloak_session(cluster: Cluster, pod: str) -> None:

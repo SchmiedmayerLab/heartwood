@@ -48,6 +48,8 @@ class Browser:
     pod: str
     username: str
     jar: str = field(default_factory=lambda: f"/scratch/{secrets.token_hex(8)}.cookies")
+    # The password of an account that the chart did not create; otherwise its Secret's.
+    password: str | None = field(default=None, repr=False)
 
     def get(self, url: str, *extra: str) -> tuple[int, str, str]:
         """Request a page without following redirects; return status, Location and body."""
@@ -95,7 +97,9 @@ class Browser:
         form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
         if form is None:
             raise AssertionError("Missing login form")
-        password = secret(self.cluster, PLATFORM, "keycloak-researchers", self.username)
+        password = self.password or secret(
+            self.cluster, PLATFORM, "keycloak-researchers", self.username
+        )
         output = curl(
             self.cluster,
             self.pod,
