@@ -110,17 +110,22 @@ class Sessions:
         self._used_states: OrderedDict[str, float] = OrderedDict()
         self._sessions: OrderedDict[str, Session] = OrderedDict()
 
-    def begin(self, *, fresh: bool) -> tuple[str, str]:
+    def begin(self, *, fresh: bool, replacing: str = "") -> tuple[str, str]:
         """Start a sign-in; return the authorization URL and the sealed transaction.
 
         A ``fresh`` sign-in asks Keycloak for the password even within a live session.
+        ``replacing`` is the cookie value of the browser's session, if any, which the new
+        session replaces. It is taken here, because the start is a navigation from the
+        console that carries the ``SameSite=Strict`` cookie; the callback, a navigation
+        from Keycloak's site, may not carry it. Only its digest enters the transaction.
         """
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(64)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
         sealed = self._seal.encrypt_at_time(
-            json.dumps([state, nonce, verifier]).encode(), int(self._clock())
+            json.dumps([state, nonce, verifier, _key(replacing) if replacing else ""]).encode(),
+            int(self._clock()),
         )
         parameters = {
             "response_type": "code",
@@ -142,7 +147,7 @@ class Sessions:
         ``ProviderRefusedError`` for a sign-in that this browser did not start, a reused
         or expired state, a refused code or an identity token that does not verify.
         """
-        nonce, verifier = self._started(query.get("state", ""), transaction)
+        nonce, verifier, replaced = self._started(query.get("state", ""), transaction)
         if "error" in query or query.get("iss", self._keycloak.issuer) != self._keycloak.issuer:
             raise ProviderRefusedError
         code = query.get("code")
@@ -172,6 +177,8 @@ class Sessions:
         value = secrets.token_urlsafe(32)
         with self._lock:
             self._purge(now)
+            # The browser's earlier session ends with the new sign-in.
+            self._sessions.pop(replaced, None)
             while len(self._sessions) >= self._maximum:
                 self._sessions.popitem(last=False)
             self._sessions[_key(value)] = session
@@ -279,11 +286,16 @@ class Sessions:
                 del self._sessions[key]
         _LOGGER.info("Keycloak ended a console session")
 
-    def _started(self, state: str, transaction: str) -> tuple[str, str]:
-        """Return the nonce and verifier of the sign-in this browser started, once per state."""
+    def _started(self, state: str, transaction: str) -> tuple[str, str, str]:
+        """Return the nonce, verifier and replaced session key of this browser's sign-in.
+
+        Each state is accepted once. While every remembered state is still within its
+        lifetime, further callbacks are refused, so a flood of sign-ins cannot evict a
+        state that was used.
+        """
         now = self._clock()
         try:
-            started, nonce, verifier = json.loads(
+            started, nonce, verifier, replaced = json.loads(
                 self._seal.decrypt_at_time(transaction.encode(), SIGN_IN_LIFETIME_SECONDS, int(now))
             )
             matches = secrets.compare_digest(str(started).encode(), state.encode())
@@ -294,10 +306,10 @@ class Sessions:
                 del self._used_states[used]
             if not matches or started in self._used_states:
                 raise ProviderRefusedError
-            while len(self._used_states) >= _MAXIMUM_USED_STATES:
-                self._used_states.popitem(last=False)
+            if len(self._used_states) >= _MAXIMUM_USED_STATES:
+                raise ProviderUnavailableError
             self._used_states[started] = now + SIGN_IN_LIFETIME_SECONDS
-        return str(nonce), str(verifier)
+        return str(nonce), str(verifier), str(replaced)
 
     def _purge(self, now: float) -> None:
         for key in [key for key, item in self._sessions.items() if item.expires_at <= now]:

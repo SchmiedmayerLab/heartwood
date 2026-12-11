@@ -356,6 +356,68 @@ def test_a_second_callback_replaces_the_browsers_session(console: Console) -> No
     assert console.client.get("/api/session").status_code == 200
 
 
+def test_a_sign_in_started_with_a_session_replaces_it_without_the_cookie_at_the_callback(
+    console: Console,
+) -> None:
+    console.sign_in()
+    first = console.client.cookies[SESSION_COOKIE]
+    started = console.client.get("/oauth/sign-in", params={"fresh": "1"})
+    query = console.keycloak.authorize(started.headers["location"])
+    # Keycloak's redirect from another site carries no SameSite=Strict cookie.
+    callback = TestClient(
+        console.client.app,
+        base_url=ORIGIN,
+        cookies={SIGN_IN_COOKIE: console.client.cookies[SIGN_IN_COOKIE]},
+        follow_redirects=False,
+    )
+    assert callback.get("/oauth/callback", params=query).headers["location"] == "/"
+    stale = TestClient(
+        console.client.app,
+        base_url=ORIGIN,
+        cookies={SESSION_COOKIE: first},
+        follow_redirects=False,
+    )
+    assert stale.get("/api/session").status_code == 401
+
+
+def test_callbacks_are_refused_while_every_remembered_state_is_recent(tmp_path: Path) -> None:
+    console = _console(tmp_path)
+    with console.sessions._lock:
+        for index in range(1024):
+            console.sessions._used_states[f"state-{index}"] = console.clock.now + 600
+    assert console.sign_in().headers["location"] == "/?sign-in=unavailable"
+    console.clock.now += 601
+    console.client.cookies.clear()
+    assert console.sign_in().headers["location"] == "/"
+
+
+def test_an_identity_token_for_several_clients_names_the_console_as_authorized_party(
+    console: Console,
+) -> None:
+    original = console.keycloak._grant
+
+    def grant(sid: str, *, nonce: str | None = None) -> dict[str, Any]:
+        answer = original(sid, nonce=nonce)
+        if nonce is not None:
+            answer["id_token"] = console.keycloak._token(
+                sid, aud=[_CLIENT, "other"], azp=None, typ="ID", nonce=nonce
+            )
+        return answer
+
+    console.keycloak._grant = grant  # type: ignore[method-assign]
+    assert console.sign_in().headers["location"] == "/?sign-in=failed"
+
+
+def test_an_unreachable_key_set_for_a_command_line_token_is_reported(console: Console) -> None:
+    token = _command_line_token(console)
+    console.keycloak.key.unavailable = True
+    answer = console.client.post(
+        "/api/operations", json={}, headers={"authorization": f"Bearer {token}"}
+    )
+    assert answer.status_code == 503
+    assert answer.json() == {"error": "the identity provider is unavailable"}
+
+
 @pytest.mark.parametrize("change", ["tampered", "missing", "other state", "error", "issuer"])
 def test_a_callback_that_this_browser_did_not_start_creates_no_session(
     console: Console, change: str
@@ -641,6 +703,7 @@ def test_an_old_command_line_sign_in_gets_the_fresh_sign_in_url(console: Console
         ("x-frame-options", "DENY"),
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
+        ("strict-transport-security", "max-age=31536000"),
     ],
 )
 def test_every_response_carries_the_security_headers(

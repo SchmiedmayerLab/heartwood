@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import jwt
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -63,6 +64,7 @@ _HEADERS = (
     (b"x-frame-options", b"DENY"),
     (b"x-content-type-options", b"nosniff"),
     (b"referrer-policy", b"no-referrer"),
+    (b"strict-transport-security", b"max-age=31536000"),
 )
 # Answers that carry a person's data or a sign-in are never stored.
 _NO_STORE_PREFIXES = ("/api/", "/oauth/")
@@ -159,7 +161,9 @@ def create_app(
         fresh = request.query_params.get("fresh")
         if fresh not in (None, "1"):
             return json_response({"error": "fresh is 1 or absent"}, 400)
-        location, transaction = sessions.begin(fresh=fresh == "1")
+        location, transaction = sessions.begin(
+            fresh=fresh == "1", replacing=request.cookies.get(SESSION_COOKIE, "")
+        )
         response = RedirectResponse(location, status_code=302)
         response.headers.append(
             "set-cookie",
@@ -182,7 +186,8 @@ def create_app(
         response.headers.append("set-cookie", cleared(SIGN_IN_COOKIE, lax=True))
         if not outcome:
             # A new sign-in replaces the browser's earlier session, whose cookie value
-            # then authorizes nothing.
+            # then authorizes nothing. The session that the sign-in's start named is
+            # already gone; one whose cookie the callback carries goes too.
             previous = request.cookies.get(SESSION_COOKIE)
             if previous:
                 sessions.drop(previous)
@@ -231,6 +236,9 @@ def create_app(
                 person = command_line_tokens.verify_caller(token.strip())
             except AuthenticationError:
                 raise _RefusedError(401, "authentication failed") from None
+            except (httpx.HTTPError, ValueError):
+                # The realm's key set could not be fetched.
+                raise ProviderUnavailableError from None
             if not isinstance(person, ConsoleUser):
                 raise _RefusedError(401, "authentication failed")
             if changing:
@@ -263,13 +271,17 @@ def create_app(
                 headers["Content-Type"] = "application/json"
             return control.request(method, path, content=body or None, headers=headers)
 
-        response = send(control_token(person))
+        token = control_token(person)
+        response = send(token)
         if _not_recent(response) and person.session is not None:
             # A password entry elsewhere in the identity provider session, such as a
             # fresh sign-in in another tab, renews the session's sign-in time on the next
-            # refresh, so the console asks again once before it asks for the password.
+            # refresh, so the console asks again once before it asks for the password,
+            # and only when the new token carries a later sign-in time.
             sessions.refresh(person.session, force=True)
-            response = send(control_token(person))
+            renewed = control_token(person)
+            if _auth_time(renewed) > _auth_time(token):
+                response = send(renewed)
         _LOGGER.info(
             "a %s request %s %s answered %d",
             person.interface,
@@ -387,6 +399,15 @@ def create_app(
         ],
     )
     return _security_headers(application)
+
+
+def _auth_time(token: str) -> int:
+    """Return the sign-in time of a token from the token endpoint, or 0 without one."""
+    try:
+        value = jwt.decode(token, options={"verify_signature": False}).get("auth_time")
+    except jwt.PyJWTError:
+        return 0
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def _not_recent(response: httpx.Response) -> bool:

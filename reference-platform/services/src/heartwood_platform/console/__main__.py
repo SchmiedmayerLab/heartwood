@@ -89,7 +89,8 @@ def build(settings: Settings) -> ASGIApp:
         response = provider.get(f"/realms/{realm}/protocol/openid-connect/certs")
         response.raise_for_status()
         document = response.json()
-        assert isinstance(document, dict)
+        if not isinstance(document, dict):
+            raise ValueError("the key set is not a JSON object")
         return document
 
     # Command line tokens for the console alone; the key set also verifies identity tokens.

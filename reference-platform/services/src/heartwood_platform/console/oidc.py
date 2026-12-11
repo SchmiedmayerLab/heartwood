@@ -176,8 +176,11 @@ class Keycloak:
             # The realm's key set could not be fetched.
             raise ProviderUnavailableError from None
         subject = claims["sub"]
+        audiences = claims["aud"] if isinstance(claims["aud"], list) else [claims["aud"]]
+        # A token for several clients must name this one as its authorized party.
+        authorized = claims.get("azp", None if len(audiences) > 1 else self.client_id)
         if (
-            claims.get("azp", self.client_id) != self.client_id
+            authorized != self.client_id
             or claims["nonce"] != nonce
             or not isinstance(subject, str)
             or not subject
