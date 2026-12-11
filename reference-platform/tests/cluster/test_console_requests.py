@@ -109,19 +109,28 @@ def _change(amount: str) -> dict[str, str]:
 
 
 def _allocated(cluster: Cluster, pod: str, agent: Agent) -> str:
-    """Return demo's compute allocation, as a proposal's effects name it."""
-    status, proposed = request(
-        cluster,
-        pod,
-        "POST",
-        f"{CONTROL}/v1/requests/proposals",
-        agent.token,
-        {"project_id": "demo", "change": _change("1")},
-    )
-    assert status == 200, proposed
-    found = re.search(r"changes from (\S+) to 1 ", proposed["effects"][0])
-    assert found is not None, proposed["effects"]
-    return found.group(1)
+    """Return demo's compute allocation, as a proposal's effects name it.
+
+    A proposal of the current amount is refused, so a second amount is asked for then.
+    """
+    refused: object = None
+    for amount in ("1", "2"):
+        status, proposed = request(
+            cluster,
+            pod,
+            "POST",
+            f"{CONTROL}/v1/requests/proposals",
+            agent.token,
+            {"project_id": "demo", "change": _change(amount)},
+        )
+        if status == 409:
+            refused = proposed
+            continue
+        assert status == 200, proposed
+        found = re.search(rf"changes from (\S+) to {amount} ", proposed["effects"][0])
+        assert found is not None, proposed["effects"]
+        return found.group(1)
+    raise AssertionError(f"no proposal named the allocation: {refused}")
 
 
 def _submit(cluster: Cluster, pod: str, agent: Agent, amount: str | None = None) -> str:

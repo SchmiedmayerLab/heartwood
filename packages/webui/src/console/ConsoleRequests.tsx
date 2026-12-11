@@ -7,7 +7,14 @@
  */
 
 import { Button } from "@schmiedmayerlab/grove-design-system/components/Button";
-import { useCallback, useId, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { HeartwoodView, type ViewPress } from "../components/HeartwoodView";
 import { ChangeReview, WithdrawnReview } from "./ChangeReview";
 import { readJson, refusal, sendChange, type Notice } from "./consoleApi";
@@ -20,6 +27,13 @@ import {
   type WaitingRequest,
 } from "./requestViews";
 import { steadyRefreshMilliseconds, useRefreshing } from "./useRefreshing";
+
+/**
+ * How long the page waits for a decision's answer: longer than the console's 60-second
+ * wait for the control service and shorter than its route's 90 seconds. A decision
+ * without an answer by then counts as lost, so a hung connection holds no review.
+ */
+export const decisionTimeoutMilliseconds = 75000;
 
 const denyEffects = [
   "The request is denied, and nothing changes.",
@@ -96,6 +110,10 @@ const InvitationCode = ({
         : "."}
       </p>
       <pre tabIndex={0}>{invitation.code}</pre>
+      <p>
+        Signing out, leaving or reloading this page removes the code, and the
+        console cannot show it again.
+      </p>
       <p>
         It can be redeemed until{" "}
         <time dateTime={invitation.expiresAt}>
@@ -174,20 +192,26 @@ const outcomes: Record<Decision, string> = {
 const RequestSection = ({
   request,
   csrfToken,
+  blocked,
   onDecided,
-  onLostInvitation,
-  onUnsettled,
+  onLost,
+  onRefused,
   onReviewing,
   onSignedOut,
 }: {
   request: WaitingRequest;
   csrfToken: string;
+  /** Set while the review of another request is open, so one review is open at a time. */
+  blocked: boolean;
   onDecided: (decision: Decision, invitation: IssuedInvitation | null) => void;
-  /** Reports an invitation approval whose answer was lost. */
-  onLostInvitation: () => void;
-  /** Asks for the list again after a refusal or a lost answer, either of which may come
-   * from a request that changed or was decided. */
-  onUnsettled: () => void;
+  /**
+   * Reports a decision whose answer was lost, and whether it was an invitation approval,
+   * whose code is lost with it. The list asks again at once, so an applied request
+   * leaves it soon; until then the control service refuses a second decision.
+   */
+  onLost: (invitation: boolean) => void;
+  /** Asks for the list again after a refusal, which may come from a changed request. */
+  onRefused: () => void;
   /** Names the request while its review is open, so a refresh that removes it says so. */
   onReviewing: (request: WaitingRequest | null) => void;
   onSignedOut: () => void;
@@ -220,16 +244,17 @@ const RequestSection = ({
     if (sendingRef.current) return;
     sendingRef.current = true;
     setBusy(true);
+    const invitationApproval =
+      decision === "approve" && request.kind === "member.invite";
     const lost = () => {
-      // An applied decision leaves the list at once, so it cannot be sent again.
-      onUnsettled();
-      if (decision === "approve" && request.kind === "member.invite") {
+      if (invitationApproval) {
         // The list keeps the notice, and the review closes so nothing is sent again.
         setReviewing(null);
         onReviewing(null);
-        onLostInvitation();
+        onLost(true);
         return;
       }
+      onLost(false);
       setError({
         tone: "warning",
         text: "The console could not confirm the decision. The list shows its outcome once it is refreshed.",
@@ -240,6 +265,7 @@ const RequestSection = ({
         `/api/requests/${String(request.request)}/decision`,
         csrfToken,
         { decision },
+        AbortSignal.timeout(decisionTimeoutMilliseconds),
       );
       const body = await readJson(response);
       if (response.status === 401) {
@@ -254,14 +280,20 @@ const RequestSection = ({
       }
       if (!response.ok) {
         setError(refusal(response.status, body, "decision"));
-        onUnsettled();
+        onRefused();
+        return;
+      }
+      const invitation = issuedInvitation(request, body);
+      // An approved invitation without a usable code is as lost as a lost answer.
+      if (invitationApproval && invitation === null) {
+        lost();
         return;
       }
       // The next list leaves the request out, which removes this section; the list
       // shows the outcome and an issued invitation's code.
       setReviewing(null);
       onReviewing(null);
-      onDecided(decision, issuedInvitation(request, body));
+      onDecided(decision, invitation);
     } catch {
       lost();
     } finally {
@@ -278,7 +310,7 @@ const RequestSection = ({
           {kindLabel(request.kind)} in {request.project_id}
         </h3>
         <HeartwoodView
-          disabled={busy || reviewing !== null}
+          disabled={busy || reviewing !== null || blocked}
           systemChanges
           view={view}
           onPress={onPress}
@@ -344,7 +376,35 @@ export const ConsoleRequests = ({
   );
   // The request whose review is open, so a refresh that removes it says so.
   const [reviewed, setReviewed] = useState<WaitingRequest | null>(null);
-  const shown = state.kind === "loaded" ? state.data : [];
+  const shown = useMemo(
+    () => (state.kind === "loaded" ? state.data : []),
+    [state],
+  );
+  // A reviewed request that left the list and came back has a new section without a
+  // review, so it no longer holds the other sections' controls.
+  const goneRef = useRef(false);
+  useEffect(() => {
+    if (reviewed === null) {
+      goneRef.current = false;
+      return;
+    }
+    const listed = shown.some((item) => item.request === reviewed.request);
+    if (!listed) goneRef.current = true;
+    else if (goneRef.current) {
+      goneRef.current = false;
+      setReviewed(null);
+    }
+  }, [reviewed, shown]);
+  // Leaving the page removes an issued code, so the browser asks first.
+  const showsCode = issued.length > 0;
+  useEffect(() => {
+    if (!showsCode) return undefined;
+    const ask = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, [showsCode]);
   const label = (request: WaitingRequest) =>
     `${kindLabel(request.kind)} in ${request.project_id}`;
   const decided = (
@@ -353,6 +413,10 @@ export const ConsoleRequests = ({
     invitation: IssuedInvitation | null,
   ) => {
     setOutcome(`${label(request)}: ${outcomes[decision]}`);
+    // A later decision that arrived settles an earlier lost answer for the request.
+    setLost((current) =>
+      current.filter((item) => item.request !== request.request),
+    );
     if (invitation !== null) setIssued((current) => [...current, invitation]);
     else headingRef.current?.focus();
     refresh();
@@ -437,20 +501,27 @@ export const ConsoleRequests = ({
             {shown.map((request) => (
               <RequestSection
                 csrfToken={csrfToken}
+                blocked={
+                  reviewed !== null && reviewed.request !== request.request
+                }
                 key={request.request}
                 request={request}
                 onDecided={(decision, invitation) =>
                   decided(request, decision, invitation)
                 }
-                onLostInvitation={() =>
-                  setLost((current) => [
-                    ...current.filter(
-                      (item) => item.request !== request.request,
-                    ),
-                    { request: request.request, label: label(request) },
-                  ])
-                }
-                onUnsettled={refresh}
+                onLost={(invitation) => {
+                  // The outcome of an earlier decision no longer describes the list.
+                  setOutcome(null);
+                  if (invitation)
+                    setLost((current) => [
+                      ...current.filter(
+                        (item) => item.request !== request.request,
+                      ),
+                      { request: request.request, label: label(request) },
+                    ]);
+                  refresh();
+                }}
+                onRefused={refresh}
                 onReviewing={setReviewed}
                 onSignedOut={onSignedOut}
               />

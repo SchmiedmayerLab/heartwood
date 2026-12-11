@@ -386,8 +386,13 @@ def _decide(api: _Console, number: int, decision: str) -> None:
         )
     if decision not in request.decisions:
         raise PlatformCommandError(
-            f"request {number} is decided by its project's {request.deciding_role}s; "
-            "the platform accepts only a denial from you"
+            f"you do not decide request {number}, which "
+            + (
+                "an owner of its project"
+                if request.deciding_role == "owner"
+                else "an administrator"
+            )
+            + " decides; the platform accepts only a denial from you"
         )
     body = _compact({"decision": decision})
     print(format_decision(request, body), file=sys.stderr)

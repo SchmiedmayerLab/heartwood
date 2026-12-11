@@ -491,12 +491,27 @@ def test_a_request_that_another_role_decides_is_only_denied(
     assert "deny only" in capsys.readouterr().out
     assert _run("decide", "7", "approve") == 1
 
-    assert "accepts only a denial from you" in capsys.readouterr().err
+    assert (
+        "you do not decide request 7, which an owner of its project decides; the platform"
+        " accepts only a denial from you" in capsys.readouterr().err
+    )
     assert terminal.before_prompt == []
     assert platform.posts() == []
     assert _run("decide", "7", "deny") == 0
     ((_, shown),) = terminal.before_prompt
     assert "Another role decides the request" in shown
+
+
+@pytest.mark.usefixtures("terminal")
+def test_a_request_that_administrators_decide_names_them_in_the_refusal(
+    platform: _Platform, capsys: pytest.CaptureFixture[str]
+) -> None:
+    platform.requests = [{**_REQUEST, "decisions": ["deny"]}]
+
+    assert _run("decide", "7", "approve") == 1
+
+    assert "which an administrator decides" in capsys.readouterr().err
+    assert platform.posts() == []
 
 
 @pytest.mark.usefixtures("terminal")

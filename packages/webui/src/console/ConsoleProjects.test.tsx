@@ -30,6 +30,8 @@ const answer = (status: number, body: unknown): Response =>
   });
 
 const empty = { ...projectionFixture, projects: [] };
+// Without a session that changes on its own or has failed, the list asks again only
+// after 30 seconds, so a test on real timers sees no refresh it did not cause.
 const steady = {
   ...projectionFixture,
   projects: projectionFixture.projects.filter(
@@ -101,10 +103,7 @@ describe("ConsoleProjects", () => {
 
   it("shows the exact operation and sends it only after the review settles", async () => {
     const fetchMock = mockFetch({
-      "/api/projects": [
-        answer(200, projectionFixture),
-        answer(200, projectionFixture),
-      ],
+      "/api/projects": [answer(200, steady), answer(200, steady)],
       "/api/operations": [answer(200, { sequence: 9, outcome: "applied" })],
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
@@ -132,6 +131,9 @@ describe("ConsoleProjects", () => {
       expect.anything(),
     );
     await settle();
+    const before = fetchMock.mock.calls.filter(
+      ([path]) => requestPath(path) === "/api/projects",
+    ).length;
     fireEvent.click(confirm);
     expect(
       await within(demo).findByText(
@@ -148,17 +150,19 @@ describe("ConsoleProjects", () => {
       headers: { "X-Heartwood-CSRF": "csrf-1" },
     });
     expect(within(demo).getByRole("heading", { name: "demo" })).toHaveFocus();
-    // The change asks for the projects again.
-    expect(
-      fetchMock.mock.calls.filter(
-        ([path]) => requestPath(path) === "/api/projects",
-      ),
-    ).toHaveLength(2);
+    // The change asks for the projects again, once, in the effect of its next render.
+    await vi.waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter(
+          ([path]) => requestPath(path) === "/api/projects",
+        ),
+      ).toHaveLength(before + 1),
+    );
   });
 
   it("shows a refusal in the review with the fresh sign-in", async () => {
     mockFetch({
-      "/api/projects": [answer(200, projectionFixture)],
+      "/api/projects": [answer(200, steady)],
       "/api/operations": [
         answer(403, {
           error: "not a member of the project",
@@ -189,7 +193,7 @@ describe("ConsoleProjects", () => {
 
   it("reports an unreachable console in the review", async () => {
     mockFetch({
-      "/api/projects": [answer(200, projectionFixture)],
+      "/api/projects": [answer(200, steady)],
       "/api/operations": [new Error("offline")],
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
@@ -214,7 +218,7 @@ describe("ConsoleProjects", () => {
   it("signs out when an operation finds the session ended", async () => {
     const onSignedOut = vi.fn();
     mockFetch({
-      "/api/projects": [answer(200, projectionFixture)],
+      "/api/projects": [answer(200, steady)],
       "/api/operations": [answer(401, { error: "not signed in" })],
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={onSignedOut} />);
@@ -325,14 +329,15 @@ describe("ConsoleProjects", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Your projects could not be loaded.");
     expect(retryMilliseconds(1)).toBe(2000);
-    // 2 s after the first failure, 4 s after the second.
-    await act(() => vi.advanceTimersByTimeAsync(1900));
+    // 2 s after the first failure, 4 s after the second. Each check before a retry is
+    // half the wait early, because the fake clock also moves with real time.
+    await act(() => vi.advanceTimersByTimeAsync(1000));
     expect(calls()).toBe(1);
-    await act(() => vi.advanceTimersByTimeAsync(200));
+    await act(() => vi.advanceTimersByTimeAsync(1100));
     expect(calls()).toBe(2);
-    await act(() => vi.advanceTimersByTimeAsync(3800));
+    await act(() => vi.advanceTimersByTimeAsync(2000));
     expect(calls()).toBe(2);
-    await act(() => vi.advanceTimersByTimeAsync(300));
+    await act(() => vi.advanceTimersByTimeAsync(2100));
     expect(calls()).toBe(3);
     // A person may ask at once.
     fireEvent.click(
@@ -425,11 +430,11 @@ describe("ConsoleProjects", () => {
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
     await screen.findByRole("region", { name: "trial" });
-    await act(() =>
-      vi.advanceTimersByTimeAsync(failedRefreshMilliseconds - 100),
-    );
+    await act(() => vi.advanceTimersByTimeAsync(failedRefreshMilliseconds / 2));
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    await act(() => vi.advanceTimersByTimeAsync(200));
+    await act(() =>
+      vi.advanceTimersByTimeAsync(failedRefreshMilliseconds / 2 + 100),
+    );
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -462,7 +467,7 @@ describe("ConsoleProjects", () => {
         new Promise<Response>((resolve) => {
           pending.push(resolve);
         })
-      : Promise.resolve(answer(200, projectionFixture)),
+      : Promise.resolve(answer(200, steady)),
     );
     vi.stubGlobal("fetch", fetchMock);
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);

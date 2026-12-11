@@ -148,6 +148,13 @@ export const requestView = (request: WaitingRequest): RequestView => {
       component: "Text",
       text: staleText(request),
     });
+  } else if (!request.decisions.includes("approve")) {
+    children.push("deny_only");
+    components.push({
+      id: "deny_only",
+      component: "Text",
+      text: `${request.deciding_role === "owner" ? "The project's owners" : "Administrators"} decide this request, so you can only deny it.`,
+    });
   }
   const facts: Array<{ label: string; value: string }> = [
     { label: "Project", value: request.project_id },

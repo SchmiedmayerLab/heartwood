@@ -422,9 +422,11 @@ A hidden tab asks nothing until it is shown again, so while it is hidden the Key
 The page lists only the waiting requests that the control service names for the person in `GET /v1/requests`, with the decisions that the control service offers; it sends a decision only after the person confirms its review, which shows the requested change and the exact decision.
 A request that an agent sent is shown as text and facts, never as a view of the agent.
 An invitation request names its recipient's address only to its decider; an administrator who may only deny it sees whether it is bound to an address.
-The code of an invitation that an approval issues reaches the page only in the answer to that approval, is shown once and is kept only in the page's memory until the person closes it.
-When that answer is lost, the page does not send the approval again, because the invitation may have been issued; an owner of the project or an administrator can revoke an open invitation.
-The page keeps a code only while it is open: a sign-out, a reload or the end of the console session removes it, and it is not shown again.
+The code of an invitation that an approval issues reaches the page only in the answer to that approval, is shown once, and stays in the page's memory until the person closes it.
+A sign-out, a reload, leaving the page or the end of the console session removes it for good; while a code is shown, the browser asks before a reload or a navigation away from the page.
+When a sign-out continues at the identity provider and the person stays on the page at the browser's question, the code is removed with the page's next request, because the sign-out has already ended the console session.
+The page waits 75 seconds for a decision's answer, longer than the console waits for the control service, and treats a decision without an answer as lost.
+When the answer to an invitation approval is lost, the page does not send the approval again, because the invitation may have been issued; an owner of the project or an administrator can revoke an open invitation.
 
 ### Recent Sign-In
 

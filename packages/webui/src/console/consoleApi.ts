@@ -34,17 +34,29 @@ export const errorText = (body: unknown): string | null =>
     body.error
   : null;
 
-/** The console's own fresh sign-in, which a refusal for an old sign-in names. */
-export const signInUrl = (body: unknown): string | undefined =>
-  (
-    typeof body === "object" &&
-    body !== null &&
-    "sign_in_url" in body &&
-    typeof body.sign_in_url === "string" &&
-    body.sign_in_url.startsWith("/")
-  ) ?
-    body.sign_in_url
-  : undefined;
+/**
+ * The console's own fresh sign-in, which a refusal for an old sign-in names. Only a path
+ * that the browser resolves on the console's own origin is taken, so neither a second
+ * slash, a backslash nor characters that URL parsing drops can name another host.
+ */
+export const signInUrl = (body: unknown): string | undefined => {
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    !("sign_in_url" in body) ||
+    typeof body.sign_in_url !== "string" ||
+    !body.sign_in_url.startsWith("/")
+  )
+    return undefined;
+  try {
+    const resolved = new URL(body.sign_in_url, window.location.origin);
+    return resolved.origin === window.location.origin ?
+        resolved.pathname + resolved.search
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 /** The notice of a change the platform refused. */
 export const refusal = (
@@ -62,10 +74,12 @@ export const sendChange = (
   path: string,
   csrfToken: string,
   body: unknown,
+  signal?: AbortSignal,
 ): Promise<Response> =>
   fetch(path, {
     method: "POST",
     credentials: "same-origin",
+    signal,
     headers: {
       Accept: "application/json",
       "Content-Type": "application/json",
