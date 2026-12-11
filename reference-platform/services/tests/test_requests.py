@@ -823,11 +823,138 @@ def test_an_administrator_denies_but_does_not_approve_an_owners_request(
     platform: Platform,
 ) -> None:
     request = _request(platform, platform.console(_ALICE), _ROLE)
-    assert platform.client.get("/v1/requests", headers=platform.console(_ADMIN)).json() == {
-        "requests": []
-    }
+    (listed,) = _pending(platform, _ADMIN)
+    assert (listed["request"], listed["decisions"]) == (request["request"], ["deny"])
     assert _decide(platform, _ADMIN, request["request"], "approve").status_code == 403
     assert _decide(platform, _ADMIN, request["request"], "deny").status_code == 200
+
+
+def _pending(platform: Platform, subject: str) -> list[dict[str, Any]]:
+    listed = platform.client.get("/v1/requests", headers=platform.console(subject))
+    assert listed.status_code == 200, listed.text
+    return listed.json()["requests"]  # type: ignore[no-any-return]
+
+
+@pytest.mark.parametrize(
+    ("change", "effects"),
+    [
+        (_ROLE, [f"Researcher {_id(_BOB)} becomes an owner of demo."]),
+        (
+            _REMOVE,
+            [f"Researcher {_id(_BOB)} is removed from demo, and their session in it is revoked."],
+        ),
+        (_ALLOCATION, ["The inference allocation of demo changes from 5 to 9 USD."]),
+        (_PROJECT, ["Project fresh is created with the requester as its owner."]),
+        (
+            {"kind": "member.invite", "project": "demo", "email": "carol@example.test"},
+            [
+                "An invitation to demo as a researcher is issued, which the verified email"
+                " address it is bound to redeems once."
+            ],
+        ),
+    ],
+)
+def test_the_list_shows_the_effects_of_each_request_as_submitted(
+    platform: Platform, change: dict[str, Any], effects: list[str]
+) -> None:
+    request = _request(platform, platform.console(_ALICE), change)
+    proposed = _propose(platform, platform.console(_ALICE), change).json()
+    decider = _OWNER if _KINDS[change["kind"]] == "owner" else _ADMIN
+    (listed,) = _pending(platform, decider)
+    assert listed["request"] == request["request"]
+    assert listed["effects"] == effects
+    # The proposal and the decider's list read the same.
+    assert proposed["effects"] == effects
+    assert listed["decisions"] == ["approve", "deny"]
+
+
+def test_the_list_keeps_the_effects_as_submitted_when_the_registry_changes(
+    platform: Platform,
+) -> None:
+    request = _request(platform, platform.console(_ALICE), _ALLOCATION)
+    changed = platform.client.post(
+        "/v1/operations",
+        json={"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "70"},
+        headers=platform.console(_ADMIN),
+    )
+    assert changed.status_code == 200, changed.text
+    (listed,) = _pending(platform, _ADMIN)
+    assert listed["request"] == request["request"]
+    assert listed["effects"] == ["The inference allocation of demo changes from 5 to 9 USD."]
+    # A stale request can only be denied, and shows what changed.
+    assert listed["stale"] is True
+    assert listed["current"]["allocated"] == "70"
+    assert listed["decisions"] == ["deny"]
+
+
+def test_the_list_names_an_agent_request_with_its_session_and_operation(
+    platform: Platform,
+) -> None:
+    headers = _session(platform, _ALICE)
+    operation = str(uuid.uuid4())
+    _request(platform, headers, _ALLOCATION, operation_id=operation)
+    (listed,) = _pending(platform, _ADMIN)
+    session = platform.registry.session(_ALICE, "demo")
+    assert session is not None
+    assert (listed["requester"], listed["channel"], listed["session"], listed["operation_id"]) == (
+        _id(_ALICE),
+        "agent",
+        session.id,
+        operation,
+    )
+
+
+def test_a_withdrawn_request_leaves_the_list(platform: Platform) -> None:
+    request = _request(platform, platform.console(_ALICE), _ALLOCATION)
+    assert [item["request"] for item in _pending(platform, _ADMIN)] == [request["request"]]
+    withdrawn = platform.client.post(
+        "/v1/requests/withdrawals",
+        json={"operation_id": str(uuid.uuid4()), "target_operation_id": request["operation_id"]},
+        headers=platform.console(_ALICE),
+    )
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert _pending(platform, _ADMIN) == []
+
+
+def test_an_invitation_request_names_its_address_to_its_decider_only(
+    platform: Platform,
+) -> None:
+    invite = {"kind": "member.invite", "project": "demo", "email": "carol@example.test"}
+    request = _request(platform, platform.console(_ALICE), invite)
+    (owner,) = _pending(platform, _OWNER)
+    assert owner["change"]["email"] == "carol@example.test"
+    # The administrator may only deny the owners' request, and sees no address.
+    (administrator,) = _pending(platform, _ADMIN)
+    assert administrator["request"] == request["request"]
+    assert administrator["decisions"] == ["deny"]
+    assert "email" not in administrator["change"]
+    assert administrator["change"]["email_bound"] is True
+    assert "carol@example.test" not in json.dumps(administrator)
+
+
+def test_an_orphaned_request_shows_no_address_to_the_administrator(platform: Platform) -> None:
+    invite = {"kind": "member.invite", "project": "demo", "email": "carol@example.test"}
+    request = _request(platform, platform.console(_ALICE), invite)
+    # The only other owner leaves the owner role, so no owner can decide the request.
+    demoted = platform.client.post(
+        "/v1/operations",
+        json={
+            "kind": "role.set",
+            "project": "demo",
+            "researcher": _id(_OWNER),
+            "role": "researcher",
+        },
+        headers=platform.console(_ADMIN),
+    )
+    assert demoted.status_code == 200, demoted.text
+    (listed,) = _pending(platform, _ADMIN)
+    assert (listed["request"], listed["stale"], listed["decisions"]) == (
+        request["request"],
+        True,
+        ["deny"],
+    )
+    assert "carol@example.test" not in json.dumps(listed)
+    assert _pending(platform, _OWNER) == []
 
 
 def test_a_submission_in_the_values_mode_is_refused(tmp_path: Path) -> None:

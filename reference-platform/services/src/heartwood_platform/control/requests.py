@@ -43,6 +43,7 @@ from heartwood.schemas import JsonValue, PlatformChange, PlatformOperationObserv
 from heartwood.schemas.hash_chain import canonical_json
 from heartwood_platform.common.tokens import ConsoleUser, Researcher
 from heartwood_platform.control.budgets import Category, Ledger
+from heartwood_platform.control.effects import request_effects
 from heartwood_platform.control.journal import Channel, Journal, Outcome
 from heartwood_platform.control.operations import (
     Amount,
@@ -273,6 +274,18 @@ class PlatformRequest:
 
 
 @dataclass(frozen=True)
+class Pending:
+    """A waiting request in the list of a person who may decide it."""
+
+    request: PlatformRequest
+    # The decisions the person may send now.
+    decisions: tuple[Literal["approve", "deny"], ...]
+    # Whether the person holds the deciding role; only then does the list show an
+    # invitation's email address.
+    decider: bool
+
+
+@dataclass(frozen=True)
 class Observed:
     """What an operation identifier names: a request, a withdrawal or nothing received."""
 
@@ -379,6 +392,10 @@ class Requests:
         if not isinstance(email, str) or self._operations.invitations is None:
             return change
         return {**change, "email": self._operations.invitations.email_digest(email)}
+
+    def effects(self, change: dict[str, JsonValue], basis: dict[str, JsonValue]) -> tuple[str, ...]:
+        """Return the effects of a change against the registry state it was proposed on."""
+        return request_effects(change, basis, self._ledger.denomination.unit)
 
     def _change_digest(self, change: dict[str, JsonValue]) -> str:
         return _digest(self._keyed(change))
@@ -625,12 +642,17 @@ class Requests:
 
     # Decisions by another person.
 
-    def pending(self, caller: Researcher | ConsoleUser) -> list[PlatformRequest]:
-        """Return the waiting requests a console caller may decide, marking stale ones."""
+    def pending(self, caller: Researcher | ConsoleUser) -> list[Pending]:
+        """Return the waiting requests a console caller may decide, marking stale ones.
+
+        Each comes with the decisions the caller may send now: its decider may approve
+        a request that is not stale, and anybody listed may deny it. An administrator
+        is listed every request of another person, also one that owners decide.
+        """
         if not isinstance(caller, ConsoleUser):
             raise OperationRefusedError(403, "a project token decides no request")
         now = self._clock()
-        pending: list[PlatformRequest] = []
+        pending: list[Pending] = []
         with self._registry.change() as state:
             self._expire(state, now)
             rows = state.connection.execute(
@@ -640,8 +662,17 @@ class Requests:
             for requester, operation_id in rows:
                 request = self._load(state, requester, operation_id)
                 assert isinstance(request, PlatformRequest)
-                if self._may_decide(request, caller.subject, state) is None:
-                    pending.append(self._current(request, state))
+                if self._may_decide(request, caller.subject, state, deny=True) is not None:
+                    continue
+                current = self._current(request, state)
+                decider = self._decides(request, caller.subject, state)
+                pending.append(
+                    Pending(
+                        current,
+                        ("approve", "deny") if decider and not current.stale else ("deny",),
+                        decider,
+                    )
+                )
         return pending
 
     def decide(
@@ -747,7 +778,6 @@ class Requests:
             if state.has_project(change.project):
                 raise OperationRefusedError(409, "the project exists")
             basis["project_exists"] = False
-            effects = (f"Project {change.project} is created with the requester as its owner.",)
         elif isinstance(change, InviteMember):
             invitations = self._operations.invitations
             if invitations is None:
@@ -756,24 +786,11 @@ class Requests:
             if refusal is not None:
                 raise OperationRefusedError(422, refusal)
             basis["email_by_default"] = invitations.policy.email_by_default
-            effects = (
-                f"An invitation to {change.project} as {_article(change.role)} is issued, which"
-                + (
-                    " the verified email address it is bound to redeems once."
-                    if change.email is not None
-                    else " anybody who presents its code redeems once."
-                ),
-            )
         elif isinstance(change, RequestAllocation):
             allocated = Ledger.allocated(state.connection, change.project, change.category)
             if allocated == Decimal(change.amount):
                 raise OperationRefusedError(409, "the budget already has this allocation")
             basis["allocated"] = format(allocated, "f")
-            unit = self._ledger.denomination.unit
-            effects = (
-                f"The {change.category} allocation of {change.project} changes from"
-                f" {format(allocated, 'f')} to {change.amount} {unit}.",
-            )
         else:
             member_role = None if named is None else state.role(named, change.project)
             if named is None or member_role is None:
@@ -782,19 +799,9 @@ class Requests:
             # A member who left and joined again is another membership than the one the
             # request was made about.
             basis["member_since"] = state.member_since(named, change.project)
-            if isinstance(change, SetRole):
-                if member_role == change.role:
-                    raise OperationRefusedError(409, "the member already has this role")
-                effects = (
-                    f"Researcher {change.researcher} becomes {_article(change.role)} of"
-                    f" {change.project}.",
-                )
-            else:
-                effects = (
-                    f"Researcher {change.researcher} is removed from {change.project}, and"
-                    " their session in it is revoked.",
-                )
-        return _Assessment(role, basis, effects)
+            if isinstance(change, SetRole) and member_role == change.role:
+                raise OperationRefusedError(409, "the member already has this role")
+        return _Assessment(role, basis, self.effects(_dump(change), basis))
 
     def _current(self, request: PlatformRequest, state: RegistryState) -> PlatformRequest:
         """Return a waiting request with whether its registry state changed since submission."""
@@ -828,6 +835,15 @@ class Requests:
         elif not state.is_administrator(subject):
             return "an administrator decides this request"
         return None
+
+    @staticmethod
+    def _decides(request: PlatformRequest, subject: str, state: RegistryState) -> bool:
+        """Return whether a subject holds the role that decides a request, as not its requester."""
+        if subject == request.requester:
+            return False
+        if request.deciding_role == "owner":
+            return state.role(subject, request.project_id) == "owner"
+        return state.is_administrator(subject)
 
     @staticmethod
     def _orphaned(request: PlatformRequest, state: RegistryState) -> bool:
@@ -1192,10 +1208,6 @@ def _dump(change: Change) -> dict[str, JsonValue]:
 
 def _digest(value: object) -> str:
     return hashlib.sha256(canonical_json(value).encode()).hexdigest()
-
-
-def _article(role: str) -> str:
-    return "an owner" if role == "owner" else "a researcher"
 
 
 class _EarlierRefusalError(Exception):

@@ -435,7 +435,18 @@ def create_app(
     def pending_requests(request: Request) -> Response:
         service = offered_requests()
         caller = researchers.verify_caller(_bearer(request))
-        return JSONResponse({"requests": [service.json(item) for item in service.pending(caller)]})
+        return JSONResponse(
+            {
+                "requests": [
+                    {
+                        **service.json(item.request, reveal=item.decider),
+                        "effects": list(service.effects(item.request.change, item.request.basis)),
+                        "decisions": list(item.decisions),
+                    }
+                    for item in service.pending(caller)
+                ]
+            }
+        )
 
     def decide_request(request: Request, body: bytes) -> Response:
         service = offered_requests()
