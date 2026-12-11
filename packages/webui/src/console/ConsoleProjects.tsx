@@ -14,6 +14,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type RefObject,
 } from "react";
 import { useAllowArmed } from "../components/allowArming";
 import {
@@ -178,14 +179,33 @@ const OperationReview = ({
   );
 };
 
-/** The place of a review whose operation a refresh withdrew; it keeps the focus there. */
-const WithdrawnReview = ({ onClose }: { onClose: () => void }) => {
+/**
+ * The place of a review whose operation a refresh withdrew. When the focus was in the
+ * review, or fell to the page with it, the message takes the focus; otherwise it is
+ * announced and the focus stays where the person works.
+ */
+const WithdrawnReview = ({
+  project,
+  onClose,
+}: {
+  project: RefObject<HTMLElement | null>;
+  onClose: () => void;
+}) => {
   const messageRef = useRef<HTMLParagraphElement>(null);
+  // Read while the review is still in the page, before this replaces it.
+  const [takesFocus] = useState(() => {
+    const active = document.activeElement;
+    return (
+      active === null ||
+      active === document.body ||
+      project.current?.contains(active) === true
+    );
+  });
   useEffect(() => {
-    messageRef.current?.focus();
-  }, []);
+    if (takesFocus) messageRef.current?.focus();
+  }, [takesFocus]);
   return (
-    <section className="console-review" role="alert">
+    <section className="console-review" role={takesFocus ? undefined : "alert"}>
       <p ref={messageRef} tabIndex={-1}>
         The platform no longer offers this operation for the session.
       </p>
@@ -209,6 +229,7 @@ const ProjectSection = ({
 }) => {
   const headingId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const sectionRef = useRef<HTMLElement>(null);
   const { view, offers } = useMemo(() => projectView(project), [project]);
   const [reviewing, setReviewing] = useState<OfferedOperation | null>(null);
   const [busy, setBusy] = useState(false);
@@ -295,7 +316,7 @@ const ProjectSection = ({
   };
   return (
     <li className="console-project">
-      <section aria-labelledby={headingId}>
+      <section aria-labelledby={headingId} ref={sectionRef}>
         <h3 id={headingId} ref={headingRef} tabIndex={-1}>
           {project.project_id}
         </h3>
@@ -312,7 +333,7 @@ const ProjectSection = ({
         {reviewing === null ?
           null
         : current === null ?
-          <WithdrawnReview onClose={close} />
+          <WithdrawnReview project={sectionRef} onClose={close} />
         : <OperationReview
             busy={busy}
             error={error}

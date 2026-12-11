@@ -238,17 +238,46 @@ describe("ConsoleProjects", () => {
     const region = await screen.findByRole("region", { name: "cohort" });
     fireEvent.click(within(region).getByRole("button", { name: "Stop" }));
     await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
-    expect(await within(region).findByRole("alert")).toHaveTextContent(
+    await within(region).findByText(
       "The platform no longer offers this operation for the session.",
     );
-    // The focus stays in the project instead of falling back to the page.
+    // The focus stays in the project instead of falling back to the page, so the
+    // message is read once, as the focused element, and not again as an alert.
+    expect(within(region).queryByRole("alert")).toBeNull();
     expect(
       within(region).getByText(
         "The platform no longer offers this operation for the session.",
       ),
     ).toHaveFocus();
     fireEvent.click(within(region).getByRole("button", { name: "Close" }));
-    expect(within(region).queryByRole("alert")).toBeNull();
+    expect(
+      within(region).queryByText(/no longer offers this operation/),
+    ).toBeNull();
+  });
+
+  it("leaves the focus where the person works when another review is withdrawn", async () => {
+    const stopped = structuredClone(projectionFixture);
+    const cohort = stopped.projects.find(
+      (project) => project.project_id === "cohort",
+    );
+    if (cohort === undefined) throw new Error("cohort is in the fixture");
+    cohort.operations = [];
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mockFetch({
+      "/api/projects": [answer(200, projectionFixture), answer(200, stopped)],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    const region = await screen.findByRole("region", { name: "cohort" });
+    fireEvent.click(within(region).getByRole("button", { name: "Stop" }));
+    const elsewhere = within(section("survey")).getByRole("button", {
+      name: "Launch",
+    });
+    elsewhere.focus();
+    await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
+    expect(await within(region).findByRole("alert")).toHaveTextContent(
+      "The platform no longer offers this operation for the session.",
+    );
+    expect(elsewhere).toHaveFocus();
   });
 
   it("asks again soon while a session changes, and rarely otherwise", async () => {
