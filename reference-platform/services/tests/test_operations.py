@@ -791,5 +791,5 @@ def test_only_a_console_token_names_the_command_line_interface(
     response = platform.client.post(
         "/v1/operations", json={"kind": "session.launch", "project": "demo"}, headers=headers
     )
-    assert response.status_code == 401
+    assert response.status_code == 400
     assert platform.journal.entries() == []

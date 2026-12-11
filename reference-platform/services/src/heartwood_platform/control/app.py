@@ -166,7 +166,7 @@ def _caller(researchers: ResearcherTokens, request: Request) -> Researcher | Con
     if not reported:
         return caller
     if reported != ["cli"] or not isinstance(caller, ConsoleUser):
-        raise AuthenticationError("only the console reports an interface")
+        raise OperationRefusedError(400, "only the console names the command line interface")
     return replace(caller, interface="cli")
 
 
