@@ -6,14 +6,13 @@
 
 """How long hosted gateways run under their project's session limits.
 
-The tests need the installation of test_hosted_gateways.py, whose overlay gives each
-project the limits of its tests: other stops an idle gateway and one with only old
-reviews after 120 seconds, brief reaches its maximum duration after 420 seconds,
-and small's session key ends after two requests to the synthetic model, so its test
-needs a cluster where no earlier session of small spent the budget. The control service
+values-kind.yaml gives each project the limits of its tests: idle stops an idle gateway
+and one with only old reviews after 120 seconds, brief reaches its maximum duration after
+420 seconds, and small's session key ends after two requests to the synthetic model, so
+its test needs a cluster where no earlier session of small spent the budget. The control service
 checks every gateway each 10 seconds.
 
-In project other, the first researcher's browser keeps a server-sent event stream and a
+In project idle, the first researcher's browser keeps a server-sent event stream and a
 WebSocket open through the route, while the second researcher's agent runs one long
 command without browser traffic. HEARTWOOD_CONNECTION_SECONDS and
 HEARTWOOD_TURN_SECONDS set how long; by default 360 and 840 seconds, several idle
@@ -36,20 +35,18 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, BinaryIO
 
 import pytest
-from hub import Browser, Server, error_codes, events_of, pending_group
-from identity import CONTROL, SESSIONS, private_file, probe, request
+from browser import Browser, Server, error_codes, events_of, pending_group, poll
+from identity import CONTROL, SESSIONS, console_token, private_file, probe, request
 from kube import Cluster
-from test_hosted_gateways import _activity_from_control, _gateways_enabled, _json, _poll
-from test_platform_operations import _console_token
+from test_hosted_gateways import _activity_from_control, _json
 
 _ROUTE = "platform-route"
 _MODEL = "synthetic-coder"
-_DOMAIN = "sessions.heartwood.test"
 # The default stream time is longer than the 300 seconds after which Envoy ends a silent
 # stream unless the route disables its idle timeout.
 _CONNECTION_SECONDS = int(os.environ.get("HEARTWOOD_CONNECTION_SECONDS", "360"))
 _TURN_SECONDS = int(os.environ.get("HEARTWOOD_TURN_SECONDS", "840"))
-# The limits of values-kind-gateways.yaml.
+# The limits of values-kind.yaml.
 _IDLE_SECONDS = 120
 _REVIEW_SECONDS = 120
 _BRIEF_MAXIMUM_SECONDS = 420
@@ -66,90 +63,10 @@ def _command_script(seconds: int) -> str:
 
 @dataclass
 class Gateway(Server):
-    """A researcher's hosted gateway of a project, which the control service runs."""
+    """A researcher's hosted gateway of a project, with the platform's view of it."""
 
-    origin: str = ""
     # A console token for reading the journal, used until the control service refuses it.
     journal_token: str = field(default="", repr=False)
-
-    @property
-    def base(self) -> str:
-        return self.origin
-
-    @property
-    def name(self) -> str:
-        return f"hw-gw-{self.session}"
-
-    def operation(self, kind: str) -> tuple[int, Any]:
-        cluster, pod = self.browser.cluster, self.browser.pod
-        return request(
-            cluster,
-            pod,
-            "POST",
-            f"{CONTROL}/v1/operations",
-            _console_token(cluster, pod, self.browser.username),
-            {"kind": kind, "project": self.project},
-            max_time=300,
-        )
-
-    def start(self) -> None:
-        """Launch the gateway, wait until it serves, and sign in."""
-        status, answer = self.operation("session.launch")
-        assert status == 200, answer
-        self.session = answer["session"]
-        self.origin = answer["origin"]
-        assert self.origin == f"https://{self.session}.{_DOMAIN}"
-        _poll(
-            "the gateway pod becoming ready",
-            lambda: (
-                self.browser.cluster.kubectl(
-                    "wait",
-                    f"--namespace={SESSIONS}",
-                    "--for=condition=Ready",
-                    f"pod/{self.name}",
-                    "--timeout=10s",
-                ).returncode
-                == 0
-            ),
-            timeout=600,
-        )
-
-        def served() -> bool:
-            try:
-                status, _, _ = self.browser.get(f"{self.origin}/")
-            except AssertionError:
-                return False
-            return status in {302, 303, 307}
-
-        # The data plane applies a new route after a few seconds.
-        _poll("the route serving the session host", served)
-        self.capability = self.browser.launch(self.origin)
-
-    def remove(self) -> None:
-        status, answer = self.operation("session.delete")
-        assert status == 200, answer
-
-    def pod_object(self) -> dict[str, Any] | None:
-        """The gateway pod, or None when it does not exist.
-
-        Another failure of kubectl is tried once more before it fails the test.
-        """
-        for attempt in range(2):
-            result = self.browser.cluster.kubectl(
-                "get", f"--namespace={SESSIONS}", "pod", self.name, "--output=json"
-            )
-            if result.returncode == 0:
-                found: dict[str, Any] = json.loads(result.stdout)
-                return found
-            if "NotFound" in result.stderr:
-                return None
-            assert attempt == 0, result.stderr
-            time.sleep(3)
-        raise AssertionError("unreachable")
-
-    def uid(self) -> str | None:
-        found = self.pod_object()
-        return None if found is None else str(found["metadata"]["uid"])
 
     def activity(self) -> dict[str, Any]:
         """The gateway's activity report, read as the control service reads it."""
@@ -162,7 +79,7 @@ class Gateway(Server):
         journal: Any = None
         for _ in range(2):
             if not self.journal_token:
-                self.journal_token = _console_token(cluster, pod)
+                self.journal_token = console_token(cluster, pod)
             status, journal = request(
                 cluster, pod, "GET", f"{CONTROL}/v1/journal", self.journal_token
             )
@@ -187,19 +104,17 @@ class Gateway(Server):
             stops = self.platform_stops()
             return stops if stops and stops[-1]["outcome"] == "applied" else None
 
-        stops = _poll(f"the {reason} stop", applied, timeout=timeout)
+        stops = poll(f"the {reason} stop", applied, timeout=timeout)
         assert [(entry["outcome"], entry["reason"]) for entry in stops[-2:]] == [
             ("accepted", reason),
             ("applied", reason),
         ]
-        _poll("the removal of the stopped pod", lambda: self.pod_object() is None, timeout=120)
+        poll("the removal of the stopped pod", lambda: self.pod_object() is None, timeout=120)
         return datetime.fromisoformat(stops[-1]["recorded_at"])
 
 
 @pytest.fixture(scope="module")
 def probe_pod(cluster: Cluster, probe_image: str) -> Iterator[str]:
-    if not _gateways_enabled(cluster):
-        pytest.skip("the chart was installed without control.gateways")
     with probe(cluster, "hw-lifetimes-probe", probe_image) as pod:
         yield pod
 
@@ -208,7 +123,7 @@ def probe_pod(cluster: Cluster, probe_image: str) -> Iterator[str]:
 def _gateway(
     cluster: Cluster, pod: str, username: str, project: str, *, delete: bool = True
 ) -> Iterator[Gateway]:
-    gateway = Gateway(Browser(cluster, pod, username), username, project)
+    gateway = Gateway(Browser(cluster, pod, username), project)
     gateway.start()
     try:
         yield gateway
@@ -306,7 +221,7 @@ def long_checks(cluster: Cluster, probe_pod: str) -> Iterator[LongChecks]:
         # A sign-in is no activity, so each gateway goes straight to its work after its
         # launch: the first opens its streams, the second starts its turn. The turn's time
         # counts only the checks.
-        gateway = stack.enter_context(_gateway(cluster, probe_pod, "researcher-one", "other"))
+        gateway = stack.enter_context(_gateway(cluster, probe_pod, "researcher-one", "idle"))
         gateway.create_conversation()
         headers = stack.enter_context(
             private_file(
@@ -325,7 +240,7 @@ def long_checks(cluster: Cluster, probe_pod: str) -> Iterator[LongChecks]:
         )
         stack.callback(websocket.close)
 
-        turn_gateway = stack.enter_context(_gateway(cluster, probe_pod, "researcher-two", "other"))
+        turn_gateway = stack.enter_context(_gateway(cluster, probe_pod, "researcher-two", "idle"))
         turn_gateway.connect(_ROUTE, _MODEL)
         before = len(turn_gateway.events())
         turn_gateway.command("chat", {"prompt": _command_script(_TURN_SECONDS)})
@@ -345,7 +260,7 @@ def _snapshots(stream: _Stream) -> int:
 
 def test_event_streams_stay_open_through_the_route(long_checks: LongChecks) -> None:
     streams = long_checks.streams
-    _poll(
+    poll(
         "the first snapshot of both streams",
         lambda: _snapshots(streams.sse) and _snapshots(streams.websocket),
         timeout=60,
@@ -360,7 +275,7 @@ def test_event_streams_stay_open_through_the_route(long_checks: LongChecks) -> N
     # A new event reaches the researcher through both streams after the long silence.
     before = (_snapshots(streams.sse), _snapshots(streams.websocket))
     streams.gateway.command("audit.export", {})
-    _poll(
+    poll(
         "the new event on both streams",
         lambda: _snapshots(streams.sse) > before[0] and _snapshots(streams.websocket) > before[1],
         timeout=60,
@@ -409,7 +324,7 @@ def test_a_long_agent_turn_without_browser_traffic_is_not_stopped(
         assert report["running_turns"] == 1, report
         assert report["client_connections"] == 0, report
         time.sleep(30)
-    _poll(
+    poll(
         "the end of the turn",
         lambda: gateway.activity()["running_turns"] == 0,
         timeout=_TURN_SECONDS,
@@ -463,7 +378,7 @@ def test_the_maximum_duration_stops_a_busy_gateway_after_its_notice(
         )
         notice_at = ends_at - timedelta(seconds=_BRIEF_NOTICE_SECONDS)
         assert datetime.fromisoformat(end["noticeAt"]) == notice_at
-        _poll(
+        poll(
             "the notice time",
             lambda: datetime.now(UTC) >= notice_at,
             timeout=_BRIEF_MAXIMUM_SECONDS,
