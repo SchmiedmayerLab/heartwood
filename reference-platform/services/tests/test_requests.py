@@ -187,7 +187,16 @@ def test_every_decision_needs_a_recent_sign_in_of_the_decider(
     request = _request(platform, platform.console(_OWNER), change)
     decider = _ALICE if request["deciding_role"] == "owner" else _ADMIN
     stale = int(_NOW.timestamp()) - 901
+    # Who may decide is checked first: a stale sign-in of another person is refused as such.
+    other = platform.client.post(
+        f"/v1/requests/{request['request']}/decision",
+        json={"decision": decision},
+        headers=platform.console(_BOB, auth_time=stale),
+    )
+    assert other.status_code == 403
+    assert "code" not in other.json()
     for auth_time in (stale, None):
+        before = len(platform.journal.entries())
         refused = platform.client.post(
             f"/v1/requests/{request['request']}/decision",
             json={"decision": decision},
@@ -195,6 +204,12 @@ def test_every_decision_needs_a_recent_sign_in_of_the_decider(
         )
         assert refused.status_code == 403, refused.text
         assert refused.json()["code"] == "sign-in-not-recent"
+        # The refusal is journaled with the request, as an operation's refusal is.
+        entries = platform.journal.entries()[before:]
+        assert [(entry["outcome"], entry["request"], entry["actor"]) for entry in entries] == [
+            ("refused", request["request"], _id(decider))
+        ]
+        assert entries[0]["reason"] == refused.json()["error"]
     waiting = platform.client.get("/v1/requests", headers=platform.console(decider))
     assert [item["request"] for item in waiting.json()["requests"]] == [request["request"]]
     assert _decide(platform, decider, request["request"], decision).status_code == 200
