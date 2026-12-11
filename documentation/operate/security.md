@@ -379,7 +379,7 @@ A sign-in uses the authorization code flow with PKCE, a `state` and a `nonce`.
 The console seals these values into the cookie `__Host-heartwood-console-sign-in` with a key that exists only in its process; the cookie is `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`, lives ten minutes, and each `state` is accepted once.
 `Lax` lets the cookie arrive with Keycloak's redirect, a top-level navigation from another site.
 The callback redeems the code with the client secret and verifies the identity token: an RS256 signature with the realm's published keys, the issuer, the console as audience, the console as authorized party when the token names one or names several audiences, the lifetime and the `nonce` of this sign-in.
-The console remembers each used `state` for ten minutes, up to 1024 of them, and refuses further callbacks while all of them are that recent.
+The console remembers each `state` whose code gave tokens for ten minutes, up to the 1024 most recent, and refuses it at a second callback; a callback whose code Keycloak refuses leaves no record.
 The console keeps the access and refresh tokens, a CSRF token and the last exchanged control service token in process memory, under a digest of the session cookie's random value, and does not keep the identity token.
 The session cookie `__Host-heartwood-console` is `HttpOnly`, `Secure`, `SameSite=Strict` and `Path=/`, without `Max-Age`, and the browser accepts it only from the console's host.
 A sign-in that a browser with a console session starts replaces that session, whose cookie value then authorizes nothing; the start carries the `Strict` cookie, and the transaction holds a digest of its value, because Keycloak's redirect to the callback may not carry it.

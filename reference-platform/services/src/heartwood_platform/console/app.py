@@ -236,7 +236,7 @@ def create_app(
                 person = command_line_tokens.verify_caller(token.strip())
             except AuthenticationError:
                 raise _RefusedError(401, "authentication failed") from None
-            except (httpx.HTTPError, ValueError):
+            except httpx.HTTPError:
                 # The realm's key set could not be fetched.
                 raise ProviderUnavailableError from None
             if not isinstance(person, ConsoleUser):

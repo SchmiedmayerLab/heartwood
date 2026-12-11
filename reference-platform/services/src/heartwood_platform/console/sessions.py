@@ -176,6 +176,8 @@ class Sessions:
         )
         value = secrets.token_urlsafe(32)
         with self._lock:
+            # Two callbacks with one state cannot both create a session.
+            self._use(query.get("state", ""), now)
             self._purge(now)
             # The browser's earlier session ends with the new sign-in.
             self._sessions.pop(replaced, None)
@@ -289,9 +291,7 @@ class Sessions:
     def _started(self, state: str, transaction: str) -> tuple[str, str, str]:
         """Return the nonce, verifier and replaced session key of this browser's sign-in.
 
-        Each state is accepted once. While every remembered state is still within its
-        lifetime, further callbacks are refused, so a flood of sign-ins cannot evict a
-        state that was used.
+        A state that completed a sign-in is refused; ``_use`` records it.
         """
         now = self._clock()
         try:
@@ -306,10 +306,20 @@ class Sessions:
                 del self._used_states[used]
             if not matches or started in self._used_states:
                 raise ProviderRefusedError
-            if len(self._used_states) >= _MAXIMUM_USED_STATES:
-                raise ProviderUnavailableError
-            self._used_states[started] = now + SIGN_IN_LIFETIME_SECONDS
         return str(nonce), str(verifier), str(replaced)
+
+    def _use(self, state: str, now: float) -> None:
+        """Accept a state once, after its code gave tokens; the caller holds the lock.
+
+        Only completed sign-ins are recorded, so callbacks with unusable codes cannot
+        fill the record. Beyond its bound the oldest state is dropped; its code was
+        redeemed already, and Keycloak redeems a code once.
+        """
+        if state in self._used_states:
+            raise ProviderRefusedError
+        while len(self._used_states) >= _MAXIMUM_USED_STATES:
+            self._used_states.popitem(last=False)
+        self._used_states[state] = now + SIGN_IN_LIFETIME_SECONDS
 
     def _purge(self, now: float) -> None:
         for key in [key for key, item in self._sessions.items() if item.expires_at <= now]:

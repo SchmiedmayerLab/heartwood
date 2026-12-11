@@ -129,6 +129,8 @@ class FakeKeycloak:
         grant = form["grant_type"]
         self.grants.append(grant)
         if grant == "authorization_code":
+            if form["code"] not in self.codes:
+                return httpx.Response(400, json={"error": "invalid_grant"})
             sid, nonce, challenge = self.codes.pop(form["code"])
             digest = hashlib.sha256(form["code_verifier"].encode()).digest()
             assert base64.urlsafe_b64encode(digest).rstrip(b"=").decode() == challenge
@@ -380,14 +382,13 @@ def test_a_sign_in_started_with_a_session_replaces_it_without_the_cookie_at_the_
     assert stale.get("/api/session").status_code == 401
 
 
-def test_callbacks_are_refused_while_every_remembered_state_is_recent(tmp_path: Path) -> None:
-    console = _console(tmp_path)
-    with console.sessions._lock:
-        for index in range(1024):
-            console.sessions._used_states[f"state-{index}"] = console.clock.now + 600
-    assert console.sign_in().headers["location"] == "/?sign-in=unavailable"
-    console.clock.now += 601
-    console.client.cookies.clear()
+def test_callbacks_with_unusable_codes_leave_no_used_state(console: Console) -> None:
+    for _ in range(1100):
+        started = console.client.get("/oauth/sign-in")
+        state = parse_qs(urlsplit(started.headers["location"]).query)["state"][0]
+        refused = console.client.get("/oauth/callback", params={"state": state, "code": "x"})
+        assert refused.headers["location"] == "/?sign-in=failed"
+    assert console.sessions._used_states == {}
     assert console.sign_in().headers["location"] == "/"
 
 
