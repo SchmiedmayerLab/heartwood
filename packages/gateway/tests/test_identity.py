@@ -1812,7 +1812,7 @@ def test_a_request_that_waits_too_long_for_another_check_is_refused(
     app = GatewayAsgiApp(_gateway(tmp_path / "research"), ingress=_ingress(), access=access)
     first, _ = _sign_in(access, provider)
     second, _ = _sign_in(access, provider)
-    provider.refresh_delay = 1.5
+    provider.refresh_delay = 3.0
     clock.now += 30
 
     with ThreadPoolExecutor(1) as pool:
@@ -1848,16 +1848,45 @@ def test_stopping_the_checks_waits_at_most_one_provider_timeout(
         time.sleep(0.01)
 
     started = time.monotonic()
-    access.stop_session_checks()
+    with ThreadPoolExecutor(1) as pool:
+        # A stop that waits beyond its bound fails here instead of holding the test.
+        pool.submit(access.stop_session_checks).result(timeout=5)
 
     assert time.monotonic() - started < 1.5
     # The thread that still waits for the provider is kept, so no second one starts.
     with pytest.raises(RuntimeError):
         access.start_session_checks()
     while any(thread.name == "heartwood-session-checks" for thread in threading.enumerate()):
+        assert time.monotonic() < deadline
         time.sleep(0.05)
     access.start_session_checks()
     access.stop_session_checks()
+
+
+def test_a_slow_provider_error_ends_the_background_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_identity, "_SLOW_CHECK_SECONDS", 0.1)
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    capabilities = [_sign_in(access, provider)[0] for _ in range(3)]
+    for capability in capabilities:
+        assert access.capability_active(capability)
+    # A server error that the provider takes its time to send.
+    provider.failing = {"token"}
+    provider.delay = 0.2
+    clock.now += 30
+    attempts = provider.attempts
+
+    access.check_sessions()
+
+    assert provider.attempts == attempts + 1
+    provider.failing = set()
+    provider.delay = 0.0
+    clock.now += 30
+    access.check_sessions()
+    assert len(provider.refreshes) == 3
 
 
 def test_a_background_round_continues_after_a_fast_failure(tmp_path: Path) -> None:
