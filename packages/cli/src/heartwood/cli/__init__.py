@@ -1226,7 +1226,11 @@ def _handle_serve(
                     f"  {ingress.external_origin}{ingress.browser_base_path}/\n",
                     flush=True,
                 )
-            uvicorn.Server(config).run(sockets=[listener])
+            server = uvicorn.Server(config)
+            server.run(sockets=[listener])
+            # A failed lifespan startup ends the server before it serves.
+            if server.should_exit and not server.started:
+                return 1
     return 0
 
 

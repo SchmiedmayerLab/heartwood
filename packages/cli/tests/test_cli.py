@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import pytest
+import uvicorn
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -2675,6 +2676,28 @@ def test_serve_requires_built_assets(tmp_path: Path, monkeypatch: pytest.MonkeyP
             monkeypatch,
             ["gateway", "serve", "--web-root", str(tmp_path / "missing")],
         )
+
+
+def test_serve_fails_when_the_gateway_startup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web_root = tmp_path / "web"
+    web_root.mkdir()
+    (web_root / "index.html").write_text("<main>Heartwood</main>\n", encoding="utf-8")
+
+    def failed_startup(server: uvicorn.Server, *, sockets: object) -> None:  # noqa: ARG001
+        # What uvicorn does when the application's lifespan startup raises.
+        assert server.config.lifespan == "on"
+        server.should_exit = True
+
+    monkeypatch.setattr("heartwood.cli.uvicorn.Server.run", failed_startup)
+    monkeypatch.setattr(
+        "heartwood.cli.uvicorn.Config.bind_socket",
+        lambda _config: socket.create_server(("127.0.0.1", 0)),
+    )
+
+    arguments = ["gateway", "serve", "--host", "127.0.0.1", "--web-root", str(web_root)]
+    assert _run(tmp_path / "analysis", monkeypatch, arguments) == 1
 
 
 def test_serve_starts_gateway_for_current_project(
