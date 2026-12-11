@@ -319,6 +319,7 @@ The gateway asks the provider whether each browser sign-in in use still holds, w
 A sign-in counts as in use while a request presents its capability or one of its event streams or WebSockets is open.
 In the background, the gateway refreshes each sign-in that was in use since the previous check.
 A sign-in that was not in use is not refreshed in the background; the next request that presents its capability, including the opening of an event stream, waits for a refresh first when the sign-in's last check is older than the interval.
+Such a request waits at most five seconds for a check of another request or of the background that is in progress; after that it receives `HW-INGRESS-005` and is not served.
 When the provider refuses the refresh, because the researcher signed out, an administrator ended the session or the session expired, the gateway ends the sign-in.
 Its event streams and WebSockets then close within about one second, later requests with its capability receive `HW-INGRESS-004`, and the service tokens exchanged for it are discarded.
 An agent turn that runs at that moment keeps running, and its calls to platform services that need a service token are refused with `HW-INGRESS-004` while no other sign-in is live.
@@ -330,9 +331,9 @@ While a tab keeps an event stream open, the gateway refreshes its sign-in at eve
 Shorten that maximum at the provider where unattended workstations are a concern.
 
 While the provider cannot be reached, the gateway keeps every sign-in until its own expiry and serves its requests, because it cannot tell an outage from a sign-out.
-The background check asks again at the next interval, and requests ask again at most every five seconds.
-A request that needs a check waits at most 15 seconds: five seconds for a check of another request or of the background in progress, and one provider timeout of ten seconds.
-After a failed check, requests of every sign-in are served without asking until the five seconds have passed.
+A request whose own check finds the provider unreachable is served, and for the next five seconds requests of every sign-in are served without asking the provider.
+A request that needs a check therefore waits at most about 15 seconds: up to five seconds for another check in progress and the provider timeout of about ten seconds.
+The background check asks again at the next interval, and ends its round at an unreachable or slow answer, so the other sign-ins in use wait for the next interval.
 A timeout or rate limit answer of the provider counts as unreachable.
 A sign-out at the provider during an outage therefore takes effect at the first check after the provider answers again.
 
