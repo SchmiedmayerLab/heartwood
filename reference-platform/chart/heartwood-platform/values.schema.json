@@ -13,7 +13,6 @@
     "control",
     "researchers",
     "syntheticPrices",
-    "hub",
     "inference",
     "console"
   ],
@@ -431,7 +430,6 @@
       "required": [
         "platformId",
         "storage",
-        "serviceCallers",
         "operatorCallers",
         "inference",
         "contextCallers",
@@ -441,7 +439,9 @@
         "invitations",
         "sessionCheckSeconds",
         "recentSignInSeconds",
-        "gateways"
+        "gateways",
+        "worker",
+        "modelRoute"
       ],
       "properties": {
         "platformId": {
@@ -449,13 +449,6 @@
         },
         "storage": {
           "type": "string"
-        },
-        "serviceCallers": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^system:serviceaccount:[a-z0-9-]+:[a-z0-9-]+$"
-          }
         },
         "operatorCallers": {
           "type": "array",
@@ -554,7 +547,6 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "enabled",
             "sessionDomain",
             "gateway",
             "dataPlane",
@@ -565,9 +557,6 @@
             "sweepSeconds"
           ],
           "properties": {
-            "enabled": {
-              "type": "boolean"
-            },
             "sessionDomain": {
               "type": "string",
               "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+)?$"
@@ -695,6 +684,116 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 3600
+            }
+          }
+        },
+        "worker": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "image",
+            "policy",
+            "cpu",
+            "memory"
+          ],
+          "properties": {
+            "image": {
+              "description": "The worker image by digest, or empty until it is set.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/image"
+                },
+                {
+                  "const": ""
+                }
+              ]
+            },
+            "runtimeImages": {
+              "type": "object",
+              "description": "Node-specific OCI manifests and runtime configuration IDs for worker admission."
+            },
+            "policy": {
+              "type": "object"
+            },
+            "cpu": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*m?$"
+            },
+            "memory": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(Mi|Gi)$"
+            }
+          }
+        },
+        "modelRoute": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profileId",
+            "model",
+            "provider",
+            "placeholderEnv",
+            "binaries",
+            "dataHandling"
+          ],
+          "properties": {
+            "profileId": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            },
+            "model": {
+              "description": "A name of inference.models; empty selects the first.",
+              "type": "string",
+              "pattern": "^([A-Za-z0-9][A-Za-z0-9._-]{0,127})?$"
+            },
+            "provider": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+            },
+            "placeholderEnv": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "binaries": {
+              "description": "Programs of the worker image that may send the key, by resolved path; the chart refuses an empty list.",
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^/\\S+$"
+              }
+            },
+            "dataHandling": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "destination",
+                "retentionAuthority",
+                "route"
+              ],
+              "properties": {
+                "destination": {
+                  "enum": [
+                    "same-compute",
+                    "institution-managed",
+                    "provider",
+                    "operator-defined"
+                  ]
+                },
+                "retentionAuthority": {
+                  "enum": [
+                    "deployment",
+                    "institution",
+                    "provider",
+                    "service-operator"
+                  ]
+                },
+                "route": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 240,
+                  "pattern": "\\S"
+                }
+              }
             }
           }
         }
@@ -886,196 +985,6 @@
           }
         }
       }
-    },
-    "hub": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "projectDomain",
-        "publicOrigin",
-        "trustedProxySources",
-        "storage",
-        "resources",
-        "worker",
-        "modelRoute"
-      ],
-      "properties": {
-        "projectDomain": {
-          "type": "string",
-          "maxLength": 186,
-          "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
-        },
-        "publicOrigin": {
-          "description": "HTTPS scheme, DNS host name and optional port of the Hub's proxy.",
-          "type": "string",
-          "pattern": "^https://[a-z0-9.-]*[a-z][a-z0-9.-]*(:[0-9]{1,5})?$"
-        },
-        "trustedProxySources": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[0-9a-f.:]+/[0-9]{1,3}$"
-          }
-        },
-        "storage": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "capacity",
-            "storageClassName"
-          ],
-          "properties": {
-            "capacity": {
-              "type": "string"
-            },
-            "storageClassName": {
-              "type": "string"
-            }
-          }
-        },
-        "resources": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "cpuLimit",
-            "cpuGuarantee",
-            "memoryLimit",
-            "memoryGuarantee"
-          ],
-          "properties": {
-            "cpuLimit": {
-              "type": "number",
-              "exclusiveMinimum": 0
-            },
-            "cpuGuarantee": {
-              "type": "number",
-              "exclusiveMinimum": 0
-            },
-            "memoryLimit": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]*[KMG]$"
-            },
-            "memoryGuarantee": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]*[KMG]$"
-            }
-          }
-        },
-        "worker": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "image",
-            "policy",
-            "cpu",
-            "memory"
-          ],
-          "properties": {
-            "image": {
-              "description": "The worker image by digest, or empty until it is set.",
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/image"
-                },
-                {
-                  "const": ""
-                }
-              ]
-            },
-            "runtimeImages": {
-              "type": "object",
-              "description": "Node-specific OCI manifests and runtime configuration IDs for worker admission."
-            },
-            "policy": {
-              "type": "object"
-            },
-            "cpu": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]*m?$"
-            },
-            "memory": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]*(Mi|Gi)$"
-            }
-          }
-        },
-        "modelRoute": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "profileId",
-            "model",
-            "provider",
-            "placeholderEnv",
-            "binaries",
-            "dataHandling"
-          ],
-          "properties": {
-            "profileId": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
-            },
-            "model": {
-              "description": "A name of inference.models; empty selects the first.",
-              "type": "string",
-              "pattern": "^([A-Za-z0-9][A-Za-z0-9._-]{0,127})?$"
-            },
-            "provider": {
-              "type": "string",
-              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
-            },
-            "placeholderEnv": {
-              "type": "string",
-              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
-            },
-            "binaries": {
-              "description": "Programs of the worker image that may send the key, by resolved path; the chart refuses an empty list.",
-              "type": "array",
-              "items": {
-                "type": "string",
-                "pattern": "^/\\S+$"
-              }
-            },
-            "dataHandling": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "destination",
-                "retentionAuthority",
-                "route"
-              ],
-              "properties": {
-                "destination": {
-                  "enum": [
-                    "same-compute",
-                    "institution-managed",
-                    "provider",
-                    "operator-defined"
-                  ]
-                },
-                "retentionAuthority": {
-                  "enum": [
-                    "deployment",
-                    "institution",
-                    "provider",
-                    "service-operator"
-                  ]
-                },
-                "route": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 240,
-                  "pattern": "\\S"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "jupyterhub": {
-      "description": "Values of the JupyterHub chart.",
-      "type": "object"
     },
     "inference": {
       "type": "object",
@@ -1393,18 +1302,15 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "enabled",
         "host",
         "listener",
         "resources"
       ],
       "properties": {
-        "enabled": {
-          "type": "boolean"
-        },
         "host": {
           "type": "string",
-          "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+          "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+)?$",
+          "description": "The console host; the chart refuses an empty value."
         },
         "listener": {
           "type": "string",

@@ -28,7 +28,7 @@ _SELECTOR = {
 
 @pytest.fixture(scope="module")
 def objects() -> list[dict[str, Any]]:
-    return _render("values-kind.yaml", "values-kind-gateways.yaml")
+    return _render("values-kind.yaml")
 
 
 def _console_objects(objects: list[dict[str, Any]]) -> set[tuple[str, str]]:
@@ -39,25 +39,29 @@ def _console_objects(objects: list[dict[str, Any]]) -> set[tuple[str, str]]:
     }
 
 
-@pytest.mark.parametrize("values", [("values-kind.yaml",), ("values-gke.yaml",)])
-def test_the_console_is_off_by_default(values: tuple[str, ...]) -> None:
-    objects = _render(*values)
-    # The client secret exists for the realm import in every installation.
-    assert _console_objects(objects) == {("Secret", "heartwood-console-keycloak")}
-    # Without the console, Keycloak and the control service admit no console pod.
-    for name in ("keycloak", "heartwood-control"):
-        peers = json.dumps(_named(objects, "NetworkPolicy", name)["spec"]["ingress"])
-        assert '"console"' not in peers
+@pytest.mark.parametrize("values", ["values-kind.yaml", "values-gke.yaml"])
+def test_every_installation_renders_the_console(values: str) -> None:
+    assert _console_objects(_render(values)) == {
+        ("ServiceAccount", "heartwood-console"),
+        ("ConfigMap", "heartwood-console"),
+        ("Service", "heartwood-console"),
+        ("Deployment", "heartwood-console"),
+        ("HTTPRoute", "heartwood-console"),
+        ("BackendTLSPolicy", "heartwood-console"),
+        ("NetworkPolicy", "heartwood-console"),
+        ("Secret", "heartwood-console-keycloak"),
+        ("Secret", "heartwood-console-tls"),
+    }
 
 
-def test_the_console_needs_the_gateways() -> None:
+def test_the_console_needs_its_host() -> None:
     result = subprocess.run(
-        [*_TEMPLATE, "--values", str(_CHART / "values-kind.yaml"), "--set", "console.enabled=true"],
+        [*_TEMPLATE, "--values", str(_CHART / "values-kind.yaml"), "--set", "console.host="],
         capture_output=True,
         text=True,
     )
     assert result.returncode != 0
-    assert "console.enabled requires control.gateways" in result.stderr
+    assert "console.host must name the console's host" in result.stderr
 
 
 def test_the_console_holds_only_its_client_secret_and_serving_certificate(
@@ -103,7 +107,7 @@ def test_the_console_configuration_is_valid_and_holds_no_credential(
         _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
     )
     assert settings.keycloak.issuer == control["keycloak"]["issuer"]
-    # The kind overlay shortens the bound, so the cluster tests reach it.
+    # The kind values shorten the bound, so the cluster tests reach it.
     assert control["recent_sign_in_seconds"] == 60
     # The settings name the client secret's file; they admit no other field.
     assert str(settings.keycloak.client_secret_file).startswith("/etc/heartwood-console/")

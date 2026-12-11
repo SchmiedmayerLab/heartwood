@@ -136,16 +136,3 @@ path = ["reference-platform/chart/heartwood-platform/files/datasets/**"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Stanford University and the project authors (see CONTRIBUTORS.md)"
 SPDX-License-Identifier = "MIT"
-
-# The Zero to JupyterHub chart archive, byte for byte as the chart repository serves it.
-[[annotations]]
-path = ["reference-platform/chart/heartwood-platform/charts/jupyterhub-4.4.5.tgz"]
-precedence = "aggregate"
-SPDX-FileCopyrightText = "2017 Project Jupyter Contributors"
-SPDX-License-Identifier = "BSD-3-Clause"
-
-[[annotations]]
-path = ["reference-platform/chart/heartwood-platform/Chart.lock"]
-precedence = "aggregate"
-SPDX-FileCopyrightText = "2026 Stanford University and the project authors (see CONTRIBUTORS.md)"
-SPDX-License-Identifier = "MIT"
