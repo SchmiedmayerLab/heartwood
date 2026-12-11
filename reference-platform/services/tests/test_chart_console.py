@@ -41,8 +41,13 @@ def _console_objects(objects: list[dict[str, Any]]) -> set[tuple[str, str]]:
 
 @pytest.mark.parametrize("values", [("values-kind.yaml",), ("values-gke.yaml",)])
 def test_the_console_is_off_by_default(values: tuple[str, ...]) -> None:
+    objects = _render(*values)
     # The client secret exists for the realm import in every installation.
-    assert _console_objects(_render(*values)) == {("Secret", "heartwood-console-keycloak")}
+    assert _console_objects(objects) == {("Secret", "heartwood-console-keycloak")}
+    # Without the console, Keycloak and the control service admit no console pod.
+    for name in ("keycloak", "heartwood-control"):
+        peers = json.dumps(_named(objects, "NetworkPolicy", name)["spec"]["ingress"])
+        assert '"console"' not in peers
 
 
 def test_the_console_needs_the_gateways() -> None:

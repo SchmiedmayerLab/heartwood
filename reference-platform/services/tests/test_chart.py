@@ -761,15 +761,6 @@ def test_control_service_configuration_holds_the_registry(objects: list[dict[str
                         }
                     }
                 },
-                {
-                    "podSelector": {
-                        "matchLabels": {
-                            "app.kubernetes.io/name": "heartwood-platform",
-                            "app.kubernetes.io/instance": "heartwood-platform",
-                            "app.kubernetes.io/component": "console",
-                        }
-                    }
-                },
             ],
             "ports": [{"protocol": "TCP", "port": 8443}],
         }

@@ -930,10 +930,10 @@ When the runtime is not running, LiteLLM answers the model's requests with an er
 The namespaces `heartwood-platform` and `heartwood-sessions` deny ingress by default, and each namespace `hw-jobs-<project>` denies ingress and egress apart from the allowances in [Job Executors](#job-executors).
 PostgreSQL accepts connections from Keycloak and LiteLLM.
 Keycloak accepts connections from `heartwood-sessions`, from the Hub, from the control service, from the job service and from its bootstrap Job.
-The control service accepts connections from `heartwood-sessions`, from the Hub, from the job service and from the console.
+The control service accepts connections from `heartwood-sessions`, from the Hub, from the job service and, with `console.enabled`, from the console.
 LiteLLM accepts connections on port 4000 from the control service, from the supervisors of session sandboxes and from the gateway pods in `heartwood-sessions`, and the synthetic model and `llama-server` accept connections from LiteLLM.
 versitygw accepts connections from its bootstrap Job, from the hook Jobs `heartwood-jobs-store` and `heartwood-bucket-policies`, from the data bootstrap Job, from the job service, from Funnel workers in namespaces with the label `heartwood.platform/jobs` and from pods with the label `heartwood.platform/role=project-data-copy` in session namespaces.
-Keycloak also accepts connections from the data service and the console.
+Keycloak also accepts connections from the data service and, with `console.enabled`, the console.
 The data service accepts connections from `heartwood-sessions` and from the control service, and the control service also accepts connections from the data service.
 The policy `heartwood-jobs` lets the job service accept connections on port 8443 from `heartwood-sessions` only.
 The proxy accepts researchers' HTTPS connections on port 8443 from anywhere and configuration from the Hub on port 8001, and the Hub accepts TLS connections from the proxy.
