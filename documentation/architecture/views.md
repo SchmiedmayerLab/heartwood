@@ -273,6 +273,8 @@ Each view shows the person's role, the session's state with its start, its lates
 The `Reference` of a running or draining session links to its gateway.
 Each operation that the projection offers is a `platform-change` control; its press opens the console's review, which shows the effects and the exact operation, and the operation is sent only when the person confirms it.
 The review appears where the person pressed, so its confirm control follows the same inert interval and pointer rules as a session's Allow.
+The console also builds one system view for each platform request that waits for the person's decision, with the request's effects and facts as text and one `platform-change` control for each decision the platform offers; a request that a session's agent sent is shown as data, never as a view of the agent.
+The same review shows the requested change and the exact decision before the console sends it.
 
 ## Compatibility
 

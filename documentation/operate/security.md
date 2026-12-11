@@ -417,6 +417,14 @@ A visible console tab asks for the projects every 30 seconds, and more often whi
 Each refresh renews the Keycloak session, so an open, visible console tab keeps the person signed in to the console and to the session gateways until the Keycloak session's maximum lifetime, also when nobody uses the workstation.
 A hidden tab asks nothing until it is shown again, so while it is hidden the Keycloak session's idle timeout applies as without the console.
 
+### Console Decisions
+
+The page lists only the waiting requests that the control service names for the person in `GET /v1/requests`, with the decisions that the control service offers; it sends a decision only after the person confirms its review, which shows the requested change and the exact decision.
+A request that an agent sent is shown as text and facts, never as a view of the agent.
+An invitation request names its recipient's address only to its decider; an administrator who may only deny it sees whether it is bound to an address.
+The code of an invitation that an approval issues reaches the page only in the answer to that approval, is shown once and is kept only in the page's memory until the person closes it.
+When that answer is lost, the page does not send the approval again, because the invitation may have been issued; an owner can revoke an open invitation.
+
 ### Recent Sign-In
 
 The control service refuses a decision on a request, and a change that only the administrator role allows, when the exchanged token's `auth_time` is older than `control.recentSignInSeconds`, and journals each refused request it receives; a browser attempt that the console asks again after a refresh can therefore write two refused entries.

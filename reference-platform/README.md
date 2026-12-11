@@ -301,9 +301,10 @@ Project tokens send requests only: administrator kinds, session operations and a
 `GET /v1/requests/operations/{operation_id}` reports the requester's operation with a `status` of the operation observation: `queued` while the request waits, `completed` when it was approved and applied, `denied`, `cancelled` when the requester withdrew it, and `failed` when it expired or the identifier was never received.
 `POST /v1/requests/withdrawals` takes its own `operation_id` and the `target_operation_id` of the request, withdraws the request while it waits and reports `completed` with the request's state; a repeated withdrawal reports the same, and one request has one withdrawal.
 `GET /v1/requests` lists the waiting requests that the console caller may decide, each marked `stale` with the `current` state when its `basis` changed.
+Each listed request also names its `effects` as submitted and the `decisions` the caller may send: `approve` and `deny` for its decider while it is not stale, and `deny` alone otherwise.
 `POST /v1/requests/{request}/decision` takes `{"decision": "approve"}` or `{"decision": "deny"}`.
 An approval applies the requested operation as the decider's own, checked like a direct operation of the decider, in the transaction that marks the request applied; a stale request answers HTTP 409 with the current state, and its decider can deny it.
-An administrator may deny any waiting request, and an owner's request that no other owner can decide any more is listed to administrators, who can deny it.
+An administrator may deny any waiting request, so the list of an administrator also holds the requests of other people that owners decide, with `deny` alone.
 
 #### Invitations
 
@@ -311,7 +312,7 @@ Members join a project by invitation.
 `member.invite` issues an invitation for a project and a role, and its answer carries `invitation` with the invitation's `id`, the `code` and its `expires_at`; an approved invitation request returns the same `invitation` in the answer to the approval.
 Nothing returns the code again: the request's observation, the request listings and the journal never hold it, and the database keeps only its SHA-256 digest.
 An invitation with `email` is bound to that address, of which the invitation keeps only a digest keyed with a key derived from the researcher identifier key; one with `any_email` may be redeemed by anybody who presents the code.
-An invitation request holds the address while it waits, for its decider, who sees it in `GET /v1/requests`, and for its requester in the console; a session sees only `email_bound`, and the request drops the address when it is decided, withdrawn or expires.
+An invitation request holds the address while it waits, for its decider, who sees it in `GET /v1/requests`, and for its requester in the console; an administrator who may only deny it sees `email_bound` there; a session sees only `email_bound`, and the request drops the address when it is decided, withdrawn or expires.
 Removed values are overwritten in the database file.
 With `keycloak.verifyEmail` set, an invitation names `email` or `any_email`; without it, both may be left out, and the invitation is not bound.
 An invitation is valid for `control.invitations.lifetimeHours`, 72 by default.
@@ -450,6 +451,8 @@ The console signs people in as the confidential client `heartwood-console` with 
 The page at `/` loads without the session cookie and asks `GET /api/session` for the signed-in person and the session's CSRF token.
 `POST /api/sign-out` ends the console session and the Keycloak session.
 Once signed in, the page shows the person's projects and sessions from `GET /api/projects` as [system views](../documentation/architecture/views.md#platform-console), with the session state and the startup progress, a link to a running session, and launch, stop and delete, each after a review of its effects and the exact operation.
+Below them, the page lists the requests that wait for the person's decision from `GET /api/requests`, each with its effects, its requester, where it came from (the agent of a session with the session and the operation identifier, the console or the command line) and its times; Approve and Deny open the same review with the requested change and the exact decision, and an approved invitation request shows its code once.
+The page asks for the requests every 30 seconds while its tab is visible and after each decision, so a withdrawn, expired or elsewhere decided request leaves the list.
 While its tab is visible, the page asks again every two seconds while a session starts, drains or stops, every ten seconds while one has failed, and every 30 seconds otherwise; after failed requests it waits 2, 4, 8 and 16 seconds, then 30.
 The console API forwards these requests to the control service with a token that the console exchanges for `heartwood-control`:
 
