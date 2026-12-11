@@ -49,7 +49,8 @@ jobs:
             changed="$(git diff --name-only --no-renames HEAD^1 HEAD)"
             while IFS= read -r path; do
               case "${path}" in
-                packages/gateway/* | packages/schemas/* | images/* | deploy/* | reference-platform/* | \
+                packages/gateway/* | packages/schemas/* | packages/webui/* | images/* | deploy/* | \
+                  reference-platform/* | \
                   .github/workflows/pull-request-validation.yml | \
                   .github/workflows/worker-candidate.yml | \
                   .github/workflows/kubernetes-qualification.yml)
