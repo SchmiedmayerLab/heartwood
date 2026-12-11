@@ -276,8 +276,8 @@ The subject may take any form the provider issues, such as a UUID, `auth0|...`, 
 It replaces the launch link: every API request, server-sent event stream and WebSocket needs a sign-in capability or an access token, and a request with neither receives `HW-INGRESS-004`.
 
 A browser that opens the gateway's URL is redirected to `identity/login` and from there to the provider's authorization endpoint with a `state`, a `nonce` and a PKCE challenge.
-The gateway seals these values into the `heartwood-sign-in` cookie with a key that exists only in its process, and keeps no record of a sign-in in progress.
-A gateway at the root of an `https` public origin names its cookies `__Host-heartwood-sign-in` and `__Host-heartwood-login`, so the browser accepts them only from that origin; a gateway under a base path or on an `http` origin uses the names without the prefix.
+The gateway seals these values into the sign-in cookie with a key that exists only in its process, and keeps no record of a sign-in in progress.
+A gateway at the root of an `https` public origin names its sign-in and login cookies `__Host-heartwood-sign-in` and `__Host-heartwood-login`, so the browser accepts them only from that origin; a gateway under a base path or on an `http` origin names them `heartwood-sign-in` and `heartwood-login`.
 The provider returns the browser to `oauth_callback`, which accepts the request only with that cookie, unaltered, at most ten minutes old, with a `state` equal to the sealed one and not used before.
 The gateway then redeems the code with its client secret, verifies the ID token and removes the cookie.
 The gateway accepts RS256 and ES256 signatures made with the provider's published keys, and requires the configured issuer, an audience that names its client, an unexpired lifetime, the `nonce` of this sign-in and the bound subject.
@@ -288,6 +288,7 @@ A sign-in ends when its refresh token expires, when the provider reports that ti
 Other clients send `Authorization: Bearer` with an access token of the same issuer whose `aud` is exactly the gateway's client, as a string or a one-element list, and whose `sub` is the bound subject.
 A token that also names another audience, such as another project's client, the platform console or `account`, is refused, so the gateway never holds a token that another service accepts.
 An event stream or WebSocket that a bearer token opened closes when the token expires, and the client opens it again with a new token.
+The gateway accepts a request with a token up to 30 seconds past its expiry, for clock differences, but opens no stream with such a token.
 A token that carries a `nonce`, `at_hash` or `c_hash` claim, or a `typ` claim of `ID`, is an identity token and is refused as a bearer token.
 The gateway compares the token's `iss` and `sub` claims with the bound issuer and subject exactly, character for character, for the browser sign-in and for bearer tokens.
 
