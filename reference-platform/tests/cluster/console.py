@@ -72,8 +72,16 @@ def sign_in(
 
 
 def session(browser: Browser) -> tuple[int, dict[str, Any]]:
+    """Return the console's session answer; an answer that is no JSON object reads as empty.
+
+    While the data plane or the console restarts, the answer can be an error page.
+    """
     status, _, text = fetch(browser, f"{CONSOLE}/api/session")
-    return status, json.loads(text)
+    try:
+        answer = json.loads(text)
+    except ValueError:
+        return status, {}
+    return status, answer if isinstance(answer, dict) else {}
 
 
 def change(

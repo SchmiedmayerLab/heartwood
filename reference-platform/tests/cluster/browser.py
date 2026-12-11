@@ -155,8 +155,12 @@ class Browser:
         body: dict[str, Any] | None = None,
         max_time: int = 60,
         headers: tuple[str, ...] = (),
+        extra: tuple[str, ...] = (),
     ) -> tuple[int, Any]:
-        """Call the API of the gateway at origin ``base``, waiting at most ``max_time`` s."""
+        """Call the API of the gateway at origin ``base``, waiting at most ``max_time`` s.
+
+        ``extra`` are further curl arguments, such as ``--path-as-is``.
+        """
         lines = ["Accept: application/json", *headers]
         if capability is not None:
             lines.append(f"X-Heartwood-Capability: {capability}")
@@ -174,6 +178,7 @@ class Browser:
                 f"@{written}",
                 "--write-out",
                 "\n%{http_code}",
+                *extra,
             ]
             if body is not None:
                 arguments += ["--data-binary", "@-"]

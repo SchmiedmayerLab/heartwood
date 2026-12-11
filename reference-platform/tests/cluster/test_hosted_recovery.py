@@ -159,7 +159,7 @@ def test_an_operator_rotates_the_project_client_secret(server: Server) -> None:
     assert server.session in answer["sessions"]
     current = _client_secret(cluster, server.name)
     assert current != previous
-    # Keycloak no longer accepts the previous secret.
+    # Keycloak refuses the previous secret after the rotation.
     tokens = sign_in(
         cluster,
         pod,

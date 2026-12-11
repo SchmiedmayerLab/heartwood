@@ -34,6 +34,7 @@ from identity import (
     SECOND,
     SESSIONS,
     console_token,
+    curl,
     operation,
     private_file,
     probe,
@@ -735,7 +736,7 @@ def test_the_control_service_creates_only_gateway_pods_of_the_admitted_shape(
             "no exec probe",
             changed(containers=[{**main, "livenessProbe": {"exec": {"command": ["true"]}}}]),
         ),
-        # An environment variable of a Jupyter server.
+        # An unexpected environment variable.
         (
             "sets only HOME",
             changed(
@@ -823,7 +824,7 @@ def test_the_control_service_creates_only_gateway_pods_of_the_admitted_shape(
             "no annotation",
             changed(metadata={**metadata, "annotations": {"k8s.v1.cni.cncf.io/networks": "other"}}),
         ),
-        # A label of a Jupyter server.
+        # A foreign label.
         (
             "only its session labels",
             changed(
@@ -845,6 +846,27 @@ def test_the_control_service_creates_only_gateway_pods_of_the_admitted_shape(
         returncode, refusal = _as_control(gateway.browser.cluster, document)
         assert returncode != 0, message
         assert message in refusal, refusal
+    # Outside heartwood-sessions the control service creates no pod, in the session's
+    # namespace nor in the platform namespace. It also creates no claim in the platform
+    # namespace. In hw-s-<session> it may create claims, because heartwood-session-control
+    # gives it the session's project data volumes, so no claim case is tried there.
+    pause = {"containers": [{"name": "c", "image": "registry.k8s.io/pause:3.10.1"}]}
+    claim_spec = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}
+    for kind, resource, namespace, kind_spec in (
+        ("Pod", "pods", f"hw-s-{gateway.session}", pause),
+        ("Pod", "pods", PLATFORM, pause),
+        ("PersistentVolumeClaim", "persistentvolumeclaims", PLATFORM, claim_spec),
+    ):
+        document = {
+            "apiVersion": "v1",
+            "kind": kind,
+            "metadata": {"name": f"hw-gw-{gateway.session}", "namespace": namespace},
+            "spec": kind_spec,
+        }
+        returncode, refusal = _as_control(gateway.browser.cluster, document)
+        assert returncode != 0, (kind, namespace)
+        assert "Forbidden" in refusal, refusal
+        assert f'cannot create resource "{resource}"' in refusal, refusal
     claim: dict[str, Any] = {
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
@@ -1080,10 +1102,25 @@ def test_malformed_session_hosts_reach_no_other_gateway(
     for url in other:
         assert outcomes[url] in {"tls", "404"}, (url, outcomes[url])
     # Path segments that climb stay on the session's own gateway, which answers as itself.
+    # curl removes dot segments unless --path-as-is keeps them, and the effective URL
+    # shows that the request carries the path unchanged.
     paths = {}
     for path in ("/x/../sessions", "/x/%2e%2e/sessions", "/%2e%2e/sessions"):
-        status, answer = browser.api(gateway.origin, "GET", path, gateway.capability)
-        paths[path] = status
+        sent = curl(
+            browser.cluster,
+            browser.pod,
+            "--path-as-is",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{url_effective}",
+            gateway.origin + path,
+        )
+        assert urlsplit(sent.strip()).path == path, (path, sent)
+        status, answer = browser.api(
+            gateway.origin, "GET", path, gateway.capability, extra=("--path-as-is",)
+        )
+        paths[path] = {"sent": urlsplit(sent.strip()).path, "status": status}
         assert isinstance(answer, dict), (path, status, answer)
     record_property("climbing_paths", json.dumps(paths))
 
@@ -1207,9 +1244,16 @@ def test_a_data_plane_and_console_restart_keeps_the_gateway_and_its_sign_in(
     # The new data plane serves the route again, and the gateway kept the sign-in.
     poll("the route serving the session host after the restart", answered, timeout=300)
     assert gateway.uid() == before
+
+    def signed_out() -> bool:
+        try:
+            return console.session(browser)[0] == 401
+        except AssertionError:
+            return False
+
     # The console asks for a new sign-in, which Keycloak's session answers without a
     # password.
-    poll("the console serving after the restart", lambda: console.session(browser)[0] == 401)
+    poll("the console serving after the restart", signed_out)
     status, started, _ = console.fetch(browser, f"{CONSOLE}/oauth/sign-in")
     assert status == 302, status
     status, callback, _ = browser.get(started["location"][0])
