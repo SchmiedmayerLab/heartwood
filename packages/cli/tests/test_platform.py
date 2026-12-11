@@ -491,7 +491,10 @@ def test_a_request_that_another_role_decides_is_only_denied(
     assert "deny only" in capsys.readouterr().out
     assert _run("decide", "7", "approve") == 1
 
-    assert "accepts only a denial from you" in capsys.readouterr().err
+    assert (
+        "you do not decide request 7, which an owner of its project decides; the platform"
+        " accepts only a denial from you" in capsys.readouterr().err
+    )
     assert terminal.before_prompt == []
     assert platform.posts() == []
     assert _run("decide", "7", "deny") == 0
