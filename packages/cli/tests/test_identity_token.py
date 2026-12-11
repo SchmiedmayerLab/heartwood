@@ -340,7 +340,7 @@ def test_a_device_sign_in_token_reaches_the_gateway_as_the_derived_actor(
     ("encoding", "expected"),
     [(None, b'{"ok":true}'), ("identity", b'{"ok":true}'), ("gzip", None), ("br", None)],
 )
-def test_a_bounded_read_refuses_an_encoded_answer_unread(
+def test_a_bounded_read_refuses_an_encoded_answer(
     encoding: str | None, expected: bytes | None
 ) -> None:
     requested: list[str | None] = []
@@ -351,8 +351,9 @@ def test_a_bounded_read_refuses_an_encoded_answer_unread(
         if encoding in (None, "identity"):
             headers = {} if encoding is None else {"content-encoding": encoding}
             return httpx.Response(200, content=body, headers=headers)
-        # A small compressed body that a server sent although it was asked for none.
-        compressed = gzip.compress(b" " * 1_000_000)
+        # A compressed body that fits the bound after decoding, which a server sent although it
+        # was asked for none, so only the encoding check refuses it.
+        compressed = gzip.compress(body)
         return httpx.Response(200, content=compressed, headers={"content-encoding": encoding})
 
     with httpx.Client(transport=httpx.MockTransport(handle)) as http:
