@@ -272,7 +272,20 @@ def _runtime_account(cluster: Cluster, pod: str) -> Iterator[tuple[str, str]]:
     users = f"{KEYCLOAK}/admin/realms/heartwood/users"
     clients = f"{KEYCLOAK}/admin/realms/master/clients"
     username = f"researcher-runtime-{secrets.token_hex(4)}"
-    admin = ""
+
+    def administrator() -> str:
+        status, issued = token_request(
+            cluster,
+            pod,
+            {"grant_type": "client_credentials"},
+            basic=(client_id, client_secret),
+            realm_endpoint=f"{KEYCLOAK}/realms/master/protocol/openid-connect/token",
+        )
+        assert status == 200, issued.get("error")
+        token = issued["access_token"]
+        assert isinstance(token, str)
+        return token
+
     # A second Keycloak process next to the server, with a small heap for the pod's limit
     # and its own management port.
     created = cluster.kubectl(
@@ -288,22 +301,8 @@ def _runtime_account(cluster: Cluster, pod: str) -> Iterator[tuple[str, str]]:
         f" --client-id {client_id} --client-secret:env SECRET --no-prompt",
         text_input=f"{client_secret}\n",
     )
-    assert created.returncode == 0, (created.stdout + created.stderr)[-500:]
-
-    def administrator() -> str:
-        status, issued = token_request(
-            cluster,
-            pod,
-            {"grant_type": "client_credentials"},
-            basic=(client_id, client_secret),
-            realm_endpoint=f"{KEYCLOAK}/realms/master/protocol/openid-connect/token",
-        )
-        assert status == 200, issued.get("error")
-        token = issued["access_token"]
-        assert isinstance(token, str)
-        return token
-
     try:
+        assert created.returncode == 0, (created.stdout + created.stderr)[-500:]
         admin = administrator()
         password = secrets.token_urlsafe(18)
         user = {
@@ -319,18 +318,21 @@ def _runtime_account(cluster: Cluster, pod: str) -> Iterator[tuple[str, str]]:
         assert status == 201, answer
         yield username, password
     finally:
-        if admin:
-            # The master realm's tokens are short-lived, so the cleanup takes a new one.
-            admin = administrator()
-            status, found = request(
-                cluster, pod, "GET", f"{users}?username={username}&exact=true", admin
-            )
-            for item in found if status == 200 else []:
-                request(cluster, pod, "DELETE", f"{users}/{item['id']}", admin)
-            status, found = request(cluster, pod, "GET", f"{clients}?clientId={client_id}", admin)
-            assert status == 200, found
-            for item in found:
-                request(cluster, pod, "DELETE", f"{clients}/{item['id']}", admin)
+        # The master realm's tokens are short-lived, so the cleanup takes a new one, also
+        # when an earlier step failed; a client that was never created fails it here.
+        admin = administrator()
+        status, found = request(
+            cluster, pod, "GET", f"{users}?username={username}&exact=true", admin
+        )
+        assert status == 200, found
+        for item in found:
+            status, answer = request(cluster, pod, "DELETE", f"{users}/{item['id']}", admin)
+            assert status == 204, answer
+        status, found = request(cluster, pod, "GET", f"{clients}?clientId={client_id}", admin)
+        assert status == 200, found
+        assert len(found) == 1, found
+        status, answer = request(cluster, pod, "DELETE", f"{clients}/{found[0]['id']}", admin)
+        assert status == 204, answer
 
 
 def test_an_account_created_at_run_time_signs_in_at_the_console_and_the_command_line(
