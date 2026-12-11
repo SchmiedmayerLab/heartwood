@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from heartwood_platform.control.gateways import GatewayPods
 from heartwood_platform.control.projection import offered, session_view
-from heartwood_platform.control.registry import Session
+from heartwood_platform.control.registry import Project, Session
 from test_control_app import _ALICE, _BOB, _NOW, Platform, _id
 from test_gateways import _LIMITS, SETTINGS
 
@@ -255,6 +256,29 @@ def test_without_the_gateways_the_projection_is_not_offered(tmp_path: Path) -> N
     response = platform.client.get("/v1/projects", headers=platform.console(_ALICE))
     assert response.status_code == 404
     assert response.json() == {"error": "the control service does not run the session gateways"}
+
+
+def test_a_projection_outside_its_schema_is_refused_without_its_content(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert platform.client.post(
+        "/v1/operations",
+        json={"kind": "session.launch", "project": "demo"},
+        headers=platform.console(_ALICE),
+    ).is_success
+    # An origin template without https gives origins the projection does not carry.
+    monkeypatch.setattr(GatewayPods, "origin", lambda _self, session: f"http://{session}.test")
+    response = platform.client.get("/v1/projects", headers=platform.console(_ALICE))
+    assert response.status_code == 503
+    assert response.json() == {"error": "the projects cannot be shown"}
+
+
+def test_more_memberships_than_the_projection_lists_are_refused(platform: Platform) -> None:
+    platform.registry.synchronize(
+        [Project(f"p{index}", "grant", "policy-1", frozenset({_CAROL})) for index in range(201)]
+    )
+    response = platform.client.get("/v1/projects", headers=platform.console(_CAROL))
+    assert response.status_code == 503
 
 
 def _fixture_projection() -> PlatformProjection:

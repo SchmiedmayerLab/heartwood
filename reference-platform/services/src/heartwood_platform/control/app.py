@@ -366,7 +366,14 @@ def create_app(
         caller = _caller(researchers, request)
         if not isinstance(caller, ConsoleUser):
             return _error(403, "the projects of a person need a console token")
-        return JSONResponse(projections.of(caller.subject).model_dump(mode="json"))
+        try:
+            projection = projections.of(caller.subject)
+        except ValidationError as error:
+            # The registry or the gateway settings hold what the projection cannot carry,
+            # such as more memberships than it lists or an origin that is not https.
+            _LOGGER.error("the projection of a person is invalid: %d errors", error.error_count())
+            return _error(503, "the projects cannot be shown")
+        return JSONResponse(projection.model_dump(mode="json"))
 
     def journal(request: Request) -> Response:
         if operations is None:

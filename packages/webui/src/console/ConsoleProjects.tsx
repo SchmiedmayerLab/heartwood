@@ -35,9 +35,32 @@ import {
   sessionAddress,
 } from "./projectViews";
 
-/** How often the console asks again while a session changes on its own, and otherwise. */
+/**
+ * How often the console asks again: while a session changes on its own, while one has
+ * failed, which can recover or crash again, and otherwise. After failed requests it waits
+ * twice as long each time, from the changing interval up to the steady one.
+ */
 export const changingRefreshMilliseconds = 2000;
+export const failedRefreshMilliseconds = 10000;
 export const steadyRefreshMilliseconds = 30000;
+
+/** The time of a shown list, with its date when it is not from today. */
+export const observedAt = (value: string, now = new Date()): string => {
+  const observed = new Date(value);
+  return observed.toDateString() === now.toDateString() ?
+      observed.toLocaleTimeString()
+    : observed.toLocaleString(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      });
+};
+
+/** The wait before the next request after a number of consecutive failed requests. */
+export const retryMilliseconds = (failures: number): number =>
+  Math.min(
+    changingRefreshMilliseconds * 2 ** (failures - 1),
+    steadyRefreshMilliseconds,
+  );
 
 const outcomes = {
   "session.launch":
@@ -135,7 +158,7 @@ const OperationReview = ({
         Operation sent to the platform
       </p>
       <pre aria-labelledby={operationId} tabIndex={0}>
-        {JSON.stringify(offer.operation)}
+        {JSON.stringify(offer.operation, null, 2)}
       </pre>
       {error === null ? null : (
         <p
@@ -315,7 +338,7 @@ const ProjectSection = ({
     }
   };
   return (
-    <li className="console-project">
+    <li className="console-project" data-state={session?.state ?? "none"}>
       <section aria-labelledby={headingId} ref={sectionRef}>
         <h3 id={headingId} ref={headingRef} tabIndex={-1}>
           {project.project_id}
@@ -362,11 +385,26 @@ export const ConsoleProjects = ({
   const [projects, setProjects] = useState<Projects>({ kind: "loading" });
   const [generation, setGeneration] = useState(0);
   const refresh = useCallback(() => setGeneration((value) => value + 1), []);
-  // Each answered request, failed or not, schedules the next one.
-  const [answered, setAnswered] = useState(0);
+  // The request whose answer arrived last; each answer, failed or not, schedules the next
+  // request, and no timer runs while a request is on its way.
+  const [settled, setSettled] = useState(-1);
+  // Consecutive failed requests, which lengthen the wait before the next one.
+  const [failures, setFailures] = useState(0);
+  const [hidden, setHidden] = useState(() => document.hidden);
+
+  // A hidden tab asks nothing, so it keeps no sign-in alive; it asks again when shown.
+  useEffect(() => {
+    const changed = () => {
+      setHidden(document.hidden);
+      if (!document.hidden) refresh();
+    };
+    document.addEventListener("visibilitychange", changed);
+    return () => document.removeEventListener("visibilitychange", changed);
+  }, [refresh]);
 
   useEffect(() => {
     const subscription = { active: true };
+    const requested = generation;
     void (async () => {
       let next: Projects;
       try {
@@ -394,27 +432,32 @@ export const ConsoleProjects = ({
           current
         : next,
       );
-      setAnswered((value) => value + 1);
+      setFailures((value) => (next.kind === "unavailable" ? value + 1 : 0));
+      setSettled(requested);
     })();
     return () => {
       subscription.active = false;
     };
   }, [generation, onSignedOut]);
 
-  const changing =
-    projects.kind !== "loaded" ||
-    projects.projection.projects.some(
-      (project) =>
-        project.session !== null && changingStates.has(project.session.state),
-    );
+  const states =
+    projects.kind === "loaded" ?
+      projects.projection.projects.flatMap((project) =>
+        project.session === null ? [] : [project.session.state],
+      )
+    : [];
+  const delay =
+    failures > 0 ? retryMilliseconds(failures)
+    : states.some((state) => changingStates.has(state)) ?
+      changingRefreshMilliseconds
+    : states.includes("failed") ? failedRefreshMilliseconds
+    : steadyRefreshMilliseconds;
+  const waiting = settled === generation;
   useEffect(() => {
-    if (answered === 0) return undefined;
-    const timer = window.setTimeout(
-      refresh,
-      changing ? changingRefreshMilliseconds : steadyRefreshMilliseconds,
-    );
+    if (!waiting || hidden) return undefined;
+    const timer = window.setTimeout(refresh, delay);
     return () => window.clearTimeout(timer);
-  }, [answered, changing, refresh]);
+  }, [delay, hidden, refresh, waiting]);
 
   return (
     <section aria-labelledby="console-projects" className="console-projects">
@@ -434,6 +477,20 @@ export const ConsoleProjects = ({
             Try again
           </Button>
         </div>
+      )}
+      {projects.kind === "loaded" && (
+        // The live region stays rendered, so its first message is announced.
+        <p className="console-entry-hint console-refresh-status" role="status">
+          {failures > 0 && (
+            <>
+              The list could not be refreshed. It shows the state at{" "}
+              <time dateTime={projects.projection.observed_at}>
+                {observedAt(projects.projection.observed_at)}
+              </time>
+              , and the console tries again.
+            </>
+          )}
+        </p>
       )}
       {projects.kind === "loaded" &&
         (projects.projection.projects.length === 0 ?

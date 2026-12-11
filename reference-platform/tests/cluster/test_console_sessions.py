@@ -116,7 +116,8 @@ def test_a_session_launches_opens_stops_and_is_deleted_through_the_console(
     answer = _send(browser, launch)
     session = answer["session"]
 
-    # The launch answers before the gateway is ready, and the console follows its start.
+    # The launch answers before the gateway is ready, and the console follows its start; a
+    # gateway that is ready before the first poll shows no step.
     seen: list[tuple[str, int | None]] = []
     deadline = time.monotonic() + 600
     while True:
@@ -131,7 +132,7 @@ def test_a_session_launches_opens_stops_and_is_deleted_through_the_console(
         assert current["state"] == "starting", seen
         assert time.monotonic() < deadline, f"the session did not run within 600 s: {seen}"
         time.sleep(2)
-    assert seen[0][0] == "starting"
+    assert all(state == "starting" for state, _ in seen[:-1]), seen
     steps = [step for state, step in seen if state == "starting" and step is not None]
     assert steps == sorted(steps)
     running = _project(browser, "demo")
@@ -168,9 +169,10 @@ def test_a_session_launches_opens_stops_and_is_deleted_through_the_console(
     theirs = _project(other, "demo")["session"]
     assert theirs is None or theirs["session_id"] != session
     assert session not in json.dumps(_projects(other).model_dump(mode="json"))
-    forged = {"kind": "session.stop", "project": "demo", "researcher": researcher(FIRST)}
-    status, refused = console.change(other, "/api/operations", forged, csrf=console.csrf(other))
-    assert (status, refused) == (403, {"error": "the session belongs to another researcher"})
+    for kind in ("session.stop", "session.delete"):
+        forged = {"kind": kind, "project": "demo", "researcher": researcher(FIRST)}
+        status, refused = console.change(other, "/api/operations", forged, csrf=console.csrf(other))
+        assert (status, refused) == (403, {"error": "the session belongs to another researcher"})
     assert _project(browser, "demo")["session"]["state"] == "running"
 
     _send(browser, _offer(running, "session.stop"))

@@ -174,8 +174,15 @@ for (const [name, colorScheme, width, height] of [
 
     await openConsole(page, true, projection);
     await expect(
-      project(page, "analysis").getByText("Step 2 of 3: Preparing the gateway"),
+      project(page, "analysis").getByRole("progressbar", { name: "Startup" }),
     ).toBeVisible();
+    // The step text stands below the bar, without the renderer's share.
+    await expect(
+      project(page, "analysis")
+        .getByText("Step 2 of 3: Preparing the gateway")
+        .filter({ visible: true }),
+    ).toHaveCount(1);
+    await expect(project(page, "analysis").getByText(/%/)).toBeHidden();
     await expect(
       project(page, "trial").getByText(
         "Failed. The gateway image cannot be pulled.",
@@ -195,9 +202,9 @@ for (const [name, colorScheme, width, height] of [
       name: "Launch Session",
     });
     await expect(launch.getByRole("heading")).toBeFocused();
-    await expect(
-      launch.getByText('{"kind":"session.launch","project":"demo"}'),
-    ).toBeVisible();
+    await expect(launch.locator("pre")).toHaveText(
+      JSON.stringify({ kind: "session.launch", project: "demo" }, null, 2),
+    );
     await scan(page, width);
     await armByPointer(page);
     // The armed confirm control is no longer disabled, so axe checks its contrast.
@@ -284,4 +291,33 @@ test.describe("on a touch screen", () => {
     );
     expect(sent).toEqual([{ kind: "session.stop", project: "cohort" }]);
   });
+});
+
+test("shows a refusal inside the review that passes the checks in dark mode", async ({
+  page,
+}) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.route("**/api/operations", (route) =>
+    route.fulfill({
+      status: 403,
+      json: {
+        error: "the change needs a sign-in within the last 900 seconds",
+        code: "sign-in-not-recent",
+        sign_in_url: "/oauth/sign-in?fresh=1",
+      },
+    }),
+  );
+  await openConsole(page, true, projection);
+  const cohort = project(page, "cohort");
+  await cohort.getByRole("button", { name: "Delete" }).click();
+  await armByPointer(page);
+  await cohort.getByRole("button", { name: "Delete Session" }).click();
+  const alert = cohort.getByRole("alert");
+  await expect(alert).toContainText("The platform refused the operation");
+  await expect(
+    alert.getByRole("link", { name: "Sign in again" }),
+  ).toBeVisible();
+  await scan(page, 1440);
+  await keep(page, "refusal-dark");
 });
