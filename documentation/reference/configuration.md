@@ -183,6 +183,7 @@ subject = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 | `subject` | The only `sub` value the gateway accepts, exactly as the provider issues it: 1 to 255 characters without control or format characters and without leading or trailing whitespace |
 | `provider_url` | Optional base URL where the gateway itself reaches the provider's discovery document, token endpoint and keys; default `issuer` |
 | `ca_file` | Optional absolute PEM file of certificate authorities that replaces the default certificate bundle for requests to the provider |
+| `session_check_seconds` | Optional interval in seconds, 1 to 3600, at which the gateway asks the provider whether the browser sign-ins in use still hold; default 30 |
 
 Commands record an actor derived from `issuer` and `subject` under the actor key, as [Researcher Identity](../operate/security.md#researcher-identity) describes, so a change of either value or of the key changes the actor of later records.
 `issuer` and `provider_url` are `http` or `https` URLs without credentials, query, fragment, whitespace or control characters.

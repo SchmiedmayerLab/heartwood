@@ -620,7 +620,7 @@ Do not share the link or the secret with other users or processes.
 
 The gateway runs with `identity-proxy` ingress and the request carried neither a live sign-in nor an accepted access token, or a sign-in was refused.
 Open the gateway's URL in the browser and sign in as the researcher the gateway was started for.
-A sign-in ends with its tokens and at every gateway restart; reload the page to sign in again.
+A sign-in ends with its tokens, when the provider's session ends, for example at a sign-out in another application of the same provider, and at every gateway restart; reload the page to sign in again.
 
 A sign-in is refused when the account is another person's, when the sign-in attempt is older than ten minutes or was already completed, or when the provider rejects the gateway's client secret or redirect URI.
 It is also refused when the callback arrives in another browser than the one that started the sign-in, when the browser blocks the gateway's cookies, or when the gateway restarted in between.

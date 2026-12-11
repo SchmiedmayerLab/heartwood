@@ -1201,6 +1201,8 @@ def _handle_serve(
             host=host,
             port=port,
             log_level="info",
+            # A failed startup stops the server; the identity checks start in the lifespan.
+            lifespan="on",
             proxy_headers=False,
             access_log=False,
             ws_max_size=8192,
