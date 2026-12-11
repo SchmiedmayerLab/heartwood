@@ -304,7 +304,7 @@ Keep a backup of the key with the deployment's other credentials.
 A lost key cannot be recovered: a gateway with a new key records new actors, and nothing links them to the earlier records of the same researcher.
 Replacing the key has the same effect, so a rotation starts a new series of actors for every researcher; keep the old key to compute the earlier actors when a researcher's records must be found.
 Of the gateway's files, only the deployment manifest, which the operator protects, contains the subject.
-A platform that places the subject in the gateway's base path or public origin exposes it in URLs, the redirect URI and proxy logs; the reference platform names researchers there by a derived identifier.
+A platform that places the subject in the gateway's base path or public origin exposes it in URLs, the redirect URI and proxy logs; on the reference platform, each session host carries a random session identifier, and the gateway serves at the root of that host.
 
 After a browser sign-in, the session header shows **Signed in as** with the identity token's `name` claim, or else its `preferred_username` claim, as a display value.
 The gateway keeps that value in memory with the sign-in, removes control and format characters other than the zero-width joiners, shortens it to 128 characters, and never writes it to session records, audit records or exports; it identifies nobody and authorizes nothing.
@@ -455,6 +455,15 @@ The gateways then end their sign-ins within their [check interval](#sign-in-chec
 A running agent turn can no longer exchange service tokens, and its calls to the control, data and job services fail once its exchanged tokens expire, at most five minutes on the reference platform; the console states this next to its sign-out button.
 When the console holds no session for the cookie, after a restart or an eviction, or when Keycloak refuses the refresh token, the console sends the browser to Keycloak's end-session endpoint, where the person confirms the sign-out.
 When Keycloak cannot be reached, the console ends its own session, reports that the identity provider session could not be ended, and offers the end-session endpoint; the gateways keep their sign-ins until Keycloak answers again, as [Sign-In Checks](#sign-in-checks) describes.
+
+### Gateway Data Plane
+
+The console and the session gateways of the reference platform are served behind one Gateway of the Kubernetes Gateway API.
+Its data plane terminates TLS for every session host and the console host, so it sees the traffic of every researcher, and it verifies the serving certificates of the gateways and the console against the platform CA.
+The ServiceAccounts of the data plane pods and of the console cannot get, list or watch Secrets, pods or volume claims in `heartwood-sessions`, which `test_hosted_gateways.py` checks on the local cluster.
+The Envoy Gateway release that the local cluster pins grants its controller cluster-wide reads of Secrets, ConfigMaps and Services and reads and updates of pods.
+The controller can therefore read each gateway Secret in `heartwood-sessions`, with the project client secret and the gateway's keys, and is trusted for the whole platform.
+With another Gateway implementation, the rights of its controller apply instead.
 
 ## Model Content
 

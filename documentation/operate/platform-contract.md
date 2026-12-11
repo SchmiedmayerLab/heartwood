@@ -31,7 +31,7 @@ A schema describes a message; it does not enable a service, authorize a request,
 | [Audit and records](#audit-and-records) | Signed checkpoints and deployment-bound evidence current; signer and records-service qualification is the platform's |
 | [Platform services](#platform-services) over MCP, outside operations, launch context and budgets | Draft; the content-bound [outside operation](#outside-operation-admission) authorization, [research MCP servers](#research-mcp-servers), [platform job operations](#platform-job-operations) and [planning against platform budgets](#planning-against-platform-budgets) are current; `heartwood gateway serve` installs a planning service only from a deployment manifest's `[planning]` table |
 | Verified OpenID Connect identity of one researcher per gateway, with `identity-proxy` ingress | Current, implemented and tested locally with a synthetic provider |
-| Launch of hosted per-project gateways by a platform | Current in the Kubernetes reference platform in `reference-platform/`, which starts one gateway per researcher and project with JupyterHub; tested on a local cluster without a model route for workers |
+| Launch of hosted per-project gateways by a platform | Current in the Kubernetes reference platform in `reference-platform/`, whose control service starts one gateway per researcher and project on a launch from the platform console and routes each session's host to it through the Kubernetes Gateway API; tested on a local cluster |
 | Realtime voice | Unavailable |
 
 ## Responsibilities

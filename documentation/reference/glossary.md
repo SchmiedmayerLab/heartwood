@@ -153,9 +153,6 @@ SPDX-License-Identifier: MIT
 **JSON Web Token (JWT)**
 : A signed token that carries claims such as issuer, audience, subject and expiry; platform services verify it before acting on a request.
 
-**JupyterHub**
-: A server that signs users in and starts one server process for each of them; the Kubernetes reference platform uses it to start one Heartwood gateway per researcher and project.
-
 **Keycloak**
 : An open-source identity provider; the Kubernetes reference platform uses it for researcher sign-in and for exchanging researcher tokens for platform service tokens.
 

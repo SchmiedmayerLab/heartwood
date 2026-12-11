@@ -221,7 +221,7 @@ For each main-branch commit that passes native qualification and whose native ev
 
 | Image | Content | Chart value |
 |---|---|---|
-| `ghcr.io/schmiedmayerlab/heartwood-worker` | The managed worker | `hub.worker.image`, `sessions.stagingImages` |
+| `ghcr.io/schmiedmayerlab/heartwood-worker` | The managed worker | `control.worker.image`, `sessions.stagingImages` |
 | `ghcr.io/schmiedmayerlab/heartwood-runtime` | The Heartwood runtime with `llama-server` | `images.modelRuntime` |
 | `ghcr.io/schmiedmayerlab/heartwood-hosted-gateway` | The hosted Heartwood gateway | `images.hostedGateway` |
 | `ghcr.io/schmiedmayerlab/heartwood-sandbox-gateway` | The [sandbox gateway](#sandbox-gateway) build | `images.openshellGateway` |
@@ -233,7 +233,7 @@ The workflow pushes each image once under the tag `sha-<commit>` and refuses to 
 Registry tags can be moved by anyone with write access to the package, so a deployment names each image by digest.
 The images are built from the candidate wheels and the gateway build that the run qualified, with the same build steps.
 The Kubernetes qualification jobs install the published digests on kind. A successful main-branch qualification run confirms the cluster checks passed for those digests.
-For runtimes that report a platform manifest or configuration digest, supply `hub.worker.runtimeImages` from the cluster's trusted image inventory. The gateway uses the scheduled node name, container role and requested reference to select the evidence. It hashes the manifest bytes and checks the Linux/amd64 child and its config digest. Refresh the inventory when replacing nodes or rotating images. A deployment without this inventory requires the runtime to report the full requested reference.
+For runtimes that report a platform manifest or configuration digest, supply `control.worker.runtimeImages` from the cluster's trusted image inventory. The gateway uses the scheduled node name, container role and requested reference to select the evidence. It hashes the manifest bytes and checks the Linux/amd64 child and its config digest. Refresh the inventory when replacing nodes or rotating images. A deployment without this inventory requires the runtime to report the full requested reference.
 
 Each digest has a GitHub build provenance attestation of that run.
 The run's artifact `published-images-<commit>` records the digests and the worker image's interpreter, and has an attestation of its own.
