@@ -236,9 +236,8 @@ def test_command_line_token_is_exchanged_by_the_project_client(platform: Platfor
     access = claims(tokens["access_token"])
     assert access["sub"] == FIRST
     assert access["azp"] == "heartwood-cli"
-    audiences = access["aud"] if isinstance(access["aud"], list) else [access["aud"]]
-    assert "hw-proj-demo" in audiences
-    assert "hw-proj-other" not in audiences
+    # The project's client alone, which a gateway requires of a bearer token.
+    assert access["aud"] in ("hw-proj-demo", ["hw-proj-demo"])
 
     # The gateway authenticates with HTTP Basic; the client of project demo may exchange.
     status, exchanged = platform.exchange(

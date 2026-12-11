@@ -759,10 +759,11 @@ class IdentityAccess:
             # A provider may leave the requesting client out of its own access token's audience.
             accepted = self._client_id in audiences or authorized_party == self._client_id
         else:
-            # An identity token names this client as its audience too, and it is no
-            # access token: its marks are refused.
+            # The token is for this gateway alone, so the gateway never holds a token that
+            # another service accepts. An identity token names this client as its audience
+            # too, and it is no access token: its marks are refused.
             accepted = (
-                self._client_id in audiences
+                audiences == [self._client_id]
                 and not _IDENTITY_TOKEN_CLAIMS.intersection(claims)
                 and str(claims.get("typ")).lower() != "id"
             )

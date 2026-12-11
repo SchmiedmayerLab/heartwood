@@ -440,6 +440,9 @@ def test_realm_import_holds_scopes_and_no_credential(objects: list[dict[str, Any
     }
     projects = {scope for scope in scopes if scope.startswith("project-")}
     assert set(clients["heartwood-cli"]["optionalClientScopes"]) == projects
+    # A command line token names only the audiences of its scopes, such as one project's
+    # client, and no client of the default roles, which every gateway would refuse.
+    assert clients["heartwood-cli"]["fullScopeAllowed"] is False
 
 
 def test_synthetic_researchers_keep_the_subjects_of_the_registry() -> None:

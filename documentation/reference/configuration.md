@@ -177,7 +177,7 @@ subject = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 | Key | Requirement |
 |---|---|
 | `issuer` | Exact `iss` value of the provider's tokens and the origin the browser is sent to for sign-in |
-| `client_id` | The gateway's client at the provider; accepted tokens name it in `aud` |
+| `client_id` | The gateway's client at the provider; an accepted access token names it as its only `aud` |
 | `client_secret_file` | Absolute file that holds the client secret: printable ASCII without spaces, at most 4096 bytes, one trailing newline allowed |
 | `actor_key_file` | Absolute file that holds the deployment's actor key: a UTF-8 file of at most 4096 bytes whose content without one trailing newline is the key, at least 32 bytes long; the gateway does not start without it |
 | `subject` | The only `sub` value the gateway accepts, exactly as the provider issues it: 1 to 255 characters without control or format characters and without leading or trailing whitespace |

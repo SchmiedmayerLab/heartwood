@@ -142,7 +142,7 @@ class _Provider:
         payload = {
             "iss": self.issuer,
             "sub": self.subject,
-            "aud": [self.client_id, "account"],
+            "aud": self.client_id,
             "azp": "heartwood-cli",
             "iat": now,
             "exp": now + 300,
@@ -604,7 +604,10 @@ def test_browser_sign_in_records_the_verified_subject_and_keeps_tokens_in_memory
     ("headers", "status"),
     [
         (lambda provider: _bearer(provider.token()), 200),
-        (lambda provider: _bearer(provider.token(aud=_CLIENT_ID, azp=None)), 200),
+        (lambda provider: _bearer(provider.token(aud=[_CLIENT_ID], azp=None)), 200),
+        (lambda provider: _bearer(provider.token(aud=[_CLIENT_ID, "account"])), 401),
+        (lambda provider: _bearer(provider.token(aud=[_CLIENT_ID, "hw-proj-other"])), 401),
+        (lambda provider: _bearer(provider.token(aud=[_CLIENT_ID, "heartwood-console"])), 401),
         (lambda _provider: {}, 401),
         (lambda provider: {"authorization": f"Basic {provider.token()}"}, 401),
         (lambda provider: _bearer(provider.token(sub="another-researcher")), 401),
@@ -665,7 +668,10 @@ def test_browser_sign_in_records_the_verified_subject_and_keeps_tokens_in_memory
     ],
     ids=[
         "valid",
-        "valid-single-audience",
+        "valid-one-element-audience",
+        "extra-account-audience",
+        "second-project-audience",
+        "console-audience",
         "no-identity",
         "other-scheme",
         "other-subject",

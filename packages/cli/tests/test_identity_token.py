@@ -284,7 +284,7 @@ def test_a_device_sign_in_token_reaches_the_gateway_as_the_derived_actor(
         claims = {
             "iss": _ISSUER,
             "sub": sub,
-            "aud": ["hw-proj-demo", "account"],
+            "aud": "hw-proj-demo",
             "azp": "heartwood-cli",
             "iat": now,
             "exp": now + 300,

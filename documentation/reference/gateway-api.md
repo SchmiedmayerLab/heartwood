@@ -46,7 +46,7 @@ The capability arrives in one of two ways:
 
 With [`identity-proxy` ingress](../operate/security.md#researcher-identity) the gateway verifies the researcher itself and records an actor derived from the verified issuer and subject, `oidc-` followed by an HMAC-SHA-256 under the deployment's actor key.
 A browser signs in at `GET /identity/login`, returns through `GET /oauth_callback`, and exchanges the launch token of that sign-in at `POST /launch`.
-Other clients send `Authorization: Bearer` with an access token whose audience contains the gateway's client and whose issuer and subject are the bound researcher's.
+Other clients send `Authorization: Bearer` with an access token whose only audience is the gateway's client and whose issuer and subject are the bound researcher's.
 
 Capability cookies and environment delivery are rejected.
 Keep tokens and capabilities out of URLs, logs, shared browser storage, and worker access.

@@ -284,7 +284,8 @@ An access token that is a JSON Web Token must carry the same issuer and subject 
 The browser then receives a one-time launch token in the URL fragment and exchanges it at `POST /launch` for a capability of that sign-in, which it sends as in the [launch capability](#launch-capability) flow.
 A sign-in ends when its refresh token expires, when the provider reports that time, and otherwise when its access token expires.
 
-Other clients send `Authorization: Bearer` with an access token of the same issuer whose `aud` contains the gateway's client and whose `sub` is the bound subject.
+Other clients send `Authorization: Bearer` with an access token of the same issuer whose `aud` is exactly the gateway's client, as a string or a one-element list, and whose `sub` is the bound subject.
+A token that also names another audience, such as another project's client, the platform console or `account`, is refused, so the gateway never holds a token that another service accepts.
 A token that carries a `nonce`, `at_hash` or `c_hash` claim, or a `typ` claim of `ID`, is an identity token and is refused as a bearer token.
 The gateway compares the token's `iss` and `sub` claims with the bound issuer and subject exactly, character for character, for the browser sign-in and for bearer tokens.
 
