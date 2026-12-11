@@ -73,15 +73,25 @@ describe("ConsoleEntry", () => {
       "href",
       "/oauth/sign-in?fresh=1",
     );
+    // The projects list asks first, so the sign-out is the last request.
+    await vi.waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/projects",
+        expect.anything(),
+      ),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     expect(
       await screen.findByText(
         "You signed out of the console and of your session gateways.",
       ),
     ).toBeVisible();
-    expect(
-      screen.getByRole("heading", { name: "Not Signed In" }),
-    ).toHaveFocus();
+    // The heading takes the focus in an effect after the signed-out page renders.
+    await vi.waitFor(() =>
+      expect(
+        screen.getByRole("heading", { name: "Not Signed In" }),
+      ).toHaveFocus(),
+    );
     expect(fetchMock).toHaveBeenLastCalledWith("/api/sign-out", {
       method: "POST",
       credentials: "same-origin",
