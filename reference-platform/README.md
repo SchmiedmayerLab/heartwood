@@ -158,7 +158,9 @@ The service decides each operation from the registry and the kind of token alone
 `researcher` names a researcher by researcher identifier; a session operation without it names the caller's own session.
 A token of a project client makes no direct change, and the values mode refuses project, member, invitation, role and allocation changes.
 A decision on a request, and an operation that only the administrator role allows, such as `allocation.set` or a member change in a project the administrator does not own, needs a recent sign-in: the token's `auth_time` must be at most `control.recentSignInSeconds` old, 900 by default.
-Otherwise the service answers HTTP 403 with the `code` `sign-in-not-recent` and the bound in `recent_sign_in_seconds`, and journals the attempt as refused; each attempt writes one entry, and a decision names its request. A decision is first checked for who may decide.
+Otherwise the service answers HTTP 403 with the `code` `sign-in-not-recent` and the bound in `recent_sign_in_seconds`, and journals the refusal; each refused request writes one entry, and a decision's entry names its request.
+The console asks once more after a refresh when the new token carries a later sign-in time, so one browser attempt can write two entries.
+A decision is first checked for who may decide.
 A refused operation answers HTTP 403 with the reason, an operation on a researcher, project or session that does not exist HTTP 404, a `project.create` of an existing project HTTP 409, and an invalid operation HTTP 422.
 An operation that is carried out answers the `sequence` and the `outcome` of its newest journal entry; `session.launch` adds the `session` and, when the service runs the gateways, the session's `origin`, and `member.remove` adds `revoked`.
 When the revocation fails, `revoked` is `false` and the outcome `failed`; the next start completes it, and so does a repeated `member.remove` of the former member by an owner or an administrator.

@@ -382,14 +382,16 @@ The callback redeems the code with the client secret and verifies the identity t
 The console remembers each `state` whose code gave tokens for ten minutes, up to the 1024 most recent, and refuses it at a second callback; a callback whose code Keycloak refuses leaves no record.
 The console keeps the access and refresh tokens, a CSRF token and the last exchanged control service token in process memory, under a digest of the session cookie's random value, and does not keep the identity token.
 The session cookie `__Host-heartwood-console` is `HttpOnly`, `Secure`, `SameSite=Strict` and `Path=/`, without `Max-Age`, and the browser accepts it only from the console's host.
-A sign-in that a browser with a console session starts replaces that session, whose cookie value then authorizes nothing; the start carries the `Strict` cookie, and the transaction holds a digest of its value, because Keycloak's redirect to the callback may not carry it.
+A navigation to `/oauth/sign-in` in a browser with a console session starts a sign-in that replaces that session when it completes; the old cookie value then authorizes nothing.
+The start carries the `Strict` cookie, and the transaction holds a digest of its value, because Keycloak's redirect to the callback may not carry it.
+The new session counts toward the person's bound of five sessions.
 Tokens never reach the browser's storage, a response or a log line of the console; the console's access log lines leave out the query, which carries the authorization code at the callback.
 A Gateway data plane that logs request paths with their query records the callback's single-use code and `state`; the code is bound to the sign-in's PKCE verifier and redeemed only with the client secret.
 
 Pages and their assets load without the session cookie and carry no data; the page asks `GET /api/session` for the signed-in person and the CSRF token.
 A session ends with its refresh token, when Keycloak refuses a refresh, at a sign-out, and when the console restarts.
 The console keeps at most five sessions of one person and 1000 in all, and ends the least recently used beyond either bound.
-A sign-in that creates no session after its code was redeemed, because its identity token does not verify or its `state` was used meanwhile, has its tokens revoked; Keycloak then ends the console's part of that Keycloak session, including an earlier console session of the same browser.
+A sign-in that creates no session after its code was redeemed, because its identity token does not verify or its `state` was used meanwhile, keeps its tokens in no session; the console discards them, and they never leave its memory.
 
 ### Console Requests
 
@@ -403,7 +405,7 @@ Every response carries `Content-Security-Policy: default-src 'self'; frame-ances
 
 ### Recent Sign-In
 
-The control service refuses a decision on a request, and a change that only the administrator role allows, when the exchanged token's `auth_time` is older than `control.recentSignInSeconds`, and journals each refused attempt.
+The control service refuses a decision on a request, and a change that only the administrator role allows, when the exchanged token's `auth_time` is older than `control.recentSignInSeconds`, and journals each refused request it receives; a browser attempt that the console asks again after a refresh can therefore write two refused entries.
 For a browser session, the console then refreshes its tokens and asks once more when the new token carries a later sign-in time, and otherwise answers with the URL of a fresh sign-in, which asks Keycloak for the password with `max_age=0`.
 `auth_time` is a property of the Keycloak session: a password entry in any client of the session, such as a fresh sign-in in another tab, makes every token of that session recent at its next refresh or exchange.
 A stolen console cookie or refresh token therefore passes the bound as soon as the person enters the password anywhere in that session.
