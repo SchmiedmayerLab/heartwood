@@ -30,6 +30,8 @@ const answer = (status: number, body: unknown): Response =>
   });
 
 const empty = { ...projectionFixture, projects: [] };
+// Without a session that changes on its own or has failed, the list asks again only
+// after 30 seconds, so a test on real timers sees no refresh it did not cause.
 const steady = {
   ...projectionFixture,
   projects: projectionFixture.projects.filter(
@@ -101,10 +103,7 @@ describe("ConsoleProjects", () => {
 
   it("shows the exact operation and sends it only after the review settles", async () => {
     const fetchMock = mockFetch({
-      "/api/projects": [
-        answer(200, projectionFixture),
-        answer(200, projectionFixture),
-      ],
+      "/api/projects": [answer(200, steady), answer(200, steady)],
       "/api/operations": [answer(200, { sequence: 9, outcome: "applied" })],
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
@@ -132,6 +131,9 @@ describe("ConsoleProjects", () => {
       expect.anything(),
     );
     await settle();
+    const before = fetchMock.mock.calls.filter(
+      ([path]) => requestPath(path) === "/api/projects",
+    ).length;
     fireEvent.click(confirm);
     expect(
       await within(demo).findByText(
@@ -148,18 +150,17 @@ describe("ConsoleProjects", () => {
       headers: { "X-Heartwood-CSRF": "csrf-1" },
     });
     expect(within(demo).getByRole("heading", { name: "demo" })).toHaveFocus();
-    // The change asks for the projects again; on a slow machine a scheduled refresh may
-    // also have come.
+    // The change asks for the projects again.
     expect(
       fetchMock.mock.calls.filter(
         ([path]) => requestPath(path) === "/api/projects",
-      ).length,
-    ).toBeGreaterThanOrEqual(2);
+      ),
+    ).toHaveLength(before + 1);
   });
 
   it("shows a refusal in the review with the fresh sign-in", async () => {
     mockFetch({
-      "/api/projects": [answer(200, projectionFixture)],
+      "/api/projects": [answer(200, steady)],
       "/api/operations": [
         answer(403, {
           error: "not a member of the project",
@@ -190,7 +191,7 @@ describe("ConsoleProjects", () => {
 
   it("reports an unreachable console in the review", async () => {
     mockFetch({
-      "/api/projects": [answer(200, projectionFixture)],
+      "/api/projects": [answer(200, steady)],
       "/api/operations": [new Error("offline")],
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
@@ -215,7 +216,7 @@ describe("ConsoleProjects", () => {
   it("signs out when an operation finds the session ended", async () => {
     const onSignedOut = vi.fn();
     mockFetch({
-      "/api/projects": [answer(200, projectionFixture)],
+      "/api/projects": [answer(200, steady)],
       "/api/operations": [answer(401, { error: "not signed in" })],
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={onSignedOut} />);
@@ -463,7 +464,7 @@ describe("ConsoleProjects", () => {
         new Promise<Response>((resolve) => {
           pending.push(resolve);
         })
-      : Promise.resolve(answer(200, projectionFixture)),
+      : Promise.resolve(answer(200, steady)),
     );
     vi.stubGlobal("fetch", fetchMock);
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
