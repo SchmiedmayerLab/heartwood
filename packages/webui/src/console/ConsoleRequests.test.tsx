@@ -263,7 +263,6 @@ describe("ConsoleRequests", () => {
         screen.queryByRole("button", { name: "Approve Request" }),
       ).toBeNull();
       // The notice stays when the applied request leaves the list.
-      await act(() => vi.advanceTimersByTimeAsync(steadyRefreshMilliseconds));
       await vi.waitFor(() =>
         expect(
           screen.queryByRole("region", { name: "Invitation in cohort" }),
@@ -274,6 +273,8 @@ describe("ConsoleRequests", () => {
       );
       expect(screen.queryByText(/no longer waits/)).toBeNull();
       expect(sent(fetchMock, "/api/requests/14/decision")).toHaveLength(1);
+      // The lost answer asked for the list again at once.
+      expect(sent(fetchMock, "/api/requests")).toHaveLength(2);
       fireEvent.click(
         within(screen.getByRole("alert")).getByRole("button", {
           name: "Close",

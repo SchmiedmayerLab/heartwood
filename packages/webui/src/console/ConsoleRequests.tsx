@@ -176,7 +176,7 @@ const RequestSection = ({
   csrfToken,
   onDecided,
   onLostInvitation,
-  onRefused,
+  onUnsettled,
   onReviewing,
   onSignedOut,
 }: {
@@ -185,8 +185,9 @@ const RequestSection = ({
   onDecided: (decision: Decision, invitation: IssuedInvitation | null) => void;
   /** Reports an invitation approval whose answer was lost. */
   onLostInvitation: () => void;
-  /** Asks for the list again after a refusal, which may come from a changed request. */
-  onRefused: () => void;
+  /** Asks for the list again after a refusal or a lost answer, either of which may come
+   * from a request that changed or was decided. */
+  onUnsettled: () => void;
   /** Names the request while its review is open, so a refresh that removes it says so. */
   onReviewing: (request: WaitingRequest | null) => void;
   onSignedOut: () => void;
@@ -220,6 +221,8 @@ const RequestSection = ({
     sendingRef.current = true;
     setBusy(true);
     const lost = () => {
+      // An applied decision leaves the list at once, so it cannot be sent again.
+      onUnsettled();
       if (decision === "approve" && request.kind === "member.invite") {
         // The list keeps the notice, and the review closes so nothing is sent again.
         setReviewing(null);
@@ -251,7 +254,7 @@ const RequestSection = ({
       }
       if (!response.ok) {
         setError(refusal(response.status, body, "decision"));
-        onRefused();
+        onUnsettled();
         return;
       }
       // The next list leaves the request out, which removes this section; the list
@@ -447,7 +450,7 @@ export const ConsoleRequests = ({
                     { request: request.request, label: label(request) },
                   ])
                 }
-                onRefused={refresh}
+                onUnsettled={refresh}
                 onReviewing={setReviewed}
                 onSignedOut={onSignedOut}
               />
