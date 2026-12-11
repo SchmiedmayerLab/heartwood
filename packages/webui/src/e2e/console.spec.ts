@@ -12,6 +12,8 @@ import { expect, test, type Page } from "@playwright/test";
 // The console's own policy, so a page that needs anything else fails here.
 const contentSecurityPolicy =
   "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+test.use({ baseURL: "http://127.0.0.1:4174" });
+
 // Set to a directory to keep a screenshot of each layout.
 const screenshotDirectory = process.env.HEARTWOOD_CONSOLE_SCREENSHOTS;
 

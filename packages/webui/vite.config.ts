@@ -10,18 +10,20 @@ import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
 
-export default defineConfig({
+// The default build is the session gateway's page in dist/. The console mode builds the
+// platform console's page in dist-console/, so neither bundle contains the other page.
+export default defineConfig(({ mode }) => ({
   base: "./",
   plugins: [react()],
-  build: {
-    rollupOptions: {
-      // The session gateway's page and the platform console's page.
-      input: {
-        index: fileURLToPath(new URL("./index.html", import.meta.url)),
-        console: fileURLToPath(new URL("./console.html", import.meta.url)),
-      },
-    },
-  },
+  build:
+    mode === "console" ?
+      {
+        outDir: "dist-console",
+        rollupOptions: {
+          input: fileURLToPath(new URL("./console.html", import.meta.url)),
+        },
+      }
+    : {},
   server: {
     host: "127.0.0.1",
     port: 5173,
@@ -54,4 +56,4 @@ export default defineConfig({
     globals: true,
     setupFiles: ["./src/test/setup.ts"],
   },
-});
+}));

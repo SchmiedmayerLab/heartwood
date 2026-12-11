@@ -24,6 +24,7 @@ coverage.xml
 htmlcov
 dist
 **/dist
+**/dist-console
 build
 packages/**/tests
 **/coverage

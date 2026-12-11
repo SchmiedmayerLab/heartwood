@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "tsc --noEmit && vite build",
+    "build:console": "tsc --noEmit && vite build --mode console",
     "contracts:check": "node scripts/generate-api-types.mjs --check",
     "contracts:generate": "node scripts/generate-api-types.mjs",
     "dev": "vite --host 127.0.0.1",
@@ -20,7 +21,7 @@
     "preview": "vite preview --host 127.0.0.1",
     "screenshots:docs": "npm run build && node scripts/smoke-reference-analysis.cjs --screenshot-dir ../../documentation/assets/screenshots",
     "test": "vitest run --coverage",
-    "test:e2e": "npm run build && playwright test",
+    "test:e2e": "npm run build && npm run build:console && playwright test",
     "test:gateway": "node scripts/smoke-gateway.cjs",
     "test:jupyter-proxy": "node scripts/smoke-jupyter-proxy.cjs",
     "test:reference-analysis": "node scripts/smoke-reference-analysis.cjs",
