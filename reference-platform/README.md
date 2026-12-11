@@ -450,7 +450,7 @@ The console signs people in as the confidential client `heartwood-console` with 
 The page at `/` loads without the session cookie and asks `GET /api/session` for the signed-in person and the session's CSRF token.
 `POST /api/sign-out` ends the console session and the Keycloak session.
 Once signed in, the page shows the person's projects and sessions from `GET /api/projects` as [system views](../documentation/architecture/views.md#platform-console), with the session state and the startup progress, a link to a running session, and launch, stop and delete, each after a review of its effects and the exact operation.
-The page asks again every two seconds while a session starts, drains or stops, and every 30 seconds otherwise.
+While its tab is visible, the page asks again every two seconds while a session starts, drains or stops, every ten seconds while one has failed, and every 30 seconds otherwise; after failed requests it waits 2, 4, 8 and 16 seconds, then 30.
 The console API forwards these requests to the control service with a token that the console exchanges for `heartwood-control`:
 
 | Console request | Control service request |
