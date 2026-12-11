@@ -74,10 +74,12 @@ export const sendChange = (
   path: string,
   csrfToken: string,
   body: unknown,
+  signal?: AbortSignal,
 ): Promise<Response> =>
   fetch(path, {
     method: "POST",
     credentials: "same-origin",
+    signal,
     headers: {
       Accept: "application/json",
       "Content-Type": "application/json",

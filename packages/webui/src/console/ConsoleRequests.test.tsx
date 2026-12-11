@@ -10,7 +10,10 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { requestPath } from "../test/projectionFixture";
 import { requestsFixture } from "../test/requestsFixture";
-import { ConsoleRequests } from "./ConsoleRequests";
+import {
+  ConsoleRequests,
+  decisionTimeoutMilliseconds,
+} from "./ConsoleRequests";
 import { staleText } from "./requestViews";
 import { steadyRefreshMilliseconds } from "./useRefreshing";
 
@@ -591,6 +594,54 @@ describe("ConsoleRequests", () => {
     expect(leave()).toBe(true);
     fireEvent.click(within(code).getByRole("button", { name: "Close" }));
     expect(leave()).toBe(false);
+  });
+
+  it("counts a decision without an answer in time as lost", async () => {
+    const controller = new AbortController();
+    const timeout = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockReturnValue(controller.signal);
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (requestPath(input) === "/api/requests")
+        return Promise.resolve(answer(200, fixture));
+      // The connection hangs until the page gives up.
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("timed out", "TimeoutError"));
+        });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    show();
+    const allocation = await screen.findByRole("region", {
+      name: "Allocation in demo",
+    });
+    fireEvent.click(within(allocation).getByRole("button", { name: "Deny" }));
+    await settle();
+    fireEvent.click(
+      within(allocation).getByRole("button", { name: "Deny Request" }),
+    );
+    expect(timeout).toHaveBeenCalledWith(decisionTimeoutMilliseconds);
+    expect(decisionTimeoutMilliseconds).toBeGreaterThan(60000);
+    // The review waits for the answer and holds the other requests.
+    expect(
+      within(
+        screen.getByRole("region", { name: "Invitation in cohort" }),
+      ).getByRole("button", { name: "Approve" }),
+    ).toBeDisabled();
+    act(() => {
+      controller.abort();
+    });
+    expect(await within(allocation).findByRole("alert")).toHaveTextContent(
+      "The console could not confirm the decision.",
+    );
+    // The review may be closed again, which releases the other requests.
+    fireEvent.click(within(allocation).getByRole("button", { name: "Cancel" }));
+    expect(
+      within(
+        screen.getByRole("region", { name: "Invitation in cohort" }),
+      ).getByRole("button", { name: "Approve" }),
+    ).toBeEnabled();
   });
 
   it("keeps another decision available after a lost answer", async () => {

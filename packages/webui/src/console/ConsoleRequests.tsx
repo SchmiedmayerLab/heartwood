@@ -28,6 +28,13 @@ import {
 } from "./requestViews";
 import { steadyRefreshMilliseconds, useRefreshing } from "./useRefreshing";
 
+/**
+ * How long the page waits for a decision's answer: longer than the console's 60-second
+ * wait for the control service and shorter than its route's 90 seconds. A decision
+ * without an answer by then counts as lost, so a hung connection holds no review.
+ */
+export const decisionTimeoutMilliseconds = 75000;
+
 const denyEffects = [
   "The request is denied, and nothing changes.",
   "The requester sees the decision.",
@@ -258,6 +265,7 @@ const RequestSection = ({
         `/api/requests/${String(request.request)}/decision`,
         csrfToken,
         { decision },
+        AbortSignal.timeout(decisionTimeoutMilliseconds),
       );
       const body = await readJson(response);
       if (response.status === 401) {
