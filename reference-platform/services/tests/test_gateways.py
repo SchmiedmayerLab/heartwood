@@ -148,6 +148,7 @@ def test_a_launch_runs_the_pod_claim_service_and_route_of_the_session(platform: 
         {
             "matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
             "backendRefs": [{"group": "", "kind": "Service", "name": name, "port": 8888}],
+            "timeouts": {"request": "0s"},
         }
     ]
     # The data plane verifies the gateway's certificate against the platform CA.
