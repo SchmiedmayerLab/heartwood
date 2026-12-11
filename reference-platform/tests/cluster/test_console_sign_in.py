@@ -273,7 +273,8 @@ def _runtime_account(cluster: Cluster, pod: str) -> Iterator[tuple[str, str]]:
     clients = f"{KEYCLOAK}/admin/realms/master/clients"
     username = f"researcher-runtime-{secrets.token_hex(4)}"
     admin = ""
-    # A second Keycloak process next to the server, with a small heap for the pod's limit.
+    # A second Keycloak process next to the server, with a small heap for the pod's limit
+    # and its own management port.
     created = cluster.kubectl(
         "exec",
         "--stdin",
@@ -282,12 +283,12 @@ def _runtime_account(cluster: Cluster, pod: str) -> Iterator[tuple[str, str]]:
         "--",
         "sh",
         "-c",
-        "read -r SECRET && export SECRET JAVA_OPTS_KC_HEAP=-Xmx256m"
+        "read -r SECRET && export SECRET JAVA_OPTS_KC_HEAP=-Xmx256m KC_HTTP_MANAGEMENT_PORT=9001"
         " && /opt/keycloak/bin/kc.sh bootstrap-admin service"
-        f" --client-id {client_id} --client-secret:env=SECRET --no-prompt",
+        f" --client-id {client_id} --client-secret:env SECRET --no-prompt",
         text_input=f"{client_secret}\n",
     )
-    assert created.returncode == 0, created.stderr[-500:]
+    assert created.returncode == 0, (created.stdout + created.stderr)[-500:]
     try:
         status, issued = token_request(
             cluster,
