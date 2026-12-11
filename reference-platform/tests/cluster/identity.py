@@ -305,6 +305,52 @@ def token_request(
     return int(status), body
 
 
+def approve_device_code(
+    cluster: Cluster,
+    pod: str,
+    url: str,
+    *,
+    jar: str,
+    username: str,
+    password: str | None = None,
+) -> bool:
+    """Confirm a device code at its verification URL in the browser with the cookie ``jar``.
+
+    A browser with a live Keycloak session confirms it without the password. Returns
+    whether Keycloak asked for the password.
+    """
+    cookies = ("--cookie", jar, "--cookie-jar", jar, "--location")
+    page = curl(cluster, pod, *cookies, url)
+    form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
+    if form is not None:
+        if password is None:
+            password = secret(cluster, PLATFORM, "keycloak-researchers", username)
+        page = curl(
+            cluster,
+            pod,
+            *cookies,
+            "--data",
+            "@-",
+            html.unescape(form.group(1)),
+            text_input=urlencode({"username": username, "password": password}),
+        )
+    # A public client asks the researcher to grant the requested scopes; the consent
+    # form has a relative action and a hidden code.
+    consent = re.search(r'<form[^>]*action="([^"]*login-actions/consent[^"]*)"', page)
+    if consent is not None:
+        fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page))
+        curl(
+            cluster,
+            pod,
+            *cookies,
+            "--data",
+            "@-",
+            urljoin(KEYCLOAK, html.unescape(consent.group(1))),
+            text_input=urlencode({**fields, "accept": "Yes"}),
+        )
+    return form is not None
+
+
 def device_sign_in(
     cluster: Cluster, pod: str, *, username: str, scope: str, password: str | None = None
 ) -> dict[str, Any]:
@@ -318,36 +364,16 @@ def device_sign_in(
     )
     assert status == 200, grant.get("error")
     jar = f"/scratch/{secrets.token_hex(8)}.cookies"
-    cookies = ("--cookie", jar, "--cookie-jar", jar, "--location")
     try:
-        page = curl(cluster, pod, *cookies, grant["verification_uri_complete"])
-        form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
-        assert form is not None, page[:400]
-        if password is None:
-            password = secret(cluster, PLATFORM, "keycloak-researchers", username)
-        page = curl(
+        # A browser without a Keycloak session asks for the password.
+        assert approve_device_code(
             cluster,
             pod,
-            *cookies,
-            "--data",
-            "@-",
-            html.unescape(form.group(1)),
-            text_input=urlencode({"username": username, "password": password}),
+            grant["verification_uri_complete"],
+            jar=jar,
+            username=username,
+            password=password,
         )
-        # A public client asks the researcher to grant the requested scopes; the consent
-        # form has a relative action and a hidden code.
-        consent = re.search(r'<form[^>]*action="([^"]*login-actions/consent[^"]*)"', page)
-        if consent is not None:
-            fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page))
-            curl(
-                cluster,
-                pod,
-                *cookies,
-                "--data",
-                "@-",
-                urljoin(KEYCLOAK, html.unescape(consent.group(1))),
-                text_input=urlencode({**fields, "accept": "Yes"}),
-            )
     finally:
         cluster.kubectl("exec", f"--namespace={SESSIONS}", pod, "--", "rm", "-f", jar)
     status, tokens = token_request(

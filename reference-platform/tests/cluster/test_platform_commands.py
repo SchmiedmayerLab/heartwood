@@ -1,0 +1,319 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""``heartwood platform`` against the console behind the Gateway.
+
+The commands run in a pod of the hosted gateway image, which holds the Heartwood command
+line, in heartwood-sessions, under a pseudo-terminal that Python's ``pty`` module opens,
+as a person's terminal would. Each command signs in with its own device grant, whose code
+curl in a probe pod confirms with the cookie jar of a ``hub.Browser``; a browser with a
+live Keycloak session confirms it without the password, as a person's browser does. The
+gateways overlay sets the recent sign-in bound to 60 seconds.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import console
+import pytest
+from console import CONSOLE
+from hub import Browser
+from identity import (
+    CONTROL,
+    FIRST,
+    KEYCLOAK,
+    PLATFORM,
+    SESSIONS,
+    approve_device_code,
+    device_sign_in,
+    load_researcher_identifiers,
+    probe,
+    request,
+    researcher,
+)
+from kube import PROBE_CA, Cluster
+from test_console_sign_in import _bound, _served, _waiting_request
+from test_platform_operations import _console_token
+
+_ISSUER = f"{KEYCLOAK}/realms/heartwood"
+_POD = "hw-platform-commands"
+_PYTHON = "/opt/heartwood/.venv/bin/python"
+# Runs the command under a pseudo-terminal and exits with its status.
+_TERMINAL = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))"
+_VERIFICATION = re.compile(r"Open (https://\S+)")
+
+
+@pytest.fixture(scope="module")
+def pod(cluster: Cluster, probe_image: str) -> Iterator[str]:
+    result = cluster.kubectl("get", f"--namespace={PLATFORM}", "deployment", "heartwood-console")
+    if result.returncode:
+        pytest.skip("the chart was installed without the console")
+    load_researcher_identifiers(cluster)
+    with probe(cluster, "hw-platform-commands-probe", probe_image) as name:
+        yield name
+
+
+@pytest.fixture(scope="module")
+def terminal(cluster: Cluster) -> Iterator[str]:
+    """Run a pod of the hosted gateway image, the image that holds the command line."""
+    result = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "configmap", "heartwood-control", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    configuration = json.loads(json.loads(result.stdout)["data"]["configuration.json"])
+    image = configuration["gateways"]["image"]
+    pod = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": _POD, "namespace": SESSIONS},
+        "spec": {
+            "automountServiceAccountToken": False,
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 10001,
+                "runAsGroup": 10001,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
+            "containers": [
+                {
+                    "name": "heartwood",
+                    "image": image,
+                    "command": ["sleep", "infinity"],
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {"drop": ["ALL"]},
+                    },
+                    "volumeMounts": [{"name": "platform-ca", "mountPath": "/etc/platform-ca"}],
+                }
+            ],
+            "volumes": [{"name": "platform-ca", "configMap": {"name": PROBE_CA}}],
+        },
+    }
+    try:
+        cluster.apply(pod)
+        ready = cluster.kubectl(
+            "wait",
+            f"--namespace={SESSIONS}",
+            "--for=condition=Ready",
+            "--timeout=300s",
+            f"pod/{_POD}",
+        )
+        assert ready.returncode == 0, ready.stderr
+        yield _POD
+    finally:
+        cluster.kubectl("delete", f"--namespace={SESSIONS}", f"pod/{_POD}", "--wait")
+
+
+def _platform(
+    cluster: Cluster,
+    terminal: str,
+    browser: Browser,
+    *arguments: str,
+    answer: str = "yes",
+    pseudo_terminal: bool = True,
+) -> tuple[int, str, bool]:
+    """Run ``heartwood platform`` in the pod ``terminal``; confirm its code in ``browser``.
+
+    Returns the exit status, the terminal output and whether Keycloak asked for the
+    password at the confirmation.
+    """
+    command = [
+        "kubectl",
+        "--context",
+        cluster.context,
+        "exec",
+        "--stdin",
+        f"--namespace={SESSIONS}",
+        terminal,
+        "--",
+        *([_PYTHON, "-I", "-c", _TERMINAL] if pseudo_terminal else []),
+        "heartwood",
+        "platform",
+        *arguments,
+        "--console",
+        CONSOLE,
+        "--issuer",
+        _ISSUER,
+        "--client-id",
+        "heartwood-cli",
+        "--ca-file",
+        "/etc/platform-ca/ca.crt",
+    ]
+    asked = False
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT
+        )
+
+        def text() -> str:
+            output.seek(0)
+            return output.read().decode(errors="replace").replace("\r\n", "\n")
+
+        try:
+            assert process.stdin is not None
+            # The pseudo-terminal holds the answer until the command reads it.
+            process.stdin.write(f"{answer}\n".encode())
+            process.stdin.close()
+            deadline = time.monotonic() + 120
+            while (found := _VERIFICATION.search(text())) is None and process.poll() is None:
+                assert time.monotonic() < deadline, "the command printed no device code"
+                time.sleep(1)
+            if found is not None:
+                asked = approve_device_code(
+                    cluster, browser.pod, found.group(1), jar=browser.jar, username=browser.username
+                )
+            status = process.wait(timeout=300)
+        finally:
+            if process.poll() is None:
+                process.kill()
+        return status, text(), asked
+
+
+def _shown(output: str) -> str:
+    """Return the output without the verification URL and its user code."""
+    return _VERIFICATION.sub("Open <verification URL>", output)[-1500:]
+
+
+def _until(description: str, check: Callable[[], bool], timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, f"{description} within {timeout} s"
+        time.sleep(2)
+
+
+def _journal(cluster: Cluster, pod: str) -> list[dict[str, Any]]:
+    status, answer = request(
+        cluster, pod, "GET", f"{CONTROL}/v1/journal", _console_token(cluster, pod)
+    )
+    assert status == 200, answer
+    entries = answer["entries"]
+    assert isinstance(entries, list)
+    return entries
+
+
+def test_a_change_without_a_terminal_is_refused_before_the_sign_in(
+    cluster: Cluster, pod: str, terminal: str
+) -> None:
+    browser = Browser(cluster, pod, "researcher-one")
+    status, output, _ = _platform(cluster, terminal, browser, "stop", "demo", pseudo_terminal=False)
+    assert status == 1, _shown(output)
+    assert "standard input is not one. Nothing was changed." in output
+    assert _VERIFICATION.search(output) is None
+
+
+def test_the_command_line_lists_launches_stops_and_deletes_a_session(
+    cluster: Cluster, pod: str, terminal: str
+) -> None:
+    browser = Browser(cluster, pod, "researcher-one")
+    _served(browser)
+    token = device_sign_in(cluster, pod, username="researcher-one", scope="openid svc-console")[
+        "access_token"
+    ]
+
+    def demo() -> dict[str, Any]:
+        status, answer = request(cluster, pod, "GET", f"{CONSOLE}/api/projects", token)
+        assert status == 200, answer
+        (project,) = [item for item in answer["projects"] if item["project_id"] == "demo"]
+        assert isinstance(project, dict)
+        return project
+
+    before = max((entry["sequence"] for entry in _journal(cluster, pod)), default=-1)
+    started = time.monotonic()
+    status, output, asked = _platform(cluster, terminal, browser, "projects")
+    assert status == 0, _shown(output)
+    # A browser without a Keycloak session asks for the password.
+    assert asked
+    assert re.search(r"^demo  (Researcher|Owner)  ", output, re.MULTILINE), _shown(output)
+    if demo()["session"] is not None:
+        status, output, _ = _platform(cluster, terminal, browser, "delete", "demo")
+        assert status == 0, _shown(output)
+    assert demo()["session"] is None
+
+    (launch,) = demo()["operations"]
+    status, output, asked = _platform(cluster, terminal, browser, "launch", "demo")
+    assert status == 0, _shown(output)
+    # The live Keycloak session confirms the code without the password.
+    assert not asked
+    for effect in launch["effects"]:
+        assert f"  - {effect}" in output
+    assert 'Operation sent to the platform: {"kind":"session.launch","project":"demo"}' in output
+    assert "The launch was accepted." in output
+    session = demo()["session"]["session_id"]
+    _until("the session runs", lambda: demo()["session"]["state"] == "running", 600)
+
+    status, output, _ = _platform(cluster, terminal, browser, "sessions")
+    assert status == 0, _shown(output)
+    assert f"demo  Running  {session}" in output
+    assert f"https://{session}.sessions.heartwood.test" in output
+
+    status, output, _ = _platform(cluster, terminal, browser, "stop", "demo", answer="no")
+    assert status == 0, _shown(output)
+    assert "Nothing was changed." in output
+    assert demo()["session"]["state"] == "running"
+    status, output, _ = _platform(cluster, terminal, browser, "stop", "demo")
+    assert status == 0, _shown(output)
+    assert "The session was stopped." in output
+    _until("the session stops", lambda: demo()["session"]["state"] == "stopped", 120)
+    status, output, _ = _platform(cluster, terminal, browser, "delete", "demo")
+    assert status == 0, _shown(output)
+    assert "The session was deleted." in output
+    assert demo()["session"] is None
+    print(f"launch to delete through the command line: {time.monotonic() - started:.0f} s")
+
+    entries = [
+        entry
+        for entry in _journal(cluster, pod)
+        if entry["sequence"] > before
+        and entry["actor"] == researcher(FIRST)
+        and entry["operation"].get("project") == "demo"
+    ]
+    kinds = {entry["operation"]["kind"] for entry in entries}
+    assert {"session.launch", "session.stop", "session.delete"} <= kinds, entries
+    assert {entry["channel"] for entry in entries} == {"cli"}, entries
+
+
+def test_a_decision_with_an_old_sign_in_is_refused_until_a_fresh_one(
+    cluster: Cluster, pod: str, terminal: str
+) -> None:
+    bound = _bound(cluster)
+    browser = Browser(cluster, pod, "researcher-one")
+    _served(browser)
+    console.sign_in(browser)
+    waiting = _waiting_request(cluster, pod)
+    time.sleep(bound + 2)
+
+    # The device grant reuses the browser's old Keycloak session, so its sign-in is old.
+    status, output, asked = _platform(cluster, terminal, browser, "decide", str(waiting), "deny")
+    assert status == 1, _shown(output)
+    assert not asked
+    assert "A decision needs a recent sign-in." in output
+    assert f"Request {waiting}: allocation.request in demo" in output
+    assert f'for request {waiting}: {{"decision":"deny"}}' in output
+    assert "The platform refused the change: the sign-in is older" in output
+    assert f"Sign in again at {CONSOLE}/oauth/sign-in?fresh=1, which asks for your password" in (
+        output.replace("\n", " ")
+    )
+
+    # The console's fresh sign-in renews the Keycloak session's sign-in time, which the
+    # next device grant in that browser carries.
+    console.sign_in(browser, fresh=True)
+    status, output, asked = _platform(cluster, terminal, browser, "decide", str(waiting), "deny")
+    assert status == 0, _shown(output)
+    assert not asked
+    assert f"Request {waiting} is denied." in output
+
+    entries = [entry for entry in _journal(cluster, pod) if entry["request"] == waiting]
+    assert [(entry["outcome"], entry["channel"]) for entry in entries] == [
+        ("refused", "cli"),
+        ("denied", "cli"),
+    ], entries
