@@ -371,7 +371,7 @@ A deployment with `[identity]` should therefore also configure a worker.
 
 ## Platform Console
 
-The [reference platform's console](../../reference-platform/README.md#platform-console) signs people in as the confidential OpenID Connect client `heartwood-console`, on its own host.
+The [Kubernetes reference platform](../architecture/reference-platform.md) runs a platform console that signs people in as the confidential OpenID Connect client `heartwood-console`, on its own host.
 
 ### Console Sign-In
 
