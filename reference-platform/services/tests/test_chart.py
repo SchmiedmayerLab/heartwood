@@ -439,7 +439,17 @@ def test_realm_import_holds_scopes_and_no_credential(objects: list[dict[str, Any
         for index, user in enumerate(researchers)
     }
     projects = {scope for scope in scopes if scope.startswith("project-")}
-    assert set(clients["heartwood-cli"]["optionalClientScopes"]) == projects
+    assert set(clients["heartwood-cli"]["optionalClientScopes"]) == projects | {"svc-console"}
+    # The consent page shows the console scope with its text.
+    (console_scope,) = [scope for scope in realm["clientScopes"] if scope["name"] == "svc-console"]
+    assert console_scope["attributes"] == {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Use the Heartwood console as you",
+    }
+    assert [
+        mapper["config"]["included.client.audience"] for mapper in console_scope["protocolMappers"]
+    ] == ["heartwood-console"]
     # A command line token names only the audiences of its scopes, such as one project's
     # client, and no client of the default roles, which every gateway would refuse.
     assert clients["heartwood-cli"]["fullScopeAllowed"] is False
@@ -475,7 +485,10 @@ def test_the_console_client_is_confidential_and_exchanges_for_the_control_servic
     assert console["secret"] == "${HEARTWOOD_CONSOLE_CLIENT_SECRET}"
     assert console["directAccessGrantsEnabled"] is False
     assert console["serviceAccountsEnabled"] is False
-    assert console["attributes"] == {"standard.token.exchange.enabled": "true"}
+    assert console["attributes"] == {
+        "standard.token.exchange.enabled": "true",
+        "post.logout.redirect.uris": "https://console.heartwood-platform.svc.cluster.local/",
+    }
     assert console["optionalClientScopes"] == ["svc-control"]
     assert console["redirectUris"] == [
         "https://console.heartwood-platform.svc.cluster.local/oauth/callback"
@@ -709,6 +722,7 @@ def test_control_service_configuration_holds_the_registry(objects: list[dict[str
     config = _named(objects, "ConfigMap", "heartwood-control")
     configuration = json.loads(config["data"]["configuration.json"])
     assert configuration["audience"] == "heartwood-control"
+    assert configuration["recent_sign_in_seconds"] == 900
     assert configuration["keycloak"]["issuer"].endswith("/realms/heartwood")
     assert configuration["service_callers"] == ["system:serviceaccount:heartwood-platform:hub"]
     sessions = configuration["sessions"]
@@ -743,6 +757,15 @@ def test_control_service_configuration_holds_the_registry(objects: list[dict[str
                             "app.kubernetes.io/name": "heartwood-platform",
                             "app.kubernetes.io/instance": "heartwood-platform",
                             "app.kubernetes.io/component": "jobs",
+                        }
+                    }
+                },
+                {
+                    "podSelector": {
+                        "matchLabels": {
+                            "app.kubernetes.io/name": "heartwood-platform",
+                            "app.kubernetes.io/instance": "heartwood-platform",
+                            "app.kubernetes.io/component": "console",
                         }
                     }
                 },

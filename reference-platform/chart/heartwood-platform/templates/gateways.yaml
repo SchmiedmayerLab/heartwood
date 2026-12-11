@@ -9,7 +9,9 @@ SPDX-License-Identifier: MIT
 {{- /*
 The Gateway of the session hosts, when the chart provides it. It terminates TLS with the
 wildcard certificate of the session hosts and accepts routes from the sessions namespace
-only; the control service creates one route there for each running session.
+only; the control service creates one route there for each running session. With the
+console, a second listener serves the console's host and accepts the chart's route in
+the release namespace.
 */ -}}
 {{- $gateways := .Values.control.gateways -}}
 {{- if and $gateways.enabled $gateways.gateway.create }}
@@ -45,4 +47,23 @@ spec:
           selector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Values.sessions.namespace }}
+    {{- if .Values.console.enabled }}
+    # The console's host, whose route the chart creates in its own namespace.
+    - name: {{ .Values.console.listener }}
+      protocol: HTTPS
+      port: 443
+      hostname: {{ .Values.console.host | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: heartwood-sessions-tls
+      allowedRoutes:
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+        namespaces:
+          from: Same
+    {{- end }}
 {{- end }}

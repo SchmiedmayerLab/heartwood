@@ -6,10 +6,17 @@ SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CO
 SPDX-License-Identifier: MIT
 */ -}}
 
-{{- /* A client scope that adds one client to the audience of a token. Arguments: name, audience. */ -}}
+{{- /*
+A client scope that adds one client to the audience of a token. Arguments: name, audience,
+and consent, the text of the consent page, which shows the scope only when it is given.
+*/ -}}
 {{- define "heartwood.audienceScope" -}}
 {{- $mapper := dict "name" "audience" "protocol" "openid-connect" "protocolMapper" "oidc-audience-mapper" "consentRequired" false "config" (dict "included.client.audience" .audience "access.token.claim" "true" "introspection.token.claim" "true") -}}
-{{- dict "name" .name "protocol" "openid-connect" "attributes" (dict "include.in.token.scope" "true" "display.on.consent.screen" "false") "protocolMappers" (list $mapper) | toJson -}}
+{{- $attributes := dict "include.in.token.scope" "true" "display.on.consent.screen" "false" -}}
+{{- if .consent -}}
+{{- $attributes = dict "include.in.token.scope" "true" "display.on.consent.screen" "true" "consent.screen.text" .consent -}}
+{{- end -}}
+{{- dict "name" .name "protocol" "openid-connect" "attributes" $attributes "protocolMappers" (list $mapper) | toJson -}}
 {{- end }}
 
 {{- /*
@@ -24,6 +31,8 @@ release, and the default scope lists below repeat that release's defaults.
 {{- range $service := $services -}}
 {{- $scopes = append $scopes (include "heartwood.audienceScope" (dict "name" (printf "svc-%s" $service) "audience" (printf "heartwood-%s" $service)) | fromJson) -}}
 {{- end -}}
+{{- /* The command line client's tokens for the platform console, which the console exchanges for the control service. */ -}}
+{{- $scopes = append $scopes (include "heartwood.audienceScope" (dict "name" "svc-console" "audience" "heartwood-console" "consent" "Use the Heartwood console as you") | fromJson) -}}
 {{- $projectScopes := list -}}
 {{- range $project := .Values.projects -}}
 {{- $projectScopes = append $projectScopes (printf "project-%s" $project.id) -}}
@@ -39,9 +48,9 @@ release, and the default scope lists below repeat that release's defaults.
 {{- /* The Hub signs researchers in with the authorization code flow. */ -}}
 {{- $clients = append $clients (dict "clientId" "heartwood-hub" "publicClient" false "secret" "${HEARTWOOD_HUB_CLIENT_SECRET}" "standardFlowEnabled" true "directAccessGrantsEnabled" false "serviceAccountsEnabled" false "redirectUris" (list (printf "%s/hub/oauth_callback" .Values.hub.publicOrigin)) "defaultClientScopes" $defaults) -}}
 {{- /* The platform console signs people in with the authorization code flow and exchanges their tokens for the control service. */ -}}
-{{- $clients = append $clients (dict "clientId" "heartwood-console" "publicClient" false "secret" "${HEARTWOOD_CONSOLE_CLIENT_SECRET}" "standardFlowEnabled" true "directAccessGrantsEnabled" false "serviceAccountsEnabled" false "redirectUris" (list (printf "%s/oauth/callback" .Values.control.consoleOrigin)) "attributes" (dict "standard.token.exchange.enabled" "true") "defaultClientScopes" $defaults "optionalClientScopes" (list "svc-control")) -}}
-{{- /* The command line client signs in with the device authorization grant. Without full scope, its tokens name only the audiences of the requested scopes, such as one project's client, and no client of the user's default roles, such as account. */ -}}
-{{- $clients = append $clients (dict "clientId" "heartwood-cli" "publicClient" true "fullScopeAllowed" false "standardFlowEnabled" false "directAccessGrantsEnabled" false "attributes" (dict "oauth2.device.authorization.grant.enabled" "true") "defaultClientScopes" $defaults "optionalClientScopes" $projectScopes) -}}
+{{- $clients = append $clients (dict "clientId" "heartwood-console" "publicClient" false "secret" "${HEARTWOOD_CONSOLE_CLIENT_SECRET}" "standardFlowEnabled" true "directAccessGrantsEnabled" false "serviceAccountsEnabled" false "redirectUris" (list (printf "https://%s/oauth/callback" .Values.console.host)) "attributes" (dict "standard.token.exchange.enabled" "true" "post.logout.redirect.uris" (printf "https://%s/" .Values.console.host)) "defaultClientScopes" $defaults "optionalClientScopes" (list "svc-control")) -}}
+{{- /* The command line client signs in with the device authorization grant, for one project or, with svc-console, for the console. Without full scope, its tokens name only the audiences of the requested scopes, such as one project's client, and no client of the user's default roles, such as account. */ -}}
+{{- $clients = append $clients (dict "clientId" "heartwood-cli" "publicClient" true "fullScopeAllowed" false "standardFlowEnabled" false "directAccessGrantsEnabled" false "attributes" (dict "oauth2.device.authorization.grant.enabled" "true") "defaultClientScopes" $defaults "optionalClientScopes" (append $projectScopes "svc-console")) -}}
 {{- $serviceAccount := dict "username" "service-account-heartwood-control" "enabled" true "serviceAccountClientId" "heartwood-control" "clientRoles" (dict "realm-management" (list "manage-clients")) -}}
 {{- $users := list $serviceAccount -}}
 {{- /*
