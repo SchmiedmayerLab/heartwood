@@ -6,12 +6,22 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   base: "./",
   plugins: [react()],
+  build: {
+    rollupOptions: {
+      // The session gateway's page and the platform console's page.
+      input: {
+        index: fileURLToPath(new URL("./index.html", import.meta.url)),
+        console: fileURLToPath(new URL("./console.html", import.meta.url)),
+      },
+    },
+  },
   server: {
     host: "127.0.0.1",
     port: 5173,
@@ -25,6 +35,7 @@ export default defineConfig({
       exclude: [
         "src/e2e/**/*",
         "src/main.tsx",
+        "src/console/main.tsx",
         "src/test/**/*",
         "src/types.ts",
       ],
