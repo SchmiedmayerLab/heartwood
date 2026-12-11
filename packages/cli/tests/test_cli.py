@@ -2694,10 +2694,11 @@ def test_serve_fails_when_the_gateway_startup_fails(
     )
 
     arguments = ["gateway", "serve", "--host", "127.0.0.1", "--web-root", str(web_root)]
-    # The real server runs the gateway's lifespan, whose startup fails.
+    # The real server runs the gateway's lifespan, whose startup fails; uvicorn then exits
+    # with its startup failure status.
     with pytest.raises(SystemExit) as stopped:
         _run(tmp_path / "analysis", monkeypatch, arguments)
-    assert stopped.value.code not in (0, None)
+    assert stopped.value.code == 3
 
 
 def test_serve_starts_gateway_for_current_project(
