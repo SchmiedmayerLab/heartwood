@@ -42,6 +42,8 @@ from heartwood.schemas.platform_projection import (
 SCOPES = ("openid", "svc-console")
 SIGN_IN_NOT_RECENT = "sign-in-not-recent"
 _MAXIMUM_RESPONSE_BYTES = 1_048_576
+# A launch or deletion takes longer than a read; the console's route allows 90 seconds.
+_CHANGE_TIMEOUT = httpx.Timeout(10.0, read=120.0)
 _KINDS = {"launch": "session.launch", "stop": "session.stop", "delete": "session.delete"}
 # The words of the console page's review and its outcome notices.
 _TITLES = {
@@ -220,9 +222,15 @@ class _Console:
             raise PlatformCommandError("the console returned an unusable request list") from None
 
     def send(self, path: str, body: str) -> dict[str, object]:
-        answer = self._call("POST", path, body).json()
+        try:
+            answer = self._call("POST", path, body).json()
+        except ValueError:
+            answer = None
         if not isinstance(answer, dict):
-            raise PlatformCommandError("the console returned an unusable answer")
+            raise PlatformCommandError(
+                "the console returned an unusable answer; the change may have been made, "
+                "so check with `heartwood platform sessions` or `requests`"
+            )
         return answer
 
     def _call(self, method: str, path: str, body: str | None = None) -> httpx.Response:
@@ -231,8 +239,19 @@ class _Console:
             headers["content-type"] = "application/json"
         try:
             response = self._http.request(
-                method, f"{self._origin}{path}", content=body, headers=headers
+                method,
+                f"{self._origin}{path}",
+                content=body,
+                headers=headers,
+                timeout=self._http.timeout if body is None else _CHANGE_TIMEOUT,
             )
+        except httpx.TimeoutException:
+            if body is None:
+                raise PlatformCommandError("the console did not answer in time") from None
+            raise PlatformCommandError(
+                "the console did not answer in time; the change may still complete, so check "
+                "with `heartwood platform sessions` or `requests`"
+            ) from None
         except httpx.HTTPError:
             raise PlatformCommandError("the console could not be reached") from None
         if len(response.content) > _MAXIMUM_RESPONSE_BYTES:
@@ -262,8 +281,11 @@ class _Console:
             raise _NotRecentError(offered)
         error = answer.get("error")
         reason = display_safe_text(error)[:500] if isinstance(error, str) and error else None
+        again = "; run the command again to sign in anew" if response.status_code == 401 else ""
         raise PlatformCommandError(
-            f"the console answered {response.status_code}" + (f": {reason}" if reason else "")
+            f"the console answered {response.status_code}"
+            + (f": {reason}" if reason else "")
+            + again
         )
 
 
@@ -312,7 +334,7 @@ def _operate(api: _Console, kind: str, project_id: str) -> None:
             f"the platform offers no {kind} in {project_id} now; the project {state}"
         )
     body = _compact(offer.operation.model_dump(mode="json"))
-    print(format_proposal(offer))
+    print(format_proposal(offer), file=sys.stderr)
     if not _confirm(f"{_TITLES[kind]} in {project_id}?"):
         print("Nothing was changed.")
         return
@@ -326,8 +348,13 @@ def _decide(api: _Console, number: int, decision: str) -> None:
     request = next((item for item in api.waiting() if item.request == number), None)
     if request is None:
         raise PlatformCommandError(f"request {number} does not wait for your decision")
+    if request.stale and decision == "approve":
+        raise PlatformCommandError(
+            f"request {number} is stale: the registry changed since it was submitted, "
+            "and the platform accepts only a denial"
+        )
     body = _compact({"decision": decision})
-    print(format_decision(request, body))
+    print(format_decision(request, body), file=sys.stderr)
     if not _confirm(f"{decision.capitalize()} request {number}?"):
         print("Nothing was changed.")
         return

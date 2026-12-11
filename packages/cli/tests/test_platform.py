@@ -243,7 +243,7 @@ def test_a_change_prints_the_offered_proposal_and_sends_it_unchanged_after_confi
     assert _run(command, project) == 0
 
     # The proposal precedes the prompt, and nothing was sent before the confirmation.
-    ((shown, _),) = terminal.before_prompt
+    ((_, shown),) = terminal.before_prompt
     for effect in offer["effects"]:
         assert f"  - {effect}\n" in shown
     assert f"Operation sent to the platform: {operation}\n" in shown
@@ -328,7 +328,8 @@ def test_a_decision_asks_for_a_fresh_sign_in_and_prints_the_request_before_it(
 ) -> None:
     assert _run("decide", "7", decision) == 0
 
-    ((shown, err),) = terminal.before_prompt
+    ((_, shown),) = terminal.before_prompt
+    err = shown
     # The explanation comes before the device code.
     assert err.index("needs a recent sign-in") < err.index(f"Open {_ISSUER}/activate")
     assert "private window" in err
@@ -351,6 +352,53 @@ def test_every_decision_runs_its_own_device_grant(platform: _Platform, terminal:
     assert all(form["scope"] == "openid svc-console" for form in platform.device_forms)
 
 
+def test_a_stale_request_is_not_approved(
+    platform: _Platform, terminal: _Terminal, capsys: pytest.CaptureFixture[str]
+) -> None:
+    platform.requests = [{**_REQUEST, "stale": True, "current": None}]
+
+    assert _run("decide", "7", "approve") == 1
+
+    assert "accepts only a denial" in capsys.readouterr().err
+    assert terminal.before_prompt == []
+    assert platform.posts() == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (httpx.ReadTimeout("slow"), "did not answer in time; the change may still complete"),
+        (httpx.Response(200, text="not json"), "unusable answer; the change may have been made"),
+        (
+            httpx.Response(401, json={"error": "authentication failed"}),
+            "answered 401: authentication failed; run the command again",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("terminal")
+def test_an_unknown_outcome_of_a_change_is_reported_as_such(
+    platform: _Platform,
+    capsys: pytest.CaptureFixture[str],
+    answer: httpx.Response | Exception,
+    message: str,
+) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.host == "console.example.test":
+            # A launch waits for the platform longer than a read.
+            assert request.extensions["timeout"]["read"] >= 90
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return original(request)
+
+    original = platform.handle
+    platform.handle = handle  # type: ignore[method-assign]
+
+    assert _run("launch", "demo") == 1
+
+    assert message in capsys.readouterr().err
+
+
 def test_a_stale_request_is_shown_as_one_that_only_a_denial_settles(
     platform: _Platform, terminal: _Terminal
 ) -> None:
@@ -358,7 +406,7 @@ def test_a_stale_request_is_shown_as_one_that_only_a_denial_settles(
 
     assert _run("decide", "7", "deny") == 0
 
-    ((shown, _),) = terminal.before_prompt
+    ((_, shown),) = terminal.before_prompt
     assert "accepts only a denial" in shown
     assert 'Current state: {"amount":"9"}' in shown
 
