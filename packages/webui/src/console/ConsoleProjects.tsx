@@ -35,9 +35,21 @@ import {
   sessionAddress,
 } from "./projectViews";
 
-/** How often the console asks again while a session changes on its own, and otherwise. */
+/**
+ * How often the console asks again: while a session changes on its own, while one has
+ * failed, which can recover or crash again, and otherwise. After failed requests it waits
+ * twice as long each time, from the changing interval up to the steady one.
+ */
 export const changingRefreshMilliseconds = 2000;
+export const failedRefreshMilliseconds = 10000;
 export const steadyRefreshMilliseconds = 30000;
+
+/** The wait before the next request after a number of consecutive failed requests. */
+export const retryMilliseconds = (failures: number): number =>
+  Math.min(
+    changingRefreshMilliseconds * 2 ** (failures - 1),
+    steadyRefreshMilliseconds,
+  );
 
 const outcomes = {
   "session.launch":
@@ -135,7 +147,7 @@ const OperationReview = ({
         Operation sent to the platform
       </p>
       <pre aria-labelledby={operationId} tabIndex={0}>
-        {JSON.stringify(offer.operation)}
+        {JSON.stringify(offer.operation, null, 2)}
       </pre>
       {error === null ? null : (
         <p
@@ -315,7 +327,7 @@ const ProjectSection = ({
     }
   };
   return (
-    <li className="console-project">
+    <li className="console-project" data-state={session?.state ?? "none"}>
       <section aria-labelledby={headingId} ref={sectionRef}>
         <h3 id={headingId} ref={headingRef} tabIndex={-1}>
           {project.project_id}
@@ -364,6 +376,19 @@ export const ConsoleProjects = ({
   const refresh = useCallback(() => setGeneration((value) => value + 1), []);
   // Each answered request, failed or not, schedules the next one.
   const [answered, setAnswered] = useState(0);
+  // Consecutive failed requests, which lengthen the wait before the next one.
+  const [failures, setFailures] = useState(0);
+  const [hidden, setHidden] = useState(() => document.hidden);
+
+  // A hidden tab asks nothing, so it keeps no sign-in alive; it asks again when shown.
+  useEffect(() => {
+    const changed = () => {
+      setHidden(document.hidden);
+      if (!document.hidden) refresh();
+    };
+    document.addEventListener("visibilitychange", changed);
+    return () => document.removeEventListener("visibilitychange", changed);
+  }, [refresh]);
 
   useEffect(() => {
     const subscription = { active: true };
@@ -394,6 +419,7 @@ export const ConsoleProjects = ({
           current
         : next,
       );
+      setFailures((value) => (next.kind === "unavailable" ? value + 1 : 0));
       setAnswered((value) => value + 1);
     })();
     return () => {
@@ -401,20 +427,23 @@ export const ConsoleProjects = ({
     };
   }, [generation, onSignedOut]);
 
-  const changing =
-    projects.kind !== "loaded" ||
-    projects.projection.projects.some(
-      (project) =>
-        project.session !== null && changingStates.has(project.session.state),
-    );
+  const states =
+    projects.kind === "loaded" ?
+      projects.projection.projects.flatMap((project) =>
+        project.session === null ? [] : [project.session.state],
+      )
+    : [];
+  const delay =
+    failures > 0 ? retryMilliseconds(failures)
+    : states.some((state) => changingStates.has(state)) ?
+      changingRefreshMilliseconds
+    : states.includes("failed") ? failedRefreshMilliseconds
+    : steadyRefreshMilliseconds;
   useEffect(() => {
-    if (answered === 0) return undefined;
-    const timer = window.setTimeout(
-      refresh,
-      changing ? changingRefreshMilliseconds : steadyRefreshMilliseconds,
-    );
+    if (answered === 0 || hidden) return undefined;
+    const timer = window.setTimeout(refresh, delay);
     return () => window.clearTimeout(timer);
-  }, [answered, changing, refresh]);
+  }, [answered, delay, hidden, refresh]);
 
   return (
     <section aria-labelledby="console-projects" className="console-projects">
@@ -434,6 +463,15 @@ export const ConsoleProjects = ({
             Try again
           </Button>
         </div>
+      )}
+      {projects.kind === "loaded" && failures > 0 && (
+        <p className="console-entry-hint" role="status">
+          The list could not be refreshed. It shows the state at{" "}
+          <time dateTime={projects.projection.observed_at}>
+            {new Date(projects.projection.observed_at).toLocaleTimeString()}
+          </time>
+          , and the console tries again.
+        </p>
       )}
       {projects.kind === "loaded" &&
         (projects.projection.projects.length === 0 ?

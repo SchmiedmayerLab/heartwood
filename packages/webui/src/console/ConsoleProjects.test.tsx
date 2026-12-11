@@ -15,6 +15,8 @@ import {
 import {
   changingRefreshMilliseconds,
   ConsoleProjects,
+  failedRefreshMilliseconds,
+  retryMilliseconds,
   steadyRefreshMilliseconds,
 } from "./ConsoleProjects";
 
@@ -32,7 +34,9 @@ const steady = {
   projects: projectionFixture.projects.filter(
     (project) =>
       project.session === null ||
-      !["starting", "draining", "stopping"].includes(project.session.state),
+      !["starting", "draining", "stopping", "failed"].includes(
+        project.session.state,
+      ),
   ),
 };
 
@@ -55,6 +59,7 @@ const settle = () =>
 const section = (name: string) => screen.getByRole("region", { name });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -112,7 +117,7 @@ describe("ConsoleProjects", () => {
       "Creates your session in this project and reserves part",
     );
     expect(review).toHaveTextContent(
-      '{"kind":"session.launch","project":"demo"}',
+      '{ "kind": "session.launch", "project": "demo" }',
     );
     // The view's controls wait while the review is open.
     expect(within(demo).getByRole("button", { name: "Launch" })).toBeDisabled();
@@ -301,11 +306,49 @@ describe("ConsoleProjects", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it("keeps the projects when a refresh fails and offers to try again otherwise", async () => {
+  it("waits longer after each failure at load and offers to try again", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const fetchMock = mockFetch({
+      "/api/projects": [
+        answer(502, { error: "the control service is unavailable" }),
+        new Error("offline"),
+        new Error("offline"),
+        answer(200, projectionFixture),
+      ],
+    });
+    const calls = () =>
+      fetchMock.mock.calls.filter(
+        ([path]) => requestPath(path) === "/api/projects",
+      ).length;
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Your projects could not be loaded.");
+    expect(retryMilliseconds(1)).toBe(2000);
+    // 2 s after the first failure, 4 s after the second.
+    await act(() => vi.advanceTimersByTimeAsync(1900));
+    expect(calls()).toBe(1);
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(calls()).toBe(2);
+    await act(() => vi.advanceTimersByTimeAsync(3800));
+    expect(calls()).toBe(2);
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    expect(calls()).toBe(3);
+    // A person may ask at once.
+    fireEvent.click(
+      within(await screen.findByRole("alert")).getByRole("button", {
+        name: "Try again",
+      }),
+    );
+    await screen.findByRole("region", { name: "cohort" });
+    expect([3, 4, 5, 6].map(retryMilliseconds)).toEqual([
+      8000, 16000, 30000, 30000,
+    ]);
+  });
+
+  it("keeps the list after a failed refresh and says how old it is", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     mockFetch({
       "/api/projects": [
-        answer(502, { error: "the control service is unavailable" }),
         answer(200, projectionFixture),
         new Error("offline"),
         answer(502, { error: "the control service is unavailable" }),
@@ -313,21 +356,68 @@ describe("ConsoleProjects", () => {
       ],
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Your projects could not be loaded.");
-    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     await screen.findByRole("region", { name: "cohort" });
     await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
+    const stale = await screen.findByText(/The list could not be refreshed\./);
+    expect(stale).toHaveAttribute("role", "status");
+    expect(stale.querySelector("time")).toHaveAttribute(
+      "dateTime",
+      projectionFixture.observed_at,
+    );
     expect(screen.getByRole("region", { name: "cohort" })).toBeVisible();
     expect(screen.queryByText(/could not be loaded/)).toBeNull();
-    // Failed refreshes keep asking at the interval of the shown sessions.
+    // The second failure waits 4 s, and an answer clears the note.
     await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
-    await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
-    expect(
-      vi
-        .mocked(fetch)
-        .mock.calls.filter(([path]) => requestPath(path) === "/api/projects"),
-    ).toHaveLength(5);
+    await act(() =>
+      vi.advanceTimersByTimeAsync(2 * changingRefreshMilliseconds),
+    );
+    await vi.waitFor(() =>
+      expect(screen.queryByText(/could not be refreshed/)).toBeNull(),
+    );
+  });
+
+  it("asks a failed session again after ten seconds", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const failedOnly = {
+      ...projectionFixture,
+      projects: projectionFixture.projects.filter(
+        (project) =>
+          project.session === null || project.session.state === "failed",
+      ),
+    };
+    const fetchMock = mockFetch({
+      "/api/projects": [answer(200, failedOnly), answer(200, failedOnly)],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    await screen.findByRole("region", { name: "trial" });
+    await act(() =>
+      vi.advanceTimersByTimeAsync(failedRefreshMilliseconds - 100),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks nothing while the tab is hidden and asks again when it is shown", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let hidden = false;
+    vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    const fetchMock = mockFetch({
+      "/api/projects": [answer(200, steady), answer(200, steady)],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    await screen.findByRole("region", { name: "cohort" });
+    hidden = true;
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(() => vi.advanceTimersByTimeAsync(3 * steadyRefreshMilliseconds));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    hidden = false;
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
   });
 
   it("sends an operation once however often its confirm control is pressed", async () => {

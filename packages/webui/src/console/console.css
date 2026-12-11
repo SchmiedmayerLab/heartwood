@@ -200,3 +200,20 @@ body {
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+/* The facts of every project share one label column. */
+.console-project .view-facts {
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+}
+
+/* The step text stands below the bar, which carries the step as its accessible name, so
+   the renderer's share is not shown. */
+.console-project .view-progress > span {
+  display: none;
+}
+
+/* A failed session takes the page's warning style. */
+.console-project[data-state="failed"] .heartwood-view {
+  border-color: var(--color-warning-border);
+  background: var(--color-warning-surface);
+}
