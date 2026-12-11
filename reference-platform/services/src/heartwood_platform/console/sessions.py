@@ -165,11 +165,8 @@ class Sessions:
         )
         if grant.id_token is None:
             raise ProviderUnavailableError
-        try:
-            claims = self._keycloak.verify_identity_token(grant.id_token, nonce)
-        except ProviderRefusedError:
-            self._revoke(grant)
-            raise
+        # Tokens of a sign-in that creates no session stay in this frame and are discarded.
+        claims = self._keycloak.verify_identity_token(grant.id_token, nonce)
         now = self._clock()
         session = Session(
             subject=claims["sub"],
@@ -201,7 +198,6 @@ class Sessions:
                     self._sessions.popitem(last=False)
                 self._sessions[_key(value)] = session
         if refused:
-            self._revoke(grant)
             raise ProviderRefusedError
         _LOGGER.info("a console sign-in completed")
         return value, session
@@ -283,14 +279,6 @@ class Sessions:
             return SignOut.UNAVAILABLE
         _LOGGER.info("a console sign-out ended the identity provider session")
         return SignOut.ENDED
-
-    def _revoke(self, grant: Grant) -> None:
-        """Revoke the tokens of a sign-in that creates no session, as far as Keycloak answers."""
-        token = grant.refresh_token or grant.access_token
-        try:
-            self._keycloak.revoke(token)
-        except (ProviderRefusedError, ProviderUnavailableError):
-            _LOGGER.warning("the tokens of a refused sign-in could not be revoked")
 
     def _refresh_locked(self, session: Session) -> None:
         if session.refresh_token is None:

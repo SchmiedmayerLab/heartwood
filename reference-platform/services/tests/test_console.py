@@ -66,7 +66,6 @@ class FakeKeycloak:
     issued: list[str] = field(default_factory=list)
     unavailable: bool = False
     nonce_override: str | None = None
-    revoked: list[str] = field(default_factory=list)
 
     def client(self) -> httpx.Client:
         return httpx.Client(
@@ -121,9 +120,6 @@ class FakeKeycloak:
         expected = base64.b64encode(f"{_CLIENT}:{_SECRET}".encode()).decode()
         assert request.headers["authorization"] == f"Basic {expected}"
         form = {name: values[0] for name, values in parse_qs(request.content.decode()).items()}
-        if request.url.path.endswith("/revoke"):
-            self.revoked.append(form["token"])
-            return httpx.Response(200)
         if request.url.path.endswith("/logout"):
             sid = self.refresh_tokens.get(form.get("refresh_token", ""))
             if sid is None or not self.sessions[sid].live:
@@ -467,11 +463,11 @@ def test_an_identity_token_with_another_nonce_creates_no_session(console: Consol
     console.keycloak.nonce_override = "another-nonce"
     assert console.sign_in().headers["location"] == "/?sign-in=failed"
     assert console.client.get("/api/session").status_code == 401
-    # The redeemed code's tokens are revoked.
-    assert console.keycloak.revoked == [next(iter(console.keycloak.refresh_tokens))]
+    # The redeemed code's tokens are discarded; nothing else is asked of Keycloak.
+    assert console.keycloak.grants == ["authorization_code"]
 
 
-def test_a_state_used_while_its_code_was_redeemed_revokes_the_tokens(
+def test_a_state_used_while_its_code_was_redeemed_creates_no_session(
     console: Console, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     started = console.client.get("/oauth/sign-in")
@@ -488,7 +484,8 @@ def test_a_state_used_while_its_code_was_redeemed_revokes_the_tokens(
     assert console.client.get("/oauth/callback", params=query).headers["location"] == (
         "/?sign-in=failed"
     )
-    assert console.keycloak.revoked == list(console.keycloak.refresh_tokens)
+    assert console.client.get("/api/session").status_code == 401
+    assert console.keycloak.grants == ["authorization_code"]
 
 
 def test_one_person_keeps_at_most_five_sessions(tmp_path: Path) -> None:
