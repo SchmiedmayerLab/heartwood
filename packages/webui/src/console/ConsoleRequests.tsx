@@ -28,11 +28,18 @@ const denyEffects = [
 
 /** An invitation that an approval issued, whose code this answer alone carries. */
 interface IssuedInvitation {
+  /** The request whose approval issued it. */
+  request: number;
+  label: string;
+  bound: boolean;
   code: string;
   expiresAt: string;
 }
 
-const issuedInvitation = (body: unknown): IssuedInvitation | null => {
+const issuedInvitation = (
+  request: WaitingRequest,
+  body: unknown,
+): IssuedInvitation | null => {
   if (typeof body !== "object" || body === null || !("invitation" in body))
     return null;
   const invitation = body.invitation;
@@ -44,13 +51,22 @@ const issuedInvitation = (body: unknown): IssuedInvitation | null => {
     "expires_at" in invitation &&
     typeof invitation.expires_at === "string"
   )
-    return { code: invitation.code, expiresAt: invitation.expires_at };
+    return {
+      request: request.request,
+      label: `${kindLabel(request.kind)} in ${request.project_id}`,
+      bound:
+        (typeof request.change.email === "string" &&
+          request.change.email !== "") ||
+        request.change.email_bound === true,
+      code: invitation.code,
+      expiresAt: invitation.expires_at,
+    };
   return null;
 };
 
 /**
  * The code of an invitation that an approval issued. It is shown once, here, and lives
- * only in this component's state; closing it removes it from the page.
+ * only in the list's state until the person closes it; no later decision replaces it.
  */
 const InvitationCode = ({
   invitation,
@@ -73,9 +89,11 @@ const InvitationCode = ({
         Invitation Code
       </h3>
       <p>
-        The invitation was issued. Its code is shown only now: give it to the
-        invited person, who redeems it once after signing in with the email
-        address the invitation is bound to.
+        {invitation.label}: the invitation was issued. Its code is shown only
+        now. Give it to the invited person, who redeems it once after signing in
+        {invitation.bound ?
+          " with the email address the invitation is bound to."
+        : "."}
       </p>
       <pre tabIndex={0}>{invitation.code}</pre>
       <p>
@@ -116,6 +134,38 @@ const InvitationCode = ({
   );
 };
 
+/**
+ * An invitation approval whose answer was lost. The invitation may have been issued, so
+ * the notice stays until the person closes it, also after the request leaves the list.
+ */
+const LostInvitation = ({
+  label,
+  onClose,
+}: {
+  label: string;
+  onClose: () => void;
+}) => {
+  const focus = useCallback((element: HTMLParagraphElement | null) => {
+    element?.focus();
+  }, []);
+  return (
+    <div
+      className="console-entry-notice console-entry-notice-warning"
+      role="alert"
+    >
+      <p ref={focus} tabIndex={-1}>
+        {label}: the console could not confirm the approval. The invitation may
+        have been issued, and its code is not shown again, so the console does
+        not send the approval again. An owner of the project or an administrator
+        can revoke an open invitation.
+      </p>
+      <Button size="sm" variant="outline" onClick={onClose}>
+        Close
+      </Button>
+    </div>
+  );
+};
+
 const outcomes: Record<Decision, string> = {
   approve: "The request was approved and applied.",
   deny: "The request was denied.",
@@ -125,12 +175,18 @@ const RequestSection = ({
   request,
   csrfToken,
   onDecided,
+  onLostInvitation,
+  onRefused,
   onReviewing,
   onSignedOut,
 }: {
   request: WaitingRequest;
   csrfToken: string;
   onDecided: (decision: Decision, invitation: IssuedInvitation | null) => void;
+  /** Reports an invitation approval whose answer was lost. */
+  onLostInvitation: () => void;
+  /** Asks for the list again after a refusal, which may come from a changed request. */
+  onRefused: () => void;
   /** Names the request while its review is open, so a refresh that removes it says so. */
   onReviewing: (request: WaitingRequest | null) => void;
   onSignedOut: () => void;
@@ -142,14 +198,11 @@ const RequestSection = ({
   const [reviewing, setReviewing] = useState<Decision | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Notice | null>(null);
-  // After a lost answer the decision may have been applied, so it is not sent again.
-  const [unconfirmed, setUnconfirmed] = useState(false);
   const onPress = useCallback(
     (press: ViewPress) => {
       const decision = decisions.get(press.control_id);
       if (decision === undefined) return;
       setError(null);
-      setUnconfirmed(false);
       setReviewing(decision);
       onReviewing(request);
     },
@@ -159,7 +212,6 @@ const RequestSection = ({
     setReviewing(null);
     onReviewing(null);
     setError(null);
-    setUnconfirmed(false);
     headingRef.current?.focus();
   };
   const sendingRef = useRef(false);
@@ -168,15 +220,16 @@ const RequestSection = ({
     sendingRef.current = true;
     setBusy(true);
     const lost = () => {
-      const invitation =
-        decision === "approve" && request.kind === "member.invite";
-      setUnconfirmed(invitation);
+      if (decision === "approve" && request.kind === "member.invite") {
+        // The list keeps the notice, and the review closes so nothing is sent again.
+        setReviewing(null);
+        onReviewing(null);
+        onLostInvitation();
+        return;
+      }
       setError({
         tone: "warning",
-        text:
-          invitation ?
-            "The console could not confirm the decision. The invitation may have been issued, and its code is not shown again. An owner can revoke it among the project's open invitations."
-          : "The console could not confirm the decision. The list shows its outcome once it is refreshed.",
+        text: "The console could not confirm the decision. The list shows its outcome once it is refreshed.",
       });
     };
     try {
@@ -190,17 +243,22 @@ const RequestSection = ({
         onSignedOut();
         return;
       }
+      // The console answers 502 when the control service did not answer in time, and
+      // the decision may still have been applied.
+      if (body === null || response.status >= 500) {
+        lost();
+        return;
+      }
       if (!response.ok) {
-        if (body === null || response.status === 503 || response.status === 504)
-          lost();
-        else setError(refusal(response.status, body, "decision"));
+        setError(refusal(response.status, body, "decision"));
+        onRefused();
         return;
       }
       // The next list leaves the request out, which removes this section; the list
       // shows the outcome and an issued invitation's code.
       setReviewing(null);
       onReviewing(null);
-      onDecided(decision, issuedInvitation(body));
+      onDecided(decision, issuedInvitation(request, body));
     } catch {
       lost();
     } finally {
@@ -226,12 +284,12 @@ const RequestSection = ({
           null
         : !offered ?
           <WithdrawnReview container={sectionRef} onClose={close}>
-            The registry changed since the request was submitted, so it can only
-            be denied.
+            {request.stale ?
+              "The registry changed since the request was submitted, so it can only be denied."
+            : "You no longer decide this request, so it can only be denied."}
           </WithdrawnReview>
         : <ChangeReview
             busy={busy}
-            confirmable={!unconfirmed}
             effects={reviewing === "approve" ? request.effects : denyEffects}
             error={error}
             reviewKey={`${String(request.request)}:${reviewing}`}
@@ -251,12 +309,6 @@ const RequestSection = ({
     </li>
   );
 };
-
-interface Outcome {
-  key: number;
-  text: string;
-  invitation: IssuedInvitation | null;
-}
 
 const requestsDelay = () => steadyRefreshMilliseconds;
 
@@ -281,21 +333,25 @@ export const ConsoleRequests = ({
   );
   const listRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [outcome, setOutcome] = useState<string | null>(null);
+  // Issued codes and lost invitation approvals stay until the person closes them.
+  const [issued, setIssued] = useState<IssuedInvitation[]>([]);
+  const [lost, setLost] = useState<Array<{ request: number; label: string }>>(
+    [],
+  );
   // The request whose review is open, so a refresh that removes it says so.
   const [reviewed, setReviewed] = useState<WaitingRequest | null>(null);
   const shown = state.kind === "loaded" ? state.data : [];
+  const label = (request: WaitingRequest) =>
+    `${kindLabel(request.kind)} in ${request.project_id}`;
   const decided = (
     request: WaitingRequest,
     decision: Decision,
     invitation: IssuedInvitation | null,
   ) => {
-    setOutcome({
-      key: request.request,
-      text: `${kindLabel(request.kind)} in ${request.project_id}: ${outcomes[decision]}`,
-      invitation,
-    });
-    headingRef.current?.focus();
+    setOutcome(`${label(request)}: ${outcomes[decision]}`);
+    if (invitation !== null) setIssued((current) => [...current, invitation]);
+    else headingRef.current?.focus();
     refresh();
   };
   return (
@@ -308,17 +364,32 @@ export const ConsoleRequests = ({
         Requests
       </h2>
       <p className="console-project-status" role="status">
-        {outcome?.text}
+        {outcome}
       </p>
-      {outcome?.invitation ?
+      {issued.map((invitation) => (
         <InvitationCode
-          invitation={outcome.invitation}
+          invitation={invitation}
+          key={invitation.request}
           onClose={() => {
-            setOutcome(null);
+            setIssued((current) =>
+              current.filter((item) => item.request !== invitation.request),
+            );
             headingRef.current?.focus();
           }}
         />
-      : null}
+      ))}
+      {lost.map((item) => (
+        <LostInvitation
+          key={item.request}
+          label={item.label}
+          onClose={() => {
+            setLost((current) =>
+              current.filter((entry) => entry.request !== item.request),
+            );
+            headingRef.current?.focus();
+          }}
+        />
+      ))}
       {state.kind === "loading" && (
         <p className="console-entry-text" role="status">
           Loading the requests that wait for your decision.
@@ -350,9 +421,8 @@ export const ConsoleRequests = ({
               headingRef.current?.focus();
             }}
           >
-            {kindLabel(reviewed.kind)} in {reviewed.project_id} no longer waits
-            for a decision. It was withdrawn, decided by another person or
-            expired.
+            {label(reviewed)} no longer waits for a decision. It was decided,
+            withdrawn by its requester or expired.
           </WithdrawnReview>
         )}
       {state.kind === "loaded" &&
@@ -369,6 +439,15 @@ export const ConsoleRequests = ({
                 onDecided={(decision, invitation) =>
                   decided(request, decision, invitation)
                 }
+                onLostInvitation={() =>
+                  setLost((current) => [
+                    ...current.filter(
+                      (item) => item.request !== request.request,
+                    ),
+                    { request: request.request, label: label(request) },
+                  ])
+                }
+                onRefused={refresh}
                 onReviewing={setReviewed}
                 onSignedOut={onSignedOut}
               />

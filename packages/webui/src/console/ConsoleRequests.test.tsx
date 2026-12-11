@@ -95,7 +95,7 @@ describe("ConsoleRequests", () => {
     mockFetch({ "/api/requests": [answer(200, fixture)] });
     show();
     const role = await screen.findByRole("region", {
-      name: "Role change in demo",
+      name: "Member removal in demo",
     });
     expect(role).toHaveTextContent("Command line");
     expect(role).toHaveTextContent(
@@ -185,7 +185,7 @@ describe("ConsoleRequests", () => {
     mockFetch({ "/api/requests": [answer(200, fixture)] });
     show();
     const role = await screen.findByRole("region", {
-      name: "Role change in demo",
+      name: "Member removal in demo",
     });
     fireEvent.click(within(role).getByRole("button", { name: "Deny" }));
     const review = within(role).getByRole("region", { name: "Deny Request" });
@@ -229,10 +229,82 @@ describe("ConsoleRequests", () => {
     expect(screen.getByRole("heading", { name: "Requests" })).toHaveFocus();
   });
 
-  it("sends an invitation approval no second time after a lost answer", async () => {
-    const fetchMock = mockFetch({
-      "/api/requests": [answer(200, fixture)],
-      "/api/requests/14/decision": [new Error("offline")],
+  it.each([
+    ["a connection that failed", new Error("offline")],
+    [
+      "the console's report of an unanswered control service",
+      answer(502, { error: "the control service is unavailable" }),
+    ],
+  ])(
+    "sends an invitation approval no second time after %s",
+    async (_, lostAnswer) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const fetchMock = mockFetch({
+        "/api/requests": [answer(200, fixture), answer(200, without(14))],
+        "/api/requests/14/decision": [lostAnswer],
+      });
+      show();
+      const invitation = await screen.findByRole("region", {
+        name: "Invitation in cohort",
+      });
+      fireEvent.click(
+        within(invitation).getByRole("button", { name: "Approve" }),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(650));
+      fireEvent.click(
+        within(invitation).getByRole("button", { name: "Approve Request" }),
+      );
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(
+        "Invitation in cohort: the console could not confirm the approval. The invitation may have been issued, and its code is not shown again, so the console does not send the approval again.",
+      );
+      expect(within(alert).getByText(/could not confirm/)).toHaveFocus();
+      expect(
+        screen.queryByRole("button", { name: "Approve Request" }),
+      ).toBeNull();
+      // The notice stays when the applied request leaves the list.
+      await act(() => vi.advanceTimersByTimeAsync(steadyRefreshMilliseconds));
+      await vi.waitFor(() =>
+        expect(
+          screen.queryByRole("region", { name: "Invitation in cohort" }),
+        ).toBeNull(),
+      );
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "The invitation may have been issued",
+      );
+      expect(screen.queryByText(/no longer waits/)).toBeNull();
+      expect(sent(fetchMock, "/api/requests/14/decision")).toHaveLength(1);
+      fireEvent.click(
+        within(screen.getByRole("alert")).getByRole("button", {
+          name: "Close",
+        }),
+      );
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByRole("heading", { name: "Requests" })).toHaveFocus();
+    },
+  );
+
+  it("keeps an invitation code shown through a later decision", async () => {
+    mockFetch({
+      "/api/requests": [
+        answer(200, fixture),
+        answer(200, without(14)),
+        answer(200, { requests: [] }),
+      ],
+      "/api/requests/14/decision": [
+        answer(200, {
+          request: 14,
+          state: "applied",
+          invitation: {
+            id: "0123456789abcdef",
+            code: "synthetic-invitation-code",
+            expires_at: "2026-12-14T09:30:00+00:00",
+          },
+        }),
+      ],
+      "/api/requests/12/decision": [
+        answer(200, { request: 12, state: "denied" }),
+      ],
     });
     show();
     const invitation = await screen.findByRole("region", {
@@ -245,17 +317,75 @@ describe("ConsoleRequests", () => {
     fireEvent.click(
       within(invitation).getByRole("button", { name: "Approve Request" }),
     );
-    const alert = await within(invitation).findByRole("alert");
-    expect(alert).toHaveTextContent(
-      "The invitation may have been issued, and its code is not shown again.",
+    const code = await screen.findByRole("region", { name: "Invitation Code" });
+    expect(code).toHaveTextContent(
+      "Invitation in cohort: the invitation was issued.",
+    );
+    expect(code).toHaveTextContent(
+      "after signing in with the email address the invitation is bound to.",
+    );
+    const allocation = await screen.findByRole("region", {
+      name: "Allocation in demo",
+    });
+    fireEvent.click(within(allocation).getByRole("button", { name: "Deny" }));
+    await settle();
+    fireEvent.click(
+      within(allocation).getByRole("button", { name: "Deny Request" }),
     );
     expect(
-      within(invitation).queryByRole("button", { name: "Approve Request" }),
-    ).toBeNull();
-    expect(sent(fetchMock, "/api/requests/14/decision")).toHaveLength(1);
-    fireEvent.click(within(invitation).getByRole("button", { name: "Close" }));
+      await screen.findByText("Allocation in demo: The request was denied."),
+    ).toBeVisible();
+    expect(screen.getByText("synthetic-invitation-code")).toBeVisible();
+  });
+
+  it("asks for the list again after a refusal", async () => {
+    const fetchMock = mockFetch({
+      "/api/requests": [answer(200, fixture), answer(200, without(12))],
+      "/api/requests/12/decision": [
+        answer(409, { error: "the request is applied" }),
+      ],
+    });
+    show();
+    const allocation = await screen.findByRole("region", {
+      name: "Allocation in demo",
+    });
+    fireEvent.click(
+      within(allocation).getByRole("button", { name: "Approve" }),
+    );
+    await settle();
+    fireEvent.click(
+      within(allocation).getByRole("button", { name: "Approve Request" }),
+    );
     expect(
-      within(invitation).getByRole("heading", { name: "Invitation in cohort" }),
+      await screen.findByText(
+        /Allocation in demo no longer waits for a decision\. It was decided, withdrawn by its requester or expired\./,
+      ),
+    ).toBeVisible();
+    expect(sent(fetchMock, "/api/requests")).toHaveLength(2);
+  });
+
+  it("says that a person who no longer decides a request may only deny it", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const demoted = {
+      requests: fixture.requests.map((item) =>
+        item.request === 12 ? { ...item, decisions: ["deny" as const] } : item,
+      ),
+    };
+    mockFetch({
+      "/api/requests": [answer(200, fixture), answer(200, demoted)],
+    });
+    show();
+    const allocation = await screen.findByRole("region", {
+      name: "Allocation in demo",
+    });
+    fireEvent.click(
+      within(allocation).getByRole("button", { name: "Approve" }),
+    );
+    await act(() => vi.advanceTimersByTimeAsync(steadyRefreshMilliseconds));
+    expect(
+      await within(allocation).findByText(
+        "You no longer decide this request, so it can only be denied.",
+      ),
     ).toHaveFocus();
   });
 
@@ -327,7 +457,7 @@ describe("ConsoleRequests", () => {
     await act(() => vi.advanceTimersByTimeAsync(steadyRefreshMilliseconds));
     expect(
       await screen.findByText(
-        /Allocation in demo no longer waits for a decision\. It was withdrawn, decided by another person or expired\./,
+        /Allocation in demo no longer waits for a decision\. It was decided, withdrawn by its requester or expired\./,
       ),
     ).toHaveFocus();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));

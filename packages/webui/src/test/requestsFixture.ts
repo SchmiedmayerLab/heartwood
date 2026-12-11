@@ -10,8 +10,8 @@ import type { WaitingRequest } from "../console/requestViews";
 
 /**
  * Waiting requests as the control service lists them to a decider: an agent's allocation
- * request, an invitation request from the console and a role change from the command
- * line that turned stale. Synthetic identifiers only.
+ * request, an invitation request from the console and a member removal from the
+ * command line that turned stale. Synthetic identifiers only.
  */
 export const requestsFixture = (): { requests: WaitingRequest[] } => ({
   requests: [
@@ -79,12 +79,11 @@ export const requestsFixture = (): { requests: WaitingRequest[] } => ({
       project_id: "demo",
       channel: "cli",
       session: null,
-      kind: "role.set",
+      kind: "member.remove",
       change: {
-        kind: "role.set",
+        kind: "member.remove",
         project: "demo",
         researcher: "r3b2c4d6e8f0a1b2c3d4e5f6071829304",
-        role: "owner",
       },
       deciding_role: "owner",
       basis: {
@@ -103,7 +102,7 @@ export const requestsFixture = (): { requests: WaitingRequest[] } => ({
         member_since: 7,
       },
       effects: [
-        "Researcher r3b2c4d6e8f0a1b2c3d4e5f6071829304 becomes an owner of demo.",
+        "Researcher r3b2c4d6e8f0a1b2c3d4e5f6071829304 is removed from demo, and their session in it is revoked.",
       ],
       decisions: ["deny"],
     },

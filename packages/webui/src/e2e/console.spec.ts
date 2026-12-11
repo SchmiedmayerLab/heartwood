@@ -369,7 +369,7 @@ for (const [name, colorScheme, width, height] of [
       allocation.getByText("Agent in session 0000000000000001"),
     ).toBeVisible();
     await expect(
-      request(page, "Role change in demo").getByText(
+      request(page, "Member removal in demo").getByText(
         /so it can only be denied\. Since then the member is now an owner\./,
       ),
     ).toBeVisible();
@@ -422,7 +422,7 @@ test("denies a request from the keyboard after the review settles", async ({
     await route.fulfill({ json: { request: 15, state: "denied" } });
   });
   await openConsole(page, true, emptyProjection, requestsFixture());
-  const role = request(page, "Role change in demo");
+  const role = request(page, "Member removal in demo");
   await role.getByRole("button", { name: "Deny" }).focus();
   await page.keyboard.press("Enter");
   const review = role.getByRole("region", { name: "Deny Request" });
@@ -435,7 +435,7 @@ test("denies a request from the keyboard after the review settles", async ({
   await confirm.focus();
   await page.keyboard.press("Enter");
   await expect(
-    page.getByText("Role change in demo: The request was denied."),
+    page.getByText("Member removal in demo: The request was denied."),
   ).toBeVisible();
   expect(sent).toEqual([{ decision: "deny" }]);
 });
