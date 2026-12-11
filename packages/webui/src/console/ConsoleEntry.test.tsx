@@ -68,6 +68,9 @@ describe("ConsoleEntry", () => {
         "You signed out of the console and of your session gateways.",
       ),
     ).toBeVisible();
+    expect(
+      screen.getByRole("heading", { name: "Not Signed In" }),
+    ).toHaveFocus();
     expect(fetchMock).toHaveBeenLastCalledWith("/api/sign-out", {
       method: "POST",
       credentials: "same-origin",

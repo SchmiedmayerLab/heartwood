@@ -7,7 +7,7 @@
  */
 
 import { Button } from "@schmiedmayerlab/grove-design-system/components/Button";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { HeartwoodMark } from "../components/HeartwoodMark";
 
 export const signInPath = "/oauth/sign-in";
@@ -67,6 +67,15 @@ const readJson = async (
 export const ConsoleEntry = () => {
   const [state, setState] = useState<ConsoleState>({ kind: "loading" });
   const [signingOut, setSigningOut] = useState(false);
+  // After a sign-out, focus moves to the heading of the page's new state.
+  const signedOutHeadingRef = useRef<HTMLHeadingElement>(null);
+  const [signedOutBySignOut, setSignedOutBySignOut] = useState(false);
+
+  useEffect(() => {
+    if (signedOutBySignOut && state.kind === "signed-out") {
+      signedOutHeadingRef.current?.focus();
+    }
+  }, [signedOutBySignOut, state.kind]);
 
   useEffect(() => {
     const notice = takeCallbackNotice();
@@ -117,6 +126,7 @@ export const ConsoleEntry = () => {
       const endSession =
         typeof body.end_session_url === "string" ? body.end_session_url : null;
       if (body.signed_out === true) {
+        setSignedOutBySignOut(true);
         setState({
           kind: "signed-out",
           notice: {
@@ -128,6 +138,7 @@ export const ConsoleEntry = () => {
         // Only the identity provider can end its session now; it asks to confirm.
         window.location.assign(endSession);
       } else if (response.status === 503 && body.signed_out === false) {
+        setSignedOutBySignOut(true);
         setState({
           kind: "signed-out",
           notice: {
@@ -179,7 +190,9 @@ export const ConsoleEntry = () => {
       )}
       {state.kind === "signed-out" && (
         <section className="console-entry-section" aria-labelledby="signed-out">
-          <h2 id="signed-out">Not Signed In</h2>
+          <h2 id="signed-out" ref={signedOutHeadingRef} tabIndex={-1}>
+            Not Signed In
+          </h2>
           {state.notice !== null && (
             <p
               className={`console-entry-notice console-entry-notice-${state.notice.tone}`}
@@ -197,8 +210,7 @@ export const ConsoleEntry = () => {
             </p>
           )}
           <p className="console-entry-text">
-            Sign in with your platform account to manage your projects and
-            sessions.
+            Sign in with your platform account.
           </p>
           <div className="console-entry-actions">
             <Button asChild>
