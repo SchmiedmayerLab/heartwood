@@ -696,7 +696,7 @@ class Requests:
             request = self._by_sequence(state, sequence)
             if body.decision == "deny":
                 self._check_decider(request, caller.subject, state, deny=True)
-                decider = _Caller(caller.subject, "console", None)
+                decider = _Caller(caller.subject, caller.interface, None)
                 try:
                     self._operations.require_recent_sign_in(caller)
                 except OperationRefusedError as refused:
@@ -865,7 +865,7 @@ class Requests:
 
     def _caller(self, caller: Researcher | ConsoleUser, project_id: str | None) -> _Caller:
         if isinstance(caller, ConsoleUser):
-            return _Caller(caller.subject, "console", None)
+            return _Caller(caller.subject, caller.interface, None)
         # A project token names the project of its client; a request from it must name
         # the same project, as a Heartwood gateway's operation binding does.
         return _Caller(caller.subject, "agent", caller.project, named_project=project_id)
@@ -1173,7 +1173,7 @@ def _request(row: tuple[object, ...]) -> PlatformRequest:
         requester=str(requester),
         operation_id=str(operation_id),
         project_id=str(project_id),
-        channel="agent" if channel == "agent" else "console",
+        channel=_CHANNELS.get(str(channel), "console"),
         session=None if session is None else str(session),
         change=json.loads(change),
         deciding_role="owner" if deciding_role == "owner" else "administrator",
@@ -1188,6 +1188,7 @@ def _request(row: tuple[object, ...]) -> PlatformRequest:
 
 
 _STATES: dict[str, State] = {state: state for state in STATUSES}
+_CHANNELS: dict[str, Channel] = {"agent": "agent", "cli": "cli"}
 
 
 def _redacted(change: dict[str, JsonValue]) -> dict[str, JsonValue]:

@@ -286,6 +286,8 @@ def test_plain_workflow_setup_and_keyboard_stage_controls(tmp_path: Path) -> Non
                 description="workflow cancellation to persist",
             )
             assert not session.replay().conversation
+            # The test does not leave while the workflow command still runs.
+            await _wait_for_tui(pilot, lambda: not app._busy, description="the workflow command")
 
     try:
         asyncio.run(exercise())

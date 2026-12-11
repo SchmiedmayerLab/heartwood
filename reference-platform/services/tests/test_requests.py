@@ -215,6 +215,31 @@ def test_every_decision_needs_a_recent_sign_in_of_the_decider(
     assert _decide(platform, decider, request["request"], decision).status_code == 200
 
 
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+def test_a_decision_from_the_command_line_is_journaled_with_its_interface(
+    platform: Platform, decision: str
+) -> None:
+    request = _request(platform, platform.console(_OWNER), _ALLOCATION)
+    command_line = {"x-heartwood-interface": "cli"}
+    stale = int(_NOW.timestamp()) - 901
+    path = f"/v1/requests/{request['request']}/decision"
+    refused = platform.client.post(
+        path,
+        json={"decision": decision},
+        headers={**platform.console(_ADMIN, auth_time=stale), **command_line},
+    )
+    assert refused.status_code == 403
+    decided = platform.client.post(
+        path, json={"decision": decision}, headers={**platform.console(_ADMIN), **command_line}
+    )
+    assert decided.status_code == 200, decided.text
+    entries = [entry for entry in platform.journal.entries() if entry["request"] is not None]
+    assert entries
+    assert all(entry["channel"] == "cli" for entry in entries)
+    # The request keeps the channel of its own submission.
+    assert decided.json()["channel"] == "console"
+
+
 def test_a_kind_without_another_decider_is_not_offered_and_is_refused_at_proposal(
     platform: Platform,
 ) -> None:

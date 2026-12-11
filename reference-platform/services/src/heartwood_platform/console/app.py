@@ -11,7 +11,8 @@ asks ``GET /api/session`` for the sign-in. The session cookie is ``SameSite=Stri
 every state-changing request with it also needs the console's ``Origin``, a JSON body and
 the session's CSRF token, because pages of sibling hosts on the same site still send
 such a cookie. The command line client sends a bearer token whose audience is only the
-console, which the console exchanges like a session's token. The console API forwards
+console, which the console exchanges like a session's token and forwards with the
+interface ``cli`` for the control service's journal. The console API forwards
 the person's projects and sessions, decisions, platform operations and the list of waiting
 requests to the control service, which authorizes every call; the console adds no rule of
 its own.
@@ -37,6 +38,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from heartwood_platform.common.tokens import (
+    INTERFACE_HEADER,
     SIGN_IN_NOT_RECENT,
     AuthenticationError,
     ConsoleUser,
@@ -273,6 +275,10 @@ def create_app(
             headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
             if body:
                 headers["Content-Type"] = "application/json"
+            if person.session is None:
+                # The exchanged token of a command line client equals a page's, so the
+                # console names the interface for the journal.
+                headers[INTERFACE_HEADER] = "cli"
             return control.request(method, path, content=body or None, headers=headers)
 
         token = control_token(person)

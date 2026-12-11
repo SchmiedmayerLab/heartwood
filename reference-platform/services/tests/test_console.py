@@ -158,6 +158,8 @@ class FakeControl:
     """Answers each forwarded call, refusing an old sign-in as the control service does."""
 
     calls: list[tuple[str, str, dict[str, Any], bytes]] = field(default_factory=list)
+    # The interface that each call names.
+    interfaces: list[list[str]] = field(default_factory=list)
     unreachable: bool = False
     # Answers to send instead, first.
     answers: list[httpx.Response] = field(default_factory=list)
@@ -173,6 +175,7 @@ class FakeControl:
         token = request.headers["authorization"].removeprefix("Bearer ")
         claims = jwt.decode(token, options={"verify_signature": False})
         self.calls.append((request.method, request.url.path, claims, request.content))
+        self.interfaces.append(request.headers.get_list("x-heartwood-interface"))
         assert claims["aud"] == "heartwood-control"
         if self.answers:
             return self.answers.pop(0)
@@ -592,11 +595,17 @@ def test_a_session_ends_with_its_refresh_token_and_with_the_provider_session(
 def test_a_change_with_the_session_is_exchanged_and_forwarded(console: Console) -> None:
     console.sign_in()
     body = {"kind": "session.launch", "project": "demo"}
-    answer = console.change("/api/operations", body, **{"x-heartwood-csrf": console.csrf()})
+    # The page names no interface; one that a browser sends is not forwarded.
+    answer = console.change(
+        "/api/operations",
+        body,
+        **{"x-heartwood-csrf": console.csrf(), "x-heartwood-interface": "cli"},
+    )
     assert answer.status_code == 200, answer.text
     method, path, claims, sent = console.control.calls[-1]
     assert (method, path, json.loads(sent)) == ("POST", "/v1/operations", body)
     assert (claims["azp"], claims["sub"]) == (_CLIENT, _ALICE)
+    assert console.control.interfaces[-1] == []
     # The exchanged token is reused while it is valid.
     console.change("/api/operations", body, **{"x-heartwood-csrf": console.csrf()})
     assert console.keycloak.grants.count("urn:ietf:params:oauth:grant-type:token-exchange") == 1
@@ -615,6 +624,27 @@ def test_decisions_and_the_waiting_requests_reach_their_control_routes(console: 
         ("POST", "/v1/requests/7/decision"),
     ]
     assert console.client.get("/api/requests/x/decision").status_code == 404
+
+
+def test_a_decisions_reported_invitation_reaches_the_command_line_unchanged(
+    console: Console,
+) -> None:
+    invitation = {
+        "id": "inv-1",
+        "code": "synthetic-code",
+        "expires_at": "2026-12-14T10:00:00+00:00",
+    }
+    console.control.answers.append(
+        httpx.Response(200, json={"request": 7, "state": "applied", "invitation": invitation})
+    )
+    token = _command_line_token(console)
+    answer = console.client.post(
+        "/api/requests/7/decision",
+        json={"decision": "approve"},
+        headers={"authorization": f"Bearer {token}"},
+    )
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["invitation"] == invitation
 
 
 def test_the_projects_reach_their_control_route_without_the_csrf_token(console: Console) -> None:
@@ -677,6 +707,8 @@ def test_a_command_line_token_for_the_console_alone_is_exchanged(
     )
     assert answer.status_code == 200, answer.text
     assert console.control.calls[-1][2]["azp"] == _CLIENT
+    # The control service journals the command line client's call with its interface.
+    assert console.control.interfaces[-1] == ["cli"]
 
 
 @pytest.mark.parametrize(

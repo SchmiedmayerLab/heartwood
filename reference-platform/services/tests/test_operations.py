@@ -748,3 +748,48 @@ def test_a_console_token_without_a_sign_in_time_makes_no_administrator_change(
     )
     assert response.status_code == 403
     assert response.json()["code"] == "sign-in-not-recent"
+
+
+def test_the_console_names_the_command_line_interface_for_the_journal(
+    platform_demo: Platform,
+) -> None:
+    platform = platform_demo
+    headers = {**platform.console(_ALICE), "x-heartwood-interface": "cli"}
+    launch = {"kind": "session.launch", "project": "demo"}
+    assert platform.client.post("/v1/operations", json=launch, headers=headers).status_code == 200
+    stale = {**platform.console(_ADMIN, auth_time=_STALE), "x-heartwood-interface": "cli"}
+    allocation = {
+        "kind": "allocation.set",
+        "project": "demo",
+        "category": "inference",
+        "amount": "7",
+    }
+    assert platform.client.post("/v1/operations", json=allocation, headers=stale).status_code == 403
+    entries = platform.journal.entries()
+    assert [(entry["outcome"], entry["channel"]) for entry in entries] == [
+        ("accepted", "cli"),
+        ("applied", "cli"),
+        ("refused", "cli"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("token", "interfaces"),
+    [
+        ("console", ["console"]),
+        ("console", ["agent"]),
+        ("console", ["cli", "cli"]),
+        ("project token of demo", ["cli"]),
+    ],
+)
+def test_only_a_console_token_names_the_command_line_interface(
+    platform_demo: Platform, token: str, interfaces: list[str]
+) -> None:
+    platform = platform_demo
+    headers = list(_headers(platform, _ALICE, token).items())
+    headers += [("x-heartwood-interface", interface) for interface in interfaces]
+    response = platform.client.post(
+        "/v1/operations", json={"kind": "session.launch", "project": "demo"}, headers=headers
+    )
+    assert response.status_code == 400
+    assert platform.journal.entries() == []
