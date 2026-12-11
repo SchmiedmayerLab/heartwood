@@ -48,7 +48,7 @@ def test_project_client_is_confidential_with_token_exchange_and_service_scopes(
 def test_existing_project_client_is_left_unchanged(server: FakeKeycloak) -> None:
     keycloak = _keycloak(server)
     keycloak.ensure_project_client("demo")
-    keycloak.add_redirect_uri("demo", "https://hub.example.test/a")
+    keycloak.add_redirect_uri("demo", "https://a.sessions.example.test/oauth_callback")
     before = dict(server.by_client_id("hw-proj-demo"))
     server.requests.clear()
 
@@ -76,20 +76,22 @@ def test_redirect_uris_are_added_and_removed(server: FakeKeycloak) -> None:
     keycloak = _keycloak(server)
     keycloak.ensure_project_client("demo")
 
-    keycloak.add_redirect_uri("demo", "https://hub.example.test/b")
-    keycloak.add_redirect_uri("demo", "https://hub.example.test/a")
-    keycloak.add_redirect_uri("demo", "https://hub.example.test/a")
+    keycloak.add_redirect_uri("demo", "https://b.sessions.example.test/oauth_callback")
+    keycloak.add_redirect_uri("demo", "https://a.sessions.example.test/oauth_callback")
+    keycloak.add_redirect_uri("demo", "https://a.sessions.example.test/oauth_callback")
     assert server.by_client_id("hw-proj-demo")["redirectUris"] == [
-        "https://hub.example.test/a",
-        "https://hub.example.test/b",
+        "https://a.sessions.example.test/oauth_callback",
+        "https://b.sessions.example.test/oauth_callback",
     ]
 
-    keycloak.remove_redirect_uri("demo", "https://hub.example.test/a")
-    keycloak.remove_redirect_uri("demo", "https://hub.example.test/missing")
-    keycloak.remove_redirect_uri("absent", "https://hub.example.test/a")
-    assert server.by_client_id("hw-proj-demo")["redirectUris"] == ["https://hub.example.test/b"]
+    keycloak.remove_redirect_uri("demo", "https://a.sessions.example.test/oauth_callback")
+    keycloak.remove_redirect_uri("demo", "https://missing.sessions.example.test/oauth_callback")
+    keycloak.remove_redirect_uri("absent", "https://a.sessions.example.test/oauth_callback")
+    assert server.by_client_id("hw-proj-demo")["redirectUris"] == [
+        "https://b.sessions.example.test/oauth_callback"
+    ]
     with pytest.raises(LookupError):
-        keycloak.add_redirect_uri("absent", "https://hub.example.test/a")
+        keycloak.add_redirect_uri("absent", "https://a.sessions.example.test/oauth_callback")
 
 
 def test_concurrent_redirect_uri_updates_of_one_client_lose_nothing(server: FakeKeycloak) -> None:
@@ -98,7 +100,7 @@ def test_concurrent_redirect_uri_updates_of_one_client_lose_nothing(server: Fake
     keycloak.ensure_project_client("other")
     # A slow update widens the window in which an unserialized writer would overwrite.
     server.update_delay = 0.01
-    uris = [f"https://hub.example.test/user/{index}/demo/oauth_callback" for index in range(12)]
+    uris = [f"https://s{index}.sessions.example.test/oauth_callback" for index in range(12)]
 
     with ThreadPoolExecutor(max_workers=12) as pool:
         list(pool.map(lambda uri: keycloak.add_redirect_uri("demo", uri), uris))
@@ -113,7 +115,7 @@ def test_administration_token_requests_the_admin_scope_and_is_reused(server: Fak
     keycloak = _keycloak(server, now)
 
     keycloak.ensure_project_client("demo")
-    keycloak.add_redirect_uri("demo", "https://hub.example.test/a")
+    keycloak.add_redirect_uri("demo", "https://a.sessions.example.test/oauth_callback")
     assert server.token_requests == [
         {
             "grant_type": "client_credentials",

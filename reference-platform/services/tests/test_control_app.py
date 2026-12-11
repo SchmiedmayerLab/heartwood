@@ -9,8 +9,6 @@ from __future__ import annotations
 import base64
 import json
 import secrets
-import subprocess
-import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -24,7 +22,6 @@ import pytest
 import yaml
 from fakes import (
     AUDIENCE,
-    HUB,
     ISSUER,
     JOBS,
     OPERATOR,
@@ -40,7 +37,7 @@ from heartwood_platform.control.__main__ import SessionLimitSettings, Settings
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
-from heartwood_platform.control.gateways import GatewayPods, GatewayPodSettings
+from heartwood_platform.control.gateways import GatewayPods, GatewayPodSettings, ParentGateway
 from heartwood_platform.control.hosted import HostedGateway
 from heartwood_platform.control.idle import SessionLimits
 from heartwood_platform.control.inference import ManagedInference, RouteModel, SessionRoute
@@ -65,7 +62,8 @@ from test_hosted import HOSTED
 
 from heartwood.schemas import PlatformLaunchContext
 
-_HUB = {"Authorization": "Bearer hub-token"}
+# An authenticated service account that the control service accepts for no call.
+UNLISTED = {"Authorization": "Bearer unlisted-token"}
 _DATA = "system:serviceaccount:heartwood-platform:heartwood-data"
 _ALICE = "0b9f5d1e-7c64-4f0e-9d53-6f6f3f0f1a01"
 _BOB = "0b9f5d1e-7c64-4f0e-9d53-6f6f3f0f1a02"
@@ -78,7 +76,32 @@ _OBJECTS = (
     / "files"
     / "openshell-session.json"
 )
-_TEMPLATE = "https://hub.example.test/user/{researcher}/{project}/oauth_callback"
+SETTINGS = GatewayPodSettings(
+    namespace="heartwood-sessions",
+    service="hw-gateways",
+    image="registry.example.test/hosted@sha256:" + "2" * 64,
+    origin_template="https://{session}.sessions.example.test",
+    parent=ParentGateway("heartwood", "heartwood-platform", "https"),
+    trusted_proxy_sources=("10.244.0.0/16",),
+    resources={"limits": {"cpu": "2", "memory": "4Gi"}, "requests": {"cpu": "250m"}},
+    init_resources={"limits": {"cpu": "500m", "memory": "256Mi"}},
+    storage_capacity="10Gi",
+)
+# The gateways setting of the control service configuration that SETTINGS describes.
+GATEWAY_VALUES: dict[str, Any] = {
+    "image": SETTINGS.image,
+    "origin_template": SETTINGS.origin_template,
+    "parent": {"name": "heartwood", "namespace": "heartwood-platform"},
+    "trusted_proxy_sources": ["10.244.0.0/16"],
+    "resources": {},
+    "init_resources": {},
+    "storage_capacity": "10Gi",
+    "activity": {
+        "certificate_file": "/run/activity/tls.crt",
+        "key_file": "/run/activity/tls.key",
+        "ca_file": "/run/activity/ca.crt",
+    },
+}
 _RESEARCHER_KEY = b"synthetic-researcher-id-key-0123456789"
 _ACTOR_KEY = secrets.token_urlsafe(32)
 
@@ -130,7 +153,7 @@ class Platform:
         prices: PriceSheet | None = None,
         *,
         grants: dict[str, MountedDataset] | None = None,
-        gateways: GatewayPodSettings | None = None,
+        gateways: GatewayPodSettings = SETTINGS,
         hosted: HostedGateway | None = None,
         limits: Callable[[str], SessionLimits] | None = None,
     ) -> None:
@@ -205,12 +228,8 @@ class Platform:
                 ),
             )
         # A launch that waits for a stopping pod does not sleep in tests.
-        pods = (
-            None
-            if gateways is None
-            else GatewayPods(
-                Kubernetes(self.kubernetes.client()), gateways, sleep=lambda _seconds: None
-            )
+        pods = GatewayPods(
+            Kubernetes(self.kubernetes.client()), gateways, sleep=lambda _seconds: None
         )
         project_limits = limits or (lambda _project: SessionLimitSettings().limits())
         self.launches = launches = LaunchService(
@@ -218,7 +237,6 @@ class Platform:
             keycloak,
             sessions,
             "reference-platform",
-            _TEMPLATE,
             _id,
             clock=lambda: _NOW,
             hosted=hosted,
@@ -270,29 +288,29 @@ class Platform:
                 ResearcherTokens(
                     ISSUER, AUDIENCE, self.key.key_set, console_client="heartwood-console"
                 ),
-                ServiceTokens(self.reviews.review, AUDIENCE, frozenset({HUB})),
                 prices,
                 self.ledger,
+                Projections(self.registry, pods, project_limits, _id, clock=lambda: _NOW),
                 clock=lambda: _NOW,
                 operators=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({OPERATOR})),
                 contexts=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({_DATA, JOBS})),
                 jobs=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({JOBS})),
                 operations=self.operations,
                 requests=self.requests,
-                projections=None
-                if pods is None
-                else Projections(self.registry, pods, project_limits, _id, clock=lambda: _NOW),
             )
         )
 
     def launch(self, subject: str, project: str) -> dict[str, Any]:
-        response = self.client.put(
-            f"/v1/researchers/{_id(subject)}/projects/{project}/launch", headers=_HUB
+        """Launch a member's session and return the launch that its gateway Secret holds."""
+        return self.launches.launch(subject, project).model_dump(mode="json")
+
+    def operate(self, subject: str, kind: str, project: str, **fields: object) -> Response:
+        """Send a platform operation with a console token of a person."""
+        return self.client.post(
+            "/v1/operations",
+            json={"kind": kind, "project": project, **fields},
+            headers=self.console(subject),
         )
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert isinstance(body, dict)
-        return body
 
     def researcher(self, subject: str, project: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.key.token(sub=subject, azp=f'hw-proj-{project}')}"}
@@ -317,41 +335,29 @@ def test_health_needs_no_token(platform: Platform) -> None:
     assert platform.client.get("/healthz").json() == {"status": "ok"}
 
 
-def test_spawner_lists_the_projects_of_a_researcher(platform: Platform) -> None:
-    def projects(subject: str) -> object:
-        return platform.client.get(f"/v1/researchers/{_id(subject)}/projects", headers=_HUB).json()
-
-    assert projects(_ALICE) == {"projects": ["demo", "other"]}
-    assert projects(_BOB) == {"projects": ["demo"]}
-    assert projects("unknown") == {"projects": []}
-
-
 def test_hosted_nonmember_own_launch_is_refused_before_provisioning(platform: Platform) -> None:
-    values_path = _OBJECTS.parents[1] / "values-kind.yaml"
-    root = Path(__file__).resolve().parents[3]
-    fixture = root / "packages/webui/tests/hosted-memberships.py"
-    override = json.loads(subprocess.check_output([sys.executable, fixture, values_path]))
-    subjects = {
-        r["username"]: r["subject"] for r in yaml.safe_load(values_path.read_text())["researchers"]
-    }
+    values = yaml.safe_load((_OBJECTS.parents[1] / "values-kind.yaml").read_text())
+    subjects = {r["username"]: r["subject"] for r in values["researchers"]}
     first, second = subjects["researcher-one"], subjects["researcher-two"]
-    platform.registry.synchronize(
-        [
-            Project(p["id"], p["billingAttributionRef"], p["policyRef"], frozenset(p["members"]))
-            for p in override["projects"]
-        ]
-    )
-    for subject, expected in ((first, ["demo", "other", "small"]), (second, ["demo", "other"])):
-        response = platform.client.get(f"/v1/researchers/{_id(subject)}/projects", headers=_HUB)
+    projects = [
+        Project(p["id"], p["billingAttributionRef"], p["policyRef"], frozenset(p["members"]))
+        for p in values["projects"]
+    ]
+    platform.registry.synchronize(projects)
+    small = next(project for project in projects if project.id == "small")
+    assert first in small.members
+    assert second not in small.members
+    for subject in (first, second):
+        response = platform.client.get("/v1/projects", headers=platform.console(subject))
         assert response.status_code == 200
-        assert response.json()["projects"] == expected
-    platform.launch(second, "other")
+        assert [item["project_id"] for item in response.json()["projects"]] == sorted(
+            project.id for project in projects if subject in project.members
+        )
+    platform.launch(second, "demo")
     sessions = platform.registry.session_ids()
     kube_calls = len(platform.kubernetes.calls)
     client_calls = len(platform.keycloak.requests)
-    response = platform.client.put(
-        f"/v1/researchers/{_id(second)}/projects/small/launch", headers=_HUB
-    )
+    response = platform.operate(second, "session.launch", "small")
     assert response.status_code == 403
     assert response.json() == {"error": "not a member of the project"}
     assert platform.registry.session(second, "small") is None
@@ -365,7 +371,7 @@ def test_launch_returns_the_registry_binding_and_prepares_the_project_client(
 ) -> None:
     launch = platform.launch(_BOB, "demo")
 
-    redirect_uri = f"https://hub.example.test/user/{_id(_BOB)}/demo/oauth_callback"
+    redirect_uri = f"https://{launch['session']}.sessions.example.test/oauth_callback"
     context = PlatformLaunchContext.model_validate_json(
         platform.client.get("/v1/launch-context", headers=platform.researcher(_BOB, "demo")).content
     )
@@ -438,27 +444,18 @@ def test_relaunch_reuses_the_session_and_researchers_share_the_project_client(
 
 
 @pytest.mark.parametrize(
-    ("researcher", "project", "status"),
+    ("subject", "project", "status"),
     [
-        (_id(_BOB), "other", 403),
-        (_id(_BOB), "missing", 403),
-        (_id("unknown"), "demo", 403),
-        # An identifier under another key names nobody.
-        (researcher_id(ISSUER, _BOB, b"another-synthetic-key-0123456789ab"), "demo", 403),
-        (_id(_BOB), "Demo", 422),
-        # Paths name researchers by identifier, never by subject.
-        (_BOB, "demo", 422),
-        ("bob@example.test", "demo", 422),
-        (_id(_BOB).upper(), "demo", 422),
-        (_id(_BOB)[:-1], "demo", 422),
+        (_BOB, "other", 403),
+        (_BOB, "missing", 403),
+        ("unknown", "demo", 403),
+        (_BOB, "Demo", 422),
     ],
 )
 def test_launch_outside_the_registry_is_refused_and_changes_nothing(
-    platform: Platform, researcher: str, project: str, status: int
+    platform: Platform, subject: str, project: str, status: int
 ) -> None:
-    response = platform.client.put(
-        f"/v1/researchers/{researcher}/projects/{project}/launch", headers=_HUB
-    )
+    response = platform.operate(subject, "session.launch", project)
 
     assert response.status_code == status
     assert platform.keycloak.clients == {}
@@ -471,36 +468,20 @@ def test_launch_outside_the_registry_is_refused_and_changes_nothing(
     [
         {},
         {"Authorization": "Bearer other-token"},
-        {"Authorization": "Basic hub-token"},
+        {"Authorization": "Basic unlisted-token"},
         {"Authorization": "Bearer"},
+        UNLISTED,
     ],
 )
-def test_service_calls_need_an_accepted_service_account_token(
-    platform: Platform, headers: dict[str, str]
-) -> None:
-    launch = f"/v1/researchers/{_id(_BOB)}/projects/demo/launch"
+def test_calls_need_an_accepted_token(platform: Platform, headers: dict[str, str]) -> None:
+    operation = {"kind": "session.launch", "project": "demo"}
 
     assert (
-        platform.client.get(f"/v1/researchers/{_id(_BOB)}/projects", headers=headers).status_code
-        == 401
+        platform.client.post("/v1/operations", json=operation, headers=headers).status_code == 401
     )
-    assert platform.client.put(launch, headers=headers).status_code == 401
-    assert platform.client.delete(launch, headers=headers).status_code == 401
+    assert platform.client.get("/v1/projects", headers=headers).status_code == 401
     assert platform.client.get("/v1/launch-context", headers=headers).status_code == 401
     assert platform.keycloak.clients == {}
-
-
-def test_researcher_token_does_not_open_the_service_interface(platform: Platform) -> None:
-    platform.launch(_BOB, "demo")
-    headers = platform.researcher(_BOB, "demo")
-
-    launch = f"/v1/researchers/{_id(_ALICE)}/projects/demo/launch"
-    assert platform.client.put(launch, headers=headers).status_code == 401
-    assert (
-        platform.client.get(f"/v1/researchers/{_id(_BOB)}/projects", headers=headers).status_code
-        == 401
-    )
-    assert platform.client.get("/v1/launch-context", headers=_HUB).status_code == 401
 
 
 def test_launch_context_follows_the_token_and_the_registry(platform: Platform) -> None:
@@ -527,10 +508,9 @@ def test_launch_context_follows_the_token_and_the_registry(platform: Platform) -
 def test_deletion_removes_the_session_and_its_redirect_uri(platform: Platform) -> None:
     first = platform.launch(_BOB, "demo")
     kept = platform.launch(_ALICE, "demo")
-    launch = f"/v1/researchers/{_id(_BOB)}/projects/demo/launch"
 
-    assert platform.client.delete(launch, headers=_HUB).status_code == 204
-    assert platform.client.delete(launch, headers=_HUB).status_code == 204
+    assert platform.operate(_BOB, "session.delete", "demo").status_code == 200
+    assert platform.operate(_BOB, "session.delete", "demo").status_code == 200
 
     assert platform.keycloak.by_client_id("hw-proj-demo")["redirectUris"] == [kept["redirect_uri"]]
     headers = platform.researcher(_BOB, "demo")
@@ -574,9 +554,7 @@ def test_deletion_before_key_creation_blocks_reservation_and_provisioning_on_rel
     platform.launches._inference = inference
     kubernetes_calls = list(platform.kubernetes.calls)
 
-    response = platform.client.put(
-        f"/v1/researchers/{_id(_BOB)}/projects/demo/launch", headers=_HUB
-    )
+    response = platform.operate(_BOB, "session.launch", "demo")
     assert response.status_code == 503
     assert "the session is being deleted" in response.text
     assert platform.ledger.held(holder) is None
@@ -588,9 +566,7 @@ def test_keycloak_failure_is_reported_as_an_unavailable_component(
 ) -> None:
     platform.keycloak.secret = "rotated"
 
-    response = platform.client.put(
-        f"/v1/researchers/{_id(_BOB)}/projects/demo/launch", headers=_HUB
-    )
+    response = platform.operate(_BOB, "session.launch", "demo")
 
     assert response.status_code == 502
     assert response.json() == {"error": "a platform component is unavailable"}
@@ -601,7 +577,7 @@ def test_keycloak_failure_is_reported_as_an_unavailable_component(
     assert "answered 401" in logged
 
 
-def test_settings_refuse_duplicate_projects_and_other_template_fields(tmp_path: Path) -> None:
+def test_settings_refuse_duplicate_projects_and_invalid_values(tmp_path: Path) -> None:
     project = {"id": "demo", "billing_attribution_ref": "grant", "policy_ref": "policy"}
     keycloak = {
         "url": "https://keycloak:8443",
@@ -624,8 +600,6 @@ def test_settings_refuse_duplicate_projects_and_other_template_fields(tmp_path: 
         "platform_id": "reference-platform",
         "database": str(tmp_path / "control.sqlite3"),
         "audience": AUDIENCE,
-        "service_callers": [HUB],
-        "redirect_uri_template": _TEMPLATE,
         "researcher_id_key_file": "/etc/heartwood-control/researcher-ids/key",
         "keycloak": keycloak,
         "tls": {
@@ -651,8 +625,10 @@ def test_settings_refuse_duplicate_projects_and_other_template_fields(tmp_path: 
             "service": "hw-gateways",
         },
         "projects": [project],
+        "console_client": "heartwood-console",
         "synthetic_prices": SYNTHETIC_PRICES,
         "inference": inference,
+        "gateways": GATEWAY_VALUES,
     }
     assert Settings.model_validate_json(json.dumps(settings)).projects[0].id == "demo"
     members = {**project, "members": ["auth0|64ab", "synthetic@example.test", _BOB]}
@@ -664,8 +640,6 @@ def test_settings_refuse_duplicate_projects_and_other_template_fields(tmp_path: 
         {"projects": [{**project, "members": [" padded"]}]},
         {"projects": [{**project, "members": ["zero\u200bwidth"]}]},
         {"projects": [{**project, "members": [""]}]},
-        {"redirect_uri_template": "https://hub.example.test/user/{subject}/{project}"},
-        {"redirect_uri_template": "https://hub.example.test/{0}/{researcher}/{project}"},
         {"platform_id": "two words"},
         # Keycloak is reached only over HTTPS.
         {"keycloak": {**keycloak, "url": "http://keycloak:8080"}},
@@ -686,6 +660,9 @@ def test_settings_refuse_duplicate_projects_and_other_template_fields(tmp_path: 
         {"hosted": {**HOSTED, "model_route": {**HOSTED["model_route"], "model": "other"}}},
         {"projects": [{**project, "budgets": {"inference": "-1"}}]},
         {"projects": [{**project, "budgets": {"storage": "1"}}]},
+        # The console and the gateways are always configured.
+        {"console_client": None},
+        {"gateways": None},
     ):
         with pytest.raises(ValueError, match="validation error"):
             Settings.model_validate_json(json.dumps({**settings, **change}))
@@ -737,13 +714,16 @@ def test_deletion_during_a_launch_waits_and_then_removes_everything(tmp_path: Pa
         clients,
         sessions,
         "reference-platform",
-        _TEMPLATE,
         _id,
         ledger=ledger,
         session_reservation=Decimal(1),
+        gateways=GatewayPods(
+            Kubernetes(FakeKubernetes().client()), SETTINGS, sleep=lambda _seconds: None
+        ),
+        limits=lambda _project: SessionLimitSettings().limits(),
     )
 
-    launches.prepare(_BOB, "demo")
+    launches.launch(_BOB, "demo")
     sessions.deletion.join()
 
     assert events == ["provisioned", "secret written", "removed"]
@@ -779,7 +759,7 @@ def test_an_operator_rotates_a_project_client_secret_into_every_gateway_secret(
 
 
 def test_only_operators_rotate_and_only_existing_projects(platform: Platform) -> None:
-    for headers in ({}, _HUB, {"Authorization": "Bearer unknown"}):
+    for headers in ({}, UNLISTED, {"Authorization": "Bearer unknown"}):
         response = platform.client.post("/v1/projects/demo/client-secret", headers=headers)
         assert response.status_code == 401
     response = platform.client.post("/v1/projects/missing/client-secret", headers=_OPERATOR)
@@ -820,7 +800,7 @@ def test_a_session_deleted_during_a_rotation_is_not_created_again(platform: Plat
 
     def deleted_after_listing(project: str) -> list[Session]:
         listed = original(project)
-        platform.client.delete(f"/v1/researchers/{_id(_ALICE)}/projects/demo/launch", headers=_HUB)
+        platform.launches.delete(_ALICE, "demo")
         return listed
 
     platform.registry.sessions_of = deleted_after_listing  # type: ignore[method-assign]
@@ -877,45 +857,46 @@ def test_any_subject_launches_by_its_identifier_and_no_url_names_it(
         [Project("demo", "grant-demo", "policy-1", frozenset({_ALICE, _BOB, subject}))]
     )
 
-    projects = platform.client.get(f"/v1/researchers/{_id(subject)}/projects", headers=_HUB)
-    launch = platform.launch(subject, "demo")
+    launched = platform.operate(subject, "session.launch", "demo")
+    assert launched.status_code == 200, launched.text
+    secret = platform.kubernetes.kind("Secret", "heartwood-sessions")[
+        f"hw-gw-{launched.json()['session']}"
+    ]
+    launch = json.loads(base64.b64decode(secret["data"]["launch.json"]))
 
-    assert projects.json() == {"projects": ["demo"]}
     assert launch["researcher"] == _id(subject)
-    assert (
-        launch["redirect_uri"]
-        == f"https://hub.example.test/user/{_id(subject)}/demo/oauth_callback"
-    )
+    assert launch["redirect_uri"] == f"{launched.json()['origin']}/oauth_callback"
+    assert subject not in launched.text
     assert platform.keycloak.by_client_id("hw-proj-demo")["redirectUris"] == [
         launch["redirect_uri"]
     ]
     assert subject not in json.dumps(launch)
-    secret = platform.kubernetes.kind("Secret", "heartwood-sessions")[f"hw-gw-{launch['session']}"]
-    assert subject not in base64.b64decode(secret["data"]["launch.json"]).decode()
+    (entry,) = (e for e in platform.journal.entries() if e["outcome"] == "applied")
+    assert subject not in json.dumps(entry)
 
 
-def test_a_removed_member_removes_its_session_by_its_identifier(platform: Platform) -> None:
+def test_a_removed_members_session_is_deleted_by_its_identifier(platform: Platform) -> None:
     launch = platform.launch(_BOB, "demo")
     platform.registry.synchronize([Project("demo", "grant-demo", "policy-1", frozenset({_ALICE}))])
+    platform.registry.set_administrators([_ALICE])
 
     assert platform.registry.subjects() == sorted({_ALICE, _BOB})
-    response = platform.client.delete(
-        f"/v1/researchers/{_id(_BOB)}/projects/demo/launch", headers=_HUB
-    )
+    response = platform.operate(_ALICE, "session.delete", "demo", researcher=_id(_BOB))
 
-    assert response.status_code == 204
+    assert response.status_code == 200, response.text
     assert launch["session"] not in platform.registry.session_ids()
     assert platform.registry.subjects() == [_ALICE]
 
 
-def test_removing_the_launch_of_an_identifier_that_names_nobody_succeeds(
+def test_deleting_the_session_of_an_identifier_that_names_nobody_changes_nothing(
     platform: Platform,
 ) -> None:
-    response = platform.client.delete(
-        f"/v1/researchers/{_id('unknown')}/projects/demo/launch", headers=_HUB
-    )
+    platform.registry.set_administrators([_ALICE])
 
-    assert response.status_code == 204
+    response = platform.operate(_ALICE, "session.delete", "demo", researcher=_id("unknown"))
+
+    assert response.status_code == 404
+    assert response.json() == {"error": "no such researcher"}
     assert platform.kubernetes.calls == []
     assert platform.keycloak.clients == {}
 
@@ -931,13 +912,14 @@ def test_an_identifier_that_two_subjects_share_names_neither(tmp_path: Path) -> 
         clients,
         cast(Any, None),
         "reference-platform",
-        _TEMPLATE,
         lambda _: shared,
         ledger=Ledger(
             tmp_path / "control.sqlite3",
             PriceSheet.model_validate_json(json.dumps(SYNTHETIC_PRICES)).denomination,
         ),
         session_reservation=Decimal(1),
+        gateways=cast(Any, None),
+        limits=cast(Any, None),
     )
 
     with pytest.raises(NotAMemberError):
@@ -962,9 +944,9 @@ def test_the_data_and_job_services_read_the_launch_context_of_a_members_session(
         assert found.json() == {"project_context_id": launch["session"]}
         assert read(_ALICE, "demo", service).status_code == 404
         assert read(_BOB, "other", service).status_code == 403
-    # The spawner, operators and researchers do not read launch contexts this way.
+    # Other service accounts, operators and researchers do not read launch contexts this way.
     for headers in (
-        _HUB,
+        UNLISTED,
         {"Authorization": "Bearer operator-token"},
         {"Authorization": "Bearer unknown"},
         platform.researcher(_BOB, "demo"),
@@ -992,7 +974,7 @@ def test_the_data_and_job_services_read_the_launch_context_of_a_members_session(
     )
 
 
-@pytest.mark.parametrize("token", ["data-token", "operator-token", "hub-token"])
+@pytest.mark.parametrize("token", ["data-token", "operator-token", "unlisted-token"])
 def test_only_jobs_can_access_job_budgets(platform: Platform, token: str) -> None:
     body = {"runtime_profile_ref": "synthetic-batch-small", "seconds": 10}
     headers = {"Authorization": f"Bearer {token}"}
@@ -1107,19 +1089,9 @@ def test_mounted_versions_are_scoped_to_members_and_revoked_with_the_session(
     b = a.model_copy(update={"version": "b" * 64})
     platform = Platform(tmp_path, grants={"demo": a, "other": b})
 
-    def request(subject: str, project: str, grant: MountedDataset) -> Response:
-        return platform.client.put(
-            f"/v1/researchers/{_id(subject)}/projects/{project}/launch",
-            params={"dataset": grant.selection},
-            headers=_HUB,
-        )
-
-    assert request(_BOB, "other", b).status_code == 403
-    assert request(_BOB, "demo", b).status_code == 403
+    assert platform.operate(_BOB, "session.launch", "other").status_code == 403
     assert platform.registry.session_ids() == []
-    response = request(_BOB, "demo", a)
-    assert response.status_code == 200, response.text
-    first = response.json()
+    first = platform.launch(_BOB, "demo")
     assert first["project_data"]["content_sha256"] == a.version
     assert platform.launch(_BOB, "demo")["project_data"] == first["project_data"]
     second = platform.launch(_ALICE, "other")
@@ -1143,7 +1115,7 @@ def test_mounted_versions_are_scoped_to_members_and_revoked_with_the_session(
 
     pv = platform.kubernetes.kind("PersistentVolume")[first["namespace"] + "-dataset"]
     pv["spec"]["claimRef"]["uid"] = "different-claim"
-    assert request(_BOB, "demo", a).status_code == 503
+    assert platform.operate(_BOB, "session.launch", "demo").status_code == 503
     platform.registry.synchronize(
         [Project("other", "grant-other", "policy-1", frozenset({_ALICE}))]
     )
@@ -1157,10 +1129,9 @@ def test_mount_recovery_and_replacement_use_distinct_session_claims(tmp_path: Pa
     old = MountedDataset(id="sequence", version="1" * 64, size=2**40, objects=15)
     new = old.model_copy(update={"version": "2" * 64})
     platform = Platform(tmp_path, grants={"demo": old})
-    path = f"/v1/researchers/{_id(_BOB)}/projects/demo/launch"
     failure = ("POST", "/api/v1/persistentvolumes")
     platform.kubernetes.failing.add(failure)
-    assert platform.client.put(path, headers=_HUB).status_code == 502
+    assert platform.operate(_BOB, "session.launch", "demo").status_code == 502
     (session,) = platform.registry.session_ids()
     namespace = "hw-s-" + session
     claim = platform.kubernetes.kind("PersistentVolumeClaim", namespace)["hw-mounted-data"]
@@ -1173,10 +1144,6 @@ def test_mount_recovery_and_replacement_use_distinct_session_claims(tmp_path: Pa
     platform.launches.reconcile_grants()
     assert not platform.kubernetes.kind("PersistentVolumeClaim", namespace)
     assert platform.registry.session_ids() == []
-    assert (
-        platform.client.put(path, params={"dataset": old.selection}, headers=_HUB).status_code
-        == 403
-    )
     replacement = platform.launch(_BOB, "demo")
     assert replacement["namespace"] != namespace
     assert replacement["project_data"]["claim_uid"] != launch["project_data"]["claim_uid"]

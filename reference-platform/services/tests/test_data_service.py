@@ -337,7 +337,7 @@ def test_volume_plan_accepts_supported_oidc_subjects(subject: str) -> None:
         ("control-token", {"subject": " researcher-2", "project": "demo"}, 400),
         ("control-token", {"subject": "researcher\u200b-2", "project": "demo"}, 400),
         ("control-token", {"subject": "a" * 256, "project": "demo"}, 400),
-        ("hub-token", {"subject": _BOB, "project": "demo"}, 401),
+        ("unlisted-token", {"subject": _BOB, "project": "demo"}, 401),
         ("unknown", {"subject": _BOB, "project": "demo"}, 401),
     ],
 )

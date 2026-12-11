@@ -154,7 +154,7 @@ class _ExchangedTokens(TokenVerifier):
 
     def _member(self, token: str) -> Researcher | None:
         researcher = self._researchers.verify(token)
-        if researcher.project not in self._launches.projects(researcher.subject):
+        if not self._launches.is_member(researcher.subject, researcher.project):
             return None
         return researcher
 

@@ -4,13 +4,12 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Researcher identifiers, which name a researcher in platform paths and URLs.
+"""Researcher identifiers, which name a researcher in platform operations and paths.
 
-The control service's paths, the Hub's user names, the gateways' base paths and the
-redirect URIs name a researcher by an identifier derived from the issuer and the
-subject under the platform's researcher identifier key, so no subject appears in a
-URL or in the logs of the services that see them. The Hub derives the same identifier
-when a researcher signs in (files/hub/heartwood_hub.py).
+Platform operations, the control service's paths, the journal and the projections name
+a researcher by an identifier derived from the issuer and the subject under the
+platform's researcher identifier key, so no subject appears in a URL or in the logs of
+the services that see them.
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ import hashlib
 import hmac
 from pathlib import Path
 
-# ``r`` and 128 bits of the digest in lowercase hexadecimal, a valid Hub user name.
+# ``r`` and 128 bits of the digest in lowercase hexadecimal.
 RESEARCHER_ID_PATTERN = r"^r[0-9a-f]{32}$"
 # The gateways require at least this much key material for the researcher actor
 # (MINIMUM_ACTOR_KEY_BYTES in heartwood.gateway._identity); the same holds here.

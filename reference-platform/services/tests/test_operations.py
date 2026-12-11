@@ -282,6 +282,51 @@ def test_invalid_operations_are_refused_before_authorization(platform_demo: Plat
     assert platform.journal.entries() == []
 
 
+_MALFORMED_PROJECTS = ("../other", "Demo", "demo%2F", "demo/x", "")
+# Operations name researchers by identifier, never by subject or address.
+_MALFORMED_RESEARCHERS = (
+    _BOB,
+    "bob@example.test",
+    _id(_BOB).upper(),
+    _id(_BOB)[:-1],
+    _id(_BOB) + "0",
+    f"../{_id(_BOB)}",
+    f"{_id(_BOB)}%2F",
+    "",
+)
+_NAMING_KINDS = ("member.remove", "role.set", "session.launch", "session.stop", "session.delete")
+
+
+@pytest.mark.parametrize("project", _MALFORMED_PROJECTS)
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_malformed_project_is_refused_before_authorization(
+    platform_demo: Platform, kind: str, project: str
+) -> None:
+    platform = platform_demo
+    body = {**_operation(kind, _ADMIN), "project": project}
+
+    response = _run(platform, _ADMIN, **body)
+
+    assert response.status_code == 422, response.text
+    assert platform.journal.entries() == []
+    assert platform.kubernetes.calls == []
+
+
+@pytest.mark.parametrize("researcher", _MALFORMED_RESEARCHERS)
+@pytest.mark.parametrize("kind", _NAMING_KINDS)
+def test_a_malformed_researcher_is_refused_before_authorization(
+    platform_demo: Platform, kind: str, researcher: str
+) -> None:
+    platform = platform_demo
+    body = {**_operation(kind, _ADMIN), "researcher": researcher}
+
+    response = _run(platform, _ADMIN, **body)
+
+    assert response.status_code == 422, response.text
+    assert platform.journal.entries() == []
+    assert platform.kubernetes.calls == []
+
+
 def test_a_removed_member_is_revoked_and_refused_while_a_remaining_member_is_not(
     platform_demo: Platform,
 ) -> None:
@@ -301,7 +346,7 @@ def test_a_removed_member_is_revoked_and_refused_while_a_remaining_member_is_not
     assert f"hw-gw-{bob}" not in platform.kubernetes.kind("Secret", "heartwood-sessions")
     assert f"/api/v1/namespaces/hw-s-{bob}" not in platform.kubernetes.objects
     uris = platform.keycloak.by_client_id("hw-proj-demo")["redirectUris"]
-    assert uris == [f"https://hub.example.test/user/{_id(_ALICE)}/demo/oauth_callback"]
+    assert uris == [f"https://{alice}.sessions.example.test/oauth_callback"]
     # The control service refuses the former member's still valid project token.
     assert platform.client.get("/v1/launch-context", headers=token).status_code == 403
     alice_token = platform.researcher(_ALICE, "demo")
@@ -379,7 +424,7 @@ def test_membership_is_read_only_by_services_that_read_launch_contexts(
     platform = platform_demo
     path = "/v1/projects/demo/membership"
     for headers in (
-        {"Authorization": "Bearer hub-token"},
+        {"Authorization": "Bearer unlisted-token"},
         platform.researcher(_ALICE, "demo"),
         platform.console(_ADMIN),
         {},
@@ -402,7 +447,12 @@ def test_a_session_stops_until_its_next_launch(platform_demo: Platform) -> None:
     assert session not in platform.inference.settlements
     assert platform.ledger.held(f"session:{session}") is not None
     launched = _run(platform, _ALICE, kind="session.launch", project="demo")
-    assert launched.json() == {"sequence": 3, "outcome": "applied", "session": session}
+    assert launched.json() == {
+        "sequence": 3,
+        "outcome": "applied",
+        "session": session,
+        "origin": f"https://{session}.sessions.example.test",
+    }
     assert f"hw-gw-{session}" in platform.kubernetes.kind("Secret", "heartwood-sessions")
     deleted = _run(platform, _ALICE, kind="session.delete", project="demo")
     assert deleted.status_code == 200
@@ -671,10 +721,7 @@ def test_a_launch_after_a_removal_is_refused_before_provisioning(platform_demo: 
     platform = platform_demo
     _run(platform, _OWNER, kind="member.remove", project="demo", researcher=_id(_BOB))
     calls = len(platform.kubernetes.calls)
-    response = platform.client.put(
-        f"/v1/researchers/{_id(_BOB)}/projects/demo/launch",
-        headers={"Authorization": "Bearer hub-token"},
-    )
+    response = _run(platform, _BOB, kind="session.launch", project="demo")
     assert response.status_code == 403
     assert platform.registry.session(_BOB, "demo") is None
     assert len(platform.kubernetes.calls) == calls
