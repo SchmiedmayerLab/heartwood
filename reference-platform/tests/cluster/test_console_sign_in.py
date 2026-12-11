@@ -289,7 +289,8 @@ def _runtime_account(cluster: Cluster, pod: str) -> Iterator[tuple[str, str]]:
         text_input=f"{client_secret}\n",
     )
     assert created.returncode == 0, (created.stdout + created.stderr)[-500:]
-    try:
+
+    def administrator() -> str:
         status, issued = token_request(
             cluster,
             pod,
@@ -298,7 +299,12 @@ def _runtime_account(cluster: Cluster, pod: str) -> Iterator[tuple[str, str]]:
             realm_endpoint=f"{KEYCLOAK}/realms/master/protocol/openid-connect/token",
         )
         assert status == 200, issued.get("error")
-        admin = issued["access_token"]
+        token = issued["access_token"]
+        assert isinstance(token, str)
+        return token
+
+    try:
+        admin = administrator()
         password = secrets.token_urlsafe(18)
         user = {
             "username": username,
@@ -314,13 +320,16 @@ def _runtime_account(cluster: Cluster, pod: str) -> Iterator[tuple[str, str]]:
         yield username, password
     finally:
         if admin:
+            # The master realm's tokens are short-lived, so the cleanup takes a new one.
+            admin = administrator()
             status, found = request(
                 cluster, pod, "GET", f"{users}?username={username}&exact=true", admin
             )
             for item in found if status == 200 else []:
                 request(cluster, pod, "DELETE", f"{users}/{item['id']}", admin)
             status, found = request(cluster, pod, "GET", f"{clients}?clientId={client_id}", admin)
-            for item in found if status == 200 else []:
+            assert status == 200, found
+            for item in found:
                 request(cluster, pod, "DELETE", f"{clients}/{item['id']}", admin)
 
 
