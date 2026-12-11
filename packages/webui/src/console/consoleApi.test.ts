@@ -17,6 +17,8 @@ describe("signInUrl", () => {
     for (const url of [
       "//attacker.example/sign-in",
       "/\\attacker.example/sign-in",
+      "/\t/attacker.example/sign-in",
+      "/\n\\attacker.example/sign-in",
       "https://attacker.example/sign-in",
       "oauth/sign-in",
     ])
