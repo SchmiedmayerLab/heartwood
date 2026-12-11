@@ -649,12 +649,15 @@ class Requests:
     ) -> tuple[PlatformRequest, dict[str, object]]:
         """Approve or deny a waiting request, and return what the applied operation reported.
 
+        Every decision needs a recent sign-in of the decider.
+
         An approval applies the requested operation as the decider's own, in the
         transaction that marks the request applied, and is refused for a stale request.
         Only this answer carries what the operation reported, such as an invitation's code.
         """
         if not isinstance(caller, ConsoleUser):
             raise OperationRefusedError(403, "a project token decides no request")
+        self._operations.require_recent_sign_in(caller)
         now = self._clock()
         with self._registry.change() as state:
             self._expire(state, now)

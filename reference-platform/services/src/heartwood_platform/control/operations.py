@@ -21,14 +21,14 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from heartwood_platform.common.tokens import ConsoleUser, Researcher
+from heartwood_platform.common.tokens import SIGN_IN_NOT_RECENT, ConsoleUser, Researcher
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
 from heartwood_platform.control.idle import StopReason
 from heartwood_platform.control.invitations import Invitations
@@ -204,10 +204,14 @@ def journaled(operation: Mapping[str, object]) -> dict[str, object]:
 
 @dataclass(frozen=True)
 class Decision:
-    """Whether a caller may make an operation directly, and why not."""
+    """Whether a caller may make an operation directly, and why not.
+
+    ``administrator`` is whether only the administrator role allows it.
+    """
 
     allowed: bool
     reason: str | None = None
+    administrator: bool = False
 
 
 _ALLOWED = Decision(allowed=True)
@@ -225,8 +229,16 @@ def authorize(
         return Decision(False, "a project token makes no direct change")
     if operation.kind in REGISTRY_KINDS and not state.managed:
         return Decision(False, "the registry follows the chart values")
-    if state.is_administrator(caller.subject):
-        return _ALLOWED
+    decision = _member_decision(operation, caller, actor, state)
+    if not decision.allowed and state.is_administrator(caller.subject):
+        return Decision(True, administrator=True)
+    return decision
+
+
+def _member_decision(
+    operation: Operation, caller: ConsoleUser, actor: str, state: RegistryState
+) -> Decision:
+    """Decide an operation from the caller's role in its project, without the administrator role."""
     if operation.kind in _ADMINISTRATOR_KINDS:
         return Decision(False, "the operation needs the administrator role")
     role = state.role(caller.subject, operation.project)
@@ -251,6 +263,19 @@ class OperationRefusedError(Exception):
         self.status = status
         self.reason = reason
         self.details = details or {}
+
+
+class SignInNotRecentError(OperationRefusedError):
+    """The caller last entered the password longer ago than the bound allows."""
+
+    def __init__(self, bound: timedelta) -> None:
+        """Refuse with the bound in seconds, which a client shows with the fresh sign-in."""
+        seconds = int(bound.total_seconds())
+        super().__init__(
+            403,
+            f"the change needs a sign-in within the last {seconds} seconds",
+            {"code": SIGN_IN_NOT_RECENT, "recent_sign_in_seconds": seconds},
+        )
 
 
 @dataclass(frozen=True)
@@ -288,10 +313,13 @@ class Operations:
         researcher_id: Callable[[str], str],
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         invitations: Invitations | None = None,
+        recent_sign_in: timedelta = timedelta(minutes=15),
     ) -> None:
         """Apply operations to the registry, the ledger and the sessions of ``launches``.
 
         ``invitations`` issues the codes of ``member.invite``; without it, none is offered.
+        ``recent_sign_in`` bounds how long before a decision on a request or a change that
+        only the administrator role allows the person last entered their password.
         """
         self._registry = registry
         self._journal = journal
@@ -300,6 +328,22 @@ class Operations:
         self._researcher_id = researcher_id
         self._clock = clock
         self.invitations = invitations
+        self._recent_sign_in = recent_sign_in
+
+    def require_recent_sign_in(self, caller: Researcher | ConsoleUser) -> None:
+        """Refuse a console caller whose last password entry is older than the bound.
+
+        The time comes from the signed token, which carries the identity provider
+        session's ``auth_time``; a token without it is refused.
+        """
+        if not isinstance(caller, ConsoleUser):
+            return
+        now = self._clock().timestamp()
+        if (
+            caller.auth_time is None
+            or now - caller.auth_time > self._recent_sign_in.total_seconds()
+        ):
+            raise SignInNotRecentError(self._recent_sign_in)
 
     def is_administrator(self, subject: str) -> bool:
         """Return whether the operator granted a subject the administrator role."""
@@ -463,6 +507,8 @@ class Operations:
             if not decision.allowed:
                 assert decision.reason is not None
                 raise OperationRefusedError(403, decision.reason)
+            if decision.administrator:
+                self.require_recent_sign_in(caller)
             if target is None:
                 raise OperationRefusedError(404, "no such researcher")
             if operation.kind in REGISTRY_KINDS:

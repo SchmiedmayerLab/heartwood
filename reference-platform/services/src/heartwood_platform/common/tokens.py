@@ -29,6 +29,9 @@ _PROJECT_CLIENT = re.compile(r"hw-proj-([a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)")
 _REQUIRED_CLAIMS = ["exp", "iat", "iss", "aud", "sub", "azp"]
 # Lifetime of a fetched key set, including when a token names a key it contains.
 _KEY_REFRESH_SECONDS = 30.0
+# The diagnostic code with which the control service refuses a change whose sign-in is
+# older than its bound, and which the console turns into a fresh sign-in.
+SIGN_IN_NOT_RECENT = "sign-in-not-recent"
 
 
 class AuthenticationError(Exception):

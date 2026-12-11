@@ -31,7 +31,7 @@ from heartwood_platform.control.requests import (
     observation,
 )
 from httpx2 import Response
-from test_control_app import _ALICE, _BOB, Platform, _id
+from test_control_app import _ALICE, _BOB, _NOW, Platform, _id
 from test_operations import _ADMIN, _FORMER, _OUTSIDER, _OWNER, _platform
 
 from heartwood.schemas import PlatformChange
@@ -175,6 +175,29 @@ def test_another_owner_decides_a_member_request_and_an_administrator_does_not(
         "requests": []
     }
     assert _decide(platform, _ALICE, request["request"], "approve").status_code == 200
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+@pytest.mark.parametrize("change", [_ROLE, _ALLOCATION])
+def test_every_decision_needs_a_recent_sign_in_of_the_decider(
+    platform: Platform, change: dict[str, Any], decision: str
+) -> None:
+    with platform.registry.change() as state:
+        state.set_role(_ALICE, "demo", "owner")
+    request = _request(platform, platform.console(_OWNER), change)
+    decider = _ALICE if request["deciding_role"] == "owner" else _ADMIN
+    stale = int(_NOW.timestamp()) - 901
+    for auth_time in (stale, None):
+        refused = platform.client.post(
+            f"/v1/requests/{request['request']}/decision",
+            json={"decision": decision},
+            headers=platform.console(decider, auth_time=auth_time),
+        )
+        assert refused.status_code == 403, refused.text
+        assert refused.json()["code"] == "sign-in-not-recent"
+    waiting = platform.client.get("/v1/requests", headers=platform.console(decider))
+    assert [item["request"] for item in waiting.json()["requests"]] == [request["request"]]
+    assert _decide(platform, decider, request["request"], decision).status_code == 200
 
 
 def test_a_kind_without_another_decider_is_not_offered_and_is_refused_at_proposal(
@@ -819,7 +842,8 @@ def test_concurrent_decisions_on_one_request_apply_one(platform: Platform) -> No
         start.wait()
         try:
             body = DecisionBody.model_validate_json(json.dumps({"decision": decision}))
-            return service.decide(ConsoleUser(subject), request["request"], body)[0].state
+            signed_in = ConsoleUser(subject, auth_time=int(_NOW.timestamp()))
+            return service.decide(signed_in, request["request"], body)[0].state
         except OperationRefusedError as refused:
             return str(refused.status)
 

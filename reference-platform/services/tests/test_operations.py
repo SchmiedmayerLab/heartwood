@@ -678,3 +678,73 @@ def test_a_launch_after_a_removal_is_refused_before_provisioning(platform_demo: 
     assert response.status_code == 403
     assert platform.registry.session(_BOB, "demo") is None
     assert len(platform.kubernetes.calls) == calls
+
+
+# A sign-in one second older than the default bound of 900 seconds.
+_STALE = int(_NOW.timestamp()) - 901
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("role", ["administrator", "owner", "researcher"])
+def test_a_change_that_only_the_administrator_role_allows_needs_a_recent_sign_in(
+    tmp_path: Path, role: str, kind: str
+) -> None:
+    platform = _platform(tmp_path)
+    subject = _ROLES[role]
+    # The administrator acts on Bob's session, which only the administrator role allows.
+    subject_session = _BOB if role == "administrator" else subject
+    platform.launch(subject_session, "demo")
+    body = _operation(kind, subject_session)
+    if kind == "invitation.revoke":
+        with platform.registry.change() as state:
+            body["invitation"] = platform.invitations.create(
+                state, "demo", "researcher", None, _OWNER
+            ).invitation
+
+    response = platform.client.post(
+        "/v1/operations", json=body, headers=platform.console(subject, auth_time=_STALE)
+    )
+
+    if role != "administrator":
+        # A member's own change keeps its role's answer, whatever the sign-in's age.
+        assert (response.status_code == 200) == _allowed(role, "console", kind), response.text
+        return
+    assert response.status_code == 403, response.text
+    assert response.json() == {
+        "error": "the change needs a sign-in within the last 900 seconds",
+        "code": "sign-in-not-recent",
+        "recent_sign_in_seconds": 900,
+    }
+    entries = platform.journal.entries()
+    assert [(entry["outcome"], entry["reason"]) for entry in entries] == [
+        ("refused", "the change needs a sign-in within the last 900 seconds")
+    ]
+    # A sign-in within the bound makes the same change.
+    recent = platform.console(subject, auth_time=_STALE + 2)
+    assert platform.client.post("/v1/operations", json=body, headers=recent).status_code == 200
+
+
+def test_an_administrator_acting_as_a_member_needs_no_recent_sign_in(
+    platform_demo: Platform,
+) -> None:
+    platform = platform_demo
+    with platform.registry.change() as state:
+        state.add_member(_ADMIN, "demo", "researcher")
+    response = platform.client.post(
+        "/v1/operations",
+        json={"kind": "session.launch", "project": "demo"},
+        headers=platform.console(_ADMIN, auth_time=_STALE),
+    )
+    assert response.status_code == 200, response.text
+
+
+def test_a_console_token_without_a_sign_in_time_makes_no_administrator_change(
+    platform_demo: Platform,
+) -> None:
+    response = platform_demo.client.post(
+        "/v1/operations",
+        json={"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "7"},
+        headers=platform_demo.console(_ADMIN, auth_time=None),
+    )
+    assert response.status_code == 403
+    assert response.json()["code"] == "sign-in-not-recent"
