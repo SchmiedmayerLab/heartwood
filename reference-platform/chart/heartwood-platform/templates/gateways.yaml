@@ -6,13 +6,6 @@ SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CO
 SPDX-License-Identifier: MIT
 */ -}}
 
-{{- /*
-The Gateway of the session hosts, when the chart provides it. It terminates TLS with the
-wildcard certificate of the session hosts and accepts routes from the sessions namespace
-only; the control service creates one route there for each running session. A second
-listener serves the console's host and accepts the chart's route in
-the release namespace.
-*/ -}}
 # The headless Service of the gateway pods. Each gateway pod has the host name
 # hw-gw-<session> under it, so clients reach it by the name that its certificate
 # carries. The name resolves as soon as the pod has an address.
@@ -38,6 +31,11 @@ spec:
 {{- if and $gateways.gateway.namespace (ne $gateways.gateway.namespace .Release.Namespace) }}
 {{- fail "control.gateways.gateway.namespace names another namespace than the release, where the chart creates its Gateway" }}
 {{- end }}
+# The Gateway of the session hosts, when the chart provides it. It terminates TLS with
+# the wildcard certificate of the session hosts and accepts routes from the sessions
+# namespace only; the control service creates one route there for each running session.
+# A second listener serves the console's host and accepts the chart's route in the
+# release namespace.
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:

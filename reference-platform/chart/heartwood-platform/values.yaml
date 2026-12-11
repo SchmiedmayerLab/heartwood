@@ -114,9 +114,9 @@ control:
   recentSignInSeconds: 900
   # The control service runs each session's Heartwood gateway behind the Kubernetes
   # Gateway API. Each session has the host <session>.<sessionDomain>. The cluster needs a
-  # Gateway API implementation that supports BackendTLSPolicy. sessionDomain,
-  # gateway.className, dataPlane and trustedProxySources have no default: set them at
-  # installation.
+  # Gateway API implementation that supports BackendTLSPolicy. sessionDomain, dataPlane
+  # and trustedProxySources have no default: set them at installation, and
+  # gateway.className too when gateway.create is set.
   gateways:
     sessionDomain: ""
     # The Gateway to which every session route attaches. With create, the chart renders
