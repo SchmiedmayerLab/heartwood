@@ -540,3 +540,113 @@ describe("HeartwoodView", () => {
     ).toBeVisible();
   });
 });
+
+describe("HeartwoodView in a host that applies system changes", () => {
+  const changeView = (origin: Record<string, JsonValue>) => ({
+    eventId: "console-demo",
+    record: {
+      schema_version: "heartwood.view.v1",
+      origin,
+      message: {
+        version: "1.0",
+        createSurface: {
+          surfaceId: "project-demo",
+          catalogId: "heartwood.view-catalog.v1",
+          components: [
+            { id: "root", component: "Column", children: ["open", "stop"] },
+            {
+              id: "open",
+              component: "Reference",
+              target: { kind: "session", id: "0123456789abcdef" },
+              title: "Open session",
+            },
+            {
+              id: "stop",
+              component: "Control",
+              label: "Stop",
+              request: {
+                kind: "platform-change",
+                operation: "session.stop",
+                arguments: { project: "demo" },
+              },
+            },
+          ],
+        },
+      },
+    },
+  });
+
+  it("presses a system platform change only when the host applies it", () => {
+    const onPress = vi.fn();
+    const { rerender } = render(
+      <HeartwoodView
+        disabled={false}
+        view={changeView({ kind: "system" })}
+        onPress={onPress}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Stop" })).toBeDisabled();
+    rerender(
+      <HeartwoodView
+        disabled={false}
+        systemChanges
+        view={changeView({ kind: "system" })}
+        onPress={onPress}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(onPress).toHaveBeenCalledWith({
+      view_event_id: "console-demo",
+      control_id: "stop",
+      scope: "",
+      values: {},
+    });
+    expect(
+      screen.getByText("Opens a review of platform change session.stop"),
+    ).toBeVisible();
+  });
+
+  it("links a reference that the host resolves and leaves the others unavailable", () => {
+    const resolveReference = vi.fn(() => "https://abc.sessions.example.test");
+    const { rerender } = render(
+      <HeartwoodView
+        disabled={false}
+        resolveReference={resolveReference}
+        view={changeView({ kind: "system" })}
+        onPress={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("link", { name: "Open session" })).toHaveAttribute(
+      "href",
+      "https://abc.sessions.example.test",
+    );
+    expect(resolveReference).toHaveBeenCalledWith({
+      kind: "session",
+      id: "0123456789abcdef",
+    });
+    rerender(
+      <HeartwoodView
+        disabled={false}
+        resolveReference={() => null}
+        view={changeView({ kind: "system" })}
+        onPress={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.getByText("Session: unavailable")).toBeVisible();
+  });
+
+  it("shows a refused view without a digest when its source has none", () => {
+    render(
+      <HeartwoodView
+        disabled={false}
+        systemChanges
+        view={changeView({ kind: "agent" })}
+        onPress={vi.fn()}
+      />,
+    );
+    // Agent views may not carry platform changes, so the profile refuses the view.
+    expect(screen.getByLabelText("View not shown")).toBeVisible();
+    expect(screen.queryByText("View SHA-256")).toBeNull();
+  });
+});

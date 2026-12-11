@@ -69,11 +69,29 @@ export interface ViewPress {
   values: Record<string, JsonValue>;
 }
 
+/** A view to render: its record, the identity under which it renders, and its digest. */
+export type ViewSource = Pick<ProjectionView, "eventId" | "record"> & {
+  viewSha256?: string;
+};
+
+/** A Heartwood record that a `Reference` names. */
+export interface ReferenceTarget {
+  kind: keyof typeof referenceLabels;
+  id: string;
+}
+
 interface HeartwoodViewProps {
-  view: ProjectionView;
+  view: ViewSource;
   /** Whether controls are unavailable, for example while a command is in flight. */
   disabled: boolean;
   onPress: (press: ViewPress) => void;
+  /**
+   * Whether the host reviews and applies the `platform-change` controls of system views,
+   * as the platform console does. Without it, system views send no press.
+   */
+  systemChanges?: boolean;
+  /** The address of a referenced record that the viewer may open, or null. */
+  resolveReference?: (target: ReferenceTarget) => string | null;
 }
 
 const statusLabels = {
@@ -129,7 +147,7 @@ const text = (value: DynamicString | DynamicNumber | undefined): string =>
   : "";
 
 interface ViewContextValue {
-  view: ProjectionView;
+  view: ViewSource;
   /** Controls that a view lists more than once; the gateway refuses their presses. */
   repeatedControls: Set<string>;
   prefixId: string;
@@ -139,6 +157,8 @@ interface ViewContextValue {
   setValue: (path: string, value: JsonValue) => void;
   disabled: boolean;
   onPress: (press: ViewPress) => void;
+  systemChanges: boolean;
+  resolveReference: ((target: ReferenceTarget) => string | null) | undefined;
 }
 
 const ViewContext = createContext<ViewContextValue | null>(null);
@@ -416,13 +436,30 @@ const renderers: {
       ))}
     </ol>
   ),
-  // No browser view resolves records for the viewer yet, so every reference is
-  // unavailable, as in the terminal and the notebook.
-  Reference: ({ component }) => (
-    <p className="view-reference">
-      {referenceLabels[component.target.kind]}: unavailable
-    </p>
-  ),
+  // A reference is unavailable unless the host resolves it for the viewer, as the
+  // console does for a running session; the terminal and the notebook resolve none.
+  Reference: function ViewReference({ component }) {
+    const { resolveReference } = useView();
+    const label = referenceLabels[component.target.kind];
+    const identifier = component.target.id;
+    const href =
+      typeof identifier === "string" ?
+        (resolveReference?.({ kind: component.target.kind, id: identifier }) ??
+        null)
+      : null;
+    if (href === null) {
+      return <p className="view-reference">{label}: unavailable</p>;
+    }
+    return (
+      <p className="view-reference view-reference-link">
+        <Button asChild size="sm">
+          <a href={href}>
+            {component.title === undefined ? label : text(component.title)}
+          </a>
+        </Button>
+      </p>
+    );
+  },
   TextField: function ViewTextField({ node, component }) {
     const { values, setValue } = useView();
     const path = node.inputPath ?? "";
@@ -508,16 +545,24 @@ const renderers: {
     );
   },
   Control: function ViewControl({ node, component }) {
-    const { view, parsed, values, disabled, onPress, repeatedControls } =
-      useView();
+    const {
+      view,
+      parsed,
+      values,
+      disabled,
+      onPress,
+      repeatedControls,
+      systemChanges,
+    } = useView();
     const summaryId = useElementId(node, "-summary");
     const repeated = repeatedControls.has(controlKey(node));
-    // Only platform requests of agent and service views are pressed; the gateway refuses
-    // every other press, and system views send none.
+    // Agent and service views press only platform requests, which the gateway reviews;
+    // system views press only platform changes, and only for a host that reviews them.
     const pressable =
-      parsed.origin.kind !== "system" &&
-      component.request.kind === "platform-request" &&
-      !repeated;
+      !repeated &&
+      (parsed.origin.kind === "system" ?
+        systemChanges && component.request.kind === "platform-change"
+      : component.request.kind === "platform-request");
     const press = () => {
       const bound = boundInputPaths(node, parsed.root);
       const inputs = new Map(
@@ -612,7 +657,7 @@ const UnavailableView = ({
   view,
   code,
 }: {
-  view: ProjectionView;
+  view: ViewSource;
   code: string;
 }) => (
   <article
@@ -621,8 +666,12 @@ const UnavailableView = ({
   >
     <p>This view cannot be shown in the browser.</p>
     <dl>
-      <dt>View SHA-256</dt>
-      <dd>{displaySafeText(view.viewSha256)}</dd>
+      {view.viewSha256 === undefined ? null : (
+        <>
+          <dt>View SHA-256</dt>
+          <dd>{displaySafeText(view.viewSha256)}</dd>
+        </>
+      )}
       <dt>Reason</dt>
       <dd>{code}</dd>
     </dl>
@@ -634,6 +683,8 @@ const RenderedView = ({
   parsed,
   disabled,
   onPress,
+  systemChanges = false,
+  resolveReference,
 }: HeartwoodViewProps & { parsed: ParsedView }) => {
   const [values, setValues] = useState<Record<string, JsonValue>>({});
   const prefixId = useId();
@@ -665,9 +716,13 @@ const RenderedView = ({
         setValues((current) => ({ ...current, [path]: value })),
       disabled,
       onPress,
+      systemChanges,
+      resolveReference,
     }),
     [
       disabled,
+      resolveReference,
+      systemChanges,
       prefixId,
       onPress,
       parsed,
@@ -712,6 +767,8 @@ export const HeartwoodView = ({
   view,
   disabled,
   onPress,
+  systemChanges,
+  resolveReference,
 }: HeartwoodViewProps) => {
   const parsed = useMemo(() => {
     try {
@@ -742,6 +799,8 @@ export const HeartwoodView = ({
         disabled={disabled}
         key={view.eventId}
         parsed={parsed}
+        resolveReference={resolveReference}
+        systemChanges={systemChanges}
         view={view}
         onPress={onPress}
       />
