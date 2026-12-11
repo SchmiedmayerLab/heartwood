@@ -75,8 +75,8 @@ def browser(cluster: Cluster, probe_image: str) -> Iterator[Browser]:
 @pytest.fixture(scope="module")
 def small(browser: Browser) -> Iterator[Server]:
     server = Server(browser, "small")
-    server.start()
     try:
+        server.start()
         yield server
     finally:
         server.remove()
@@ -287,8 +287,8 @@ def _projects(browser: Browser) -> list[dict[str, Any]]:
 @pytest.fixture(scope="module")
 def demo(browser: Browser) -> Iterator[Server]:
     server = Server(browser, "demo")
-    server.start()
     try:
+        server.start()
         yield server
     finally:
         server.remove()

@@ -28,6 +28,7 @@ import pytest
 from heartwood_platform.jobs.tes import TesExecutorSpec, TesOutput, TesResources, TesTask
 from identity import (
     SESSIONS,
+    delete,
     exchange,
     launch,
     probe,
@@ -123,7 +124,12 @@ class Researcher:
 @pytest.fixture(scope="module")
 def researcher(cluster: Cluster, probe_image: str) -> Iterator[Researcher]:
     with probe(cluster, "hw-probe-jobs", probe_image) as pod:
-        yield Researcher(cluster, pod)
+        try:
+            yield Researcher(cluster, pod)
+        finally:
+            # A session that was not launched is answered with 404.
+            for project in ("demo", "other"):
+                delete(cluster, pod, "researcher-one", project)
 
 
 def _count_task(operation: str, **changes: Any) -> dict[str, Any]:  # noqa: ANN401

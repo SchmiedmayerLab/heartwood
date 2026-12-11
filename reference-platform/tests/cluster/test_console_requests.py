@@ -94,9 +94,10 @@ def agent(cluster: Cluster, pod: str) -> Iterator[Agent]:
         _send(browser, _offer(_project(browser, "demo"), "session.stop"))
         yield Agent(exchanged["access_token"], session)
     finally:
-        current = _project(_signed_in(cluster, pod, "researcher-two"), "demo")
+        fresh = _signed_in(cluster, pod, "researcher-two")
+        current = _project(fresh, "demo")
         if current["session"] is not None:
-            _send(browser, _offer(current, "session.delete"))
+            _send(fresh, _offer(current, "session.delete"))
 
 
 def _change(amount: str) -> dict[str, str]:
