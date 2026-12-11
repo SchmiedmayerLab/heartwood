@@ -147,7 +147,8 @@ jobs:
       worker: ${{ steps.receipt.outputs.worker }}
     if: needs.scope.outputs.required == 'true'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # The gateways stage on main runs its two-hour agent turn.
+    timeout-minutes: ${{ matrix.stage == 'gateways' && inputs.published-images && 210 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -162,6 +163,7 @@ jobs:
               --ignore=../tests/cluster/test_hosted_worker.py
               --ignore=../tests/cluster/test_end_to_end.py
               --ignore=../tests/cluster/test_hosted_gateways.py
+              --ignore=../tests/cluster/test_gateway_lifetimes.py
           - stage: hosted
             runner: ubuntu-24.04
             tests: >-
@@ -174,13 +176,14 @@ jobs:
             tests: >-
               ../tests/cluster/test_end_to_end.py
           # The control service runs the session gateways behind Envoy Gateway instead of
-          # the Hub, with the short idle limits of the overlay.
+          # the Hub, with the session limits of the overlay's projects.
           - stage: gateways
             runner: ubuntu-24.04
             cluster: --gateway-api
             chart: --values reference-platform/chart/heartwood-platform/values-kind-gateways.yaml
             tests: >-
               ../tests/cluster/test_hosted_gateways.py
+              ../tests/cluster/test_gateway_lifetimes.py
           - stage: worker
             runner: ubuntu-24.04
             tests: ""
@@ -354,6 +357,10 @@ jobs:
         working-directory: reference-platform/services
         env:
           TESTS: ${{ matrix.tests }}
+          # On main, the event streams stay open for 30 minutes and the agent turn runs
+          # for two hours; a pull request checks both over a few idle limits.
+          HEARTWOOD_CONNECTION_SECONDS: ${{ inputs.published-images && 1800 || 180 }}
+          HEARTWOOD_TURN_SECONDS: ${{ inputs.published-images && 7200 || 480 }}
           PUBLISHED_IMAGE_RECORD: >-
             ${{ inputs.published-images && matrix.stage == 'hosted' &&
             format('{0}/test-results/kubernetes-qualification/published-images.json', github.workspace) || '' }}

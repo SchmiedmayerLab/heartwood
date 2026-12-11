@@ -78,7 +78,14 @@ def test_the_overlay_configures_the_control_service_to_run_the_gateways(
         "https",
     )
     assert gateways.trusted_proxy_sources == ("10.244.0.0/16",)
-    assert (gateways.limits.idle_seconds, gateways.limits.notice_seconds) == (300, 300)
+    assert (gateways.limits.idle_seconds, gateways.limits.notice_seconds) == (3600, 300)
+    # Each project of the overlay carries the limits of its tests.
+    merged = {project.id: project.session_limits for project in settings.projects}
+    assert merged["demo"] is None
+    assert merged["other"] is not None
+    assert (merged["other"].idle_seconds, merged["other"].review_seconds) == (60, 120)
+    assert merged["brief"] is not None
+    assert (merged["brief"].maximum_seconds, merged["brief"].notice_seconds) == (420, 300)
     assert str(gateways.activity.certificate_file).startswith("/etc/heartwood-control/activity/")
     spec = _named(objects, "StatefulSet", "heartwood-control")["spec"]["template"]["spec"]
     mounts = {mount["name"]: mount for mount in spec["containers"][0]["volumeMounts"]}
@@ -295,3 +302,4 @@ def test_the_launch_and_the_culler_use_the_same_session_limits(
     limits = cast(Callable[[str], SessionLimits], calls["LaunchService"][1]["limits"])
     assert calls["GatewayCuller"][0][3] is limits
     assert limits("demo").notice_seconds == 300
+    assert limits("other").idle_seconds == 60

@@ -277,8 +277,8 @@ def _blocked(cluster: Cluster, pod: str, target: str) -> bool:
     return all(_connect(cluster, pod, target) == "timeout" for _ in range(3))
 
 
-def _activity_from_control(gateway: Session) -> dict[str, Any]:
-    """Read the gateway's activity report from the control service's pod with its certificate."""
+def _activity_from_control(cluster: Cluster, name: str) -> dict[str, Any]:
+    """Read gateway ``name``'s activity report from the control service with its certificate."""
     script = (
         "import json, sys\n"
         "from pathlib import Path\n"
@@ -291,8 +291,8 @@ def _activity_from_control(gateway: Session) -> dict[str, Any]:
         "host = sys.argv[1]\n"
         "print(ActivityClient(client, lambda _: host).activity('').model_dump_json())\n"
     )
-    host = f"{gateway.name}.hw-gateways.{SESSIONS}.svc"
-    result = gateway.cluster.kubectl(
+    host = f"{name}.hw-gateways.{SESSIONS}.svc"
+    result = cluster.kubectl(
         "exec", f"--namespace={PLATFORM}", _CONTROL_POD, "--", _PYTHON, "-I", "-c", script, host
     )
     assert result.returncode == 0, result.stderr[-500:]
@@ -302,7 +302,7 @@ def _activity_from_control(gateway: Session) -> dict[str, Any]:
 
 
 def test_the_control_service_reads_the_activity_over_mutual_tls(gateway: Session) -> None:
-    report = _activity_from_control(gateway)
+    report = _activity_from_control(gateway.cluster, gateway.name)
     assert report["schema_version"] == "heartwood.gateway-activity.v1"
     assert report["admission"] == "open"
 
@@ -317,7 +317,7 @@ def test_the_gateway_ports_refuse_pods_other_than_the_data_plane_and_the_control
     # control service the activity port, and the probe pod a target that its policies allow.
     browser = Browser(gateway.cluster, gateway.pod, "researcher-one")
     _served(gateway, browser)
-    _activity_from_control(gateway)
+    _activity_from_control(gateway.cluster, gateway.name)
     reachable = f"heartwood-control.{PLATFORM}.svc.cluster.local:8443"
     assert _connect(gateway.cluster, gateway.pod, reachable) == "connected"
     for port in (8888, 8444):
@@ -931,34 +931,3 @@ def test_a_launch_interrupted_by_a_restart_yields_one_gateway(gateway: Session) 
     objects = gateway.objects()
     assert {kind: len(items) for kind, items in objects.items()} == dict.fromkeys(_KINDS, 1)
     _served(gateway, Browser(gateway.cluster, gateway.pod, "researcher-one"))
-
-
-def test_an_idle_gateway_is_stopped_and_keeps_its_volume(gateway: Session) -> None:
-    """The overlay's idle limit is 300 s with a sweep every 10 s."""
-    _poll("the idle stop", lambda: gateway.pod_object() is None, timeout=600)
-    objects = gateway.objects()
-    assert [item["metadata"]["name"] for item in objects["persistentvolumeclaim"]] == [
-        f"hw-home-{gateway.session}"
-    ]
-    assert not objects["service"]
-    assert not objects[_ROUTES]
-    assert not objects[_POLICIES]
-    namespace = gateway.cluster.kubectl("get", "namespace", f"hw-s-{gateway.session}")
-    assert namespace.returncode == 0
-    status, journal = request(
-        gateway.cluster,
-        gateway.pod,
-        "GET",
-        f"{CONTROL}/v1/journal",
-        _console_token(gateway.cluster, gateway.pod),
-    )
-    assert status == 200, journal
-    stops = [
-        entry
-        for entry in journal["entries"]
-        if entry["actor"] == "platform" and entry["session"] == gateway.session
-    ]
-    assert [(entry["outcome"], entry["reason"]) for entry in stops][-2:] == [
-        ("accepted", "idle"),
-        ("applied", "idle"),
-    ]
