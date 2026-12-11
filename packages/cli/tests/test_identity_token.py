@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import time
 from collections.abc import Callable
@@ -22,6 +23,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from heartwood.cli import main
+from heartwood.cli._identity import read_bounded
 from heartwood.gateway import IdentityAccess, IdentityDeployment, IngressPolicy
 from heartwood.gateway._identity import researcher_actor
 
@@ -332,3 +334,29 @@ def test_a_device_sign_in_token_reaches_the_gateway_as_the_derived_actor(
     assert subject not in actor
     other = token("auth0|another-synthetic-researcher")
     assert access.principal({"authorization": (f"Bearer {other}",)}) is None
+
+
+@pytest.mark.parametrize(
+    ("encoding", "expected"),
+    [(None, b'{"ok":true}'), ("identity", b'{"ok":true}'), ("gzip", None), ("br", None)],
+)
+def test_a_bounded_read_refuses_an_encoded_answer_unread(
+    encoding: str | None, expected: bytes | None
+) -> None:
+    requested: list[str | None] = []
+    body = b'{"ok":true}'
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requested.append(request.headers.get("accept-encoding"))
+        if encoding in (None, "identity"):
+            headers = {} if encoding is None else {"content-encoding": encoding}
+            return httpx.Response(200, content=body, headers=headers)
+        # A small compressed body that a server sent although it was asked for none.
+        compressed = gzip.compress(b" " * 1_000_000)
+        return httpx.Response(200, content=compressed, headers={"content-encoding": encoding})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http:
+        status, content = read_bounded(http, "GET", f"{_ISSUER}/answer", 64, headers={})
+
+    assert (status, content) == (200, expected)
+    assert requested == ["identity"]

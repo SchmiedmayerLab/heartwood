@@ -212,12 +212,14 @@ def read_bounded(
 ) -> tuple[int, bytes | None]:
     """Send a request and read at most ``limit`` bytes of its answer, or None beyond that.
 
-    The answer is asked for without content encoding, and the bound counts decoded bytes,
-    so a compressed answer cannot expand past it either.
+    The answer is asked for without content encoding, and one that names an encoding
+    anyway is refused unread, so no chunk can expand past the bound.
     """
     with http.stream(
         method, url, headers={**headers, "accept-encoding": "identity"}, **arguments
     ) as response:
+        if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+            return response.status_code, None
         content = bytearray()
         for chunk in response.iter_bytes():
             content += chunk
