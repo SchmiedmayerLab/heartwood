@@ -60,7 +60,10 @@ _REQUEST_BYTES = 4096
 _DOCUMENT = "console.html"
 # Every response carries these.
 _HEADERS = (
-    (b"content-security-policy", b"default-src 'self'; frame-ancestors 'none'"),
+    (
+        b"content-security-policy",
+        b"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    ),
     (b"x-frame-options", b"DENY"),
     (b"x-content-type-options", b"nosniff"),
     (b"referrer-policy", b"no-referrer"),
@@ -290,7 +293,10 @@ def create_app(
             response.status_code,
         )
         if response.status_code == 401:
-            # The control service refused the exchanged token itself.
+            # The control service refused the exchanged token itself, which is not used again.
+            if person.session is not None:
+                with person.session.lock:
+                    person.session.control = None
             raise _RefusedError(502, "the control service refused the console's token")
         try:
             answer = response.json()

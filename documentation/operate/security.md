@@ -388,7 +388,8 @@ A Gateway data plane that logs request paths with their query records the callba
 
 Pages and their assets load without the session cookie and carry no data; the page asks `GET /api/session` for the signed-in person and the CSRF token.
 A session ends with its refresh token, when Keycloak refuses a refresh, at a sign-out, and when the console restarts.
-The console keeps at most 1000 sessions and ends the least recently used beyond that.
+The console keeps at most five sessions of one person and 1000 in all, and ends the least recently used beyond either bound.
+A sign-in that creates no session after its code was redeemed, because its identity token does not verify or its `state` was used meanwhile, has its tokens revoked.
 
 ### Console Requests
 
@@ -398,7 +399,7 @@ A request that carries both the session cookie and an `Authorization` header is 
 The command line client sends a bearer token whose `aud` is exactly `heartwood-console`, as a string or a one-element list, whose authorized party is `heartwood-cli` and whose `typ` is `Bearer`.
 A token that also names a project's client or `account` is refused, so a token that a gateway accepts never reaches the console, and the reverse.
 The console exchanges the session's access token, or the bearer token, for a token of the control service with the scope `svc-control`, and the control service authorizes every call.
-Every response carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Strict-Transport-Security: max-age=31536000`; API and sign-in answers carry `Cache-Control: no-store`.
+Every response carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Strict-Transport-Security: max-age=31536000`; API and sign-in answers carry `Cache-Control: no-store`.
 
 ### Recent Sign-In
 

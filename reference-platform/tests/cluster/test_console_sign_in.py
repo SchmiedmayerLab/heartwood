@@ -91,7 +91,9 @@ def test_the_console_sets_host_only_cookies_and_its_security_headers(
     _served(browser)
     status, headers, _ = console.fetch(browser, f"{CONSOLE}/")
     assert status == 200
-    assert headers["content-security-policy"] == ["default-src 'self'; frame-ancestors 'none'"]
+    assert headers["content-security-policy"] == [
+        "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    ]
     assert headers["x-frame-options"] == ["DENY"]
     assert headers["x-content-type-options"] == ["nosniff"]
     assert headers["referrer-policy"] == ["no-referrer"]

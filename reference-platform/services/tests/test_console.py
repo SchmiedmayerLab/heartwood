@@ -66,6 +66,7 @@ class FakeKeycloak:
     issued: list[str] = field(default_factory=list)
     unavailable: bool = False
     nonce_override: str | None = None
+    revoked: list[str] = field(default_factory=list)
 
     def client(self) -> httpx.Client:
         return httpx.Client(
@@ -120,6 +121,9 @@ class FakeKeycloak:
         expected = base64.b64encode(f"{_CLIENT}:{_SECRET}".encode()).decode()
         assert request.headers["authorization"] == f"Basic {expected}"
         form = {name: values[0] for name, values in parse_qs(request.content.decode()).items()}
+        if request.url.path.endswith("/revoke"):
+            self.revoked.append(form["token"])
+            return httpx.Response(200)
         if request.url.path.endswith("/logout"):
             sid = self.refresh_tokens.get(form.get("refresh_token", ""))
             if sid is None or not self.sessions[sid].live:
@@ -159,6 +163,8 @@ class FakeControl:
 
     calls: list[tuple[str, str, dict[str, Any], bytes]] = field(default_factory=list)
     unreachable: bool = False
+    # Answers to send instead, first.
+    answers: list[httpx.Response] = field(default_factory=list)
 
     def client(self) -> httpx.Client:
         return httpx.Client(
@@ -172,6 +178,8 @@ class FakeControl:
         claims = jwt.decode(token, options={"verify_signature": False})
         self.calls.append((request.method, request.url.path, claims, request.content))
         assert claims["aud"] == "heartwood-control"
+        if self.answers:
+            return self.answers.pop(0)
         if time.time() - claims["auth_time"] > _BOUND_SECONDS:
             return httpx.Response(
                 403,
@@ -459,6 +467,65 @@ def test_an_identity_token_with_another_nonce_creates_no_session(console: Consol
     console.keycloak.nonce_override = "another-nonce"
     assert console.sign_in().headers["location"] == "/?sign-in=failed"
     assert console.client.get("/api/session").status_code == 401
+    # The redeemed code's tokens are revoked.
+    assert console.keycloak.revoked == [next(iter(console.keycloak.refresh_tokens))]
+
+
+def test_a_state_used_while_its_code_was_redeemed_revokes_the_tokens(
+    console: Console, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = console.client.get("/oauth/sign-in")
+    query = console.keycloak.authorize(started.headers["location"])
+    grant = Keycloak.grant
+
+    def concurrent(self: Keycloak, form: dict[str, str]) -> Any:  # noqa: ANN401
+        answer = grant(self, form)
+        # Another callback with the same state completed meanwhile.
+        console.sessions._used_states[query["state"]] = console.clock.now + 600
+        return answer
+
+    monkeypatch.setattr(Keycloak, "grant", concurrent)
+    assert console.client.get("/oauth/callback", params=query).headers["location"] == (
+        "/?sign-in=failed"
+    )
+    assert console.keycloak.revoked == list(console.keycloak.refresh_tokens)
+
+
+def test_one_person_keeps_at_most_five_sessions(tmp_path: Path) -> None:
+    console = _console(tmp_path)
+    cookies = []
+    for subject in [_ALICE] * 6 + ["subject-bob"]:
+        console.client.cookies.clear()
+        console.sign_in(subject)
+        cookies.append(console.client.cookies[SESSION_COOKIE])
+    live = [
+        TestClient(
+            console.client.app,
+            base_url=ORIGIN,
+            cookies={SESSION_COOKIE: value},
+            follow_redirects=False,
+        )
+        .get("/api/session")
+        .status_code
+        for value in cookies
+    ]
+    # Alice's oldest session ended; the other person's is untouched.
+    assert live == [401, 200, 200, 200, 200, 200, 200]
+
+
+def test_a_control_token_that_the_control_service_refuses_is_not_used_again(
+    console: Console,
+) -> None:
+    console.sign_in()
+    csrf = console.csrf()
+    console.control.answers.append(httpx.Response(401, json={"error": "authentication failed"}))
+    first = console.change("/api/operations", {}, **{"x-heartwood-csrf": csrf})
+    assert first.status_code == 502
+    exchanges = console.keycloak.grants.count("urn:ietf:params:oauth:grant-type:token-exchange")
+    assert console.change("/api/operations", {}, **{"x-heartwood-csrf": csrf}).status_code == 200
+    assert console.keycloak.grants.count("urn:ietf:params:oauth:grant-type:token-exchange") == (
+        exchanges + 1
+    )
 
 
 def test_an_expired_transaction_creates_no_session(console: Console) -> None:
@@ -700,7 +767,10 @@ def test_an_old_command_line_sign_in_gets_the_fresh_sign_in_url(console: Console
 @pytest.mark.parametrize(
     ("header", "value"),
     [
-        ("content-security-policy", "default-src 'self'; frame-ancestors 'none'"),
+        (
+            "content-security-policy",
+            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
         ("x-frame-options", "DENY"),
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),

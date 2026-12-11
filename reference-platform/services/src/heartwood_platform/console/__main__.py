@@ -13,7 +13,7 @@ import ssl
 import sys
 from pathlib import Path
 from typing import Any, Self
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -86,7 +86,7 @@ def build(settings: Settings) -> ASGIApp:
     realm = settings.keycloak.realm
 
     def keys() -> dict[str, Any]:
-        response = provider.get(f"/realms/{realm}/protocol/openid-connect/certs")
+        response = provider.get(f"/realms/{quote(realm, safe='')}/protocol/openid-connect/certs")
         response.raise_for_status()
         document = response.json()
         if not isinstance(document, dict):
