@@ -261,13 +261,23 @@ class _Console:
         return response
 
     def _refused(self, response: httpx.Response, *, changing: bool) -> NoReturn:
+        status = response.status_code
+        again = ""
+        if status == 401:
+            again = "; run the command again to sign in anew"
+        elif changing and status in {502, 503, 504}:
+            # The console, or the route in front of it, stops waiting before a launch ends.
+            again = (
+                "; the change may still complete, so check with `heartwood platform sessions` "
+                "or `requests`"
+            )
         try:
             answer = response.json()
         except ValueError:
             answer = None
         if not isinstance(answer, dict):
-            raise PlatformCommandError(f"the console answered {response.status_code}")
-        if response.status_code == 403 and answer.get("code") == SIGN_IN_NOT_RECENT:
+            raise PlatformCommandError(f"the console answered {status}{again}")
+        if status == 403 and answer.get("code") == SIGN_IN_NOT_RECENT:
             url = answer.get("sign_in_url")
             # Only the console's own sign-in is offered as the place to sign in again.
             offered = (
@@ -281,19 +291,8 @@ class _Console:
             raise _NotRecentError(offered)
         error = answer.get("error")
         reason = display_safe_text(error)[:500] if isinstance(error, str) and error else None
-        again = ""
-        if response.status_code == 401:
-            again = "; run the command again to sign in anew"
-        elif changing and response.status_code in {502, 503, 504}:
-            # The console stops waiting for the control service before a launch ends.
-            again = (
-                "; the change may still complete, so check with `heartwood platform sessions` "
-                "or `requests`"
-            )
         raise PlatformCommandError(
-            f"the console answered {response.status_code}"
-            + (f": {reason}" if reason else "")
-            + again
+            f"the console answered {status}" + (f": {reason}" if reason else "") + again
         )
 
 

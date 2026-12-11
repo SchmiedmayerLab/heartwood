@@ -373,6 +373,7 @@ def test_a_stale_request_is_not_approved(
             httpx.Response(502, json={"error": "the control service is unavailable"}),
             "unavailable; the change may still complete",
         ),
+        (httpx.Response(504, text="upstream timeout"), "answered 504; the change may still"),
         (
             httpx.Response(401, json={"error": "authentication failed"}),
             "answered 401: authentication failed; run the command again",
