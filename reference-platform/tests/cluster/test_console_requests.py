@@ -118,6 +118,7 @@ def _allocated(cluster: Cluster, pod: str, agent: Agent) -> str:
 
     A proposal of the current amount is refused, so a second amount is asked for then.
     """
+    refused: object = None
     for amount in ("1", "2"):
         status, proposed = request(
             cluster,
@@ -128,12 +129,13 @@ def _allocated(cluster: Cluster, pod: str, agent: Agent) -> str:
             {"project_id": "demo", "change": _change(amount)},
         )
         if status == 409:
+            refused = proposed
             continue
         assert status == 200, proposed
         found = re.search(rf"changes from (\S+) to {amount} ", proposed["effects"][0])
         assert found is not None, proposed["effects"]
         return found.group(1)
-    raise AssertionError("no proposal named the allocation")
+    raise AssertionError(f"no proposal named the allocation: {refused}")
 
 
 def _submit(cluster: Cluster, pod: str, agent: Agent, amount: str | None = None) -> str:
