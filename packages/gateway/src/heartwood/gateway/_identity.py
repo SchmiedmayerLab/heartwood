@@ -470,9 +470,16 @@ class IdentityAccess:
                         return
 
     def start_session_checks(self) -> None:
-        """Run ``check_sessions`` at the manifest's interval on a thread until stopped."""
+        """Run ``check_sessions`` at the manifest's interval on a thread until stopped.
+
+        Raises ``RuntimeError`` while the thread of an earlier start still waits for the
+        provider, so at most one checker runs.
+        """
         if self._checker is not None:
-            return
+            if self._checker.is_alive() and self._checks_stopped.is_set():
+                raise RuntimeError("the earlier sign-in checks have not stopped")
+            if self._checker.is_alive():
+                return
         self._checks_stopped.clear()
 
         def run() -> None:
@@ -495,7 +502,8 @@ class IdentityAccess:
         self._checks_stopped.set()
         if self._checker is not None:
             self._checker.join(timeout=_PROVIDER_TIMEOUT_SECONDS)
-            self._checker = None
+            if not self._checker.is_alive():
+                self._checker = None
 
     def display_name(self, headers: Mapping[str, tuple[str, ...]]) -> str | None:
         """Return the name of the browser sign-in that the request's capability belongs to.

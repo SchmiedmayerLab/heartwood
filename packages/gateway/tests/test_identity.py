@@ -1832,6 +1832,34 @@ def test_a_request_that_waits_too_long_for_another_check_is_refused(
         assert blocked.result() == _ACTOR
 
 
+def test_stopping_the_checks_waits_at_most_one_provider_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_identity, "_PROVIDER_TIMEOUT_SECONDS", 0.3)
+    provider = _Provider()
+    access = _access(tmp_path, provider, clock=time.monotonic, session_check_seconds=1)
+    capability, _ = _sign_in(access, provider)
+    assert access.capability_active(capability)
+    provider.refresh_delay = 3.0
+    access.start_session_checks()
+    deadline = time.monotonic() + 10
+    while not provider.refreshes:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+    started = time.monotonic()
+    access.stop_session_checks()
+
+    assert time.monotonic() - started < 1.5
+    # The thread that still waits for the provider is kept, so no second one starts.
+    with pytest.raises(RuntimeError):
+        access.start_session_checks()
+    while any(thread.name == "heartwood-session-checks" for thread in threading.enumerate()):
+        time.sleep(0.05)
+    access.start_session_checks()
+    access.stop_session_checks()
+
+
 def test_a_background_round_continues_after_a_fast_failure(tmp_path: Path) -> None:
     provider = _Provider()
     clock = _Clock()
