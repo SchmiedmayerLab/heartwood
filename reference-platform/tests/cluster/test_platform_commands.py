@@ -51,6 +51,7 @@ _PYTHON = "/opt/heartwood/.venv/bin/python"
 # Runs the command under a pseudo-terminal and exits with its status.
 _TERMINAL = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))"
 _VERIFICATION = re.compile(r"Open (https://\S+)")
+_CODE = re.compile(r"Open https://\S+\s+and confirm the code \S+")
 
 
 @pytest.fixture(scope="module")
@@ -71,6 +72,8 @@ def terminal(cluster: Cluster) -> Iterator[str]:
     )
     assert result.returncode == 0, result.stderr
     configuration = json.loads(json.loads(result.stdout)["data"]["configuration.json"])
+    if "gateways" not in configuration:
+        pytest.skip("the control service does not run the session gateways")
     image = configuration["gateways"]["image"]
     pod = {
         "apiVersion": "v1",
@@ -150,7 +153,8 @@ def _platform(
         "/etc/platform-ca/ca.crt",
     ]
     asked = False
-    with tempfile.TemporaryFile() as output:
+    # kubectl appends, so a write never lands where the poll below last read.
+    with tempfile.TemporaryFile("a+b") as output:
         process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT
         )
@@ -181,7 +185,7 @@ def _platform(
 
 def _shown(output: str) -> str:
     """Return the output without the verification URL and its user code."""
-    return _VERIFICATION.sub("Open <verification URL>", output)[-1500:]
+    return _CODE.sub("Open <verification URL> and confirm <code>", output)[-1500:]
 
 
 def _until(description: str, check: Callable[[], bool], timeout: float) -> None:
