@@ -623,6 +623,7 @@ describe("ConsoleRequests", () => {
     );
     expect(timeout).toHaveBeenCalledWith(decisionTimeoutMilliseconds);
     expect(decisionTimeoutMilliseconds).toBeGreaterThan(60000);
+    expect(decisionTimeoutMilliseconds).toBeLessThan(90000);
     // The review waits for the answer and holds the other requests.
     expect(
       within(
