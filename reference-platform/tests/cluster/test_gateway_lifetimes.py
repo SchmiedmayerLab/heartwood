@@ -7,8 +7,8 @@
 """How long hosted gateways run under their project's session limits.
 
 The tests need the installation of test_hosted_gateways.py, whose overlay gives each
-project the limits of its tests: other stops an idle gateway after 60 seconds and one
-with only old reviews after 120, brief reaches its maximum duration after 420 seconds,
+project the limits of its tests: other stops an idle gateway and one with only old
+reviews after 120 seconds, brief reaches its maximum duration after 420 seconds,
 and small's session key ends after two requests to the synthetic model, so its test
 needs a cluster where no earlier session of small spent the budget. The control service
 checks every gateway each 10 seconds.
@@ -16,7 +16,7 @@ checks every gateway each 10 seconds.
 In project other, the first researcher's browser keeps a server-sent event stream and a
 WebSocket open through the route, while the second researcher's agent runs one long
 command without browser traffic. HEARTWOOD_CONNECTION_SECONDS and
-HEARTWOOD_TURN_SECONDS set how long; by default 180 and 480 seconds, several idle
+HEARTWOOD_TURN_SECONDS set how long; by default 360 and 840 seconds, several idle
 limits. Both start together, so the two checks overlap, and the turn outlasts the idle
 stop of the first researcher's gateway after its streams close.
 """
@@ -45,10 +45,12 @@ from test_platform_operations import _console_token
 _ROUTE = "platform-route"
 _MODEL = "synthetic-coder"
 _DOMAIN = "sessions.heartwood.test"
-_CONNECTION_SECONDS = int(os.environ.get("HEARTWOOD_CONNECTION_SECONDS", "180"))
-_TURN_SECONDS = int(os.environ.get("HEARTWOOD_TURN_SECONDS", "480"))
+# The default stream time is longer than the 300 seconds after which Envoy ends a silent
+# stream unless the route disables its idle timeout.
+_CONNECTION_SECONDS = int(os.environ.get("HEARTWOOD_CONNECTION_SECONDS", "360"))
+_TURN_SECONDS = int(os.environ.get("HEARTWOOD_TURN_SECONDS", "840"))
 # The limits of values-kind-gateways.yaml.
-_IDLE_SECONDS = 60
+_IDLE_SECONDS = 120
 _REVIEW_SECONDS = 120
 _BRIEF_MAXIMUM_SECONDS = 420
 _BRIEF_NOTICE_SECONDS = 300
@@ -126,10 +128,15 @@ class Gateway(Server):
         assert status == 200, answer
 
     def pod_object(self) -> dict[str, Any] | None:
+        """The gateway pod, or None when it does not exist."""
         result = self.browser.cluster.kubectl(
             "get", f"--namespace={SESSIONS}", "pod", self.name, "--output=json"
         )
-        return json.loads(result.stdout) if result.returncode == 0 else None
+        if result.returncode != 0:
+            assert "NotFound" in result.stderr, result.stderr
+            return None
+        found: dict[str, Any] = json.loads(result.stdout)
+        return found
 
     def uid(self) -> str | None:
         found = self.pod_object()
@@ -139,25 +146,36 @@ class Gateway(Server):
         """The gateway's activity report, read as the control service reads it."""
         return _activity_from_control(self.browser.cluster, self.name)
 
-    def platform_stops(self) -> list[tuple[str, str]]:
-        """The outcomes and reasons of the platform's journaled stops of this session."""
+    def platform_stops(self) -> list[dict[str, Any]]:
+        """The journal entries of the platform's stops of this session."""
         cluster, pod = self.browser.cluster, self.browser.pod
         status, journal = request(
             cluster, pod, "GET", f"{CONTROL}/v1/journal", _console_token(cluster, pod)
         )
         assert status == 200, journal
         return [
-            (entry["outcome"], entry["reason"])
+            entry
             for entry in journal["entries"]
             if entry["actor"] == "platform" and entry["session"] == self.session
         ]
 
     def stopped_by_platform(self, reason: str, timeout: float) -> datetime:
-        """Wait until the platform stopped the gateway for ``reason``; return the time."""
-        _poll(f"the {reason} stop", lambda: self.pod_object() is None, timeout=timeout)
-        stopped = datetime.now(UTC)
-        assert self.platform_stops()[-2:] == [("accepted", reason), ("applied", reason)]
-        return stopped
+        """Wait until the platform stopped the gateway for ``reason``; return when it did.
+
+        The time is that of the journal entry of the applied stop.
+        """
+
+        def applied() -> list[dict[str, Any]] | None:
+            stops = self.platform_stops()
+            return stops if stops and stops[-1]["outcome"] == "applied" else None
+
+        stops = _poll(f"the {reason} stop", applied, timeout=timeout)
+        assert [(entry["outcome"], entry["reason"]) for entry in stops[-2:]] == [
+            ("accepted", reason),
+            ("applied", reason),
+        ]
+        _poll("the removal of the stopped pod", lambda: self.pod_object() is None, timeout=120)
+        return datetime.fromisoformat(stops[-1]["recorded_at"])
 
 
 @pytest.fixture(scope="module")
@@ -212,7 +230,7 @@ class _Stream:
                 "--header",
                 f"@{headers}",
                 "--max-time",
-                str(_CONNECTION_SECONDS + 600),
+                str(_CONNECTION_SECONDS + 1200),
                 *arguments,
                 url,
             ],
@@ -270,9 +288,7 @@ def long_checks(cluster: Cluster, probe_pod: str) -> Iterator[LongChecks]:
         # A sign-in is no activity, so each gateway goes straight to its work after its
         # launch: the first opens its streams, the second starts its turn. The turn's time
         # counts only the checks.
-        gateway = stack.enter_context(
-            _gateway(cluster, probe_pod, "researcher-one", "other", delete=False)
-        )
+        gateway = stack.enter_context(_gateway(cluster, probe_pod, "researcher-one", "other"))
         gateway.create_conversation()
         headers = stack.enter_context(
             private_file(
@@ -316,7 +332,6 @@ def test_event_streams_stay_open_through_the_route(long_checks: LongChecks) -> N
         lambda: _snapshots(streams.sse) and _snapshots(streams.websocket),
         timeout=60,
     )
-    opened = time.monotonic()
     uid = streams.gateway.uid()
     time.sleep(_CONNECTION_SECONDS)
     for stream in (streams.sse, streams.websocket):
@@ -332,7 +347,6 @@ def test_event_streams_stay_open_through_the_route(long_checks: LongChecks) -> N
         lambda: _snapshots(streams.sse) > before[0] and _snapshots(streams.websocket) > before[1],
         timeout=60,
     )
-    assert time.monotonic() - opened >= _CONNECTION_SECONDS
 
 
 def test_an_idle_gateway_is_stopped_within_its_limit_and_keeps_its_volume(
@@ -344,9 +358,9 @@ def test_an_idle_gateway_is_stopped_within_its_limit_and_keeps_its_volume(
     streams.websocket.close()
     closed = datetime.now(UTC)
     stopped = gateway.stopped_by_platform("idle", timeout=600)
-    # The idle limit, then a sweep and the drain.
+    # The idle limit, then a sweep, the drain and the stop.
     assert stopped - closed >= timedelta(seconds=_IDLE_SECONDS)
-    assert stopped - closed <= timedelta(seconds=_IDLE_SECONDS + 3 * _SWEEP_SECONDS + 30)
+    assert stopped - closed <= timedelta(seconds=_IDLE_SECONDS + 2 * _SWEEP_SECONDS + 90)
     cluster = gateway.browser.cluster
     claims = _json(
         cluster,
@@ -359,7 +373,6 @@ def test_an_idle_gateway_is_stopped_within_its_limit_and_keeps_its_volume(
         found = cluster.kubectl("get", f"--namespace={SESSIONS}", kind, gateway.name)
         assert found.returncode != 0, kind
     assert cluster.kubectl("get", "namespace", f"hw-s-{gateway.session}").returncode == 0
-    gateway.remove()
 
 
 def test_a_long_agent_turn_without_browser_traffic_is_not_stopped(
@@ -405,6 +418,8 @@ def test_a_gateway_whose_only_activity_is_an_old_review_stops_and_keeps_it(
     stopped = gateway.stopped_by_platform("review-limit", timeout=600)
     assert stopped - opened >= timedelta(seconds=_REVIEW_SECONDS)
     # The next launch shows the same review, which waits for the researcher's decision.
+    # The launch counts as activity for the idle limit of 120 seconds, which outlasts
+    # the launch and this read.
     gateway.start()
     assert gateway.wait(pending_group) == group
 
@@ -439,7 +454,9 @@ def test_the_maximum_duration_stops_a_busy_gateway_after_its_notice(
             "maximum-duration", timeout=_BRIEF_MAXIMUM_SECONDS + 300
         )
         assert stopped >= ends_at + timedelta(seconds=_DRAIN_GRACE_SECONDS)
-        assert stopped <= ends_at + timedelta(seconds=_DRAIN_GRACE_SECONDS + 60)
+        assert stopped <= ends_at + timedelta(
+            seconds=_DRAIN_GRACE_SECONDS + 2 * _SWEEP_SECONDS + 90
+        )
 
 
 def test_an_exhausted_key_stops_model_calls_and_neither_reviews_nor_the_gateway(

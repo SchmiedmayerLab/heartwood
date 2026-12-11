@@ -147,8 +147,8 @@ jobs:
       worker: ${{ steps.receipt.outputs.worker }}
     if: needs.scope.outputs.required == 'true'
     runs-on: ${{ matrix.runner }}
-    # The gateways stage on main runs its two-hour agent turn.
-    timeout-minutes: ${{ matrix.stage == 'gateways' && inputs.published-images && 210 || 60 }}
+    # The gateways stage waits for its long checks, on main for its two-hour agent turn.
+    timeout-minutes: ${{ matrix.stage == 'gateways' && (inputs.published-images && 210 || 75) || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -357,10 +357,10 @@ jobs:
         working-directory: reference-platform/services
         env:
           TESTS: ${{ matrix.tests }}
-          # On main, the event streams stay open for 30 minutes and the agent turn runs
-          # for two hours; a pull request checks both over a few idle limits.
-          HEARTWOOD_CONNECTION_SECONDS: ${{ inputs.published-images && 1800 || 180 }}
-          HEARTWOOD_TURN_SECONDS: ${{ inputs.published-images && 7200 || 480 }}
+          # How long the gateways stage holds its event streams open and runs its agent
+          # turn: 30 minutes and two hours on main, several idle limits in a pull request.
+          HEARTWOOD_CONNECTION_SECONDS: ${{ inputs.published-images && 1800 || 360 }}
+          HEARTWOOD_TURN_SECONDS: ${{ inputs.published-images && 7200 || 840 }}
           PUBLISHED_IMAGE_RECORD: >-
             ${{ inputs.published-images && matrix.stage == 'hosted' &&
             format('{0}/test-results/kubernetes-qualification/published-images.json', github.workspace) || '' }}

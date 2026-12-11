@@ -11,7 +11,7 @@
 # The projects replace those of values-kind.yaml with the ones the gateway tests use,
 # each with the session limits of its tests: demo keeps the long deployment limits, so
 # the checks of a running gateway finish before any stop; other stops idle gateways
-# after one minute and gateways with only old reviews after two; brief reaches its
+# and gateways with only old reviews after two minutes; brief reaches its
 # maximum duration after seven minutes; small ends the session key's budget after two
 # requests to the synthetic model.
 projects:
@@ -32,7 +32,7 @@ projects:
     budgets:
       inference: "5"
     sessionLimits:
-      idleSeconds: 60
+      idleSeconds: 120
       reviewSeconds: 120
   - id: brief
     billingAttributionRef: synthetic-grant-brief
@@ -68,10 +68,10 @@ control:
     # The pod network of the kind cluster, from which the data plane connects.
     trustedProxySources:
       - 10.244.0.0/16
-    # Four hours, longer than the longest check of a running gateway.
     limits:
       idleSeconds: 3600
       reviewSeconds: 3600
+      # Four hours, longer than the longest check of a running gateway.
       maximumSeconds: 14400
       drainGraceSeconds: 60
       noticeSeconds: 300

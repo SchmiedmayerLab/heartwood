@@ -83,7 +83,7 @@ def test_the_overlay_configures_the_control_service_to_run_the_gateways(
     merged = {project.id: project.session_limits for project in settings.projects}
     assert merged["demo"] is None
     assert merged["other"] is not None
-    assert (merged["other"].idle_seconds, merged["other"].review_seconds) == (60, 120)
+    assert (merged["other"].idle_seconds, merged["other"].review_seconds) == (120, 120)
     assert merged["brief"] is not None
     assert (merged["brief"].maximum_seconds, merged["brief"].notice_seconds) == (420, 300)
     assert str(gateways.activity.certificate_file).startswith("/etc/heartwood-control/activity/")
@@ -302,4 +302,4 @@ def test_the_launch_and_the_culler_use_the_same_session_limits(
     limits = cast(Callable[[str], SessionLimits], calls["LaunchService"][1]["limits"])
     assert calls["GatewayCuller"][0][3] is limits
     assert limits("demo").notice_seconds == 300
-    assert limits("other").idle_seconds == 60
+    assert limits("other").idle_seconds == 120
