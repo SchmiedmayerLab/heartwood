@@ -6,8 +6,9 @@
 
 """Session namespaces that the control service provisions with its own credentials.
 
-A ServiceAccount hub in heartwood-sessions stands in for the spawner. The negative
-cases send requests from inside the control service's pod, with its token.
+The researchers launch with console tokens, and each launch's fields are read from
+launch.json in the session's gateway Secret. The negative cases send requests from inside
+the control service's pod, with its token.
 """
 
 from __future__ import annotations
@@ -18,14 +19,12 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from identity import curl, researcher
+from identity import delete
+from identity import launch as launch_session
 from kube import PROBE_CA, Cluster
 
 _SESSIONS = "heartwood-sessions"
 _PLATFORM = "heartwood-platform"
-_CONTROL = "https://heartwood-control.heartwood-platform.svc.cluster.local:8443"
-_FIRST = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001"
-_SECOND = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0002"
 _POLICY = "ValidatingAdmissionPolicy 'heartwood-control-scope'"
 _RBAC = "rbac.authorization.k8s.io"
 
@@ -76,29 +75,6 @@ def _names(cluster: Cluster, kind: str, namespace: str) -> set[str]:
     return {item["metadata"]["name"] for item in items}
 
 
-def _call(cluster: Cluster, method: str, subject: str, project: str) -> tuple[int, Any]:
-    token = cluster.kubectl(
-        "create", "token", "hub", f"--namespace={_PLATFORM}", "--audience=heartwood-control"
-    )
-    assert token.returncode == 0, token.stderr
-    output = curl(
-        cluster,
-        "hw-session-probe",
-        "--max-time",
-        "240",
-        "--request",
-        method,
-        "--header",
-        "@-",
-        "--write-out",
-        "\n%{http_code}",
-        f"{_CONTROL}/v1/researchers/{researcher(subject)}/projects/{project}/launch",
-        text_input=f"Authorization: Bearer {token.stdout.strip()}",
-    )
-    body, _, status = output.rpartition("\n")
-    return int(status), json.loads(body) if body else None
-
-
 @pytest.fixture(scope="module")
 def launch(cluster: Cluster, probe_image: str) -> Iterator[dict[str, Any]]:
     """Launch one session and delete every session of the module afterwards."""
@@ -107,11 +83,9 @@ def launch(cluster: Cluster, probe_image: str) -> Iterator[dict[str, Any]]:
         "wait", f"--namespace={_SESSIONS}", "--for=condition=Ready", "pod/hw-session-probe"
     )
     assert ready.returncode == 0, ready.stderr
-    status, body = _call(cluster, "PUT", _FIRST, "demo")
-    assert status == 200, body
-    yield body
-    for subject in (_FIRST, _SECOND):
-        _call(cluster, "DELETE", subject, "demo")
+    yield launch_session(cluster, "hw-session-probe", "researcher-one", "demo")
+    for username in ("researcher-one", "researcher-two"):
+        delete(cluster, "hw-session-probe", username, "demo")
     cluster.kubectl(
         "delete",
         f"--namespace={_SESSIONS}",
@@ -258,9 +232,8 @@ def test_relaunch_keeps_the_namespace_the_key_and_the_running_gateway(
     # The certificate Job is removed some time after it finishes. A relaunch after
     # that applies it again.
     cluster.kubectl("delete", f"--namespace={namespace}", "job/openshell-certgen", "--wait")
-    status, again = _call(cluster, "PUT", _FIRST, "demo")
+    again = launch_session(cluster, "hw-session-probe", "researcher-one", "demo")
 
-    assert status == 200, again
     assert {**again, "launch_context": None} == {**launch, "launch_context": None}
     assert state() == before
 
@@ -268,8 +241,7 @@ def test_relaunch_keeps_the_namespace_the_key_and_the_running_gateway(
 def test_sessions_are_separate_and_the_node_reader_follows_them(
     cluster: Cluster, launch: dict[str, Any]
 ) -> None:
-    status, second = _call(cluster, "PUT", _SECOND, "demo")
-    assert status == 200, second
+    second = launch_session(cluster, "hw-session-probe", "researcher-two", "demo")
     assert second["namespace"] != launch["namespace"]
 
     def subjects() -> set[str]:
@@ -283,7 +255,8 @@ def test_sessions_are_separate_and_the_node_reader_follows_them(
     )
     assert allowed.stdout.strip() == "no"
 
-    assert _call(cluster, "DELETE", _SECOND, "demo")[0] == 204
+    status, answer = delete(cluster, "hw-session-probe", "researcher-two", "demo")
+    assert status == 200, answer
     gone = cluster.kubectl(
         "wait", "--for=delete", f"namespace/{second['namespace']}", "--timeout=180s"
     )

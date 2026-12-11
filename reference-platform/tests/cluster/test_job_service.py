@@ -27,15 +27,13 @@ from typing import Any
 import pytest
 from heartwood_platform.jobs.tes import TesExecutorSpec, TesOutput, TesResources, TesTask
 from identity import (
-    FIRST,
     SESSIONS,
     exchange,
-    launch_url,
+    launch,
     probe,
     request,
     secret,
     sign_in,
-    spawner_token,
 )
 from jobs import (
     TASK_IMAGE,
@@ -61,21 +59,18 @@ class Researcher:
         self.sessions: dict[str, str] = {}
         self.tokens: dict[str, str] = {}
         for project in ("demo", "other"):
-            status, launch = request(
-                cluster, pod, "PUT", launch_url(FIRST, project), spawner_token(cluster)
-            )
-            assert status == 200, launch
+            launched = launch(cluster, pod, "researcher-one", project)
             client = {
-                "client_id": launch["client_id"],
+                "client_id": launched["client_id"],
                 "client_secret": secret(
-                    cluster, SESSIONS, f"hw-gw-{launch['session']}", "keycloak-client-secret"
+                    cluster, SESSIONS, f"hw-gw-{launched['session']}", "keycloak-client-secret"
                 ),
             }
             signed_in = sign_in(
                 cluster,
                 pod,
                 username="researcher-one",
-                redirect_uri=launch["redirect_uri"],
+                redirect_uri=launched["redirect_uri"],
                 **client,
             )
             status, exchanged = exchange(
@@ -87,7 +82,7 @@ class Researcher:
                 **client,
             )
             assert status == 200, exchanged.get("error_description")
-            self.sessions[project] = launch["session"]
+            self.sessions[project] = launched["session"]
             self.tokens[project] = exchanged["access_token"]
 
     def call(
