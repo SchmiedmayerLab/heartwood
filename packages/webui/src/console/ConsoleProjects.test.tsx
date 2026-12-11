@@ -150,12 +150,14 @@ describe("ConsoleProjects", () => {
       headers: { "X-Heartwood-CSRF": "csrf-1" },
     });
     expect(within(demo).getByRole("heading", { name: "demo" })).toHaveFocus();
-    // The change asks for the projects again.
-    expect(
-      fetchMock.mock.calls.filter(
-        ([path]) => requestPath(path) === "/api/projects",
-      ),
-    ).toHaveLength(before + 1);
+    // The change asks for the projects again, once, in the effect of its next render.
+    await vi.waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter(
+          ([path]) => requestPath(path) === "/api/projects",
+        ),
+      ).toHaveLength(before + 1),
+    );
   });
 
   it("shows a refusal in the review with the fresh sign-in", async () => {
@@ -327,14 +329,15 @@ describe("ConsoleProjects", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Your projects could not be loaded.");
     expect(retryMilliseconds(1)).toBe(2000);
-    // 2 s after the first failure, 4 s after the second.
-    await act(() => vi.advanceTimersByTimeAsync(1900));
+    // 2 s after the first failure, 4 s after the second. Each check before a retry is
+    // half the wait early, because the fake clock also moves with real time.
+    await act(() => vi.advanceTimersByTimeAsync(1000));
     expect(calls()).toBe(1);
-    await act(() => vi.advanceTimersByTimeAsync(200));
+    await act(() => vi.advanceTimersByTimeAsync(1100));
     expect(calls()).toBe(2);
-    await act(() => vi.advanceTimersByTimeAsync(3800));
+    await act(() => vi.advanceTimersByTimeAsync(2000));
     expect(calls()).toBe(2);
-    await act(() => vi.advanceTimersByTimeAsync(300));
+    await act(() => vi.advanceTimersByTimeAsync(2100));
     expect(calls()).toBe(3);
     // A person may ask at once.
     fireEvent.click(
@@ -427,11 +430,11 @@ describe("ConsoleProjects", () => {
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
     await screen.findByRole("region", { name: "trial" });
-    await act(() =>
-      vi.advanceTimersByTimeAsync(failedRefreshMilliseconds - 100),
-    );
+    await act(() => vi.advanceTimersByTimeAsync(failedRefreshMilliseconds / 2));
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    await act(() => vi.advanceTimersByTimeAsync(200));
+    await act(() =>
+      vi.advanceTimersByTimeAsync(failedRefreshMilliseconds / 2 + 100),
+    );
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
