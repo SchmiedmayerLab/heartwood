@@ -21,7 +21,6 @@ import argparse
 import contextlib
 import json
 import sys
-import termios
 from pathlib import Path
 from typing import Literal, NoReturn
 from urllib.parse import urlsplit
@@ -336,6 +335,8 @@ def _console_origin(value: str) -> str:
 
 def _confirm(question: str) -> bool:
     # Only an answer typed after the prompt counts; input typed ahead of it is discarded.
+    import termios  # POSIX only, like the terminal it flushes.
+
     with contextlib.suppress(OSError, ValueError, termios.error):
         termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
     print(f"{question} Type yes to confirm: ", end="", file=sys.stderr, flush=True)
@@ -394,7 +395,9 @@ def _decide(api: _Console, number: int, decision: str) -> None:
         else f"Request {number} was decided."
     )
     invitation = answer.get("invitation")
-    if isinstance(invitation, dict):
+    if isinstance(invitation, dict) and all(
+        isinstance(invitation.get(name), str) for name in ("id", "code", "expires_at")
+    ):
         # The decision's answer is the only place where the platform shows the code.
         fields = [display_safe_text(invitation.get(name)) for name in ("id", "code", "expires_at")]
         print(f"Invitation {fields[0]}: code {fields[1]}, expires {fields[2]}")

@@ -50,7 +50,8 @@ _POD = "hw-platform-commands"
 _PYTHON = "/opt/heartwood/.venv/bin/python"
 # Runs the command under a pseudo-terminal and exits with its status.
 _TERMINAL = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))"
-_VERIFICATION = re.compile(r"^Open (https://\S+)$", re.MULTILINE)
+# The newline after the address shows that the line arrived whole.
+_VERIFICATION = re.compile(r"^Open (https://\S+)(?=\n)", re.MULTILINE)
 _CODE = re.compile(r"^Open https://\S+\nand confirm the code \S+$", re.MULTILINE)
 _PROMPT = "Type yes to confirm: "
 

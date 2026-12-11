@@ -171,7 +171,7 @@ def platform(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Platform:
 def terminal(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> _Terminal:
     standard_input = _Terminal(capsys)
     monkeypatch.setattr("sys.stdin", standard_input)
-    monkeypatch.setattr("heartwood.cli._platform.termios.tcflush", standard_input.flush_input)
+    monkeypatch.setattr("termios.tcflush", standard_input.flush_input)
     return standard_input
 
 
