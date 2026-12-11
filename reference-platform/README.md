@@ -420,6 +420,7 @@ Every price applies to every project, because `SkuPriceEligibility` must be `{"I
 
 With `console.enabled`, the chart runs the platform console from the platform services image, on the host `console.host`, behind the Gateway of `control.gateways`, which it requires.
 Its HTTPRoute attaches to the Gateway's listener `console.listener`; when the chart creates the Gateway, it adds that listener for the host, with a certificate of the platform CA that also names the session hosts.
+The route allows a request 90 seconds, longer than the 60 seconds that the console waits for the control service, because a session launch or deletion takes longer than the data plane's default timeout.
 The data plane verifies the console's serving certificate against the platform CA, as for the session gateways.
 The console is one replica and keeps its sessions in memory, so a restart signs everyone out.
 Its ServiceAccount has no role and no token, and the pod mounts only the client secret of `heartwood-console` and its serving certificate: the console holds no Kubernetes, identity-administration or inference credential.
