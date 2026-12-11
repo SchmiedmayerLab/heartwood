@@ -80,6 +80,19 @@ def test_a_console_token_carries_its_email_claim_and_whether_it_is_verified(
 
 
 @pytest.mark.parametrize(
+    ("auth_time", "expected"),
+    [(1_700_000_000, 1_700_000_000), (None, None), ("1700000000", None), (True, None)],
+)
+def test_a_console_token_carries_the_time_of_the_last_password_entry(
+    key: SigningKey, auth_time: object, expected: int | None
+) -> None:
+    console = ResearcherTokens(ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console")
+    caller = console.verify_caller(key.token(azp="heartwood-console", auth_time=auth_time))
+    assert isinstance(caller, ConsoleUser)
+    assert caller.auth_time == expected
+
+
+@pytest.mark.parametrize(
     "changes",
     [
         {"iss": "https://other.example.test/realms/heartwood"},
