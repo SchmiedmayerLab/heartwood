@@ -438,6 +438,7 @@
         "administrators",
         "requests",
         "invitations",
+        "sessionCheckSeconds",
         "consoleOrigin",
         "gateways"
       ],
@@ -537,6 +538,11 @@
               "maximum": 720
             }
           }
+        },
+        "sessionCheckSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
         },
         "consoleOrigin": {
           "type": "string",

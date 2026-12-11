@@ -698,6 +698,13 @@ def test_sandbox_image_repository_is_passed_to_the_control_service(
     assert sessions["openshell_repository"] == repository
 
 
+@pytest.mark.parametrize(("values", "seconds"), [("values-gke.yaml", 30), ("values-kind.yaml", 5)])
+def test_hosted_gateways_check_sign_ins_at_the_chart_interval(values: str, seconds: int) -> None:
+    config = _named(_render(values), "ConfigMap", "heartwood-control")
+    configuration = json.loads(config["data"]["configuration.json"])
+    assert configuration["hosted"]["session_check_seconds"] == seconds
+
+
 def test_control_service_configuration_holds_the_registry(objects: list[dict[str, Any]]) -> None:
     config = _named(objects, "ConfigMap", "heartwood-control")
     configuration = json.loads(config["data"]["configuration.json"])

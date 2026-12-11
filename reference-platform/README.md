@@ -739,6 +739,7 @@ Back up the Secret with the deployment's other credentials: a lost or replaced k
 After replacing the key, restart the control service; a gateway keeps recording under the earlier key until its server starts again, which writes the new key into its Secret.
 
 The control service writes the gateway's deployment manifest into the Secret: the identity of the researcher and the project client, the worker on the Kubernetes driver in the session namespace, the model route, and the control service as the `[planning]` service.
+The `[identity]` table carries `control.sessionCheckSeconds`, 30 by default and 5 in `values-kind.yaml`, the interval at which the gateway asks Keycloak whether its browser sign-ins still hold, as [Sign-In Checks](../documentation/operate/security.md#sign-in-checks) describes.
 `hub.worker` sets the worker image and its sandbox policy, and `hub.modelRoute` the model route of the worker, see [Model Route](#model-route).
 The OpenShell gateway admits a worker with the digest of its effective policy, which covers the endpoint of the route's provider and the identity of the provider in the session's OpenShell gateway.
 At each start of the gateway pod, the init container runs `heartwood-hosted-policy`: it creates a sandbox with the worker image, the policy and the provider, writes the digest of its admission into the manifest's `[worker]` table and removes the sandbox, so the gateway admits only workers of that policy.

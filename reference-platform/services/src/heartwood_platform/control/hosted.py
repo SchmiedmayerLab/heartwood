@@ -102,6 +102,8 @@ class HostedGatewaySettings(_Settings):
     jobs_url: str | None = Field(default=None, pattern=r"^https://[^/\s]+$")
     worker: HostedWorkerSettings
     model_route: ModelRouteSettings
+    # How often each gateway asks Keycloak whether the browser sign-ins in use still hold.
+    session_check_seconds: int = Field(default=30, ge=1, le=3600)
 
 
 def sandbox_digests(openshell_objects: str) -> tuple[str, str]:
@@ -358,6 +360,7 @@ class HostedGateway:
                         "actor_key_file": f"{_DEPLOYMENT}/actor-key",
                         "subject": subject,
                         "ca_file": f"{_DEPLOYMENT}/platform-ca.crt",
+                        "session_check_seconds": settings.session_check_seconds,
                     },
                 ),
                 _table(
