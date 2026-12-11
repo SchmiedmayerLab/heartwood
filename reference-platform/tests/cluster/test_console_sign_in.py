@@ -269,6 +269,11 @@ def _runtime_account(cluster: Cluster, pod: str) -> Iterator[tuple[str, str]]:
     """
     client_id = f"hw-test-admin-{secrets.token_hex(4)}"
     client_secret = secrets.token_urlsafe(24)
+    users = f"{KEYCLOAK}/admin/realms/heartwood/users"
+    clients = f"{KEYCLOAK}/admin/realms/master/clients"
+    username = f"researcher-runtime-{secrets.token_hex(4)}"
+    admin = ""
+    # A second Keycloak process next to the server, with a small heap for the pod's limit.
     created = cluster.kubectl(
         "exec",
         "--stdin",
@@ -277,46 +282,45 @@ def _runtime_account(cluster: Cluster, pod: str) -> Iterator[tuple[str, str]]:
         "--",
         "sh",
         "-c",
-        "read -r SECRET && export SECRET && /opt/keycloak/bin/kc.sh bootstrap-admin service"
+        "read -r SECRET && export SECRET JAVA_OPTS_KC_HEAP=-Xmx256m"
+        " && /opt/keycloak/bin/kc.sh bootstrap-admin service"
         f" --client-id {client_id} --client-secret:env=SECRET --no-prompt",
         text_input=f"{client_secret}\n",
     )
     assert created.returncode == 0, created.stderr[-500:]
-    status, issued = token_request(
-        cluster,
-        pod,
-        {"grant_type": "client_credentials"},
-        basic=(client_id, client_secret),
-        realm_endpoint=f"{KEYCLOAK}/realms/master/protocol/openid-connect/token",
-    )
-    assert status == 200, issued.get("error")
-    admin = issued["access_token"]
-    username = f"researcher-runtime-{secrets.token_hex(4)}"
-    password = secrets.token_urlsafe(18)
-    user = {
-        "username": username,
-        "enabled": True,
-        "email": f"{username}@example.invalid",
-        "emailVerified": True,
-        "firstName": "Synthetic",
-        "lastName": "Researcher",
-        "credentials": [{"type": "password", "value": password, "temporary": False}],
-    }
-    users = f"{KEYCLOAK}/admin/realms/heartwood/users"
-    status, answer = request(cluster, pod, "POST", users, admin, user)
-    assert status == 201, answer
     try:
+        status, issued = token_request(
+            cluster,
+            pod,
+            {"grant_type": "client_credentials"},
+            basic=(client_id, client_secret),
+            realm_endpoint=f"{KEYCLOAK}/realms/master/protocol/openid-connect/token",
+        )
+        assert status == 200, issued.get("error")
+        admin = issued["access_token"]
+        password = secrets.token_urlsafe(18)
+        user = {
+            "username": username,
+            "enabled": True,
+            "email": f"{username}@example.invalid",
+            "emailVerified": True,
+            "firstName": "Synthetic",
+            "lastName": "Researcher",
+            "credentials": [{"type": "password", "value": password, "temporary": False}],
+        }
+        status, answer = request(cluster, pod, "POST", users, admin, user)
+        assert status == 201, answer
         yield username, password
     finally:
-        status, found = request(
-            cluster, pod, "GET", f"{users}?username={username}&exact=true", admin
-        )
-        for item in found if status == 200 else []:
-            request(cluster, pod, "DELETE", f"{users}/{item['id']}", admin)
-        clients = f"{KEYCLOAK}/admin/realms/master/clients"
-        status, found = request(cluster, pod, "GET", f"{clients}?clientId={client_id}", admin)
-        for item in found if status == 200 else []:
-            request(cluster, pod, "DELETE", f"{clients}/{item['id']}", admin)
+        if admin:
+            status, found = request(
+                cluster, pod, "GET", f"{users}?username={username}&exact=true", admin
+            )
+            for item in found if status == 200 else []:
+                request(cluster, pod, "DELETE", f"{users}/{item['id']}", admin)
+            status, found = request(cluster, pod, "GET", f"{clients}?clientId={client_id}", admin)
+            for item in found if status == 200 else []:
+                request(cluster, pod, "DELETE", f"{clients}/{item['id']}", admin)
 
 
 def test_an_account_created_at_run_time_signs_in_at_the_console_and_the_command_line(

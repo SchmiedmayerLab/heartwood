@@ -389,7 +389,7 @@ A Gateway data plane that logs request paths with their query records the callba
 Pages and their assets load without the session cookie and carry no data; the page asks `GET /api/session` for the signed-in person and the CSRF token.
 A session ends with its refresh token, when Keycloak refuses a refresh, at a sign-out, and when the console restarts.
 The console keeps at most five sessions of one person and 1000 in all, and ends the least recently used beyond either bound.
-A sign-in that creates no session after its code was redeemed, because its identity token does not verify or its `state` was used meanwhile, has its tokens revoked.
+A sign-in that creates no session after its code was redeemed, because its identity token does not verify or its `state` was used meanwhile, has its tokens revoked; Keycloak then ends the console's part of that Keycloak session, including an earlier console session of the same browser.
 
 ### Console Requests
 
