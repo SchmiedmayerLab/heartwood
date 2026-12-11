@@ -423,7 +423,7 @@ The page lists only the waiting requests that the control service names for the 
 A request that an agent sent is shown as text and facts, never as a view of the agent.
 An invitation request names its recipient's address only to its decider; an administrator who may only deny it sees whether it is bound to an address.
 The code of an invitation that an approval issues reaches the page only in the answer to that approval, is shown once, and stays in the page's memory until the person closes it.
-A sign-out, a reload, leaving the page or the end of the console session removes it for good; while a code is shown, the browser asks before a reload or a navigation away from the page, but not before a sign-out.
+A sign-out, a reload, leaving the page or the end of the console session removes it for good; while a code is shown, the browser asks before a reload or a navigation away from the page, which also covers a sign-out that continues at the identity provider, but not before a sign-out that stays on the page.
 When that answer is lost, the page does not send the approval again, because the invitation may have been issued; an owner of the project or an administrator can revoke an open invitation.
 
 ### Recent Sign-In
