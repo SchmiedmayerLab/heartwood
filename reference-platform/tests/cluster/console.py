@@ -42,9 +42,10 @@ def fetch(
             arguments += ["--data-binary", "@-"]
         output = curl(browser.cluster, browser.pod, *arguments, url, text_input=body or "")
     response, _, status = output.rpartition("\n")
-    head, _, text = response.partition("\r\n\r\n")
+    # kubectl's output arrives with universal newlines, so header lines end in "\n".
+    head, _, text = response.replace("\r\n", "\n").partition("\n\n")
     found: dict[str, list[str]] = {}
-    for line in head.split("\r\n")[1:]:
+    for line in head.split("\n")[1:]:
         name, _, value = line.partition(":")
         found.setdefault(name.strip().lower(), []).append(value.strip())
     return int(status), found, text
