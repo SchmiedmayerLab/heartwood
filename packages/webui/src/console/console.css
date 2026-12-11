@@ -217,3 +217,7 @@ body {
   border-color: var(--color-warning-border);
   background: var(--color-warning-surface);
 }
+
+.console-refresh-status:empty {
+  margin: 0;
+}

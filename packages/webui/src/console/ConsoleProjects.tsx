@@ -464,13 +464,18 @@ export const ConsoleProjects = ({
           </Button>
         </div>
       )}
-      {projects.kind === "loaded" && failures > 0 && (
-        <p className="console-entry-hint" role="status">
-          The list could not be refreshed. It shows the state at{" "}
-          <time dateTime={projects.projection.observed_at}>
-            {new Date(projects.projection.observed_at).toLocaleTimeString()}
-          </time>
-          , and the console tries again.
+      {projects.kind === "loaded" && (
+        // The live region stays rendered, so its first message is announced.
+        <p className="console-entry-hint console-refresh-status" role="status">
+          {failures > 0 && (
+            <>
+              The list could not be refreshed. It shows the state at{" "}
+              <time dateTime={projects.projection.observed_at}>
+                {new Date(projects.projection.observed_at).toLocaleTimeString()}
+              </time>
+              , and the console tries again.
+            </>
+          )}
         </p>
       )}
       {projects.kind === "loaded" &&

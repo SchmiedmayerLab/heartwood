@@ -245,7 +245,7 @@ Exhausting the session's inference reservation stops no gateway; the session's k
 
 With `gateways`, `GET /v1/projects` answers a console token with the [console projection](../documentation/operate/platform-contract.md#console-projection) of the person it names: each project of which the person is a member, the role there, and the person's own session in it.
 A project token is refused with HTTP 403, and nobody's projection names another person's session.
-A person with more than 200 memberships, or a session origin that is not `https`, which the projection cannot carry, receives HTTP 503 and the service logs the number of errors.
+The projection carries at most 200 projects and only `https` origins; a person whose projection exceeds that receives HTTP 503, and the service logs the number of errors.
 The service reads each session's state from its gateway pod:
 
 | State | Pod |
