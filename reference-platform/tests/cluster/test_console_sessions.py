@@ -10,8 +10,7 @@ The browser is curl in a probe pod of the sessions namespace, as in
 ``test_console_sign_in.py``. The first researcher launches a session in demo, deleting
 a session left there first, and the second researcher, a member of demo
 without the administrator role, is the other member; an administrator may stop another
-person's session. The third researcher is a member of no project of the gateways
-overlay.
+person's session. The fourth researcher is a member of no project.
 """
 
 from __future__ import annotations
@@ -24,8 +23,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import console
 import pytest
+from browser import Browser
 from console import CONSOLE
-from hub import Browser
 from identity import FIRST, SESSIONS, load_researcher_identifiers, probe, researcher
 from kube import Cluster
 from test_console_sign_in import _served
@@ -35,11 +34,6 @@ from heartwood.schemas.platform_projection import PlatformProjection
 
 @pytest.fixture(scope="module")
 def pod(cluster: Cluster, probe_image: str) -> Iterator[str]:
-    result = cluster.kubectl(
-        "get", "--namespace=heartwood-platform", "deployment", "heartwood-console"
-    )
-    if result.returncode:
-        pytest.skip("the chart was installed without the console")
     load_researcher_identifiers(cluster)
     with probe(cluster, "hw-console-sessions-probe", probe_image) as name:
         yield name
@@ -90,7 +84,7 @@ def _pod_exists(cluster: Cluster, session: str) -> bool:
 
 
 def test_a_non_member_sees_no_project_and_cannot_launch(cluster: Cluster, pod: str) -> None:
-    browser = _signed_in(cluster, pod, "researcher-three")
+    browser = _signed_in(cluster, pod, "researcher-four")
     assert _projects(browser).projects == ()
     status, answer = console.change(
         browser,
@@ -196,3 +190,15 @@ def test_a_session_launches_opens_stops_and_is_deleted_through_the_console(
         "get", f"--namespace={SESSIONS}", "persistentvolumeclaim", f"hw-home-{session}"
     )
     assert claim.returncode != 0
+
+
+def test_a_malformed_project_is_refused_through_the_console(cluster: Cluster, pod: str) -> None:
+    browser = _signed_in(cluster, pod, "researcher-one")
+    for project in ("../other", "Demo", "demo%2F", "demo/x", ""):
+        status, answer = console.change(
+            browser,
+            "/api/operations",
+            {"kind": "session.launch", "project": project},
+            csrf=console.csrf(browser),
+        )
+        assert status == 422, (project, answer)

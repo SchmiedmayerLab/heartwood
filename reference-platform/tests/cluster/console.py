@@ -6,7 +6,7 @@
 
 """A browser at the platform console, which the Gateway serves on its own host.
 
-The browser is the curl cookie jar of a ``hub.Browser`` in a probe pod. The CSRF token
+The browser is the curl cookie jar of a ``browser.Browser`` in a probe pod. The CSRF token
 reaches curl through a file that only the probe reads, like every other secret.
 """
 
@@ -16,7 +16,7 @@ import json
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from hub import Browser
+from browser import Browser
 from identity import curl, private_file
 
 CONSOLE = "https://console.sessions.heartwood.test"

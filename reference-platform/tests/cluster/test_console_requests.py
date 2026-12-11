@@ -10,7 +10,7 @@ The second researcher, a member of demo without the administrator role, launches
 session through the console. Its gateway's project token then sends allocation requests
 with the operation binding that a Heartwood gateway adds to the calls of the session's
 agent. The first researcher, an administrator, finds them in the console's list and
-decides them there. The gateways overlay bounds the decider's sign-in to 60 seconds, so
+decides them there. values-kind.yaml bounds the decider's sign-in to 60 seconds, so
 the administrator signs in again before each decision.
 """
 
@@ -26,8 +26,8 @@ from typing import Any
 
 import console
 import pytest
+from browser import Browser
 from console import CONSOLE
-from hub import Browser
 from identity import (
     CONTROL,
     SECOND,
@@ -54,11 +54,6 @@ class Agent:
 
 @pytest.fixture(scope="module")
 def pod(cluster: Cluster, probe_image: str) -> Iterator[str]:
-    result = cluster.kubectl(
-        "get", "--namespace=heartwood-platform", "deployment", "heartwood-console"
-    )
-    if result.returncode:
-        pytest.skip("the chart was installed without the console")
     load_researcher_identifiers(cluster)
     with probe(cluster, "hw-console-requests-probe", probe_image) as name:
         yield name
@@ -182,7 +177,7 @@ def _listed(browser: Browser) -> dict[str, dict[str, Any]]:
 
 
 def _decide(cluster: Cluster, pod: str, number: int, decision: str) -> dict[str, Any]:
-    # A fresh sign-in, because decisions need one within the overlay's 60 seconds.
+    # A fresh sign-in, because decisions need one within the 60 seconds of values-kind.yaml.
     administrator = _signed_in(cluster, pod, "researcher-one")
     status, answer = console.change(
         administrator,
