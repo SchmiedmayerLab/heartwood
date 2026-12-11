@@ -54,6 +54,7 @@ _REQUEST = {
     "expires_at": "2026-12-17T10:00:00+00:00",
     "stale": False,
     "current": None,
+    "decisions": ["approve", "deny"],
 }
 
 
@@ -405,7 +406,7 @@ def test_every_decision_runs_its_own_device_grant(platform: _Platform, terminal:
 def test_a_stale_request_is_not_approved(
     platform: _Platform, terminal: _Terminal, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    platform.requests = [{**_REQUEST, "stale": True, "current": None}]
+    platform.requests = [{**_REQUEST, "stale": True, "current": None, "decisions": ["deny"]}]
 
     assert _run("decide", "7", "approve") == 1
 
@@ -469,13 +470,33 @@ def test_an_unknown_outcome_of_a_change_is_reported_as_such(
 def test_a_stale_request_is_shown_as_one_that_only_a_denial_settles(
     platform: _Platform, terminal: _Terminal
 ) -> None:
-    platform.requests = [{**_REQUEST, "stale": True, "current": {"amount": "9"}}]
+    platform.requests = [
+        {**_REQUEST, "stale": True, "current": {"amount": "9"}, "decisions": ["deny"]}
+    ]
 
     assert _run("decide", "7", "deny") == 0
 
     ((_, shown),) = terminal.before_prompt
     assert "accepts only a denial" in shown
     assert 'Current state: {"amount":"9"}' in shown
+
+
+def test_a_request_that_another_role_decides_is_only_denied(
+    platform: _Platform, terminal: _Terminal, capsys: pytest.CaptureFixture[str]
+) -> None:
+    owners = {**_REQUEST, "deciding_role": "owner", "decisions": ["deny"]}
+    platform.requests = [owners]
+
+    assert _run("requests") == 0
+    assert "deny only" in capsys.readouterr().out
+    assert _run("decide", "7", "approve") == 1
+
+    assert "accepts only a denial from you" in capsys.readouterr().err
+    assert terminal.before_prompt == []
+    assert platform.posts() == []
+    assert _run("decide", "7", "deny") == 0
+    ((_, shown),) = terminal.before_prompt
+    assert "Another role decides the request" in shown
 
 
 @pytest.mark.usefixtures("terminal")
