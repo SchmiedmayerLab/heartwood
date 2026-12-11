@@ -419,6 +419,9 @@ def _launch(cluster: Cluster, kind: str) -> dict[str, Any]:
         time.sleep(5)
         reply = _call(cluster, kind)
         attempts += 1
+    if kind == "session.delete" and reply["status"] == 404 and _no_session(reply["body"]):
+        # A session that was never launched, or is already gone, is removed.
+        return {}
     if reply["status"] != 200:
         raise RuntimeError(f"The control service answered {reply['status']}: {reply['body']}")
     if kind != "session.launch":
@@ -427,6 +430,14 @@ def _launch(cluster: Cluster, kind: str) -> dict[str, Any]:
     secret = cluster.json("secret", f"hw-gw-{session}", "--namespace", _SESSIONS)
     launched: dict[str, Any] = json.loads(base64.b64decode(secret["data"]["launch.json"]))
     return {**launched, "launch_requests": attempts}
+
+
+def _no_session(body: str) -> bool:
+    """Return whether the control service's answer names a missing session."""
+    try:
+        return bool(json.loads(body) == {"error": "no session"})
+    except ValueError:
+        return False
 
 
 def _call(cluster: Cluster, kind: str) -> dict[str, Any]:

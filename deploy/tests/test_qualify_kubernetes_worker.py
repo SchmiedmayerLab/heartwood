@@ -102,3 +102,29 @@ def test_interrupted_cleanup_propagates_after_successful_run(
     monkeypatch.setattr(qualifier.subprocess, "run", run)
     with pytest.raises(KeyboardInterrupt, match="synthetic cleanup interruption"):
         qualifier.run(argparse.Namespace(cluster="test", output=tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("kind", "status", "body", "removed"),
+    [
+        pytest.param("session.delete", 404, '{"error": "no session"}', True, id="no-session"),
+        pytest.param("session.delete", 404, '{"error": "other"}', False, id="other-404"),
+        pytest.param("session.delete", 404, "not found", False, id="page-404"),
+        pytest.param("session.delete", 403, '{"error": "no session"}', False, id="forbidden"),
+        pytest.param("session.launch", 404, '{"error": "no session"}', False, id="launch-404"),
+    ],
+)
+def test_a_missing_session_counts_as_deleted(
+    qualifier: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    status: int,
+    body: str,
+    removed: bool,
+) -> None:
+    monkeypatch.setattr(qualifier, "_call", lambda *_args: {"status": status, "body": body})
+    if removed:
+        assert qualifier._launch(None, kind) == {}
+    else:
+        with pytest.raises(RuntimeError, match=f"answered {status}"):
+            qualifier._launch(None, kind)
