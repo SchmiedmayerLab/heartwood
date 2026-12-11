@@ -422,7 +422,8 @@ A hidden tab asks nothing until it is shown again, so while it is hidden the Key
 The page lists only the waiting requests that the control service names for the person in `GET /v1/requests`, with the decisions that the control service offers; it sends a decision only after the person confirms its review, which shows the requested change and the exact decision.
 A request that an agent sent is shown as text and facts, never as a view of the agent.
 An invitation request names its recipient's address only to its decider; an administrator who may only deny it sees whether it is bound to an address.
-The code of an invitation that an approval issues reaches the page only in the answer to that approval and is shown once; the page keeps it in memory until the person closes it, and a sign-out, a reload, leaving the page or the end of the console session removes it for good, so the browser asks before the page is left while a code is shown.
+The code of an invitation that an approval issues reaches the page only in the answer to that approval, is shown once, and stays in the page's memory until the person closes it.
+A sign-out, a reload, leaving the page or the end of the console session removes it for good; while a code is shown, the browser asks before a reload or a navigation away from the page, but not before a sign-out.
 When that answer is lost, the page does not send the approval again, because the invitation may have been issued; an owner of the project or an administrator can revoke an open invitation.
 
 ### Recent Sign-In

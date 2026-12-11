@@ -104,8 +104,8 @@ const InvitationCode = ({
       </p>
       <pre tabIndex={0}>{invitation.code}</pre>
       <p>
-        Leaving or reloading this page removes the code, and the console cannot
-        show it again.
+        Signing out, leaving or reloading this page removes the code, and the
+        console cannot show it again.
       </p>
       <p>
         It can be redeemed until{" "}
@@ -200,7 +200,7 @@ const RequestSection = ({
   /**
    * Reports a decision whose answer was lost, and whether it was an invitation approval,
    * whose code is lost with it. The list asks again at once, so an applied request
-   * leaves it before its decision can be sent a second time.
+   * leaves it soon; until then the control service refuses a second decision.
    */
   onLost: (invitation: boolean) => void;
   /** Asks for the list again after a refusal, which may come from a changed request. */
@@ -368,7 +368,25 @@ export const ConsoleRequests = ({
   );
   // The request whose review is open, so a refresh that removes it says so.
   const [reviewed, setReviewed] = useState<WaitingRequest | null>(null);
-  const shown = state.kind === "loaded" ? state.data : [];
+  const shown = useMemo(
+    () => (state.kind === "loaded" ? state.data : []),
+    [state],
+  );
+  // A reviewed request that left the list and came back has a new section without a
+  // review, so it no longer holds the other sections' controls.
+  const goneRef = useRef(false);
+  useEffect(() => {
+    if (reviewed === null) {
+      goneRef.current = false;
+      return;
+    }
+    const listed = shown.some((item) => item.request === reviewed.request);
+    if (!listed) goneRef.current = true;
+    else if (goneRef.current) {
+      goneRef.current = false;
+      setReviewed(null);
+    }
+  }, [reviewed, shown]);
   // Leaving the page removes an issued code, so the browser asks first.
   const showsCode = issued.length > 0;
   useEffect(() => {

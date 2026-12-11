@@ -527,7 +527,9 @@ describe("ConsoleRequests", () => {
   it("says why a request that owners decide can only be denied", async () => {
     const owners = {
       requests: fixture.requests.map((item) =>
-        item.request === 14 ? { ...item, decisions: ["deny" as const] } : item,
+        item.request === 14 || item.request === 12 ?
+          { ...item, decisions: ["deny" as const] }
+        : item,
       ),
     };
     mockFetch({ "/api/requests": [answer(200, owners)] });
@@ -537,6 +539,11 @@ describe("ConsoleRequests", () => {
     });
     expect(invitation).toHaveTextContent(
       "The project's owners decide this request, so you can only deny it.",
+    );
+    expect(
+      screen.getByRole("region", { name: "Allocation in demo" }),
+    ).toHaveTextContent(
+      "Administrators decide this request, so you can only deny it.",
     );
     expect(
       within(invitation)
@@ -579,7 +586,7 @@ describe("ConsoleRequests", () => {
     );
     const code = await screen.findByRole("region", { name: "Invitation Code" });
     expect(code).toHaveTextContent(
-      "Leaving or reloading this page removes the code",
+      "Signing out, leaving or reloading this page removes the code",
     );
     expect(leave()).toBe(true);
     fireEvent.click(within(code).getByRole("button", { name: "Close" }));
@@ -657,8 +664,68 @@ describe("ConsoleRequests", () => {
         /Allocation in demo no longer waits for a decision\. It was decided, withdrawn by its requester or expired\./,
       ),
     ).toHaveFocus();
+    // The other requests wait until the message is closed.
+    const invitation = screen.getByRole("region", {
+      name: "Invitation in cohort",
+    });
+    expect(
+      within(invitation).getByRole("button", { name: "Approve" }),
+    ).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.getByRole("heading", { name: "Requests" })).toHaveFocus();
+    expect(
+      within(invitation).getByRole("button", { name: "Approve" }),
+    ).toBeEnabled();
+  });
+
+  it("releases the other requests when a reviewed request returns to the list", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mockFetch({
+      "/api/requests": [
+        answer(200, fixture),
+        answer(200, without(12)),
+        answer(200, fixture),
+      ],
+    });
+    show();
+    const allocation = await screen.findByRole("region", {
+      name: "Allocation in demo",
+    });
+    fireEvent.click(
+      within(allocation).getByRole("button", { name: "Approve" }),
+    );
+    await act(() => vi.advanceTimersByTimeAsync(steadyRefreshMilliseconds));
+    expect(await screen.findByText(/no longer waits/)).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(steadyRefreshMilliseconds));
+    await vi.waitFor(() =>
+      expect(screen.queryByText(/no longer waits/)).toBeNull(),
+    );
+    const invitation = screen.getByRole("region", {
+      name: "Invitation in cohort",
+    });
+    expect(
+      within(invitation).getByRole("button", { name: "Approve" }),
+    ).toBeEnabled();
+  });
+
+  it("holds the other requests while a decision is on its way", async () => {
+    mockFetch({ "/api/requests": [answer(200, fixture)] });
+    show();
+    const allocation = await screen.findByRole("region", {
+      name: "Allocation in demo",
+    });
+    fireEvent.click(within(allocation).getByRole("button", { name: "Deny" }));
+    await settle();
+    // The decision has no answer yet.
+    fireEvent.click(
+      within(allocation).getByRole("button", { name: "Deny Request" }),
+    );
+    const removal = screen.getByRole("region", {
+      name: "Member removal in demo",
+    });
+    expect(
+      within(removal).getByRole("button", { name: "Deny" }),
+    ).toBeDisabled();
   });
 
   it("withdraws an approval whose request turned stale during its review", async () => {
