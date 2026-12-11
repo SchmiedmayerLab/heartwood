@@ -1,0 +1,428 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Platform sessions and request decisions from a terminal, through the platform console.
+
+Each command signs in with its own device grant for the console's scope alone, keeps the
+access token in memory while it runs and stores nothing. The console answers with the
+person's projects and sessions in the platform projection. A session change prints the
+operation that the projection offers with its effects, as the console page shows them,
+and sends that operation unchanged after the person confirms it at the terminal. A
+decision on a request also needs a terminal, and its device grant is the fresh sign-in
+that the platform's recent sign-in bound checks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Literal, NoReturn
+from urllib.parse import urlsplit
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from heartwood.cli._identity import IdentityTokenError, _client, device_access_token
+from heartwood.gateway import display_safe_text
+from heartwood.gateway._transport import require_protected_transport
+from heartwood.schemas import JsonValue
+from heartwood.schemas.platform_projection import (
+    SESSION_STATE_LABELS,
+    OfferedOperation,
+    PlatformProjection,
+)
+
+# The console's scope alone: a token that also names a project is refused by the console
+# and by every gateway.
+SCOPES = ("openid", "svc-console")
+SIGN_IN_NOT_RECENT = "sign-in-not-recent"
+_MAXIMUM_RESPONSE_BYTES = 1_048_576
+_KINDS = {"launch": "session.launch", "stop": "session.stop", "delete": "session.delete"}
+# The words of the console page's review and its outcome notices.
+_TITLES = {
+    "session.launch": "Launch Session",
+    "session.stop": "Stop Session",
+    "session.delete": "Delete Session",
+}
+_OUTCOMES = {
+    "session.launch": "The launch was accepted. The session opens when its gateway is ready.",
+    "session.stop": "The session was stopped.",
+    "session.delete": "The session was deleted.",
+}
+_ROLES = {"owner": "Owner", "researcher": "Researcher"}
+_FRESH_SIGN_IN = (
+    "A decision needs a recent sign-in. Confirm the code in a private window or in a browser "
+    "that is not signed in, so that the identity provider asks for your password."
+)
+
+
+class PlatformCommandError(RuntimeError):
+    """A platform command that changed nothing, described for the terminal."""
+
+
+class _NotRecentError(PlatformCommandError):
+    def __init__(self, sign_in_url: str | None) -> None:
+        super().__init__("the sign-in is older than the platform allows for this change")
+        self.sign_in_url = sign_in_url
+
+
+class WaitingRequest(BaseModel):
+    """A request that waits for the person's decision, as the console lists it."""
+
+    model_config = ConfigDict(extra="ignore", strict=True, frozen=True, hide_input_in_errors=True)
+
+    request: int = Field(ge=0)
+    requester: str
+    project_id: str
+    kind: str
+    change: dict[str, JsonValue]
+    deciding_role: Literal["owner", "administrator"]
+    submitted_at: str
+    expires_at: str
+    stale: bool
+    current: dict[str, JsonValue] | None
+
+
+class _WaitingRequests(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, hide_input_in_errors=True)
+
+    requests: list[WaitingRequest] = Field(max_length=1000)
+
+
+def configure_platform(parser: argparse.ArgumentParser) -> None:
+    """Attach the commands that manage the person's platform sessions and decide requests."""
+    connection = argparse.ArgumentParser(add_help=False)
+    connection.add_argument(
+        "--console", required=True, help="Origin of the platform console, such as https://host."
+    )
+    connection.add_argument("--issuer", required=True, help="OpenID Connect issuer URL.")
+    connection.add_argument("--client-id", required=True, help="Public client of this command.")
+    connection.add_argument(
+        "--ca-file", type=Path, help="PEM certificate authorities for the provider and console."
+    )
+    connection.add_argument(
+        "--timeout",
+        type=float,
+        default=600.0,
+        help="Seconds to wait for the sign-in; the provider's code lifetime also applies.",
+    )
+    commands = parser.add_subparsers(
+        dest="platform_command", required=True, metavar="<platform-command>"
+    )
+    commands.add_parser(
+        "projects", parents=[connection], help="List your projects and what each offers now."
+    )
+    commands.add_parser("sessions", parents=[connection], help="List your sessions and states.")
+    for name, summary in (
+        ("launch", "Launch your session in a project after confirming the proposal."),
+        ("stop", "Stop your session in a project after confirming the proposal."),
+        ("delete", "Delete your session in a project after confirming the proposal."),
+    ):
+        commands.add_parser(name, parents=[connection], help=summary).add_argument("project")
+    commands.add_parser(
+        "requests", parents=[connection], help="List the requests that wait for your decision."
+    )
+    decide = commands.add_parser(
+        "decide",
+        parents=[connection],
+        help="Approve or deny a request after a fresh sign-in and confirmation at a terminal.",
+    )
+    decide.add_argument("request", type=_request_number, metavar="REQUEST")
+    decide.add_argument("decision", choices=("approve", "deny"))
+
+
+def _request_number(value: str) -> int:
+    if not value.isdecimal() or len(value) > 18:
+        raise argparse.ArgumentTypeError("expected the request number that `requests` lists")
+    return int(value)
+
+
+def handle_platform(args: argparse.Namespace) -> int:
+    """Run one platform command with its own device sign-in; nothing is stored."""
+    command = args.platform_command
+    changing = command in _KINDS or command == "decide"
+    if changing and not sys.stdin.isatty():
+        print(
+            "This change needs confirmation at a terminal, and standard input is not one. "
+            "Nothing was changed.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        console = _console_origin(args.console)
+        if command == "decide":
+            print(_FRESH_SIGN_IN, file=sys.stderr)
+        with _client(args.ca_file) as http:
+            token = device_access_token(
+                http,
+                issuer=args.issuer,
+                client_id=args.client_id,
+                scopes=list(SCOPES),
+                timeout_seconds=args.timeout,
+            )
+            api = _Console(http, console, token)
+            if command == "projects":
+                print(format_projects(api.projection()))
+            elif command == "sessions":
+                print(format_sessions(api.projection()))
+            elif command == "requests":
+                print(format_requests(api.waiting()))
+            elif command in _KINDS:
+                _operate(api, _KINDS[command], args.project)
+            else:
+                _decide(api, args.request, args.decision)
+    except IdentityTokenError as error:
+        print(f"Sign-in failed: {error}", file=sys.stderr)
+        return 1
+    except _NotRecentError as error:
+        print(f"The platform refused the change: {error}.", file=sys.stderr)
+        where = error.sign_in_url or "the platform console"
+        print(
+            f"Sign in again at {where}, which asks for your password, then run the command "
+            "again and confirm its code in that browser.",
+            file=sys.stderr,
+        )
+        return 1
+    except PlatformCommandError as error:
+        print(f"Platform command failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+class _Console:
+    """The console API with one command's bearer token, which never leaves this object."""
+
+    def __init__(self, http: httpx.Client, origin: str, token: str) -> None:
+        self._http = http
+        self._origin = origin
+        self._token = token
+
+    def __repr__(self) -> str:
+        return f"_Console({self._origin!r})"
+
+    def projection(self) -> PlatformProjection:
+        response = self._call("GET", "/api/projects")
+        try:
+            return PlatformProjection.model_validate_json(response.content)
+        except ValidationError:
+            raise PlatformCommandError("the console returned an unusable projection") from None
+
+    def waiting(self) -> list[WaitingRequest]:
+        response = self._call("GET", "/api/requests")
+        try:
+            return _WaitingRequests.model_validate_json(response.content).requests
+        except ValidationError:
+            raise PlatformCommandError("the console returned an unusable request list") from None
+
+    def send(self, path: str, body: str) -> dict[str, object]:
+        answer = self._call("POST", path, body).json()
+        if not isinstance(answer, dict):
+            raise PlatformCommandError("the console returned an unusable answer")
+        return answer
+
+    def _call(self, method: str, path: str, body: str | None = None) -> httpx.Response:
+        headers = {"authorization": f"Bearer {self._token}", "accept": "application/json"}
+        if body is not None:
+            headers["content-type"] = "application/json"
+        try:
+            response = self._http.request(
+                method, f"{self._origin}{path}", content=body, headers=headers
+            )
+        except httpx.HTTPError:
+            raise PlatformCommandError("the console could not be reached") from None
+        if len(response.content) > _MAXIMUM_RESPONSE_BYTES:
+            raise PlatformCommandError("the console returned an unusable answer")
+        if response.status_code != 200:
+            self._refused(response)
+        return response
+
+    def _refused(self, response: httpx.Response) -> NoReturn:
+        try:
+            answer = response.json()
+        except ValueError:
+            answer = None
+        if not isinstance(answer, dict):
+            raise PlatformCommandError(f"the console answered {response.status_code}")
+        if response.status_code == 403 and answer.get("code") == SIGN_IN_NOT_RECENT:
+            url = answer.get("sign_in_url")
+            # Only the console's own sign-in is offered as the place to sign in again.
+            offered = (
+                url
+                if isinstance(url, str)
+                and url.startswith(f"{self._origin}/")
+                and display_safe_text(url) == url
+                and " " not in url
+                else None
+            )
+            raise _NotRecentError(offered)
+        error = answer.get("error")
+        reason = display_safe_text(error)[:500] if isinstance(error, str) and error else None
+        raise PlatformCommandError(
+            f"the console answered {response.status_code}" + (f": {reason}" if reason else "")
+        )
+
+
+def _console_origin(value: str) -> str:
+    parts = urlsplit(value)
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in {"", "/"}
+        or parts.query
+        or parts.fragment
+    ):
+        raise PlatformCommandError("the console is an http(s) origin without path or query")
+    origin = f"{parts.scheme}://{parts.netloc}"
+    try:
+        require_protected_transport(origin)
+    except ValueError:
+        raise PlatformCommandError("the console must use HTTPS or loopback") from None
+    return origin
+
+
+def _confirm(question: str) -> bool:
+    print(f"{question} Type yes to confirm: ", end="", file=sys.stderr, flush=True)
+    return sys.stdin.readline().strip().lower() == "yes"
+
+
+def _compact(value: object) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _operate(api: _Console, kind: str, project_id: str) -> None:
+    projection = api.projection()
+    project = next((item for item in projection.projects if item.project_id == project_id), None)
+    if project is None:
+        raise PlatformCommandError(f"{display_safe_text(project_id)} is not among your projects")
+    offer = next((item for item in project.operations if item.operation.kind == kind), None)
+    if offer is None:
+        state = (
+            "has no session"
+            if project.session is None
+            else f"has a session in the state {SESSION_STATE_LABELS[project.session.state]}"
+        )
+        raise PlatformCommandError(
+            f"the platform offers no {kind} in {project_id} now; the project {state}"
+        )
+    body = _compact(offer.operation.model_dump(mode="json"))
+    print(format_proposal(offer))
+    if not _confirm(f"{_TITLES[kind]} in {project_id}?"):
+        print("Nothing was changed.")
+        return
+    api.send("/api/operations", body)
+    print(_OUTCOMES[kind])
+    if kind == "session.launch":
+        print("Run `heartwood platform sessions` to follow its start.")
+
+
+def _decide(api: _Console, number: int, decision: str) -> None:
+    request = next((item for item in api.waiting() if item.request == number), None)
+    if request is None:
+        raise PlatformCommandError(f"request {number} does not wait for your decision")
+    body = _compact({"decision": decision})
+    print(format_decision(request, body))
+    if not _confirm(f"{decision.capitalize()} request {number}?"):
+        print("Nothing was changed.")
+        return
+    answer = api.send(f"/api/requests/{number}/decision", body)
+    state = answer.get("state")
+    print(
+        f"Request {number} is {display_safe_text(state)}."
+        if isinstance(state, str)
+        else f"Request {number} was decided."
+    )
+
+
+def format_proposal(offer: OfferedOperation) -> str:
+    """Return an offered operation's review, with the exact operation that is sent."""
+    operation = offer.operation.model_dump(mode="json")
+    lines = [
+        _TITLES[offer.operation.kind],
+        *(f"  - {effect}" for effect in offer.effects),
+        f"Operation sent to the platform: {_compact(operation)}",
+    ]
+    return "\n".join(display_safe_text(line) for line in lines)
+
+
+def format_decision(request: WaitingRequest, body: str) -> str:
+    """Return a waiting request with the exact decision that is sent."""
+    lines = [
+        f"Request {request.request}: {request.kind} in {request.project_id}",
+        f"  Requested by {request.requester}, decided by the {request.deciding_role} role",
+        f"  Submitted {request.submitted_at}, expires {request.expires_at}",
+        f"  Change: {_compact(request.change)}",
+    ]
+    if request.stale:
+        lines.append(
+            "  The registry changed since the request was submitted; the platform accepts "
+            "only a denial."
+        )
+        if request.current is not None:
+            lines.append(f"  Current state: {_compact(request.current)}")
+    lines.append(f"Decision sent to the platform for request {request.request}: {body}")
+    return "\n".join(display_safe_text(line) for line in lines)
+
+
+def format_projects(projection: PlatformProjection) -> str:
+    """Return each project with the person's role, session state and offered operations."""
+    if not projection.projects:
+        return "You are a member of no project."
+    lines = []
+    for project in projection.projects:
+        state = (
+            "no session"
+            if project.session is None
+            else f"session {SESSION_STATE_LABELS[project.session.state]}"
+        )
+        offered = ", ".join(_TITLES[item.operation.kind] for item in project.operations)
+        lines.append(f"{project.project_id}  {_ROLES[project.role]}  {state}")
+        lines.append(f"    Offered: {offered or 'nothing'}")
+    return "\n".join(display_safe_text(line) for line in lines)
+
+
+def format_sessions(projection: PlatformProjection) -> str:
+    """Return the person's session in each project with its state and progress."""
+    lines = []
+    for project in projection.projects:
+        session = project.session
+        if session is None:
+            continue
+        lines.append(
+            f"{project.project_id}  {SESSION_STATE_LABELS[session.state]}  {session.session_id}"
+        )
+        if session.startup is not None:
+            startup = session.startup
+            lines.append(f"    Step {startup.step} of {startup.steps}: {startup.description}")
+        if session.failure is not None:
+            lines.append(f"    {session.failure}")
+        if session.origin is not None and session.state in {"running", "draining"}:
+            lines.append(f"    {session.origin}")
+        if session.started_at is not None:
+            lines.append(f"    Started {session.started_at.isoformat()}")
+        if session.ends_at is not None:
+            lines.append(f"    Ends by {session.ends_at.isoformat()}")
+    if not lines:
+        return "You have no session."
+    return "\n".join(display_safe_text(line) for line in lines)
+
+
+def format_requests(requests: list[WaitingRequest]) -> str:
+    """Return the requests that wait for the person's decision."""
+    if not requests:
+        return "No request waits for your decision."
+    lines = []
+    for request in requests:
+        lines.append(
+            f"{request.request}  {request.kind} in {request.project_id}  "
+            f"requested by {request.requester}  expires {request.expires_at}"
+            + ("  stale" if request.stale else "")
+        )
+        lines.append(f"    {_compact(request.change)}")
+    return "\n".join(display_safe_text(line) for line in lines)
