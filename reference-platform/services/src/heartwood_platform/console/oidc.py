@@ -153,6 +153,14 @@ class Keycloak:
         self._refusal(response)
         raise ProviderUnavailableError
 
+    def revoke(self, token: str) -> None:
+        """Revoke one refresh or access token of this client (RFC 7009)."""
+        response = self._post("revoke", {"token": token})
+        if response.status_code == 200:
+            return
+        self._refusal(response)
+        raise ProviderUnavailableError
+
     def verify_identity_token(self, token: str, nonce: str) -> dict[str, Any]:
         """Return the claims of an identity token for this client and this sign-in."""
         try:

@@ -46,6 +46,8 @@ SIGN_IN_LIFETIME_SECONDS = 600
 # expires on the way.
 _MARGIN_SECONDS = 30.0
 _MAXIMUM_USED_STATES = 1024
+# A person's sessions beyond this end, oldest first, so one person cannot end everyone's.
+MAXIMUM_SESSIONS_PER_SUBJECT = 5
 _MAXIMUM_NAME_LENGTH = 128
 
 _LOGGER = logging.getLogger(__name__)
@@ -163,7 +165,11 @@ class Sessions:
         )
         if grant.id_token is None:
             raise ProviderUnavailableError
-        claims = self._keycloak.verify_identity_token(grant.id_token, nonce)
+        try:
+            claims = self._keycloak.verify_identity_token(grant.id_token, nonce)
+        except ProviderRefusedError:
+            self._revoke(grant)
+            raise
         now = self._clock()
         session = Session(
             subject=claims["sub"],
@@ -176,14 +182,27 @@ class Sessions:
         )
         value = secrets.token_urlsafe(32)
         with self._lock:
-            # Two callbacks with one state cannot both create a session.
-            self._use(query.get("state", ""), now)
-            self._purge(now)
-            # The browser's earlier session ends with the new sign-in.
-            self._sessions.pop(replaced, None)
-            while len(self._sessions) >= self._maximum:
-                self._sessions.popitem(last=False)
-            self._sessions[_key(value)] = session
+            try:
+                # Two callbacks with one state cannot both create a session.
+                self._use(query.get("state", ""), now)
+            except ProviderRefusedError:
+                refused = True
+            else:
+                refused = False
+                self._purge(now)
+                # The browser's earlier session ends with the new sign-in.
+                self._sessions.pop(replaced, None)
+                own = [
+                    key for key, item in self._sessions.items() if item.subject == session.subject
+                ]
+                for key in own[: max(0, len(own) - MAXIMUM_SESSIONS_PER_SUBJECT + 1)]:
+                    del self._sessions[key]
+                while len(self._sessions) >= self._maximum:
+                    self._sessions.popitem(last=False)
+                self._sessions[_key(value)] = session
+        if refused:
+            self._revoke(grant)
+            raise ProviderRefusedError
         _LOGGER.info("a console sign-in completed")
         return value, session
 
@@ -264,6 +283,14 @@ class Sessions:
             return SignOut.UNAVAILABLE
         _LOGGER.info("a console sign-out ended the identity provider session")
         return SignOut.ENDED
+
+    def _revoke(self, grant: Grant) -> None:
+        """Revoke the tokens of a sign-in that creates no session, as far as Keycloak answers."""
+        token = grant.refresh_token or grant.access_token
+        try:
+            self._keycloak.revoke(token)
+        except (ProviderRefusedError, ProviderUnavailableError):
+            _LOGGER.warning("the tokens of a refused sign-in could not be revoked")
 
     def _refresh_locked(self, session: Session) -> None:
         if session.refresh_token is None:
