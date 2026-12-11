@@ -383,8 +383,8 @@ The console remembers each `state` whose code gave tokens for ten minutes, up to
 The console keeps the access and refresh tokens, a CSRF token and the last exchanged control service token in process memory, under a digest of the session cookie's random value, and does not keep the identity token.
 The session cookie `__Host-heartwood-console` is `HttpOnly`, `Secure`, `SameSite=Strict` and `Path=/`, without `Max-Age`, and the browser accepts it only from the console's host.
 A navigation to `/oauth/sign-in` from the console's own page in a browser with a console session starts a sign-in that replaces that session when it completes; the old cookie value then authorizes nothing.
+This start carries the `Strict` cookie, and the transaction holds a digest of its value, because Keycloak's redirect to the callback may not carry it.
 A navigation to it from another site carries no `Strict` cookie, so its sign-in adds a session and replaces none.
-The start carries the `Strict` cookie, and the transaction holds a digest of its value, because Keycloak's redirect to the callback may not carry it.
 The new session counts toward the person's bound of five sessions.
 Tokens never reach the browser's storage, a response or a log line of the console; the console's access log lines leave out the query, which carries the authorization code at the callback.
 A Gateway data plane that logs request paths with their query records the callback's single-use code and `state`; the code is bound to the sign-in's PKCE verifier and redeemed only with the client secret.
