@@ -8,6 +8,7 @@
 
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { requestPath } from "../test/projectionFixture";
 import { ConsoleEntry } from "./ConsoleEntry";
 import { followSystemTheme } from "./systemTheme";
 
@@ -17,8 +18,18 @@ const answer = (status: number, body: unknown): Response =>
     headers: { "Content-Type": "application/json" },
   });
 
+// The signed-in page also asks for the person's projects, which these tests leave empty.
+const noProjects = {
+  schema_version: "heartwood.platform-projection.v1",
+  observed_at: "2026-11-19T12:00:00Z",
+  researcher: "r09fd3f716537ffd0b1c9317bba27776d",
+  projects: [],
+};
+
 const mockFetch = (...answers: Array<Response | Error>) => {
-  const fetchMock = vi.fn(() => {
+  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    if (requestPath(input) === "/api/projects")
+      return Promise.resolve(answer(200, noProjects));
     const next = answers.shift();
     if (next === undefined || next instanceof Error)
       throw next ?? new Error("no answer");
@@ -168,5 +179,23 @@ describe("followSystemTheme", () => {
     listeners[0]?.({ matches: false } as MediaQueryListEvent);
     expect(document.documentElement.dataset.theme).toBe("light");
     stop();
+  });
+
+  it("returns to the sign-in when the console no longer knows the session", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) =>
+        Promise.resolve(
+          requestPath(input) === "/api/projects" ?
+            answer(401, { error: "not signed in" })
+          : answer(200, { name: "Synthetic Researcher", csrf_token: "csrf-1" }),
+        ),
+      ),
+    );
+    render(<ConsoleEntry />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Your console session ended. Sign in again to continue.",
+    );
+    expect(screen.getByRole("link", { name: "Sign in" })).toBeVisible();
   });
 });

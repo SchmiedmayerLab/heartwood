@@ -14,7 +14,7 @@ body {
 
 .console-entry {
   box-sizing: border-box;
-  max-width: 560px;
+  max-width: 720px;
   margin: 0 auto;
   padding: 48px 16px;
 }
@@ -75,4 +75,126 @@ body {
 .console-entry-notice a {
   color: inherit;
   text-decoration: underline;
+}
+
+.console-entry-notice p {
+  margin: 0 0 10px;
+}
+
+.console-projects {
+  margin-top: 40px;
+}
+
+.console-projects > h2 {
+  margin: 0 0 16px;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+
+.console-project-list {
+  display: grid;
+  gap: 28px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.console-project h3 {
+  margin: 0 0 8px;
+  font-size: 1rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.console-project h3:focus-visible,
+.console-review h4:focus-visible {
+  outline: 2px solid var(--color-ring);
+  outline-offset: 2px;
+}
+
+.console-project .heartwood-view {
+  font-size: 0.875rem;
+}
+
+.console-project-status:empty {
+  display: none;
+}
+
+.console-project-status {
+  margin: 8px 0 0;
+  line-height: 1.5;
+}
+
+.console-review {
+  margin-top: 12px;
+  font-size: 0.875rem;
+  padding: 14px 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  line-height: 1.5;
+}
+
+.console-review h4 {
+  margin: 0 0 8px;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.console-review p {
+  margin: 0 0 8px;
+}
+
+.console-review-effects {
+  display: grid;
+  gap: 4px;
+  margin: 0 0 12px;
+  padding-left: 20px;
+  list-style: disc;
+}
+
+.console-review-label {
+  color: var(--color-muted-foreground);
+  font-size: 0.8rem;
+}
+
+.console-review pre {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  border-radius: 6px;
+  background: var(--color-muted);
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.console-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.console-review-actions .console-confirm-inert {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* The console's controls sit side by side; each one's effect stays its accessible
+   description, and its review shows the effects in full. */
+.console-project .view-row {
+  align-items: center;
+  gap: 12px;
+}
+
+.console-project .view-row > * {
+  flex: 0 0 auto;
+}
+
+.console-project .view-control .view-caption {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

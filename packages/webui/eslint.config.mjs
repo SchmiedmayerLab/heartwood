@@ -19,6 +19,11 @@ export default [
     ],
   },
   {
+    // Generated contracts disable linting whether or not they need it.
+    files: ["src/*.generated.ts"],
+    linterOptions: { reportUnusedDisableDirectives: "off" },
+  },
+  {
     files: ["scripts/*.cjs", "tests/*.cjs"],
     languageOptions: {
       ecmaVersion: 2022,

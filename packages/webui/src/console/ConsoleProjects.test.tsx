@@ -1,0 +1,287 @@
+/*
+ * This source file is part of the Heartwood open-source project
+ *
+ * SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  projectionFixture as readFixture,
+  requestPath,
+} from "../test/projectionFixture";
+import {
+  changingRefreshMilliseconds,
+  ConsoleProjects,
+  steadyRefreshMilliseconds,
+} from "./ConsoleProjects";
+
+const projectionFixture = readFixture();
+
+const answer = (status: number, body: unknown): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+
+const empty = { ...projectionFixture, projects: [] };
+const steady = {
+  ...projectionFixture,
+  projects: projectionFixture.projects.filter(
+    (project) =>
+      project.session === null ||
+      !["starting", "draining", "stopping"].includes(project.session.state),
+  ),
+};
+
+/** Answer each request in order with the next answer for its path. */
+const mockFetch = (answers: Record<string, Array<Response | Error>>) => {
+  const fetchMock = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
+    const path = requestPath(input);
+    const next = answers[path]?.shift();
+    if (next === undefined) return new Promise<Response>(() => undefined);
+    if (next instanceof Error) return Promise.reject(next);
+    return Promise.resolve(next);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+};
+
+const settle = () =>
+  act(() => new Promise((resolve) => window.setTimeout(resolve, 650)));
+
+const section = (name: string) => screen.getByRole("region", { name });
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("ConsoleProjects", () => {
+  it("says that the person is a member of no project", async () => {
+    mockFetch({ "/api/projects": [answer(200, empty)] });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Loading your projects.",
+    );
+    expect(
+      await screen.findByText(/You are not a member of a project/),
+    ).toBeVisible();
+  });
+
+  it("renders each project as a system view with its own controls", async () => {
+    mockFetch({ "/api/projects": [answer(200, projectionFixture)] });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    const cohort = await screen.findByRole("region", { name: "cohort" });
+    const view = within(cohort).getByRole("article");
+    expect(view).toHaveAttribute("data-origin", "system");
+    expect(
+      within(cohort).getByRole("link", { name: "Open session" }),
+    ).toHaveAttribute(
+      "href",
+      "https://0000000000000002.sessions.example.test/",
+    );
+    expect(
+      within(cohort)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual(["Stop", "Delete"]);
+    // A starting session has no link yet.
+    expect(within(section("analysis")).queryByRole("link")).toBeNull();
+    expect(screen.queryByText(/Agent view|Service view/)).toBeNull();
+  });
+
+  it("shows the exact operation and sends it only after the review settles", async () => {
+    const fetchMock = mockFetch({
+      "/api/projects": [
+        answer(200, projectionFixture),
+        answer(200, projectionFixture),
+      ],
+      "/api/operations": [answer(200, { sequence: 9, outcome: "applied" })],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    const demo = await screen.findByRole("region", { name: "demo" });
+    fireEvent.click(within(demo).getByRole("button", { name: "Launch" }));
+    const review = within(demo).getByRole("region", {
+      name: "Launch Session",
+    });
+    expect(within(review).getByRole("heading")).toHaveFocus();
+    expect(review).toHaveTextContent(
+      "Creates your session in this project and reserves part",
+    );
+    expect(review).toHaveTextContent(
+      '{"kind":"session.launch","project":"demo"}',
+    );
+    // The view's controls wait while the review is open.
+    expect(within(demo).getByRole("button", { name: "Launch" })).toBeDisabled();
+    const confirm = within(review).getByRole("button", {
+      name: "Launch Session",
+    });
+    expect(confirm).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(confirm);
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      "/api/operations",
+      expect.anything(),
+    );
+    await settle();
+    fireEvent.click(confirm);
+    expect(
+      await within(demo).findByText(
+        "The launch was accepted. The session opens when its gateway is ready.",
+      ),
+    ).toBeVisible();
+    const [, init] =
+      fetchMock.mock.calls.find(
+        ([path]) => requestPath(path) === "/api/operations",
+      ) ?? [];
+    expect(init).toMatchObject({
+      method: "POST",
+      body: '{"kind":"session.launch","project":"demo"}',
+      headers: { "X-Heartwood-CSRF": "csrf-1" },
+    });
+    expect(within(demo).getByRole("heading", { name: "demo" })).toHaveFocus();
+    // The change asks for the projects again.
+    expect(
+      fetchMock.mock.calls.filter(
+        ([path]) => requestPath(path) === "/api/projects",
+      ),
+    ).toHaveLength(2);
+  });
+
+  it("shows a refusal in the review with the fresh sign-in", async () => {
+    mockFetch({
+      "/api/projects": [answer(200, projectionFixture)],
+      "/api/operations": [
+        answer(403, {
+          error: "not a member of the project",
+          sign_in_url: "/oauth/sign-in?fresh=1",
+        }),
+      ],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    const cohort = await screen.findByRole("region", { name: "cohort" });
+    fireEvent.click(within(cohort).getByRole("button", { name: "Delete" }));
+    await settle();
+    fireEvent.click(
+      within(cohort).getByRole("button", { name: "Delete Session" }),
+    );
+    const alert = await within(cohort).findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "The platform refused the operation: not a member of the project.",
+    );
+    expect(
+      within(alert).getByRole("link", { name: "Sign in again" }),
+    ).toHaveAttribute("href", "/oauth/sign-in?fresh=1");
+    fireEvent.click(within(cohort).getByRole("button", { name: "Cancel" }));
+    expect(within(cohort).queryByRole("region")).toBeNull();
+    expect(
+      within(cohort).getByRole("heading", { name: "cohort" }),
+    ).toHaveFocus();
+  });
+
+  it("reports an unreachable console in the review", async () => {
+    mockFetch({
+      "/api/projects": [answer(200, projectionFixture)],
+      "/api/operations": [new Error("offline")],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    const survey = await screen.findByRole("region", { name: "survey" });
+    fireEvent.click(within(survey).getByRole("button", { name: "Launch" }));
+    await settle();
+    fireEvent.click(
+      within(survey).getByRole("button", { name: "Launch Session" }),
+    );
+    expect(await within(survey).findByRole("alert")).toHaveTextContent(
+      "The console could not be reached.",
+    );
+  });
+
+  it("signs out when the console no longer knows the session", async () => {
+    const onSignedOut = vi.fn();
+    mockFetch({ "/api/projects": [answer(401, { error: "not signed in" })] });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={onSignedOut} />);
+    await vi.waitFor(() => expect(onSignedOut).toHaveBeenCalled());
+  });
+
+  it("signs out when an operation finds the session ended", async () => {
+    const onSignedOut = vi.fn();
+    mockFetch({
+      "/api/projects": [answer(200, projectionFixture)],
+      "/api/operations": [answer(401, { error: "not signed in" })],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={onSignedOut} />);
+    const cohort = await screen.findByRole("region", { name: "cohort" });
+    fireEvent.click(within(cohort).getByRole("button", { name: "Stop" }));
+    await settle();
+    fireEvent.click(
+      within(cohort).getByRole("button", { name: "Stop Session" }),
+    );
+    await vi.waitFor(() => expect(onSignedOut).toHaveBeenCalled());
+  });
+
+  it("closes a review whose operation the platform no longer offers", async () => {
+    const stopped = structuredClone(projectionFixture);
+    const cohort = stopped.projects.find(
+      (project) => project.project_id === "cohort",
+    );
+    if (cohort === undefined) throw new Error("cohort is in the fixture");
+    cohort.operations = cohort.operations.filter(
+      (offer) => offer.operation.kind !== "session.stop",
+    );
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mockFetch({
+      "/api/projects": [answer(200, projectionFixture), answer(200, stopped)],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    const region = await screen.findByRole("region", { name: "cohort" });
+    fireEvent.click(within(region).getByRole("button", { name: "Stop" }));
+    await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
+    expect(await within(region).findByRole("alert")).toHaveTextContent(
+      "The platform no longer offers this operation for the session.",
+    );
+    fireEvent.click(within(region).getByRole("button", { name: "Close" }));
+    expect(within(region).queryByRole("alert")).toBeNull();
+  });
+
+  it("asks again soon while a session changes, and rarely otherwise", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const fetchMock = mockFetch({
+      "/api/projects": [
+        answer(200, projectionFixture),
+        answer(200, steady),
+        answer(200, steady),
+      ],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    await screen.findByRole("region", { name: "analysis" });
+    await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
+    await vi.waitFor(() =>
+      expect(screen.queryByRole("region", { name: "analysis" })).toBeNull(),
+    );
+    await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await act(() => vi.advanceTimersByTimeAsync(steadyRefreshMilliseconds));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps the projects when a refresh fails and offers to try again otherwise", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mockFetch({
+      "/api/projects": [
+        answer(502, { error: "the control service is unavailable" }),
+        answer(200, projectionFixture),
+        new Error("offline"),
+      ],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Your projects could not be loaded.");
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    await screen.findByRole("region", { name: "cohort" });
+    await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
+    expect(screen.getByRole("region", { name: "cohort" })).toBeVisible();
+    expect(screen.queryByText(/could not be loaded/)).toBeNull();
+  });
+});

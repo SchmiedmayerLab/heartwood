@@ -9,6 +9,7 @@
 import { Button } from "@schmiedmayerlab/grove-design-system/components/Button";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HeartwoodMark } from "../components/HeartwoodMark";
+import { ConsoleProjects } from "./ConsoleProjects";
 
 export const signInPath = "/oauth/sign-in";
 export const freshSignInPath = "/oauth/sign-in?fresh=1";
@@ -107,6 +108,17 @@ export const ConsoleEntry = () => {
     return () => {
       subscription.active = false;
     };
+  }, []);
+
+  // The console refused the session at a later call, for example after a restart.
+  const sessionEnded = useCallback(() => {
+    setState({
+      kind: "signed-out",
+      notice: {
+        tone: "warning",
+        text: "Your console session ended. Sign in again to continue.",
+      },
+    });
   }, []);
 
   const signOut = useCallback(async (csrfToken: string) => {
@@ -259,6 +271,12 @@ export const ConsoleEntry = () => {
             sign-in. Sign in again to enter your password.
           </p>
         </section>
+      )}
+      {state.kind === "signed-in" && (
+        <ConsoleProjects
+          csrfToken={state.csrfToken}
+          onSignedOut={sessionEnded}
+        />
       )}
     </main>
   );

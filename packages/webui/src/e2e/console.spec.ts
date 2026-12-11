@@ -6,18 +6,46 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { readFileSync } from "node:fs";
 import AccessibilityScanner from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
+import { settle } from "./settle";
 
 // The console's own policy, so a page that needs anything else fails here.
 const contentSecurityPolicy =
   "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
-test.use({ baseURL: "http://127.0.0.1:4174" });
+test.use({
+  baseURL: "http://127.0.0.1:4174",
+  locale: "en-US",
+  timezoneId: "UTC",
+});
+
+// The control service's projection of a researcher with a session in each state.
+const projection: unknown = JSON.parse(
+  readFileSync(
+    new URL(
+      "../../../../fixtures/synthetic/platform-contract/platform-projection.json",
+      import.meta.url,
+    ),
+    "utf8",
+  ),
+);
+const emptyProjection = {
+  ...(projection as Record<string, unknown>),
+  projects: [],
+};
 
 // Set to a directory to keep a screenshot of each layout.
 const screenshotDirectory = process.env.HEARTWOOD_CONSOLE_SCREENSHOTS;
 
-const openConsole = async (page: Page, signedIn: boolean): Promise<void> => {
+const openConsole = async (
+  page: Page,
+  signedIn: boolean,
+  projects: unknown = emptyProjection,
+): Promise<void> => {
+  await page.route("**/api/projects", (route) =>
+    route.fulfill({ json: projects }),
+  );
   await page.route("**/console.html", async (route) => {
     const response = await route.fetch();
     await route.fulfill({
@@ -97,4 +125,159 @@ test("follows a change of the system appearance without a toggle", async ({
   await page.emulateMedia({ colorScheme: "dark" });
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect(page.getByRole("button", { name: /mode/ })).toHaveCount(0);
+});
+
+const scan = async (page: Page, width: number): Promise<void> => {
+  await expect(page.locator("body")).toHaveJSProperty("scrollWidth", width);
+  await settle(page);
+  const results = await new AccessibilityScanner({ page }).analyze();
+  expect(results.violations).toEqual([]);
+  expect(await policyViolations(page)).toEqual([]);
+};
+
+const keep = async (page: Page, name: string): Promise<void> => {
+  if (screenshotDirectory === undefined) return;
+  await settle(page);
+  await page.screenshot({
+    path: `${screenshotDirectory}/${name}.png`,
+    fullPage: true,
+  });
+};
+
+/** Move the mouse, so the review's confirm control is armed as a person would see it. */
+const armByPointer = async (page: Page): Promise<void> => {
+  await page.mouse.move(10, 10);
+  await page.mouse.move(60, 60, { steps: 5 });
+  await expect(page.getByText(/ is available\.$/)).toBeAttached();
+};
+
+const project = (page: Page, name: string) =>
+  page.getByRole("region", { name, exact: true });
+
+for (const [name, colorScheme, width, height] of [
+  ["light", "light", 1440, 900],
+  ["dark", "dark", 1440, 900],
+  ["phone-light", "light", 390, 844],
+  ["phone-dark", "dark", 390, 844],
+] as const)
+  test(`renders the projects, the sessions and their reviews in ${name}`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width, height });
+    await openConsole(page, true);
+    await expect(
+      page.getByText("You are not a member of a project."),
+    ).toBeVisible();
+    await scan(page, width);
+    await keep(page, `empty-${name}`);
+
+    await openConsole(page, true, projection);
+    await expect(
+      project(page, "analysis").getByText("Step 2 of 3: Preparing the gateway"),
+    ).toBeVisible();
+    await expect(
+      project(page, "trial").getByText(
+        "Failed. The gateway image cannot be pulled.",
+      ),
+    ).toBeVisible();
+    await expect(
+      project(page, "cohort").getByRole("link", { name: "Open session" }),
+    ).toHaveAttribute(
+      "href",
+      "https://0000000000000002.sessions.example.test/",
+    );
+    await scan(page, width);
+    await keep(page, `projects-${name}`);
+
+    await project(page, "demo").getByRole("button", { name: "Launch" }).click();
+    const launch = project(page, "demo").getByRole("region", {
+      name: "Launch Session",
+    });
+    await expect(launch.getByRole("heading")).toBeFocused();
+    await expect(
+      launch.getByText('{"kind":"session.launch","project":"demo"}'),
+    ).toBeVisible();
+    await scan(page, width);
+    await armByPointer(page);
+    await keep(page, `launch-review-${name}`);
+    await launch.getByRole("button", { name: "Cancel" }).click();
+
+    await project(page, "cohort")
+      .getByRole("button", { name: "Delete" })
+      .click();
+    const deletion = project(page, "cohort").getByRole("region", {
+      name: "Delete Session",
+    });
+    await expect(
+      deletion.getByText("This cannot be undone.", { exact: false }),
+    ).toBeVisible();
+    await scan(page, width);
+    await armByPointer(page);
+    await keep(page, `delete-review-${name}`);
+  });
+
+test("launches a session from the keyboard after the review settles", async ({
+  page,
+}) => {
+  const sent: unknown[] = [];
+  await page.route("**/api/operations", async (route) => {
+    sent.push(route.request().postDataJSON());
+    expect(route.request().headers()["x-heartwood-csrf"]).toBe(
+      "synthetic-csrf",
+    );
+    await route.fulfill({ json: { sequence: 3, outcome: "applied" } });
+  });
+  await openConsole(page, true, projection);
+  const demo = project(page, "demo");
+  await demo.getByRole("button", { name: "Launch" }).focus();
+  await page.keyboard.press("Enter");
+  const review = demo.getByRole("region", { name: "Launch Session" });
+  await expect(review.getByRole("heading")).toBeFocused();
+  const confirm = review.getByRole("button", { name: "Launch Session" });
+  // Right away the confirm control is inert, and Enter on it sends nothing.
+  await confirm.focus();
+  await page.keyboard.press("Enter");
+  expect(sent).toEqual([]);
+  await expect(confirm).not.toHaveAttribute("aria-disabled", "true");
+  await confirm.focus();
+  await page.keyboard.press("Enter");
+  await expect(demo.getByRole("status")).toHaveText(
+    "The launch was accepted. The session opens when its gateway is ready.",
+  );
+  expect(sent).toEqual([{ kind: "session.launch", project: "demo" }]);
+});
+
+test.describe("on a touch screen", () => {
+  test.use({
+    hasTouch: true,
+    isMobile: true,
+    viewport: { width: 390, height: 844 },
+  });
+
+  test("a double tap on a control confirms nothing and a later tap stops the session", async ({
+    page,
+  }) => {
+    const sent: unknown[] = [];
+    await page.route("**/api/operations", async (route) => {
+      sent.push(route.request().postDataJSON());
+      await route.fulfill({ json: { sequence: 4, outcome: "applied" } });
+    });
+    await openConsole(page, true, projection);
+    const cohort = project(page, "cohort");
+    await cohort.getByRole("button", { name: "Stop" }).tap();
+    const confirm = cohort.getByRole("button", { name: "Stop Session" });
+    // The inert control reports aria-disabled until a tap arms it, so the taps skip
+    // Playwright's wait for an enabled element.
+    await confirm.tap({ force: true });
+    expect(sent).toEqual([]);
+    // The confirm control arms only after a quiet interval without presses.
+    // eslint-disable-next-line sonarjs/no-fixed-wait-in-tests
+    await page.waitForTimeout(700);
+    await confirm.tap({ force: true });
+    await expect(cohort.getByRole("status")).toHaveText(
+      "The session was stopped.",
+    );
+    expect(sent).toEqual([{ kind: "session.stop", project: "cohort" }]);
+  });
 });

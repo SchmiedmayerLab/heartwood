@@ -58,6 +58,23 @@ const contracts = [
       "packages/webui/src/viewProfileSchema.generated.ts",
     ),
   },
+  {
+    exporter: join(
+      repositoryRoot,
+      "packages/schemas/scripts/export_platform_projection_schema.py",
+    ),
+    output: join(
+      repositoryRoot,
+      "packages/webui/src/platformProjection.generated.ts",
+    ),
+    rootName: "PlatformProjection",
+    sourceLabel: "Pydantic platform projection",
+    runtimeSchemaName: "platformProjectionJsonSchema",
+    runtimeSchemaOutput: join(
+      repositoryRoot,
+      "packages/webui/src/platformProjectionSchema.generated.ts",
+    ),
+  },
 ];
 
 const pythonCandidates = [
