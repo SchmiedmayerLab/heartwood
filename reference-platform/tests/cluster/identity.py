@@ -252,6 +252,19 @@ def secret(cluster: Cluster, namespace: str, name: str, key: str) -> str:
     return base64.b64decode(json.loads(result.stdout)["data"][key]).decode()
 
 
+def console_redirect(cluster: Cluster) -> str:
+    """Return the redirect URI of the console client, from the installed realm."""
+    result = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "configmap", "keycloak-realm", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    realm = json.loads(json.loads(result.stdout)["data"]["heartwood-realm.json"])
+    (client,) = [item for item in realm["clients"] if item["clientId"] == "heartwood-console"]
+    (redirect,) = client["redirectUris"]
+    assert isinstance(redirect, str)
+    return redirect
+
+
 def claims(token: str) -> dict[str, Any]:
     """Return the claims of a token without verifying it."""
     payload = token.split(".")[1]

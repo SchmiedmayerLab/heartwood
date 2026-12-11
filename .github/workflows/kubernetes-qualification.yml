@@ -165,6 +165,7 @@ jobs:
               --ignore=../tests/cluster/test_end_to_end.py
               --ignore=../tests/cluster/test_hosted_gateways.py
               --ignore=../tests/cluster/test_gateway_lifetimes.py
+              --ignore=../tests/cluster/test_console_sign_in.py
           - stage: hosted
             runner: ubuntu-24.04
             tests: >-
@@ -177,13 +178,15 @@ jobs:
             tests: >-
               ../tests/cluster/test_end_to_end.py
           # The control service runs the session gateways behind Envoy Gateway instead of
-          # the Hub, with the session limits of the overlay's projects.
+          # the Hub, with the session limits of the overlay's projects, and the console
+          # behind the same Gateway.
           - stage: gateways
             runner: ubuntu-24.04
             cluster: --gateway-api
             chart: --values reference-platform/chart/heartwood-platform/values-kind-gateways.yaml
             tests: >-
               ../tests/cluster/test_hosted_gateways.py
+              ../tests/cluster/test_console_sign_in.py
               ../tests/cluster/test_gateway_lifetimes.py
           - stage: worker
             runner: ubuntu-24.04

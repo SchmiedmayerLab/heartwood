@@ -1,0 +1,106 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""A browser at the platform console, which the Gateway serves on its own host.
+
+The browser is the curl cookie jar of a ``hub.Browser`` in a probe pod. The CSRF token
+reaches curl through a file that only the probe reads, like every other secret.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from hub import Browser
+from identity import curl, private_file
+
+CONSOLE = "https://console.sessions.heartwood.test"
+
+
+def fetch(
+    browser: Browser,
+    url: str,
+    *,
+    method: str = "GET",
+    headers: tuple[str, ...] = (),
+    body: str | None = None,
+) -> tuple[int, dict[str, list[str]], str]:
+    """Send one request with the browser's cookies; return status, headers and body.
+
+    Redirects are not followed. Header names are lowercase.
+    """
+    with private_file(browser.cluster, browser.pod, "\n".join(("Accept: */*", *headers))) as path:
+        arguments = ["--cookie", browser.jar, "--cookie-jar", browser.jar, "--include"]
+        arguments += ["--request", method, "--header", f"@{path}"]
+        arguments += ["--write-out", "\n%{http_code}"]
+        if body is not None:
+            arguments += ["--data-binary", "@-"]
+        output = curl(browser.cluster, browser.pod, *arguments, url, text_input=body or "")
+    response, _, status = output.rpartition("\n")
+    head, _, text = response.partition("\r\n\r\n")
+    found: dict[str, list[str]] = {}
+    for line in head.split("\r\n")[1:]:
+        name, _, value = line.partition(":")
+        found.setdefault(name.strip().lower(), []).append(value.strip())
+    return int(status), found, text
+
+
+def sign_in(
+    browser: Browser, *, fresh: bool = False
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Sign in at the console through Keycloak; return the headers of the start and the callback.
+
+    A browser with a live Keycloak session returns at once, unless ``fresh`` asks for the
+    password again.
+    """
+    status, started, _ = fetch(browser, f"{CONSOLE}/oauth/sign-in{'?fresh=1' if fresh else ''}")
+    assert status == 302, status
+    (location,) = started["location"]
+    assert parse_qs(urlsplit(location).query)["redirect_uri"] == [f"{CONSOLE}/oauth/callback"]
+    callback = browser.keycloak(location)
+    assert callback.startswith(f"{CONSOLE}/oauth/callback?"), callback.partition("?")[0]
+    status, finished, _ = fetch(browser, callback)
+    assert status == 302, status
+    assert finished["location"] == ["/"]
+    return started, finished
+
+
+def session(browser: Browser) -> tuple[int, dict[str, Any]]:
+    status, _, text = fetch(browser, f"{CONSOLE}/api/session")
+    return status, json.loads(text)
+
+
+def change(
+    browser: Browser,
+    path: str,
+    body: dict[str, Any],
+    *,
+    csrf: str | None,
+    origin: str | None = CONSOLE,
+    content_type: str = "application/json",
+) -> tuple[int, dict[str, Any]]:
+    """Send a state-changing console request as the page does, with each protection given."""
+    headers = [f"Content-Type: {content_type}"]
+    if origin is not None:
+        headers.append(f"Origin: {origin}")
+    if csrf is not None:
+        headers.append(f"X-Heartwood-CSRF: {csrf}")
+    status, _, text = fetch(
+        browser, f"{CONSOLE}{path}", method="POST", headers=tuple(headers), body=json.dumps(body)
+    )
+    answer = json.loads(text)
+    assert isinstance(answer, dict)
+    return status, answer
+
+
+def csrf(browser: Browser) -> str:
+    status, answer = session(browser)
+    assert status == 200, answer
+    token = answer["csrf_token"]
+    assert isinstance(token, str)
+    return token
