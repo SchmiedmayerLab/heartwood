@@ -7,9 +7,11 @@
 """Projects and sessions through the platform console: list, launch, open, stop and delete.
 
 The browser is curl in a probe pod of the sessions namespace, as in
-``test_console_sign_in.py``. The second researcher launches a session in demo, which
-the first researcher's tests of ``test_hosted_gateways.py`` do not touch, and the
-third researcher is a member of no project of the gateways overlay.
+``test_console_sign_in.py``. The first researcher launches a session in demo after
+``test_hosted_gateways.py`` deleted its own, and the second researcher, a member of demo
+without the administrator role, is the other member; an administrator may stop another
+person's session. The third researcher is a member of no project of the gateways
+overlay.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import console
 import pytest
 from console import CONSOLE
 from hub import Browser
-from identity import SECOND, SESSIONS, load_researcher_identifiers, probe, researcher
+from identity import FIRST, SESSIONS, load_researcher_identifiers, probe, researcher
 from kube import Cluster
 from test_console_sign_in import _served
 
@@ -102,7 +104,7 @@ def test_a_non_member_sees_no_project_and_cannot_launch(cluster: Cluster, pod: s
 def test_a_session_launches_opens_stops_and_is_deleted_through_the_console(
     cluster: Cluster, pod: str
 ) -> None:
-    browser = _signed_in(cluster, pod, "researcher-two")
+    browser = _signed_in(cluster, pod, "researcher-one")
     demo = _project(browser, "demo")
     if demo["session"] is not None:
         _send(browser, _offer(demo, "session.delete"))
@@ -162,11 +164,11 @@ def test_a_session_launches_opens_stops_and_is_deleted_through_the_console(
     assert "launch" in parse_qs(urlsplit(opened).fragment)
 
     # Another member of demo sees neither the session nor may change it.
-    other = _signed_in(cluster, pod, "researcher-one")
+    other = _signed_in(cluster, pod, "researcher-two")
     theirs = _project(other, "demo")["session"]
     assert theirs is None or theirs["session_id"] != session
     assert session not in json.dumps(_projects(other).model_dump(mode="json"))
-    forged = {"kind": "session.stop", "project": "demo", "researcher": researcher(SECOND)}
+    forged = {"kind": "session.stop", "project": "demo", "researcher": researcher(FIRST)}
     status, refused = console.change(other, "/api/operations", forged, csrf=console.csrf(other))
     assert (status, refused) == (403, {"error": "the session belongs to another researcher"})
     assert _project(browser, "demo")["session"]["state"] == "running"
