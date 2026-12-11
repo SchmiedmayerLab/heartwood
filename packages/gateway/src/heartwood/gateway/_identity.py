@@ -81,6 +81,8 @@ _PROVIDER_RETRY_SECONDS = 5.0
 _SESSION_CHECK_SECONDS = 30
 # How long a request waits for another sign-in check in progress before it is refused.
 _CHECK_WAIT_SECONDS = 5.0
+# A background check that fails this slowly, or finds the provider unreachable, ends its round.
+_SLOW_CHECK_SECONDS = 1.0
 _MAXIMUM_LOGINS = 8
 _LAUNCH_LIFETIME_SECONDS = 60
 _REFRESH_MARGIN_SECONDS = 30.0
@@ -453,15 +455,19 @@ class IdentityAccess:
         for index, (key, login) in enumerate(due):
             if self._checks_stopped.is_set():
                 break
+            asked = time.monotonic()
             try:
                 self._refresh(key, login, since=started)
-            except AccessUnavailableError:
-                # The provider is unreachable; the remaining sign-ins wait for the next check
-                # instead of each waiting for the provider's timeout.
+            except AccessUnavailableError as error:
+                slow = time.monotonic() - asked >= _SLOW_CHECK_SECONDS
                 with self._lock:
-                    for _, waiting in due[index:]:
-                        waiting.in_use = True
-                return
+                    login.in_use = True
+                    # An unreachable or slow provider ends the round, so the remaining
+                    # sign-ins wait for the next check instead of each for a timeout.
+                    if error.status_code == 503 or slow:
+                        for _, waiting in due[index:]:
+                            waiting.in_use = True
+                        return
 
     def start_session_checks(self) -> None:
         """Run ``check_sessions`` at the manifest's interval on a thread until stopped."""

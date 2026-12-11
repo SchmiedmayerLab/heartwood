@@ -1832,6 +1832,27 @@ def test_a_request_that_waits_too_long_for_another_check_is_refused(
         assert blocked.result() == _ACTOR
 
 
+def test_a_background_round_continues_after_a_fast_failure(tmp_path: Path) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    capabilities = [_sign_in(access, provider)[0] for _ in range(3)]
+    for capability in capabilities:
+        assert access.capability_active(capability)
+    # A server error answers at once; the provider is reachable.
+    provider.failing = {"token"}
+    clock.now += 30
+    attempts = provider.attempts
+
+    access.check_sessions()
+
+    assert provider.attempts == attempts + 3
+    provider.failing = set()
+    clock.now += 30
+    access.check_sessions()
+    assert len(provider.refreshes) == 3
+
+
 def test_a_background_check_stops_asking_an_unreachable_provider_until_the_next(
     tmp_path: Path,
 ) -> None:
