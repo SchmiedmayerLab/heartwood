@@ -13,6 +13,7 @@ the token on standard output and stores nothing.
 from __future__ import annotations
 
 import argparse
+import json
 import ssl
 import sys
 import time
@@ -136,8 +137,8 @@ def device_access_token(
     lifetime = _number(grant.get("expires_in"))
     if (
         not isinstance(device_code, str)
-        or not _printable(user_code)
-        or not _printable(verification_uri)
+        or not printable(user_code)
+        or not printable(verification_uri)
         or lifetime is None
     ):
         raise IdentityTokenError("the provider refused the device sign-in request")
@@ -162,7 +163,7 @@ def device_access_token(
             raise IdentityTokenError("the provider refused the sign-in")
         elif error is None:
             token = answer.get("access_token")
-            if not _printable(token) or str(answer.get("token_type")).lower() != "bearer":
+            if not printable(token) or str(answer.get("token_type")).lower() != "bearer":
                 raise IdentityTokenError("the provider returned no usable access token")
             return str(token)
     raise IdentityTokenError("the sign-in was not completed in time")
@@ -178,19 +179,51 @@ def _json(
 ) -> dict[str, Any]:
     """Request one JSON object; a refusal body is read only where the flow defines it."""
     try:
-        response = http.request(method, url, data=form, headers={"accept": "application/json"})
+        status, content = read_bounded(
+            http,
+            method,
+            url,
+            _MAXIMUM_RESPONSE_BYTES,
+            headers={"accept": "application/json"},
+            data=form,
+        )
     except httpx.HTTPError:
         raise IdentityTokenError("the identity provider could not be reached") from None
-    accepted = response.status_code == 200 or (refusals and 400 <= response.status_code < 500)
-    if not accepted or len(response.content) > _MAXIMUM_RESPONSE_BYTES:
+    accepted = status == 200 or (refusals and 400 <= status < 500)
+    if not accepted or content is None:
         raise IdentityTokenError("the identity provider returned an unusable answer")
     try:
-        document = response.json()
+        document = json.loads(content)
     except ValueError:
         raise IdentityTokenError("the identity provider returned an unusable answer") from None
-    if not isinstance(document, dict) or (response.status_code != 200 and "error" not in document):
+    if not isinstance(document, dict) or (status != 200 and "error" not in document):
         raise IdentityTokenError("the identity provider returned an unusable answer")
     return document
+
+
+def read_bounded(
+    http: httpx.Client,
+    method: str,
+    url: str,
+    limit: int,
+    *,
+    headers: dict[str, str],
+    **arguments: Any,  # noqa: ANN401
+) -> tuple[int, bytes | None]:
+    """Send a request and read at most ``limit`` bytes of its answer, or None beyond that.
+
+    The answer is asked for without content encoding, and the bound counts decoded bytes,
+    so a compressed answer cannot expand past it either.
+    """
+    with http.stream(
+        method, url, headers={**headers, "accept-encoding": "identity"}, **arguments
+    ) as response:
+        content = bytearray()
+        for chunk in response.iter_bytes():
+            content += chunk
+            if len(content) > limit:
+                return response.status_code, None
+        return response.status_code, bytes(content)
 
 
 def _number(value: object) -> float | None:
@@ -199,7 +232,7 @@ def _number(value: object) -> float | None:
     return float(value)
 
 
-def _printable(value: object) -> bool:
+def printable(value: object) -> bool:
     """Accept only text that is safe to print to a terminal on one line."""
     return (
         isinstance(value, str)
