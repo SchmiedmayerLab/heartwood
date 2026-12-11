@@ -41,7 +41,10 @@ export const signInUrl = (body: unknown): string | undefined =>
     body !== null &&
     "sign_in_url" in body &&
     typeof body.sign_in_url === "string" &&
-    body.sign_in_url.startsWith("/")
+    body.sign_in_url.startsWith("/") &&
+    // A second slash or a backslash would name another host.
+    !body.sign_in_url.startsWith("//") &&
+    !body.sign_in_url.startsWith("/\\")
   ) ?
     body.sign_in_url
   : undefined;
