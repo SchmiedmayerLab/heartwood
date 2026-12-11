@@ -22,7 +22,12 @@ interface Notice {
 type ConsoleState =
   | { kind: "loading" }
   | { kind: "signed-out"; notice: Notice | null }
-  | { kind: "signed-in"; name: string | null; csrfToken: string }
+  | {
+      kind: "signed-in";
+      name: string | null;
+      csrfToken: string;
+      notice?: Notice;
+    }
   | { kind: "unavailable" };
 
 const callbackNotices: Record<string, Notice> = {
@@ -122,7 +127,7 @@ export const ConsoleEntry = () => {
       } else if (response.ok && endSession !== null) {
         // Only the identity provider can end its session now; it asks to confirm.
         window.location.assign(endSession);
-      } else {
+      } else if (response.status === 503 && body.signed_out === false) {
         setState({
           kind: "signed-out",
           notice: {
@@ -131,6 +136,19 @@ export const ConsoleEntry = () => {
             link: endSession ?? undefined,
           },
         });
+      } else {
+        // The console refused the sign-out, so the session is still live.
+        setState((current) =>
+          current.kind === "signed-in" ?
+            {
+              ...current,
+              notice: {
+                tone: "warning",
+                text: "The sign-out did not complete. Reload the page and sign out again.",
+              },
+            }
+          : current,
+        );
       }
     } catch {
       setState({ kind: "unavailable" });
@@ -192,6 +210,14 @@ export const ConsoleEntry = () => {
       {state.kind === "signed-in" && (
         <section className="console-entry-section" aria-labelledby="signed-in">
           <h2 id="signed-in">Signed In</h2>
+          {state.notice !== undefined && (
+            <p
+              className="console-entry-notice console-entry-notice-warning"
+              role="alert"
+            >
+              {state.notice.text}
+            </p>
+          )}
           <p className="console-entry-text">
             {state.name === null ?
               "You are signed in to the console."

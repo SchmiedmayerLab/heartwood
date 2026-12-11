@@ -116,6 +116,19 @@ describe("ConsoleEntry", () => {
     ).toHaveAttribute("href", "https://idp.test/logout");
   });
 
+  it("keeps the session when the console refuses the sign-out", async () => {
+    mockFetch(
+      answer(200, { name: null, csrf_token: "csrf-old" }),
+      answer(403, { error: "the request lacks the session's CSRF token" }),
+    );
+    render(<ConsoleEntry />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The sign-out did not complete.",
+    );
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible();
+  });
+
   it("reports an unreachable console", async () => {
     mockFetch(new Error("offline"));
     render(<ConsoleEntry />);
