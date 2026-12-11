@@ -6,19 +6,19 @@
 
 """A hosted session's worker on the model route.
 
-The first researcher signs in through the Hub and starts the server of project small,
-whose inference budget ends after two requests to the synthetic model. The gateway
-discovers the route's models with its discovery key, and a worker runs an approved tool
-call through the model route. The next turn exceeds the key's budget and ends with the
-diagnostic, and deleting the server settles what the session incurred. In project demo,
-an operator rotates the session's key: the attached worker fails, and the worker of the
-next start uses the new key. The second researcher cannot start a server of project
-small. Project other exercises model access withdrawn between worker launches, a local
-runtime outage, and a pause that abandons a model request in flight: the session reports
-the usage of the requests it received, and the settled spending also counts the abandoned
-request once the provider completes it. The second researcher's demo session
-exercises a partial model answer and retains its reservation while inference accounting
-is incomplete.
+The first researcher launches a session of project small with ``session.launch`` and a
+console token and signs in at the session's host. The project's inference budget ends
+after two requests to the synthetic model. The gateway discovers the route's models with
+its discovery key, and a worker runs an approved tool call through the model route. The
+next turn exceeds the key's budget and ends with the diagnostic, and deleting the
+session settles what it incurred. In project demo, an operator rotates the session's
+key: the attached worker fails, and the worker of the next launch uses the new key. The
+second researcher's launch in project small is refused and prepares no session. Project
+other exercises model access withdrawn between worker launches, a local runtime outage,
+and a pause that abandons a model request in flight: the session reports the usage of
+the requests it received, and the settled spending also counts the abandoned request
+once the provider completes it. The second researcher's demo session exercises a partial
+model answer and retains its reservation while inference accounting is incomplete.
 """
 
 from __future__ import annotations
@@ -33,25 +33,27 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from hub import Browser, Server, error_codes, events_of, gateway_pods, pending_group
+from browser import Browser, Server, error_codes, events_of, gateway_pods, pending_group
 from identity import (
     CONTROL,
     FIRST,
     PLATFORM,
     SECOND,
     SESSIONS,
-    launch_url,
+    console_token,
+    delete,
+    operation,
     probe,
     request,
     researcher,
     secret,
-    spawner_token,
 )
 from kube import Cluster
 from test_local_model import LOCAL, _scale
@@ -67,14 +69,12 @@ _COMMAND = "printf synthetic-route > /workspace/synthetic-route.txt"
 @pytest.fixture(scope="module")
 def browser(cluster: Cluster, probe_image: str) -> Iterator[Browser]:
     with probe(cluster, "hw-worker-browser", probe_image) as pod:
-        found = Browser(cluster, pod, "researcher-one")
-        found.sign_in_to_hub()
-        yield found
+        yield Browser(cluster, pod, "researcher-one")
 
 
 @pytest.fixture(scope="module")
 def small(browser: Browser) -> Iterator[Server]:
-    server = Server(browser, FIRST, "small")
+    server = Server(browser, "small")
     server.start()
     try:
         yield server
@@ -222,37 +222,71 @@ def _reservation_rows(cluster: Cluster, session: str) -> str:
     return result.stdout.strip()
 
 
-def test_the_second_researcher_cannot_start_a_server_of_project_small(
+def test_the_second_researcher_cannot_launch_a_session_of_project_small(
     cluster: Cluster, probe_image: str
 ) -> None:
     with probe(cluster, "hw-worker-second", probe_image) as pod:
-        second = Browser(cluster, pod, "researcher-two")
-        second.sign_in_to_hub()
-        status, _, page = second.get(f"/hub/spawn/{researcher(SECOND)}/small")
-        assert 'value="small"' not in page
-        # The Hub accepts the request and the spawn hook refuses the start.
-        status, answer = second.hub_api("POST", f"/users/{researcher(SECOND)}/servers/small")
-        assert status == 202, answer
-        deadline = time.monotonic() + 120
-        started: dict[str, Any] | None = None
-        while time.monotonic() < deadline:
-            status, user = second.hub_api("GET", f"/users/{researcher(SECOND)}")
-            assert status == 200, user
-            started = user["servers"].get("small")
-            if started is None or not started["pending"]:
-                break
-            time.sleep(3)
-        assert started is None or not started["ready"], started
-        assert not [
-            pod
-            for pod in gateway_pods(cluster)
-            if pod["metadata"]["labels"].get("hub.jupyter.org/username") == researcher(SECOND)
-        ]
+        before = _gateway_objects(cluster)
+        status, answer = operation(cluster, pod, "researcher-two", "session.launch", "small")
+        assert (status, answer) == (403, {"error": "not a member of the project"})
+        # The refused launch prepares no session: no registry entry and no gateway objects.
+        assert _registered_session(cluster, SECOND, "small") == ""
+        assert _gateway_objects(cluster) == before
+
+
+def _gateway_objects(cluster: Cluster) -> set[str]:
+    """The gateway pods and gateway Secrets in the sessions namespace."""
+    secrets = cluster.kubectl("get", f"--namespace={SESSIONS}", "secrets", "--output=name")
+    assert secrets.returncode == 0, secrets.stderr
+    names = {name for name in secrets.stdout.split() if name.startswith("secret/hw-gw-")}
+    return names | {f"pod/{pod['metadata']['name']}" for pod in gateway_pods(cluster)}
+
+
+def _registered_session(cluster: Cluster, subject: str, project: str) -> str:
+    """The registry's session of a researcher in a project, or an empty string."""
+    query = """
+import json, sqlite3, sys
+from pathlib import Path
+db = json.loads(Path('/etc/heartwood-control/configuration.json').read_text())['database']
+with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as conn:
+    row = conn.execute('SELECT id FROM session WHERE subject=? AND project_id=?',
+                       sys.argv[1:]).fetchone()
+    print(row[0] if row else 'absent')
+"""
+    result = cluster.kubectl(
+        "exec",
+        "-i",
+        f"--namespace={PLATFORM}",
+        "statefulset/heartwood-control",
+        "--",
+        "/opt/heartwood-platform/.venv/bin/python",
+        "-I",
+        "-",
+        subject,
+        project,
+        text_input=query,
+    )
+    identity = result.stdout.strip()
+    if not result.returncode and identity == "absent":
+        return ""
+    if result.returncode or not re.fullmatch(r"[0-9a-f]{16}", identity):
+        raise AssertionError("Could not identify the hosted test session")
+    return identity
+
+
+def _projects(browser: Browser) -> list[dict[str, Any]]:
+    """The researcher's projects in the control service's projection."""
+    cluster, pod = browser.cluster, browser.pod
+    token = console_token(cluster, pod, browser.username)
+    status, answer = request(cluster, pod, "GET", f"{CONTROL}/v1/projects", token)
+    assert status == 200, status
+    projects: list[dict[str, Any]] = answer["projects"]
+    return projects
 
 
 @pytest.fixture(scope="module")
 def demo(browser: Browser) -> Iterator[Server]:
-    server = Server(browser, FIRST, "demo")
+    server = Server(browser, "demo")
     server.start()
     try:
         yield server
@@ -306,62 +340,27 @@ def test_a_rotated_key_fails_the_attached_worker_and_reaches_the_next_one(
     _turn(demo, "Record the synthetic value with the rotated key.")
 
 
+@dataclass
 class _CaseServer(Server):
-    """Own only the named server created for this case, including a partial start."""
+    """Own only the session that this case launches, including a partial launch."""
 
-    owner: str
+    subject: str = ""
 
     def registration(self) -> dict[str, Any] | None:
-        status, user = self.browser.hub_api("GET", f"/users/{self.user}?include_stopped_servers=1")
-        assert status == 200, status
-        registered: dict[str, Any] | None = user["servers"].get(self.project)
-        return registered
+        """The project's session in the control service's projection, or None."""
+        (project,) = [
+            item for item in _projects(self.browser) if item["project_id"] == self.project
+        ]
+        session: dict[str, Any] | None = project["session"]
+        return session
 
     def registered_session(self) -> str:
-        # A spawn may fail before there is a gateway pod. Provisioning records the
-        # subject/project session before creating its namespace.
-        query = """
-import json, sqlite3, sys
-from pathlib import Path
-db = json.loads(Path('/etc/heartwood-control/configuration.json').read_text())['database']
-with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as conn:
-    row = conn.execute('SELECT id FROM session WHERE subject=? AND project_id=?',
-                       sys.argv[1:]).fetchone()
-    print(row[0] if row else 'absent')
-"""
-        result = self.browser.cluster.kubectl(
-            "exec",
-            "-i",
-            f"--namespace={PLATFORM}",
-            "statefulset/heartwood-control",
-            "--",
-            "/opt/heartwood-platform/.venv/bin/python",
-            "-I",
-            "-",
-            self.subject,
-            self.project,
-            text_input=query,
-        )
-        identity = result.stdout.strip()
-        if not result.returncode and identity == "absent":
-            return ""
-        if result.returncode or not re.fullmatch(r"[0-9a-f]{16}", identity):
-            raise AssertionError("Could not identify the hosted test session")
-        return identity
-
-    def start(self) -> None:
-        status, _ = self.browser.hub_api(
-            "POST",
-            f"/users/{self.user}/servers/{self.project}",
-            {"profile": self.project, "test_owner": self.owner},
-        )
-        assert status in {201, 202}, status
-        self.wait_started()
+        # A launch may fail before there is a gateway pod. The control service records
+        # the subject/project session before it creates the session's namespace.
+        return _registered_session(self.browser.cluster, self.subject, self.project)
 
     def stop_retaining_session(self) -> None:
         self.stop()
-        if not self.session:
-            return
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             workers = self.browser.cluster.kubectl(
@@ -376,68 +375,45 @@ with sqlite3.connect(f'file:{db}?mode=ro', uri=True) as conn:
             if not workers.stdout.strip():
                 return
             time.sleep(3)
-        raise AssertionError("Stopping the Hub server did not remove its worker pods")
+        raise AssertionError("Stopping the session did not remove its worker pods")
 
 
 @contextmanager
 def _owned_server(server: _CaseServer, *, retain_session: bool = False) -> Iterator[_CaseServer]:
+    """Launch the case session and clean up only that session.
+
+    The project has no session before the launch, so a session that the registry holds
+    afterwards is this case's, unless the launch answered with another one.
+    """
     if server.registration() is not None:
-        raise AssertionError("The named test server is already registered")
-    if server.registered_session():
         raise AssertionError("The test project already has a session")
+    if server.registered_session():
+        raise AssertionError("The test project already has a registry session")
     try:
         server.start()
         yield server
     finally:
-        deadline = time.monotonic() + 300
-        while True:
-            registered = server.registration()
-            if (
-                not registered
-                or (registered.get("user_options") or {}).get("test_owner") != server.owner
-            ):
-                break
-            if not registered.get("pending"):
-                if not server.session:
-                    server.session = server.registered_session()
-                if retain_session:
-                    server.stop_retaining_session()
-                else:
-                    server.remove()
-                break
-            if time.monotonic() >= deadline:
-                raise AssertionError("Owned server is still pending cleanup")
-            time.sleep(3)
+        found = server.registered_session()
+        if found and server.session in {"", found}:
+            server.session = found
+            if retain_session:
+                server.stop_retaining_session()
+            else:
+                server.remove()
 
 
 def _stop_other_servers(server: _CaseServer) -> None:
-    """Stop the researcher's other servers before a case server starts.
+    """Stop the researcher's other running sessions before a case session launches.
 
-    An idle server's session holds node resources, so the case server's sandboxes
-    wait for its cull. That start outlasts the stage's cull timeout, which counts
-    from the spawn request, and the culler then stops the case server.
+    A running session's gateway holds node resources, which the case session's sandboxes
+    would otherwise wait for.
     """
-    browser = server.browser
-    status, user = browser.hub_api("GET", f"/users/{server.user}")
-    assert status == 200, status
-    names = set(user.get("servers", {})) - {server.project}
-    for name in names:
-        status, _ = browser.hub_api("DELETE", f"/users/{server.user}/servers/{name}")
-        assert status in {202, 204}, status
-    deadline = time.monotonic() + 180
-    while names:
-        status, user = browser.hub_api("GET", f"/users/{server.user}")
-        pods = [
-            pod
-            for pod in gateway_pods(browser.cluster)
-            if pod["metadata"]["labels"].get("hub.jupyter.org/username") == server.user
-            and pod["metadata"]["labels"].get("hub.jupyter.org/servername") in names
-        ]
-        if status == 200 and not names & set(user.get("servers", {})) and not pods:
-            return
-        if time.monotonic() >= deadline:
-            raise AssertionError("The Hub did not stop the researcher's other servers")
-        time.sleep(3)
+    for project in _projects(server.browser):
+        session = project["session"]
+        if project["project_id"] == server.project or session is None:
+            continue
+        if session["state"] != "stopped":
+            Server(server.browser, project["project_id"], session=session["session_id"]).stop()
 
 
 @contextmanager
@@ -446,8 +422,7 @@ def _case_server(
 ) -> Iterator[_CaseServer]:
     if not browser.cluster.context.startswith("kind-"):
         raise AssertionError("Hosted failure cases require the synthetic kind deployment")
-    server = _CaseServer(browser, subject, project)
-    server.owner = uuid4().hex
+    server = _CaseServer(browser, project, subject=subject)
     _stop_other_servers(server)
     with _owned_server(server, retain_session=retain_session) as started:
         yield started
@@ -672,7 +647,7 @@ def test_a_revoked_model_is_refused_in_the_next_hosted_worker(
     other.stop()
     other.start()
     assert other.session == session
-    # The Hub start refreshes the session key. Withdraw its model access before the
+    # A launch refreshes the session key. Withdraw its model access before the
     # next conversation launches a worker. The discovery key and saved model still
     # select the original route, so the refusal must occur on inference.
     assert cluster.context.startswith("kind-")
@@ -844,7 +819,7 @@ def test_a_paused_hosted_turn_reports_usage_and_settles_its_abandoned_model_call
             4_000,
             2_000,
         )
-    # Deleting the server settles only after the abandoned request finished accounting,
+    # Deleting the session settles only after the abandoned request finished accounting,
     # and the settled spending includes it: five requests of 0.00125 each, all with the
     # provider's usage, so nothing is estimated.
     deadline = time.monotonic() + 300
@@ -863,7 +838,6 @@ def test_an_interrupted_hosted_answer_cannot_request_or_execute_a_tool(
 ) -> None:
     with probe(cluster, "hw-worker-interrupted", probe_image) as pod:
         second = Browser(cluster, pod, "researcher-two")
-        second.sign_in_to_hub()
         with _case_server(second, SECOND, "demo") as interrupted:
             interrupted.connect(_ROUTE, _MODEL)
             nonce = uuid4().hex
@@ -880,16 +854,14 @@ def test_an_interrupted_hosted_answer_cannot_request_or_execute_a_tool(
 
             # The proxy charges each lost response the model's largest request, so deletion
             # settles once those estimates are applied, within the receipt grace period.
-            url = launch_url(SECOND, "demo")
-            token = spawner_token(cluster)
             deadline = time.monotonic() + 120
             while True:
-                status, _ = request(cluster, pod, "DELETE", url, token)
-                if status == 204 or time.monotonic() >= deadline:
+                status, answer = delete(cluster, pod, "researcher-two", "demo")
+                if status == 200 or time.monotonic() >= deadline:
                     break
-                assert status == 502, status
+                assert status == 502, (status, answer)
                 time.sleep(5)
-            assert status == 204
+            assert status == 200, answer
             ((state, amount, incurred, estimated),) = ast.literal_eval(
                 _reservation_rows(cluster, interrupted.session)
             )

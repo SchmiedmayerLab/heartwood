@@ -14,9 +14,9 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from browser import Browser, Server
 from heartwood_platform.common.serving import TlsSettings
 from heartwood_platform.synthetic_model import Settings, _interruption, create_app
-from hub import Browser, Server
 from kube import Cluster
 from model_denial import model_denied
 from starlette.testclient import TestClient
@@ -27,6 +27,7 @@ from test_hosted_worker import (
     _require_model_denial,
     _revoked_turn,
     _settled_failure,
+    _stop_other_servers,
 )
 
 
@@ -148,52 +149,78 @@ def test_a_released_settlement_marker_holds_no_later_answer(
     assert "Synthetic settlement probe is holding" not in caplog.text
 
 
-def test_existing_named_server_is_preserved() -> None:
+@pytest.mark.parametrize(
+    ("projected", "registered"), [({"session_id": "0123456789abcdef"}, ""), (None, "0" * 16)]
+)
+def test_an_existing_session_is_preserved(
+    projected: dict[str, str] | None, registered: str
+) -> None:
     server = Mock(spec=_CaseServer)
-    server.registration.return_value = {"user_options": {}}
-    with pytest.raises(AssertionError, match="already registered"), _owned_server(server):
+    server.registration.return_value = projected
+    server.registered_session.return_value = registered
+    with pytest.raises(AssertionError, match="already has a"), _owned_server(server):
         pytest.fail("Unexpected fixture entry")
     server.start.assert_not_called()
     server.remove.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("options", "owned"),
-    [(None, False), ({}, False), ({"test_owner": "other"}, False), ({"test_owner": "ours"}, True)],
+    ("launched", "found", "owned"),
+    [
+        # The launch failed before the registry recorded a session.
+        ("", "", False),
+        # The launch failed after the registry recorded the session.
+        ("", "0123456789abcdef", True),
+        ("0123456789abcdef", "0123456789abcdef", True),
+        # Another launch replaced the session, or it is already gone.
+        ("0123456789abcdef", "fedcba9876543210", False),
+        ("0123456789abcdef", "", False),
+    ],
 )
-def test_failed_start_removes_only_its_own_registration(
-    options: dict[str, str] | None, owned: bool
+@pytest.mark.parametrize("retain", [False, True])
+def test_a_failed_start_cleans_up_only_its_own_session(
+    launched: str, found: str, owned: bool, retain: bool
 ) -> None:
     server = Mock(spec=_CaseServer)
     server.session = ""
-    server.registered_session.side_effect = ["", "0123456789abcdef"]
-    server.owner = "ours"
-    server.registration.side_effect = [
-        None,
-        {"user_options": options} if options is not None else None,
-    ]
-    server.start.side_effect = RuntimeError("startup failed")
-    with pytest.raises(RuntimeError, match="startup failed"), _owned_server(server):
+    server.registration.return_value = None
+    server.registered_session.side_effect = ["", found]
+
+    def start() -> None:
+        server.session = launched
+        raise RuntimeError("startup failed")
+
+    server.start.side_effect = start
+    with (
+        pytest.raises(RuntimeError, match="startup failed"),
+        _owned_server(server, retain_session=retain),
+    ):
         pytest.fail("Unexpected fixture entry")
-    assert server.remove.call_count == int(owned)
+    cleaned = server.stop_retaining_session if retain else server.remove
+    assert cleaned.call_count == int(owned)
+    assert (server.stop_retaining_session if not retain else server.remove).call_count == 0
     if owned:
-        assert server.session == "0123456789abcdef"
+        assert server.session == found
 
 
-def test_pending_start_rechecks_ownership_before_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    server = Mock(spec=_CaseServer)
-    server.session = ""
-    server.registered_session.side_effect = ["", "0123456789abcdef"]
-    server.owner = "ours"
-    server.registration.side_effect = [
-        None,
-        {"pending": "spawn", "user_options": {"test_owner": "ours"}},
-        {"user_options": {"test_owner": "replacement"}},
+def test_other_running_sessions_are_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    def project(name: str, state: str | None) -> dict[str, Any]:
+        session = None if state is None else {"session_id": f"{name}-session", "state": state}
+        return {"project_id": name, "session": session}
+
+    projects = [
+        project("other", "running"),
+        project("demo", "running"),
+        project("small", "starting"),
+        project("idle", "stopped"),
+        project("brief", None),
     ]
-    monkeypatch.setattr("test_hosted_worker.time.sleep", lambda _: None)
-    with _owned_server(server):
-        pass
-    server.remove.assert_not_called()
+    monkeypatch.setattr("test_hosted_worker._projects", lambda _: projects)
+    stopped: list[tuple[str, str]] = []
+    monkeypatch.setattr(Server, "stop", lambda self: stopped.append((self.project, self.session)))
+    server = _CaseServer(Mock(spec=Browser), "other", subject="subject")
+    _stop_other_servers(server)
+    assert stopped == [("demo", "demo-session"), ("small", "small-session")]
 
 
 def test_wait_timeout_does_not_render_the_journal() -> None:
@@ -256,14 +283,22 @@ def test_denial_requires_linked_native_event_in_exact_conversation(tmp_path: Pat
     assert model_denied(tmp_path, str(native), model, [linked])
 
 
-def test_cleanup_waits_for_worker_namespace_after_gateway_objects_disappear(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "answer", [(200, {}), (404, {"error": "no session"})], ids=["deleted", "absent"]
+)
+def test_removal_waits_for_worker_namespace_after_gateway_objects_disappear(
+    monkeypatch: pytest.MonkeyPatch, answer: tuple[int, dict[str, str]]
 ) -> None:
     cluster = Mock(spec=Cluster)
-    browser = Mock(spec=Browser, cluster=cluster)
-    browser.hub_api.return_value = (200, {"servers": {}})
-    monkeypatch.setattr("hub.researcher", lambda _: "test-researcher")
-    server = Server(browser, "user", "other", session="abc")
+    browser = Mock(spec=Browser, cluster=cluster, pod="probe", username="user")
+    sent: list[tuple[str, str]] = []
+
+    def operation(_: Cluster, __: str, ___: str, kind: str, project: str) -> Any:  # noqa: ANN401
+        sent.append((kind, project))
+        return answer
+
+    monkeypatch.setattr("browser.operation", operation)
+    server = Server(browser, "other", session="abc")
     remaining = iter(["namespace/hw-s-abc", ""])
 
     def get(*args: str) -> CompletedProcess[str]:
@@ -272,25 +307,32 @@ def test_cleanup_waits_for_worker_namespace_after_gateway_objects_disappear(
 
     cluster.kubectl.side_effect = get
     sleep = Mock()
-    monkeypatch.setattr("hub.time.sleep", sleep)
+    monkeypatch.setattr("browser.time.sleep", sleep)
     server.remove()
+    assert sent == [("session.delete", "other")]
     sleep.assert_called_once()
 
 
-def test_hub_api_keeps_header_in_a_scoped_private_file(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_removal_fails_on_a_refused_deletion(monkeypatch: pytest.MonkeyPatch) -> None:
+    browser = Mock(spec=Browser, cluster=Mock(spec=Cluster), pod="probe", username="user")
+    monkeypatch.setattr("browser.operation", lambda *_: (403, {"error": "refused"}))
+    with pytest.raises(AssertionError):
+        Server(browser, "other", session="abc").remove()
+
+
+def test_gateway_api_keeps_the_capability_in_a_scoped_private_file() -> None:
     cluster = Mock(spec=Cluster)
     browser = Browser(cluster, "probe", "user")
-    monkeypatch.setattr(Browser, "cookie", lambda *_: "synthetic")
-    header = "X-XSRFToken: synthetic"
+    header = "Accept: application/json\nX-Heartwood-Capability: synthetic"
     cluster.kubectl.side_effect = [
         CompletedProcess([], 0, str(len(header)), ""),
         CompletedProcess([], 0, "{}\n200", ""),
         CompletedProcess([], 0, "", ""),
     ]
-    assert browser.hub_api("GET", "/users/user") == (200, {})
+    assert browser.api("https://origin.test", "GET", "/sessions", "synthetic") == (200, {})
     write, request, cleanup = cluster.kubectl.call_args_list
     assert write.kwargs == {"text_input": header}
-    assert header not in request.args
+    assert not [argument for argument in request.args if "synthetic" in argument]
     assert "@" + cleanup.args[-1] in request.args
     assert cleanup.args[-3:-1] == ("rm", "-f")
 
@@ -299,7 +341,6 @@ def test_denial_probe_requires_receipt_from_completed_script() -> None:
     cluster = Mock(spec=Cluster)
     server = Server(
         Browser(cluster, "probe", "user"),
-        "user",
         "other",
         session="0123456789abcdef",
         conversation="case",
