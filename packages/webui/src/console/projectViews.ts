@@ -139,10 +139,10 @@ export const projectView = (project: PlatformProject): ProjectView => {
     children.push("startup", "startup_step");
     components.push(
       {
-        // The console shows the step, not a share; the bar names the step too.
+        // The caption below the bar carries the step; the console shows no share.
         id: "startup",
         component: "Progress",
-        label: `Step ${step} of ${steps}: ${description}`,
+        label: "Startup",
         value: step - 1,
         min: 0,
         max: steps,

@@ -44,6 +44,17 @@ export const changingRefreshMilliseconds = 2000;
 export const failedRefreshMilliseconds = 10000;
 export const steadyRefreshMilliseconds = 30000;
 
+/** The time of a shown list, with its date when it is not from today. */
+export const observedAt = (value: string, now = new Date()): string => {
+  const observed = new Date(value);
+  return observed.toDateString() === now.toDateString() ?
+      observed.toLocaleTimeString()
+    : observed.toLocaleString(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      });
+};
+
 /** The wait before the next request after a number of consecutive failed requests. */
 export const retryMilliseconds = (failures: number): number =>
   Math.min(
@@ -374,8 +385,9 @@ export const ConsoleProjects = ({
   const [projects, setProjects] = useState<Projects>({ kind: "loading" });
   const [generation, setGeneration] = useState(0);
   const refresh = useCallback(() => setGeneration((value) => value + 1), []);
-  // Each answered request, failed or not, schedules the next one.
-  const [answered, setAnswered] = useState(0);
+  // The request whose answer arrived last; each answer, failed or not, schedules the next
+  // request, and no timer runs while a request is on its way.
+  const [settled, setSettled] = useState(-1);
   // Consecutive failed requests, which lengthen the wait before the next one.
   const [failures, setFailures] = useState(0);
   const [hidden, setHidden] = useState(() => document.hidden);
@@ -392,6 +404,7 @@ export const ConsoleProjects = ({
 
   useEffect(() => {
     const subscription = { active: true };
+    const requested = generation;
     void (async () => {
       let next: Projects;
       try {
@@ -420,7 +433,7 @@ export const ConsoleProjects = ({
         : next,
       );
       setFailures((value) => (next.kind === "unavailable" ? value + 1 : 0));
-      setAnswered((value) => value + 1);
+      setSettled(requested);
     })();
     return () => {
       subscription.active = false;
@@ -439,11 +452,12 @@ export const ConsoleProjects = ({
       changingRefreshMilliseconds
     : states.includes("failed") ? failedRefreshMilliseconds
     : steadyRefreshMilliseconds;
+  const waiting = settled === generation;
   useEffect(() => {
-    if (answered === 0 || hidden) return undefined;
+    if (!waiting || hidden) return undefined;
     const timer = window.setTimeout(refresh, delay);
     return () => window.clearTimeout(timer);
-  }, [answered, delay, hidden, refresh]);
+  }, [delay, hidden, refresh, waiting]);
 
   return (
     <section aria-labelledby="console-projects" className="console-projects">
@@ -471,7 +485,7 @@ export const ConsoleProjects = ({
             <>
               The list could not be refreshed. It shows the state at{" "}
               <time dateTime={projects.projection.observed_at}>
-                {new Date(projects.projection.observed_at).toLocaleTimeString()}
+                {observedAt(projects.projection.observed_at)}
               </time>
               , and the console tries again.
             </>

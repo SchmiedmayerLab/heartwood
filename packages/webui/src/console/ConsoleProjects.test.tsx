@@ -16,6 +16,7 @@ import {
   changingRefreshMilliseconds,
   ConsoleProjects,
   failedRefreshMilliseconds,
+  observedAt,
   retryMilliseconds,
   steadyRefreshMilliseconds,
 } from "./ConsoleProjects";
@@ -373,6 +374,40 @@ describe("ConsoleProjects", () => {
     );
     await vi.waitFor(() =>
       expect(screen.queryByText(/could not be refreshed/)).toBeNull(),
+    );
+  });
+
+  it("sends no second request while one is on its way", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let hidden = false;
+    vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    // The second request, sent when the tab is shown, gets no answer for a while.
+    const fetchMock = mockFetch({ "/api/projects": [answer(200, steady)] });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    await screen.findByRole("region", { name: "cohort" });
+    hidden = true;
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    hidden = false;
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await act(() => vi.advanceTimersByTimeAsync(3 * steadyRefreshMilliseconds));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("names the date of a list that is not from today", () => {
+    const now = new Date(2026, 10, 19, 15, 0);
+    expect(observedAt(new Date(2026, 10, 19, 12, 0).toISOString(), now)).toBe(
+      new Date(2026, 10, 19, 12, 0).toLocaleTimeString(),
+    );
+    expect(observedAt(new Date(2026, 10, 18, 12, 0).toISOString(), now)).toBe(
+      new Date(2026, 10, 18, 12, 0).toLocaleString(undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      }),
     );
   });
 

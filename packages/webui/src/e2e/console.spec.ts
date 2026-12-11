@@ -174,9 +174,7 @@ for (const [name, colorScheme, width, height] of [
 
     await openConsole(page, true, projection);
     await expect(
-      project(page, "analysis").getByRole("progressbar", {
-        name: "Step 2 of 3: Preparing the gateway",
-      }),
+      project(page, "analysis").getByRole("progressbar", { name: "Startup" }),
     ).toBeVisible();
     // The step text stands below the bar, without the renderer's share.
     await expect(

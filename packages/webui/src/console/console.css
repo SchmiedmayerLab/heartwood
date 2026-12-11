@@ -203,11 +203,10 @@ body {
 
 /* The facts of every project share one label column. */
 .console-project .view-facts {
-  grid-template-columns: 5.5rem minmax(0, 1fr);
+  grid-template-columns: 4.75rem minmax(0, 1fr);
 }
 
-/* The step text stands below the bar, which carries the step as its accessible name, so
-   the renderer's share is not shown. */
+/* The step text stands below the bar, so the renderer's share is not shown. */
 .console-project .view-progress > span {
   display: none;
 }
