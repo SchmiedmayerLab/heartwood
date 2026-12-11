@@ -1,0 +1,227 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Requests from a session that an administrator decides in the platform console.
+
+The second researcher, a member of demo without the administrator role, launches a
+session through the console. Its gateway's project token then sends allocation requests
+with the operation binding that a Heartwood gateway adds to the calls of the session's
+agent. The first researcher, an administrator, finds them in the console's list and
+decides them there. The gateways overlay bounds the decider's sign-in to 60 seconds, so
+the administrator signs in again before each decision.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+import console
+import pytest
+from console import CONSOLE
+from hub import Browser
+from identity import (
+    CONTROL,
+    SECOND,
+    SESSIONS,
+    exchange,
+    load_researcher_identifiers,
+    probe,
+    request,
+    researcher,
+    secret,
+    sign_in,
+)
+from kube import Cluster
+from test_console_sessions import _offer, _project, _send, _signed_in
+
+
+@dataclass(frozen=True)
+class Agent:
+    """The project token of the second researcher's session in demo, as its gateway holds it."""
+
+    token: str
+    session: str
+
+
+@pytest.fixture(scope="module")
+def pod(cluster: Cluster, probe_image: str) -> Iterator[str]:
+    result = cluster.kubectl(
+        "get", "--namespace=heartwood-platform", "deployment", "heartwood-console"
+    )
+    if result.returncode:
+        pytest.skip("the chart was installed without the console")
+    load_researcher_identifiers(cluster)
+    with probe(cluster, "hw-console-requests-probe", probe_image) as name:
+        yield name
+
+
+@pytest.fixture(scope="module")
+def agent(cluster: Cluster, pod: str) -> Iterator[Agent]:
+    """Launch the second researcher's session and take its gateway's project token.
+
+    The session is stopped once the token is taken, because a request needs the session
+    but not its running gateway, and it is deleted at the end.
+    """
+    browser = _signed_in(cluster, pod, "researcher-two")
+    demo = _project(browser, "demo")
+    if demo["session"] is not None:
+        _send(browser, _offer(demo, "session.delete"))
+    session = _send(browser, _offer(_project(browser, "demo"), "session.launch"))["session"]
+    try:
+        client_secret = secret(cluster, SESSIONS, f"hw-gw-{session}", "keycloak-client-secret")
+        signed_in = sign_in(
+            cluster,
+            pod,
+            username="researcher-two",
+            client_id="hw-proj-demo",
+            client_secret=client_secret,
+            redirect_uri=f"https://{session}.sessions.heartwood.test/oauth_callback",
+        )
+        status, exchanged = exchange(
+            cluster,
+            pod,
+            client_id="hw-proj-demo",
+            client_secret=client_secret,
+            subject_token=signed_in["access_token"],
+            service="control",
+            audience="heartwood-control",
+        )
+        assert status == 200, exchanged.get("error_description")
+        _send(browser, _offer(_project(browser, "demo"), "session.stop"))
+        yield Agent(exchanged["access_token"], session)
+    finally:
+        current = _project(_signed_in(cluster, pod, "researcher-two"), "demo")
+        if current["session"] is not None:
+            _send(browser, _offer(current, "session.delete"))
+
+
+def _submit(cluster: Cluster, pod: str, agent: Agent) -> str:
+    """Propose and submit an allocation request as the session's gateway does."""
+    change = {
+        "kind": "allocation.request",
+        "project": "demo",
+        "category": "compute",
+        "amount": f"{secrets.randbelow(1000) + 1100}",
+    }
+    status, proposed = request(
+        cluster,
+        pod,
+        "POST",
+        f"{CONTROL}/v1/requests/proposals",
+        agent.token,
+        {"project_id": "demo", "change": change},
+    )
+    assert status == 200, proposed
+    operation = str(uuid.uuid4())
+    status, submitted = request(
+        cluster,
+        pod,
+        "POST",
+        f"{CONTROL}/v1/requests",
+        agent.token,
+        {"project_id": "demo", "operation_id": operation, "change": change},
+    )
+    assert status == 200, submitted
+    assert submitted["state"] == "waiting"
+    return operation
+
+
+def _withdraw(cluster: Cluster, pod: str, agent: Agent, operation: str) -> dict[str, Any]:
+    status, observed = request(
+        cluster,
+        pod,
+        "POST",
+        f"{CONTROL}/v1/requests/withdrawals",
+        agent.token,
+        {
+            "project_id": "demo",
+            "operation_id": str(uuid.uuid4()),
+            "target_operation_id": operation,
+        },
+    )
+    assert status == 200, observed
+    assert isinstance(observed, dict)
+    return observed
+
+
+def _listed(browser: Browser) -> dict[str, dict[str, Any]]:
+    """Return the console's waiting requests of the administrator by operation identifier."""
+    status, headers, text = console.fetch(browser, f"{CONSOLE}/api/requests")
+    assert status == 200, text[:300]
+    assert headers["cache-control"] == ["no-store"]
+    return {item["operation_id"]: item for item in json.loads(text)["requests"]}
+
+
+def _decide(cluster: Cluster, pod: str, number: int, decision: str) -> dict[str, Any]:
+    # A fresh sign-in, because decisions need one within the overlay's 60 seconds.
+    administrator = _signed_in(cluster, pod, "researcher-one")
+    status, answer = console.change(
+        administrator,
+        f"/api/requests/{number}/decision",
+        {"decision": decision},
+        csrf=console.csrf(administrator),
+    )
+    assert status == 200, answer
+    return answer
+
+
+def test_an_agent_request_waits_in_the_console_until_it_is_withdrawn(
+    cluster: Cluster, pod: str, agent: Agent
+) -> None:
+    operation = _submit(cluster, pod, agent)
+    administrator = _signed_in(cluster, pod, "researcher-one")
+    listed = _listed(administrator)[operation]
+    assert (listed["requester"], listed["channel"], listed["session"]) == (
+        researcher(SECOND),
+        "agent",
+        agent.session,
+    )
+    assert listed["kind"] == "allocation.request"
+    assert listed["decisions"] == ["approve", "deny"]
+    assert listed["effects"][0].startswith("The compute allocation of demo changes from")
+
+    observed = _withdraw(cluster, pod, agent, operation)
+
+    assert observed["status"] == "completed"
+    assert observed["request"]["state"] == "withdrawn"
+    assert operation not in _listed(administrator)
+
+
+def test_a_decided_request_is_not_withdrawn(cluster: Cluster, pod: str, agent: Agent) -> None:
+    operation = _submit(cluster, pod, agent)
+    administrator = _signed_in(cluster, pod, "researcher-one")
+    number = _listed(administrator)[operation]["request"]
+
+    assert _decide(cluster, pod, number, "deny")["state"] == "denied"
+
+    assert operation not in _listed(administrator)
+    observed = _withdraw(cluster, pod, agent, operation)
+    assert observed["request"]["state"] == "denied"
+    assert observed["reason"].endswith("was already denied; nothing was withdrawn.")
+
+
+def test_an_approved_request_applies_its_change(cluster: Cluster, pod: str, agent: Agent) -> None:
+    operation = _submit(cluster, pod, agent)
+    administrator = _signed_in(cluster, pod, "researcher-one")
+    number = _listed(administrator)[operation]["request"]
+
+    assert _decide(cluster, pod, number, "approve")["state"] == "applied"
+
+    status, observed = request(
+        cluster,
+        pod,
+        "GET",
+        f"{CONTROL}/v1/requests/operations/{operation}?project_id=demo",
+        agent.token,
+    )
+    assert status == 200, observed
+    assert (observed["status"], observed["request"]["state"]) == ("completed", "applied")
+    assert operation not in _listed(administrator)
