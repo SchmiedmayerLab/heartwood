@@ -403,7 +403,7 @@ Every response carries `Content-Security-Policy: default-src 'self'; frame-ances
 
 ### Recent Sign-In
 
-The control service refuses a decision on a request, and a change that only the administrator role allows, when the exchanged token's `auth_time` is older than `control.recentSignInSeconds`.
+The control service refuses a decision on a request, and a change that only the administrator role allows, when the exchanged token's `auth_time` is older than `control.recentSignInSeconds`, and journals each refused attempt.
 For a browser session, the console then refreshes its tokens and asks once more when the new token carries a later sign-in time, and otherwise answers with the URL of a fresh sign-in, which asks Keycloak for the password with `max_age=0`.
 `auth_time` is a property of the Keycloak session: a password entry in any client of the session, such as a fresh sign-in in another tab, makes every token of that session recent at its next refresh or exchange.
 A stolen console cookie or refresh token therefore passes the bound as soon as the person enters the password anywhere in that session.
