@@ -32,7 +32,7 @@ release, and the default scope lists below repeat that release's defaults.
 {{- $scopes = append $scopes (include "heartwood.audienceScope" (dict "name" (printf "svc-%s" $service) "audience" (printf "heartwood-%s" $service)) | fromJson) -}}
 {{- end -}}
 {{- /* The command line client's tokens for the platform console, which the console exchanges for the control service. */ -}}
-{{- $scopes = append $scopes (include "heartwood.audienceScope" (dict "name" "svc-console" "audience" "heartwood-console" "consent" "Use the Heartwood console as you") | fromJson) -}}
+{{- $scopes = append $scopes (include "heartwood.audienceScope" (dict "name" "svc-console" "audience" "heartwood-console" "consent" "Act as you in the Heartwood console") | fromJson) -}}
 {{- $projectScopes := list -}}
 {{- range $project := .Values.projects -}}
 {{- $projectScopes = append $projectScopes (printf "project-%s" $project.id) -}}

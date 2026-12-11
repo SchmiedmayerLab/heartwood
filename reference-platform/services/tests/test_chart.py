@@ -445,7 +445,7 @@ def test_realm_import_holds_scopes_and_no_credential(objects: list[dict[str, Any
     assert console_scope["attributes"] == {
         "include.in.token.scope": "true",
         "display.on.consent.screen": "true",
-        "consent.screen.text": "Use the Heartwood console as you",
+        "consent.screen.text": "Act as you in the Heartwood console",
     }
     assert [
         mapper["config"]["included.client.audience"] for mapper in console_scope["protocolMappers"]

@@ -32,7 +32,7 @@ COPY reference-platform/services/src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable
 
-# The console serves only its own page and the assets it loads.
+# The console's page and the web interface's assets, which hold no data and need no sign-in.
 COPY --from=webui-build /src/packages/webui/dist/console.html \
      /src/packages/webui/dist/heartwood-favicon.svg /opt/heartwood-platform/console/
 COPY --from=webui-build /src/packages/webui/dist/assets /opt/heartwood-platform/console/assets

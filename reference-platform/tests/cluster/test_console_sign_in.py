@@ -37,7 +37,7 @@ from kube import Cluster
 from test_platform_operations import _console_token
 
 _ACCOUNT = f"system:serviceaccount:{PLATFORM}:heartwood-console"
-# An administrator change that leaves the stage's budgets as they are.
+# An administrator change; no test of the stage depends on demo's compute budget.
 _ALLOCATION = {"kind": "allocation.set", "project": "demo", "category": "compute", "amount": "50"}
 
 
@@ -198,6 +198,11 @@ def test_an_old_sign_in_is_refused_until_a_fresh_one(cluster: Cluster, pod: str)
         browser, "/api/operations", _ALLOCATION, csrf=console.csrf(browser)
     )
     assert status == 200, answer
+    # The decision passes the bound now and finds no such request.
+    status, answer = console.change(
+        browser, "/api/requests/0/decision", {"decision": "deny"}, csrf=console.csrf(browser)
+    )
+    assert (status, answer) == (404, {"error": "no such request"})
 
 
 def test_a_command_line_token_for_the_console_alone_is_accepted(cluster: Cluster, pod: str) -> None:
