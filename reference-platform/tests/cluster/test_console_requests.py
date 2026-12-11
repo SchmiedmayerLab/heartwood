@@ -17,6 +17,7 @@ the administrator signs in again before each decision.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import uuid
 from collections.abc import Iterator
@@ -103,14 +104,34 @@ def agent(cluster: Cluster, pod: str) -> Iterator[Agent]:
             _send(browser, _offer(current, "session.delete"))
 
 
-def _submit(cluster: Cluster, pod: str, agent: Agent) -> str:
-    """Propose and submit an allocation request as the session's gateway does."""
-    change = {
+def _change(amount: str) -> dict[str, str]:
+    return {
         "kind": "allocation.request",
         "project": "demo",
         "category": "compute",
-        "amount": f"{secrets.randbelow(1000) + 1100}",
+        "amount": amount,
     }
+
+
+def _allocated(cluster: Cluster, pod: str, agent: Agent) -> str:
+    """Return demo's compute allocation, as a proposal's effects name it."""
+    status, proposed = request(
+        cluster,
+        pod,
+        "POST",
+        f"{CONTROL}/v1/requests/proposals",
+        agent.token,
+        {"project_id": "demo", "change": _change("1")},
+    )
+    assert status == 200, proposed
+    found = re.search(r"changes from (\S+) to 1 ", proposed["effects"][0])
+    assert found is not None, proposed["effects"]
+    return found.group(1)
+
+
+def _submit(cluster: Cluster, pod: str, agent: Agent, amount: str | None = None) -> str:
+    """Propose and submit an allocation request as the session's gateway does."""
+    change = _change(amount or f"{secrets.randbelow(1000) + 1100}")
     status, proposed = request(
         cluster,
         pod,
@@ -209,11 +230,25 @@ def test_a_decided_request_is_not_withdrawn(cluster: Cluster, pod: str, agent: A
 
 
 def test_an_approved_request_applies_its_change(cluster: Cluster, pod: str, agent: Agent) -> None:
-    operation = _submit(cluster, pod, agent)
+    before = _allocated(cluster, pod, agent)
+    amount = f"{secrets.randbelow(1000) + 1100}"
+    operation = _submit(cluster, pod, agent, amount)
     administrator = _signed_in(cluster, pod, "researcher-one")
     number = _listed(administrator)[operation]["request"]
 
-    assert _decide(cluster, pod, number, "approve")["state"] == "applied"
+    try:
+        assert _decide(cluster, pod, number, "approve")["state"] == "applied"
+        assert _allocated(cluster, pod, agent) == amount
+    finally:
+        # Later modules of the stage find demo's allocation as it was.
+        restorer = _signed_in(cluster, pod, "researcher-one")
+        status, answer = console.change(
+            restorer,
+            "/api/operations",
+            {"kind": "allocation.set", "project": "demo", "category": "compute", "amount": before},
+            csrf=console.csrf(restorer),
+        )
+        assert status == 200, answer
 
     status, observed = request(
         cluster,
