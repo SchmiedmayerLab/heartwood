@@ -199,8 +199,6 @@ class _Login:
     display_name: str | None = None
     # Whether a request or an open stream used the sign-in since the last background check.
     in_use: bool = False
-    # A check on a request is not tried again before this time after the provider failed.
-    retry_at: float = 0.0
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -293,6 +291,8 @@ class IdentityAccess:
         self._provider_failure: tuple[float, int] | None = None
         self._checks_stopped = Event()
         self._checker: Thread | None = None
+        # After the provider failed a refresh, requests ask it again no sooner than this.
+        self._requests_ask_after = 0.0
 
     @classmethod
     def create(cls, deployment: IdentityDeployment, ingress: IngressPolicy) -> IdentityAccess:
@@ -372,8 +372,8 @@ class IdentityAccess:
     def _checked_login(self, capability: str) -> _Login | None:
         """Return a live sign-in, checked with the provider when its last check is stale.
 
-        While the provider cannot be reached, the sign-in is kept and the check is tried
-        again on a request no sooner than the provider's retry pause.
+        While the provider cannot be reached, the sign-in is kept, and requests of any
+        sign-in ask it again no sooner than the provider's retry pause.
         """
         with self._lock:
             found = self._find(capability)
@@ -385,7 +385,7 @@ class IdentityAccess:
             if (
                 login.refresh_token is None
                 or now - login.checked_at < self._check_seconds
-                or now < login.retry_at
+                or now < self._requests_ask_after
             ):
                 return login
         try:
@@ -472,10 +472,13 @@ class IdentityAccess:
         self._checker.start()
 
     def stop_session_checks(self) -> None:
-        """Stop the background checks and wait for a check in progress."""
+        """Stop the background checks, waiting at most one provider timeout for a check.
+
+        A check that still waits for the provider ends with the process.
+        """
         self._checks_stopped.set()
         if self._checker is not None:
-            self._checker.join()
+            self._checker.join(timeout=_PROVIDER_TIMEOUT_SECONDS)
             self._checker = None
 
     def display_name(self, headers: Mapping[str, tuple[str, ...]]) -> str | None:
@@ -675,17 +678,21 @@ class IdentityAccess:
         Refreshes run one at a time, so concurrent requests for one sign-in share one
         provider call. Returns whether the sign-in is still live: the provider's refusal
         ends it. Raises ``AccessUnavailableError`` when the provider cannot be reached, and
-        the sign-in is kept; a ``lazy`` refresh for a request then raises it without asking
-        the provider again until the retry pause has passed.
+        the sign-in is kept. A ``lazy`` refresh for a request then raises it without asking
+        the provider until the retry pause has passed, and also when it waited for another
+        refresh for that long, so a stalled provider delays a request by at most the pause
+        and one provider timeout.
         """
-        with self._refresh_lock:
+        if not self._refresh_lock.acquire(timeout=_PROVIDER_RETRY_SECONDS if lazy else -1):
+            raise AccessUnavailableError
+        try:
             with self._lock:
                 if self._logins.get(capability) is not login:
                     return False
                 refresh_token = login.refresh_token
                 if login.checked_at > since or refresh_token is None:
                     return True
-                if lazy and self._clock() < login.retry_at:
+                if lazy and self._clock() < self._requests_ask_after:
                     raise AccessUnavailableError
             try:
                 refreshed = self._tokens(
@@ -701,7 +708,7 @@ class IdentityAccess:
                 return False
             except AccessUnavailableError:
                 with self._lock:
-                    login.retry_at = self._clock() + _PROVIDER_RETRY_SECONDS
+                    self._requests_ask_after = self._clock() + _PROVIDER_RETRY_SECONDS
                 raise
             with self._lock:
                 if self._logins.get(capability) is not login:
@@ -712,6 +719,8 @@ class IdentityAccess:
                 login.expires_at = refreshed.expires_at
                 login.checked_at = refreshed.checked_at
                 return True
+        finally:
+            self._refresh_lock.release()
 
     def _begin_sign_in(self) -> AccessResponse:
         endpoint = self._discovered().authorization

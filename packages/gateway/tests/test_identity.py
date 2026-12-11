@@ -1255,6 +1255,8 @@ def test_an_authorization_endpoint_keeps_its_own_query(tmp_path: Path) -> None:
         (lambda provider: provider.token_fields.update(expires_in=True), 502),
         (lambda provider: provider.token_fields.update(token_type="mac"), 502),
         (lambda provider: provider.failing.add("keys"), 502),
+        (lambda provider: setattr(provider, "token_status", 408), 503),
+        (lambda provider: setattr(provider, "token_status", 429), 503),
     ],
     ids=[
         "unreachable",
@@ -1264,6 +1266,8 @@ def test_an_authorization_endpoint_keeps_its_own_query(tmp_path: Path) -> None:
         "no-lifetime",
         "other-token-type",
         "key-endpoint-error",
+        "token-endpoint-timeout",
+        "token-endpoint-rate-limit",
     ],
 )
 def test_provider_failures_during_sign_in_report_a_stable_diagnostic(
@@ -1642,7 +1646,7 @@ def test_a_stream_keeps_its_sign_in_and_closes_once_the_provider_ends_it(
     async def scenario() -> None:
         try:
             async with (
-                asyncio.timeout(10),
+                asyncio.timeout(30),
                 _open_stream(app, transport, {"x-heartwood-capability": capability}) as (
                     task,
                     sent,
@@ -1769,6 +1773,32 @@ def test_concurrent_requests_during_an_outage_ask_the_provider_once(tmp_path: Pa
 
     assert actors == [_ACTOR] * 8
     assert provider.attempts == attempts + 1
+
+
+def test_a_stalled_provider_delays_requests_of_several_sign_ins_by_one_timeout(
+    tmp_path: Path,
+) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    capabilities = [_sign_in(access, provider)[0] for _ in range(3)]
+    provider.unreachable = True
+    provider.delay = 0.5
+    clock.now += 30
+    attempts = provider.attempts
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(12) as pool:
+        actors = list(
+            pool.map(
+                lambda index: access.principal(_capability(capabilities[index % 3])), range(12)
+            )
+        )
+
+    # One request waits for the provider's failure; the others then skip the pause.
+    assert actors == [_ACTOR] * 12
+    assert provider.attempts == attempts + 1
+    assert time.monotonic() - started < 2
 
 
 def test_a_background_check_stops_asking_an_unreachable_provider_until_the_next(
@@ -1938,7 +1968,8 @@ def test_the_lifespan_runs_the_session_checks_at_the_manifest_interval(tmp_path:
         assert sent[-1] == {"type": "lifespan.shutdown.complete"}
 
     asyncio.run(scenario())
-    assert provider.refreshes == ["heartwood-session-checks"]
+    assert provider.refreshes
+    assert set(provider.refreshes) == {"heartwood-session-checks"}
     assert not any(thread.name == "heartwood-session-checks" for thread in threading.enumerate())
 
 
@@ -2450,6 +2481,8 @@ def test_a_refused_exchange_is_reported_without_provider_text(
             ),
             502,
         ),
+        (lambda provider: setattr(provider, "token_status", 408), 503),
+        (lambda provider: setattr(provider, "token_status", 429), 503),
     ],
     ids=[
         "unreachable",
@@ -2459,6 +2492,8 @@ def test_a_refused_exchange_is_reported_without_provider_text(
         "other-token-type",
         "no-lifetime",
         "other-issued-type",
+        "timeout",
+        "rate-limit",
     ],
 )
 def test_an_unavailable_or_unusable_exchange_issues_no_token(

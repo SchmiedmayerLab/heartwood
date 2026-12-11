@@ -329,7 +329,9 @@ While a tab keeps an event stream open, the gateway refreshes its sign-in at eve
 Shorten that maximum at the provider where unattended workstations are a concern.
 
 While the provider cannot be reached, the gateway keeps every sign-in until its own expiry and serves its requests, because it cannot tell an outage from a sign-out.
-The background check asks again at the next interval, and requests ask again at most every five seconds for each sign-in.
+The background check asks again at the next interval, and requests ask again at most every five seconds.
+A request that needs a check waits at most 15 seconds: five seconds for a check of another request or of the background in progress, and one provider timeout of ten seconds.
+After a failed check, requests of every sign-in are served without asking until the five seconds have passed.
 A timeout or rate limit answer of the provider counts as unreachable.
 A sign-out at the provider during an outage therefore takes effect at the first check after the provider answers again.
 
