@@ -334,7 +334,7 @@ While the provider cannot be reached, the gateway keeps every sign-in until its 
 A request whose own check finds the provider unreachable is served, and for the next five seconds requests of every sign-in are served without asking the provider.
 A request that needs a check therefore waits at most about 15 seconds: up to five seconds for another check in progress and the provider timeout of about ten seconds.
 The background check asks again at the next interval, and ends its round at an unreachable or slow answer, so the other sign-ins in use wait for the next interval.
-A timeout or rate limit answer of the provider counts as unreachable.
+For these checks, a timeout or rate limit answer, a server error or redirect from the token endpoint, and an answer the gateway cannot use count as unreachable.
 A sign-out at the provider during an outage therefore takes effect at the first check after the provider answers again.
 
 ### Service Tokens

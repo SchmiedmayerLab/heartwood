@@ -644,6 +644,7 @@ Operators compare the destination's `token_exchange` scope and audience with the
 
 The gateway could not reach the identity provider, or the provider answered with a document the gateway cannot use.
 Status `503` means the request to the provider failed or timed out; status `502` means the provider answered with an error or an unusable document.
+A request also receives status `503` when it waited five seconds for another [sign-in check](../operate/security.md#sign-in-checks) in progress, which shows a slow provider.
 Retry when the provider is reachable.
 A research service that takes an exchanged token reports this code when the gateway cannot obtain its token, and an approval of one of its operations is refused with it in the terminal, browser and notebook.
 The review stays open; approve it again once the provider is reachable.
