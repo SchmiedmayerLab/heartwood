@@ -12,8 +12,9 @@ every state-changing request with it also needs the console's ``Origin``, a JSON
 the session's CSRF token, because pages of sibling hosts on the same site still send
 such a cookie. The command line client sends a bearer token whose audience is only the
 console, which the console exchanges like a session's token. The console API forwards
-decisions, platform operations and the list of waiting requests to the control service,
-which authorizes every call; the console adds no rule of its own.
+the person's projects and sessions, decisions, platform operations and the list of waiting
+requests to the control service, which authorizes every call; the console adds no rule of
+its own.
 """
 
 from __future__ import annotations
@@ -391,6 +392,7 @@ def create_app(
             Route(CALLBACK_PATH, callback),
             Route("/api/session", session_state),
             Route("/api/sign-out", sign_out, methods=["POST"]),
+            Route("/api/projects", api("GET", lambda _: "/v1/projects")),
             Route("/api/requests", api("GET", lambda _: "/v1/requests")),
             Route(
                 "/api/requests/{request:int}/decision",

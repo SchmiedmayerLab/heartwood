@@ -451,6 +451,7 @@ The console API forwards these requests to the control service with a token that
 
 | Console request | Control service request |
 |---|---|
+| `GET /api/projects` | `GET /v1/projects` |
 | `POST /api/operations` | `POST /v1/operations` |
 | `POST /api/requests/{request}/decision` | `POST /v1/requests/{request}/decision` |
 | `GET /api/requests` | `GET /v1/requests` |

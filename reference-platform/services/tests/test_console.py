@@ -617,6 +617,24 @@ def test_decisions_and_the_waiting_requests_reach_their_control_routes(console: 
     assert console.client.get("/api/requests/x/decision").status_code == 404
 
 
+def test_the_projects_reach_their_control_route_without_the_csrf_token(console: Console) -> None:
+    projection = {"schema_version": "heartwood.platform-projection.v1", "projects": []}
+    console.control.answers.append(httpx.Response(200, json=projection))
+    # Without a session the console asks for the sign-in and forwards nothing.
+    assert console.client.get("/api/projects").status_code == 401
+    assert console.control.calls == []
+    console.sign_in()
+    answer = console.client.get("/api/projects")
+    assert answer.status_code == 200
+    assert answer.json() == projection
+    assert answer.headers["cache-control"] == "no-store"
+    ((method, path, claims, sent),) = console.control.calls
+    assert (method, path, sent) == ("GET", "/v1/projects", b"")
+    assert claims["sub"] == _ALICE
+    # A read changes nothing, so it is not a POST route.
+    assert console.client.post("/api/projects", json={}).status_code == 405
+
+
 @pytest.mark.parametrize(
     ("headers", "status"),
     [
