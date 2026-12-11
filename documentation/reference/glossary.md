@@ -72,6 +72,9 @@ SPDX-License-Identifier: MIT
 **Credential placeholder**
 : A stand-in value the sandbox's inference transport substitutes for the real provider credential, so the worker never holds that credential.
 
+**Cross-site request forgery (CSRF)**
+: An attack in which another page makes a browser send a request with the cookies of a site where the person is signed in; the platform console refuses such requests by their origin and a per-session token.
+
 **CUDA**
 : NVIDIA's software platform and application binary interface for GPU computing.
 

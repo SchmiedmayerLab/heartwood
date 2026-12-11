@@ -369,6 +369,53 @@ A deployment with `[identity]` should therefore also configure a worker.
 - An unsigned token, a token signed with a shared secret, and a token signed with a key the provider does not publish are refused.
 - When the provider cannot be reached or answers with an unusable document, the request receives `HW-INGRESS-005` without the provider's text, and the gateway asks the provider for its discovery document or keys again after five seconds at the earliest.
 
+## Platform Console
+
+The [reference platform's console](../../reference-platform/README.md#platform-console) signs people in as the confidential OpenID Connect client `heartwood-console`, on its own host.
+
+### Console Sign-In
+
+A sign-in uses the authorization code flow with PKCE, a `state` and a `nonce`.
+The console seals these values into the cookie `__Host-heartwood-console-sign-in` with a key that exists only in its process; the cookie is `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`, lives ten minutes, and each `state` is accepted once.
+`Lax` lets the cookie arrive with Keycloak's redirect, a top-level navigation from another site.
+The callback redeems the code with the client secret and verifies the identity token: an RS256 signature with the realm's published keys, the issuer, the console as audience and authorized party, the lifetime and the `nonce` of this sign-in.
+The console keeps the access and refresh tokens, a CSRF token and the last exchanged control service token in process memory, under a digest of the session cookie's random value, and does not keep the identity token.
+The session cookie `__Host-heartwood-console` is `HttpOnly`, `Secure`, `SameSite=Strict` and `Path=/`, without `Max-Age`, and the browser accepts it only from the console's host.
+A sign-in in a browser that holds a console session replaces that session, whose cookie value then authorizes nothing.
+Tokens never reach the browser's storage, a response or a log line; access log lines leave out the query, which carries the authorization code at the callback.
+
+Pages and their assets load without the session cookie and carry no data; the page asks `GET /api/session` for the signed-in person and the CSRF token.
+A session ends with its refresh token, when Keycloak refuses a refresh, at a sign-out, and when the console restarts.
+The console keeps at most 1000 sessions and ends the least recently used beyond that.
+
+### Console Requests
+
+Pages of sibling hosts on the same site, such as session hosts under the same domain, still send `SameSite=Strict` cookies.
+Every state-changing request with the session cookie therefore also needs an `Origin` equal to the console's origin, the content type `application/json` and the session's CSRF token in `X-Heartwood-CSRF`, which the console compares in constant time.
+A request that carries both the session cookie and an `Authorization` header is refused.
+The command line client sends a bearer token whose `aud` is exactly `heartwood-console`, as a string or a one-element list, whose authorized party is `heartwood-cli` and whose `typ` is `Bearer`.
+A token that also names a project's client or `account` is refused, so a token that a gateway accepts never reaches the console, and the reverse.
+The console exchanges the session's access token, or the bearer token, for a token of the control service with the scope `svc-control`, and the control service authorizes every call.
+Every response carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; API and sign-in answers carry `Cache-Control: no-store`.
+
+### Recent Sign-In
+
+The control service refuses a decision on a request, and a change that only the administrator role allows, when the exchanged token's `auth_time` is older than `control.recentSignInSeconds`.
+For a browser session, the console then refreshes its tokens and asks once more, and otherwise answers with the URL of a fresh sign-in, which asks Keycloak for the password with `max_age=0`.
+`auth_time` belongs to the Keycloak session, not to one token: a password entry in any client of the session, such as a fresh sign-in in another tab, makes every token of that session recent at its next refresh or exchange.
+A stolen console cookie or refresh token therefore passes the bound as soon as the person enters the password anywhere in that session.
+The bound limits how long after a password entry a decision can happen; it does not bind the decision to the device where the password was entered.
+A device sign-in reuses a live browser session without asking for the password.
+A device sign-in that someone else started and the person confirmed after a recent password entry gives a token that passes the bound; the consent page, which names the console scope, is the only barrier.
+
+### Console Sign-Out
+
+A sign-out ends the console session first and then posts the session's refresh token with the client secret to Keycloak's logout endpoint, which ends the whole Keycloak session, with every gateway sign-in in it; Keycloak accepts an expired refresh token while the session lives.
+The gateways then end their sign-ins within their [check interval](#sign-in-checks).
+A running agent turn can no longer exchange service tokens, and its calls to the control, data and job services fail once its exchanged tokens expire, at most five minutes on the reference platform; the console's sign-out button states this.
+When the console holds no session for the cookie, after a restart or an eviction, or when Keycloak refuses the refresh token, the console sends the browser to Keycloak's end-session endpoint, where the person confirms the sign-out.
+When Keycloak cannot be reached, the console ends its own session, reports that the identity provider session could not be ended, and offers the end-session endpoint; the gateways keep their sign-ins until Keycloak answers again, as [Sign-In Checks](#sign-in-checks) describes.
+
 ## Model Content
 
 Prompts, selected project content, tool results and summaries go to the active model route.
