@@ -328,7 +328,7 @@ def values(record: dict[str, Any]) -> str:
             f"  modelRuntime: {pinned['runtime']}",
             f"  funnel: {pinned['funnel']}",
             f"  litellm: {pinned['litellm']}",
-            "hub:",
+            "control:",
             "  worker:",
             f"    image: {pinned['worker']}",
             "  modelRoute:",
