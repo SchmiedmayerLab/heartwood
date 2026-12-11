@@ -452,8 +452,7 @@ The page at `/` loads without the session cookie and asks `GET /api/session` for
 `POST /api/sign-out` ends the console session and the Keycloak session.
 Once signed in, the page shows the person's projects and sessions from `GET /api/projects` as [system views](../documentation/architecture/views.md#platform-console), with the session state and the startup progress, a link to a running session, and launch, stop and delete, each after a review of its effects and the exact operation.
 Below them, the page lists the requests that wait for the person's decision from `GET /api/requests`, each with its effects, its requester, where it came from (the agent of a session with the session and the operation identifier, the console or the command line) and its times; Approve and Deny open the same review with the requested change and the exact decision, and an approved invitation request shows its code once.
-The page asks for the requests every 30 seconds while its tab is visible and after each decision, so a withdrawn, expired or elsewhere decided request leaves the list.
-While its tab is visible, the page asks again every two seconds while a session starts, drains or stops, every ten seconds while one has failed, and every 30 seconds otherwise; after failed requests it waits 2, 4, 8 and 16 seconds, then 30.
+While its tab is visible, the page asks for the projects again every two seconds while a session starts, drains or stops, every ten seconds while one has failed, and every 30 seconds otherwise, and for the requests every 30 seconds and after each decision, so a withdrawn, expired or elsewhere decided request leaves the list; after failed requests it waits 2, 4, 8 and 16 seconds, then 30.
 The console API forwards these requests to the control service with a token that the console exchanges for `heartwood-control`:
 
 | Console request | Control service request |
