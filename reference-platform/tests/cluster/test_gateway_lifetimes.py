@@ -31,7 +31,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, BinaryIO
 
@@ -69,6 +69,8 @@ class Gateway(Server):
     """A researcher's hosted gateway of a project, which the control service runs."""
 
     origin: str = ""
+    # A console token for reading the journal, used until the control service refuses it.
+    journal_token: str = field(default="", repr=False)
 
     @property
     def base(self) -> str:
@@ -128,15 +130,22 @@ class Gateway(Server):
         assert status == 200, answer
 
     def pod_object(self) -> dict[str, Any] | None:
-        """The gateway pod, or None when it does not exist."""
-        result = self.browser.cluster.kubectl(
-            "get", f"--namespace={SESSIONS}", "pod", self.name, "--output=json"
-        )
-        if result.returncode != 0:
-            assert "NotFound" in result.stderr, result.stderr
-            return None
-        found: dict[str, Any] = json.loads(result.stdout)
-        return found
+        """The gateway pod, or None when it does not exist.
+
+        Another failure of kubectl is tried once more before it fails the test.
+        """
+        for attempt in range(2):
+            result = self.browser.cluster.kubectl(
+                "get", f"--namespace={SESSIONS}", "pod", self.name, "--output=json"
+            )
+            if result.returncode == 0:
+                found: dict[str, Any] = json.loads(result.stdout)
+                return found
+            if "NotFound" in result.stderr:
+                return None
+            assert attempt == 0, result.stderr
+            time.sleep(3)
+        raise AssertionError("unreachable")
 
     def uid(self) -> str | None:
         found = self.pod_object()
@@ -149,9 +158,18 @@ class Gateway(Server):
     def platform_stops(self) -> list[dict[str, Any]]:
         """The journal entries of the platform's stops of this session."""
         cluster, pod = self.browser.cluster, self.browser.pod
-        status, journal = request(
-            cluster, pod, "GET", f"{CONTROL}/v1/journal", _console_token(cluster, pod)
-        )
+        status: int = 401
+        journal: Any = None
+        for _ in range(2):
+            if not self.journal_token:
+                self.journal_token = _console_token(cluster, pod)
+            status, journal = request(
+                cluster, pod, "GET", f"{CONTROL}/v1/journal", self.journal_token
+            )
+            if status != 401:
+                break
+            # The console token expired; sign in once more.
+            self.journal_token = ""
         assert status == 200, journal
         return [
             entry
@@ -354,12 +372,14 @@ def test_an_idle_gateway_is_stopped_within_its_limit_and_keeps_its_volume(
 ) -> None:
     streams = long_checks.streams
     gateway = streams.gateway
+    # Before the streams close for the lower bound, after for the upper one.
+    closing = datetime.now(UTC)
     streams.sse.close()
     streams.websocket.close()
     closed = datetime.now(UTC)
     stopped = gateway.stopped_by_platform("idle", timeout=600)
     # The idle limit, then a sweep, the drain and the stop.
-    assert stopped - closed >= timedelta(seconds=_IDLE_SECONDS)
+    assert stopped - closing >= timedelta(seconds=_IDLE_SECONDS)
     assert stopped - closed <= timedelta(seconds=_IDLE_SECONDS + 2 * _SWEEP_SECONDS + 90)
     cluster = gateway.browser.cluster
     claims = _json(
@@ -453,7 +473,8 @@ def test_the_maximum_duration_stops_a_busy_gateway_after_its_notice(
         stopped = gateway.stopped_by_platform(
             "maximum-duration", timeout=_BRIEF_MAXIMUM_SECONDS + 300
         )
-        assert stopped >= ends_at + timedelta(seconds=_DRAIN_GRACE_SECONDS)
+        # The culler counts the maximum duration and the drain grace from the pod's creation.
+        assert stopped >= created + timedelta(seconds=_BRIEF_MAXIMUM_SECONDS + _DRAIN_GRACE_SECONDS)
         assert stopped <= ends_at + timedelta(
             seconds=_DRAIN_GRACE_SECONDS + 2 * _SWEEP_SECONDS + 90
         )
