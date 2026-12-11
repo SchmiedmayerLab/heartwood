@@ -114,6 +114,8 @@ def _console_token(cluster: Cluster, pod: str, username: str = "researcher-one")
         client_id="heartwood-console",
         client_secret=client_secret,
         redirect_uri=console_redirect(cluster),
+        # The console client requires PKCE.
+        pkce=True,
     )
     status, answer = exchange(
         cluster,

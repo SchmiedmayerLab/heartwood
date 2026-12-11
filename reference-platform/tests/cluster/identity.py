@@ -367,23 +367,30 @@ def sign_in(
     client_secret: str,
     redirect_uri: str,
     password: str | None = None,
+    pkce: bool = False,
 ) -> dict[str, Any]:
     """Sign a researcher in with the authorization code flow, as a browser would.
 
-    Returns the token response of the client, or the page that Keycloak answered the
-    sign-in form with when it issued no code.
+    With ``pkce``, the sign-in sends an S256 code challenge and redeems the code with its
+    verifier, as a client that requires PKCE must. Returns the token response of the
+    client, or the page that Keycloak answered the sign-in form with when it issued no
+    code.
     """
     jar = f"/scratch/{secrets.token_hex(8)}.cookies"
     state = secrets.token_urlsafe(16)
-    query = urlencode(
-        {
-            "response_type": "code",
-            "client_id": client_id,
-            "redirect_uri": redirect_uri,
-            "scope": "openid",
-            "state": state,
-        }
-    )
+    verifier = secrets.token_urlsafe(48)
+    parameters = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": "openid",
+        "state": state,
+    }
+    if pkce:
+        digest = hashlib.sha256(verifier.encode()).digest()
+        parameters["code_challenge"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+        parameters["code_challenge_method"] = "S256"
+    query = urlencode(parameters)
     page = curl(cluster, pod, "--cookie-jar", jar, f"{REALM}/auth?{query}")
     form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
     assert form is not None, page[:400]
@@ -418,6 +425,7 @@ def sign_in(
             "redirect_uri": redirect_uri,
             "client_id": client_id,
             "client_secret": client_secret,
+            **({"code_verifier": verifier} if pkce else {}),
         },
     )
     assert status == 200, tokens.get("error")

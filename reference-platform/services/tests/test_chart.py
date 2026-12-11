@@ -488,6 +488,7 @@ def test_the_console_client_is_confidential_and_exchanges_for_the_control_servic
     assert console["attributes"] == {
         "standard.token.exchange.enabled": "true",
         "post.logout.redirect.uris": "https://console.heartwood-platform.svc.cluster.local/",
+        "pkce.code.challenge.method": "S256",
     }
     assert console["optionalClientScopes"] == ["svc-control"]
     assert console["redirectUris"] == [
