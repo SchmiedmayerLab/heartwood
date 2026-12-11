@@ -124,6 +124,8 @@ def test_the_console_route_reaches_its_service_over_verified_tls(
     assert rule["backendRefs"] == [
         {"group": "", "kind": "Service", "name": "heartwood-console", "port": 8443}
     ]
+    # Longer than the console's 60 seconds for the control service.
+    assert rule["timeouts"] == {"request": "90s"}
     policy = _named(objects, "BackendTLSPolicy", "heartwood-console")["spec"]
     assert policy["targetRefs"] == [{"group": "", "kind": "Service", "name": "heartwood-console"}]
     hostname = policy["validation"]["hostname"]
