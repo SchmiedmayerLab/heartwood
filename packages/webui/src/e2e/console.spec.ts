@@ -200,6 +200,8 @@ for (const [name, colorScheme, width, height] of [
     ).toBeVisible();
     await scan(page, width);
     await armByPointer(page);
+    // The armed confirm control is no longer disabled, so axe checks its contrast.
+    await scan(page, width);
     await keep(page, `launch-review-${name}`);
     await launch.getByRole("button", { name: "Cancel" }).click();
 
@@ -214,6 +216,8 @@ for (const [name, colorScheme, width, height] of [
     ).toBeVisible();
     await scan(page, width);
     await armByPointer(page);
+    // The armed confirm control is no longer disabled, so axe checks its contrast.
+    await scan(page, width);
     await keep(page, `delete-review-${name}`);
   });
 

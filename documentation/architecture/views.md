@@ -270,7 +270,7 @@ The browser does not use A2UI's own web renderer: the profile allows one `create
 The platform console builds one system view for each project of the signed-in person from the platform's [console projection](../operate/platform-contract.md#console-projection) and renders it with `HeartwoodView`.
 It renders no agent or service view.
 Each view shows the person's role, the session's state with its start, its latest end and, while it starts, the startup step as progress, and the reason of a failure.
-A running session's `Reference` links to its gateway.
+The `Reference` of a running or draining session links to its gateway.
 Each operation that the projection offers is a `platform-change` control; its press opens the console's review, which shows the effects and the exact operation, and the operation is sent only when the person confirms it.
 The review appears where the person pressed, so its confirm control follows the same inert interval and pointer rules as a session's Allow.
 

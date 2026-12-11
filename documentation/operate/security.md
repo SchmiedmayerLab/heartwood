@@ -410,7 +410,7 @@ The control service answers `GET /v1/projects` with the projects of which the pe
 A project token is refused there.
 Every launch, stop and deletion that the page sends is decided again by the control service when it arrives, so a forged console request that names another researcher's session is refused, as is one for a project of which the caller is not a member.
 The page renders only system views that it builds from the projection, and it sends an operation only after the person confirms its review, whose confirm control stays inert until the pointer is placed anew, as a session's Allow does.
-Its link to a running session opens only an `https` origin from the projection.
+Its link to a running or draining session opens only an `https` origin from the projection.
 
 ### Recent Sign-In
 

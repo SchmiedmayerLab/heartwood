@@ -241,6 +241,12 @@ describe("ConsoleProjects", () => {
     expect(await within(region).findByRole("alert")).toHaveTextContent(
       "The platform no longer offers this operation for the session.",
     );
+    // The focus stays in the project instead of falling back to the page.
+    expect(
+      within(region).getByText(
+        "The platform no longer offers this operation for the session.",
+      ),
+    ).toHaveFocus();
     fireEvent.click(within(region).getByRole("button", { name: "Close" }));
     expect(within(region).queryByRole("alert")).toBeNull();
   });
@@ -273,6 +279,8 @@ describe("ConsoleProjects", () => {
         answer(502, { error: "the control service is unavailable" }),
         answer(200, projectionFixture),
         new Error("offline"),
+        answer(502, { error: "the control service is unavailable" }),
+        answer(200, projectionFixture),
       ],
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
@@ -283,5 +291,44 @@ describe("ConsoleProjects", () => {
     await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
     expect(screen.getByRole("region", { name: "cohort" })).toBeVisible();
     expect(screen.queryByText(/could not be loaded/)).toBeNull();
+    // Failed refreshes keep asking at the interval of the shown sessions.
+    await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
+    await act(() => vi.advanceTimersByTimeAsync(changingRefreshMilliseconds));
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.filter(([path]) => requestPath(path) === "/api/projects"),
+    ).toHaveLength(5);
+  });
+
+  it("sends an operation once however often its confirm control is pressed", async () => {
+    const pending: Array<(response: Response) => void> = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL, _init?: RequestInit) =>
+      requestPath(input) === "/api/operations" ?
+        new Promise<Response>((resolve) => {
+          pending.push(resolve);
+        })
+      : Promise.resolve(answer(200, projectionFixture)),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    const demo = await screen.findByRole("region", { name: "demo" });
+    fireEvent.click(within(demo).getByRole("button", { name: "Launch" }));
+    await settle();
+    const confirm = within(demo).getByRole("button", {
+      name: "Launch Session",
+    });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    fireEvent.keyDown(confirm, { key: "Enter" });
+    fireEvent.click(confirm);
+    for (const resolve of pending)
+      resolve(answer(200, { sequence: 9, outcome: "applied" }));
+    await within(demo).findByText(/The launch was accepted/);
+    expect(
+      fetchMock.mock.calls.filter(
+        ([path]) => requestPath(path) === "/api/operations",
+      ),
+    ).toHaveLength(1);
   });
 });

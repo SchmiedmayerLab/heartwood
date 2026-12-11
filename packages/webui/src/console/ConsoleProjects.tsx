@@ -162,7 +162,6 @@ const OperationReview = ({
           className={armed ? undefined : "console-confirm-inert"}
           isPending={busy}
           size="sm"
-          variant={kind === "session.delete" ? "destructive" : "default"}
           onClick={(event) => {
             // A click without a pointer, from the keyboard or assistive technology, has
             // no detail.
@@ -175,6 +174,24 @@ const OperationReview = ({
           {title}
         </Button>
       </div>
+    </section>
+  );
+};
+
+/** The place of a review whose operation a refresh withdrew; it keeps the focus there. */
+const WithdrawnReview = ({ onClose }: { onClose: () => void }) => {
+  const messageRef = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    messageRef.current?.focus();
+  }, []);
+  return (
+    <section className="console-review" role="alert">
+      <p ref={messageRef} tabIndex={-1}>
+        The platform no longer offers this operation for the session.
+      </p>
+      <Button size="sm" variant="outline" onClick={onClose}>
+        Close
+      </Button>
     </section>
   );
 };
@@ -231,7 +248,11 @@ const ProjectSection = ({
     setError(null);
     headingRef.current?.focus();
   };
+  // A second press while the operation is on its way sends nothing.
+  const sendingRef = useRef(false);
   const confirm = async (offer: OfferedOperation) => {
+    if (sendingRef.current) return;
+    sendingRef.current = true;
     setBusy(true);
     try {
       const response = await fetch("/api/operations", {
@@ -268,6 +289,7 @@ const ProjectSection = ({
         text: "The console could not be reached. Try again.",
       });
     } finally {
+      sendingRef.current = false;
       setBusy(false);
     }
   };
@@ -290,12 +312,7 @@ const ProjectSection = ({
         {reviewing === null ?
           null
         : current === null ?
-          <section className="console-review" role="alert">
-            <p>The platform no longer offers this operation for the session.</p>
-            <Button size="sm" variant="outline" onClick={close}>
-              Close
-            </Button>
-          </section>
+          <WithdrawnReview onClose={close} />
         : <OperationReview
             busy={busy}
             error={error}
@@ -324,6 +341,8 @@ export const ConsoleProjects = ({
   const [projects, setProjects] = useState<Projects>({ kind: "loading" });
   const [generation, setGeneration] = useState(0);
   const refresh = useCallback(() => setGeneration((value) => value + 1), []);
+  // Each answered request, failed or not, schedules the next one.
+  const [answered, setAnswered] = useState(0);
 
   useEffect(() => {
     const subscription = { active: true };
@@ -347,13 +366,14 @@ export const ConsoleProjects = ({
       } catch {
         next = { kind: "unavailable" };
       }
-      if (subscription.active)
-        setProjects((current) =>
-          // A failed refresh keeps the projects shown, and the next one tries again.
-          next.kind === "unavailable" && current.kind === "loaded" ?
-            current
-          : next,
-        );
+      if (!subscription.active) return;
+      setProjects((current) =>
+        // A failed refresh keeps the projects shown, and the next one tries again.
+        next.kind === "unavailable" && current.kind === "loaded" ?
+          current
+        : next,
+      );
+      setAnswered((value) => value + 1);
     })();
     return () => {
       subscription.active = false;
@@ -367,13 +387,13 @@ export const ConsoleProjects = ({
         project.session !== null && changingStates.has(project.session.state),
     );
   useEffect(() => {
-    if (projects.kind === "loading") return undefined;
+    if (answered === 0) return undefined;
     const timer = window.setTimeout(
       refresh,
       changing ? changingRefreshMilliseconds : steadyRefreshMilliseconds,
     );
     return () => window.clearTimeout(timer);
-  }, [changing, projects, refresh]);
+  }, [answered, changing, refresh]);
 
   return (
     <section aria-labelledby="console-projects" className="console-projects">

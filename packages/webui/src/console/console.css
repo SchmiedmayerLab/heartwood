@@ -107,7 +107,8 @@ body {
 }
 
 .console-project h3:focus-visible,
-.console-review h4:focus-visible {
+.console-review h4:focus-visible,
+.console-review p:focus-visible {
   outline: 2px solid var(--color-ring);
   outline-offset: 2px;
 }
@@ -116,8 +117,9 @@ body {
   font-size: 0.875rem;
 }
 
+/* The live region stays rendered, so its first message is announced. */
 .console-project-status:empty {
-  display: none;
+  margin: 0;
 }
 
 .console-project-status {
