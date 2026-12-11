@@ -344,7 +344,7 @@ def create_app(
 
     def own_projects(request: Request) -> Response:
         if projections is None:
-            raise AuthenticationError("no projection is offered")
+            return _error(404, "the control service does not run the session gateways")
         caller = researchers.verify_caller(_bearer(request))
         if not isinstance(caller, ConsoleUser):
             return _error(403, "the projects of a person need a console token")

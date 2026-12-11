@@ -14,9 +14,10 @@ from its gateway pod as the cluster reports it:
 - a pod being deleted: ``stopping``;
 - a pod that exited, or a container that cannot be pulled, created or kept running:
   ``failed``;
-- a pod past the project's maximum duration, which the culler drains and stops within
-  the drain grace: ``draining``;
-- a ready pod: ``running``, and otherwise ``starting`` with the step it waits for.
+- a ready pod past the project's maximum duration, which the culler drains and stops
+  within the drain grace: ``draining``;
+- a ready pod: ``running``, and otherwise ``starting`` with the step it waits for, also
+  when a running gateway's readiness probe fails for a while.
 
 Each project lists the session operations the console may send for it, with their effects.
 The control service still decides every operation when it arrives.
@@ -134,6 +135,8 @@ def session_view(
     if metadata.get("deletionTimestamp") is not None:
         return made("stopping", started_at=started)
     maximum = started + timedelta(seconds=limits.maximum_seconds)
+    # The culler stops a gateway past its maximum within the drain grace, whatever it does.
+    ends = maximum if now < maximum else maximum + timedelta(seconds=limits.drain_grace_seconds)
     if status.get("phase") in _FINISHED:
         return made("failed", started_at=started, failure="The gateway stopped.")
     for container in [
@@ -142,19 +145,19 @@ def session_view(
     ]:
         reason = container.get("state", {}).get("waiting", {}).get("reason")
         if reason in _FAILURES:
-            return made("failed", started_at=started, ends_at=maximum, failure=_FAILURES[reason])
-    if now >= maximum:
-        grace = timedelta(seconds=limits.drain_grace_seconds)
-        return made("draining", started_at=started, ends_at=maximum + grace)
+            return made("failed", started_at=started, ends_at=ends, failure=_FAILURES[reason])
     conditions = {
         condition.get("type"): condition.get("status") == "True"
         for condition in status.get("conditions", [])
     }
+    if conditions.get("Ready", False):
+        return made("draining" if now >= maximum else "running", started_at=started, ends_at=ends)
+    # A pod that is not ready, also one that was ready before, waits for a step of its start.
     for step, (condition, description) in enumerate(_STEPS, start=1):
         if not conditions.get(condition, False):
             startup = SessionStartup(step=step, steps=len(_STEPS), description=description)
-            return made("starting", started_at=started, ends_at=maximum, startup=startup)
-    return made("running", started_at=started, ends_at=maximum)
+            return made("starting", started_at=started, ends_at=ends, startup=startup)
+    raise AssertionError("the last step is the pod's readiness")
 
 
 class Projections:

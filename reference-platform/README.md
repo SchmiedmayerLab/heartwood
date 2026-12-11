@@ -249,9 +249,9 @@ The service reads each session's state from its gateway pod:
 
 | State | Pod |
 |---|---|
-| `starting` | Not ready yet; the step is waiting for a node, preparing the gateway in the init container, or starting the gateway until its readiness probe passes |
+| `starting` | Not ready; the step is waiting for a node, preparing the gateway in the init container, or starting the gateway until its readiness probe passes, also again after a failing probe |
 | `running` | Ready |
-| `draining` | Older than the project's `maximum_seconds`, so the culler stops it within `drain_grace_seconds` |
+| `draining` | Ready and older than the project's `maximum_seconds`, so the culler stops it within `drain_grace_seconds` |
 | `stopping` | Being deleted |
 | `stopped` | None |
 | `failed` | Exited, or a container waits because its image cannot be pulled, it cannot be created or started, or it exits after it starts |

@@ -211,6 +211,19 @@ def test_a_pod_past_its_maximum_duration_is_draining_until_the_grace_ends() -> N
     assert state["ends_at"] == "2026-11-19T12:02:00Z"
 
 
+def test_a_pod_past_its_maximum_that_never_became_ready_is_still_starting() -> None:
+    state = _state(_pod(started="2026-11-19T11:00:00Z", conditions=("PodScheduled",)))
+    assert state["state"] == "starting"
+    assert state["ends_at"] == "2026-11-19T12:02:00Z"
+    failed = _state(_pod(started="2026-11-19T11:00:00Z", waiting="ImagePullBackOff"))
+    assert (failed["state"], failed["ends_at"]) == ("failed", "2026-11-19T12:02:00Z")
+
+
+def test_a_ready_pod_whose_probe_fails_waits_for_its_readiness() -> None:
+    state = _state(_pod(phase="Running", conditions=("PodScheduled", "Initialized")))
+    assert state["startup"] == {"step": 3, "steps": 3, "description": "Starting the gateway"}
+
+
 def test_each_state_offers_its_operations() -> None:
     kinds = {
         state: [item.operation.kind for item in offered("demo", state)]
@@ -240,7 +253,8 @@ def test_only_a_console_token_reads_the_projection(platform: Platform) -> None:
 def test_without_the_gateways_the_projection_is_not_offered(tmp_path: Path) -> None:
     platform = Platform(tmp_path)
     response = platform.client.get("/v1/projects", headers=platform.console(_ALICE))
-    assert response.status_code == 401
+    assert response.status_code == 404
+    assert response.json() == {"error": "the control service does not run the session gateways"}
 
 
 def _fixture_projection() -> PlatformProjection:
