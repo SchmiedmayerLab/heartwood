@@ -54,6 +54,7 @@ from heartwood.gateway import (
     RestGateway,
     RestRequest,
     SessionGateway,
+    _identity,
     load_project_deployment,
     select_gateway_access,
 )
@@ -1799,6 +1800,36 @@ def test_a_stalled_provider_delays_requests_of_several_sign_ins_by_one_timeout(
     assert actors == [_ACTOR] * 12
     assert provider.attempts == attempts + 1
     assert time.monotonic() - started < 2
+
+
+def test_a_request_that_waits_too_long_for_another_check_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_identity, "_CHECK_WAIT_SECONDS", 0.2)
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    app = GatewayAsgiApp(_gateway(tmp_path / "research"), ingress=_ingress(), access=access)
+    first, _ = _sign_in(access, provider)
+    second, _ = _sign_in(access, provider)
+    provider.refresh_delay = 1.5
+    clock.now += 30
+
+    with ThreadPoolExecutor(1) as pool:
+        # The first sign-in's check holds the provider.
+        blocked = pool.submit(access.principal, _capability(first))
+        while not provider.refreshes:
+            time.sleep(0.01)
+        # Neither another sign-in nor the same one is served without its check.
+        for capability in (second, first):
+            with pytest.raises(AccessUnavailableError) as error:
+                access.principal(_capability(capability))
+            assert error.value.status_code == 503
+        response = asyncio.run(
+            _call(app, "GET", "/sessions", headers={"x-heartwood-capability": second})
+        )
+        assert _refusal(response) == (503, "HW-INGRESS-005")
+        assert blocked.result() == _ACTOR
 
 
 def test_a_background_check_stops_asking_an_unreachable_provider_until_the_next(

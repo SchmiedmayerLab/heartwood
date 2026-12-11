@@ -79,6 +79,8 @@ _MAXIMUM_USED_STATES = 1024
 # A failed discovery or key fetch is answered from memory for this long.
 _PROVIDER_RETRY_SECONDS = 5.0
 _SESSION_CHECK_SECONDS = 30
+# How long a request waits for another sign-in check in progress before it is refused.
+_CHECK_WAIT_SECONDS = 5.0
 _MAXIMUM_LOGINS = 8
 _LAUNCH_LIFETIME_SECONDS = 60
 _REFRESH_MARGIN_SECONDS = 30.0
@@ -183,6 +185,10 @@ class IdentityDeployment(BaseModel):
 
 class _SignInRefusedError(Exception):
     """The provider or a token did not establish the bound researcher."""
+
+
+class _CheckPendingError(AccessUnavailableError):
+    """Another sign-in check held the provider for too long; the request is refused."""
 
 
 @dataclass(slots=True, repr=False)
@@ -373,7 +379,9 @@ class IdentityAccess:
         """Return a live sign-in, checked with the provider when its last check is stale.
 
         While the provider cannot be reached, the sign-in is kept, and requests of any
-        sign-in ask it again no sooner than the provider's retry pause.
+        sign-in ask it again no sooner than the provider's retry pause. A request that
+        cannot start its check because another one holds the provider is refused with
+        ``AccessUnavailableError``.
         """
         with self._lock:
             found = self._find(capability)
@@ -390,6 +398,8 @@ class IdentityAccess:
                 return login
         try:
             live = self._refresh(key, login, since=now - self._check_seconds, lazy=True)
+        except _CheckPendingError:
+            raise
         except AccessUnavailableError:
             with self._lock:
                 return login if self._logins.get(key) is login else None
@@ -679,12 +689,12 @@ class IdentityAccess:
         provider call. Returns whether the sign-in is still live: the provider's refusal
         ends it. Raises ``AccessUnavailableError`` when the provider cannot be reached, and
         the sign-in is kept. A ``lazy`` refresh for a request then raises it without asking
-        the provider until the retry pause has passed, and also when it waited for another
-        refresh for that long, so a stalled provider delays a request by at most the pause
-        and one provider timeout.
+        the provider until the retry pause has passed. It raises ``_CheckPendingError`` when
+        it waited ``_CHECK_WAIT_SECONDS`` for another refresh, so a stalled provider delays a
+        request by at most that wait and one provider timeout.
         """
-        if not self._refresh_lock.acquire(timeout=_PROVIDER_RETRY_SECONDS if lazy else -1):
-            raise AccessUnavailableError
+        if not self._refresh_lock.acquire(timeout=_CHECK_WAIT_SECONDS if lazy else -1):
+            raise _CheckPendingError
         try:
             with self._lock:
                 if self._logins.get(capability) is not login:
