@@ -408,7 +408,7 @@ Every response carries `Content-Security-Policy: default-src 'self'; frame-ances
 
 The control service answers `GET /v1/projects` with the projects of which the person that the console token names is a member and that person's own session in each; it reads the person from the signed token alone, and no parameter names another person or session.
 A project token is refused there.
-Every launch, stop and deletion that the page sends is decided again by the control service when it arrives, so a forged console request that names another researcher's session is refused, as is one for a project of which the caller is not a member.
+Every launch, stop and deletion that the page sends is decided again by the control service when it arrives, so a forged console request that names another researcher's session is refused, as is one for a project of which the caller is not a member, unless the caller holds the administrator role, which may act on any member's session with a recent sign-in.
 The page renders only system views that it builds from the projection, and it sends an operation only after the person confirms its review, whose confirm control stays inert until the pointer is placed anew, as a session's Allow does.
 Its link to a running or draining session opens only an `https` origin from the projection.
 

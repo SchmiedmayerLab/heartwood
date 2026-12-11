@@ -7,8 +7,8 @@
 """Projects and sessions through the platform console: list, launch, open, stop and delete.
 
 The browser is curl in a probe pod of the sessions namespace, as in
-``test_console_sign_in.py``. The first researcher launches a session in demo after
-``test_hosted_gateways.py`` deleted its own, and the second researcher, a member of demo
+``test_console_sign_in.py``. The first researcher launches a session in demo, deleting
+a session left there first, and the second researcher, a member of demo
 without the administrator role, is the other member; an administrator may stop another
 person's session. The third researcher is a member of no project of the gateways
 overlay.
