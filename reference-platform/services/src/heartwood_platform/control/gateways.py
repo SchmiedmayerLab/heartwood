@@ -392,6 +392,10 @@ class GatewayPods:
         self._kubernetes.apply(self.backend_tls(session))
         self._kubernetes.apply(self.route(session))
 
+    def pod_object(self, session: str) -> dict[str, Any] | None:
+        """Return a session's gateway pod as the cluster reports it, or None without one."""
+        return self._kubernetes.get("Pod", gateway_account(session), self._settings.namespace)
+
     def pod_uid(self, session: str) -> str | None:
         """Return the UID of a session's gateway pod, or None without one or while it stops."""
         pod = self._kubernetes.get("Pod", gateway_account(session), self._settings.namespace)
