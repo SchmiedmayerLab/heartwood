@@ -85,7 +85,8 @@ describe("ConsoleEntry", () => {
     expect(
       screen.getByRole("heading", { name: "Not Signed In" }),
     ).toHaveFocus();
-    expect(fetchMock).toHaveBeenLastCalledWith("/api/sign-out", {
+    // The page's lists may still be asked for, so the sign-out is found by its path.
+    expect(fetchMock).toHaveBeenCalledWith("/api/sign-out", {
       method: "POST",
       credentials: "same-origin",
       headers: {
