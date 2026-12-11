@@ -58,9 +58,9 @@ def test_failed_launch_still_deletes_the_session(
                 events.append("remove cluster fixture")
         return "{}"
 
-    def launch(_cluster: object, method: str) -> None:
-        events.append(method)
-        if method == "PUT":
+    def launch(_cluster: object, kind: str) -> None:
+        events.append(kind)
+        if kind == "session.launch":
             raise launch_error("synthetic launch failure")
         if cleanup_error is not None:
             raise cleanup_error("synthetic cleanup failure")
@@ -70,7 +70,12 @@ def test_failed_launch_still_deletes_the_session(
     with pytest.raises(reported_error, match="synthetic launch failure"):
         qualifier.run(argparse.Namespace(cluster="test", output=tmp_path))
 
-    assert events == ["PUT", "DELETE", "remove launcher", "remove cluster fixture"]
+    assert events == [
+        "session.launch",
+        "session.delete",
+        "remove launcher",
+        "remove cluster fixture",
+    ]
 
 
 def test_interrupted_cleanup_propagates_after_successful_run(
@@ -81,10 +86,10 @@ def test_interrupted_cleanup_propagates_after_successful_run(
     with tarfile.open(fileobj=archive, mode="w"):
         pass
 
-    def launch(_cluster: object, method: str) -> dict[str, str]:
-        if method == "DELETE":
+    def launch(_cluster: object, kind: str) -> dict[str, str]:
+        if kind == "session.delete":
             raise KeyboardInterrupt("synthetic cleanup interruption")
-        assert method == "PUT"
+        assert kind == "session.launch"
         return {"namespace": "test-session"}
 
     def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[bytes]:
