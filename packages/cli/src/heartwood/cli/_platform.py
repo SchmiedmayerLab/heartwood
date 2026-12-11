@@ -18,8 +18,10 @@ that the platform's recent sign-in bound checks.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
+import termios
 from pathlib import Path
 from typing import Literal, NoReturn
 from urllib.parse import urlsplit
@@ -27,7 +29,13 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from heartwood.cli._identity import IdentityTokenError, _client, device_access_token
+from heartwood.cli._identity import (
+    IdentityTokenError,
+    _client,
+    device_access_token,
+    printable,
+    read_bounded,
+)
 from heartwood.gateway import display_safe_text
 from heartwood.gateway._transport import require_protected_transport
 from heartwood.schemas import JsonValue
@@ -44,6 +52,10 @@ SIGN_IN_NOT_RECENT = "sign-in-not-recent"
 _MAXIMUM_RESPONSE_BYTES = 1_048_576
 # A launch or deletion takes longer than a read; the console's route allows 90 seconds.
 _CHANGE_TIMEOUT = httpx.Timeout(10.0, read=120.0)
+_SIGN_IN_URL_LENGTH = 2048
+_MAY_COMPLETE = (
+    "the change may still complete, so check with `heartwood platform sessions` or `requests`"
+)
 _KINDS = {"launch": "session.launch", "stop": "session.stop", "delete": "session.delete"}
 # The words of the console page's review and its outcome notices.
 _TITLES = {
@@ -208,71 +220,72 @@ class _Console:
         return f"_Console({self._origin!r})"
 
     def projection(self) -> PlatformProjection:
-        response = self._call("GET", "/api/projects")
+        _, content = self._call("GET", "/api/projects")
         try:
-            return PlatformProjection.model_validate_json(response.content)
+            return PlatformProjection.model_validate_json(content)
         except ValidationError:
             raise PlatformCommandError("the console returned an unusable projection") from None
 
     def waiting(self) -> list[WaitingRequest]:
-        response = self._call("GET", "/api/requests")
+        _, content = self._call("GET", "/api/requests")
         try:
-            return _WaitingRequests.model_validate_json(response.content).requests
+            return _WaitingRequests.model_validate_json(content).requests
         except ValidationError:
             raise PlatformCommandError("the console returned an unusable request list") from None
 
     def send(self, path: str, body: str) -> dict[str, object]:
+        _, content = self._call("POST", path, body)
         try:
-            answer = self._call("POST", path, body).json()
+            answer = json.loads(content)
         except ValueError:
             answer = None
         if not isinstance(answer, dict):
-            raise PlatformCommandError(
-                "the console returned an unusable answer; the change may have been made, "
-                "so check with `heartwood platform sessions` or `requests`"
-            )
+            raise PlatformCommandError(f"the console returned an unusable answer; {_MAY_COMPLETE}")
         return answer
 
-    def _call(self, method: str, path: str, body: str | None = None) -> httpx.Response:
+    def _call(self, method: str, path: str, body: str | None = None) -> tuple[int, bytes]:
+        changing = body is not None
         headers = {"authorization": f"Bearer {self._token}", "accept": "application/json"}
-        if body is not None:
+        if changing:
             headers["content-type"] = "application/json"
         try:
-            response = self._http.request(
+            status, content = read_bounded(
+                self._http,
                 method,
                 f"{self._origin}{path}",
-                content=body,
+                _MAXIMUM_RESPONSE_BYTES,
                 headers=headers,
-                timeout=self._http.timeout if body is None else _CHANGE_TIMEOUT,
+                content=body,
+                timeout=_CHANGE_TIMEOUT if changing else self._http.timeout,
             )
-        except httpx.TimeoutException:
-            if body is None:
-                raise PlatformCommandError("the console did not answer in time") from None
-            raise PlatformCommandError(
-                "the console did not answer in time; the change may still complete, so check "
-                "with `heartwood platform sessions` or `requests`"
-            ) from None
-        except httpx.HTTPError:
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.InvalidURL):
+            # Nothing reached the console.
             raise PlatformCommandError("the console could not be reached") from None
-        if len(response.content) > _MAXIMUM_RESPONSE_BYTES:
-            raise PlatformCommandError("the console returned an unusable answer")
-        if response.status_code != 200:
-            self._refused(response, changing=body is not None)
-        return response
+        except httpx.HTTPError:
+            # A change may have reached the console before the connection broke.
+            if changing:
+                raise PlatformCommandError(
+                    f"the console's answer did not arrive; {_MAY_COMPLETE}"
+                ) from None
+            raise PlatformCommandError("the console's answer did not arrive") from None
+        if content is None:
+            raise PlatformCommandError(
+                "the console returned an unusable answer"
+                + (f"; {_MAY_COMPLETE}" if changing else "")
+            )
+        if status != 200:
+            self._refused(status, content, changing=changing)
+        return status, content
 
-    def _refused(self, response: httpx.Response, *, changing: bool) -> NoReturn:
-        status = response.status_code
+    def _refused(self, status: int, content: bytes, *, changing: bool) -> NoReturn:
         again = ""
         if status == 401:
             again = "; run the command again to sign in anew"
-        elif changing and status in {502, 503, 504}:
+        elif changing and status >= 500:
             # The console, or the route in front of it, stops waiting before a launch ends.
-            again = (
-                "; the change may still complete, so check with `heartwood platform sessions` "
-                "or `requests`"
-            )
+            again = f"; {_MAY_COMPLETE}"
         try:
-            answer = response.json()
+            answer = json.loads(content)
         except ValueError:
             answer = None
         if not isinstance(answer, dict):
@@ -282,10 +295,10 @@ class _Console:
             # Only the console's own sign-in is offered as the place to sign in again.
             offered = (
                 url
-                if isinstance(url, str)
+                if printable(url)
+                and isinstance(url, str)
+                and len(url) <= _SIGN_IN_URL_LENGTH
                 and url.startswith(f"{self._origin}/")
-                and display_safe_text(url) == url
-                and " " not in url
                 else None
             )
             raise _NotRecentError(offered)
@@ -297,9 +310,14 @@ class _Console:
 
 
 def _console_origin(value: str) -> str:
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        port = -1
     if (
-        parts.scheme not in {"http", "https"}
+        port == -1
+        or parts.scheme not in {"http", "https"}
         or not parts.hostname
         or parts.username is not None
         or parts.password is not None
@@ -317,6 +335,9 @@ def _console_origin(value: str) -> str:
 
 
 def _confirm(question: str) -> bool:
+    # Only an answer typed after the prompt counts; input typed ahead of it is discarded.
+    with contextlib.suppress(OSError, ValueError, termios.error):
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
     print(f"{question} Type yes to confirm: ", end="", file=sys.stderr, flush=True)
     return sys.stdin.readline().strip().lower() == "yes"
 
@@ -372,6 +393,15 @@ def _decide(api: _Console, number: int, decision: str) -> None:
         if isinstance(state, str)
         else f"Request {number} was decided."
     )
+    invitation = answer.get("invitation")
+    if isinstance(invitation, dict):
+        # The decision's answer is the only place where the platform shows the code.
+        fields = [display_safe_text(invitation.get(name)) for name in ("id", "code", "expires_at")]
+        print(f"Invitation {fields[0]}: code {fields[1]}, expires {fields[2]}")
+        print(
+            "The platform shows this code only once; if it is lost, request a replacement "
+            "invitation."
+        )
 
 
 def format_proposal(offer: OfferedOperation) -> str:

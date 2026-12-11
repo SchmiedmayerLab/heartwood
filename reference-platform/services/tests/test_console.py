@@ -626,6 +626,27 @@ def test_decisions_and_the_waiting_requests_reach_their_control_routes(console: 
     assert console.client.get("/api/requests/x/decision").status_code == 404
 
 
+def test_a_decisions_reported_invitation_reaches_the_command_line_unchanged(
+    console: Console,
+) -> None:
+    invitation = {
+        "id": "inv-1",
+        "code": "synthetic-code",
+        "expires_at": "2026-12-14T10:00:00+00:00",
+    }
+    console.control.answers.append(
+        httpx.Response(200, json={"request": 7, "state": "applied", "invitation": invitation})
+    )
+    token = _command_line_token(console)
+    answer = console.client.post(
+        "/api/requests/7/decision",
+        json={"decision": "approve"},
+        headers={"authorization": f"Bearer {token}"},
+    )
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["invitation"] == invitation
+
+
 def test_the_projects_reach_their_control_route_without_the_csrf_token(console: Console) -> None:
     projection = {"schema_version": "heartwood.platform-projection.v1", "projects": []}
     console.control.answers.append(httpx.Response(200, json=projection))

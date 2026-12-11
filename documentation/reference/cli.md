@@ -224,9 +224,11 @@ Session states use the words of the console page: Starting, Running, Draining, S
 A project whose session is in a state without that operation, such as `launch` for a running session, is refused without a prompt.
 `decide` prints the request, its change and the exact decision, and also asks for `yes`.
 Every change needs standard input to be a terminal and is refused otherwise; no option skips the confirmation.
+Input typed before the prompt appears is discarded.
 The proposal and the prompt go to standard error, lists and outcomes to standard output.
-A change waits up to two minutes for the console's answer; when none arrives, or the console reports that the control service did not answer, the command says that the change may still complete, and `sessions` or `requests` shows the outcome.
+A change waits up to two minutes for the console's answer; when the answer does not arrive, is unusable or reports a server error, the command says that the change may still complete, and `sessions` or `requests` shows the outcome.
 A stale request, whose registry state changed since it was submitted, can only be denied.
+Approving an invitation request prints the invitation's identifier, code and expiry; the platform shows the code only in this answer, so a lost code needs a replacement invitation.
 
 A decision needs a recent sign-in, and a device sign-in reuses a live browser session of the identity provider without asking for the password.
 Confirm the code of `decide` in a private window or in a browser that is not signed in.

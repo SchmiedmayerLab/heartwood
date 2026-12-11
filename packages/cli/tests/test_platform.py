@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import termios
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -65,6 +66,8 @@ class _Platform:
         self.projection: Any = json.loads(json.dumps(_PROJECTION))
         self.requests: list[dict[str, Any]] = [dict(_REQUEST)]
         self.answer: httpx.Response | None = None
+        # What an applied operation reported, which only the decision's answer carries.
+        self.reported: dict[str, Any] = {}
         self.now = 0.0
 
     def clock(self) -> SimpleNamespace:
@@ -91,7 +94,7 @@ class _Platform:
         if request.url.path == "/api/requests/7/decision":
             decision = json.loads(request.content)["decision"]
             state = "applied" if decision == "approve" else "denied"
-            return httpx.Response(200, json={**_REQUEST, "state": state})
+            return httpx.Response(200, json={**_REQUEST, "state": state, **self.reported})
         return httpx.Response(404, json={"error": "not found"})
 
     def _provider(self, request: httpx.Request) -> httpx.Response:
@@ -134,9 +137,18 @@ class _Terminal:
         self.terminal = terminal
         self.capsys = capsys
         self.before_prompt: list[tuple[str, str]] = []
+        # Each flush of typed-ahead input, with the number of prompts answered before it.
+        self.flushes: list[int] = []
 
     def isatty(self) -> bool:
         return self.terminal
+
+    def fileno(self) -> int:
+        return 0
+
+    def flush_input(self, descriptor: int, queue: int) -> None:
+        assert (descriptor, queue) == (0, termios.TCIFLUSH)
+        self.flushes.append(len(self.before_prompt))
 
     def readline(self) -> str:
         self.before_prompt.append(self.capsys.readouterr())
@@ -159,6 +171,7 @@ def platform(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Platform:
 def terminal(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> _Terminal:
     standard_input = _Terminal(capsys)
     monkeypatch.setattr("sys.stdin", standard_input)
+    monkeypatch.setattr("heartwood.cli._platform.termios.tcflush", standard_input.flush_input)
     return standard_input
 
 
@@ -342,6 +355,43 @@ def test_a_decision_asks_for_a_fresh_sign_in_and_prints_the_request_before_it(
     assert f"Request 7 is {state}." in capsys.readouterr().out
 
 
+def test_an_approved_invitation_shows_its_code_once(
+    platform: _Platform, terminal: _Terminal, capsys: pytest.CaptureFixture[str]
+) -> None:
+    invite = {"kind": "member.invite", "project": "demo", "role": "researcher"}
+    platform.requests = [{**_REQUEST, "kind": "member.invite", "change": invite}]
+    platform.reported = {
+        "invitation": {
+            "id": "inv-1",
+            "code": "SYNTHETIC-CODE\x1b[2J",
+            "expires_at": "2026-12-14T10:00:00+00:00",
+        }
+    }
+
+    assert _run("decide", "7", "approve") == 0
+
+    out = capsys.readouterr().out
+    assert (
+        "Invitation inv-1: code SYNTHETIC-CODE\\x1b[2J, expires 2026-12-14T10:00:00+00:00\n" in out
+    )
+    assert "shows this code only once; if it is lost, request a replacement" in out
+    assert "\x1b" not in out
+    assert terminal.flushes == [0]
+
+
+def test_input_typed_ahead_of_each_prompt_is_discarded(
+    platform: _Platform, terminal: _Terminal
+) -> None:
+    terminal.answers = ["yes\n", "yes\n"]
+
+    assert _run("stop", "cohort") == 0
+    assert _run("decide", "7", "deny") == 0
+
+    # Each flush comes right before its prompt.
+    assert terminal.flushes == [0, 1]
+    assert len(platform.posts()) == 2
+
+
 def test_every_decision_runs_its_own_device_grant(platform: _Platform, terminal: _Terminal) -> None:
     terminal.answers = ["yes\n", "yes\n"]
 
@@ -367,8 +417,17 @@ def test_a_stale_request_is_not_approved(
 @pytest.mark.parametrize(
     ("answer", "message"),
     [
-        (httpx.ReadTimeout("slow"), "did not answer in time; the change may still complete"),
-        (httpx.Response(200, text="not json"), "unusable answer; the change may have been made"),
+        (httpx.ReadTimeout("slow"), "did not arrive; the change may still complete"),
+        (httpx.ReadError("reset"), "did not arrive; the change may still complete"),
+        (httpx.RemoteProtocolError("closed"), "did not arrive; the change may still complete"),
+        (httpx.ConnectError("refused"), "could not be reached"),
+        (httpx.ConnectTimeout("slow"), "could not be reached"),
+        (httpx.Response(200, text="not json"), "unusable answer; the change may still complete"),
+        (
+            httpx.Response(200, content=b" " * 1_048_577),
+            "unusable answer; the change may still complete",
+        ),
+        (httpx.Response(500, text="internal"), "answered 500; the change may still complete"),
         (
             httpx.Response(502, json={"error": "the control service is unavailable"}),
             "unavailable; the change may still complete",
@@ -401,7 +460,10 @@ def test_an_unknown_outcome_of_a_change_is_reported_as_such(
 
     assert _run("launch", "demo") == 1
 
-    assert message in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert message in err
+    if "could not be reached" in message:
+        assert "may still complete" not in err
 
 
 def test_a_stale_request_is_shown_as_one_that_only_a_denial_settles(
@@ -448,7 +510,16 @@ def test_an_old_sign_in_prints_the_consoles_fresh_sign_in(
 
 @pytest.mark.usefixtures("terminal")
 @pytest.mark.parametrize(
-    "url", ["https://elsewhere.example.test/oauth/sign-in", "/oauth/sign-in?fresh=1", 5]
+    "url",
+    [
+        "https://elsewhere.example.test/oauth/sign-in",
+        "https://console.example.test.evil/oauth/sign-in",
+        "https://console.example.test@evil/oauth/sign-in",
+        f"{_CONSOLE}/oauth/sign-in?fresh=1&next=\u00e9",
+        f"{_CONSOLE}/oauth/sign-in?fresh=1#{'a' * 2048}",
+        "/oauth/sign-in?fresh=1",
+        5,
+    ],
 )
 def test_a_fresh_sign_in_elsewhere_than_the_console_is_not_offered(
     platform: _Platform, capsys: pytest.CaptureFixture[str], url: object
@@ -461,7 +532,7 @@ def test_a_fresh_sign_in_elsewhere_than_the_console_is_not_offered(
 
     err = capsys.readouterr().err
     assert "Sign in again at the platform console" in err
-    assert "elsewhere" not in err
+    assert not isinstance(url, str) or url not in err
 
 
 @pytest.mark.usefixtures("terminal")
@@ -497,6 +568,8 @@ def test_an_unusable_projection_is_refused(
         "https://console.example.test/path",
         "https://console.example.test/?query=1",
         "https://user@console.example.test",
+        "https://console.example.test:99999",
+        "https://[::1",
     ],
 )
 def test_the_console_is_an_https_origin(
