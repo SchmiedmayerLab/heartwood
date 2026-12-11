@@ -81,17 +81,20 @@ body {
   margin: 0 0 10px;
 }
 
-.console-projects {
+.console-projects,
+.console-requests {
   margin-top: 40px;
 }
 
-.console-projects > h2 {
+.console-projects > h2,
+.console-requests > h2 {
   margin: 0 0 16px;
   font-size: 1.125rem;
   font-weight: 600;
 }
 
-.console-project-list {
+.console-project-list,
+.console-request-list {
   display: grid;
   gap: 28px;
   margin: 0;
@@ -99,7 +102,8 @@ body {
   list-style: none;
 }
 
-.console-project h3 {
+.console-project h3,
+.console-request h3 {
   margin: 0 0 8px;
   font-size: 1rem;
   font-weight: 600;
@@ -107,13 +111,17 @@ body {
 }
 
 .console-project h3:focus-visible,
+.console-request h3:focus-visible,
+.console-requests > h2:focus-visible,
+.console-review h3:focus-visible,
 .console-review h4:focus-visible,
 .console-review p:focus-visible {
   outline: 2px solid var(--color-ring);
   outline-offset: 2px;
 }
 
-.console-project .heartwood-view {
+.console-project .heartwood-view,
+.console-request .heartwood-view {
   font-size: 0.875rem;
 }
 
@@ -136,6 +144,7 @@ body {
   line-height: 1.5;
 }
 
+.console-review h3,
 .console-review h4 {
   margin: 0 0 8px;
   font-size: 0.95rem;
@@ -170,6 +179,10 @@ body {
   overflow-wrap: anywhere;
 }
 
+.console-invitation-code {
+  margin-bottom: 24px;
+}
+
 .console-review-actions {
   display: flex;
   flex-wrap: wrap;
@@ -183,16 +196,19 @@ body {
 
 /* The console's controls sit side by side; each one's effect stays its accessible
    description, and its review shows the effects in full. */
-.console-project .view-row {
+.console-project .view-row,
+.console-request .view-row {
   align-items: center;
   gap: 12px;
 }
 
-.console-project .view-row > * {
+.console-project .view-row > *,
+.console-request .view-row > * {
   flex: 0 0 auto;
 }
 
-.console-project .view-control .view-caption {
+.console-project .view-control .view-caption,
+.console-request .view-control .view-caption {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -209,6 +225,11 @@ body {
 /* The step text stands below the bar, so the renderer's share is not shown. */
 .console-project .view-progress > span {
   display: none;
+}
+
+/* The facts of every request share one label column. */
+.console-request .view-facts {
+  grid-template-columns: 5.5rem minmax(0, 1fr);
 }
 
 /* A failed session takes the page's warning style. */

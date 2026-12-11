@@ -9,6 +9,7 @@
 import { readFileSync } from "node:fs";
 import AccessibilityScanner from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
+import { requestsFixture } from "../test/requestsFixture";
 import { settle } from "./settle";
 
 // The console's own policy, so a page that needs anything else fails here.
@@ -42,9 +43,19 @@ const openConsole = async (
   page: Page,
   signedIn: boolean,
   projects: unknown = emptyProjection,
+  requests: unknown = { requests: [] },
 ): Promise<void> => {
+  // A function answers each request with the list as it stands then.
   await page.route("**/api/projects", (route) =>
     route.fulfill({ json: projects }),
+  );
+  await page.route("**/api/requests", (route) =>
+    route.fulfill({
+      json:
+        typeof requests === "function" ?
+          (requests as () => unknown)()
+        : requests,
+    }),
   );
   await page.route("**/console.html", async (route) => {
     const response = await route.fetch();
@@ -320,4 +331,111 @@ test("shows a refusal inside the review that passes the checks in dark mode", as
   ).toBeVisible();
   await scan(page, 1440);
   await keep(page, "refusal-dark");
+});
+
+const request = (page: Page, name: string) =>
+  page.getByRole("region", { name, exact: true });
+
+for (const [name, colorScheme, width, height] of [
+  ["light", "light", 1440, 900],
+  ["dark", "dark", 1440, 900],
+  ["phone-light", "light", 390, 844],
+  ["phone-dark", "dark", 390, 844],
+] as const)
+  test(`renders the requests, a decision review and an invitation code in ${name}`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width, height });
+    const listed = requestsFixture();
+    await page.route("**/api/requests/14/decision", (route) => {
+      // The approved request leaves the list.
+      listed.requests = listed.requests.filter((item) => item.request !== 14);
+      return route.fulfill({
+        json: {
+          request: 14,
+          state: "applied",
+          invitation: {
+            id: "0123456789abcdef",
+            code: "synthetic-invitation-code-5Qx2",
+            expires_at: "2026-12-14T09:30:00+00:00",
+          },
+        },
+      });
+    });
+    await openConsole(page, true, emptyProjection, () => listed);
+    const allocation = request(page, "Allocation in demo");
+    await expect(
+      allocation.getByText("Agent in session 0000000000000001"),
+    ).toBeVisible();
+    await expect(
+      request(page, "Role change in demo").getByText(
+        /so it can only be denied\. Since then the member is now an owner\./,
+      ),
+    ).toBeVisible();
+    await scan(page, width);
+    await keep(page, `requests-${name}`);
+
+    await allocation.getByRole("button", { name: "Approve" }).click();
+    const review = allocation.getByRole("region", { name: "Approve Request" });
+    await expect(review.getByRole("heading")).toBeFocused();
+    await expect(review.locator("pre").first()).toHaveText(
+      JSON.stringify(
+        {
+          kind: "allocation.request",
+          project: "demo",
+          category: "compute",
+          amount: "60",
+        },
+        null,
+        2,
+      ),
+    );
+    await scan(page, width);
+    await armByPointer(page);
+    await scan(page, width);
+    await keep(page, `decision-review-${name}`);
+    await review.getByRole("button", { name: "Cancel" }).click();
+
+    const invitation = request(page, "Invitation in cohort");
+    await invitation.getByRole("button", { name: "Approve" }).click();
+    await armByPointer(page);
+    await invitation.getByRole("button", { name: "Approve Request" }).click();
+    const code = page.getByRole("region", { name: "Invitation Code" });
+    await expect(request(page, "Invitation in cohort")).toHaveCount(0);
+    await expect(
+      code.getByText("synthetic-invitation-code-5Qx2"),
+    ).toBeVisible();
+    await scan(page, width);
+    await keep(page, `invitation-code-${name}`);
+  });
+
+test("denies a request from the keyboard after the review settles", async ({
+  page,
+}) => {
+  const sent: unknown[] = [];
+  await page.route("**/api/requests/15/decision", async (route) => {
+    sent.push(route.request().postDataJSON());
+    expect(route.request().headers()["x-heartwood-csrf"]).toBe(
+      "synthetic-csrf",
+    );
+    await route.fulfill({ json: { request: 15, state: "denied" } });
+  });
+  await openConsole(page, true, emptyProjection, requestsFixture());
+  const role = request(page, "Role change in demo");
+  await role.getByRole("button", { name: "Deny" }).focus();
+  await page.keyboard.press("Enter");
+  const review = role.getByRole("region", { name: "Deny Request" });
+  await expect(review.getByRole("heading")).toBeFocused();
+  const confirm = review.getByRole("button", { name: "Deny Request" });
+  await confirm.focus();
+  await page.keyboard.press("Enter");
+  expect(sent).toEqual([]);
+  await expect(confirm).not.toHaveAttribute("aria-disabled", "true");
+  await confirm.focus();
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByText("Role change in demo: The request was denied."),
+  ).toBeVisible();
+  expect(sent).toEqual([{ decision: "deny" }]);
 });
