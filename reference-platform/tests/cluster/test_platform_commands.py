@@ -50,8 +50,9 @@ _POD = "hw-platform-commands"
 _PYTHON = "/opt/heartwood/.venv/bin/python"
 # Runs the command under a pseudo-terminal and exits with its status.
 _TERMINAL = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))"
-_VERIFICATION = re.compile(r"Open (https://\S+)")
-_CODE = re.compile(r"Open https://\S+\s+and confirm the code \S+")
+_VERIFICATION = re.compile(r"^Open (https://\S+)$", re.MULTILINE)
+_CODE = re.compile(r"^Open https://\S+\nand confirm the code \S+$", re.MULTILINE)
+_PROMPT = "Type yes to confirm: "
 
 
 @pytest.fixture(scope="module")
@@ -165,18 +166,29 @@ def _platform(
 
         try:
             assert process.stdin is not None
-            # The pseudo-terminal holds the answer until the command reads it.
-            process.stdin.write(f"{answer}\n".encode())
-            process.stdin.close()
-            deadline = time.monotonic() + 120
-            while (found := _VERIFICATION.search(text())) is None and process.poll() is None:
-                assert time.monotonic() < deadline, "the command printed no device code"
+            approved = False
+            deadline = time.monotonic() + 420
+            # The answer is typed only once the prompt shows, as a person would, because
+            # the command discards input typed ahead of its prompt.
+            while process.poll() is None:
+                assert time.monotonic() < deadline, f"the command did not finish: {_shown(text())}"
+                found = _VERIFICATION.search(text())
+                if found is not None and not approved:
+                    approved = True
+                    asked = approve_device_code(
+                        cluster,
+                        browser.pod,
+                        found.group(1),
+                        jar=browser.jar,
+                        username=browser.username,
+                    )
+                if not process.stdin.closed and text().endswith(_PROMPT):
+                    process.stdin.write(f"{answer}\n".encode())
+                    process.stdin.close()
                 time.sleep(1)
-            if found is not None:
-                asked = approve_device_code(
-                    cluster, browser.pod, found.group(1), jar=browser.jar, username=browser.username
-                )
-            status = process.wait(timeout=300)
+            if not process.stdin.closed:
+                process.stdin.close()
+            status = process.wait(timeout=30)
         finally:
             if process.poll() is None:
                 process.kill()
