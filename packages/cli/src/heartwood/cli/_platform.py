@@ -257,10 +257,10 @@ class _Console:
         if len(response.content) > _MAXIMUM_RESPONSE_BYTES:
             raise PlatformCommandError("the console returned an unusable answer")
         if response.status_code != 200:
-            self._refused(response)
+            self._refused(response, changing=body is not None)
         return response
 
-    def _refused(self, response: httpx.Response) -> NoReturn:
+    def _refused(self, response: httpx.Response, *, changing: bool) -> NoReturn:
         try:
             answer = response.json()
         except ValueError:
@@ -281,7 +281,15 @@ class _Console:
             raise _NotRecentError(offered)
         error = answer.get("error")
         reason = display_safe_text(error)[:500] if isinstance(error, str) and error else None
-        again = "; run the command again to sign in anew" if response.status_code == 401 else ""
+        again = ""
+        if response.status_code == 401:
+            again = "; run the command again to sign in anew"
+        elif changing and response.status_code in {502, 503, 504}:
+            # The console stops waiting for the control service before a launch ends.
+            again = (
+                "; the change may still complete, so check with `heartwood platform sessions` "
+                "or `requests`"
+            )
         raise PlatformCommandError(
             f"the console answered {response.status_code}"
             + (f": {reason}" if reason else "")
