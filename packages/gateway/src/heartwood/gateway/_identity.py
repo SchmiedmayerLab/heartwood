@@ -431,7 +431,8 @@ class IdentityAccess:
 
         A refresh that the provider refuses ends the sign-in, and its streams close at
         their next check. A sign-in that nobody used is left to its next request. While
-        the provider cannot be reached, every sign-in is kept and checked again next time.
+        the provider cannot be reached, the check stops, and every sign-in in use is kept
+        and checked again next time.
         """
         started = self._clock()
         with self._lock:

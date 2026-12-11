@@ -1622,9 +1622,9 @@ async def _until(
     return messages
 
 
-async def _marked_in_use(access: IdentityAccess) -> None:
+async def _marked_in_use(access: IdentityAccess, capability: str) -> None:
     """Wait until an open stream's one-second check marks its sign-in as in use."""
-    while not any(login.in_use for login in vars(access)["_logins"].values()):
+    while not vars(access)["_logins"][capability].in_use:
         await asyncio.sleep(0.05)
 
 
@@ -1654,7 +1654,7 @@ def test_a_stream_keeps_its_sign_in_and_closes_once_the_provider_ends_it(
                 # lifetime of 1800 seconds.
                 for _ in range(3):
                     clock.now += 900
-                    await _marked_in_use(access)
+                    await _marked_in_use(access, capability)
                     await asyncio.to_thread(access.check_sessions)
                 assert len(provider.refreshes) == 3
                 assert access.capability_active(capability)
@@ -1662,7 +1662,7 @@ def test_a_stream_keeps_its_sign_in_and_closes_once_the_provider_ends_it(
                 # the stream closes at its next one-second check without further events.
                 provider._refresh_tokens.clear()
                 clock.now += 30
-                await _marked_in_use(access)
+                await _marked_in_use(access, capability)
                 await asyncio.to_thread(access.check_sessions)
                 closed = await _until(sent, _closed)
                 assert not any(_delivered(message) for message in closed)
