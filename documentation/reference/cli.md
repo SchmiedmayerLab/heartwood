@@ -188,6 +188,50 @@ If a session has an interrupted commit, it reports the history as incomplete, ag
 
 These commands never show private project state and exit nonzero for unavailable, binary, or unsupported content.
 
+## Platform Sessions and Requests
+
+On a platform with a [platform console](../operate/security.md#platform-console), such as the [Kubernetes reference platform](../architecture/reference-platform.md), `heartwood platform` manages your own platform sessions and decides requests through the console's API.
+
+| Command | Purpose |
+|---|---|
+| `heartwood platform projects OPTIONS` | Your projects with your role, your session's state and the operations offered now |
+| `heartwood platform sessions OPTIONS` | Your session in each project with its state, startup step, address and end time |
+| `heartwood platform launch OPTIONS PROJECT` | Launch your session in a project |
+| `heartwood platform stop OPTIONS PROJECT` | Stop your session's gateway; its files and settings stay |
+| `heartwood platform delete OPTIONS PROJECT` | Delete your session with its files and settings |
+| `heartwood platform requests OPTIONS` | The requests that wait for your decision |
+| `heartwood platform decide OPTIONS REQUEST {approve,deny}` | Approve or deny a waiting request |
+
+```bash
+heartwood platform sessions \
+  --console https://console.example.org \
+  --issuer https://id.example.org/realms/research \
+  --client-id heartwood-cli
+```
+
+| Option | Meaning |
+|---|---|
+| `--console URL` | Origin of the platform console, `https` or loopback, without a path |
+| `--issuer URL` | OpenID Connect issuer, as for [`identity token`](#identity-token) |
+| `--client-id ID` | The public client registered for the command line |
+| `--ca-file PATH` | PEM certificate authorities for the identity provider and the console |
+| `--timeout SECONDS` | Longest wait for the sign-in; default 600 |
+
+Each command signs in with its own device sign-in for the scopes `openid` and `svc-console`, prints the verification address and the user code on standard error, and keeps the token in memory until it exits; it stores no token and reads no project.
+Session states use the words of the console page: Starting, Running, Draining, Stopping, Stopped and Failed.
+
+`launch`, `stop` and `delete` print the operation that the console offers for the project, with its effects and the exact operation sent to the platform, and send it only after you type `yes`.
+A project whose session is in a state without that operation, such as `launch` for a running session, is refused without a prompt.
+`decide` prints the request, its change and the exact decision, and also asks for `yes`.
+Every change needs standard input to be a terminal and is refused otherwise; no option skips the confirmation.
+
+A decision needs a recent sign-in, and a device sign-in reuses a live browser session of the identity provider without asking for the password.
+Confirm the code of `decide` in a private window or in a browser that is not signed in.
+When the platform refuses the decision because the sign-in is older than its bound, the command prints the console's fresh sign-in address; sign in there, then run `decide` again and confirm its code in the same browser.
+See [Recent Sign-In](../operate/security.md#recent-sign-in).
+
+A cancelled confirmation exits `0` and changes nothing; a refusal, a failed sign-in or an unusable answer exits `1`.
+
 ## Operator Commands
 
 | Command | Purpose |

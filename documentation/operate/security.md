@@ -422,6 +422,16 @@ The bound limits how long after a password entry a decision can happen; it does 
 A device sign-in reuses a live browser session without asking for the password.
 A device sign-in that someone else started and the person confirmed after a recent password entry gives a token that passes the bound; the consent page, which names the console scope, is the only barrier.
 
+### Command Line Platform Commands
+
+[`heartwood platform`](../reference/cli.md#platform-sessions-and-requests) calls the console API with a bearer token of its own device sign-in for the scopes `openid` and `svc-console`, never together with a project's scope.
+Every command runs a new device sign-in and keeps the token in process memory until it exits; it writes no token to a file or a log and prints none.
+A launch, stop, deletion or decision is sent only after the person types `yes` at a terminal, and is refused when standard input is not a terminal; no option skips the confirmation.
+Before a decision, the command asks the person to confirm the code in a private window or a browser without a session, because a device sign-in in a browser with a live Keycloak session gives a token with that session's sign-in time; the control service's bound then refuses an old one, and the command prints the console's fresh sign-in.
+A process that runs as the person and controls a pseudo-terminal can still type the confirmation; the device sign-in in the person's browser, with its consent page, remains the step that the person performs.
+Device-code phishing is the limit stated under [Recent Sign-In](#recent-sign-in): whoever started a code that the person confirmed after a recent password entry holds a token with the person's decision rights until the bound passes.
+The console forwards a command line call with `X-Heartwood-Interface: cli`, and the control service records the channel `cli` in its journal; it accepts the header only with a console token, and the header grants nothing.
+
 ### Console Sign-Out
 
 A sign-out ends the console session first and then posts the session's refresh token with the client secret to Keycloak's logout endpoint, which ends the whole Keycloak session, with every gateway sign-in in it; Keycloak accepts an expired refresh token while the session lives.
