@@ -769,6 +769,17 @@ def test_only_operators_rotate_and_only_existing_projects(platform: Platform) ->
     assert platform.keycloak.rotations == {}
 
 
+def test_no_route_lists_projects_or_launches_by_researcher(platform: Platform) -> None:
+    researcher = f"/v1/researchers/{_id(_ALICE)}/projects"
+    for method, path in (
+        ("GET", researcher),
+        ("PUT", f"{researcher}/demo/launch"),
+        ("DELETE", f"{researcher}/demo/launch"),
+    ):
+        response = platform.client.request(method, path, headers=_OPERATOR)
+        assert response.status_code in {404, 405}, (method, path)
+
+
 def test_a_project_without_a_client_has_nothing_to_rotate(platform: Platform) -> None:
     response = platform.client.post("/v1/projects/demo/client-secret", headers=_OPERATOR)
 

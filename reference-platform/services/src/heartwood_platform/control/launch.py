@@ -452,8 +452,8 @@ class LaunchService:
 
         Each session of a current member is prepared again under its lock, which writes
         the new secret into its gateway Secret. A running gateway keeps the previous
-        secret, which Keycloak no longer accepts, until it starts again at its next stop
-        and launch. A session that cannot be prepared is reported, and the others are
+        secret, which Keycloak refuses after the rotation, until it starts again at its
+        next stop and launch. A session that cannot be prepared is reported, and the others are
         still rewritten.
         """
         if not self._registry.has_project(project):
