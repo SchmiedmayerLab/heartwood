@@ -105,9 +105,11 @@ def _pod_specs(objects: list[dict[str, Any]]) -> Iterator[tuple[str, dict[str, A
             yield item["metadata"]["name"], item["spec"]["template"]["spec"]
 
 
-def test_the_chart_renders_no_hub_proxy_or_culler() -> None:
+@pytest.mark.parametrize("values", ["values-kind.yaml", "values-gke.yaml", None])
+def test_the_chart_renders_no_hub_proxy_or_culler(values: str | None) -> None:
+    extra = [] if values is None else ["--values", str(_CHART / values)]
     output = subprocess.run(
-        [*_TEMPLATE, "--values", str(_CHART / "values-kind.yaml")],
+        [*_TEMPLATE, *extra],
         check=True,
         capture_output=True,
         text=True,
