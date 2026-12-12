@@ -193,6 +193,7 @@ def test_openshell_gateway_is_ready_with_its_own_key_and_client_bundle(
         "model-discovery-key",
         "gateway-tls.crt",
         "gateway-tls.key",
+        "activity-ca.crt",
     }
     # The gateway's certificate chains to the platform CA through the issuing CA.
     assert files["gateway-tls.crt"].count("-----BEGIN CERTIFICATE-----") == 2
