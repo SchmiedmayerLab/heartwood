@@ -219,38 +219,36 @@ def test_worker_fixed_prompt_is_counted_with_the_worker_model(
 
 def _kind_local_model_window() -> int:
     """Read the window the kind values declare for the llama.cpp route."""
-    values = (_ROOT / "reference-platform/chart/heartwood-platform/values-kind.yaml").read_text()
-    # The route declares no supportsToolCalls, so the worker sends its tools as prompt text.
-    match = re.search(r"^    - name: local-model\n((?:      .*\n)*)", values, flags=re.MULTILINE)
-    assert match is not None
+    path = _ROOT / "reference-platform/chart/heartwood-platform/values-kind.yaml"
+    match = re.search(
+        r"^    - name: local-model\n((?:      .*\n)*)", path.read_text(), flags=re.MULTILINE
+    )
+    assert match is not None, f"{path} declares no local-model route"
     entry = match.group(1)
-    assert "supportsToolCalls" not in entry
+    # Without supportsToolCalls the worker sends its tools as prompt text.
+    assert "supportsToolCalls" not in entry, "The local-model route now calls tools natively"
     window = re.search(r"^      maxInputTokens: (\d+)$", entry, flags=re.MULTILINE)
-    assert window is not None
+    assert window is not None, "The local-model route declares no maxInputTokens"
     return int(window.group(1))
 
 
 @pytest.mark.parametrize(
-    ("window", "expected"),
+    ("route", "expected"),
     [
-        pytest.param(_kind_local_model_window(), None, id="kind-local-model"),
-        # The minimum window does not hold this prompt; compacting it or raising the minimum
-        # awaits a decision, and this case then expects None.
-        pytest.param(
-            MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW,
-            BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL,
-            id="minimum",
-        ),
+        pytest.param("kind", None, id="kind-local-model"),
+        # A window of the minimum size refuses this prompt.
+        pytest.param("minimum", BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL, id="minimum"),
     ],
 )
 def test_hosted_worker_text_tool_prompt_against_the_kind_and_minimum_windows(
     tmp_path: Path,
     context: WorkerConversationContext,
     monkeypatch: pytest.MonkeyPatch,
-    window: int,
+    route: str,
     expected: BackendErrorCode | None,
 ) -> None:
-    """The hosted tool set, counted as prompt text, leaves room for the researcher's turn."""
+    """Count the hosted worker's fixed prompt with its tools as prompt text."""
+    window = _kind_local_model_window() if route == "kind" else MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW
     catalog = load_specialist_catalog(_ROOT / "agents/verified", _ROOT / _BUNDLED_SKILLS)
     staging = tmp_path / "staging"
     staging.mkdir(mode=0o700)

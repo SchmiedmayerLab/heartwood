@@ -107,7 +107,8 @@ inference:
         key: api-key
     # The hosted worker's fixed prompt, with its tools as prompt text, needs more than a
     # 32768-token window allows; Heartwood checks it against half of three quarters of the
-    # window.
+    # window. With the view and planning tools and the first message the prompt is about
+    # 10800 tokens, which leaves about 1000 tokens of room for research-service tools.
     - name: local-model
       maxInputTokens: 36864
       maxOutputTokens: 64
@@ -126,7 +127,7 @@ inference:
     enabled: true
   localModel:
     enabled: true
-    # The local-model input window and 1024 tokens for the reply.
+    # The local-model input window and 1024 tokens of slack.
     contextSize: 37888
     model:
       url: https://huggingface.co/ggml-org/tinygemma3-GGUF/resolve/7ba518b975467bdd36b350454045a24d46cfde8e/tinygemma3-Q8_0.gguf
