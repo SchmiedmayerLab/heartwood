@@ -921,11 +921,7 @@ def run(arguments: argparse.Namespace) -> None:
         launch_attempted = True
         launched = _launch(cluster, "session.launch")
         namespace = launched["namespace"]
-        try:
-            _fixture_objects(cluster, launched, built)
-        finally:
-            # The requests on the node beside the session's gateway pod.
-            (output / "nodes.txt").write_text(cluster.kubectl("describe", "nodes"))
+        _fixture_objects(cluster, launched, built)
         with (output / "qualification.log").open("w") as log:
             returncode = subprocess.run(
                 [
