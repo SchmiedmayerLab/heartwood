@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -14,7 +15,12 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
-from openhands.sdk.conversation import ConversationExecutionStatus, RemoteConversation
+from openhands.sdk.conversation import (
+    BaseConversation,
+    ConversationExecutionStatus,
+    LocalConversation,
+    RemoteConversation,
+)
 from openhands.sdk.conversation.request import StartConversationRequest
 from openhands.sdk.event import Event as OpenHandsEvent
 from openhands.sdk.event import MessageEvent, StreamingDeltaEvent, SystemPromptEvent
@@ -29,21 +35,29 @@ from pydantic import SecretStr
 import heartwood.gateway._openhands_sdk as adapter
 from heartwood.core_adapter import BackendErrorCode
 from heartwood.core_adapter.worker_attempts import WorkerAttemptError, WorkerAttemptLease
+from heartwood.gateway._local_model_contract import MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW
 from heartwood.gateway._model_settings import ModelProfile
 from heartwood.gateway._openhands_sdk import (
     OpenHandsSdkBackend,
     OpenHandsSdkError,
     WorkerConversationContext,
 )
+from heartwood.gateway._platform_planning import _agent_tools
 from heartwood.gateway._remote_workspace import (
     WorkerResponseError,
     _admit_event,
     _admit_metadata,
     _client_tool_contract,
 )
+from heartwood.gateway._skill_settings import compatible_bundled_manifests
 from heartwood.gateway._specialist_task import HeartwoodSpecialistToolSet
 from heartwood.gateway._specialists import SpecialistCatalog, load_specialist_catalog
+from heartwood.gateway._view_tool import present_view_tool
 from heartwood.gateway._worker_events import AdmittedWorkerWorkspace
+from heartwood.gateway.worker_skills import stage_skill_projection
+
+_ROOT = Path(__file__).resolve().parents[3]
+_BUNDLED_SKILLS = "vendor/heartwood-skills/skills"
 
 
 @pytest.fixture
@@ -201,6 +215,135 @@ def test_worker_fixed_prompt_is_counted_with_the_worker_model(
     )
     assert backend._fixed_prompt_error(remote) == expected
     backend.close()
+
+
+def _kind_local_model_window() -> int:
+    """Read the window the kind values declare for the llama.cpp route."""
+    values = (_ROOT / "reference-platform/chart/heartwood-platform/values-kind.yaml").read_text()
+    # The route declares no supportsToolCalls, so the worker sends its tools as prompt text.
+    match = re.search(r"^    - name: local-model\n((?:      .*\n)*)", values, flags=re.MULTILINE)
+    assert match is not None
+    entry = match.group(1)
+    assert "supportsToolCalls" not in entry
+    window = re.search(r"^      maxInputTokens: (\d+)$", entry, flags=re.MULTILINE)
+    assert window is not None
+    return int(window.group(1))
+
+
+@pytest.mark.parametrize(
+    ("window", "expected"),
+    [
+        pytest.param(_kind_local_model_window(), None, id="kind-local-model"),
+        # The minimum window does not hold this prompt; compacting it or raising the minimum
+        # awaits a decision, and this case then expects None.
+        pytest.param(
+            MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW,
+            BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL,
+            id="minimum",
+        ),
+    ],
+)
+def test_hosted_worker_text_tool_prompt_against_the_kind_and_minimum_windows(
+    tmp_path: Path,
+    context: WorkerConversationContext,
+    monkeypatch: pytest.MonkeyPatch,
+    window: int,
+    expected: BackendErrorCode | None,
+) -> None:
+    """The hosted tool set, counted as prompt text, leaves room for the researcher's turn."""
+    catalog = load_specialist_catalog(_ROOT / "agents/verified", _ROOT / _BUNDLED_SKILLS)
+    staging = tmp_path / "staging"
+    staging.mkdir(mode=0o700)
+    project = tmp_path / "project"
+    project.mkdir()
+    manifests = compatible_bundled_manifests(_ROOT / _BUNDLED_SKILLS, platform_id="generic")
+    assert manifests
+    with stage_skill_projection(
+        manifests, project_root=project, staging_parent=staging
+    ) as projection:
+        skills = tuple(projection.agent_skills())
+    # The hosted gateway gives every worker session the view tool and the planning tools.
+    workspace = AdmittedWorkerWorkspace.model_construct(
+        host=context.workspace.host,
+        working_dir="/workspace",
+        attempt=context.workspace.attempt,
+        tool_modules=(),
+    )
+    workspace._client_tool_specs = tuple(
+        _client_tool_contract((present_view_tool(), *_agent_tools())).values()
+    )
+    hosted = replace(
+        context,
+        workspace=workspace,
+        skills=skills,
+        specialist_catalog_sha256=catalog.fingerprint,
+    )
+    requests: list[StartConversationRequest] = []
+    remote = cast(RemoteConversation, MagicMock(spec=RemoteConversation))
+
+    def create(
+        _workspace: AdmittedWorkerWorkspace, request: StartConversationRequest, **_kwargs: object
+    ) -> RemoteConversation:
+        requests.append(request)
+        return remote
+
+    monkeypatch.setattr(RemoteConversation, "create", create)
+    backend = OpenHandsSdkBackend(
+        profile=ModelProfile(
+            profile_id="platform-route",
+            model="openai/local-model",
+            base_url="https://model.test/v1",
+            policy_endpoint="https://model.test/v1/chat/completions",
+            credential_kind="environment",
+            api_key_env="REAL_PROVIDER_KEY",
+            max_input_tokens=window,
+        ),
+        workspace=project,
+        persistence_dir=tmp_path / "private-runtime",
+        conversation_key="hosted",
+        worker_context=lambda: hosted,
+        env={"REAL_PROVIDER_KEY": "synthetic-real-secret"},
+        specialist_catalog=catalog,
+        native_tool_calling=False,
+    )
+    try:
+        assert backend._get_conversation() is remote
+        (request,) = requests
+        assert {spec.name for spec in request.client_tools} >= {"present_view", "planning_overview"}
+        # The worker's agent server builds the prompt from this request the same way. The
+        # local directory replaces /workspace and is longer, so the count can only be higher.
+        worker = tmp_path / "worker"
+        worker.mkdir()
+        tools = [
+            tool.model_copy(update={"params": {"project_root": str(worker)}})
+            if tool.name == "heartwood_project_file_editor"
+            else tool
+            for tool in request.agent.tools
+        ]
+        # mypy cannot type the decorated send_message of the concrete class; the base declares it.
+        conversation: BaseConversation = LocalConversation(
+            agent=request.agent.model_copy(update={"tools": tools}),
+            workspace=worker,
+            persistence_dir=tmp_path / "worker-state",
+            client_tools=request.client_tools,
+            visualizer=None,
+        )
+        conversation.send_message("Summarize the synthetic cohort and show the result.")
+        branch = tuple(conversation.state.events)
+        conversation.close()
+        assert {"terminal", "task", "invoke_skill", "present_view"} <= {
+            tool.name for tool in cast(SystemPromptEvent, branch[0]).tools
+        }
+        monkeypatch.setattr(
+            backend,
+            "_read",
+            lambda _conversation: adapter._ConversationRead(
+                branch, ConversationExecutionStatus.IDLE, ()
+            ),
+        )
+        assert backend._fixed_prompt_error(remote) == expected
+    finally:
+        backend.close()
 
 
 @pytest.mark.parametrize("client_tool", [False, True])
