@@ -194,7 +194,7 @@ The control service changes projects, members, roles, allocations and sessions t
 - A project token of a session's gateway names the researcher and the project of its client and makes no direct change.
 
 A project member is a researcher or an owner, and the operator grants the administrator role by subject in the chart values.
-Administrators create projects and set allocations, owners and administrators remove members and set project roles, and members launch, stop and delete their own sessions, administrators any session.
+Administrators create projects and set allocations, owners and administrators remove members and set project roles, and members launch and delete their own sessions, administrators any session.
 In the values mode, the default, the chart values replace the registry at every start and only session operations are offered; in the managed mode the chart values seed it once and operations change it afterwards.
 
 The service journals each decision in the transaction that makes it, in the operation journal, whose entries carry the hash of the entry before them.

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Callable, Iterator
@@ -15,6 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from threading import Condition, Event
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -30,13 +33,21 @@ from heartwood.core_adapter.external_actions import (
     ExternalActionObservation,
     ExternalActionProposal,
 )
-from heartwood.gateway import ProjectContext, RestGateway, RestRequest, SessionGateway
+from heartwood.gateway import (
+    ModelArtifact,
+    ModelDownload,
+    ProjectContext,
+    RestGateway,
+    RestRequest,
+    SessionGateway,
+)
 from heartwood.gateway._gateway_activity import ActivityState
 from heartwood.gateway._lifecycle import (
     GatewayClosedError,
     GatewayDrainedError,
     GatewayOperations,
 )
+from heartwood.gateway._local_models import LocalModelChoice
 from heartwood.schemas.gateway_activity import GatewayActivity, GatewayDrainRequest
 from heartwood.session import CommandKind, SessionCommand
 from packages.gateway.tests.outside_retry_fixtures import OutsideService, outside_review
@@ -174,7 +185,8 @@ def test_an_open_review_keeps_the_gateway_busy_until_the_review_limit(
 ) -> None:
     clock = _with_clock(gateway)
     gateway.handle(_command(CommandKind.CHAT, prompt=_PROMPT))
-    clock.advance(2 * _HOUR)
+    # The review's age is measured from its event's recorded wall-clock time.
+    clock.now = time.time() + 2 * _HOUR
 
     report = gateway.activity()
     assert report.open_reviews == 1
@@ -353,6 +365,356 @@ def test_a_live_client_connection_keeps_the_gateway_busy(gateway: SessionGateway
 
     assert gateway.activity().idle_seconds == 30
     assert gateway.drain(_drain(idle=60), reopen_after=60).reasons == ("recent-activity",)
+
+
+@pytest.mark.parametrize("stage", ["download", "selection"])
+def test_a_model_download_keeps_the_gateway_busy_until_it_ends(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    clock = _with_clock(gateway)
+    entered, release = Event(), Event()
+
+    def block() -> None:
+        entered.set()
+        assert release.wait(timeout=5)
+
+    def download(_artifact: ModelArtifact, *, cache_dir: Path, **_: object) -> Path:
+        if stage == "download":
+            block()
+            raise ConnectionError("synthetic interrupted download")
+        return cache_dir / "model.gguf"
+
+    monkeypatch.setattr("heartwood.gateway._model_artifacts.download_model_artifact", download)
+    content = b"synthetic weights"
+    manager = gateway.local_model_manager
+    # The selection of a finished download runs while the download still counts.
+    manager.on_ready = lambda _model_id, _path, _runtime: block()
+    manager.start_model(
+        ModelArtifact(
+            artifact_id="synthetic-model",
+            runtime_profile="llama-cpp-cpu",
+            purpose="Synthetic download.",
+            source_repository="example/synthetic-model",
+            source_path="model.gguf",
+            source_revision="0123456789abcdef",
+            artifact_format="GGUF",
+            artifact_size_bytes=len(content),
+            minimum_free_bytes=2 * len(content),
+            artifact_sha256=hashlib.sha256(content).hexdigest(),
+            license_posture="Synthetic test fixture.",
+            model_alias="synthetic-model",
+        )
+    )
+    try:
+        assert entered.wait(timeout=5)
+        clock.advance(_HOUR)
+        downloading = gateway.activity()
+        drain = gateway.drain(_drain(), reopen_after=60)
+    finally:
+        release.set()
+        manager.close(timeout=5)
+    assert downloading.model_transfers == 1
+    assert downloading.idle_seconds == 0
+    assert drain.reasons == ("model-transfer",)
+
+    clock.advance(30)
+    finished = gateway.activity()
+
+    assert finished.model_transfers == 0
+    assert finished.idle_seconds == 30
+    assert manager.statuses()[0].status == ("error" if stage == "download" else "ready")
+    assert gateway.drain(_drain(idle=60), reopen_after=60).reasons == ("recent-activity",)
+
+
+def test_a_model_bundle_export_keeps_the_gateway_busy_until_it_ends(
+    gateway: SessionGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _with_clock(gateway)
+    entered, release = Event(), Event()
+
+    def export(_choice: LocalModelChoice, **_: object) -> Path:
+        entered.set()
+        assert release.wait(timeout=5)
+        raise OSError("synthetic full disk")
+
+    monkeypatch.setattr("heartwood.gateway._model_transfer.export_model_bundle", export)
+    content = b"GGUF synthetic weights"
+    source = tmp_path / "source.gguf"
+    source.write_bytes(content)
+    choice = LocalModelChoice(
+        model_id="synthetic-transfer-model",
+        label="Synthetic transfer model",
+        purpose="Synthetic transfer.",
+        runtime="llama-cpp",
+        source_repository="example/synthetic-transfer-model",
+        source_revision="a" * 40,
+        source_path="model.gguf",
+        size_bytes=len(content),
+        minimum_free_bytes=len(content),
+        license_posture="Apache-2.0",
+        catalog_source="catalog",
+        context_window=32_768,
+        artifact_sha256=hashlib.sha256(content).hexdigest(),
+        minimum_resource_envelope="Synthetic resources.",
+        recommended_resource_envelope="Synthetic resources.",
+        license_id="Apache-2.0",
+        precision="Q4_K_M",
+        recommended_ram_bytes=1_024,
+        recommended_disk_bytes=1_024,
+        maximum_context_window=32_768,
+        recommended_cpu_count=1,
+    )
+    manager = gateway.model_transfer_manager
+    manager.start_export(choice=choice, model_path=source, bundle_path=tmp_path / "model.zip")
+    try:
+        assert entered.wait(timeout=5)
+        clock.advance(_HOUR)
+        exporting = gateway.activity()
+        drain = gateway.drain(_drain(), reopen_after=60)
+    finally:
+        release.set()
+        manager.close(timeout=5)
+    assert exporting.model_transfers == 1
+    assert exporting.idle_seconds == 0
+    assert drain.reasons == ("model-transfer",)
+
+    clock.advance(30)
+
+    assert gateway.activity().idle_seconds == 30
+    assert gateway.drain(_drain(idle=60), reopen_after=60).reasons == ("recent-activity",)
+
+
+def test_a_drained_gateway_starts_no_model_download_and_keeps_settings_reads(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[object] = []
+
+    def start(model: object) -> ModelDownload:
+        started.append(model)
+        return ModelDownload(
+            model_id="synthetic-model", status="downloading", bytes_downloaded=0, bytes_total=1
+        )
+
+    monkeypatch.setattr(gateway.local_model_manager, "start_model", start)
+    monkeypatch.setattr(
+        gateway.local_models,
+        "_require_downloadable_local_model",
+        lambda _model_id: SimpleNamespace(download_model=lambda: "synthetic-model"),
+    )
+    clock = _with_clock(gateway)
+    clock.advance(_HOUR)
+    assert gateway.drain(_drain(idle=_HOUR), reopen_after=60).status == "drained"
+
+    with pytest.raises(GatewayDrainedError) as refused:
+        gateway.download_local_model("synthetic-model")
+    response = RestGateway(gateway).handle(
+        RestRequest(
+            method="POST",
+            path="/settings/models/downloads",
+            body=json.dumps({"model_id": "synthetic-model"}),
+        )
+    )
+
+    assert refused.value.code == "HW-INGRESS-006"
+    assert "starts no model download or transfer" in refused.value.detail
+    assert response.status_code == 503
+    assert response.body["code"] == "HW-INGRESS-006"
+    assert started == []
+    # Settings that start nothing stay available.
+    assert gateway.model_artifacts()["downloads"] == []
+
+    clock.advance(60)
+    assert gateway.download_local_model("synthetic-model")["status"] == "downloading"
+    assert started == ["synthetic-model"]
+
+
+class _Started(Exception):  # noqa: N818
+    """Raised by a patched start once it is reached, in place of a real transfer."""
+
+
+def _transfer_starts(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> dict[str, Callable[[], object]]:
+    """Return each model transfer start, with its preconditions satisfied and its work patched.
+
+    Every start raises ``_Started`` once it reaches the manager or the copy.
+    """
+    models = gateway.local_models
+
+    def started(*_args: object, **_kwargs: object) -> None:
+        raise _Started
+
+    monkeypatch.setattr(gateway.local_model_manager, "start_model", started)
+    monkeypatch.setattr(gateway.model_transfer_manager, "start_export", started)
+    monkeypatch.setattr(gateway.model_transfer_manager, "start_import", started)
+    monkeypatch.setattr("heartwood.gateway._local_model_lifecycle.import_local_model", started)
+    choice = SimpleNamespace(download_model=lambda: "synthetic-model")
+    monkeypatch.setattr(models, "_require_downloadable_local_model", lambda _model_id: choice)
+    monkeypatch.setattr(models, "_custom_local_model_choice", lambda *_a, **_k: choice)
+    monkeypatch.setattr(models, "_model_transfer_warnings", lambda _choice: ())
+    monkeypatch.setattr(models, "_trusted_transferred_model_choice", lambda model: model)
+    selected = SimpleNamespace(
+        artifact_id="synthetic-model",
+        to_choice=lambda: choice,
+        resolved_path=lambda _project: tmp_path / "model.gguf",
+    )
+    monkeypatch.setattr(
+        models, "config_store", SimpleNamespace(load=lambda: SimpleNamespace(local_model=selected))
+    )
+    monkeypatch.setattr(
+        "heartwood.gateway._local_model_lifecycle.inspect_model_bundle",
+        lambda _path: SimpleNamespace(manifest_sha256="digest", model=choice),
+    )
+    return {
+        "download": lambda: gateway.download_local_model("synthetic-model"),
+        "custom download": lambda: gateway.download_custom_local_model("example/model"),
+        "bundle export": lambda: gateway.export_local_model(tmp_path / "model.zip"),
+        "bundle import": lambda: gateway.import_local_model_bundle(
+            tmp_path / "model.zip", approved=True, manifest_sha256="digest"
+        ),
+        "local import": lambda: gateway.import_local_model(
+            tmp_path / "model.gguf",
+            source_repository="example/model",
+            source_revision="a" * 40,
+            license_posture="Apache-2.0",
+            context_window=32_768,
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "start", ["download", "custom download", "bundle export", "bundle import", "local import"]
+)
+def test_a_drained_gateway_refuses_every_model_transfer_start(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, start: str
+) -> None:
+    starts = _transfer_starts(gateway, monkeypatch, tmp_path)
+    clock = _with_clock(gateway)
+    clock.advance(_HOUR)
+    assert gateway.drain(_drain(idle=_HOUR), reopen_after=60).status == "drained"
+
+    with pytest.raises(GatewayDrainedError) as refused:
+        starts[start]()
+
+    assert "starts no model download or transfer" in refused.value.detail
+    clock.advance(60)
+    with pytest.raises(_Started):
+        starts[start]()
+
+
+@pytest.mark.parametrize("outcome", ["drained", "busy"])
+def test_a_transfer_start_during_the_drain_check_waits_for_its_outcome(
+    gateway: SessionGateway, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
+) -> None:
+    starts = _transfer_starts(gateway, monkeypatch, tmp_path)
+    checking, release = Event(), Event()
+    check = gateway._activity_state
+    condition = _ParkingCondition()
+    gateway._operations._condition = condition
+
+    def blocked_check() -> ActivityState:
+        checking.set()
+        assert release.wait(timeout=5)
+        return check()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        monkeypatch.setattr(gateway, "_activity_state", blocked_check)
+        drain = executor.submit(gateway.drain, _drain(), reopen_after=60)
+        assert checking.wait(timeout=5)
+        monkeypatch.setattr(gateway, "_activity_state", check)
+        if outcome == "busy":
+            stream = gateway.websocket(session_id="session-1")
+        start = executor.submit(starts["download"])
+        # The start arrived before the answer and waits for it.
+        assert condition.parked.wait(timeout=5)
+        assert not start.done()
+        release.set()
+        result = drain.result(timeout=5)
+        if outcome == "drained":
+            assert result.status == "drained"
+            with pytest.raises(GatewayDrainedError):
+                start.result(timeout=5)
+        else:
+            assert result.reasons == ("client-connection",)
+            with pytest.raises(_Started):
+                start.result(timeout=5)
+            stream.close()
+
+
+def test_a_model_bundle_import_keeps_the_gateway_busy_until_it_ends(
+    gateway: SessionGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _with_clock(gateway)
+    entered, release = Event(), Event()
+
+    def import_bundle(*_args: object, **_kwargs: object) -> object:
+        entered.set()
+        assert release.wait(timeout=5)
+        raise OSError("synthetic full disk")
+
+    monkeypatch.setattr("heartwood.gateway._model_transfer.import_model_bundle", import_bundle)
+    monkeypatch.setattr("heartwood.gateway._model_transfer._manifest_digest", lambda _m: "digest")
+    plan = SimpleNamespace(
+        model=SimpleNamespace(model_id="synthetic-model", label="Synthetic model"),
+        manifest=SimpleNamespace(total_size_bytes=1),
+        bundle_path=tmp_path / "model.zip",
+    )
+    manager = gateway.model_transfer_manager
+    manager.start_import(plan=cast(Any, plan), approved=True)
+    try:
+        assert entered.wait(timeout=5)
+        clock.advance(_HOUR)
+        importing = gateway.activity()
+        drain = gateway.drain(_drain(), reopen_after=60)
+    finally:
+        release.set()
+        manager.close(timeout=5)
+    assert importing.model_transfers == 1
+    assert importing.idle_seconds == 0
+    assert drain.reasons == ("model-transfer",)
+
+    clock.advance(30)
+
+    assert gateway.activity().idle_seconds == 30
+    assert manager.statuses()[0].status == "error"
+
+
+def test_a_local_model_import_keeps_the_gateway_busy_without_blocking_a_drain(
+    gateway: SessionGateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    starts = _transfer_starts(gateway, monkeypatch, tmp_path)
+    clock = _with_clock(gateway)
+    entered, release = Event(), Event()
+
+    def copy(*_args: object, **_kwargs: object) -> object:
+        entered.set()
+        assert release.wait(timeout=5)
+        raise _Started
+
+    monkeypatch.setattr("heartwood.gateway._local_model_lifecycle.import_local_model", copy)
+    # A session exists, so the activity check reads a journal under the state lock.
+    gateway.handle(_command(CommandKind.CHAT, prompt=_PROMPT))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        importing = executor.submit(starts["local import"])
+        try:
+            assert entered.wait(timeout=5)
+            clock.advance(_HOUR)
+            # The copy holds no gateway lock, so the report and the drain answer at once.
+            report = executor.submit(gateway.activity).result(timeout=2)
+            drain = gateway.drain(_drain(review=0), reopen_after=60)
+        finally:
+            release.set()
+        with pytest.raises(_Started):
+            importing.result(timeout=5)
+    assert report.model_transfers == 1
+    assert report.idle_seconds == 0
+    assert drain.reasons == ("model-transfer",)
+
+    clock.advance(30)
+
+    assert gateway.activity().model_transfers == 0
+    # The import's end starts the idle time.
+    assert gateway.drain(_drain(idle=60, review=0), reopen_after=60).reasons == ("recent-activity",)
 
 
 def _blocking_outside(sent: Event, release: Event) -> Callable[..., ExternalActionObservation]:
