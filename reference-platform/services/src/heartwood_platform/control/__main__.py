@@ -31,6 +31,7 @@ from heartwood_platform.common.kubernetes import Kubernetes, in_cluster_client
 from heartwood_platform.common.serving import TlsSettings, serve
 from heartwood_platform.common.subjects import Subject
 from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
+from heartwood_platform.control.administration import Administration
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
@@ -645,6 +646,9 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             gateways,
             limits,
             lambda subject: researcher_id(issuer, subject, researcher_key),
+        ),
+        administration=Administration(
+            registry, ledger, lambda subject: researcher_id(issuer, subject, researcher_key)
         ),
         requests=Requests(
             registry,

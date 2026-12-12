@@ -58,3 +58,27 @@ def request_effects(
             " session in it is revoked.",
         )
     raise ValueError(f"no effects for the kind {kind}")
+
+
+def operation_effects(
+    operation: Mapping[str, JsonValue], allocated: str | None, unit: str
+) -> tuple[str, ...]:
+    """Return the effects of a direct change, as its proposal states them.
+
+    ``allocated`` is the current amount of the budget that an ``allocation.set`` sets.
+    """
+    kind, project = operation["kind"], operation["project"]
+    if kind == "project.create":
+        return (
+            f"Project {project} is created without members, with the billing attribution"
+            f" {operation['billing_attribution_ref']} and the policy {operation['policy_ref']}.",
+            f"A project created at run time has no bucket, datasets, client scope"
+            f" project-{project} or job policy, and a session in it launches only after its"
+            " inference budget has an allocation.",
+        )
+    if kind == "allocation.set":
+        return (
+            f"The {operation['category']} allocation of {project} changes from {allocated}"
+            f" to {operation['amount']} {unit}.",
+        )
+    raise ValueError(f"no effects for the kind {kind}")

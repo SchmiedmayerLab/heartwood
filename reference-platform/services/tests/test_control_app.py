@@ -37,6 +37,7 @@ from fakes import (
 from heartwood_platform.common.kubernetes import Kubernetes
 from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
 from heartwood_platform.control.__main__ import SessionLimitSettings, Settings
+from heartwood_platform.control.administration import Administration
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
@@ -282,6 +283,7 @@ class Platform:
                 projections=None
                 if pods is None
                 else Projections(self.registry, pods, project_limits, _id, clock=lambda: _NOW),
+                administration=Administration(self.registry, self.ledger, _id, clock=lambda: _NOW),
             )
         )
 
