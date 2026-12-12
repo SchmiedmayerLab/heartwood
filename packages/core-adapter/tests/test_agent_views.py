@@ -35,14 +35,18 @@ from heartwood.core_adapter import (
 )
 from heartwood.core_adapter.agent_views import (
     MAX_CURRENT_VIEWS,
+    MAX_VIEW_REPAIRS,
     MAX_VIEWS_PER_TURN,
     PRESENT_VIEW_TOOL,
+    ViewRefusal,
     agent_view,
     current_views,
     presented_views,
     view_digest,
 )
 from heartwood.core_adapter.external_actions import ExternalActionAdapter
+from heartwood.core_adapter.session_activity import session_activity
+from heartwood.core_adapter.workflow_runtime import workflow_admission_reason
 from heartwood.schemas import ActionReviewMode
 from heartwood.schemas.views import ViewOrigin, ViewRecord
 from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand, SessionEvent
@@ -95,6 +99,27 @@ class _ViewBackend(DeterministicAgentBackend):
         self.reasons: list[str | None] = []
         self.executed: list[str] = []
         self.exit_code = 0
+        self.resumed = 0
+        self.unconfigured_after_proposal = False
+        self.resume_failure: BackendEvent | Exception | None = None
+        self._configuration_error: str | None = None
+
+    @property
+    def configuration_error(self) -> str | None:
+        return self._configuration_error
+
+    @property
+    def continuation_requires_model_authorization(self) -> bool:
+        return True
+
+    def resume(self, *, session_id: str) -> tuple[BackendEvent, ...]:  # noqa: ARG002
+        """Continue the turn: the agent proposes its next scripted set."""
+        self.resumed += 1
+        if isinstance(self.resume_failure, Exception):
+            raise self.resume_failure
+        if self.resume_failure is not None:
+            return (self.resume_failure,)
+        return self._propose()
 
     def pending_action_group(self, *, session_id: str) -> PendingActionGroup | None:  # noqa: ARG002
         return pending_action_group(self._group)
@@ -108,6 +133,8 @@ class _ViewBackend(DeterministicAgentBackend):
         if not self._script:
             return ()
         self._group = self._script.pop(0)
+        if self.unconfigured_after_proposal:
+            self._configuration_error = "the model route is no longer configured"
         group = pending_action_group(self._group)
         assert group is not None
         return (
@@ -287,7 +314,12 @@ def test_a_refused_view_never_runs_and_returns_its_error_code(
     (reason,) = backend.reasons
     assert reason is not None
     assert reason.startswith(f"Heartwood refused the present_view call: {code}")
-    assert reason.endswith("No action in this set ran.")
+    # A malformed view is a format error, which the agent may correct in the same turn.
+    assert reason.endswith(
+        "No action in this set ran. Correct the view and call present_view again."
+    )
+    assert (refusal["format_error"], refusal["repair"]) == (True, 1)
+    assert backend.resumed == 1
     assert backend.executed == []
     assert presented_views(events) == ()
     # The audit keeps the code of the refusal; its message stays in the session journal.
@@ -299,8 +331,287 @@ def test_a_refused_view_never_runs_and_returns_its_error_code(
     audited = refused.payload["refusal"]
     assert isinstance(audited, dict)
     assert (audited["tool_call_id"], audited["code"]) == ("view-1", code)
+    assert (audited["format_error"], audited["repair"]) == (True, 1)
     assert "message" not in audited
     assert "path" not in audited
+
+
+def _repairs(events: tuple[SessionEvent, ...]) -> list[int | None]:
+    return [
+        refusal.repair
+        for decision in _decisions(events)
+        if (refusal := ViewRefusal.from_payload(decision.get("refusal"))) is not None
+    ]
+
+
+def _repair_routes(events: tuple[SessionEvent, ...]) -> list[JsonValue]:
+    return [
+        event.payload["decision"]
+        for event in events
+        if event.kind == EventKind.MODEL_CALL_DECISION_RECORDED
+        and str(cast(dict[str, JsonValue], event.payload["decision"])["decision_id"]).startswith(
+            "view-refusal-"
+        )
+    ]
+
+
+def test_a_malformed_view_is_repaired_in_the_same_turn(tmp_path: Path) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    service = _service(tmp_path, backend, "review-changes")
+    _chat(service)
+
+    events = service.replay_events()
+    refusal, approval = _decisions(events)
+    assert (refusal["decision"], approval["decision"]) == ("denied", "approved")
+    assert _repairs(events) == [1]
+    # The continuation is journaled as a model route decision of the refusal's command.
+    (route,) = _repair_routes(events)
+    assert cast(dict[str, JsonValue], route)["decision"] == "allow"
+    assert backend.resumed == 1
+    assert [view.tool_call_id for view in presented_views(events)] == ["view-2"]
+
+
+def test_view_repairs_stop_at_the_bound_and_restart_with_the_next_turn(tmp_path: Path) -> None:
+    attempts = MAX_VIEW_REPAIRS + 1
+    backend = _ViewBackend(
+        *((_view_call(f"view-{index}", "not a view"),) for index in range(attempts)),
+        (_view_call("view-next", "not a view"),),
+    )
+    service = _service(tmp_path, backend, "review-changes")
+    _chat(service)
+
+    events = service.replay_events()
+    assert _repairs(events) == [*range(1, attempts), None]
+    assert len(_repair_routes(events)) == MAX_VIEW_REPAIRS
+    assert backend.resumed == MAX_VIEW_REPAIRS
+    assert backend.reasons[-1] is not None
+    assert backend.reasons[-1].endswith("No action in this set ran.")
+
+    _chat(service, "chat-2")
+    assert _repairs(service.replay_events())[attempts:] == [1]
+
+
+def test_a_repair_that_the_model_route_refuses_does_not_continue(tmp_path: Path) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    backend.unconfigured_after_proposal = True
+    service = _service(tmp_path, backend, "review-changes")
+    _chat(service)
+
+    events = service.replay_events()
+    # The continuation is authorized before the refusal is sent, so the refusal asks for
+    # no repair.
+    assert _repairs(events) == [None]
+    assert backend.resumed == 0
+    assert backend.reasons[-1] is not None
+    assert backend.reasons[-1].endswith("No action in this set ran.")
+    assert any(
+        event.kind == EventKind.ERROR_RECORDED
+        and event.payload.get("reason") == "the model route is no longer configured"
+        for event in events
+    )
+    assert presented_views(events) == ()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("synthetic worker failure"),
+        BackendErrorEvent(error_code=BackendErrorCode.INVALID_STATE),
+    ],
+)
+def test_a_continuation_that_fails_keeps_the_delivered_refusal(
+    tmp_path: Path, failure: BackendEvent | Exception
+) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    backend.resume_failure = failure
+    service = _service(tmp_path, backend, "review-changes")
+    _chat(service)
+
+    events = service.replay_events()
+    (decision,) = _decisions(events)
+    assert (decision["decision"], _repairs(events)) == ("denied", [1])
+    assert backend.resumed == 1
+    assert backend.pending_action_group(session_id=_SESSION) is None
+    (error,) = [event.payload for event in events if event.kind == EventKind.ERROR_RECORDED]
+    assert error["command_id"] == decision["command_id"]
+    assert error["group_id"] == decision["group_id"]
+    assert error["affects_lifecycle"] is False
+    assert "automatic_review" not in error
+    assert not service.store.unresolved_command_ids()
+
+
+def test_a_fatal_continuation_error_keeps_its_meaning(tmp_path: Path) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    backend.resume_failure = BackendErrorEvent(
+        error_code=BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL
+    )
+    service = _service(tmp_path, backend, "review-changes")
+    _chat(service)
+
+    events = service.replay_events()
+    assert _repairs(events) == [1]
+    (error,) = [event.payload for event in events if event.kind == EventKind.ERROR_RECORDED]
+    assert error["code"] == BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL.value
+    assert "group_id" not in error
+    assert session_activity(events).fatal
+
+
+def _errors(events: tuple[SessionEvent, ...]) -> list[dict[str, JsonValue]]:
+    return [event.payload for event in events if event.kind == EventKind.ERROR_RECORDED]
+
+
+@pytest.mark.parametrize("recordable", [True, False])
+def test_a_journal_failure_after_delivery_keeps_the_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recordable: bool
+) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    service = _service(tmp_path, backend, "review-changes")
+    translate, record = service._translate_backend_events, service._record_event
+
+    def failing_translate(stream: tuple[BackendEvent, ...], **kwargs: Any) -> list[SessionEvent]:  # noqa: ANN401
+        if backend.resumed:
+            raise OSError("synthetic journal failure")
+        return translate(stream, **kwargs)
+
+    def failing_record(kind: EventKind, payload: dict[str, JsonValue]) -> SessionEvent:
+        if backend.resumed and kind == EventKind.ERROR_RECORDED:
+            raise OSError("synthetic journal failure")
+        return record(kind, payload)
+
+    monkeypatch.setattr(service, "_translate_backend_events", failing_translate)
+    if not recordable:
+        monkeypatch.setattr(service, "_record_event", failing_record)
+    _chat(service)
+
+    events = service.replay_events()
+    (decision,) = _decisions(events)
+    assert (decision["decision"], _repairs(events)) == ("denied", [1])
+    (reason,) = backend.reasons
+    assert reason is not None
+    assert reason.endswith("Correct the view and call present_view again.")
+    errors = _errors(events)
+    assert not any(error.get("automatic_review") == "not-applied" for error in errors)
+    if recordable:
+        (error,) = errors
+        assert error["reason"] == "the run did not continue after the refused view"
+        assert (error["command_id"], error["group_id"]) == (
+            decision["command_id"],
+            decision["group_id"],
+        )
+        assert error["backend_id"] == backend.backend_id
+        assert error["affects_lifecycle"] is False
+    else:
+        assert errors == []
+    assert not service.store.unresolved_command_ids()
+
+
+def test_a_repair_that_policy_denies_asks_for_no_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    service = _service(tmp_path, backend, "review-changes")
+    decide = service.model_route_decision
+
+    def deny_repairs(*, decision_id: str, purpose: str) -> Any:  # noqa: ANN401
+        decision = decide(decision_id=decision_id, purpose=purpose)
+        if decision_id.startswith("view-refusal-"):
+            return decision.model_copy(update={"decision": "deny"})
+        return decision
+
+    monkeypatch.setattr(service, "model_route_decision", deny_repairs)
+    _chat(service)
+
+    events = service.replay_events()
+    assert _repairs(events) == [None]
+    (route,) = _repair_routes(events)
+    assert cast(dict[str, JsonValue], route)["decision"] == "deny"
+    assert backend.resumed == 0
+    assert backend.reasons[-1] is not None
+    assert backend.reasons[-1].endswith("No action in this set ran.")
+
+
+def test_a_repair_past_the_workflow_limits_asks_for_no_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The workflow's run and stage limits apply to the repair as to any continuation."""
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    service = _service(tmp_path, backend, "review-changes")
+
+    def limited(*args: Any, **kwargs: Any) -> str | None:  # noqa: ANN401
+        command = args[2]
+        if command is not None and command.command_id.startswith("view-refusal-"):
+            return "The workflow run reached its model-call limit"
+        return workflow_admission_reason(*args, **kwargs)
+
+    monkeypatch.setattr("heartwood.core_adapter._service.workflow_admission_reason", limited)
+    _chat(service)
+
+    events = service.replay_events()
+    assert _repairs(events) == [None]
+    assert backend.resumed == 0
+    assert any(
+        error.get("reason") == "The workflow run reached its model-call limit"
+        for error in _errors(events)
+    )
+
+
+def test_a_researcher_rejection_of_the_repaired_view_ends_the_turn(tmp_path: Path) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    service = _service(tmp_path, backend, "review-all")
+    _chat(service)
+    # The repaired view waits for the researcher, who rejects it.
+    group = backend.pending_action_group(session_id=_SESSION)
+    assert group is not None
+    service.handle(
+        _command(CommandKind.DENY, "deny-1", target_type="action-set", target_id=group.group_id)
+    )
+
+    events = service.replay_events()
+    refusal, rejection = _decisions(events)
+    assert (refusal["actor_id"], rejection["actor_id"]) == ("gateway", "human")
+    assert "refusal" not in rejection
+    assert backend.resumed == 1
+    assert backend.reasons[-1] is None
+    assert presented_views(events) == ()
+
+
+def test_a_stale_worker_lease_ends_the_repair_and_keeps_the_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = _ViewBackend(
+        (_view_call("view-1", "not a view"),), (_view_call("view-2", _message()),)
+    )
+    service = _service(tmp_path, backend, "review-changes")
+    request = service._worker_request
+
+    def stale_after_delivery(call: Callable[[], Any], *, stale: Any) -> Any:  # noqa: ANN401
+        # The attempt's admission closed while the refusal was delivered.
+        return stale if backend.reasons else request(call, stale=stale)
+
+    monkeypatch.setattr(service, "_worker_request", stale_after_delivery)
+    _chat(service)
+
+    events = service.replay_events()
+    assert _repairs(events) == [1]
+    assert backend.resumed == 0
+    assert BackendErrorCode.WORKER_STOPPED.value in {error.get("code") for error in _errors(events)}
+    assert not any(error.get("automatic_review") == "not-applied" for error in _errors(events))
 
 
 def test_a_researcher_approval_of_a_refused_view_rejects_it(
@@ -319,8 +630,12 @@ def test_a_researcher_approval_of_a_refused_view_rejects_it(
     (decision,) = _decisions(service.replay_events())
     assert (decision["actor_id"], decision["decision"]) == ("human", "denied")
     assert isinstance(decision["refusal"], dict)
+    # A refusal in a decision of the researcher ends the turn.
+    assert decision["refusal"]["repair"] is None
+    assert backend.resumed == 0
     assert backend.executed == []
     assert backend.reasons[0] is not None
+    assert backend.reasons[0].endswith("No action in this set ran.")
     assert presented_views(service.replay_events()) == ()
 
 
@@ -385,6 +700,9 @@ def test_views_beyond_the_turn_limit_are_refused(tmp_path: Path) -> None:
     assert isinstance(refusal, dict)
     assert refusal["tool_call_id"] == f"view-{MAX_VIEWS_PER_TURN}"
     assert str(refusal["message"]).startswith(f"The agent may present at most {MAX_VIEWS_PER_TURN}")
+    # A view limit is not a format error, so the turn ends.
+    assert (refusal["format_error"], refusal["repair"]) == (False, None)
+    assert backend.resumed == 0
 
     # A researcher message starts a new turn.
     backend._script.append((_view_call("view-next", _message("surface-0")),))
@@ -402,7 +720,8 @@ def test_new_views_beyond_the_current_limit_are_refused_and_replacements_are_not
     calls.append((_view_call("replacement", _message("surface-0")),))
     backend = _ViewBackend(*calls)
     service = _service(tmp_path, backend, "review-changes")
-    for index in range(len(calls)):
+    # The refused view's repair, in the same turn, is the replacement.
+    for index in range(MAX_CURRENT_VIEWS + 1):
         _chat(service, f"chat-{index}")
 
     events = service.replay_events()
@@ -415,6 +734,9 @@ def test_new_views_beyond_the_current_limit_are_refused_and_replacements_are_not
         if isinstance(refusal := decision.get("refusal"), dict)
     ]
     assert [refusal["tool_call_id"] for refusal in refusals] == [f"view-{MAX_CURRENT_VIEWS}"]
+    # Reusing a surfaceId satisfies the limit, so the agent may repair the call.
+    assert (refusals[0]["format_error"], refusals[0]["repair"]) == (True, 1)
+    assert backend.resumed == 1
 
 
 def test_the_audit_export_keeps_the_digest_and_the_presenting_event_only(
@@ -490,6 +812,7 @@ def test_a_set_with_outside_work_and_a_refused_view_waits_and_is_refused(
     assert (decision["actor_id"], decision["decision"]) == ("human", "denied")
     assert backend.executed == []
     assert backend.reasons[0] is not None
+    assert backend.resumed == 0
 
 
 def test_an_interrupted_refusal_still_returns_the_refusal_after_restart(tmp_path: Path) -> None:
@@ -516,6 +839,8 @@ def test_an_interrupted_refusal_still_returns_the_refusal_after_restart(tmp_path
         (reason,) = backend.reasons
         assert reason is not None
         assert reason.startswith("Heartwood refused the present_view call: VALIDATION_FAILED")
+        # Recovery delivers the refusal without continuing the run.
+        assert backend.resumed == 0
         assert not restarted.store.unresolved_command_ids()
         assert presented_views(restarted.replay_events()) == ()
     finally:

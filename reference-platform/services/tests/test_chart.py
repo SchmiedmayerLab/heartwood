@@ -1096,7 +1096,7 @@ def test_the_local_model_serves_tls_with_a_key_file_and_no_web_interface() -> No
         ("--ssl-cert-file", "/etc/llama-server/tls/tls.crt"),
         ("--api-key-file", "/etc/llama-server/key/api-key"),
         ("--alias", "local-model"),
-        ("--ctx-size", "33792"),
+        ("--ctx-size", "37888"),
     ):
         assert arguments[arguments.index(flag) + 1] == value
     assert "--no-webui" in arguments
