@@ -112,7 +112,7 @@ It holds no Kubernetes token, no store credential and no model key; the model ke
 The Heartwood gateway and the OpenShell gateway of a session act for one researcher and project, and no gateway reaches another except through the Gateway data plane, where each gateway verifies its own researcher.
 The data plane terminates the TLS of every session host and of the console host, so it sees researchers' traffic and is trusted for the whole platform.
 The ServiceAccounts of the data plane pods and of the console have no access to Secrets, pods or volume claims in `heartwood-sessions`.
-On the local cluster, the pinned Envoy Gateway release grants its controller get, list and watch on Secrets, ConfigMaps and Services and patch and update on pods in every namespace, so the controller can read every Secret of the installation, including the platform CA key, and change the image or labels of any pod; it is trusted for the whole platform.
+On the local cluster, the pinned Envoy Gateway release grants its controller get, list and watch on Secrets, ConfigMaps and Services and get, list, watch, patch and update on pods in every namespace, so the controller can read every Secret of the installation, including the platform CA key, and change the image or labels of a gateway pod; it is trusted for the whole platform.
 Platform services take no claim of Heartwood as authority: they verify each token and check the registry on every call, and a launch context that Heartwood presents never sets the billing binding.
 
 ## Namespaces and Network Policies
@@ -150,7 +150,7 @@ Kubernetes RBAC cannot name namespaces that are created at run time, so the plat
 | Heartwood gateway `hw-gw-<session>` | `heartwood-session-gateway` in its own session namespace: pods and claims, exec, and reads of NetworkPolicies, Sandbox resources and the namespace | `heartwood-staging-shape` and `heartwood-staging-names` allow only staging pods, attempt claims and exec into staging pods |
 | OpenShell gateway `openshell` | The upstream sandbox and peer rules in its own namespace, and the cluster-wide node reads and token reviews of the driver | Namespace boundary |
 | OpenShell certificate Job `openshell-certgen` | Secrets `get` and `create` in its own namespace, for the session's PKI | Namespace boundary |
-| Envoy Gateway controller, on kind | Cluster-wide reads of Secrets, ConfigMaps, Services and Gateway API objects and reads, patches and updates of pods, from its release manifest | None from the platform; the gateway pod policy confines the control service's account only |
+| Envoy Gateway controller, on kind | Cluster-wide reads of Secrets, ConfigMaps, Services and Gateway API objects and reads, patches and updates of pods, from its release manifest | None for gateway pods, whose policy confines the control service's account only |
 | Funnel server and workers | Roles in their project's jobs namespace | `heartwood-funnel-worker-jobs` binds each worker's Jobs to its own task, claim and executor shape |
 
 No principal holds `pods/ephemeralcontainers`, `pods/attach` or `pods/portforward` in a session namespace, for the reasons in [Kubernetes Worker Path](../operate/platform-requirements.md#kubernetes-worker-path).
