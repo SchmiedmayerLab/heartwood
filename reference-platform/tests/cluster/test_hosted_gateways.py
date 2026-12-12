@@ -1121,6 +1121,9 @@ def test_malformed_session_hosts_reach_no_other_gateway(
             gateway.origin, "GET", path, gateway.capability, extra=("--path-as-is",)
         )
         paths[path] = {"sent": urlsplit(sent.strip()).path, "status": status}
+        # The data plane normalizes the path, so the gateway answers its session list;
+        # a path it keeps unnormalized reaches the same gateway, which answers 404.
+        assert status in {200, 404}, (path, status, answer)
         assert isinstance(answer, dict), (path, status, answer)
     record_property("climbing_paths", json.dumps(paths))
 
