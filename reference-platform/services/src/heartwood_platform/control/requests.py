@@ -78,6 +78,10 @@ REQUEST_KINDS: tuple[RequestKind, ...] = (
 )
 # Member changes that owners decide; the other kinds are decided by administrators.
 _OWNER_DECIDED = frozenset({"member.invite", "member.remove", "role.set"})
+# What a session's agent may not ask for: a role for anybody, as a role change or as an
+# invitation with the owner role, and a project other than the session's own.
+SESSION_EXCLUDED_KINDS: frozenset[RequestKind] = frozenset({"role.set", "project.request"})
+SESSION_INVITATION_ROLES: frozenset[str] = frozenset({"researcher"})
 # How a request's state maps onto the statuses of the operation observation.
 STATUSES: dict[State, Literal["queued", "completed", "denied", "cancelled", "failed"]] = {
     "waiting": "queued",
@@ -171,6 +175,18 @@ Change = Annotated[
     Field(discriminator="kind"),
 ]
 
+
+class SessionInvitation(InviteMember):
+    """An invitation that a session's agent may ask for, which names the researcher role."""
+
+    role: Literal["researcher"] = "researcher"
+
+
+# The changes a session's agent may ask for, as the request tools declare them.
+SessionChange = Annotated[
+    SessionInvitation | RemoveMember | RequestAllocation,
+    Field(discriminator="kind"),
+]
 
 _CHANGE: TypeAdapter[Change] = TypeAdapter(Change)
 
@@ -414,6 +430,8 @@ class Requests:
         offered: list[tuple[RequestKind, DecidingRole]] = []
         with self._registry.change() as state:
             for kind in REQUEST_KINDS:
+                if isinstance(caller, Researcher) and kind in SESSION_EXCLUDED_KINDS:
+                    continue
                 with suppress(OperationRefusedError):
                     offered.append((kind, self._decider(kind, caller.subject, project, state)))
         return offered
@@ -883,7 +901,11 @@ class Requests:
         """Bind a project token's request to its session and the session's project."""
         if caller.project is None:
             return
-        if change.kind != "project.request" and change.project != caller.project:
+        if change.kind in SESSION_EXCLUDED_KINDS:
+            raise OperationRefusedError(403, f"a session cannot request {change.kind}")
+        if isinstance(change, InviteMember) and change.role not in SESSION_INVITATION_ROLES:
+            raise OperationRefusedError(403, "a session invites researchers only")
+        if change.project != caller.project:
             raise OperationRefusedError(403, "a session requests changes to its own project")
         if caller.session is None:
             raise OperationRefusedError(403, "no session in the project")

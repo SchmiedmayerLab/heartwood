@@ -51,12 +51,18 @@ _PROJECT = {
     "billing_attribution_ref": "grant-f",
     "policy_ref": "policy-1",
 }
+_INVITE = {"kind": "member.invite", "project": "demo", "email": "carol@example.test"}
 _KINDS = {
     "project.request": "administrator",
     "member.invite": "owner",
     "member.remove": "owner",
     "role.set": "owner",
     "allocation.request": "administrator",
+}
+# The kinds a session's agent may request: no role, as a role change or an owner's
+# invitation, and no new project.
+_SESSION_KINDS = {
+    kind: role for kind, role in _KINDS.items() if kind not in ("role.set", "project.request")
 }
 
 
@@ -133,19 +139,23 @@ def test_a_researcher_is_offered_every_kind_with_the_same_decider_in_both_channe
     platform: Platform, channel: str
 ) -> None:
     headers = platform.console(_ALICE) if channel == "console" else _session(platform, _ALICE)
-    assert _offered(platform, headers) == _KINDS
-    # Each offered kind is proposed with that decider, and the session's requests are the
-    # same kinds with the same deciders as the console's.
-    for change in (_PROJECT, _REMOVE, _ROLE, _ALLOCATION):
+    offered = _offered(platform, headers)
+    assert offered == (_KINDS if channel == "console" else _SESSION_KINDS)
+    # Each offered kind is proposed with that decider, and every kind a session may send
+    # has the same decider in the console.
+    for change in (_PROJECT, _REMOVE, _ROLE, _ALLOCATION, _INVITE):
         proposed = _propose(platform, headers, change)
+        if change["kind"] not in offered:
+            assert proposed.status_code == 403
+            continue
         assert proposed.status_code == 200, proposed.text
         assert proposed.json()["deciding_role"] == _KINDS[change["kind"]]
 
 
 def test_a_sole_owners_member_request_goes_to_an_administrator(platform: Platform) -> None:
     session = _session(platform, _OWNER)
-    assert _offered(platform, session) == dict.fromkeys(_KINDS, "administrator")
-    request = _request(platform, session, _ROLE)
+    assert _offered(platform, session) == dict.fromkeys(_SESSION_KINDS, "administrator")
+    request = _request(platform, session, _REMOVE)
     assert request["deciding_role"] == "administrator"
     # The requester cannot decide their own request, also as an owner.
     refused = _decide(platform, _OWNER, request["request"], "approve")
@@ -157,7 +167,7 @@ def test_a_sole_owners_member_request_goes_to_an_administrator(platform: Platfor
     assert approved.status_code == 200, approved.text
     assert approved.json()["state"] == "applied"
     with platform.registry.change() as state:
-        assert state.role(_BOB, "demo") == "owner"
+        assert state.role(_BOB, "demo") is None
 
 
 def test_another_owner_decides_a_member_request_and_an_administrator_does_not(
@@ -253,7 +263,7 @@ def test_a_kind_without_another_decider_is_not_offered_and_is_refused_at_proposa
     # The only owner has nobody else for any kind.
     session = _session(platform, _OWNER)
     assert _offered(platform, session) == {}
-    for change in (_ROLE, _ALLOCATION, _PROJECT):
+    for change in (_REMOVE, _ALLOCATION, _INVITE):
         proposed = _propose(platform, session, change)
         assert proposed.status_code == 403
         assert proposed.json() == {
@@ -301,10 +311,10 @@ def test_a_session_request_needs_the_operation_binding_and_records_session_and_o
     platform: Platform,
 ) -> None:
     session = _session(platform, _ALICE)
-    assert _propose(platform, session, _ROLE).status_code == 200
+    assert _propose(platform, session, _REMOVE).status_code == 200
     unbound = platform.client.post(
         "/v1/requests",
-        json={"operation_id": "operation-1", "change": _ROLE},
+        json={"operation_id": "operation-1", "change": _REMOVE},
         headers=session,
     )
     assert unbound.status_code == 403
@@ -312,17 +322,17 @@ def test_a_session_request_needs_the_operation_binding_and_records_session_and_o
         "error": "a request from a session needs the Heartwood operation binding"
     }
     without_operation = platform.client.post(
-        "/v1/requests", json={"project_id": "demo", "change": _ROLE}, headers=session
+        "/v1/requests", json={"project_id": "demo", "change": _REMOVE}, headers=session
     )
     assert without_operation.status_code == 403
     other = platform.client.post(
         "/v1/requests",
-        json={"project_id": "other", "operation_id": "operation-1", "change": _ROLE},
+        json={"project_id": "other", "operation_id": "operation-1", "change": _REMOVE},
         headers=session,
     )
     assert other.status_code == 403
 
-    request = _request(platform, session, _ROLE, operation_id="operation-1")
+    request = _request(platform, session, _REMOVE, operation_id="operation-1")
 
     session_id = platform.registry.session(_ALICE, "demo")
     assert session_id is not None
@@ -343,16 +353,39 @@ def test_a_session_request_needs_the_operation_binding_and_records_session_and_o
 def test_a_session_requests_only_its_own_project(platform: Platform) -> None:
     session = _session(platform, _ALICE, "other")
     assert _offered(platform, session, "demo") == {}
-    proposed = _propose(platform, session, _ROLE, project="other")
+    proposed = _propose(platform, session, _REMOVE, project="other")
     assert proposed.status_code == 403
     assert proposed.json() == {"error": "a session requests changes to its own project"}
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (_ROLE, "a session cannot request role.set"),
+        (
+            {**_ROLE, "researcher": _id(_OWNER), "role": "researcher"},
+            "a session cannot request role.set",
+        ),
+        (_PROJECT, "a session cannot request project.request"),
+        ({**_INVITE, "role": "owner"}, "a session invites researchers only"),
+    ],
+)
+def test_a_session_requests_no_role_and_no_project(
+    platform: Platform, change: dict[str, Any], reason: str
+) -> None:
+    session = _session(platform, _ALICE)
+    for refused in (_propose(platform, session, change), _submit(platform, session, change)):
+        assert refused.status_code == 403
+        assert refused.json() == {"error": reason}
+    # The console still accepts them from the same person.
+    assert _propose(platform, platform.console(_ALICE), change).status_code == 200
 
 
 def test_a_member_without_a_session_sends_no_request_with_a_project_token(
     platform: Platform,
 ) -> None:
     headers = platform.researcher(_ALICE, "demo")
-    proposed = _propose(platform, headers, _ROLE)
+    proposed = _propose(platform, headers, _REMOVE)
     assert proposed.status_code == 403
     assert proposed.json() == {"error": "no session in the project"}
 
@@ -388,7 +421,7 @@ def test_administrator_kinds_and_session_deletion_are_never_requests(
 
 def test_a_session_and_a_requester_have_bounded_waiting_requests(platform: Platform) -> None:
     session = _session(platform, _ALICE)
-    _request(platform, session, _ROLE)
+    _request(platform, session, _INVITE)
     _request(platform, session, _REMOVE)
     assert _propose(platform, session, _ALLOCATION).status_code == 200
     third = _submit(platform, session, _ALLOCATION)
@@ -553,7 +586,7 @@ def test_request_states_map_onto_the_observation_statuses(
     platform: Platform, decision: str, status: str
 ) -> None:
     session = _session(platform, _ALICE)
-    request = _request(platform, session, _ROLE, operation_id="operation-1")
+    request = _request(platform, session, _REMOVE, operation_id="operation-1")
     observe = "/v1/requests/operations/operation-1?project_id=demo"
     assert platform.client.get(observe, headers=session).json()["status"] == "queued"
     if decision == "withdraw":
@@ -824,7 +857,7 @@ def test_a_request_of_a_removed_requester_is_stale(platform: Platform) -> None:
 def test_an_administrator_denies_a_request_whose_owners_left(platform: Platform) -> None:
     with platform.registry.change() as state:
         state.set_role(_ALICE, "demo", "owner")
-    request = _request(platform, _session(platform, _OWNER), _ROLE)
+    request = _request(platform, _session(platform, _OWNER), _REMOVE)
     assert request["deciding_role"] == "owner"
     # Without another owner, nobody but an administrator can act on it.
     with platform.registry.change() as state:
@@ -1030,7 +1063,7 @@ def test_concurrent_decisions_on_one_request_apply_one(platform: Platform) -> No
 
 def test_concurrent_submissions_keep_the_session_limit(platform: Platform) -> None:
     _session(platform, _ALICE)
-    changes = (_ROLE, _REMOVE, _ALLOCATION)
+    changes = (_INVITE, _REMOVE, _ALLOCATION)
     for change in changes:
         assert _propose(platform, platform.researcher(_ALICE, "demo"), change).status_code == 200
     second = Requests(
