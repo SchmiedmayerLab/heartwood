@@ -461,8 +461,10 @@ When Keycloak cannot be reached, the console ends its own session, reports that 
 The console and the session gateways of the reference platform are served behind one Gateway of the Kubernetes Gateway API.
 Its data plane terminates TLS for every session host and the console host, so it sees the traffic of every researcher, and it verifies the serving certificates of the gateways and the console against the platform CA.
 The ServiceAccounts of the data plane pods and of the console cannot get, list or watch Secrets, pods or volume claims in `heartwood-sessions`, which `test_hosted_gateways.py` checks on the local cluster.
-The Envoy Gateway release that the local cluster pins grants its controller cluster-wide reads of Secrets, ConfigMaps and Services and reads and updates of pods.
-The controller can therefore read each gateway Secret in `heartwood-sessions`, with the project client secret and the gateway's keys, and is trusted for the whole platform.
+The Envoy Gateway release that the local cluster pins grants its controller get, list and watch on Secrets, ConfigMaps and Services and get, list, watch, patch and update on pods in every namespace.
+The controller can therefore read every Secret of the installation, among them the platform CA key, the Keycloak client secrets, the researcher identifier and actor keys and each gateway Secret in `heartwood-sessions`.
+It can also change the mutable fields of any pod, such as a container image or the labels that a session Service selects; the admission policy `heartwood-control-gateways` confines only what the control service's account creates and updates, so no platform policy applies to the controller's changes.
+The controller is trusted for the whole platform.
 With another Gateway implementation, the rights of its controller apply instead.
 
 ## Model Content
