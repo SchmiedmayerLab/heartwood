@@ -609,6 +609,61 @@ def test_restart_observes_same_id_without_resubmitting_or_reviving_worker(
         restored.close()
 
 
+@pytest.mark.parametrize("reachable", [False, True])
+def test_a_command_after_a_restart_first_observes_an_operation_left_submitting(
+    setup: Setup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reachable: bool
+) -> None:
+    service, worker, platform = setup
+    record = propose(service, worker)
+    platform.before_submit = crash
+    with pytest.raises(Crash):
+        service.handle(command(service, record))
+    assert latest(service).phase == "submitting"
+    service.close()
+    if not reachable:
+
+        def unreachable(_proposal: ExternalActionProposal) -> ExternalActionObservation:
+            raise ConnectionError("synthetic unreachable service")
+
+        monkeypatch.setattr(platform, "observe", unreachable)
+    restored = SessionService.local_default(
+        tmp_path,
+        backend=Worker(),
+        worker_project_id=_PROJECT,
+        external_actions=platform,
+        clock=lambda: _NOW.isoformat(),
+    )
+    try:
+        chat = SessionCommand(
+            session_id=restored.store.session_id,
+            command_id=str(uuid4()),
+            kind=CommandKind.CHAT,
+            actor_id="researcher",
+            created_at=_NOW.isoformat(),
+            payload={"prompt": "Continue the synthetic task."},
+        )
+        restored.handle(chat)
+        events = restored.replay_events()
+        (settled,) = [
+            event
+            for event in events
+            if event.kind == EventKind.EXTERNAL_ACTION_RECORDED
+            and isinstance(payload := event.payload["record"], dict)
+            and payload["phase"] in {"unknown", "observed"}
+        ]
+        received = next(
+            event
+            for event in events
+            if event.kind == EventKind.COMMAND_RECEIVED
+            and event.payload["command_id"] == chat.command_id
+        )
+        assert settled.sequence < received.sequence
+        assert latest(restored).phase == ("observed" if reachable else "unknown")
+        assert platform.submissions == []
+    finally:
+        restored.close()
+
+
 def test_failed_intent_commit_prevents_effect(
     setup: Setup, monkeypatch: pytest.MonkeyPatch
 ) -> None:

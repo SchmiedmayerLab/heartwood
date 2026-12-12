@@ -96,6 +96,7 @@ OpenHands saves conversation state only when a step ends, so a conversation relo
 Otherwise the session rejects further mutation, so a second approval or task cannot repeat an uncertain side effect; verify the evidence and continue in a new session.
 
 Outside decisions distinguish authorization from dispatch: an `authorized` record proves the native call has not started, and a `submitting` record means its outcome may be uncertain.
+Before it handles any command other than an audit export, the session queries each operation that an earlier process left `submitting` and records the observation, or `unknown` when the service does not answer, so a restarted gateway dispatches nothing before that outcome is recorded.
 When checkpoint evidence is configured, in either mode, the authorization checkpoint must be retained before submission is recorded.
 An authorization that could not be sent is dispatched only by an exact retry of its own approval command, with the same identifier and content, a live matching worker, and renewed input, policy, and expiry checks.
 The recorded actor is part of that content, so a retry under another actor, such as the same researcher after the gateway's actor for that researcher changed, is refused with a message that a different actor recorded it, and denying the review withdraws it.
