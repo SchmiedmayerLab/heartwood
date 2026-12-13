@@ -609,18 +609,18 @@ def test_restart_observes_same_id_without_resubmitting_or_reviving_worker(
         restored.close()
 
 
-@pytest.mark.parametrize("reachable", [False, True])
+@pytest.mark.parametrize("adapter", ["available", "unreachable", "absent"])
 def test_a_command_after_a_restart_first_observes_an_operation_left_submitting(
-    setup: Setup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reachable: bool
+    setup: Setup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adapter: str
 ) -> None:
     service, worker, platform = setup
     record = propose(service, worker)
-    platform.before_submit = crash
+    platform.after_submit = crash
     with pytest.raises(Crash):
         service.handle(command(service, record))
     assert latest(service).phase == "submitting"
     service.close()
-    if not reachable:
+    if adapter == "unreachable":
 
         def unreachable(_proposal: ExternalActionProposal) -> ExternalActionObservation:
             raise ConnectionError("synthetic unreachable service")
@@ -630,10 +630,11 @@ def test_a_command_after_a_restart_first_observes_an_operation_left_submitting(
         tmp_path,
         backend=Worker(),
         worker_project_id=_PROJECT,
-        external_actions=platform,
+        external_actions=None if adapter == "absent" else platform,
         clock=lambda: _NOW.isoformat(),
     )
     try:
+        assert latest(restored).phase == "submitting"
         chat = SessionCommand(
             session_id=restored.store.session_id,
             command_id=str(uuid4()),
@@ -658,8 +659,9 @@ def test_a_command_after_a_restart_first_observes_an_operation_left_submitting(
             and event.payload["command_id"] == chat.command_id
         )
         assert settled.sequence < received.sequence
-        assert latest(restored).phase == ("observed" if reachable else "unknown")
-        assert platform.submissions == []
+        assert latest(restored).phase == ("observed" if adapter == "available" else "unknown")
+        assert len(platform.submissions) == 1
+        assert restored.store.unresolved_command_ids() == ()
     finally:
         restored.close()
 

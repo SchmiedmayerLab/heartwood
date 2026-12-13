@@ -1191,13 +1191,7 @@ class SessionService:
         A command dispatches an outside operation while it holds the command lock, so an
         operation still submitting when a command starts was left by an earlier process.
         """
-        adapter = self._external_actions
-        if adapter is None or not any(
-            record.phase == "submitting"
-            for record in external_action_records(self.replay_events()).values()
-        ):
-            return ()
-        return observe_external_actions_locked(self, adapter, submitting_only=True)
+        return observe_external_actions_locked(self, self._external_actions, submitting_only=True)
 
     def _reserved_external_event(self, event: BackendEvent) -> bool:
         if isinstance(
