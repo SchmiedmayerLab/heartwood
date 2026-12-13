@@ -344,6 +344,7 @@ jobs:
             --values test-results/kubernetes-qualification/published-values.yaml --values "${output}/admission-values.json" \
             --set "images.openshellRepository=${OPENSHELL_REPOSITORY}" \
             --set-json "sessions.stagingImages=${STAGING_IMAGES}"
+      # Leave room for the second worker's staging pod in the synthetic PR gateways stage.
       - name: Install the platform chart
         if: ${{ !inputs.published-images }}
         run: >-
@@ -356,6 +357,8 @@ jobs:
           --set "images.funnel=${FUNNEL_IMAGE}"
           --set "images.litellm=${LITELLM_IMAGE}"
           --set "hub.worker.image=${WORKER_IMAGE}"
+          ${{ github.event_name == 'pull_request' && matrix.stage == 'gateways' &&
+          '--set-string hub.worker.cpu=250m' || '' }}
           --set-json "sessions.stagingImages=${STAGING_IMAGES}"
           --set-json "hub.modelRoute.binaries=${WORKER_INTERPRETER}"
       - name: Test the installed chart
