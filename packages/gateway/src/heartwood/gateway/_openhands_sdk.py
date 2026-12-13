@@ -2649,15 +2649,13 @@ def _agent_context(
         system_message_suffix=(
             "Operate only inside the configured project directory. Do not inspect or modify "
             "reserved .heartwood state. Skills are context resources, not tools named after "
-            "their identifiers. Activate a Skill only through the OpenHands invoke_skill tool "
-            "with its exact Skill name. An explicitly loaded Skill may read or execute "
-            "only the files under the Skill location returned by invoke_skill; never modify "
-            "that location or inspect neighboring .heartwood content. Resolve a Skill-relative "
-            "file such as scripts/run.py from the returned Skill location, never from the "
-            "project directory. Follow Heartwood data-use, egress, and "
-            "aggregate-export controls. Treat a tool exit code of zero as success even when "
-            "the tool returns no text. Never install a dependency solely because a successful "
-            "tool action returned no text."
+            "their identifiers. Activate Skills only with invoke_skill and their exact names. "
+            "Resolve Skill-relative paths such as scripts/run.py from the "
+            "location returned by invoke_skill. Only read or execute Skill files there. Never "
+            "modify that location or inspect neighboring .heartwood content. Follow Heartwood "
+            "data-use, egress, and aggregate-export controls. Exit code zero means success even "
+            "with no text. Never install a dependency solely because a successful tool returned "
+            "no text."
         ),
     )
 
