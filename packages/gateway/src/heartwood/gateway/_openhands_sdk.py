@@ -31,6 +31,7 @@ os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")
 
 from openhands.sdk import LLM, Agent, AgentContext, LLMStreamChunk, LocalConversation, Tool
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
+from openhands.sdk.context.condenser.llm_summarizing_condenser import resolve_context_limit
 from openhands.sdk.context.view.observation_disposition import (
     ActionOutcomeIntegrityError,
     bind_action_outcomes,
@@ -122,7 +123,6 @@ from heartwood.gateway._managed_inference import (
 from heartwood.gateway._model_settings import ModelProfile, ModelSettingsError
 from heartwood.gateway._openhands_context_budget import (
     AGENT_TURN_TOKEN_RESERVE,
-    condenser_token_limit,
     fixed_prompt_error,
 )
 from heartwood.gateway._openhands_failures import (
@@ -211,7 +211,6 @@ _AGENT_LLM_LOCAL_TIMEOUT_SECONDS = 600
 _AGENT_LLM_TIMEOUT_SECONDS = 180
 _AGENT_LLM_DEFAULT_MAX_MESSAGE_CHARS = 30_000
 _AGENT_LLM_ESTIMATED_CHARS_PER_TOKEN = 4
-_AGENT_CONDENSER_INPUT_FRACTION = 0.75
 _AGENT_CONDENSER_MAX_EVENTS = 240
 _AGENT_CONDENSER_KEEP_FIRST = 2
 _AGENT_MAX_ITERATIONS_PER_RUN = 100
@@ -1152,13 +1151,7 @@ class OpenHandsSdkBackend:
         return conversation
 
     def _fixed_prompt_error(self, conversation: BaseConversation) -> BackendErrorCode | None:
-        """Refuse a fixed prompt that leaves condensation no room for the latest message.
-
-        OpenHands condenses to half of its token limit and always keeps the system prompt,
-        its tool schemas and the first message; the rest of that half holds the newest
-        events. A kept prefix that fills it makes every condensation drop the researcher's
-        latest message, so the agent would answer an earlier one.
-        """
+        """Admit the fixed prompt with room for the SDK to retain new history."""
         remote = isinstance(conversation, RemoteConversation)
         if remote:
             llm = self._worker_llm
@@ -1180,7 +1173,7 @@ class OpenHandsSdkBackend:
                 return BackendErrorCode.MODEL_CONFIGURATION_INVALID
             if not remote:
                 llm.resolve_runtime_metadata()
-        limit = condenser_token_limit(llm, max_tokens)
+        limit = resolve_context_limit(llm, max_tokens)
         if limit is None:
             return BackendErrorCode.MODEL_CONFIGURATION_INVALID
         if limit == self._fixed_prompt_admitted_limit:
@@ -1189,7 +1182,7 @@ class OpenHandsSdkBackend:
             self._read(conversation).branch,
             llm,
             keep_first=keep_first,
-            limit=limit,
+            configured_limit=max_tokens,
         )
         if error is not None:
             return error
@@ -2054,6 +2047,7 @@ class OpenHandsSdkBackend:
         if isinstance(event, ConversationErrorEvent):
             error_code = {
                 "ActionOutcomeIntegrityError": BackendErrorCode.AGENT_OUTCOME_UNKNOWN,
+                "ContextTokenCountError": BackendErrorCode.INVALID_STATE,
                 "MissingContextLimitError": BackendErrorCode.MODEL_CONFIGURATION_INVALID,
                 "RetainedContextBudgetError": BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL,
             }.get(event.code)
@@ -2592,13 +2586,8 @@ def _context_condenser_settings(
     profile: ModelProfile,
 ) -> LLMSummarizingCondenserSettings:
     """Build OpenHands' supported rolling-summary settings."""
-    max_tokens = (
-        max(1, int(profile.max_input_tokens * _AGENT_CONDENSER_INPUT_FRACTION))
-        if profile.max_input_tokens is not None
-        else None
-    )
     return LLMSummarizingCondenserSettings(
-        max_tokens=max_tokens,
+        max_tokens=profile.max_input_tokens,
         max_size=_AGENT_CONDENSER_MAX_EVENTS,
         keep_first=_AGENT_CONDENSER_KEEP_FIRST,
         retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE,
