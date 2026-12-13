@@ -217,10 +217,14 @@ Administrators create projects and set allocations, owners and administrators in
 In the managed mode, the default, the chart values seed the registry once and operations and invitations change it afterwards; in the values mode the chart values replace it at every start and only session operations are offered.
 
 An invitation is a single-use code for a project and a role that the inviting owner or administrator receives once, in the answer to the invitation.
-The registry keeps only its digest, and of an expected email address only a keyed digest; with `keycloak.verifyEmail`, an invitation names the address unless the inviter states that anybody may redeem it.
-The chart value reaches the realm at the first installation only, because Keycloak imports the realm once; the control service has no Keycloak administration rights beyond `manage-clients` with which it could read the realm's setting.
+Every invitation names a recipient email address.
+The registry keeps a digest of the code and a keyed digest of the address.
+Keycloak imports the chart's `keycloak.verifyEmail` setting into the realm at first installation.
+The control service checks the verified email claim in the token independently of the realm setting.
 Owners and administrators list and revoke open invitations.
-A person signs in at the console client and redeems the code with the console token, which makes the token's subject a member; a bound invitation needs that address as the token's verified email claim.
+An issuer who still has owner or administrator access can rotate the code of an open invitation in place.
+A person signs in at the console client and redeems the code with a token whose verified email matches the named address.
+The token's subject becomes a member in the same registry transaction.
 Invitations expire, and failed redemptions are limited per subject.
 
 The service journals each decision in the transaction that makes it, in the operation journal, whose entries carry the hash of the entry before them.
@@ -316,7 +320,7 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Gateway launch | The control service creates each session's gateway pod, claim, Service and `HTTPRoute` under names derived from the session | A launch interrupted at any step and repeated yields one of each, and the registry stays the only record of sessions |
 | Idle shutdown | The gateway's own activity report and a drain before each stop, plus a maximum session duration from the pod's age | An agent turn without browser traffic counts as activity, an idle or review stop never cuts off a command that the gateway admitted, and a gateway that never reports idle still stops |
 | Operation journal | Hash-chained entries in the control service's database, written in the transaction that decides an operation and verified at each start | A changed or removed entry before the newest is detected with the functions that the session audit log uses; the journal is not signed, so a party that can write the database can rewrite it or remove its newest entries |
-| Member invitations | Single-use codes shown once to the inviter, kept as digests, redeemed with a console token and bound to a verified email claim by default with `keycloak.verifyEmail` | A person who is not a member yet joins without a Keycloak user lookup, so the control service keeps only `manage-clients`; the code never reaches an agent or the journal |
+| Member invitations | Single-use codes shown once to the issuer, stored as digests and redeemable with a console token whose verified email matches the named address | The console token supplies the verified address without a Keycloak user lookup, so the control service keeps only `manage-clients`; the code stays out of session responses and the journal |
 | Platform requests | Changes that another person decides, proposed against the registry state they depend on and recorded by the control service until submission | Project tokens and console tokens share the kinds and deciders, and a registry change between the proposal and the submission refuses the submission, which a call that carries only the change could not show |
 | Membership checks | The data and job services ask the control service on each call, the catalog tools through the launch context | A removed member is refused at once, without waiting for the expiry of tokens that Keycloak issued earlier |
 | Object store | versitygw in the cluster on kind and on GKE | One chart path and no cloud storage API or cloud identity in platform services |
