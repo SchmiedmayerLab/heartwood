@@ -21,6 +21,7 @@ from a2ui.core import A2uiError
 from a2ui.core.processing import MessageProcessor, MessageProcessorOptions
 from a2ui.core.validation import STRICT_VALIDATION
 from jsonschema import Draft202012Validator
+from pydantic import ValidationError
 from referencing import Registry, Resource
 
 from heartwood.schemas import platform_schema_documents, views
@@ -784,6 +785,119 @@ def test_a_press_in_a_template_resolves_against_its_item() -> None:
 
 
 @pytest.mark.parametrize(
+    ("value", "invalid_path"),
+    [
+        (10**15 + 1, ""),
+        ("x" * 2001, ""),
+        (10**15, None),
+        ("x" * 2000, None),
+        (None, None),
+        ([None] * 200, None),
+        ([None] * 201, ""),
+        ({"a_Z-0": True}, None),
+        ({"x" * 64: True}, None),
+        ({"x" * 65: True}, "/" + "x" * 65),
+        ({"": True}, "/"),
+        ({"@key": True}, "/@key"),
+        ({"name\n": True}, r"/name\u000a"),
+    ],
+)
+def test_exported_data_model_schemas_match_nested_limits(
+    value: object, invalid_path: str | None
+) -> None:
+    documents = platform_schema_documents()
+    profile = Draft202012Validator(documents["view.schema.json"])
+    catalog = Draft202012Validator(
+        {
+            "$defs": documents["view-catalog.json"]["$defs"],
+            "$ref": "#/$defs/ViewDataModel",
+        }
+    )
+    data = {"rows": [{"value": value}]}
+    message = _text_view("Summary", **data)
+    accepted = invalid_path is None
+    assert profile.is_valid(message) is accepted
+    assert catalog.is_valid(data) is accepted
+    if invalid_path is None:
+        validate_view(json.dumps(message), _SYSTEM)
+    else:
+        assert (
+            _refused(message, _SYSTEM).path
+            == f"/createSurface/dataModel/rows/0/value{invalid_path}"
+        )
+
+
+def test_duplicate_data_model_key_cannot_hide_an_oversized_integer() -> None:
+    raw = json.dumps(_text_view("Summary", n="NUMBER")).replace(
+        '"n": "NUMBER"', f'"n": {10**15 + 1}, "n": 0'
+    )
+    assert "duplicate object key" in str(_refused(raw, _SYSTEM))
+    with pytest.raises(ValidationError, match="duplicate object key"):
+        ViewRecord.model_validate_json(f'{{"origin": {{"kind": "system"}}, "message": {raw}}}')
+
+
+@pytest.mark.parametrize("recorded", [False, True], ids=["validate-view", "view-record"])
+def test_oversized_json_integer_is_refused(recorded: bool) -> None:
+    raw = json.dumps(_text_view("Summary", n=10**309))
+    if recorded:
+        with pytest.raises(ValidationError, match="Data model numbers must be finite"):
+            ViewRecord.model_validate_json(f'{{"origin": {{"kind": "system"}}, "message": {raw}}}')
+    else:
+        assert _refused(raw, _SYSTEM).path == "/createSurface/dataModel/n"
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["1e-400", "-1e-400", "1000000000000000.01", "-1000000000000000.01", "1e-99999999999999999999"],
+)
+@pytest.mark.parametrize("in_component", [True, False], ids=["component", "data-model"])
+@pytest.mark.parametrize("recorded", [False, True], ids=["validate-view", "view-record"])
+def test_raw_json_numbers_cannot_round_into_the_profile(
+    token: str, in_component: bool, recorded: bool
+) -> None:
+    if in_component:
+        metric = {"id": "metric", "component": "Metric", "label": "Rows", "value": "NUMBER"}
+        message = _with_component(metric)
+    else:
+        message = _text_view("Summary", rows=[{"n": "NUMBER"}])
+    raw = json.dumps(message).replace('"NUMBER"', token)
+
+    if recorded:
+        with pytest.raises(ValidationError):
+            ViewRecord.model_validate_json(f'{{"origin": {{"kind": "system"}}, "message": {raw}}}')
+    else:
+        _refused(raw, _SYSTEM)
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["-0.0", "0e-400", "3e-324", "0.81", "1e15", "-1000000000000000.0", "0e-99999999999999999999"],
+)
+def test_raw_json_numbers_within_the_profile_keep_their_values(token: str) -> None:
+    metric = {"id": "metric", "component": "Metric", "label": "Rows", "value": "NUMBER"}
+    raw = json.dumps(_with_component(metric)).replace('"NUMBER"', token)
+    record = validate_view(raw, _SYSTEM)
+    assert (
+        ViewRecord.model_validate_json(f'{{"origin": {{"kind": "system"}}, "message": {raw}}}')
+        == record
+    )
+    assert record.model_dump(mode="json")["message"]["createSurface"]["components"][-1][
+        "value"
+    ] == float(token)
+
+
+def test_long_raw_json_number_uses_its_normalized_value() -> None:
+    token = "-1" + "0" * 4301 + "e-4301"
+    raw = json.dumps(_text_view("Summary", n="NUMBER")).replace('"NUMBER"', token)
+    record = validate_view(raw, _SYSTEM)
+    assert record.message.create_surface.data_model == {"n": -1.0}
+    assert (
+        ViewRecord.model_validate_json(f'{{"origin": {{"kind": "system"}}, "message": {raw}}}')
+        == record
+    )
+
+
+@pytest.mark.parametrize(
     ("value", "text"),
     [
         (12, "12"),
@@ -800,12 +914,25 @@ def test_numbers_are_written_from_their_value(value: float, text: str) -> None:
     assert format_number(value) == text
 
 
-def test_choice_options_have_a_value() -> None:
+@pytest.mark.parametrize(("length", "accepted"), [(0, False), (1, True), (256, True), (257, False)])
+def test_choice_option_value_boundaries_allow_empty_selection(length: int, accepted: bool) -> None:
     picker = {
         "id": "choice",
         "component": "ChoicePicker",
-        "options": [{"label": "None", "value": ""}],
+        "options": [{"label": "Example", "value": "x" * length}],
         "value": {"@path": "/choice"},
     }
-    with pytest.raises(ViewRefusedError):
-        validate_view(json.dumps(_with_component(picker, choice=[])), _SYSTEM)
+    message = _with_component(picker, choice=[])
+    recorded = json.dumps({"origin": _SYSTEM.model_dump(exclude_unset=True), "message": message})
+    profile = Draft202012Validator(platform_schema_documents()["view.schema.json"])
+    assert profile.is_valid(message) is accepted
+    assert _a2ui_core_accepts(message) is accepted
+    if accepted:
+        record = ViewRecord.model_validate_json(recorded)
+        assert validate_view(json.dumps(message), _SYSTEM) == record
+        choice = next(node for node in record.root.walk() if node.component.identifier == "choice")
+        assert choice.input_value == []
+    else:
+        _refused(message, _SYSTEM)
+        with pytest.raises(ValidationError):
+            ViewRecord.model_validate_json(recorded)
