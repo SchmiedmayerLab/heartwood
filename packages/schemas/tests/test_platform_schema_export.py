@@ -81,7 +81,7 @@ def test_usage_summary_schema_is_a_current_content_free_artifact() -> None:
         == (ProjectUsageSummary.model_json_schema(mode="serialization")["properties"])
     )
     index = platform_contract_index(documents)
-    assert index["contract_version"] == "0.2.0"
+    assert index["contract_version"] == "0.3.0"
     artifact = next(item for item in index["artifacts"] if item["path"] == schema_name)
     assert artifact["maturity"] == "current"
     validator = Draft202012Validator(schema)
