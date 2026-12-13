@@ -945,7 +945,7 @@ class _ConflictingWriter:
 def test_kubernetes_conflicting_deletion_is_retried_until_absence(
     infrastructure: KubernetesFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A deletion that meets a changed Sandbox resource fails, and revocation sends it again."""
+    """Driver and revocation retries remove a Sandbox despite three concurrent writes."""
     from openshell import SandboxClient
 
     fixture = infrastructure
@@ -976,6 +976,9 @@ def test_kubernetes_conflicting_deletion_is_retried_until_absence(
         assert attempt is not None
         assert attempt.phase == "active"
         workload = f"{WORKSPACE}--hw-{attempt.intent.attempt_id.hex[:16]}"
+        original_uid = json.loads(
+            fixture.outside("get", "sandboxes.agents.x-k8s.io", workload, "--output=json")
+        )["metadata"]["uid"]
         monkeypatch.setattr(SandboxClient, "delete", recorded)
         with _ConflictingWriter(fixture, workload, _CONFLICTS) as writer:
             # Only the deletion of a Sandbox resource with the label reaches the writer.
@@ -990,13 +993,11 @@ def test_kubernetes_conflicting_deletion_is_retried_until_absence(
             seconds = round(time.monotonic() - started, 1)
         native._assert_revoked(service)
         assert not writer.errors, writer.errors
-        # The driver reports each conflicting delete as an error, revocation sends the
-        # deletion again, and a delete that meets no change completes, all within the
-        # seven requests and 90 seconds of one revocation. A write by a controller between
-        # a lookup and its delete adds a conflict that admission never sees.
+        # Three injected conflicts exceed the two retries within one public request.
+        # Controller writes before admission can consume additional retries.
         assert answers[-1] == "COMPLETED"
         assert all("retry deletion" in answer for answer in answers[:-1]), answers
-        assert _CONFLICTS < len(answers) <= 7, answers
+        assert 2 <= len(answers) <= 7, answers
         assert sent[-1] - sent[0] < 90
         deletions = [
             review
@@ -1007,13 +1008,14 @@ def test_kubernetes_conflicting_deletion_is_retried_until_absence(
         # each of which therefore met a conflict, and left the later ones unchanged.
         assert all("changed_to" in review for review in deletions[:_CONFLICTS]), deletions
         assert all("changed_to" not in review for review in deletions[_CONFLICTS:])
-        assert _CONFLICTS < len(deletions) <= len(answers), deletions
+        assert _CONFLICTS < len(deletions) <= 3 * len(answers), deletions
         for review in deletions:
             # The OpenShell gateway's account sends each delete, with the resource's UID
             # and resourceVersion as preconditions.
             assert review["user"] == f"system:serviceaccount:{fixture.namespace}:openshell"
+            assert review["uid"] == original_uid
             assert review["preconditions"] == {
-                "uid": review["uid"],
+                "uid": original_uid,
                 "resourceVersion": review["resource_version"],
             }
         # A delete reaches admission only with the current resourceVersion, so each
