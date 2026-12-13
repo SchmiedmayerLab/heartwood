@@ -784,7 +784,7 @@ Both sides must preserve these properties:
 
 ## Versioning
 
-The contract bundle follows [Semantic Versioning 2.0.0](https://semver.org/) independently of the application; this release's bundle is `0.2.0`, recorded as `contract_version` in `contract.json`.
+The contract bundle follows [Semantic Versioning 2.0.0](https://semver.org/) independently of the application; this release's bundle is `0.3.0`, recorded as `contract_version` in `contract.json`.
 
 - Compatibility covers message structure, validation rules and documented behavior.
 - Before `1.0.0`, any version may break compatibility; from `1.0.0`, incompatible changes increment the major version.

@@ -17,9 +17,9 @@ jsonschema>=4.26.0
 keyring==25.7.0
 litellm==1.108.19
 openai==2.54.0
-openhands-agent-server==1.62.0+heartwood.6
-openhands-sdk==1.62.0+heartwood.6
-openhands-tools==1.62.0+heartwood.6
+openhands-agent-server==1.62.0+heartwood.7
+openhands-sdk==1.62.0+heartwood.7
+openhands-tools==1.62.0+heartwood.7
 openshell==0.1.9+heartwood.2
 packaging==26.4
 pydantic>=2.12
