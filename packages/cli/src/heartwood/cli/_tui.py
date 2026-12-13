@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shlex
 import time
@@ -337,6 +338,7 @@ class HeartwoodTerminalApp(App[None]):
         self._change_paths: dict[str, str] = {}
         self._selected_file_path: str | None = None
         self._selected_change_path: str | None = None
+        self._worker_result_loop: asyncio.AbstractEventLoop | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -391,10 +393,19 @@ class HeartwoodTerminalApp(App[None]):
             if self.is_running:
                 callback(*args, **kwargs)
 
-        self.call_from_thread(finish)
+        loop = self._worker_result_loop
+        if loop is None:
+            return
+        try:
+            # Post to Textual from its own thread, since shutdown detaches its loop.
+            loop.call_soon_threadsafe(self.call_later, finish)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
 
     def on_mount(self) -> None:
         """Render and continuously refresh the gateway-owned projection."""
+        self._worker_result_loop = asyncio.get_running_loop()
         self._activity_timer = self.set_interval(
             0.5, self._refresh_working_status, pause=True, name="activity"
         )

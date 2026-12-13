@@ -9,8 +9,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import threading
-from collections.abc import Callable, Coroutine
-from concurrent.futures import Future
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import patch
@@ -251,16 +250,36 @@ def test_terminal_workflow_form_starts_without_an_agent_call(tmp_path: Path) -> 
         gateway.stop()
 
 
-def test_terminal_ignores_a_projection_read_finishing_during_shutdown(tmp_path: Path) -> None:
+def test_terminal_retries_a_failed_projection_read(tmp_path: Path) -> None:
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={})
+    session = InteractiveSession(gateway, session_id="read-retry")
+    projection = session.replay()
+
+    async def exercise() -> None:
+        app = HeartwoodTerminalApp(session)
+        with patch.object(session, "replay", side_effect=[OSError("Read failed."), projection]):
+            async with app.run_test(size=(80, 30)) as pilot:
+                await _wait_for_tui(
+                    pilot,
+                    lambda: app._projection is projection,
+                    description="projection refresh after a failed read",
+                )
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        gateway.stop()
+
+
+def test_terminal_ignores_a_projection_read_finishing_during_unmount(tmp_path: Path) -> None:
     from textual import events
     from textual.message import Message
 
     gateway = SessionGateway(project=ProjectContext(tmp_path), env={})
     armed = threading.Event()
     release = threading.Event()
-    submitted = threading.Event()
+    delivered = threading.Event()
     gated_reader: list[int] = []
-    submit_to_loop = asyncio.run_coroutine_threadsafe
 
     class GatedSession(InteractiveSession):
         def replay(self) -> SessionProjection:
@@ -272,27 +291,29 @@ def test_terminal_ignores_a_projection_read_finishing_during_shutdown(tmp_path: 
             # A changed projection must be rendered, which needs the conversation widget.
             return projection.model_copy(update={"revision": projection.revision + 1})
 
-    def record_submission(
-        coroutine: Coroutine[object, object, object], loop: asyncio.AbstractEventLoop
-    ) -> Future[object]:
-        future = submit_to_loop(coroutine, loop)
-        if threading.get_ident() in gated_reader:
-            submitted.set()
-        return future
-
     session = GatedSession(gateway, session_id="shutdown")
     app = HeartwoodTerminalApp(session)
+    finish_from_worker = app._finish_from_worker
+
+    def record_delivery(callback: Callable[..., None], *args: object, **kwargs: object) -> None:
+        finish_from_worker(callback, *args, **kwargs)
+        if threading.get_ident() in gated_reader:
+            assert len(args) == 1
+            assert isinstance(args[0], SessionProjection)
+            delivered.set()
 
     def finish_read_after_conversation_is_removed(message: Message) -> None:
         # Runs on the app thread during shutdown: once the widgets are gone, let the
         # blocked projection read complete and queue its result before shutdown continues.
-        if not (isinstance(message, events.Unmount) and armed.is_set()) or release.is_set():
+        if not (isinstance(message, events.Unmount) and armed.is_set()):
+            return
+        if release.is_set():
             return
         if not app.default_screen.query("#conversation"):
             release.set()
-            assert submitted.wait(timeout=10)
+            assert delivered.wait(timeout=10)
 
-    async def exercise() -> None:
+    async def exercise() -> SessionProjection | None:
         async with app.run_test(
             size=(80, 30), message_hook=finish_read_after_conversation_is_removed
         ) as pilot:
@@ -306,14 +327,56 @@ def test_terminal_ignores_a_projection_read_finishing_during_shutdown(tmp_path: 
             await _wait_for_tui(
                 pilot, lambda: bool(gated_reader), description="gated projection read"
             )
+            initial_projection = app._projection
+        return initial_projection
 
     try:
-        with patch("asyncio.run_coroutine_threadsafe", record_submission):
-            asyncio.run(exercise())
+        with patch.object(app, "_finish_from_worker", record_delivery):
+            initial_projection = asyncio.run(exercise())
     finally:
         release.set()
         gateway.stop()
-    assert submitted.is_set()
+    assert delivered.is_set()
+    assert app._projection is initial_projection
+
+
+@pytest.mark.parametrize("close_loop", [False, True], ids=["app-detached", "loop-closed"])
+def test_terminal_ignores_a_worker_result_after_app_exit(tmp_path: Path, close_loop: bool) -> None:
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={})
+    release = threading.Event()
+    returned = threading.Event()
+    applied = threading.Event()
+
+    class ExitingApp(HeartwoodTerminalApp):
+        def on_mount(self) -> None:
+            super().on_mount()
+            self.exit()
+
+    app = ExitingApp(InteractiveSession(gateway, session_id="shutdown"))
+
+    def finish() -> None:
+        assert release.wait(timeout=10)
+        app._finish_from_worker(applied.set)
+        returned.set()
+
+    worker = threading.Thread(target=finish)
+
+    async def exercise() -> None:
+        await app.run_async(headless=True)
+        assert app._loop is None
+        if not close_loop:
+            release.set()
+            assert await asyncio.to_thread(returned.wait, 10)
+
+    worker.start()
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+        worker.join(timeout=10)
+        gateway.stop()
+    assert returned.is_set()
+    assert not applied.is_set()
 
 
 def test_terminal_activity_status_is_not_refreshed_during_shutdown(tmp_path: Path) -> None:
@@ -902,6 +965,26 @@ def test_textual_terminal_inspects_files_and_changes_without_a_local_reducer(
                 ),
                 description="the preserved file and change selections after refresh",
             )
+
+            with (
+                patch.object(app.session, "workspace_file", side_effect=OSError("Read failed.")),
+                patch.object(app.session, "workspace_diff", side_effect=OSError("Diff failed.")),
+            ):
+                app._request_workspace_overview()
+                await _wait_for_tui(
+                    pilot,
+                    lambda: (
+                        "Read failed."
+                        in "".join(
+                            line.text for line in app.query_one("#file-preview", RichLog).lines
+                        )
+                        and "Diff failed."
+                        in "".join(
+                            line.text for line in app.query_one("#change-preview", RichLog).lines
+                        )
+                    ),
+                    description="the refreshed previews to report their read failures",
+                )
 
     try:
         asyncio.run(exercise())
@@ -1537,13 +1620,56 @@ def test_textual_terminal_offers_only_modes_the_launch_can_apply(
             assert "Review Every Action" in str(app.query_one("#status", Static).render())
             assert app.query_one("#composer", Input).has_focus
 
+            async def select_review_changes() -> None:
+                composer.value = "/permissions"
+                await pilot.press("enter")
+                await _wait_for_tui(
+                    pilot,
+                    lambda: _action_mode_screen_is_ready(app),
+                    description="the action review mode screen to reopen",
+                )
+                await pilot.press("down", "enter")
+
+            # A mode offered when the screen opened can be refused when it is applied.
+            with (
+                patch.object(
+                    session, "select_action_mode", side_effect=ActionSettingsError("Mode locked.")
+                ) as select,
+                patch.object(app, "notify") as notify,
+            ):
+                await select_review_changes()
+                await _wait_for_tui(pilot, lambda: notify.called, description="the mode refusal")
+                select.assert_called_once_with("review-changes")
+                notify.assert_called_once_with(
+                    "Mode locked.", title="Action Review", severity="error"
+                )
+            assert gateway.action_settings()["review_mode"] == "review-all"
+
+            with patch.object(app, "notify") as notify:
+                await select_review_changes()
+                await _wait_for_tui(pilot, lambda: notify.called, description="the mode change")
+                notify.assert_called_once_with(
+                    "Using Review Changes for the next action set.", title="Action Review"
+                )
+            assert gateway.action_settings()["review_mode"] == "review-changes"
+            assert "Review Changes" in str(app.query_one("#status", Static).render())
+
     try:
         asyncio.run(exercise())
     finally:
         gateway.stop()
 
 
-def test_textual_terminal_reports_action_settings_load_failure() -> None:
+@pytest.mark.parametrize(
+    ("failure", "notice"),
+    [
+        (ActionSettingsError("Invalid project settings."), "Invalid project settings."),
+        (OSError("Internal path details."), "Action review settings are unavailable"),
+    ],
+)
+def test_textual_terminal_reports_action_settings_load_failure(
+    failure: Exception, notice: str
+) -> None:
     class InvalidSettingsSession(InteractiveSession):
         def __init__(self) -> None:
             self.session_id = "invalid-settings"
@@ -1556,7 +1682,7 @@ def test_textual_terminal_reports_action_settings_load_failure() -> None:
             )
 
         def action_settings(self) -> ActionSettingsResponse:
-            raise ActionSettingsError("project action settings are invalid")
+            raise failure
 
     async def exercise() -> None:
         app = HeartwoodTerminalApp(InvalidSettingsSession())
@@ -1570,7 +1696,7 @@ def test_textual_terminal_reports_action_settings_load_failure() -> None:
                 )
 
             notify.assert_called_once_with(
-                "project action settings are invalid",
+                notice,
                 title="Action Review",
                 severity="error",
             )
