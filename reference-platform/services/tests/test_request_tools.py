@@ -21,7 +21,7 @@ from heartwood_platform.control.requests import IdentifierError, SubmissionBody
 from starlette.testclient import TestClient
 from test_control_app import _ALICE, _BOB, Platform, _id
 from test_operations import _OWNER, _platform
-from test_requests import _REMOVE, _ROLE, _decide
+from test_requests import _REMOVE, _decide
 
 from heartwood.schemas import (
     PlatformOperationCapabilities,
@@ -30,6 +30,7 @@ from heartwood.schemas import (
 )
 
 _ACCEPT = {"Accept": "application/json, text/event-stream"}
+_OWNERS_REMOVAL = {**_REMOVE, "researcher": _id(_OWNER)}
 _TOOLS = (
     "describe_platform_operations",
     "propose_platform_change",
@@ -101,10 +102,14 @@ def test_the_tools_follow_the_operation_profile(session: Session) -> None:
     assert "target_operation_id" in tools["withdraw_platform_change"]["inputSchema"]["required"]
     # The worker sees the request kinds in the change's schema.
     schema = json.dumps(tools["submit_platform_change"]["inputSchema"])
-    for kind in ("project.request", "member.invite", "member.remove", "role.set"):
+    for kind in ("member.invite", "member.remove", "allocation.request"):
         assert kind in schema
-    assert "allocation.set" not in schema
-    assert "session.delete" not in schema
+    # No administrator kind, session operation, role or project is a session's request.
+    for kind in ("allocation.set", "session.delete", "role.set", "project.request"):
+        assert kind not in schema
+    # An invitation from a session names the researcher role only.
+    assert '"const": "researcher"' in schema
+    assert '"owner"' not in schema
 
 
 def test_capabilities_list_the_sessions_request_kinds_and_no_administrator_kind(
@@ -115,10 +120,8 @@ def test_capabilities_list_the_sessions_request_kinds_and_no_administrator_kind(
         json.dumps(result["structuredContent"])
     )
     assert {item.kind: item.deciding_role for item in declared.request_kinds} == {
-        "project.request": "administrator",
         "member.invite": "owner",
         "member.remove": "owner",
-        "role.set": "owner",
         "allocation.request": "administrator",
     }
     assert {item.tool: item.operation for item in declared.operations} == {
@@ -131,13 +134,15 @@ def test_capabilities_list_the_sessions_request_kinds_and_no_administrator_kind(
 
 
 def test_a_request_is_proposed_queued_decided_and_observed(session: Session) -> None:
-    proposal = session.propose(_ROLE)
+    proposal = session.propose(_REMOVE)
     assert proposal.platform_change is not None
     assert proposal.platform_change.deciding_role == "owner"
-    assert proposal.description == f"Researcher {_id(_BOB)} becomes an owner of demo."
+    assert proposal.description == (
+        f"Researcher {_id(_BOB)} is removed from demo, and their session in it is revoked."
+    )
 
     queued = session.observed(
-        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_ROLE
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_REMOVE
     )
 
     assert queued.status == "queued"
@@ -164,7 +169,7 @@ def test_a_refused_submission_is_reported_as_denied_and_a_conflict_as_an_error(
 ) -> None:
     # Without a proposal the request is refused, with the reason.
     denied = session.observed(
-        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_ROLE
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_REMOVE
     )
     assert denied.status == "denied"
     assert denied.limitations == ("the change has no valid proposal; propose it again",)
@@ -177,7 +182,7 @@ def test_a_refused_submission_is_reported_as_denied_and_a_conflict_as_an_error(
     # content under the identifier is a conflict.
     entries = len(session.platform.journal.entries())
     repeated = session.observed(
-        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_ROLE
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_REMOVE
     )
     assert repeated.status == "denied"
     assert repeated.limitations == (
@@ -185,16 +190,16 @@ def test_a_refused_submission_is_reported_as_denied_and_a_conflict_as_an_error(
         " spent, so submit again under a new one",
     )
     assert len(session.platform.journal.entries()) == entries
-    other_change = {**_ROLE, "role": "researcher", "researcher": _id(_OWNER)}
+    other_change = {**_REMOVE, "researcher": _id(_OWNER)}
     conflicting = session.call(
         "submit_platform_change", project_id="demo", operation_id="operation-1", change=other_change
     )
     assert conflicting["isError"] is True
-    session.propose(_ROLE)
+    session.propose(_REMOVE)
     session.observed(
-        "submit_platform_change", project_id="demo", operation_id="operation-2", change=_ROLE
+        "submit_platform_change", project_id="demo", operation_id="operation-2", change=_REMOVE
     )
-    other = {**_ROLE, "role": "researcher", "researcher": _id(_OWNER)}
+    other = {**_REMOVE, "researcher": _id(_OWNER)}
     conflict = session.call(
         "submit_platform_change", project_id="demo", operation_id="operation-2", change=other
     )
@@ -209,15 +214,18 @@ def test_identifier_errors_carry_their_problem(session: Session, problem: str) -
     if problem == "not-received":
         requests.observe(researcher, "operation-1", "demo")
     else:
-        session.propose(_ROLE)
-        requests.submit(researcher, _submission("operation-1", _ROLE))
-    session.propose(_REMOVE)
-    with pytest.raises(IdentifierError) as raised:
+        session.propose(_REMOVE)
         requests.submit(researcher, _submission("operation-1", _REMOVE))
+    session.propose(_OWNERS_REMOVAL)
+    with pytest.raises(IdentifierError) as raised:
+        requests.submit(researcher, _submission("operation-1", _OWNERS_REMOVAL))
     assert raised.value.problem == problem
     # The tool reports either as a tool error.
     result = session.call(
-        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_REMOVE
+        "submit_platform_change",
+        project_id="demo",
+        operation_id="operation-1",
+        change=_OWNERS_REMOVAL,
     )
     assert result["isError"] is True
 
@@ -234,7 +242,7 @@ def test_the_marker_budget_at_its_limit_leaves_refusals_observable(
     assert over["isError"] is True
     # A refused submission needs no marker: it is reported as denied, also when read again.
     denied = session.observed(
-        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_ROLE
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_REMOVE
     )
     assert denied.status == "denied"
     again = session.observed("get_platform_change", project_id="demo", operation_id="operation-1")
@@ -259,15 +267,15 @@ def _markers(platform: Platform) -> int:
 @pytest.mark.parametrize(
     "arguments",
     [
-        {"project_id": "demo", "change": _ROLE},
-        {"operation_id": "operation-1", "change": _ROLE},
-        {"project_id": "other", "operation_id": "operation-1", "change": _ROLE},
+        {"project_id": "demo", "change": _REMOVE},
+        {"operation_id": "operation-1", "change": _REMOVE},
+        {"project_id": "other", "operation_id": "operation-1", "change": _REMOVE},
     ],
 )
 def test_a_submission_without_the_operation_binding_is_refused(
     session: Session, arguments: dict[str, Any]
 ) -> None:
-    session.propose(_ROLE)
+    session.propose(_REMOVE)
     assert session.call("submit_platform_change", **arguments)["isError"] is True
     assert not [
         entry for entry in session.platform.journal.entries() if entry["outcome"] == "waiting"
@@ -275,9 +283,9 @@ def test_a_submission_without_the_operation_binding_is_refused(
 
 
 def test_a_withdrawal_reports_whether_it_withdrew_the_request(session: Session) -> None:
-    session.propose(_ROLE)
+    session.propose(_REMOVE)
     session.observed(
-        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_ROLE
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_REMOVE
     )
     withdrawal = session.observed(
         "withdraw_platform_change",
@@ -292,9 +300,9 @@ def test_a_withdrawal_reports_whether_it_withdrew_the_request(session: Session) 
 
 
 def test_a_withdrawal_after_the_decision_withdraws_nothing(session: Session) -> None:
-    session.propose(_ROLE)
+    session.propose(_REMOVE)
     queued = session.observed(
-        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_ROLE
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=_REMOVE
     )
     request = int(queued.backend_operation_ref.removeprefix("request-"))
     _decide(session.platform, _OWNER, request, "approve")
@@ -315,8 +323,41 @@ def test_a_withdrawal_after_the_decision_withdraws_nothing(session: Session) -> 
 def test_an_unseen_identifier_is_reported_failed_and_refused_afterwards(session: Session) -> None:
     observed = session.observed("get_platform_change", project_id="demo", operation_id="lost-1")
     assert observed.status == "failed"
-    session.propose(_ROLE)
+    session.propose(_REMOVE)
     late = session.call(
-        "submit_platform_change", project_id="demo", operation_id="lost-1", change=_ROLE
+        "submit_platform_change", project_id="demo", operation_id="lost-1", change=_REMOVE
     )
     assert late["isError"] is True
+
+
+def test_a_session_never_reads_the_code_of_the_invitation_it_asked_for(session: Session) -> None:
+    invite = {"kind": "member.invite", "project": "demo", "email": "carol@example.test"}
+    session.propose(invite)
+    queued = session.observed(
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=invite
+    )
+    request = int(queued.backend_operation_ref.removeprefix("request-"))
+    approved = _decide(session.platform, _OWNER, request, "approve")
+    assert approved.status_code == 200, approved.text
+    code = approved.json()["invitation"]["code"]
+    assert isinstance(code, str)
+    assert code
+    # Neither the observation, a repeated submission, the withdrawal nor the journal holds
+    # the code or the address.
+    readable = [
+        session.call("get_platform_change", project_id="demo", operation_id="operation-1"),
+        session.call(
+            "submit_platform_change", project_id="demo", operation_id="operation-1", change=invite
+        ),
+        session.call(
+            "withdraw_platform_change",
+            project_id="demo",
+            operation_id="operation-2",
+            target_operation_id="operation-1",
+        ),
+        session.call("describe_platform_operations", project_id="demo"),
+        session.platform.journal.entries(),
+    ]
+    for result in readable:
+        assert code not in json.dumps(result)
+        assert "carol@example.test" not in json.dumps(result)

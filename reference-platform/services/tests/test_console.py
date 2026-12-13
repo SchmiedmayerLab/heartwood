@@ -665,6 +665,25 @@ def test_the_projects_reach_their_control_route_without_the_csrf_token(console: 
     assert console.client.post("/api/projects", json={}).status_code == 405
 
 
+def test_the_administration_and_proposals_reach_their_control_routes(console: Console) -> None:
+    assert console.client.get("/api/administration").status_code == 401
+    console.sign_in()
+    assert console.client.get("/api/administration").status_code == 200
+    body = {"kind": "allocation.set", "project": "demo", "category": "compute", "amount": "9"}
+    # A proposal changes nothing, but it is a POST and needs the CSRF token.
+    assert console.change("/api/operations/proposals", body).status_code == 403
+    proposed = console.change(
+        "/api/operations/proposals", body, **{"x-heartwood-csrf": console.csrf()}
+    )
+    assert proposed.status_code == 200
+    assert [(call[0], call[1]) for call in console.control.calls] == [
+        ("GET", "/v1/administration"),
+        ("POST", "/v1/operations/proposals"),
+    ]
+    assert json.loads(console.control.calls[-1][3]) == body
+    assert console.client.post("/api/administration", json={}).status_code == 405
+
+
 @pytest.mark.parametrize(
     ("headers", "status"),
     [

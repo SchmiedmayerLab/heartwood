@@ -42,7 +42,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, BinaryIO
 
 import pytest
-from browser import Browser, Server, error_codes, events_of, pending_group, poll
+from browser import Browser, Server, enable_mcp_service, error_codes, events_of, pending_group, poll
 from heartwood_platform.jobs.service import OPERATION_TAG
 from heartwood_platform.jobs.tes import TaskFilter
 from identity import CONTROL, PLATFORM, SESSIONS, console_token, private_file, probe, request
@@ -52,7 +52,6 @@ from test_end_to_end import (
     _JOBS,
     _SCRIPT,
     _WAITING,
-    _enable,
     _of_tool,
     _operations,
     _records,
@@ -487,8 +486,12 @@ def test_an_exhausted_key_stops_model_calls_and_leaves_review_release_and_export
         # The model call that the released result starts is stopped as well.
         try:
             gateway.wait(
-                lambda events: "HW-AGENT-009"
-                in error_codes([event for event in events if event["sequence"] > release_sequence])
+                lambda events: (
+                    "HW-AGENT-009"
+                    in error_codes(
+                        [event for event in events if event["sequence"] > release_sequence]
+                    )
+                )
             )
         except AssertionError:
             raise AssertionError(_story(gateway.events())) from None
@@ -603,7 +606,7 @@ def test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_di
     project = "other"
     with _gateway(cluster, probe_pod, "researcher-one", project) as gateway:
         gateway.connect(_ROUTE, _MODEL)
-        _enable(gateway, "jobs", _JOBS, ("create_task", "cancel_task"))
+        enable_mcp_service(gateway.api, "jobs", _JOBS, ("create_task", "cancel_task"))
         # Enabled tools reach the conversations created afterwards.
         gateway.create_conversation()
         gateway.command("chat", {"prompt": _script([["create_task", _TASK], _WAITING])})

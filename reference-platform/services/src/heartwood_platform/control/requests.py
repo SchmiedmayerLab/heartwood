@@ -78,6 +78,10 @@ REQUEST_KINDS: tuple[RequestKind, ...] = (
 )
 # Member changes that owners decide; the other kinds are decided by administrators.
 _OWNER_DECIDED = frozenset({"member.invite", "member.remove", "role.set"})
+# What a session's agent may not ask for: a role for anybody, as a role change or as an
+# invitation with the owner role, and a project other than the session's own.
+SESSION_EXCLUDED_KINDS: frozenset[RequestKind] = frozenset({"role.set", "project.request"})
+SESSION_INVITATION_ROLES: frozenset[str] = frozenset({"researcher"})
 # How a request's state maps onto the statuses of the operation observation.
 STATUSES: dict[State, Literal["queued", "completed", "denied", "cancelled", "failed"]] = {
     "waiting": "queued",
@@ -171,6 +175,18 @@ Change = Annotated[
     Field(discriminator="kind"),
 ]
 
+
+class SessionInvitation(InviteMember):
+    """An invitation that a session's agent may ask for, which names the researcher role."""
+
+    role: Literal["researcher"] = "researcher"
+
+
+# The changes a session's agent may ask for, as the request tools declare them.
+SessionChange = Annotated[
+    SessionInvitation | RemoveMember | RequestAllocation,
+    Field(discriminator="kind"),
+]
 
 _CHANGE: TypeAdapter[Change] = TypeAdapter(Change)
 
@@ -414,6 +430,8 @@ class Requests:
         offered: list[tuple[RequestKind, DecidingRole]] = []
         with self._registry.change() as state:
             for kind in REQUEST_KINDS:
+                if isinstance(caller, Researcher) and kind in SESSION_EXCLUDED_KINDS:
+                    continue
                 with suppress(OperationRefusedError):
                     offered.append((kind, self._decider(kind, caller.subject, project, state)))
         return offered
@@ -689,35 +707,43 @@ class Requests:
         """
         if not isinstance(caller, ConsoleUser):
             raise OperationRefusedError(403, "a project token decides no request")
-        now = self._clock()
+        deny = body.decision == "deny"
         refusal: OperationRefusedError | None = None
         with self._registry.change() as state:
-            self._expire(state, now)
-            request = self._by_sequence(state, sequence)
-            if body.decision == "deny":
-                self._check_decider(request, caller.subject, state, deny=True)
-                decider = _Caller(caller.subject, caller.interface, None)
-                try:
-                    self._operations.require_recent_sign_in(caller)
-                except OperationRefusedError as refused:
-                    # The refusal is journaled; the transaction commits it.
-                    self._append(
-                        state,
-                        decider,
-                        request.change,
-                        "refused",
-                        reason=refused.reason,
-                        request=request.sequence,
-                    )
-                    refusal = refused
-                else:
-                    self._close(state, request, "denied", "the decider denied it", decider)
-                    return self._reload(state, request), {}
+            self._expire(state, self._clock())
+            try:
+                request = self._by_sequence(state, sequence)
+                # Closed requests may have dropped fields that an operation requires.
+                if deny or request.state != "waiting":
+                    self._check_decider(request, caller.subject, state, deny=deny)
+            except OperationRefusedError as refused:
+                # Commit expiry, redaction and their journal entries before returning a refusal.
+                refusal = refused
+            else:
+                if deny:
+                    decider = _Caller(caller.subject, caller.interface, None)
+                    try:
+                        self._operations.require_recent_sign_in(caller)
+                    except OperationRefusedError as refused:
+                        # The refusal is journaled; the transaction commits it.
+                        self._append(
+                            state,
+                            decider,
+                            request.change,
+                            "refused",
+                            reason=refused.reason,
+                            request=request.sequence,
+                        )
+                        refusal = refused
+                    else:
+                        self._close(state, request, "denied", "the decider denied it", decider)
+                        return self._reload(state, request), {}
         if refusal is not None:
             raise refusal
         operation = self._operation(request)
 
         def check(state: RegistryState) -> None:
+            self._expire(state, self._clock())
             current = self._by_sequence(state, sequence)
             self._check_decider(current, caller.subject, state)
             # Operations.run journals this refusal with the request.
@@ -775,17 +801,11 @@ class Requests:
             # that made the request.
             basis["requester_since"] = state.member_since(requester, change.project)
         if isinstance(change, RequestProject):
-            if state.has_project(change.project):
-                raise OperationRefusedError(409, "the project exists")
+            self._operations.require_available_project_id(change.project, state)
             basis["project_exists"] = False
         elif isinstance(change, InviteMember):
-            invitations = self._operations.invitations
-            if invitations is None:
+            if self._operations.invitations is None:
                 raise OperationRefusedError(403, "invitations are not offered")
-            refusal = invitations.binding_refusal(change.email, change.any_email)
-            if refusal is not None:
-                raise OperationRefusedError(422, refusal)
-            basis["email_by_default"] = invitations.policy.email_by_default
         elif isinstance(change, RequestAllocation):
             allocated = Ledger.allocated(state.connection, change.project, change.category)
             if allocated == Decimal(change.amount):
@@ -883,7 +903,11 @@ class Requests:
         """Bind a project token's request to its session and the session's project."""
         if caller.project is None:
             return
-        if change.kind != "project.request" and change.project != caller.project:
+        if change.kind in SESSION_EXCLUDED_KINDS:
+            raise OperationRefusedError(403, f"a session cannot request {change.kind}")
+        if isinstance(change, InviteMember) and change.role not in SESSION_INVITATION_ROLES:
+            raise OperationRefusedError(403, "a session invites researchers only")
+        if change.project != caller.project:
             raise OperationRefusedError(403, "a session requests changes to its own project")
         if caller.session is None:
             raise OperationRefusedError(403, "no session in the project")

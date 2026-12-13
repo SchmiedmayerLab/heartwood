@@ -19,6 +19,7 @@ import pytest
 from heartwood.cli._interactive import format_runtime_lines
 from heartwood.cli._views import view_lines
 from heartwood.core_adapter import BackendErrorEvent, DeterministicAgentBackend, SessionService
+from heartwood.core_adapter.agent_views import MAX_VIEW_REPAIRS, ViewRefusal
 from heartwood.gateway import project_session
 from heartwood.gateway._action_settings import ACTION_MODE_OPTIONS
 from heartwood.gateway._local_model_contract import (
@@ -37,7 +38,7 @@ from heartwood.gateway._view_tool import present_view_tool
 from heartwood.notebook import NotebookViewModel, build_view_specs
 from heartwood.notebook._views import build_view_spec
 from heartwood.schemas.views import ViewRecord, view_catalog_document
-from heartwood.session import CommandKind, EventKind, SessionCommand
+from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand
 
 # The adapter initializes upstream privacy-safe defaults before SDK imports.
 # isort: split
@@ -181,118 +182,156 @@ def test_the_review_modes_name_the_present_view_rule() -> None:
         assert "present.view" in modes[mode].description
 
 
-def test_real_sdk_session_presents_a_view_in_every_interface_and_after_replay(
-    tmp_path: Path,
-) -> None:
-    """A refused view returns its error to the agent; the corrected view appears everywhere."""
-    project = tmp_path / "project"
-    project.mkdir()
-    received: list[str] = []
+class _SdkSession:
+    """A session on the production agent whose model answers with fixed messages."""
 
-    class RecordingModel(TestLLM):
-        def completion(
-            self, messages: list[Message], *args: object, **kwargs: object
-        ) -> LLMResponse:
-            received.append(json.dumps([message.model_dump(mode="json") for message in messages]))
-            return super().completion(messages, *args, **kwargs)  # type: ignore[arg-type]
+    def __init__(self, tmp_path: Path, responses: list[Message | Exception], *, mode: str) -> None:
+        project = tmp_path / "project"
+        project.mkdir()
+        self.received: list[str] = []
+        received = self.received
 
-    refused = _view()
-    refused["createSurface"]["components"][1]["text"] = "Read https://example.org first"
-    llm = RecordingModel.from_messages(
-        [
-            _present("refused", refused),
-            _present("presented", _view()),
-            Message(role="assistant", content=[TextContent(text="Done.")]),
-        ],
-        max_input_tokens=65_536,
-    )
+        class RecordingModel(TestLLM):
+            def completion(
+                self, messages: list[Message], *args: object, **kwargs: object
+            ) -> LLMResponse:
+                received.append(
+                    json.dumps([message.model_dump(mode="json") for message in messages])
+                )
+                return super().completion(messages, *args, **kwargs)  # type: ignore[arg-type]
 
-    def factory(
-        callback: Callable[[Event], None], _tokens: Callable[[LLMStreamChunk], None]
-    ) -> BaseConversation:
-        analyzer, policy = _security_configuration()
-        conversation = LocalConversation(
-            # The production agent, with the tools every local session receives.
-            agent=backend._build_agent(llm, skills=[], workspace=project),
+        llm = RecordingModel.from_messages(responses, max_input_tokens=65_536)
+
+        def factory(
+            callback: Callable[[Event], None], _tokens: Callable[[LLMStreamChunk], None]
+        ) -> BaseConversation:
+            analyzer, policy = _security_configuration()
+            conversation = LocalConversation(
+                # The production agent, with the tools every local session receives.
+                agent=backend._build_agent(llm, skills=[], workspace=project),
+                workspace=project,
+                persistence_dir=tmp_path / "openhands",
+                callbacks=[callback],
+                visualizer=None,
+                delete_on_close=False,
+            )
+            conversation.set_security_analyzer(analyzer)
+            conversation.set_confirmation_policy(policy)
+            backend._security_analyzer = analyzer
+            return conversation
+
+        backend = OpenHandsSdkBackend(
+            profile=ModelProfile(
+                profile_id="synthetic",
+                model="openai/synthetic",
+                base_url="http://127.0.0.1:8765/v1",
+                policy_endpoint="http://127.0.0.1:8765/v1/chat/completions",
+                credential_kind="none",
+            ),
             workspace=project,
             persistence_dir=tmp_path / "openhands",
-            callbacks=[callback],
-            visualizer=None,
-            delete_on_close=False,
+            conversation_key="present-view-conformance",
+            env={},
+            conversation_factory=factory,
         )
-        conversation.set_security_analyzer(analyzer)
-        conversation.set_confirmation_policy(policy)
-        backend._security_analyzer = analyzer
-        return conversation
+        self.backend = backend
+        self.service = SessionService.local_default(
+            tmp_path / "sessions",
+            session_id=_SESSION,
+            backend=backend,
+            env={},
+            action_review_mode=lambda: mode,
+            credentials_isolated=lambda: True,
+        )
 
-    backend = OpenHandsSdkBackend(
-        profile=ModelProfile(
-            profile_id="synthetic",
-            model="openai/synthetic",
-            base_url="http://127.0.0.1:8765/v1",
-            policy_endpoint="http://127.0.0.1:8765/v1/chat/completions",
-            credential_kind="none",
-        ),
-        workspace=project,
-        persistence_dir=tmp_path / "openhands",
-        conversation_key="present-view-conformance",
-        env={},
-        conversation_factory=factory,
-    )
-    service = SessionService.local_default(
-        tmp_path / "sessions",
-        session_id=_SESSION,
-        backend=backend,
-        env={},
-        action_review_mode=lambda: "review-changes",
-        credentials_isolated=lambda: True,
-    )
-
-    def chat(command_id: str, prompt: str) -> None:
-        service.handle(
+    def command(self, command_id: str, kind: CommandKind, **payload: JsonValue) -> None:
+        self.service.handle(
             SessionCommand(
                 command_id=command_id,
                 session_id=_SESSION,
-                kind=CommandKind.CHAT,
+                kind=kind,
                 created_at="2026-12-01T00:00:00Z",
-                payload={"prompt": prompt},
+                payload=payload,
             )
         )
 
-    def settled(condition: Callable[[], bool]) -> None:
+    def settled(self, condition: Callable[[], bool]) -> None:
+        """Wait for the condition with every command complete and the run stopped."""
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            if condition() and backend.wait_for_idle(0):
+            if (
+                condition()
+                and not self.service.store.unresolved_command_ids()
+                and self.backend.wait_for_idle(0)
+            ):
                 return
             time.sleep(0.05)
         pytest.fail("the session never settled")
 
-    def decisions() -> list[dict[str, Any]]:
+    def decisions(self) -> list[dict[str, Any]]:
         return [
             event.payload
-            for event in service.replay_events()
+            for event in self.service.replay_events()
             if event.kind == EventKind.APPROVAL_RECORDED
         ]
 
+    def repair_routes(self) -> list[str]:
+        """Return the allowed model route decisions that continued a run to repair a view."""
+        decisions = [
+            event.payload["decision"]
+            for event in self.service.replay_events()
+            if event.kind == EventKind.MODEL_CALL_DECISION_RECORDED
+        ]
+        return [
+            str(decision["decision_id"])
+            for decision in decisions
+            if isinstance(decision, dict)
+            and str(decision["decision_id"]).startswith("view-refusal-")
+            and decision["decision"] == "allow"
+        ]
+
+
+def _refused_view() -> dict[str, Any]:
+    refused = _view()
+    refused["createSurface"]["components"][1]["text"] = "Read https://example.org first"
+    return refused
+
+
+def _done() -> Message:
+    return Message(role="assistant", content=[TextContent(text="Done.")])
+
+
+def test_real_sdk_session_presents_a_view_in_every_interface_and_after_replay(
+    tmp_path: Path,
+) -> None:
+    """A refused view returns its error to the agent, which repairs it in the same turn."""
+    session = _SdkSession(
+        tmp_path,
+        [_present("refused", _refused_view()), _present("presented", _view()), _done()],
+        mode="review-changes",
+    )
+    service = session.service
     try:
-        chat("chat-1", "Show the cohort summary.")
-        settled(lambda: len(decisions()) == 1)
-        (refusal,) = decisions()
+        session.command("chat-1", CommandKind.CHAT, prompt="Show the cohort summary.")
+        session.settled(lambda: len(session.received) == 3 and len(session.decisions()) == 2)
+        refusal, approval = session.decisions()
         assert (refusal["actor_id"], refusal["decision"]) == ("gateway", "denied")
         assert refusal["refusal"]["tool_call_id"] != ""
         assert refusal["refusal"]["code"] == "VALIDATION_FAILED"
         assert refusal["refusal"]["path"] == "/createSurface/components/1/text"
-        assert not any(event.kind == EventKind.VIEW_PRESENTED for event in service.replay_events())
+        assert (refusal["refusal"]["format_error"], refusal["refusal"]["repair"]) == (True, 1)
+        # The agent received the refusal with its code and location as the call's result,
+        # and the continued run was authorized under the model route.
+        assert (
+            "Heartwood refused the present_view call: VALIDATION_FAILED at "
+            in (session.received[1])
+        )
+        assert "/createSurface/components/1/text" in session.received[1]
+        assert "Correct the view and call present_view again." in session.received[1]
+        assert len(session.repair_routes()) == 1
 
-        chat("chat-2", "Correct the view.")
-        settled(lambda: len(received) == 3)
-        # The agent received the refusal with its code and location as the call's result.
-        assert "Heartwood refused the present_view call: VALIDATION_FAILED at " in received[1]
-        assert "/createSurface/components/1/text" in received[1]
-
-        approvals = decisions()
-        assert approvals[1]["actor_id"] == "gateway"
-        assert approvals[1]["review"] == {"mode": "review-changes", "rule": "present.view"}
+        assert approval["actor_id"] == "gateway"
+        assert approval["review"] == {"mode": "review-changes", "rule": "present.view"}
         events = service.replay_events()
         assert not any(event.kind == EventKind.EXTERNAL_ACTION_RECORDED for event in events)
         projection = project_session(events, session_id=_SESSION)
@@ -329,3 +368,59 @@ def test_real_sdk_session_presents_a_view_in_every_interface_and_after_replay(
     assert again.views == projection.views
     assert format_runtime_lines(again)[start : start + len(lines)] == lines
     assert build_view_specs(NotebookViewModel(again)) == notebook
+
+
+def test_view_repairs_end_the_turn_after_the_bound(tmp_path: Path) -> None:
+    attempts = MAX_VIEW_REPAIRS + 1
+    session = _SdkSession(
+        tmp_path,
+        [*(_present(f"refused-{index}", _refused_view()) for index in range(attempts)), _done()],
+        mode="review-changes",
+    )
+    try:
+        session.command("chat-1", CommandKind.CHAT, prompt="Show the cohort summary.")
+        session.settled(lambda: len(session.decisions()) == attempts)
+        # The last refusal starts no repair, so the model is not called again.
+        assert len(session.received) == attempts
+        refusals = [
+            ViewRefusal.from_payload(decision["refusal"]) for decision in session.decisions()
+        ]
+        assert [refusal.repair for refusal in refusals if refusal] == [*range(1, attempts), None]
+        assert "call present_view again" not in str(refusals[-1] and refusals[-1].text)
+        assert len(session.repair_routes()) == MAX_VIEW_REPAIRS
+        assert not any(
+            event.kind == EventKind.VIEW_PRESENTED for event in session.service.replay_events()
+        )
+
+        # The next researcher message reaches the model again.
+        session.command("chat-2", CommandKind.CHAT, prompt="Thanks.")
+        session.settled(lambda: len(session.received) == attempts + 1)
+    finally:
+        session.service.close()
+
+
+def test_a_researcher_rejection_of_a_view_is_not_repaired(tmp_path: Path) -> None:
+    session = _SdkSession(tmp_path, [_present("presented", _view()), _done()], mode="review-all")
+    try:
+        session.command("chat-1", CommandKind.CHAT, prompt="Show the cohort summary.")
+        session.settled(
+            lambda: any(
+                event.kind == EventKind.CONFIRMATION_REQUESTED
+                for event in session.service.replay_events()
+            )
+        )
+        group = session.backend.pending_action_group(session_id=_SESSION)
+        assert group is not None
+        session.command(
+            "deny-1", CommandKind.DENY, target_type="action-set", target_id=group.group_id
+        )
+        session.settled(lambda: len(session.decisions()) == 1)
+
+        (decision,) = session.decisions()
+        assert decision["decision"] == "denied"
+        assert decision["actor_id"] != "gateway"
+        assert "refusal" not in decision
+        assert len(session.received) == 1
+        assert session.repair_routes() == []
+    finally:
+        session.service.close()

@@ -27,12 +27,25 @@ const noProjects = {
   projects: [],
 };
 
+const noAdministration = {
+  schema_version: "heartwood.platform-administration.v1",
+  observed_at: "2026-11-19T12:00:00Z",
+  researcher: "r09fd3f716537ffd0b1c9317bba27776d",
+  administrator: false,
+  administration: true,
+  unit: "USD",
+  changes: [],
+  projects: [],
+};
+
 const mockFetch = (...answers: Array<Response | Error>) => {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     if (requestPath(input) === "/api/projects")
       return Promise.resolve(answer(200, noProjects));
     if (requestPath(input) === "/api/requests")
       return Promise.resolve(answer(200, { requests: [] }));
+    if (requestPath(input) === "/api/administration")
+      return Promise.resolve(answer(200, noAdministration));
     const next = answers.shift();
     if (next === undefined || next instanceof Error)
       throw next ?? new Error("no answer");
@@ -76,8 +89,13 @@ describe("ConsoleEntry", () => {
       "href",
       "/oauth/sign-in?fresh=1",
     );
-    // The projects and requests lists ask first, so the sign-out is the last request.
+    // The projects, requests and administration lists ask first, so the sign-out is the
+    // last request.
     await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/administration",
+        expect.anything(),
+      );
       expect(fetchMock).toHaveBeenCalledWith(
         "/api/projects",
         expect.anything(),

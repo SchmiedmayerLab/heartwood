@@ -53,6 +53,7 @@ from heartwood_platform.common.tokens import (
     ResearcherTokens,
     ServiceTokens,
 )
+from heartwood_platform.control.administration import Administration
 from heartwood_platform.control.budgets import (
     EndedHolderError,
     InsufficientBudgetError,
@@ -184,6 +185,7 @@ def create_app(
     jobs: ServiceTokens | None = None,
     operations: Operations | None = None,
     requests: Requests | None = None,
+    administration: Administration | None = None,
 ) -> Starlette:
     """Build the application around the launch service, the prices and the verifiers.
 
@@ -197,6 +199,9 @@ def create_app(
     ``operations`` applies the platform operations of console tokens and serves the
     journal to administrators; without it, neither is offered. ``requests`` proposes,
     accepts and decides platform requests; without it, none are offered.
+    ``administration`` answers a console token with the projects, members and
+    budgets the person may see and the changes offered to them; operation proposals come
+    with ``operations``.
     """
     if prices.denomination != ledger.denomination:
         raise ValueError("Price sheet and ledger denominations differ")
@@ -318,6 +323,28 @@ def create_app(
         return JSONResponse(
             {"sequence": result.sequence, "outcome": result.outcome, **result.details}
         )
+
+    def propose_operation(request: Request, body: bytes) -> Response:
+        if operations is None:
+            raise AuthenticationError("no platform operations are offered")
+        caller = _caller(researchers, request)
+        operation = _PLATFORM_OPERATION.validate_json(body)
+        effects = operations.propose(operation, caller)
+        return JSONResponse({"operation": operation.model_dump(mode="json"), "effects": effects})
+
+    def administered(request: Request) -> Response:
+        if administration is None:
+            raise AuthenticationError("no administration is offered")
+        caller = _caller(researchers, request)
+        if not isinstance(caller, ConsoleUser):
+            return _error(403, "the administration of a person needs a console token")
+        try:
+            document = administration.of(caller)
+        except ValidationError as error:
+            # The registry holds more than the document lists.
+            _LOGGER.error("the administration document is invalid: %d errors", error.error_count())
+            return _error(503, "the projects cannot be shown")
+        return JSONResponse(document.model_dump(mode="json"))
 
     def own_projects(request: Request) -> Response:
         caller = _caller(researchers, request)
@@ -570,6 +597,8 @@ def create_app(
             ),
             Route("/v1/projects/{project}/membership", bounded(membership), methods=["POST"]),
             Route("/v1/operations", bounded(operation), methods=["POST"]),
+            Route("/v1/operations/proposals", bounded(propose_operation), methods=["POST"]),
+            Route("/v1/administration", handled(administered)),
             Route("/v1/projects", handled(own_projects)),
             Route("/v1/journal", handled(journal)),
             Route("/v1/invitations/redemption", bounded(redeem_invitation), methods=["POST"]),

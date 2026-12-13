@@ -1,0 +1,89 @@
+{
+  "schema_version": "heartwood.platform-administration.v1",
+  "observed_at": "2026-11-19T12:00:00Z",
+  "researcher": "r0fe0eb66ba76dbd08c2df1abc2d484a5",
+  "administrator": true,
+  "administration": true,
+  "unit": "USD",
+  "changes": [
+    "project.create"
+  ],
+  "projects": [
+    {
+      "project_id": "demo",
+      "role": "owner",
+      "members": [
+        {
+          "researcher": "r0fe0eb66ba76dbd08c2df1abc2d484a5",
+          "role": "owner"
+        },
+        {
+          "researcher": "rf1424b11ec2f154eff3cfab5f44c3e62",
+          "role": "owner"
+        },
+        {
+          "researcher": "r09fd3f716537ffd0b1c9317bba27776d",
+          "role": "researcher"
+        },
+        {
+          "researcher": "r6bfb8b5b97af978840eb8221a5b9e6b9",
+          "role": "researcher"
+        },
+        {
+          "researcher": "r9eb05fd66533c0c9dddca2d7b01d6fbb",
+          "role": "researcher"
+        }
+      ],
+      "budgets": [
+        {
+          "category": "compute",
+          "allocated": "40",
+          "reserved": "0",
+          "spent": "0",
+          "available": "40"
+        },
+        {
+          "category": "inference",
+          "allocated": "5",
+          "reserved": "0",
+          "spent": "0",
+          "available": "5"
+        }
+      ],
+      "changes": [
+        "allocation.set"
+      ]
+    },
+    {
+      "project_id": "fresh",
+      "role": null,
+      "members": [],
+      "budgets": [],
+      "changes": [
+        "allocation.set"
+      ]
+    },
+    {
+      "project_id": "other",
+      "role": null,
+      "members": [
+        {
+          "researcher": "r09fd3f716537ffd0b1c9317bba27776d",
+          "role": "researcher"
+        }
+      ],
+      "budgets": [
+        {
+          "category": "inference",
+          "allocated": "1.5",
+          "reserved": "0",
+          "spent": "0",
+          "available": "1.5"
+        }
+      ],
+      "changes": [
+        "allocation.set"
+      ]
+    }
+  ]
+}

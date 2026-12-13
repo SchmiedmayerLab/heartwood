@@ -409,6 +409,12 @@ def create_app(
                 methods=["POST"],
             ),
             Route("/api/operations", api("POST", lambda _: "/v1/operations"), methods=["POST"]),
+            Route(
+                "/api/operations/proposals",
+                api("POST", lambda _: "/v1/operations/proposals"),
+                methods=["POST"],
+            ),
+            Route("/api/administration", api("GET", lambda _: "/v1/administration")),
             Route("/{path:path}", not_found),
         ],
     )

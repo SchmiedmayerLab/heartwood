@@ -8,6 +8,7 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { PlatformAdministration } from "../platformAdministration.generated";
 import type { PlatformProjection } from "../platformProjection.generated";
 
 /**
@@ -31,3 +32,15 @@ export const requestPath = (input: RequestInfo | URL): string =>
   typeof input === "string" ? input
   : input instanceof URL ? input.pathname
   : new URL(input.url).pathname;
+
+/** The shared administration document of an administrator, read like the projection. */
+export const administrationFixture = (): PlatformAdministration =>
+  JSON.parse(
+    readFileSync(
+      resolve(
+        import.meta.dirname,
+        "../../../../fixtures/synthetic/platform-contract/platform-administration.json",
+      ),
+      "utf8",
+    ),
+  ) as PlatformAdministration;

@@ -22,18 +22,20 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 import pytest
 from heartwood_platform.control import requests as requests_module
+from heartwood_platform.control.budgets import Ledger
 from heartwood_platform.control.hosted import _control_destination
 from pydantic import AnyHttpUrl
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from test_control_app import _ALICE, _BOB, Platform, _id
 from test_operations import _ADMIN, _OWNER, _platform
-from test_requests import _ALLOCATION, _ROLE, _decide, _pending
+from test_requests import _ALLOCATION, _REMOVE, _decide, _pending
 
 from heartwood.core_adapter import SessionService
 from heartwood.core_adapter.external_actions import ExternalActionRecord, external_action_records
@@ -319,7 +321,7 @@ def platform(tmp_path: Path) -> Iterator[Gateway]:
 
 
 def _change() -> dict[str, Any]:
-    return {"change": _ROLE}
+    return {"change": _REMOVE}
 
 
 def test_the_researcher_enables_the_control_destination_from_the_manifest(
@@ -353,7 +355,7 @@ def test_a_request_waits_until_a_person_decides_it(
     assert review.proposal is not None
     change = review.proposal.platform_change
     assert change is not None
-    assert (change.kind, change.deciding_role) == ("role.set", "owner")
+    assert (change.kind, change.deciding_role) == ("member.remove", "owner")
 
     platform.approve(record)
 
@@ -383,7 +385,7 @@ def test_a_request_waits_until_a_person_decides_it(
     releases = external_result_records(platform.session.replay_events())
     assert [item.phase for item in releases.values()] == ["proposed"]
     with platform.control.registry.change() as state:
-        assert state.role(_BOB, "demo") == ("owner" if decision == "approve" else "researcher")
+        assert state.role(_BOB, "demo") == (None if decision == "approve" else "researcher")
     assert platform.markers() == 0
 
 
@@ -479,7 +481,7 @@ def test_reconciliation_stays_within_the_marker_budget(platform: Gateway) -> Non
     assert platform.status(lost) == "failed"
     assert platform.markers() == 1
     waiting = platform.call(
-        "submit_platform_change", {"change": {**_ROLE, "researcher": _id(_ALICE), "role": "owner"}}
+        "submit_platform_change", {"change": {**_REMOVE, "researcher": _id(_OWNER)}}
     )
     platform.approve(waiting)
     for _ in range(20):
@@ -494,7 +496,7 @@ def test_a_project_token_without_the_operation_binding_is_refused(platform: Gate
         "Authorization": f"Bearer {token}",
         "Accept": "application/json, text/event-stream",
     }
-    for arguments in ({"project_id": "demo", "change": _ROLE}, {"change": _ROLE}):
+    for arguments in ({"project_id": "demo", "change": _REMOVE}, {"change": _REMOVE}):
         response = httpx.post(
             f"{platform.origin}/mcp",
             json={
@@ -528,14 +530,11 @@ def test_a_refused_submission_is_released_as_denied_without_a_marker(
     # With the requester's budget of never-received identifiers used up, a refusal is still
     # read back as denied: it needs no marker.
     monkeypatch.setattr(requests_module, "_ABSENT_PER_REQUESTER", 0)
-    for change in (_ROLE, {**_ROLE, "researcher": _id(_ALICE)}):
+    for change in (_REMOVE, {**_REMOVE, "researcher": _id(_OWNER)}):
         queued = platform.call("submit_platform_change", {"change": change})
         platform.approve(queued)
         assert platform.status(queued) == "queued"
-    refused = platform.call(
-        "submit_platform_change",
-        {"change": {"kind": "member.remove", "project": "demo", "researcher": _id(_BOB)}},
-    )
+    refused = platform.call("submit_platform_change", {"change": _ALLOCATION})
 
     platform.approve(refused)
     for _ in range(3):
@@ -553,41 +552,41 @@ def test_a_refused_submission_is_released_as_denied_without_a_marker(
     assert platform.markers() == 0
 
 
-def _role_view() -> dict[str, Any]:
-    """An agent view whose control asks the owner to change Bob's role."""
+def _allocation_view() -> dict[str, Any]:
+    """An agent view whose control asks an administrator for an allocation."""
     return {
         "version": "1.0",
         "createSurface": {
-            "surfaceId": "role-request",
+            "surfaceId": "allocation-request",
             "catalogId": "heartwood.view-catalog.v1",
             "components": [
-                {"id": "root", "component": "Column", "children": ["role", "submit"]},
+                {"id": "root", "component": "Column", "children": ["category", "submit"]},
                 {
-                    "id": "role",
+                    "id": "category",
                     "component": "ChoicePicker",
-                    "label": "Role",
+                    "label": "Budget",
                     "options": [
-                        {"label": "Researcher", "value": "researcher"},
-                        {"label": "Owner", "value": "owner"},
+                        {"label": "Inference", "value": "inference"},
+                        {"label": "Compute", "value": "compute"},
                     ],
-                    "value": {"@path": "/role"},
+                    "value": {"@path": "/category"},
                 },
                 {
                     "id": "submit",
                     "component": "Control",
-                    "label": "Ask the owner",
+                    "label": "Ask an administrator",
                     "request": {
                         "kind": "platform-request",
-                        "operation": "role.set",
+                        "operation": "allocation.request",
                         "arguments": {
                             "project": "demo",
-                            "researcher": _ROLE["researcher"],
-                            "role": {"@path": "/role"},
+                            "category": {"@path": "/category"},
+                            "amount": "61",
                         },
                     },
                 },
             ],
-            "dataModel": {"role": ["researcher"]},
+            "dataModel": {"category": ["inference"]},
         },
     }
 
@@ -606,8 +605,8 @@ def test_a_control_press_sends_a_platform_request_after_review(platform: Gateway
         tool_call_id="call-view",
         tool_name="present_view",
         risk="low",
-        summary="Show a role request",
-        arguments={"view": _role_view()},
+        summary="Show an allocation request",
+        arguments={"view": _allocation_view()},
     )
     platform.worker.emit(
         (
@@ -634,7 +633,7 @@ def test_a_control_press_sends_a_platform_request_after_review(platform: Gateway
             payload={
                 "view_event_id": view.event_id,
                 "control_id": "submit",
-                "values": {"/role": ["owner"]},
+                "values": {"/category": ["compute"]},
             },
         )
     )
@@ -645,7 +644,7 @@ def test_a_control_press_sends_a_platform_request_after_review(platform: Gateway
     assert review.proposal is not None
     change = review.proposal.platform_change
     assert change is not None
-    assert (change.kind, change.deciding_role) == ("role.set", "owner")
+    assert (change.kind, change.deciding_role) == ("allocation.request", "administrator")
     # Nothing reaches the registry before the researcher approves.
     assert not [
         entry
@@ -656,11 +655,11 @@ def test_a_control_press_sends_a_platform_request_after_review(platform: Gateway
     platform.approve(record)
 
     assert platform.status(record) == "queued"
-    assert _decide(platform.control, _OWNER, platform.request(record), "approve").status_code == 200
+    assert _decide(platform.control, _ADMIN, platform.request(record), "approve").status_code == 200
     platform.advance()
     assert platform.status(record) == "completed"
     with platform.control.registry.change() as state:
-        assert state.role(_BOB, "demo") == "owner"
+        assert Ledger.allocated(state.connection, "demo", "compute") == Decimal(61)
     (release,) = external_result_records(platform.session.replay_events()).values()
     assert release.phase == "proposed"
     assert release.proposal.press_json is not None

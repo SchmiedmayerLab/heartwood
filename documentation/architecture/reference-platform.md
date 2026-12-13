@@ -211,10 +211,14 @@ Administrators create projects and set allocations, owners and administrators in
 In the managed mode, the default, the chart values seed the registry once and operations and invitations change it afterwards; in the values mode the chart values replace it at every start and only session operations are offered.
 
 An invitation is a single-use code for a project and a role that the inviting owner or administrator receives once, in the answer to the invitation.
-The registry keeps only its digest, and of an expected email address only a keyed digest; with `keycloak.verifyEmail`, an invitation names the address unless the inviter states that anybody may redeem it.
-The chart value reaches the realm at the first installation only, because Keycloak imports the realm once; the control service has no Keycloak administration rights beyond `manage-clients` with which it could read the realm's setting.
+Every invitation names a recipient email address.
+The registry keeps a digest of the code and a keyed digest of the address.
+Keycloak imports the chart's `keycloak.verifyEmail` setting into the realm at first installation.
+The control service checks the verified email claim in the token independently of the realm setting.
 Owners and administrators list and revoke open invitations.
-A person signs in at the console client and redeems the code with the console token, which makes the token's subject a member; a bound invitation needs that address as the token's verified email claim.
+An issuer who still has owner or administrator access can rotate the code of an open invitation in place.
+A person signs in at the console client and redeems the code with a token whose verified email matches the named address.
+The token's subject becomes a member in the same registry transaction.
 Invitations expire, and failed redemptions are limited per subject.
 
 The service journals each decision in the transaction that makes it, in the operation journal, whose entries carry the hash of the entry before them.
@@ -223,12 +227,24 @@ The service verifies the chain at each start and does not start on a broken one;
 Removing a member revokes the member's session as a deletion does, which deletes the member's session workspace in that project, and the control, data and job services ask the registry on every call, so they refuse the former member's tokens, which Keycloak issued earlier and which stay valid until they expire.
 `reference-platform/README.md` lists the operations and the fields of the journal.
 
+### Project Administration
+
+`GET /v1/administration` returns `heartwood.platform-administration.v1` for the person named by the console token.
+Members see the projects they belong to, and administrators see every project.
+Each project lists the caller's role, members by researcher identifier and role, and allocated, reserved, spent and available budget amounts.
+The document lists the project creation and allocation changes offered to the caller and returns `administration: false` in values mode.
+The control service reads the registry and ledger in a single transaction, independent of gateway state.
+It returns HTTP 503 if the document would exceed 200 projects, 500 members in a project or 5,000 members in total.
+
 ### Platform Requests
 
-A member asks for a change that another person decides with a platform request: a project, a member removal, a project role or an allocation.
+A member can submit a platform request for a new project, a member invitation or removal, a project role or an allocation for another person to decide.
 Owners decide member removals and project roles, and administrators decide the others and a sole owner's member requests.
 The requester never decides their own request, and a kind without another decider for the caller is neither offered nor accepted.
-The console sends requests with console tokens; a session's gateway sends them through the control service's request tools, an MCP destination with an operation profile that the hosted manifest declares and the researcher enables, with the session's project token and the operation binding, the project and the operation identifier, that the gateway adds to each call; both channels have the same kinds and deciders.
+The console sends requests with console tokens.
+A session's gateway sends them through the control service's request tools, an MCP destination that the hosted manifest declares and the researcher enables.
+The gateway sends the session's project token and adds the project and operation identifier to each submission.
+A session can request a researcher invitation, a member removal or an allocation within its own project.
 The researcher reviews each request in the session before the gateway sends it, a person decides it in the console later, and the gateway observes it as queued until then; the journal entries carry the gateway's operation identifier and the session.
 Each request starts with a proposal, `heartwood.platform-change.v1`, which names the exact change, its effects, the deciding role and the registry state it depends on.
 The service records its proposals and accepts a submission only while that state is unchanged, because the gateway sends a reviewed call without the proposal it reviewed.
@@ -303,14 +319,14 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Internal authentication | Projected ServiceAccount tokens with one audience per service, verified by TokenReview | No client secret for internal calls |
 | Browser origins | One HTTPS host per session, `<session>.<control.gateways.sessionDomain>`, under a dedicated DNS zone | Cookies and browser storage of one project's gateway are out of reach of another's |
 | Researcher names | A keyed identifier of issuer and subject in platform operations, paths, the journal and the console projections; session hosts carry a random session identifier | Subjects stay out of URLs and access logs |
-| Registry source | Replaced from the chart values at each start by default, or managed at runtime with a one-time seed from them | An operator keeps projects and members in values, and a platform that manages them at runtime changes them without a chart upgrade |
+| Registry source | Managed at runtime by default with a one-time seed from chart values, or replaced from the chart values at each start in values mode | Managed mode allows changes without a chart upgrade, and values mode keeps projects and members under the operator's configuration |
 | Platform authorization | One function decides each operation from the registry and the token kind; console tokens name the person and project tokens make no direct change | The console and the agent path share one decision, and no review in the console or in Heartwood grants platform authority |
 | Recent sign-in | The control service refuses decisions and changes that only the administrator role allows when the exchanged token's `auth_time` is older than `control.recentSignInSeconds`; the console refreshes once and then offers a fresh sign-in | The control service already decides the role, so its rule follows new operation kinds; a compromised console holding refresh tokens can still make the member and owner changes of each signed-in person, but cannot decide requests or make administrator-only changes without a recent password entry |
 | Gateway launch | The control service creates each session's gateway pod, claim, Service and `HTTPRoute` under names derived from the session | A launch interrupted at any step and repeated yields one of each, and the registry stays the only record of sessions |
 | Idle shutdown | The gateway's own activity report and a drain before each stop, plus a maximum session duration from the pod's age | An agent turn without browser traffic counts as activity, an idle or review stop never cuts off a command that the gateway admitted, and a gateway that never reports idle still stops |
 | Operation journal | Hash-chained entries in the control service's database, written in the transaction that decides an operation and verified at each start | A changed or removed entry before the newest is detected with the functions that the session audit log uses; the journal is not signed, so a party that can write the database can rewrite it or remove its newest entries |
-| Member invitations | Single-use codes shown once to the inviter, kept as digests, redeemed with a console token and bound to a verified email claim by default with `keycloak.verifyEmail` | A person who is not a member yet joins without a Keycloak user lookup, so the control service keeps only `manage-clients`; the code never reaches an agent or the journal |
-| Platform requests | Changes that another person decides, proposed against the registry state they depend on and recorded by the control service until submission | Project tokens and console tokens share the kinds and deciders, and a registry change between the proposal and the submission refuses the submission, which a call that carries only the change could not show |
+| Member invitations | Single-use codes shown once to the issuer, stored as digests and redeemable with a console token whose verified email matches the named address | The console token supplies the verified address without a Keycloak user lookup, so the control service keeps only `manage-clients`; the code stays out of session responses and the journal |
+| Platform requests | Changes that another person decides, proposed against the registry state they depend on and recorded by the control service until submission | The token limits the kinds available, and the stored proposal lets the control service refuse a submission if the state it depends on has changed |
 | Membership checks | The data and job services ask the control service on each call, the catalog tools through the launch context | A removed member is refused at once, without waiting for the expiry of tokens that Keycloak issued earlier |
 | Object store | versitygw in the cluster on kind and on GKE | One chart path and no cloud storage API or cloud identity in platform services |
 | Large datasets | Read-only Mountpoint volumes of granted, sealed versions; copy at launch for small data | Large data is not copied per session, the reader credential stays outside the worker pod, and a session reads one immutable version |
