@@ -36,6 +36,7 @@ from heartwood.core_adapter._audit_projection import project_audit_payload
 from heartwood.core_adapter.agent_views import PRESENT_VIEW_TOOL, current_views
 from heartwood.core_adapter.external_actions import (
     ExternalActionError,
+    ExternalActionProposal,
     ExternalActionRecord,
     external_action_records,
 )
@@ -398,6 +399,11 @@ def test_the_agent_receives_input_values_and_result_only_through_a_release(
         assert action.details.kind == "outside-result"
         assert action.details.press is not None
 
+        assert any(
+            line.startswith("Control press sent with it, with your input values:")
+            for line in outside_review_lines(action)
+        )
+
         platform.decide(release)
         (message,) = platform.agent.received
         content = json.loads(message)
@@ -429,6 +435,60 @@ def test_a_press_is_refused_until_the_researcher_enables_the_request_service(
         assert refusal is not None
         assert "not enabled a platform request service" in refusal
         assert platform.requests.proposals == []
+
+
+def test_a_press_with_an_invalid_payload_is_refused_before_the_platform_call(
+    tmp_path: Path,
+) -> None:
+    with request_platform(tmp_path) as platform:
+        view = platform.present()
+        result = platform.session.handle(
+            SessionCommand(
+                command_id=str(uuid.uuid4()),
+                session_id=platform.session.store.session_id,
+                kind=CommandKind.CONTROL_PRESS,
+                actor_id="researcher",
+                created_at=datetime.now(UTC).isoformat(),
+                payload={"view_event_id": view, "control_id": "submit", "values": []},
+            )
+        )
+        (refusal,) = [event for event in result.events if event.kind == EventKind.ERROR_RECORDED]
+        assert (
+            refusal.payload["reason"]
+            == "a control press names a view event, a control and input values"
+        )
+        assert refusal.payload["affects_lifecycle"] is False
+        assert external_action_records(platform.session.replay_events()) == {}
+        assert platform.requests.proposals == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("malformed", "the platform request service returned a request the gateway cannot review"),
+        ("internal", "the control press was refused"),
+        ("undescribed", "the platform request destination refused the request"),
+    ],
+)
+def test_a_failed_platform_preparation_opens_no_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, reason: str
+) -> None:
+    with request_platform(tmp_path) as platform:
+        prepare = platform.adapter.prepare_platform_request
+
+        def broken_prepare(operation: str, arguments: dict[str, JsonValue]) -> object:
+            if failure == "malformed":
+                return {}
+            if failure == "internal":
+                raise ValueError("synthetic internal service detail")
+            return prepare(operation, arguments).model_copy(update={"operation": None})
+
+        monkeypatch.setattr(platform.adapter, "prepare_platform_request", broken_prepare)
+        record, refusal = platform.press(platform.present(), {_HOURS: "20"})
+        assert record is None
+        assert refusal == reason
+        assert external_action_records(platform.session.replay_events()) == {}
+        assert platform.requests.submissions == []
 
 
 def test_a_press_on_a_replaced_view_is_refused(tmp_path: Path) -> None:
@@ -490,6 +550,34 @@ def test_a_press_review_closes_once_its_view_is_replaced_or_it_expires(tmp_path:
         platform.advance()
         assert platform.record(current).phase == "expired"
         assert len(platform.requests.submissions) == 1
+
+
+def test_an_approval_expires_while_policy_is_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with request_platform(tmp_path) as platform:
+        record, _ = platform.press(platform.present(), {_HOURS: "20"})
+        assert record is not None
+        platform.session.clock = lambda: record.proposal.created_at.isoformat()
+        check_policy = platform.adapter.check_policy
+        expired_at = record.proposal.expires_at.isoformat()
+
+        def check_then_expire(
+            proposal: ExternalActionProposal, actor_id: str, now: datetime
+        ) -> None:
+            check_policy(proposal, actor_id, now)
+            platform.session.clock = lambda: expired_at
+
+        monkeypatch.setattr(platform.adapter, "check_policy", check_then_expire)
+        before = len(platform.session.replay_events())
+        platform.decide(record)
+        assert platform.record(record).phase == "expired"
+        assert any(
+            event.kind == EventKind.ERROR_RECORDED
+            and event.payload.get("reason") == "the review of this control press expired"
+            for event in platform.session.replay_events()[before:]
+        )
+        assert platform.requests.submissions == []
 
 
 def test_a_request_the_platform_does_not_describe_opens_no_review(tmp_path: Path) -> None:
@@ -703,6 +791,11 @@ def test_a_terminal_press_opens_the_review(tmp_path: Path) -> None:
         assert any("Additional hours [hours]: (For example 20)" in line for line in lines)
         assert any("1) Review request" in line for line in lines)
 
+        bad_input = terminal.submit("/press 1 1 unknown=20")
+        assert bad_input.error
+        assert bad_input.message == "The view has no input unknown"
+        assert platform.requests.proposals == []
+
         refused = terminal.submit("/press 1 1 hours=lots")
         assert refused.error
         assert refused.message is not None
@@ -772,6 +865,17 @@ def test_a_notebook_button_sends_the_same_press(tmp_path: Path) -> None:
         (hours,) = [item for item in widgets if isinstance(item, ipywidgets.Text)]
         (button,) = [item for item in widgets if isinstance(item, ipywidgets.Button)]
         assert not button.disabled
+        hours.value = "lots"
+        button.click()
+        assert not button.disabled
+        assert any(
+            "takes a decimal number" in item.value
+            for item in _walk(rendered)
+            if isinstance(item, ipywidgets.HTML)
+        )
+        assert external_action_records(platform.session.replay_events()) == {}
+        assert platform.requests.proposals == []
+
         hours.value = "8"
         button.click()
         (record,) = external_action_records(platform.session.replay_events()).values()
