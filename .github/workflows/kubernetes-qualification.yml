@@ -158,7 +158,10 @@ jobs:
       hosted: ${{ steps.receipt.outputs.hosted }}
       worker: ${{ steps.receipt.outputs.worker }}
     if: needs.scope.outputs.required == 'true'
-    runs-on: ${{ matrix.stage == 'end-to-end' && 'heartwood-ubuntu-large' || 'ubuntu-24.04' }}
+    # The synthetic budget drill needs room for two workers and a staging pod.
+    runs-on: >-
+      ${{ (matrix.stage == 'end-to-end' || (matrix.stage == 'gateways' && !inputs.release-lifetimes))
+      && 'heartwood-ubuntu-large' || 'ubuntu-24.04' }}
     timeout-minutes: ${{ matrix.stage == 'gateways' && (inputs.release-lifetimes && 210 || 75) || 60 }}
     strategy:
       fail-fast: false
@@ -371,15 +374,10 @@ jobs:
           python3 reference-platform/tools/oci_identity.py --context kind-heartwood \
             --images "${output}/images.json" --output "${output}/runtime-manifests.json" "${args[@]}"
           jq '{control:{worker:{runtimeImages:.}}}' "${output}/runtime-manifests.json" > "${output}/admission-values.json"
-          install_args=()
-          if [[ "${QUALIFICATION_STAGE}" == gateways && "${RELEASE_LIFETIMES}" == false ]]; then
-            install_args=(--set-string control.worker.cpu=250m)
-          fi
           bash reference-platform/cluster/install-chart.sh heartwood \
             --values test-results/kubernetes-qualification/published-values.yaml --values "${output}/admission-values.json" \
             --set "images.openshellRepository=${OPENSHELL_REPOSITORY}" \
-            --set-json "sessions.stagingImages=${STAGING_IMAGES}" "${install_args[@]}"
-      # Leave room for the second worker's staging pod in the synthetic PR gateways stage.
+            --set-json "sessions.stagingImages=${STAGING_IMAGES}"
       - name: Install the platform chart
         if: ${{ !inputs.published-images }}
         run: >-
@@ -392,8 +390,6 @@ jobs:
           --set "images.funnel=${FUNNEL_IMAGE}"
           --set "images.litellm=${LITELLM_IMAGE}"
           --set "control.worker.image=${WORKER_IMAGE}"
-          ${{ github.event_name == 'pull_request' && matrix.stage == 'gateways' && !inputs.release-lifetimes &&
-          '--set-string control.worker.cpu=250m' || '' }}
           --set-json "sessions.stagingImages=${STAGING_IMAGES}"
           --set-json "control.modelRoute.binaries=${WORKER_INTERPRETER}"
       - name: Test the installed chart

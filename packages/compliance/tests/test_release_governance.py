@@ -448,7 +448,7 @@ def test_dependency_updates_can_resolve_the_local_workspace_sources() -> None:
     assert {rule["dependency-name"] for rule in uv["ignore"]} == set(local)
 
 
-def test_only_capable_model_acceptance_and_the_end_to_end_stage_use_the_large_runner() -> None:
+def test_large_runner_scope_for_capable_model_and_kubernetes_qualification() -> None:
     workflow_root = Path(".github/workflows")
     workflows = {
         path.name: path.read_text(encoding="utf-8") for path in workflow_root.glob("*.yml")
@@ -464,11 +464,19 @@ def test_only_capable_model_acceptance_and_the_end_to_end_stage_use_the_large_ru
     }
     large = {name for name, text in workflows.items() if "heartwood-ubuntu-large" in text}
     assert large == {"capable-model.yml", "kubernetes-qualification.yml"}
-    # In the cluster qualification only the end-to-end stage uses the large runner.
     cluster = _workflow(".github/workflows/kubernetes-qualification.yml")["jobs"]["cluster"]
     assert cluster["runs-on"] == (
-        "${{ matrix.stage == 'end-to-end' && 'heartwood-ubuntu-large' || 'ubuntu-24.04' }}"
+        "${{ (matrix.stage == 'end-to-end' || (matrix.stage == 'gateways' && !inputs.release-lifetimes)) "
+        "&& 'heartwood-ubuntu-large' || 'ubuntu-24.04' }}"
     )
+    # Full release qualification selects only gateways and keeps the standard runner.
+    assert cluster["strategy"]["matrix"]["stage"] == (
+        "${{ inputs.release-lifetimes && fromJSON('[\"gateways\"]') "
+        '|| fromJSON(\'["platform","hosted","end-to-end","gateways","worker"]\') }}'
+    )
+    lifetimes = _workflow(".github/workflows/create-release.yml")["jobs"]["gateway-lifetimes"]
+    assert lifetimes["uses"] == "./.github/workflows/kubernetes-qualification.yml"
+    assert lifetimes["with"] == {"published-images": "true", "release-lifetimes": "true"}
     capable = workflows["capable-model.yml"]
     assert capable.count("runs-on: heartwood-ubuntu-large") == 1
     assert "runs-on: ubuntu-24.04" not in capable
