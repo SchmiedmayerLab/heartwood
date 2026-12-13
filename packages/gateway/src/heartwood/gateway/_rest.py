@@ -618,7 +618,7 @@ class RestGateway:
                 license_posture=payload.license,
                 context_window=payload.context_window or DEFAULT_LOCAL_CONTEXT_WINDOW,
             )
-        except (ModelRepositoryError, ProjectConfigError, OSError) as error:
+        except (ModelRepositoryError, ModelSettingsError, ProjectConfigError, OSError) as error:
             return _error(422, error)
         return RestResponse(status_code=201, body=_json_object(imported))
 
@@ -628,7 +628,7 @@ class RestGateway:
             return payload
         try:
             model_settings = self.gateway.configure_model_source(payload.source_id)
-        except (ModelCatalogError, ProjectConfigError) as error:
+        except (ModelCatalogError, ModelSettingsError, ProjectConfigError) as error:
             return _error(422, error)
         return RestResponse(status_code=200, body=_json_object(model_settings))
 

@@ -60,7 +60,18 @@ def model_uses_responses_api(model: str) -> bool:
 # LiteLLM providers whose model metadata comes only from its bundled model map. Other
 # providers, such as Hugging Face, Ollama or a LiteLLM proxy, may ask the endpoint.
 _STATIC_MODEL_INFO_PROVIDERS = frozenset(
-    {"anthropic", "azure", "bedrock", "gemini", "openai", "openrouter"}
+    {
+        "anthropic",
+        "azure",
+        "azure_ai",
+        "bedrock",
+        "bedrock_mantle",
+        "gemini",
+        "openai",
+        "openrouter",
+        "vertex_ai",
+        "vertex_ai_beta",
+    }
 )
 
 

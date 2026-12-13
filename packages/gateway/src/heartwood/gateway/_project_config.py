@@ -55,6 +55,7 @@ from heartwood.gateway._model_settings import (
     model_settings_from_mapping,
 )
 from heartwood.gateway._project import ProjectContext
+from heartwood.gateway._project_activity import model_activity
 from heartwood.model_policy import (
     PolicyInputError,
     inherited_fields,
@@ -589,6 +590,15 @@ class ProjectConfigStore:
                 unlink_durable(self.project.config_path, missing_ok=True)
             else:
                 self._save_unlocked(config)
+
+    @contextmanager
+    def model_activity(
+        self, change: str | None = None, *, session_id: str | None = None
+    ) -> Iterator[None]:
+        """Coordinate a model edit or session command across project processes."""
+        self._initialize_project()
+        with model_activity(self.project, change=change, session_id=session_id):
+            yield
 
     @contextmanager
     def locked(self) -> Iterator[None]:

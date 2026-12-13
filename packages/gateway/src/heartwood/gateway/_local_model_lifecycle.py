@@ -374,16 +374,23 @@ class LocalModelLifecycle:
             context_window=context_window,
         )
         choice = imported.model
-        previous_config = self.config_store.load() if self.config_store.configured else None
-        self._local_model_choices[choice.model_id] = choice
-        self._downloadable_local_model_choices[choice.model_id] = choice
         runtime_profile = "llama-cpp-cpu" if choice.runtime == "llama-cpp" else "vllm-cuda"
         try:
-            self.select_downloaded_local_model(choice.model_id, imported.path, runtime_profile)
+            with (
+                self.config_store.model_activity("selecting a Heartwood-managed model"),
+                self._state_lock,
+            ):
+                previous_config = self.config_store.load() if self.config_store.configured else None
+                self._local_model_choices[choice.model_id] = choice
+                self._downloadable_local_model_choices[choice.model_id] = choice
+                try:
+                    self._select_local_model(choice, imported.path, runtime_profile)
+                except Exception:
+                    self._local_model_choices.pop(choice.model_id, None)
+                    self._downloadable_local_model_choices.pop(choice.model_id, None)
+                    self.config_store.restore(previous_config)
+                    raise
         except Exception:
-            self._local_model_choices.pop(choice.model_id, None)
-            self._downloadable_local_model_choices.pop(choice.model_id, None)
-            self.config_store.restore(previous_config)
             shutil.rmtree(imported.storage_root, ignore_errors=True)
             raise
         selected = self.config_store.load().local_model
@@ -484,7 +491,10 @@ class LocalModelLifecycle:
         runtime_profile: str,
     ) -> None:
         """Select one downloaded or imported model that this gateway already knows."""
-        with self._state_lock:
+        with (
+            self.config_store.model_activity("selecting a Heartwood-managed model"),
+            self._state_lock,
+        ):
             choice = self._downloadable_local_model_choices.get(model_id)
             if choice is None:
                 raise ModelRepositoryError(
@@ -499,7 +509,10 @@ class LocalModelLifecycle:
         runtime_profile: str,
     ) -> None:
         """Register and select one bundle model through the normal managed-model path."""
-        with self._state_lock:
+        with (
+            self.config_store.model_activity("selecting a Heartwood-managed model"),
+            self._state_lock,
+        ):
             choice = self._trusted_transferred_model_choice(choice)
             previous_choice = self._local_model_choices.get(choice.model_id)
             previous_config = self.config_store.load() if self.config_store.configured else None

@@ -35,6 +35,7 @@ from heartwood.gateway import (
     ManagedRuntimeActivity,
     ModelArtifact,
     ModelArtifactError,
+    ModelSettingsError,
     ModelSnapshot,
     ModelSnapshotError,
     ProjectConfig,
@@ -1397,7 +1398,11 @@ def _ensure_setup(
         if setup_code != 0:
             return setup_code
     if context_window is not None:
-        _persist_effective_context(store, context_window)
+        try:
+            _persist_effective_context(store, context_window)
+        except ModelSettingsError as error:
+            print(f"Launch configuration error: {error}")
+            return 64
     doctor_command = (
         sys.executable,
         "-m",
@@ -1424,7 +1429,10 @@ def _persist_effective_context(store: ProjectConfigStore, context_window: int) -
         )
         return config.with_model_settings(config.model_settings.with_profile(updated))
 
-    store.update(update)
+    current = store.load()
+    if update(current) != current:
+        with store.model_activity("changing the Heartwood-managed context"):
+            store.update(update)
 
 
 def _resolve_slurm_partition(

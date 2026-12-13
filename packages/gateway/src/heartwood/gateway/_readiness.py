@@ -610,16 +610,25 @@ def persist_deployment_profile(
     """Persist the selected platform, route policy, and connection in config.toml."""
     active_env = dict(os.environ if env is None else env)
     adapter = select_platform_adapter(active_env)
+    store = ProjectConfigStore(
+        project,
+        ProjectConfig(platform_id=adapter.adapter_id, policy=adapter.default_policy_profile()),
+    )
+    store.update(lambda current: model_source_configuration(current, model_source, active_env))
+    return project.config_path
+
+
+def model_source_configuration(
+    current: ProjectConfig, model_source: ModelSource, active_env: Mapping[str, str]
+) -> ProjectConfig:
+    """Build the configuration for a source without writing it."""
+    adapter = select_platform_adapter(active_env)
     capabilities = adapter.capabilities()
     if model_source not in capabilities.model_sources:
         raise ProjectConfigError(
             f"{capabilities.display_name} does not provide the {model_source} model source"
         )
     platform_policy = adapter.default_policy_profile()
-    store = ProjectConfigStore(
-        project,
-        ProjectConfig(platform_id=adapter.adapter_id, policy=platform_policy),
-    )
     configured_connections: tuple[ModelConnection, ...] = ()
     if model_source == "stanford-ai-api-gateway":
         if not capabilities.managed_model_connections:
@@ -642,28 +651,24 @@ def persist_deployment_profile(
     else:  # pragma: no cover - protected by the public type and CLI choices
         raise ProjectConfigError(f"unsupported model source: {model_source}")
 
-    def apply(current: ProjectConfig) -> ProjectConfig:
-        model_settings = current.model_settings
-        if current.model_source != model_source:
-            model_settings = replace(model_settings, active_profile=None)
-        additional_connections = (
-            configured_connections
-            if model_source == "stanford-ai-api-gateway"
-            else current.additional_connections
-        )
-        # Selecting a model source never lifts an existing data-destination restriction.
-        restriction = current.policy.allowed_data_destinations or policy.allowed_data_destinations
-        return replace(
-            current,
-            platform_id=adapter.adapter_id,
-            model_source=model_source,
-            model_settings=model_settings,
-            additional_connections=additional_connections,
-            policy=policy.model_copy(update={"allowed_data_destinations": restriction}),
-        )
-
-    store.update(apply)
-    return project.config_path
+    model_settings = current.model_settings
+    if current.model_source != model_source:
+        model_settings = replace(model_settings, active_profile=None)
+    additional_connections = (
+        configured_connections
+        if model_source == "stanford-ai-api-gateway"
+        else current.additional_connections
+    )
+    # Selecting a model source never lifts an existing data-destination restriction.
+    restriction = current.policy.allowed_data_destinations or policy.allowed_data_destinations
+    return replace(
+        current,
+        platform_id=adapter.adapter_id,
+        model_source=model_source,
+        model_settings=model_settings,
+        additional_connections=additional_connections,
+        policy=policy.model_copy(update={"allowed_data_destinations": restriction}),
+    )
 
 
 def _stanford_route_policy(platform_policy: PolicyProfile) -> PolicyProfile:

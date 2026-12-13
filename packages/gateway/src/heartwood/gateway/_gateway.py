@@ -115,6 +115,7 @@ from heartwood.gateway._model_catalog import (
     ModelCatalogError,
     ModelCatalogService,
     ModelConnection,
+    ProviderEffortEvidence,
     active_model_connections,
     custom_model_connection,
     data_handling_summary,
@@ -163,9 +164,9 @@ from heartwood.gateway._readiness import (
     DeploymentReadiness,
     EffectivePolicy,
     inspect_deployment,
+    model_source_configuration,
     model_source_for_connection,
     model_source_options,
-    persist_deployment_profile,
 )
 from heartwood.gateway._session_catalog import (
     DEFAULT_SESSION_ID,
@@ -385,6 +386,8 @@ class _ServiceConfiguration:
     data_handling: ModelDataHandling | None
     # The session's override; a change replaces that session's service at its next command.
     session_reasoning_effort: str | None = None
+    # Catalog changes that allow or refuse this level also replace the service.
+    reasoning_effort_error: str | None = None
 
 
 class _UnconfiguredAgentBackend:
@@ -658,7 +661,7 @@ class SessionGateway:
         self._checkpoint_signer_registry_override = checkpoint_signer_registry
         self._checkpoint_signer_registry_cache: CheckpointSignerRegistry | None = None
         self._checkpoint_signer_factory = checkpoint_signer_factory
-        # Lock order, outermost first: a session's command lock, the state lock, the
+        # Lock order, outermost first: a session's command lock, model activity, the state lock, the
         # project-configuration lock, a session service's locks, then the stream lock. A
         # backend read and a worker session's command hold neither the state nor the
         # configuration lock, so one session's worker cannot delay another session.
@@ -688,6 +691,10 @@ class SessionGateway:
             BUILT_IN_MODEL_CONNECTIONS if model_connections is None else tuple(model_connections)
         )
         self.model_catalog_service = model_catalog_service or ModelCatalogService(env=self.env)
+        self._custom_credential_base_url: str | None = None
+        self._provider_effort = ProviderEffortEvidence(
+            self.project.state_root / "model-effort.json"
+        )
         self._model_connections: dict[str, ModelConnection] = {}
         self._reload_model_connections()
         self.credential_store = credential_store or CredentialStore(
@@ -934,7 +941,10 @@ class SessionGateway:
         if command_kind == CommandKind.AUDIT_EXPORT.value or starting_workflow:
             with self._state_lock, self.config_store.locked():
                 return self._handle_stored_command(command, starting_workflow=starting_workflow)
-        with self._session_commands(command.session_id):
+        with (
+            self._session_commands(command.session_id),
+            self.config_store.model_activity(session_id=command.session_id),
+        ):
             for attempt in range(_COMMAND_ATTEMPTS):
                 self._await_release(command.session_id)
                 reconciled = self._reconcile_before_lock(command.session_id)
@@ -1845,7 +1855,11 @@ class SessionGateway:
                 "reasoning_effort": (
                     None
                     if active is None
-                    else reasoning_effort_projection(active, self._model_connections.values())
+                    else reasoning_effort_projection(
+                        active,
+                        self._model_connections.values(),
+                        self._provider_effort.native_efforts,
+                    )
                 ),
                 "model_source": config.model_source,
                 "source_options": [
@@ -2043,9 +2057,19 @@ class SessionGateway:
         )
 
     @gateway_operation
-    @_serialized_state
     def configure_model_source(self, model_source: str) -> ModelSettingsResponse:
         """Prepare one shared model source and its deployment policy."""
+        with self.config_store.model_activity("changing the model source"):
+            self._configure_model_source(model_source)
+            return self.model_settings()
+
+    @_serialized_state
+    def _configure_model_source(self, model_source: str) -> None:
+        self.config_store.update(lambda current: self._source_configuration(current, model_source))
+        self._reload_model_connections()
+        self._reset_services()
+
+    def _source_configuration(self, current: ProjectConfig, model_source: str) -> ProjectConfig:
         option = next(
             (
                 candidate
@@ -2056,14 +2080,76 @@ class SessionGateway:
         )
         if option is None:
             raise CapabilityNotOfferedError
-        persist_deployment_profile(
-            self.project,
-            model_source=option.source_id,
-            env=self.env,
-        )
-        self._reload_model_connections()
-        self._reset_services()
-        return self.model_settings()
+        return model_source_configuration(current, option.source_id, self.env)
+
+    @contextmanager
+    def prepare_model_setup(self, model_source: str) -> Iterator[None]:
+        """Prepare a source only if discovery needs a different policy or connection set."""
+        with self._operations.enter():
+            current = self.config_store.load()
+            candidate = self._source_configuration(current, model_source)
+            if _model_source_access(current) == _model_source_access(candidate):
+                yield
+                return
+            with (
+                self.config_store.model_activity("preparing model setup"),
+                self._state_lock,
+                self.config_store.locked(),
+            ):
+                configured = self.config_store.configured
+                before = self.config_store.load()
+                prepared = self._source_configuration(before, model_source)
+                if prepared != before:
+                    self.config_store.save(prepared)
+                    self._reload_model_connections()
+                    self._reset_services()
+            try:
+                yield
+            except BaseException:
+                if prepared != before:
+                    self._restore_model_setup(before, prepared, configured=configured)
+                raise
+
+    def _restore_model_setup(
+        self, before: ProjectConfig, prepared: ProjectConfig, *, configured: bool
+    ) -> None:
+        try:
+            with (
+                self.config_store.model_activity("restoring model setup"),
+                self._state_lock,
+                self.config_store.locked(),
+            ):
+                current = self.config_store.load()
+                current_profiles = current.model_settings
+                if (
+                    _model_source_access(current) != _model_source_access(prepared)
+                    or current.model_source != prepared.model_source
+                    or current_profiles.active_profile != prepared.model_settings.active_profile
+                    or any(
+                        profile not in current_profiles.profiles
+                        for profile in before.model_settings.profiles
+                        if profile.profile_id == before.model_settings.active_profile
+                    )
+                ):
+                    return
+                restored = replace(
+                    current,
+                    platform_id=before.platform_id,
+                    policy=before.policy,
+                    additional_connections=before.additional_connections,
+                    model_source=before.model_source,
+                    model_settings=replace(
+                        current_profiles, active_profile=before.model_settings.active_profile
+                    ),
+                )
+                self.config_store.restore(
+                    None if not configured and restored == before else restored
+                )
+                self._reload_model_connections()
+                self._reset_services()
+        except ModelSettingsError:
+            # Another session can start after preparation. Leave its route in place.
+            return
 
     @gateway_operation
     def discover_models(
@@ -2081,6 +2167,24 @@ class SessionGateway:
             token=token,
             base_url=base_url,
         )
+        catalog, credential_env = self._list_connection(
+            connection, token=token, refresh=refresh, remember=remember
+        )
+        payload = catalog.safe_dict(credential_env)
+        if connection.protocol == "subscription":
+            safe_connection = payload.get("connection")
+            if isinstance(safe_connection, dict):
+                safe_connection["credential_status"] = self._subscription_credential_status()
+        return api_response(ModelCatalogResponse, payload)
+
+    def _list_connection(
+        self,
+        connection: ModelConnection,
+        *,
+        token: str | None,
+        refresh: bool,
+        remember: bool,
+    ) -> tuple[ModelCatalog, dict[str, str]]:
         if connection.protocol not in {"static", "subscription"}:
             self._authorize_model_catalog(connection)
         if token is not None:
@@ -2094,18 +2198,26 @@ class SessionGateway:
                 raise ModelCatalogError("the provider credential is unavailable")
             self._remember_runtime_credential(connection, resolved, remember=True)
         credential_env = self._credential_environment()
+        if connection.connection_id == "custom-api" and connection.api_key_env is not None:
+            credential_env.pop(connection.api_key_env, None)
+            if key := self._custom_api_key(connection.base_url):
+                credential_env[connection.api_key_env] = key
         api_key = connection.resolve_api_key(credential_env)
-        catalog = self.model_catalog_service.discover(
+        catalog = self._discover_connection(
             connection,
             api_key=api_key,
             refresh=refresh,
         )
-        payload = catalog.safe_dict(credential_env)
-        if connection.protocol == "subscription":
-            safe_connection = payload.get("connection")
-            if isinstance(safe_connection, dict):
-                safe_connection["credential_status"] = self._subscription_credential_status()
-        return api_response(ModelCatalogResponse, payload)
+        return catalog, credential_env
+
+    def _discover_connection(
+        self, connection: ModelConnection, *, api_key: str | None, refresh: bool
+    ) -> ModelCatalog:
+        if self._provider_effort.applies(connection):
+            self._project_activity.initialize()
+        return self.model_catalog_service.discover(
+            connection, api_key=api_key, refresh=refresh, effort_evidence=self._provider_effort
+        )
 
     @gateway_operation
     def connect_model(
@@ -2119,6 +2231,26 @@ class SessionGateway:
         remember: bool = False,
     ) -> ModelSettingsResponse:
         """Select a discovered model and materialize its OpenHands profile."""
+        with self.config_store.model_activity("connecting a model"):
+            return self._connect_model(
+                connection_id,
+                model_id,
+                token=token,
+                base_url=base_url,
+                manual=manual,
+                remember=remember,
+            )
+
+    def _connect_model(
+        self,
+        connection_id: str,
+        model_id: str,
+        *,
+        token: str | None,
+        base_url: str | None,
+        manual: bool,
+        remember: bool,
+    ) -> ModelSettingsResponse:
         self._prepare_model_connection(connection_id)
         connection = self._resolve_model_connection(
             connection_id,
@@ -2130,33 +2262,17 @@ class SessionGateway:
             if token is not None:
                 self._authorize_model_catalog(connection)
                 self._remember_runtime_credential(connection, token, remember=remember)
-        elif token is not None:
-            self._authorize_model_catalog(connection)
-            self._remember_runtime_credential(connection, token, remember=remember)
-            catalog = self.model_catalog_service.discover(
-                connection,
-                api_key=connection.resolve_api_key(self._credential_environment()),
-                refresh=True,
-            )
         else:
             # A platform can withdraw a model at any time, so its selection rereads the list.
             catalog = (
                 None
-                if connection.source == "platform"
+                if connection.source == "platform" or token is not None
                 else self.model_catalog_service.cached(connection.connection_id)
             )
-        if catalog is None:
-            discovered = self.discover_models(
-                connection_id,
-                base_url=base_url,
-                refresh=connection.source == "platform",
-                remember=remember,
+        if catalog is None or catalog.connection != connection:
+            catalog, _ = self._list_connection(
+                connection, token=token, refresh=connection.source == "platform", remember=remember
             )
-            catalog = self.model_catalog_service.cached(connection.connection_id)
-            if catalog is None:  # pragma: no cover - defensive invariant
-                raise ModelCatalogError(
-                    f"model catalog did not cache discovery result: {discovered}"
-                )
         entry = _catalog_entry(catalog, model_id)
         request_endpoint = connection.request_endpoint(entry.execution_model)
         max_input_tokens = max_output_tokens = None
@@ -2185,10 +2301,33 @@ class SessionGateway:
             description=f"{connection.label}: {entry.display_name}",
         )
         with self._state_lock:
-            settings = (
-                self.settings_store.load().with_profile(profile).selecting(profile.profile_id)
+            current = self.settings_store.load()
+            previous = next(
+                (stored for stored in current.profiles if stored.profile_id == profile.profile_id),
+                None,
             )
-            self._save_model_selection(self._model_source_for_connection(connection), settings)
+            if (
+                previous is not None
+                and connection.matches_profile(previous)
+                and previous.model == profile.model
+                and previous.max_input_tokens == profile.max_input_tokens
+                and previous.max_output_tokens == profile.max_output_tokens
+            ):
+                profile = replace(
+                    profile,
+                    reasoning_effort=previous.reasoning_effort,
+                    reasoning_efforts=previous.reasoning_efforts,
+                )
+            settings = current.with_profile(profile).selecting(profile.profile_id)
+            source = self._model_source_for_connection(connection)
+            if connection.connection_id == "custom-api":
+                with self.config_store.locked():
+                    policy = self._custom_policy(connection, self._policy_profile())
+                    self._save_model_selection(source, settings, policy=policy)
+                self._activate_custom_credential(connection, previous)
+                self._model_connections[connection_id] = connection
+            else:
+                self._save_model_selection(source, settings)
             self._reset_services()
             return self.model_settings()
 
@@ -2293,12 +2432,16 @@ class SessionGateway:
         profile = self._declared_request_endpoint(align_model_profile_request_endpoint(profile))
         self._require_listed_platform_model(profile)
         profile.validate()
-        require_supported_reasoning_effort(profile, self._model_connections.values())
-        return self._save_model_profile(profile)
+        require_supported_reasoning_effort(
+            profile,
+            self._model_connections.values(),
+            self._provider_effort.native_efforts,
+        )
+        with self.config_store.model_activity("saving a model profile"):
+            return self._save_model_profile(profile)
 
     @_serialized_state
     def _save_model_profile(self, profile: ModelProfile) -> ModelSettingsResponse:
-        self._require_no_active_sessions("saving a model profile")
         if profile.profile_id in _RESERVED_MODEL_PROFILE_IDS:
             raise ModelSettingsError(
                 f"model profile id is reserved by Heartwood: {profile.profile_id}"
@@ -2313,8 +2456,9 @@ class SessionGateway:
     @gateway_operation
     def select_model_profile(self, profile_id: str) -> ModelSettingsResponse:
         """Select a profile and reset active services."""
-        self._require_listed_platform_model(self.settings_store.load().profile(profile_id))
-        return self._select_model_profile(profile_id)
+        with self.config_store.model_activity("selecting a model profile"):
+            self._require_listed_platform_model(self.settings_store.load().profile(profile_id))
+            return self._select_model_profile(profile_id)
 
     @_serialized_state
     def _select_model_profile(self, profile_id: str) -> ModelSettingsResponse:
@@ -2324,23 +2468,28 @@ class SessionGateway:
         return self.model_settings()
 
     @gateway_operation
-    @_serialized_state
     def select_reasoning_effort(self, level: str | None) -> ModelSettingsResponse:
         """Select the active profile's reasoning effort, or None for the model default.
 
         Every interface calls this one operation; the level applies from each session's
         next agent turn, and a level the route does not declare is refused.
         """
-        self._require_no_active_sessions("changing the reasoning effort")
-        current = self.settings_store.load()
-        profile = replace(current.profile(), reasoning_effort=cast(ReasoningEffort | None, level))
-        profile.validate()
-        require_supported_reasoning_effort(profile, self._model_connections.values())
-        settings = current.with_profile(profile)
-        self._require_permitted_route(settings, previous=current)
-        self.settings_store.save(settings)
-        self._reset_services()
-        return self.model_settings()
+        with self.config_store.model_activity("changing the reasoning effort"), self._state_lock:
+            current = self.settings_store.load()
+            profile = replace(
+                current.profile(), reasoning_effort=cast(ReasoningEffort | None, level)
+            )
+            profile.validate()
+            require_supported_reasoning_effort(
+                profile,
+                self._model_connections.values(),
+                self._provider_effort.native_efforts,
+            )
+            settings = current.with_profile(profile)
+            self._require_permitted_route(settings, previous=current)
+            self.settings_store.save(settings)
+            self._reset_services()
+            return self.model_settings()
 
     @gateway_operation
     def session_reasoning_effort(self, session_id: str) -> ReasoningEffortResponse:
@@ -2354,11 +2503,11 @@ class SessionGateway:
         return reasoning_effort_projection(
             profile,
             self._model_connections.values(),
+            self._provider_effort.native_efforts,
             session_level=self.session_catalog.reasoning_effort(session_id),
         )
 
     @gateway_operation
-    @_serialized_state
     def select_session_reasoning_effort(
         self, session_id: str, level: str | None, *, register: bool = False
     ) -> ReasoningEffortResponse:
@@ -2370,36 +2519,39 @@ class SessionGateway:
         interface that owns the session passes ``register`` so a session no command has
         created yet is registered once the level is accepted.
         """
-        if not register:
-            self.session_catalog.get(session_id)
-        if session_id in self._active_service_session_ids():
-            raise ModelSettingsError(
-                "finish or resolve this session's active work before changing its reasoning effort"
-            )
-        profile = self.settings_store.load().profile()
-        if level is not None:
-            effective = effective_reasoning_profile(profile, level)
-            effective.validate()
-            require_supported_reasoning_effort(effective, self._model_connections.values())
-        if register:
-            self.session_catalog.ensure(session_id)
-        self.session_catalog.select_reasoning_effort(session_id, level)
-        return self.session_reasoning_effort(session_id)
+        with self.config_store.model_activity(
+            "changing its reasoning effort", session_id=session_id
+        ):
+            if not register:
+                self.session_catalog.get(session_id)
+            profile = self.settings_store.load().profile()
+            if level is not None:
+                effective = effective_reasoning_profile(profile, level)
+                effective.validate()
+                require_supported_reasoning_effort(
+                    effective,
+                    self._model_connections.values(),
+                    self._provider_effort.native_efforts,
+                )
+            if register:
+                self.session_catalog.ensure(session_id)
+            self.session_catalog.select_reasoning_effort(session_id, level)
+            return self.session_reasoning_effort(session_id)
 
     @gateway_operation
-    @_serialized_state
     def remove_model_profile(self, profile_id: str) -> ModelSettingsResponse:
         """Remove a profile and reset active services."""
         if profile_id in _RESERVED_MODEL_PROFILE_IDS:
             raise ModelSettingsError(f"model profile is managed by Heartwood: {profile_id}")
-        current = self.settings_store.load()
-        settings = current.without_profile(profile_id)
-        source = self.config_store.load().model_source
-        self._save_model_selection(
-            None if source == profile_id else source, settings, previous=current
-        )
-        self._reset_services()
-        return self.model_settings()
+        with self.config_store.model_activity("removing a model profile"), self._state_lock:
+            current = self.settings_store.load()
+            settings = current.without_profile(profile_id)
+            source = self.config_store.load().model_source
+            self._save_model_selection(
+                None if source == profile_id else source, settings, previous=current
+            )
+            self._reset_services()
+            return self.model_settings()
 
     @gateway_operation
     def validate_model_profile(
@@ -2796,6 +2948,20 @@ class SessionGateway:
             if isinstance(self.settings_store, ProjectModelSettingsStore)
             else self.settings_store.load()
         )
+        session_level = (
+            None if session_id is None else self.session_catalog.reasoning_effort(session_id)
+        )
+        effort_error = None
+        if session_id is not None and model_settings.active_profile is not None:
+            effective = effective_reasoning_profile(model_settings.profile(), session_level)
+            try:
+                require_supported_reasoning_effort(
+                    effective,
+                    self._model_connections.values(),
+                    self._provider_effort.native_efforts,
+                )
+            except ModelSettingsError as error:
+                effort_error = str(error)
         return _ServiceConfiguration(
             model_settings=model_settings,
             model_source=config.model_source,
@@ -2803,9 +2969,8 @@ class SessionGateway:
             local_model=config.local_model,
             managed_inference=config.model_source == "heartwood",
             data_handling=self._route_data_handling(model_settings),
-            session_reasoning_effort=(
-                None if session_id is None else self.session_catalog.reasoning_effort(session_id)
-            ),
+            session_reasoning_effort=session_level,
+            reasoning_effort_error=effort_error,
         )
 
     def _default_service(
@@ -2838,6 +3003,7 @@ class SessionGateway:
             selected_model=configuration.local_model,
             managed_inference=configuration.managed_inference,
             session_reasoning_effort=configuration.session_reasoning_effort,
+            reasoning_effort_error=configuration.reasoning_effort_error,
             session_id=session_id,
             worker_context=worker_context if self._worker_plan_factory is not None else None,
         )
@@ -2951,6 +3117,7 @@ class SessionGateway:
         worker_context: Callable[[], WorkerConversationContext] | None = None,
         managed_inference: bool = False,
         session_reasoning_effort: str | None = None,
+        reasoning_effort_error: str | None = None,
     ) -> AgentBackend:
         backend_id = self.backend_id
         if backend_id in {"deterministic", "deterministic-local"}:
@@ -2991,17 +3158,11 @@ class SessionGateway:
                 max_input_tokens=declared_input_limit(declared) or profile.max_input_tokens,
                 max_output_tokens=declared.max_output_tokens or profile.max_output_tokens,
             )
-        # A session's override replaces the profile level; the route check covers both.
-        # A refused level keeps the profile's own, so the backend is built and refuses turns.
-        effective = effective_reasoning_profile(profile, session_reasoning_effort)
-        try:
-            require_supported_reasoning_effort(effective, self._model_connections.values())
-        except ModelSettingsError as error:
-            reasoning_effort_error: str | None = str(error)
+        if reasoning_effort_error is not None:
+            # Build a backend that can record the refusal without configuring a disallowed level.
             profile = replace(profile, reasoning_effort=None)
         else:
-            reasoning_effort_error = None
-            profile = effective
+            profile = effective_reasoning_profile(profile, session_reasoning_effort)
         tool_parser = self.env.get("HEARTWOOD_VLLM_TOOL_PARSER") if managed_inference else None
         native_tool_calling = None if declared is None else declared.supports_tool_calls
         if selected_model is not None:
@@ -3417,7 +3578,7 @@ class SessionGateway:
         if model_source not in available_sources:
             raise CapabilityNotOfferedError
         try:
-            self.configure_model_source(model_source)
+            self._configure_model_source(model_source)
         except ProjectConfigError as error:
             raise ModelCatalogError(str(error)) from error
 
@@ -3438,22 +3599,37 @@ class SessionGateway:
             return connection
         if base_url is None:
             raise ModelCatalogError("Custom API requires a server URL")
-        normalized_base_url = base_url.strip().rstrip("/")
-        credential_name = connection.api_key_env or "HEARTWOOD_CUSTOM_MODEL_API_KEY"
-        runtime_token = (
-            self.credential_store.resolve(credential_name)
-            if connection.base_url == normalized_base_url
-            else None
+        normalized = base_url.strip().rstrip("/")
+        # A candidate credential belongs to its own origin until selection succeeds.
+        return custom_model_connection(
+            normalized, has_token=bool(token or self._custom_api_key(normalized))
         )
-        has_token = bool(token) or bool(self.env.get(credential_name)) or bool(runtime_token)
-        dynamic = custom_model_connection(base_url, has_token=has_token)
-        if connection != dynamic:
-            self._configure_custom_policy(dynamic)
-            if connection.base_url != dynamic.base_url:
-                self.credential_store.discard_process_value(credential_name)
-            self._model_connections[connection_id] = dynamic
-            self.model_catalog_service.invalidate(connection_id)
-        return dynamic
+
+    def _custom_api_key(self, base_url: str | None) -> str | None:
+        candidate = self.credential_store.process_value(_custom_catalog_binding(base_url))
+        if candidate is not None:
+            return candidate
+        with suppress(ModelSettingsError):
+            if self.settings_store.load().profile(
+                "custom-api"
+            ).base_url == base_url and self._custom_credential_base_url in {None, base_url}:
+                return self.credential_store.resolve("HEARTWOOD_CUSTOM_MODEL_API_KEY")
+        return self.env.get("HEARTWOOD_CUSTOM_MODEL_API_KEY")
+
+    def _activate_custom_credential(
+        self, connection: ModelConnection, previous: ModelProfile | None
+    ) -> None:
+        binding = "HEARTWOOD_CUSTOM_MODEL_API_KEY"
+        candidate = _custom_catalog_binding(connection.base_url)
+        if connection.api_key_env is not None and (
+            key := self.credential_store.process_value(candidate)
+        ):
+            self.credential_store.save(binding, key)
+            self._custom_credential_base_url = connection.base_url
+            self.credential_store.discard_process_value(candidate)
+        elif previous is None or previous.base_url != connection.base_url:
+            self.credential_store.discard_process_value(binding)
+            self._custom_credential_base_url = None
 
     def _running_managed_model_budgets(
         self, connection: ModelConnection, execution_model: str
@@ -3558,17 +3734,22 @@ class SessionGateway:
             payload["credential_status"] = subscription_status or "missing"
         return payload
 
-    def _configure_custom_policy(self, connection: ModelConnection) -> None:
+    def _custom_policy(self, connection: ModelConnection, current: PolicyProfile) -> PolicyProfile:
         if connection.catalog_endpoint is None or connection.policy_endpoint is None:
             raise ModelCatalogError("Custom API requires catalog and completion endpoints")
         if self._deployment_policy is not None:
             # Route selection never adds authority to an operator-owned ceiling.
             # Existing catalog and inference admission check the current policy.
-            return
+            return current
         adapter = select_platform_adapter(self.env)
         if "custom" not in adapter.capabilities().model_sources:
             raise CapabilityNotOfferedError
         default_policy = adapter.default_policy_profile()
+        if current.platform_id != adapter.adapter_id or current.policy_id not in {
+            default_policy.policy_id,
+            f"{adapter.adapter_id}-custom-api",
+        }:
+            return current
         credential_allowlist = default_policy.credential_allowlist
         if connection.credential_reference is not None:
             credential_allowlist = (
@@ -3580,7 +3761,7 @@ class SessionGateway:
             if connection.policy_endpoint.endswith("/chat/completions")
             else ()
         )
-        policy = default_policy.model_copy(
+        return default_policy.model_copy(
             update={
                 "policy_id": f"{adapter.adapter_id}-custom-api",
                 "allowed_model_endpoints": tuple(
@@ -3597,24 +3778,17 @@ class SessionGateway:
                     connection.catalog_endpoint,
                 ),
                 "credential_allowlist": tuple(dict.fromkeys(credential_allowlist)),
+                "allowed_data_destinations": current.allowed_data_destinations,
                 "notes": "Generic project policy for one explicitly selected Custom API route.",
             }
         )
-
-        def apply(config: ProjectConfig) -> ProjectConfig:
-            if config.platform_id != adapter.adapter_id or config.policy.policy_id not in {
-                default_policy.policy_id,
-                f"{adapter.adapter_id}-custom-api",
-            }:
-                return config
-            return replace(config, policy=policy)
-
-        self.config_store.update(apply)
 
     def _authorize_model_catalog(self, connection: ModelConnection) -> None:
         if connection.catalog_endpoint is None:
             raise ModelCatalogError("model connection does not define a catalog endpoint")
         policy = self._policy_profile()
+        if connection.connection_id == "custom-api":
+            policy = self._custom_policy(connection, policy)
         # Discovery sends no project content, so data-destination restrictions do not apply.
         catalog_policy = policy.model_copy(
             update={
@@ -3647,16 +3821,33 @@ class SessionGateway:
             raise ModelCatalogError(
                 "Custom service tokens are process-only because they are tied to a server URL"
             )
+        binding = (
+            _custom_catalog_binding(connection.base_url)
+            if connection.connection_id == "custom-api"
+            else connection.api_key_env
+        )
         try:
-            self.credential_store.save(connection.api_key_env, token, remember=remember)
+            self.credential_store.save(binding, token, remember=remember)
         except CredentialStoreError as error:
             raise ModelCatalogError(str(error)) from error
 
     def _credential_environment(self, *, strict: bool = True) -> dict[str, str]:
-        return self.credential_store.environment(
+        credential_env = self.credential_store.environment(
             tuple(self._credential_binding_ids()),
             tolerate_backend_errors=not strict,
         )
+        if self._custom_credential_base_url is None:
+            return credential_env
+        with suppress(ModelSettingsError):
+            if self.settings_store.load().profile("custom-api").base_url == (
+                self._custom_credential_base_url
+            ):
+                return credential_env
+        binding = "HEARTWOOD_CUSTOM_MODEL_API_KEY"
+        credential_env.pop(binding, None)
+        if key := self.env.get(binding):
+            credential_env[binding] = key
+        return credential_env
 
     def _credential_binding_ids(self) -> set[str]:
         bindings = {
@@ -3674,11 +3865,6 @@ class SessionGateway:
             if profile.credential_kind == "environment" and profile.api_key_env is not None
         )
         return bindings
-
-    def _require_no_active_sessions(self, change: str) -> None:
-        """Refuse a model change that restarts session services while one has work."""
-        if self._active_service_session_ids():
-            raise ModelSettingsError(f"finish or resolve active session work before {change}")
 
     @_serialized_state
     def _active_service_session_ids(self) -> tuple[str, ...]:
@@ -3815,8 +4001,18 @@ class SessionGateway:
         settings: ModelSettings,
         *,
         previous: ModelSettings | None = None,
+        policy: PolicyProfile | None = None,
     ) -> None:
-        self._require_permitted_route(settings, previous=previous)
+        self._require_permitted_route(settings, previous=previous, policy=policy)
+        if policy is not None:
+            if not isinstance(self.settings_store, ProjectModelSettingsStore):
+                self.settings_store.save(settings)
+            self.config_store.update(
+                lambda current: replace(
+                    current.with_model_selection(source, settings), policy=policy
+                )
+            )
+            return
         if isinstance(self.settings_store, ProjectModelSettingsStore):
             self.settings_store.save_selection(source, settings)
             return
@@ -3837,7 +4033,11 @@ class SessionGateway:
         )
 
     def _require_permitted_route(
-        self, settings: ModelSettings, *, previous: ModelSettings | None = None
+        self,
+        settings: ModelSettings,
+        *,
+        previous: ModelSettings | None = None,
+        policy: PolicyProfile | None = None,
     ) -> None:
         """Refuse to select a route that the policy refuses before each model call.
 
@@ -3852,7 +4052,8 @@ class SessionGateway:
             and previous.profile() == settings.profile()
         ):
             return
-        allowed = self._policy_profile().allowed_data_destinations
+        policy = self._policy_profile() if policy is None else policy
+        allowed = policy.allowed_data_destinations
         data_handling = self._route_data_handling(settings)
         if allowed is not None:
             if data_handling is None:
@@ -3864,7 +4065,9 @@ class SessionGateway:
                     f"this deployment does not permit the {data_handling.destination} "
                     "data destination"
                 )
-        decision = self._route_decision(settings.profile())
+        decision = route_policy_decision(
+            settings.profile(), policy, self._model_connections.values()
+        )
         if decision.decision != "allow":
             raise ModelSettingsError(f"the policy does not permit this route: {decision.reason}")
 
@@ -3923,6 +4126,17 @@ class SessionGateway:
         if connection is not None:
             return self._model_source_for_connection(connection)
         return "custom"
+
+
+def _custom_catalog_binding(base_url: str | None) -> str:
+    digest = hashlib.sha256((base_url or "").encode()).hexdigest().upper()
+    return f"HEARTWOOD_CUSTOM_CATALOG_{digest}"
+
+
+def _model_source_access(
+    config: ProjectConfig,
+) -> tuple[str, PolicyProfile, tuple[ModelConnection, ...]]:
+    return config.platform_id, config.policy, config.additional_connections
 
 
 def _data_handling_fields(data_handling: ModelDataHandling | None) -> dict[str, object]:

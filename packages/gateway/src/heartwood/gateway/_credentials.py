@@ -166,6 +166,10 @@ class CredentialStore:
             raise CredentialStoreError("the system credential store could not be read") from error
         return value if value and value.strip() else None
 
+    def process_value(self, binding_id: str) -> str | None:
+        """Resolve a temporary binding without querying environment or keyring credentials."""
+        return self._process_values.get(_validate_binding(binding_id))
+
     def forget(self, binding_id: str) -> None:
         """Remove process and persisted values for one project binding."""
         normalized = _validate_binding(binding_id)

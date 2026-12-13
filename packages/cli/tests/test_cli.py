@@ -61,6 +61,7 @@ from heartwood.gateway import (
     ModelCatalogError,
     ModelCatalogService,
     ModelConnection,
+    ModelProfile,
     ModelTransferError,
     ProjectConfig,
     ProjectConfigStore,
@@ -1108,6 +1109,81 @@ def test_setup_rolls_back_when_model_or_credential_input_closes(
     )
     assert "credential entry was cancelled" in capsys.readouterr().out
     assert not (token_project / ".heartwood" / "config.toml").exists()
+
+
+@pytest.mark.parametrize(
+    ("existing", "select"),
+    [(False, True), (True, True), (True, False)],
+    ids=["no-preparation", "new-selection", "inactive-profile-save"],
+)
+def test_failed_setup_preserves_other_gateway_profile_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    existing: bool,
+    select: bool,
+) -> None:
+    project = ProjectContext(tmp_path)
+    editor = RealSessionGateway(project=project, env={}, backend_id="deterministic")
+    candidate = ModelProfile(
+        profile_id="another-gateway",
+        model="openai/gpt-4o",
+        policy_endpoint="https://api.openai.com/v1/chat/completions",
+        api_key_env="OPENAI_API_KEY",
+    )
+    edited: list[ProjectConfig] = []
+    try:
+        if existing:
+            editor.connect_model(
+                "custom-api",
+                "gpt-4o",
+                token="synthetic-custom",
+                base_url="https://original.example/v1",
+                manual=True,
+            )
+        before = editor.config_store.load()
+
+        def unavailable(*_args: object) -> tuple[ProviderModel, ...]:
+            editor.save_model_profile(candidate)
+            if select:
+                editor.select_model_profile(candidate.profile_id)
+            edited.append(editor.config_store.load())
+            raise ConnectionError("synthetic discovery failure after concurrent write")
+
+        _install_deterministic_gateway(
+            monkeypatch,
+            model_catalog_service=ModelCatalogService(openai_lister=unavailable),
+            env={"OPENAI_API_KEY": "synthetic"},
+        )
+        assert (
+            _run(
+                tmp_path,
+                monkeypatch,
+                [
+                    "setup",
+                    "--model-source",
+                    "openai",
+                    "--model-id",
+                    "gpt-4o",
+                    "--non-interactive",
+                    "--yes",
+                ],
+            )
+            == 1
+        )
+        assert "Setup could not validate the model route" in capsys.readouterr().out
+        assert len(edited) == 1
+        final = editor.config_store.load()
+        assert final.model_settings.profile(candidate.profile_id) == candidate
+        if select:
+            assert final == edited[0]
+            assert final.model_settings.active_profile == candidate.profile_id
+        else:
+            assert final == before.with_model_settings(
+                before.model_settings.with_profile(candidate)
+            )
+    finally:
+        editor.stop()
 
 
 def test_carina_local_setup_rejects_an_unknown_model_without_saving_configuration(
