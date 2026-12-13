@@ -1,0 +1,545 @@
+[
+  {
+    "server_id": "catalog",
+    "label": "Data catalog",
+    "destination": {
+      "service_id": "heartwood-data",
+      "origin": "https://data.test",
+      "tools": [
+        "list_datasets",
+        "list_objects",
+        "resolve_object"
+      ],
+      "observation_tool": "get_operation",
+      "max_result_bytes": 32768,
+      "private_address": true,
+      "ca_file": "/etc/heartwood/deployment/platform-ca.crt",
+      "token_exchange": {
+        "scope": "svc-data",
+        "audience": "heartwood-data"
+      }
+    },
+    "tools": [
+      {
+        "name": "list_datasets",
+        "title": "List Datasets",
+        "description": "List up to ten of the project's datasets from ``offset`` on.\n\nEach dataset has its name, the start of its description and its number of\nobjects; list_objects lists its objects. ``next_offset`` names the offset of the\nnext datasets, or is null after the last.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "project_id": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "offset": {
+              "default": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "project_id",
+            "operation_id"
+          ],
+          "type": "object"
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "list_objects",
+        "title": "List Objects",
+        "description": "List up to ten objects of one of the project's datasets, from ``offset`` on.\n\nEach object has its DRS identifier, size, SHA-256 checksum, media type and the\npath at which workers of the project's sessions read it. ``next_offset`` names\nthe offset of the next objects, or is null after the last. A dataset the project\ndoes not have is denied.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "dataset_id": {
+              "type": "string"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            },
+            "offset": {
+              "default": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "dataset_id",
+            "project_id",
+            "operation_id"
+          ],
+          "type": "object"
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "resolve_object",
+        "title": "Resolve Object",
+        "description": "Resolve a DRS object identifier of the project to its DRS object and data path.\n\nAn identifier that names no object of the project is denied.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "object_id": {
+              "type": "string"
+            },
+            "project_id": {
+              "type": "string"
+            },
+            "operation_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "object_id",
+            "project_id",
+            "operation_id"
+          ],
+          "type": "object"
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    ]
+  },
+  {
+    "server_id": "jobs",
+    "label": "Job service",
+    "destination": {
+      "service_id": "heartwood-jobs",
+      "origin": "https://jobs.test",
+      "tools": [
+        "create_task",
+        "cancel_task"
+      ],
+      "observation_tool": "get_task",
+      "call_timeout_seconds": 60,
+      "private_address": true,
+      "ca_file": "/etc/heartwood/deployment/platform-ca.crt",
+      "operations": {
+        "capabilities_tool": "describe_operations",
+        "proposal_tool": "propose_task",
+        "cancel_tool": "cancel_task"
+      },
+      "token_exchange": {
+        "scope": "svc-jobs",
+        "audience": "heartwood-jobs"
+      }
+    },
+    "tools": [
+      {
+        "name": "create_task",
+        "title": "Create Task",
+        "description": "Run one container image on the platform's executor, once per operation identifier.\n\nInputs are project objects by DRS identifier, read below /inputs; outputs are files\nbelow /outputs, written to the project's results. The platform checks the project's\nentitlements, limits and budget, and reports a refusal as denied.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "project_id": {
+              "type": "string"
+            },
+            "operation_id": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "image": {
+              "type": "string"
+            },
+            "command": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "resources": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "description": "The hard limits of a task. ``max_runtime_seconds`` bounds the time it may run.",
+                  "properties": {
+                    "cpu_cores": {
+                      "default": 1,
+                      "maximum": 64,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "ram_gb": {
+                      "default": 1.0,
+                      "exclusiveMinimum": 0,
+                      "maximum": 512,
+                      "type": "number"
+                    },
+                    "disk_gb": {
+                      "default": 1.0,
+                      "exclusiveMinimum": 0,
+                      "maximum": 1024,
+                      "type": "number"
+                    },
+                    "gpu_type": {
+                      "anyOf": [
+                        {
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null
+                    },
+                    "gpu_count": {
+                      "default": 0,
+                      "maximum": 8,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "max_runtime_seconds": {
+                      "default": 3600,
+                      "maximum": 604800,
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "inputs": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "A project object, by DRS identifier, and the path where the task reads it.",
+                    "properties": {
+                      "object_id": {
+                        "pattern": "^([a-z0-9][a-z0-9-]{0,62})\\.([A-Za-z0-9][A-Za-z0-9_.-]{0,127})$",
+                        "type": "string"
+                      },
+                      "path": {
+                        "maxLength": 512,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "object_id",
+                      "path"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "outputs": {
+              "anyOf": [
+                {
+                  "items": {
+                    "additionalProperties": false,
+                    "description": "A file the task writes, and the name of the result object it becomes.",
+                    "properties": {
+                      "name": {
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                        "type": "string"
+                      },
+                      "path": {
+                        "maxLength": 512,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "path"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "tags": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "project_id",
+            "operation_id",
+            "name",
+            "image",
+            "command"
+          ],
+          "type": "object"
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "cancel_task",
+        "title": "Cancel Task",
+        "description": "Cancel the queued or running task of an earlier operation; report what was observed.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "project_id": {
+              "type": "string"
+            },
+            "operation_id": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+              "type": "string"
+            },
+            "target_operation_id": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "project_id",
+            "operation_id",
+            "target_operation_id"
+          ],
+          "type": "object"
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    ]
+  },
+  {
+    "server_id": "control",
+    "label": "Platform requests",
+    "destination": {
+      "service_id": "heartwood-control",
+      "origin": "https://control.test",
+      "tools": [
+        "submit_platform_change",
+        "withdraw_platform_change"
+      ],
+      "observation_tool": "get_platform_change",
+      "private_address": true,
+      "ca_file": "/etc/heartwood/deployment/platform-ca.crt",
+      "operations": {
+        "capabilities_tool": "describe_platform_operations",
+        "proposal_tool": "propose_platform_change",
+        "cancel_tool": "withdraw_platform_change"
+      },
+      "token_exchange": {
+        "scope": "svc-control",
+        "audience": "heartwood-control"
+      }
+    },
+    "tools": [
+      {
+        "name": "submit_platform_change",
+        "title": "Submit Platform Change",
+        "description": "Queue a proposed request for the person who decides it, once per operation identifier.\n\nThe observation reports it as queued while it waits.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "project_id": {
+              "type": "string"
+            },
+            "operation_id": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+              "type": "string"
+            },
+            "change": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "description": "An invitation that a session's agent may ask for, which names the researcher role.",
+                  "properties": {
+                    "project": {
+                      "pattern": "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$",
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "member.invite",
+                      "type": "string"
+                    },
+                    "role": {
+                      "const": "researcher",
+                      "default": "researcher",
+                      "type": "string"
+                    },
+                    "email": {
+                      "anyOf": [
+                        {
+                          "maxLength": 320,
+                          "pattern": "^[^@\\s]{1,64}@[^@\\s]{1,255}$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null
+                    },
+                    "any_email": {
+                      "default": false,
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "project",
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "Remove a member from a project and revoke the member's session in it.",
+                  "properties": {
+                    "project": {
+                      "pattern": "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$",
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "member.remove",
+                      "type": "string"
+                    },
+                    "researcher": {
+                      "pattern": "^r[0-9a-f]{32}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "project",
+                    "kind",
+                    "researcher"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "Ask an administrator to set the amount allocated to a project's budget.",
+                  "properties": {
+                    "project": {
+                      "pattern": "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$",
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "allocation.request",
+                      "type": "string"
+                    },
+                    "category": {
+                      "enum": [
+                        "inference",
+                        "compute"
+                      ],
+                      "type": "string"
+                    },
+                    "amount": {
+                      "pattern": "^(0|[1-9][0-9]{0,17})(\\.[0-9]{1,12})?$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "project",
+                    "kind",
+                    "category",
+                    "amount"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "required": [
+            "project_id",
+            "operation_id",
+            "change"
+          ],
+          "type": "object"
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      },
+      {
+        "name": "withdraw_platform_change",
+        "title": "Withdraw Platform Change",
+        "description": "Withdraw a waiting request of this session's requester; report what was observed.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "project_id": {
+              "type": "string"
+            },
+            "operation_id": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+              "type": "string"
+            },
+            "target_operation_id": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "project_id",
+            "operation_id",
+            "target_operation_id"
+          ],
+          "type": "object"
+        },
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": true,
+          "openWorldHint": false
+        }
+      }
+    ]
+  }
+]
