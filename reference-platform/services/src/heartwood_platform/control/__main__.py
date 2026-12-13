@@ -188,11 +188,9 @@ class RequestSettings(_Settings):
 
 
 class InvitationSettings(_Settings):
-    """How long an invitation lasts and whether it names an email address by default."""
+    """How long an invitation remains open."""
 
     lifetime_hours: int = Field(default=72, ge=1, le=24 * 30)
-    # Set when the realm verifies email addresses.
-    email_by_default: bool = False
 
 
 class ApiServerSettings(_Settings):
@@ -610,7 +608,6 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             hmac.new(researcher_key, b"heartwood-invitation-email", hashlib.sha256).digest(),
             InvitationPolicy(
                 lifetime=timedelta(hours=settings.invitations.lifetime_hours),
-                email_by_default=settings.invitations.email_by_default,
             ),
         ),
         recent_sign_in=timedelta(seconds=settings.recent_sign_in_seconds),
