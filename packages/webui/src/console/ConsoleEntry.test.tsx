@@ -35,6 +35,7 @@ const noAdministration = {
   administration: true,
   unit: "USD",
   changes: [],
+  request_kinds: [],
   projects: [],
 };
 
@@ -42,7 +43,9 @@ const mockFetch = (...answers: Array<Response | Error>) => {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     if (requestPath(input) === "/api/projects")
       return Promise.resolve(answer(200, noProjects));
-    if (requestPath(input) === "/api/requests")
+    if (
+      ["/api/requests", "/api/requests?own=true"].includes(requestPath(input))
+    )
       return Promise.resolve(answer(200, { requests: [] }));
     if (requestPath(input) === "/api/administration")
       return Promise.resolve(answer(200, noAdministration));
@@ -130,7 +133,15 @@ describe("ConsoleEntry", () => {
   });
 
   it("sends the browser to end the provider session when the console has no record", async () => {
-    const assign = vi.fn();
+    const assign = vi.fn(() => {
+      expect(screen.queryByRole("heading", { name: "Signed In" })).toBeNull();
+      expect(
+        screen.queryByRole("heading", { name: "Project Administration" }),
+      ).toBeNull();
+      expect(
+        screen.getByRole("link", { name: "End the identity provider session" }),
+      ).toHaveAttribute("href", "https://idp.test/logout");
+    });
     vi.stubGlobal("location", { assign, search: "" });
     mockFetch(
       answer(200, { name: null, csrf_token: "csrf-1" }),

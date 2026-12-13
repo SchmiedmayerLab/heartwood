@@ -72,7 +72,7 @@ export const ChangeReview = ({
   const { armed, isArmed, takesClick } = useAllowArmed(reviewKey, true);
   useEffect(() => {
     headingRef.current?.focus();
-  }, [reviewKey]);
+  }, [confirmable, reviewKey]);
   const keepInertUnfocused = (event: { preventDefault: () => void }) => {
     if (!isArmed()) event.preventDefault();
   };

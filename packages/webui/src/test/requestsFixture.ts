@@ -106,3 +106,20 @@ export const requestsFixture = (): { requests: WaitingRequest[] } => ({
     },
   ],
 });
+
+export const decisionReceipt = (
+  request: number,
+  state: "applied" | "denied",
+) => {
+  const waiting = requestsFixture().requests.find(
+    (item) => item.request === request,
+  );
+  if (waiting === undefined)
+    throw new Error(`Missing request fixture ${request}`);
+  return {
+    request,
+    operation_id: waiting.operation_id,
+    state,
+    status: state === "applied" ? "completed" : "denied",
+  };
+};

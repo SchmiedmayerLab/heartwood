@@ -24,7 +24,7 @@ export type Decision = z.infer<typeof decisionSchema>;
 
 const json = z.json();
 
-const requestSchema = z.object({
+const waitingSchema = z.object({
   request: z.number().int().nonnegative(),
   requester: z.string().min(1).max(128),
   operation_id: z.string().min(1).max(128),
@@ -39,7 +39,12 @@ const requestSchema = z.object({
   expires_at: z.iso.datetime({ offset: true }),
   stale: z.boolean(),
   current: z.record(z.string(), json).nullable(),
+});
+
+const waitingWithEffectsSchema = waitingSchema.extend({
   effects: z.array(z.string().min(1).max(500)).min(1).max(8),
+});
+const requestSchema = waitingWithEffectsSchema.extend({
   decisions: z.array(decisionSchema).min(1).max(2),
 });
 export type WaitingRequest = z.infer<typeof requestSchema>;
@@ -54,6 +59,54 @@ export const parseRequests = (body: unknown): WaitingRequest[] | null => {
   return parsed.success ? parsed.data.requests : null;
 };
 
+const ownRequestsSchema = z.object({
+  requests: z
+    .array(waitingWithEffectsSchema.extend({ state: z.literal("waiting") }))
+    .max(500),
+});
+export type OwnRequest = z.infer<typeof ownRequestsSchema>["requests"][number];
+
+export const parseOwnRequests = (body: unknown): OwnRequest[] | null => {
+  const parsed = ownRequestsSchema.safeParse(body);
+  return parsed.success ? parsed.data.requests : null;
+};
+
+/** Invitation effects describe eligibility without disclosing a named recipient. */
+export const ownRequestEffects = (request: OwnRequest): string[] =>
+  request.kind === "member.invite" ?
+    request.effects.filter((effect) => !effect.includes("@"))
+  : request.effects;
+
+const decisionReceiptSchema = z.object({
+  request: z.number().int().nonnegative(),
+  operation_id: z.string().min(1),
+  state: z.string(),
+  status: z.string(),
+  revoked: z.boolean().optional(),
+});
+
+export const readDecisionReceipt = (
+  body: unknown,
+  request: WaitingRequest,
+  decision: Decision,
+) => {
+  const receipt = decisionReceiptSchema.safeParse(body);
+  if (
+    !receipt.success ||
+    receipt.data.request !== request.request ||
+    receipt.data.operation_id !== request.operation_id
+  )
+    return null;
+  const { state, status, revoked } = receipt.data;
+  const confirms =
+    decision === "approve" ?
+      state === "applied" &&
+      status === "completed" &&
+      (request.kind !== "member.remove" || revoked !== undefined)
+    : state === "denied" && status === "denied";
+  return confirms ? receipt.data : null;
+};
+
 const kindLabels: Record<string, string> = {
   "project.request": "New project",
   "member.invite": "Invitation",
@@ -66,7 +119,9 @@ const kindLabels: Record<string, string> = {
 export const kindLabel = (kind: string): string => kindLabels[kind] ?? kind;
 
 /** Where a request comes from: the agent in a session, the console or the command line. */
-export const requestOrigin = (request: WaitingRequest): string => {
+export const requestOrigin = (
+  request: Pick<OwnRequest, "channel" | "session">,
+): string => {
   if (request.channel === "agent")
     return request.session === null ?
         "Agent"
@@ -120,7 +175,7 @@ export const staleText = (request: WaitingRequest): string => {
     : `${prefix} Since then ${changed.join(", and ")}.`;
 };
 
-const time = (value: string): string =>
+export const requestTime = (value: string): string =>
   new Date(value).toLocaleString(undefined, {
     dateStyle: "medium",
     timeStyle: "short",
@@ -168,8 +223,8 @@ export const requestView = (request: WaitingRequest): RequestView => {
       label: "Decided by",
       value: request.deciding_role === "owner" ? "Owner" : "Administrator",
     },
-    { label: "Submitted", value: time(request.submitted_at) },
-    { label: "Expires", value: time(request.expires_at) },
+    { label: "Submitted", value: requestTime(request.submitted_at) },
+    { label: "Expires", value: requestTime(request.expires_at) },
   );
   children.push("facts");
   components.push({ id: "facts", component: "Facts", items: facts });

@@ -36,6 +36,10 @@ export interface PlatformAdministration {
    */
   projects: AdministeredProject[];
   /**
+   * @maxItems 1
+   */
+  request_kinds: PlatformRequestKind[];
+  /**
    * The person's researcher identifier.
    */
   researcher: string;
@@ -56,14 +60,29 @@ export interface AdministeredProject {
   /**
    * The direct changes of this project the platform offers the person.
    *
-   * @maxItems 1
+   * @maxItems 6
    */
-  changes: "allocation.set"[];
+  changes: (
+    | "allocation.set"
+    | "member.invite"
+    | "invitation.revoke"
+    | "invitation.replace"
+    | "member.remove"
+    | "role.set"
+  )[];
+  /**
+   * @maxItems 200
+   */
+  invitations: ProjectInvitation[];
   /**
    * @maxItems 500
    */
   members: ProjectMember[];
   project_id: string;
+  /**
+   * @maxItems 4
+   */
+  request_kinds: PlatformRequestKind[];
   /**
    * The person's role in the project; null for an administrator who is not a member.
    */
@@ -80,9 +99,47 @@ export interface ProjectBudget {
   spent: string;
 }
 /**
+ * An open invitation with its issuer's researcher identifier.
+ */
+export interface ProjectInvitation {
+  allow_replace: boolean;
+  expires_at: string;
+  id: string;
+  inviter: string;
+  role: "researcher" | "owner";
+}
+/**
  * A member of a project by researcher identifier, with the member's role.
  */
 export interface ProjectMember {
+  offers?: MemberSessionOffer[] | null;
   researcher: string;
   role: "researcher" | "owner";
+  session?: boolean | null;
+}
+/**
+ * A session operation with its effects, offered to an administrator.
+ */
+export interface MemberSessionOffer {
+  /**
+   * @minItems 1
+   * @maxItems 8
+   */
+  effects: string[];
+  operation: MemberSessionOperation;
+}
+/**
+ * A stop or deletion that names the member whose session it affects.
+ */
+export interface MemberSessionOperation {
+  kind: "session.stop" | "session.delete";
+  project: string;
+  researcher: string;
+}
+/**
+ * A kind of request the caller may send, and the role of the person who decides it.
+ */
+export interface PlatformRequestKind {
+  deciding_role: string;
+  kind: string;
 }

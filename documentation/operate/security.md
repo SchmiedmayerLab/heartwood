@@ -439,7 +439,8 @@ A request that an agent sent is shown as text and facts, never as a view of the 
 An invitation request names its recipient's address only to its decider; an administrator who may only deny it sees whether it is bound to an address.
 The code of an invitation that an approval issues reaches the page only in the answer to that approval, is shown once, and stays in the page's memory until the person closes it.
 A sign-out, a reload, leaving the page or the end of the console session removes it for good; while a code is shown, the browser asks before a reload or a navigation away from the page.
-When a sign-out continues at the identity provider and the person stays on the page at the browser's question, the code is removed with the page's next request, because the sign-out has already ended the console session.
+The console removes the code and signs out locally before opening the identity provider's sign-out page.
+If the browser cancels that navigation, the signed-out console keeps a link to finish signing out at the provider.
 The page waits 75 seconds for a decision's answer, longer than the console waits for the control service, and treats a decision without an answer as lost.
 When the answer to an invitation approval is lost, the page does not send the approval again, because the invitation may have been issued; an owner of the project or an administrator can revoke an open invitation.
 
