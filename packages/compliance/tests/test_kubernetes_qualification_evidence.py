@@ -579,7 +579,7 @@ def test_the_session_is_launched_with_a_console_token_of_its_researcher(
                 ("secret", "keycloak-researchers", "heartwood-platform"): {
                     "data": {"researcher-one": encoded("synthetic-password")}
                 },
-                ("secret", "hw-gw-0123456789abcdef", "heartwood-sessions"): {
+                ("secret", f"hw-gw-{launch['session']}", "heartwood-sessions"): {
                     "data": {"launch.json": encoded(json.dumps(launch))}
                 },
             }[(kind, name, namespace)]
