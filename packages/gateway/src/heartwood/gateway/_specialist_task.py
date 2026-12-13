@@ -35,9 +35,9 @@ from openhands.tools.task.manager import (
 )
 from pydantic import Field
 
-from heartwood.core_adapter import BackendErrorCode, backend_error_message
+from heartwood.core_adapter import backend_error_message
 from heartwood.core_adapter.research_review import research_review_instructions
-from heartwood.gateway._openhands_context_budget import condenser_token_limit, fixed_prompt_error
+from heartwood.gateway._openhands_context_budget import fixed_prompt_error
 from heartwood.gateway._openhands_persistence import ContentMinimizedLocalFileStore
 from heartwood.schemas.execution import NativeTaskExecution
 from heartwood.schemas.experiments import ExperimentRecord
@@ -110,16 +110,11 @@ class _InterruptibleSpecialistConversation(LocalConversation):
                 llm = agent.llm
                 if llm.max_input_tokens is None:
                     await llm.aresolve_runtime_metadata()
-                limit = condenser_token_limit(llm, condenser.max_tokens)
-                error = (
-                    BackendErrorCode.MODEL_CONFIGURATION_INVALID
-                    if limit is None
-                    else fixed_prompt_error(
-                        self.state.active_branch(),
-                        llm,
-                        keep_first=condenser.keep_first,
-                        limit=limit,
-                    )
+                error = fixed_prompt_error(
+                    self.state.active_branch(),
+                    llm,
+                    keep_first=condenser.keep_first,
+                    configured_limit=condenser.max_tokens,
                 )
                 if error is not None:
                     raise ValueError(f"{error.value}: {backend_error_message(error)}")
