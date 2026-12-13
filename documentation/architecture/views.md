@@ -50,7 +50,7 @@ Every component schema is closed, and the catalog declares no functions and no p
 | `Reference` | Typed `target` (project, session, file, artifact, experiment, operation or audit entry) with `id`, optional `title` | Link that trusted code resolves | Kind, identifier and title | Kind, identifier and title |
 | `TextField` | `label`, `placeholder`, bound `value`, `variant` `shortText`, `longText` or `number` | Grove `Input` or `Textarea` in `Field` | Label with the current value | Text widget |
 | `CheckBox` | `label`, bound boolean `value` | Grove `Checkbox` | Checkbox mark and label | Checkbox widget |
-| `ChoicePicker` | Optional `label`, `variant` `mutuallyExclusive` or `multipleSelection`, fixed `options`, bound `value` | Grove `RadioGroup`, `Select` or `CheckboxGroup` | Marked options | Radio buttons or multiple selection |
+| `ChoicePicker` | Optional `label`, `variant` `mutuallyExclusive` or `multipleSelection`, fixed `options` with values of 1 to 256 characters, bound `value` | Grove `RadioGroup`, `Select` or `CheckboxGroup` | Marked options | Radio buttons or multiple selection |
 | `Control` | `label` and one typed `request` | Grove `Button` | Numbered option naming its effect | Button |
 
 A reference that the viewer may not see renders as unavailable and shows neither its title nor its identifier.
@@ -129,7 +129,7 @@ Input components write only to the view's local data model; their values reach n
 
 Validation at write, `validate_view`, runs in a fixed order, and a document passes only when every step passes:
 
-1. Heartwood's limits on the raw document, then strict JSON parsing that refuses duplicate keys and non-finite numbers.
+1. Heartwood's limits on the raw document, then strict JSON parsing that refuses duplicate keys and checks numeric tokens before accepting rounded values.
 2. The message type check, which accepts only one `createSurface` message.
 3. Structural A2UI validation with [`a2ui-core`](https://github.com/a2ui-project/a2ui/tree/main/python/a2ui_core), using only the Heartwood catalog, strict validation and a new processor for each document.
 4. The profile rules for the view's origin.
@@ -144,9 +144,17 @@ The `a2ui` extra of `heartwood-schemas` installs `a2ui-core`, pinned to one exac
 Without the extra, validation at write fails closed.
 The terminal and notebook renderers parse recorded views with the same models and do not use `a2ui-core`.
 
+`validate_view` accepts raw message JSON, and `ViewRecord.model_validate_json` accepts raw record JSON.
+Both entry points refuse duplicate keys, check numeric tokens for the magnitude limit, and refuse nonzero numbers that would round to zero.
+Pydantic's generic adapters and validation of decoded objects apply the profile to the values available after decoding.
+The exported profile schema and the catalog's `#/$defs/ViewDataModel` schema constrain object keys, array lengths, string lengths, and numeric magnitudes throughout the data model.
+The standard A2UI message schema leaves the initial data model open.
+
 ## Rendering
 
 Each interface renders a view from the recorded document with trusted code, and the profile defines the rendering of every component in the catalog table.
+Metrics and numeric table cells display integral values without a fraction and other numbers in positional notation, such as `0.0000001`.
+Terminal table cells use scientific notation when the positional form exceeds the cell width.
 The terminal renderer produces plain text lines and the notebook renderer `ipywidgets`, both through `display_safe_text`, so markup, control characters and ANSI sequences render as inert, visible text.
 The notebook builds HTML only from escaped strings and shows input labels as escaped HTML, because `ipywidgets` typesets input descriptions as math.
 Agent and service views render in a marked frame with a header that names their origin; in the terminal, every line of the view carries the frame and is wrapped inside it to the width the caller passes.
