@@ -101,7 +101,8 @@ def present_view_tool() -> ClientToolSpec:
         '{"kind": "platform-request", "operation", "arguments"?}.\n'
         # The refusal that applies a view limit names it.
         "The same surfaceId replaces a view. "
-        '"Tool call dispatched to client." means it is shown; refusals end the turn.\n'
+        '"Tool call dispatched to client." means it is shown; a refusal says if you may '
+        "call again.\n"
         "Parts (? optional):\n" + "\n".join(summaries)
     )
     return ClientToolSpec(

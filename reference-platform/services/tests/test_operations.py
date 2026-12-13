@@ -68,9 +68,9 @@ def _operation(kind: str, actor: str) -> dict[str, Any]:
             "kind": kind,
             "project": "demo",
             "role": "researcher",
-            "email": None,
-            "any_email": False,
+            "email": "recipient@example.invalid",
         },
+        "invitation.replace": {"kind": kind, "project": "demo", "invitation": "0" * 16},
         "invitation.revoke": {"kind": kind, "project": "demo", "invitation": "0" * 16},
         "member.remove": {"kind": kind, "project": "demo", "researcher": _id(_TARGET)},
         "role.set": {"kind": kind, "project": "demo", "researcher": _id(_TARGET), "role": "owner"},
@@ -89,7 +89,13 @@ def _allowed(role: str, token: str, kind: str) -> bool:
         return True
     if kind in {"project.create", "allocation.set"}:
         return False
-    if kind in {"member.invite", "invitation.revoke", "member.remove", "role.set"}:
+    if kind in {
+        "member.invite",
+        "invitation.revoke",
+        "invitation.replace",
+        "member.remove",
+        "role.set",
+    }:
         return role == "owner"
     return True
 
@@ -100,8 +106,8 @@ def _sent(recorded: object) -> object:
     issued = recorded.get("kind") == "member.invite"
     sent = {key: value for key, value in recorded.items() if not (issued and key == "invitation")}
     if "email_bound" in sent:
-        assert sent.pop("email_bound") is False
-        sent["email"] = None
+        assert sent.pop("email_bound") is True
+        sent["email"] = "recipient@example.invalid"
     return sent
 
 
@@ -134,11 +140,11 @@ def test_every_role_and_token_kind_is_decided_for_every_kind(
             ]
         )
     body = _operation(kind, subject_session)
-    if kind == "invitation.revoke":
+    if kind in {"invitation.revoke", "invitation.replace"}:
         # An open invitation of demo, issued without an entry of its own.
         with platform.registry.change() as state:
             body["invitation"] = platform.invitations.create(
-                state, "demo", "researcher", None, _OWNER
+                state, "demo", "researcher", "recipient@example.invalid", subject
             ).invitation
 
     response = platform.client.post(
@@ -162,6 +168,7 @@ def test_every_role_and_token_kind_is_decided_for_every_kind(
         "project.create",
         "member.invite",
         "invitation.revoke",
+        "invitation.replace",
         "role.set",
         "allocation.set",
     }:
