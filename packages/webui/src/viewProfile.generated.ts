@@ -47,7 +47,8 @@ export type ControlRequest =
 export type ControlArgument = InputString | ViewNumber | boolean | DataBinding;
 export type InputString = string;
 export type RequestName = string;
-export type JsonValue = any;
+export type ViewDataValue =
+  ViewDataModel1 | ViewDataValue[] | string | number | boolean | null;
 
 /**
  * One A2UI 1.0 createSurface message of Heartwood's profile heartwood.view.v1. This schema covers structure; the profile also limits sizes, resolves bindings, and refuses URLs, markup and credential phrases in agent and service views.
@@ -66,12 +67,7 @@ export interface CreateSurface {
    * @maxItems 200
    */
   components: ViewComponent[];
-  /**
-   * Keys match [A-Za-z0-9_-]{1,64}; never start with @.
-   */
-  dataModel?: {
-    [k: string]: JsonValue;
-  };
+  dataModel?: ViewDataModel;
   /**
    * Names the view within its session; the gateway derives renderer surface IDs.
    */
@@ -389,4 +385,13 @@ export interface CommandRequest {
  */
 export interface DataBinding3 {
   "@path": string;
+}
+/**
+ * Keys match [A-Za-z0-9_-]{1,64}; never start with @.
+ */
+export interface ViewDataModel {
+  [k: string]: ViewDataValue;
+}
+export interface ViewDataModel1 {
+  [k: string]: ViewDataValue;
 }

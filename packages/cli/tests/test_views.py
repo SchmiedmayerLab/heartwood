@@ -88,6 +88,31 @@ def test_references_show_a_title_only_when_visible() -> None:
     assert shown.count("File: unavailable") == 2
 
 
+def test_small_numbers_remain_distinct_in_framed_table_cells() -> None:
+    document = json.loads((_FIXTURES / "agent-analysis-summary.json").read_text())
+    data = document["message"]["createSurface"]["dataModel"]
+    data["arms"] = [
+        {"arm": "Control", "n": 120, "mean_age": 1e-23},
+        {"arm": "Treatment", "n": 120, "mean_age": 2e-23},
+        {"arm": "Other", "n": 120, "mean_age": 1e-07},
+        {"arm": "Precise", "n": 120, "mean_age": -1.2345678901234567e-200},
+    ]
+    lines = view_lines(ViewRecord.model_validate(document))
+    assert lines[0].startswith("┌ Agent view:")
+    assert lines[-1] == "└"
+    rows = [
+        line.split()
+        for line in lines
+        if line.startswith(("│ Control", "│ Treatment", "│ Other", "│ Precise"))
+    ]
+    assert rows == [
+        ["│", "Control", "120", "1e-23"],
+        ["│", "Treatment", "120", "2e-23"],
+        ["│", "Other", "120", "0.0000001"],
+        ["│", "Precise", "120", "-1.2345678901234567e-200"],
+    ]
+
+
 def test_agent_and_service_views_are_framed_and_named() -> None:
     agent = view_lines(_record("agent-analysis-summary"))
     assert agent[0] == "┌ Agent view: composed by the agent, not verified by Heartwood"
