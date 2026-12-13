@@ -157,10 +157,7 @@ export const viewProfileJsonSchema = {
           minItems: 1,
           type: "array",
         },
-        dataModel: {
-          additionalProperties: { $ref: "#/$defs/JsonValue" },
-          type: "object",
-        },
+        dataModel: { $ref: "#/$defs/ViewDataModel", type: "object" },
         surfaceId: { $ref: "#/$defs/Identifier" },
       },
       required: ["surfaceId", "catalogId", "components"],
@@ -219,7 +216,6 @@ export const viewProfileJsonSchema = {
     },
     Identifier: { pattern: "^[A-Za-z0-9_-]{1,64}$", type: "string" },
     InputString: { maxLength: 256, type: "string" },
-    JsonValue: {},
     ListComponent: {
       additionalProperties: false,
       properties: {
@@ -509,6 +505,29 @@ export const viewProfileJsonSchema = {
         { $ref: "#/$defs/TimelineComponent" },
         { $ref: "#/$defs/ReferenceComponent" },
         { $ref: "#/$defs/ControlComponent" },
+      ],
+    },
+    ViewDataModel: {
+      additionalProperties: { $ref: "#/$defs/ViewDataValue" },
+      propertyNames: { pattern: "^[A-Za-z0-9_-]{1,64}$(?![\\s\\S])" },
+      type: "object",
+    },
+    ViewDataValue: {
+      anyOf: [
+        { $ref: "#/$defs/ViewDataModel" },
+        {
+          items: { $ref: "#/$defs/ViewDataValue" },
+          maxItems: 200,
+          type: "array",
+        },
+        { maxLength: 2000, type: "string" },
+        {
+          maximum: 1000000000000000,
+          minimum: -1000000000000000,
+          type: "number",
+        },
+        { type: "boolean" },
+        { type: "null" },
       ],
     },
     ViewNumber: {
