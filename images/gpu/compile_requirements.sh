@@ -14,6 +14,7 @@ uv pip compile \
   --generate-hashes \
   --emit-index-url \
   --exclude-newer 2026-11-06T00:00:00Z \
+  --exclude-newer-package filelock=2026-12-13T04:22:00Z \
   --override images/gpu/vllm-overrides.txt \
   --exclude images/gpu/vllm-exclusions.txt \
   --custom-compile-command "bash images/gpu/compile_requirements.sh" \
