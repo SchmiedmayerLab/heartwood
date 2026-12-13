@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.applications import Starlette
 
 from heartwood_platform.common.kubernetes import Kubernetes, in_cluster_client
-from heartwood_platform.common.serving import TlsSettings, serve
+from heartwood_platform.common.serving import TlsSettings, access_without_query, serve
 from heartwood_platform.common.subjects import Subject
 from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
 from heartwood_platform.control.administration import Administration
@@ -619,6 +619,18 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         recent_sign_in=timedelta(seconds=settings.recent_sign_in_seconds),
         configured_projects=configured_projects,
     )
+    requests = Requests(
+        registry,
+        journal,
+        operations,
+        ledger,
+        lambda subject: researcher_id(issuer, subject, researcher_key),
+        RequestLimits(
+            per_session=settings.requests.waiting_per_session,
+            per_requester=settings.requests.waiting_per_requester,
+            lifetime=timedelta(hours=settings.requests.lifetime_hours),
+        ),
+    )
     application = create_app(
         launches,
         ResearcherTokens(
@@ -651,20 +663,13 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             lambda subject: researcher_id(issuer, subject, researcher_key),
         ),
         administration=Administration(
-            registry, ledger, lambda subject: researcher_id(issuer, subject, researcher_key)
-        ),
-        requests=Requests(
             registry,
-            journal,
-            operations,
             ledger,
             lambda subject: researcher_id(issuer, subject, researcher_key),
-            RequestLimits(
-                per_session=settings.requests.waiting_per_session,
-                per_requester=settings.requests.waiting_per_requester,
-                lifetime=timedelta(hours=settings.requests.lifetime_hours),
-            ),
+            requests,
+            operations.invitations,
         ),
+        requests=requests,
     )
     if configured is None or gateways is None or limits is None:
         return application, None
@@ -685,6 +690,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
 def main() -> None:
     """Serve the control service with the configuration file named on the command line."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    logging.getLogger("uvicorn.access").addFilter(access_without_query)
     settings = Settings.model_validate_json(Path(sys.argv[1]).read_text(encoding="utf-8"))
     application, culler = build(settings, Kubernetes(in_cluster_client()))
     if culler is not None and settings.gateways is not None:

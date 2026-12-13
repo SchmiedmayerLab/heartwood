@@ -20,11 +20,25 @@ from typing import Annotated, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+from heartwood.schemas._planning_contract import PlatformRequestKind
+
 __all__ = [
     "AdministeredProject",
+    "MemberSessionOffer",
+    "MemberSessionOperation",
     "PlatformAdministration",
     "ProjectBudget",
+    "ProjectInvitation",
     "ProjectMember",
+]
+
+ProjectChange = Literal[
+    "allocation.set",
+    "member.invite",
+    "invitation.revoke",
+    "invitation.replace",
+    "member.remove",
+    "role.set",
 ]
 
 _Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
@@ -45,11 +59,43 @@ class _AdministrationRecord(BaseModel):
     )
 
 
+class MemberSessionOperation(_AdministrationRecord):
+    """A stop or deletion that names the member whose session it affects."""
+
+    kind: Literal["session.stop", "session.delete"]
+    project: _Project
+    researcher: _Identifier
+
+
+class MemberSessionOffer(_AdministrationRecord):
+    """A session operation with its effects, offered to an administrator."""
+
+    operation: MemberSessionOperation
+    effects: Annotated[
+        tuple[Annotated[str, Field(min_length=1, max_length=512)], ...],
+        Field(min_length=1, max_length=8),
+    ]
+
+
 class ProjectMember(_AdministrationRecord):
     """A member of a project by researcher identifier, with the member's role."""
 
     researcher: _Identifier
     role: Literal["researcher", "owner"]
+    session: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    offers: Annotated[tuple[MemberSessionOffer, ...], Field(max_length=2)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class ProjectInvitation(_AdministrationRecord):
+    """An open invitation with its issuer's researcher identifier."""
+
+    id: Annotated[str, Field(pattern=r"^[0-9a-f]{16}$")]
+    role: Literal["researcher", "owner"]
+    inviter: _Identifier
+    expires_at: AwareDatetime
+    allow_replace: bool
 
 
 class ProjectBudget(_AdministrationRecord):
@@ -72,9 +118,11 @@ class AdministeredProject(_AdministrationRecord):
     )
     members: Annotated[tuple[ProjectMember, ...], Field(max_length=500)]
     budgets: Annotated[tuple[ProjectBudget, ...], Field(max_length=2)]
-    changes: Annotated[tuple[Literal["allocation.set"], ...], Field(max_length=1)] = Field(
+    changes: Annotated[tuple[ProjectChange, ...], Field(max_length=6)] = Field(
         description="The direct changes of this project the platform offers the person."
     )
+    invitations: Annotated[tuple[ProjectInvitation, ...], Field(max_length=200)]
+    request_kinds: Annotated[tuple[PlatformRequestKind, ...], Field(max_length=4)]
 
     @model_validator(mode="after")
     def _unique(self) -> Self:
@@ -103,6 +151,7 @@ class PlatformAdministration(_AdministrationRecord):
     changes: Annotated[tuple[Literal["project.create"], ...], Field(max_length=1)] = Field(
         description="The direct changes outside a project the platform offers the person."
     )
+    request_kinds: Annotated[tuple[PlatformRequestKind, ...], Field(max_length=1)]
     projects: Annotated[tuple[AdministeredProject, ...], Field(max_length=200)]
 
     @model_validator(mode="after")
@@ -113,7 +162,15 @@ class PlatformAdministration(_AdministrationRecord):
         if sum(len(project.members) for project in self.projects) > 5000:
             raise ValueError("the document lists at most 5000 members")
         if not self.administration and (
-            self.changes or any(project.changes for project in self.projects)
+            self.changes
+            or self.request_kinds
+            or any(project.changes or project.request_kinds for project in self.projects)
         ):
             raise ValueError("without administration no change is offered")
+        if not self.administrator and any(
+            member.session is not None or member.offers is not None
+            for project in self.projects
+            for member in project.members
+        ):
+            raise ValueError("only an administrator sees member sessions and their offers")
         return self

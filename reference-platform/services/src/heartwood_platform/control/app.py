@@ -479,6 +479,9 @@ def create_app(
     def pending_requests(request: Request) -> Response:
         service = offered_requests()
         caller = _caller(researchers, request)
+        own = request.query_params.getlist("own")
+        if own not in ([], ["true"], ["false"]):
+            return _error(422, "own must be true or false")
         return JSONResponse(
             {
                 "requests": [
@@ -487,7 +490,7 @@ def create_app(
                         "effects": list(service.effects(item.request.change, item.request.basis)),
                         "decisions": list(item.decisions),
                     }
-                    for item in service.pending(caller)
+                    for item in service.pending(caller, own=own == ["true"])
                 ]
             }
         )
@@ -500,14 +503,10 @@ def create_app(
         return JSONResponse({**service.json(decided), **reported})
 
     def open_invitations(request: Request) -> Response:
-        if operations is None or operations.invitations is None:
+        if operations is None:
             raise AuthenticationError("no invitations are offered")
         caller = _caller(researchers, request)
         project = _PROJECT_ID.validate_python(request.path_params["project"])
-        if not isinstance(caller, ConsoleUser) or not operations.may_manage_members(
-            caller.subject, project
-        ):
-            return _error(403, "the invitations of a project need its owner or an administrator")
         return JSONResponse(
             {
                 "invitations": [
@@ -519,7 +518,7 @@ def create_app(
                         "created_at": item.created_at.isoformat(),
                         "expires_at": item.expires_at.isoformat(),
                     }
-                    for item in operations.invitations.open(project)
+                    for item in operations.open_invitations(caller, project)
                 ]
             }
         )

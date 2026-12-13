@@ -29,7 +29,17 @@ from heartwood_platform.control.requests import DecisionBody, PlatformRequest
 from httpx2 import Response
 from test_control_app import _ALICE, _BOB, Platform, _id
 from test_operations import _ADMIN, _OUTSIDER, _OWNER, _platform
-from test_requests import _REMOVE, _ROLE, _decide, _propose, _request, _session, _since, _submit
+from test_requests import (
+    _REMOVE,
+    _ROLE,
+    _decide,
+    _propose,
+    _quote,
+    _request,
+    _session,
+    _since,
+    _submit,
+)
 
 _EMAIL = "Invitee@Example.invalid"
 
@@ -582,15 +592,19 @@ def test_a_member_who_left_and_joined_again_makes_an_earlier_request_stale(
         "requester_since": _since(platform, _ALICE),
     }
     # A new proposal about the current membership is accepted.
-    assert _propose(platform, platform.console(_ALICE), _REMOVE).status_code == 200
-    assert _submit(platform, platform.console(_ALICE), _REMOVE).status_code == 200
+    console = platform.console(_ALICE)
+    quote = _quote(_propose(platform, console, _REMOVE))
+    assert _submit(platform, console, _REMOVE, proposal_sha256=quote).status_code == 200
 
 
 @pytest.mark.parametrize("outcome", ["deny", "withdraw"])
 def test_a_closed_invitation_request_keeps_no_address(platform: Platform, outcome: str) -> None:
     console = platform.console(_ALICE)
     change = {"kind": "member.invite", "project": "demo", "email": _EMAIL}
-    request = _request(platform, console, change, operation_id="operation-1")
+    quote = _quote(_propose(platform, console, change))
+    submitted = _submit(platform, console, change, "operation-1", proposal_sha256=quote)
+    assert submitted.status_code == 200
+    request = submitted.json()
     # The requester in the console sees the address of their waiting request.
     assert request["change"]["email"] == _EMAIL
     if outcome == "deny":
@@ -604,7 +618,7 @@ def test_a_closed_invitation_request_keeps_no_address(platform: Platform, outcom
         assert withdrawn.status_code == 200
     assert _EMAIL.encode() not in _stored(platform)
     # A repeated submission still finds the request by its keyed digest.
-    repeated = _submit(platform, console, change, "operation-1")
+    repeated = _submit(platform, console, change, "operation-1", proposal_sha256=quote)
     assert repeated.status_code == 200
     assert repeated.json()["change"]["email_bound"] is True
 
@@ -706,6 +720,36 @@ def test_only_owners_and_administrators_list_invitations(platform: Platform, cal
     }[caller]
     listed = platform.client.get("/v1/projects/demo/invitations", headers=headers)
     assert listed.status_code == 403
+
+
+def test_standalone_invitation_authorization_and_listing_share_the_registry_transaction(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = _invite(platform, _OWNER)
+    assert created.status_code == 200
+    original = platform.registry.change
+    transactions = []
+
+    @contextmanager
+    def change() -> Iterator[RegistryState]:
+        with original() as state:
+            transactions.append(state)
+            yield state
+
+    monkeypatch.setattr(platform.registry, "change", change)
+    endpoint = "/v1/projects/demo/invitations"
+    headers = platform.console(_OWNER)
+    listed = platform.client.get(endpoint, headers=headers)
+    assert listed.status_code == 200
+    assert listed.json()["invitations"][0]["invitation"] == created.json()["invitation"]["id"]
+    assert len(transactions) == 1
+
+    with original() as state:
+        state.set_role(_OWNER, "demo", "researcher")
+    refused = platform.client.get(endpoint, headers=headers)
+    assert refused.status_code == 403
+    assert "invitations" not in refused.json()
+    assert len(transactions) == 2
 
 
 def test_a_requester_who_left_and_joined_again_makes_their_request_stale(

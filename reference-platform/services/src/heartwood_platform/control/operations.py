@@ -32,7 +32,12 @@ from heartwood_platform.common.tokens import SIGN_IN_NOT_RECENT, ConsoleUser, Re
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
 from heartwood_platform.control.effects import operation_effects
 from heartwood_platform.control.idle import StopReason
-from heartwood_platform.control.invitations import InvitationRedeemedError, Invitations, Issued
+from heartwood_platform.control.invitations import (
+    InvitationRedeemedError,
+    Invitations,
+    Issued,
+    OpenInvitation,
+)
 from heartwood_platform.control.journal import Channel, Journal, Outcome
 from heartwood_platform.control.launch import LaunchService, NoSessionError
 from heartwood_platform.control.litellm import InferenceGatewayError
@@ -201,7 +206,17 @@ _OWNER_KINDS = frozenset(
 )
 _NO_OPEN_INVITATION = "no open invitation"
 # Kinds whose effects a proposal states before the console sends them.
-PROPOSED_KINDS = frozenset({"project.create", "allocation.set"})
+PROPOSED_KINDS = frozenset(
+    {
+        "project.create",
+        "allocation.set",
+        "member.invite",
+        "member.remove",
+        "role.set",
+        "invitation.revoke",
+        "invitation.replace",
+    }
+)
 
 
 def journaled(operation: Mapping[str, object]) -> dict[str, object]:
@@ -380,10 +395,22 @@ class Operations:
         if project in self._configured_projects:
             raise OperationRefusedError(409, "the project is configured in the chart")
 
-    def may_manage_members(self, subject: str, project: str) -> bool:
-        """Return whether a subject owns a project or holds the administrator role."""
+    def open_invitations(
+        self, caller: ConsoleUser | Researcher, project: str
+    ) -> list[OpenInvitation]:
+        """Check the caller's authority and list open invitations in one transaction."""
+        invitations = self.invitations
+        if invitations is None:
+            raise OperationRefusedError(401, "no invitations are offered")
         with self._registry.change() as state:
-            return state.is_administrator(subject) or state.role(subject, project) == "owner"
+            if not isinstance(caller, ConsoleUser) or (
+                not state.is_administrator(caller.subject)
+                and state.role(caller.subject, project) != "owner"
+            ):
+                raise OperationRefusedError(
+                    403, "the invitations of a project need its owner or an administrator"
+                )
+            return invitations.open(project, state=state)
 
     def researcher_id(self, subject: str) -> str:
         """Return the researcher identifier of a subject."""
@@ -410,8 +437,7 @@ class Operations:
         recorded = journaled(operation.model_dump(mode="json"))
         # The researcher an operation names is resolved before the transaction, which
         # holds the database's write lock.
-        named = getattr(operation, "researcher", None)
-        target = caller.subject if named in (None, actor) else self._subject(named)
+        target = self._target(operation, caller, actor)
         acting = operation.kind in _ACTING_KINDS
 
         def append(
@@ -484,6 +510,7 @@ class Operations:
         if operation.kind not in PROPOSED_KINDS:
             raise OperationRefusedError(422, f"the platform proposes no {operation.kind}")
         actor = self._researcher_id(caller.subject)
+        target = self._target(operation, caller, actor)
         allocated: str | None = None
         refusal: OperationRefusedError | None = None
         try:
@@ -493,7 +520,7 @@ class Operations:
                         Ledger.allocated(state.connection, operation.project, operation.category),
                         "f",
                     )
-                refusal = self._refusal(operation, caller, actor, caller.subject, state, None, {})
+                refusal = self._refusal(operation, caller, actor, target, state, None, {})
                 raise _ProposalEndedError
         except _ProposalEndedError:
             pass
@@ -575,6 +602,12 @@ class Operations:
         except OperationRefusedError as refused:
             return refused
         return None
+
+    def _target(
+        self, operation: Operation, caller: Researcher | ConsoleUser, actor: str
+    ) -> str | None:
+        named = getattr(operation, "researcher", None)
+        return caller.subject if named in (None, actor) else self._subject(named)
 
     def _subject(self, researcher: str) -> str | None:
         try:

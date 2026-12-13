@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-import json
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -18,17 +18,11 @@ from heartwood_platform.control.__main__ import ProjectSettings
 from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.registry import Project
 from test_control_app import _ALICE, _BOB, _NOW, Platform, _id
+from test_invitations import _redeem
 from test_operations import _ADMIN, _FORMER, _OUTSIDER, _OWNER, _platform
 
 from heartwood.schemas.platform_administration import PlatformAdministration
 
-_FIXTURE = (
-    Path(__file__).resolve().parents[3]
-    / "fixtures"
-    / "synthetic"
-    / "platform-contract"
-    / "platform-administration.json"
-)
 _CREATE = {
     "kind": "project.create",
     "project": "fresh",
@@ -36,6 +30,13 @@ _CREATE = {
     "policy_ref": "policy-1",
 }
 _ALLOCATE = {"kind": "allocation.set", "project": "demo", "category": "compute", "amount": "70"}
+_INVITE = {
+    "kind": "member.invite",
+    "project": "demo",
+    "role": "researcher",
+    "email": "new@example.test",
+}
+_MEMBER_CHANGES = {"member.invite", "invitation.revoke", "member.remove", "role.set"}
 _STALE = int(_NOW.timestamp()) - 901
 
 
@@ -60,22 +61,25 @@ def _projects(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
 # The document
 
 
-def test_an_administrator_sees_every_project_with_the_changes_offered() -> None:
-    document = _fixture_document()
-    assert document == json.loads(_FIXTURE.read_text(encoding="utf-8"))
-
-
-def _fixture_document() -> dict[str, Any]:
-    """The document of the shared fixture, built from a registry in its state."""
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as directory:
-        platform = _platform(Path(directory))
-        with platform.registry.change() as state:
-            state.add_member(_ADMIN, "demo", "owner")
-            state.create_project(Project("fresh", "grant-f", "policy-1"))
-            Ledger.set_allocation(state.connection, Allocation("demo", "compute", Decimal("40")))
-        return _document(platform, _ADMIN)
+def test_an_administrator_sees_budgets_and_projects_without_members(platform: Platform) -> None:
+    with platform.registry.change() as state:
+        state.add_member(_ADMIN, "demo", "owner")
+        state.create_project(Project("fresh", "grant-f", "policy-1"))
+        Ledger.set_allocation(state.connection, Allocation("demo", "compute", Decimal("40")))
+    document = _document(platform, _ADMIN)
+    projects = _projects(document)
+    assert list(projects) == ["demo", "fresh", "other"]
+    assert projects["demo"]["role"] == "owner"
+    assert document["unit"] == "USD"
+    assert projects["demo"]["budgets"][0] == {
+        "category": "compute",
+        "allocated": "40",
+        "reserved": "0",
+        "spent": "0",
+        "available": "40",
+    }
+    assert projects["fresh"]["members"] == projects["fresh"]["budgets"] == []
+    assert document["request_kinds"] == []
 
 
 @pytest.mark.parametrize(
@@ -87,7 +91,7 @@ def _fixture_document() -> dict[str, Any]:
         (_OUTSIDER, [], {}),
     ],
 )
-def test_each_person_sees_their_projects_and_only_an_administrator_is_offered_changes(
+def test_each_person_sees_their_projects_and_the_changes_their_role_allows(
     platform: Platform, subject: str, projects: list[str], roles: dict[str, str | None]
 ) -> None:
     document = _document(platform, subject)
@@ -98,11 +102,16 @@ def test_each_person_sees_their_projects_and_only_an_administrator_is_offered_ch
     assert document["administration"] is True
     assert document["changes"] == (["project.create"] if administrator else [])
     for project in document["projects"]:
-        assert project["changes"] == (["allocation.set"] if administrator else [])
+        direct = set(project["changes"])
+        assert ("allocation.set" in direct) is administrator
+        assert (direct & _MEMBER_CHANGES) == (
+            _MEMBER_CHANGES if administrator or project["role"] == "owner" else set()
+        )
     if "demo" in projects:
         demo = _projects(document)["demo"]
         # Owners come first, then researchers, each by identifier.
-        assert demo["members"][0] == {"researcher": _id(_OWNER), "role": "owner"}
+        assert demo["members"][0]["researcher"] == _id(_OWNER)
+        assert demo["members"][0]["role"] == "owner"
         researchers = [member["researcher"] for member in demo["members"][1:]]
         assert researchers == sorted(researchers)
         assert {member["researcher"] for member in demo["members"]} == {
@@ -122,11 +131,108 @@ def test_a_former_member_no_longer_sees_the_project(platform: Platform) -> None:
 
 def test_the_values_mode_shows_the_projects_without_any_change(tmp_path: Path) -> None:
     platform = _platform(tmp_path, managed=False)
+    platform.launch(_BOB, "demo")
     document = _document(platform, _ADMIN)
     assert document["administration"] is False
     assert document["changes"] == []
     assert [project["changes"] for project in document["projects"]] == [[], []]
+    assert document["request_kinds"] == []
+    assert all(
+        not project["request_kinds"] and not project["invitations"]
+        for project in document["projects"]
+    )
+    demo = _projects(document)["demo"]
+    bob = next(member for member in demo["members"] if member["researcher"] == _id(_BOB))
+    assert {offer["operation"]["kind"] for offer in bob["offers"]} == {
+        "session.stop",
+        "session.delete",
+    }
     assert len(document["projects"]) == 2
+
+
+def _invite(platform: Platform, issuer: str) -> dict[str, Any]:
+    answer = platform.client.post("/v1/operations", json=_INVITE, headers=platform.console(issuer))
+    assert answer.status_code == 200, answer.text
+    invitation = answer.json()["invitation"]
+    assert isinstance(invitation, dict)
+    return invitation
+
+
+def test_open_invitations_show_safe_metadata_and_only_the_issuers_replace_offer(
+    platform: Platform,
+) -> None:
+    expired = _invite(platform, _OWNER)
+    platform.now += timedelta(hours=73)
+    revoked = _invite(platform, _OWNER)
+    response = platform.client.post(
+        "/v1/operations",
+        json={"kind": "invitation.revoke", "project": "demo", "invitation": revoked["id"]},
+        headers=platform.console(_OWNER),
+    )
+    assert response.status_code == 200
+    owner_invite = _invite(platform, _OWNER)
+    administrator_invite = _invite(platform, _ADMIN)
+
+    for subject in (_OWNER, _ADMIN, _ALICE):
+        demo = _projects(_document(platform, subject))["demo"]
+        actual = {item["id"]: item for item in demo["invitations"]}
+        expected = {
+            item["id"]: {
+                "id": item["id"],
+                "role": "researcher",
+                "inviter": _id(issuer),
+                "expires_at": item["expires_at"].replace("+00:00", "Z"),
+                "allow_replace": issuer == subject,
+            }
+            for issuer, item in ((_OWNER, owner_invite), (_ADMIN, administrator_invite))
+        }
+        assert actual == (expected if subject in (_OWNER, _ADMIN) else {})
+        assert ("invitation.replace" in demo["changes"]) is (subject in (_OWNER, _ADMIN))
+        assert expired["id"] not in actual
+        assert revoked["id"] not in actual
+
+
+@pytest.mark.parametrize("subject", [_ADMIN, _OWNER, _ALICE])
+def test_only_an_administrator_sees_member_sessions_and_targeted_offers(
+    platform: Platform, subject: str
+) -> None:
+    platform.launch(_BOB, "demo")
+    demo = _projects(_document(platform, subject))["demo"]
+    members = {member["researcher"]: member for member in demo["members"]}
+    if subject != _ADMIN:
+        assert all(
+            "session" not in member and "offers" not in member for member in members.values()
+        )
+        return
+    bob = members[_id(_BOB)]
+    assert bob["session"] is True
+    assert members[_id(_ALICE)]["session"] is False
+    assert members[_id(_ALICE)]["offers"] == []
+    offers = bob["offers"]
+    assert [offer["operation"] for offer in offers] == [
+        {"kind": kind, "project": "demo", "researcher": _id(_BOB)}
+        for kind in ("session.stop", "session.delete")
+    ]
+    assert all(_id(_BOB) in offer["effects"][0] for offer in offers)
+
+
+def test_request_kinds_match_discovery_and_name_the_project_decider(platform: Platform) -> None:
+    for subject in (_OWNER, _ADMIN, _ALICE, _OUTSIDER):
+        document = _document(platform, subject)
+        assert document["request_kinds"] == (
+            [{"kind": "project.request", "deciding_role": "administrator"}]
+            if subject in (_OWNER, _ALICE)
+            else []
+        )
+        for project in document["projects"]:
+            kinds = platform.client.get(
+                f"/v1/projects/{project['project_id']}/request-kinds",
+                headers=platform.console(subject),
+            )
+            assert kinds.status_code == 200
+            assert project["request_kinds"] == [
+                kind for kind in kinds.json()["request_kinds"] if kind["kind"] != "project.request"
+            ]
 
 
 def test_a_project_token_reads_no_administration(platform: Platform) -> None:
@@ -203,14 +309,98 @@ def test_a_proposal_refuses_a_stale_sign_in_and_other_kinds(platform: Platform) 
     stale = _propose(platform, _ADMIN, _ALLOCATE, auth_time=_STALE)
     assert stale.status_code == 403
     assert stale.json()["code"] == "sign-in-not-recent"
-    for operation in (
-        {"kind": "member.remove", "project": "demo", "researcher": _id(_BOB)},
-        {"kind": "session.launch", "project": "demo"},
-    ):
-        refused = _propose(platform, _OWNER, operation)
-        assert refused.status_code == 422
-        assert refused.json() == {"error": f"the platform proposes no {operation['kind']}"}
+    refused = _propose(platform, _OWNER, {"kind": "session.launch", "project": "demo"})
+    assert refused.status_code == 422
+    assert refused.json() == {"error": "the platform proposes no session.launch"}
     assert _state(platform) == before
+
+
+@pytest.mark.parametrize("subject", [_ADMIN, _OWNER, _ALICE, _FORMER, _OUTSIDER])
+@pytest.mark.parametrize(
+    "kind", ["member.invite", "member.remove", "role.set", "invitation.revoke"]
+)
+def test_member_proposals_match_run_keep_the_named_target_and_roll_back(
+    platform: Platform, subject: str, kind: str
+) -> None:
+    with platform.registry.change() as state:
+        state.remove_member(_FORMER, "demo")
+    invitation = _invite(platform, _OWNER)
+    operations = {
+        "member.invite": _INVITE,
+        "member.remove": {"kind": "member.remove", "project": "demo", "researcher": _id(_BOB)},
+        "role.set": {
+            "kind": "role.set",
+            "project": "demo",
+            "researcher": _id(_BOB),
+            "role": "owner",
+        },
+        "invitation.revoke": {
+            "kind": "invitation.revoke",
+            "project": "demo",
+            "invitation": invitation["id"],
+        },
+    }
+    operation = operations[kind]
+    before = _document(platform, _OWNER)
+    journal = platform.journal.entries()
+    proposed = _propose(platform, subject, operation)
+    assert _document(platform, _OWNER) == before
+    assert platform.journal.entries() == journal
+    applied = platform.client.post(
+        "/v1/operations", json=operation, headers=platform.console(subject)
+    )
+    assert (
+        proposed.status_code == applied.status_code == (200 if subject in (_OWNER, _ADMIN) else 403)
+    )
+    if proposed.status_code != 200:
+        assert proposed.json() == applied.json()
+        return
+    assert set(proposed.json()) == {"operation", "effects"}
+    assert all(proposed.json()["operation"][field] == value for field, value in operation.items())
+    effects = " ".join(proposed.json()["effects"])
+    assert _INVITE["email"] not in effects
+    assert invitation["code"] not in proposed.text
+    if kind in ("member.remove", "role.set"):
+        assert _id(_BOB) in effects
+
+
+def test_a_replacement_proposal_preserves_the_code_and_only_its_issuer_can_rotate_it(
+    platform: Platform,
+) -> None:
+    invitation = _invite(platform, _OWNER)
+    operation = {"kind": "invitation.replace", "project": "demo", "invitation": invitation["id"]}
+    denied = _propose(platform, _ADMIN, operation)
+    assert denied.status_code == 404
+    before = _document(platform, _OWNER)
+    journal = platform.journal.entries()
+    proposed = _propose(platform, _OWNER, operation)
+    assert proposed.status_code == 200, proposed.text
+    assert set(proposed.json()) == {"operation", "effects"}
+    assert proposed.json()["operation"] == operation
+    assert invitation["code"] not in proposed.text
+    assert _document(platform, _OWNER) == before
+    assert platform.journal.entries() == journal
+    recipient = {"email": _INVITE["email"], "email_verified": True}
+    assert _redeem(platform, _OUTSIDER, invitation["code"], **recipient).status_code == 200
+
+    # A second invitation rotates to a different code, leaving its metadata in place.
+    invitation = _invite(platform, _OWNER)
+    operation["invitation"] = invitation["id"]
+    denied = _propose(platform, _ADMIN, operation)
+    answer = platform.client.post(
+        "/v1/operations", json=operation, headers=platform.console(_ADMIN)
+    )
+    assert denied.status_code == answer.status_code == 404
+    assert denied.json() == answer.json()
+    answer = platform.client.post(
+        "/v1/operations", json=operation, headers=platform.console(_OWNER)
+    )
+    assert answer.status_code == 200
+    replaced = answer.json()["invitation"]
+    assert replaced["id"] == invitation["id"]
+    assert replaced["expires_at"] == invitation["expires_at"]
+    assert replaced["code"] != invitation["code"]
+    assert _redeem(platform, _OUTSIDER, invitation["code"], **recipient).status_code == 404
 
 
 def test_a_proposal_of_an_existing_project_is_refused(platform: Platform) -> None:

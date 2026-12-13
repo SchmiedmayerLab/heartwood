@@ -22,6 +22,7 @@ import hmac
 import secrets
 import unicodedata
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
@@ -205,15 +206,20 @@ class Invitations:
         if not revoked.rowcount:
             raise LookupError(invitation)
 
-    def open(self, project: str) -> list[OpenInvitation]:
+    def open(self, project: str, *, state: RegistryState | None = None) -> list[OpenInvitation]:
         """Return a project's open invitations, without codes or email addresses."""
-        with self._registry.change() as state:
-            self.expire(state, self._clock())
-            rows = state.connection.execute(
-                "SELECT id, role, email_sha256 IS NOT NULL, inviter, created_at, expires_at"
-                " FROM invitation WHERE project_id = ? AND state = 'open' ORDER BY created_at",
-                (project,),
-            ).fetchall()
+        with self._registry.change() if state is None else nullcontext(state) as current:
+            self.expire(current, self._clock())
+            return self.open_in(current, project)
+
+    def open_in(self, state: RegistryState, project: str) -> list[OpenInvitation]:
+        """Read open, unexpired invitations in the caller's registry transaction."""
+        rows = state.connection.execute(
+            "SELECT id, role, email_sha256 IS NOT NULL, inviter, created_at, expires_at"
+            " FROM invitation WHERE project_id = ? AND state = 'open' AND expires_at > ?"
+            " ORDER BY created_at, rowid",
+            (project, self._clock().isoformat()),
+        ).fetchall()
         return [
             OpenInvitation(
                 invitation=row[0],
