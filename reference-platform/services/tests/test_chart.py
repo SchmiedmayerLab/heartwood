@@ -1231,9 +1231,7 @@ def test_the_managed_mode_is_the_default() -> None:
     )
     assert configuration["registry_mode"] == "managed"
     assert configuration["administrators"] == []
-    # Invitations last three days and bind no email address while the realm does not
-    # verify email addresses.
-    assert configuration["invitations"] == {"lifetime_hours": 72, "email_by_default": False}
+    assert configuration["invitations"] == {"lifetime_hours": 72}
     # Requests wait in bounded numbers, for a week at most.
     assert configuration["requests"] == {
         "waiting_per_session": 5,
@@ -1243,7 +1241,7 @@ def test_the_managed_mode_is_the_default() -> None:
 
 
 @pytest.mark.parametrize("verify", [True, False])
-def test_a_realm_that_verifies_email_binds_invitations_to_email_by_default(verify: bool) -> None:
+def test_realm_email_verification_is_independent_of_invitation_settings(verify: bool) -> None:
     output = subprocess.run(
         [
             *_TEMPLATE,
@@ -1264,4 +1262,4 @@ def test_a_realm_that_verifies_email_binds_invitations_to_email_by_default(verif
         _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
     )
     assert realm["verifyEmail"] is verify
-    assert configuration["invitations"]["email_by_default"] is verify
+    assert configuration["invitations"] == {"lifetime_hours": 72}
