@@ -202,7 +202,9 @@ See [Audit Checkpoints and Retention](../operate/audit-checkpoints.md) for the o
 ## Long Conversations
 
 The OpenHands SDK backend receives explicit model input and output budgets.
-A rolling-history condenser uses the same authorized model route to summarize older history before the active context exceeds the configured budget, while recent events and the condensed summary remain available to the agent.
+A rolling-history condenser uses the same authorized model route to summarize older history.
+It sizes the retained context from the route's input budget and preserves the newest request and linked tool exchanges.
+The complete session record remains available for replay and audit.
 
 Agent and condenser calls use separate usage identifiers and do not bypass model-route policy.
 The shared projection reports each purpose and a combined total without storing completion content in usage events.
