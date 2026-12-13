@@ -52,7 +52,7 @@ from heartwood.schemas.gateway_activity import (
 from heartwood.schemas.usage import ProjectUsageSummary
 from heartwood.schemas.views import view_catalog_document, view_profile_schema
 
-PLATFORM_CONTRACT_VERSION = "0.2.0"
+PLATFORM_CONTRACT_VERSION = "0.3.0"
 MCP_REQUIRED_TOOL_HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 _CURRENT_ARTIFACTS = frozenset(
     {
