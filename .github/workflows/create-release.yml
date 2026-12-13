@@ -59,6 +59,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
+          test "${GITHUB_REF_PROTECTED}" = true
           prerelease="$(python3 deploy/verify_release_candidate.py \
             --version "${RELEASE_VERSION}" \
             --source-root . \
@@ -96,18 +97,26 @@ jobs:
             echo "curated Skill revision is not published on heartwood-skills/main" >&2
             exit 1
           fi
-      - name: Verify release readiness on the exact commit
+      - &verify-release-readiness
+        name: Verify release readiness on the exact commit
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+          if [[ "${main_sha}" != "${GITHUB_SHA}" ]]; then
+            echo "release candidate is no longer the tip of main" >&2
+            exit 1
+          fi
+          checks="$(mktemp)"
+          trap 'rm -f "${checks}"' EXIT
           gh api --paginate --slurp \
             "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=100" \
-            > /tmp/check-runs.json
+            > "${checks}"
           python3 deploy/verify_release_candidate.py \
             --version "${RELEASE_VERSION}" \
             --source-root . \
-            --checks /tmp/check-runs.json \
+            --checks "${checks}" \
             --required-check 'Release Candidate Ready' \
             --required-check 'Analyze (python)' \
             --required-check 'Analyze (javascript-typescript)'
@@ -230,6 +239,23 @@ jobs:
           python3 reference-platform/tools/release_image_evidence.py
           tar -czf dist/published-image-evidence.tar.gz -C test-results/release-evidence/images \
             published-images.json stage-receipt.json platform.json hosted.json worker.json
+      - name: Pin the qualified images for the release lifetime tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          directory=test-results/release-evidence/images
+          jq -e --arg sha "${GITHUB_SHA}" '.commit == $sha' "${directory}/published-images.json"
+          python3 reference-platform/tools/publish_images.py values "${directory}/published-images.json" \
+            --repository "${GITHUB_REPOSITORY}" --output "${directory}/published-values.yaml"
+      - name: Retain the verified lifetime test inputs for this attempt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-platform-images-${{ github.run_attempt }}-${{ github.sha }}
+          path: |
+            test-results/release-evidence/images/published-images.json
+            test-results/release-evidence/images/published-values.yaml
+          if-no-files-found: error
+          retention-days: 7
       - name: Install pinned dependency builder
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -258,7 +284,7 @@ jobs:
       - name: Upload approved candidate assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: heartwood-release-${{ inputs.version }}
+          name: heartwood-release-${{ github.run_attempt }}-${{ inputs.version }}
           path: |
             dist/heartwood-installer
             dist/heartwood-native.tar.gz
@@ -271,12 +297,21 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  gateway-lifetimes:
+    name: Qualify Full Gateway Lifetimes
+    needs: verify
+    uses: ./.github/workflows/kubernetes-qualification.yml
+    with:
+      published-images: true
+      release-lifetimes: true
+
   prepare:
     name: Prepare Editable Release Draft
-    needs: verify
+    needs: [verify, gateway-lifetimes]
     runs-on: ubuntu-24.04
     permissions:
       attestations: write
+      checks: read
       contents: write
       id-token: write
     steps:
@@ -289,7 +324,12 @@ jobs:
       - name: Download approved candidate assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: heartwood-release-${{ inputs.version }}
+          name: heartwood-release-${{ github.run_attempt }}-${{ inputs.version }}
+          path: dist
+      - name: Require full gateway lifetime evidence from this attempt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: gateway-lifetimes-${{ github.run_attempt }}-${{ github.sha }}
           path: dist
       - name: Verify candidate remains current
         env:
@@ -319,6 +359,7 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: dist/*
+      - *verify-release-readiness
       - name: Create draft GitHub Release with assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -344,10 +385,11 @@ jobs:
 
   publish:
     name: Approve And Publish Release
-    needs: [verify, prepare]
+    needs: [verify, gateway-lifetimes, prepare]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
+      checks: read
       contents: write
       packages: write
     steps:
@@ -360,7 +402,12 @@ jobs:
       - name: Download approved candidate assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: heartwood-release-${{ inputs.version }}
+          name: heartwood-release-${{ github.run_attempt }}-${{ inputs.version }}
+          path: dist
+      - name: Require full gateway lifetime evidence from this attempt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: gateway-lifetimes-${{ github.run_attempt }}-${{ github.sha }}
           path: dist
       - name: Verify candidate, editable draft, and assets
         env:
@@ -391,6 +438,7 @@ jobs:
           evidence_assets=(native-qualification-evidence.tar.gz native-qualification-evidence.sigstore.jsonl)
           evidence_assets+=(agent-safety-drills.json)
           evidence_assets+=(published-image-evidence.tar.gz)
+          evidence_assets+=(gateway-lifetime-evidence.tar.gz)
           release_assets=(SHA256SUMS heartwood-installer heartwood-native.tar.gz "${gpu_runtime_asset}")
           release_assets+=("${evidence_assets[@]}")
           expected_assets="$(printf '%s\n' "${release_assets[@]}" | sort)"
@@ -415,6 +463,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - *verify-release-readiness
       - name: Publish immutable release image tags
         env:
           RELEASE_IMAGE_DIGESTS: ${{ needs.verify.outputs.release_image_digests }}
