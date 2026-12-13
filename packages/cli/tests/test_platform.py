@@ -1193,6 +1193,10 @@ def test_http_diagnostics_hide_raw_reason_and_header_echoes_for_credential_reque
 ) -> None:
     if stage == "refresh":
         assert _run("sign-in") == 0
+    # OpenHands configures these loggers when the full suite imports its SDK.
+    for name in ("httpx", "httpcore"):
+        caplog.set_level(logging.DEBUG, logger=name)
+        monkeypatch.setattr(logging.getLogger(name), "propagate", True)
     caplog.set_level(logging.DEBUG)
     with httpx.HTTPTransport(trust_env=False) as transport:
         transport._pool._network_backend = httpcore.MockBackend(
