@@ -480,11 +480,16 @@ def test_an_exhausted_key_stops_model_calls_and_leaves_review_release_and_export
         (record,) = _operations(gateway.events()).values()
         assert _status(record) == "completed", record
         gateway.command("approve", {"target_type": "action-set", "target_id": release})
-        released = _records(gateway.events(), "external_result.recorded")
+        events = gateway.events()
+        released = _records(events, "external_result.recorded")
         assert released[record["proposal"]["operation_id"]]["phase"] == "submitted", released
+        release_sequence = events_of(events, "external_result.recorded")[-1]["sequence"]
         # The model call that the released result starts is stopped as well.
         try:
-            gateway.wait(lambda events: error_codes(events).count("HW-AGENT-009") == 2)
+            gateway.wait(
+                lambda events: "HW-AGENT-009"
+                in error_codes([event for event in events if event["sequence"] > release_sequence])
+            )
         except AssertionError:
             raise AssertionError(_story(gateway.events())) from None
         # The open command review can still be decided, and its command runs.
