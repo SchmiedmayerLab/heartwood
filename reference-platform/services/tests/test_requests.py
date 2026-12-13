@@ -25,6 +25,7 @@ from heartwood_platform.control.operations import OperationRefusedError
 from heartwood_platform.control.registry import Project
 from heartwood_platform.control.requests import (
     PROPOSAL_SECONDS,
+    ConsoleProposal,
     DecisionBody,
     RequestLimits,
     Requests,
@@ -34,8 +35,6 @@ from heartwood_platform.control.requests import (
 from httpx2 import Response
 from test_control_app import _ALICE, _BOB, _NOW, Platform, _id
 from test_operations import _ADMIN, _FORMER, _OUTSIDER, _OWNER, _platform
-
-from heartwood.schemas import PlatformChange
 
 _SECOND_ADMIN = "0b9f5d1e-7c64-4f0e-9d53-6f6f3f0f1a14"
 _ROLE = {"kind": "role.set", "project": "demo", "researcher": _id(_BOB), "role": "owner"}
@@ -53,6 +52,7 @@ _PROJECT = {
     "policy_ref": "policy-1",
 }
 _INVITE = {"kind": "member.invite", "project": "demo", "email": "carol@example.test"}
+_UNKNOWN_QUOTE = "0" * 64
 _KINDS = {
     "project.request": "administrator",
     "member.invite": "owner",
@@ -94,19 +94,34 @@ def _submit(
     change: dict[str, Any],
     operation_id: str | None = None,
     project: str = "demo",
+    *,
+    proposal_sha256: str | None = None,
 ) -> Response:
     body: dict[str, Any] = {**_bound(project), "change": change}
     body["operation_id"] = operation_id or str(uuid.uuid4())
+    if proposal_sha256 is not None:
+        body["proposal_sha256"] = proposal_sha256
     return platform.client.post("/v1/requests", json=body, headers=headers)
+
+
+def _quote(proposed: Response) -> str:
+    assert proposed.status_code == 200, proposed.text
+    return ConsoleProposal.model_validate_json(proposed.content).proposal_sha256
 
 
 def _request(
     platform: Platform, headers: dict[str, str], change: dict[str, Any], **arguments: str
 ) -> dict[str, Any]:
     """Propose and submit a change; return the waiting request."""
-    proposed = _propose(platform, headers, change)
+    proposed = _propose(platform, headers, change, project=arguments.get("project", "demo"))
     assert proposed.status_code == 200, proposed.text
-    submitted = _submit(platform, headers, change, **arguments)
+    submitted = _submit(
+        platform,
+        headers,
+        change,
+        proposal_sha256=proposed.json().get("proposal_sha256"),
+        **arguments,
+    )
     assert submitted.status_code == 200, submitted.text
     request = submitted.json()
     assert request["state"] == "waiting"
@@ -430,15 +445,15 @@ def test_a_session_and_a_requester_have_bounded_waiting_requests(platform: Platf
     assert third.json() == {"error": "the session already has 2 waiting requests"}
     console = platform.console(_ALICE)
     _request(platform, console, _ALLOCATION)
-    assert _propose(platform, console, _PROJECT).status_code == 200
-    fourth = _submit(platform, console, _PROJECT)
+    quote = _quote(_propose(platform, console, _PROJECT))
+    fourth = _submit(platform, console, _PROJECT, proposal_sha256=quote)
     assert fourth.status_code == 429
     assert fourth.json() == {"error": "the requester already has 3 waiting requests"}
     # A decided request no longer counts.
     pending = platform.client.get("/v1/requests", headers=platform.console(_OWNER))
     first = pending.json()["requests"][0]["request"]
     assert _decide(platform, _OWNER, first, "deny").status_code == 200
-    assert _submit(platform, console, _PROJECT).status_code == 200
+    assert _submit(platform, console, _PROJECT, proposal_sha256=quote).status_code == 200
 
 
 # Staleness
@@ -457,7 +472,7 @@ def test_chart_update_refuses_new_project_requests_and_marks_waiting_ones_stale(
     original = Platform(tmp_path, chart_projects=(demo,), administrators=administrators)
     creator = original.console(_ALICE)
     waiting = _request(original, creator, _PROJECT, operation_id="waiting")
-    assert _propose(original, creator, _PROJECT).status_code == 200
+    quote = _quote(_propose(original, creator, _PROJECT))
     before = original.journal.entries()
 
     fresh = ProjectSettings(id="fresh", billing_attribution_ref="chart-f", policy_ref="chart-p")
@@ -479,10 +494,10 @@ def test_chart_update_refuses_new_project_requests_and_marks_waiting_ones_stale(
     assert shown["decisions"] == ["deny"]
     assert restarted.journal.entries() == before
 
-    submitted = _submit(restarted, creator, _PROJECT, "new-submission")
+    submitted = _submit(restarted, creator, _PROJECT, "new-submission", proposal_sha256=quote)
     assert submitted.status_code == 409
     assert submitted.json() == proposed.json()
-    retried = _submit(restarted, creator, _PROJECT, "new-submission")
+    retried = _submit(restarted, creator, _PROJECT, "new-submission", proposal_sha256=quote)
     assert retried.status_code == 409
     assert retried.json() == {
         "error": f"{reason}; the operation identifier is spent, so submit again under a new one"
@@ -514,14 +529,14 @@ def test_chart_update_refuses_new_project_requests_and_marks_waiting_ones_stale(
 
 def test_a_submission_needs_a_current_proposal(platform: Platform) -> None:
     console = platform.console(_ALICE)
-    missing = _submit(platform, console, _REMOVE)
+    missing = _submit(platform, console, _REMOVE, proposal_sha256=_UNKNOWN_QUOTE)
     assert missing.status_code == 409
     assert missing.json() == {"error": "the change has no valid proposal; propose it again"}
-    assert _propose(platform, console, _REMOVE).status_code == 200
+    quote = _quote(_propose(platform, console, _REMOVE))
     # The owner makes Bob an owner directly, which changes what the removal acts on.
     direct = platform.client.post("/v1/operations", json=_ROLE, headers=platform.console(_OWNER))
     assert direct.status_code == 200
-    stale = _submit(platform, console, _REMOVE)
+    stale = _submit(platform, console, _REMOVE, proposal_sha256=quote)
     bob = _since(platform, _BOB)
     assert stale.status_code == 409
     assert stale.json() == {
@@ -533,9 +548,9 @@ def test_a_submission_needs_a_current_proposal(platform: Platform) -> None:
             "member_since": bob,
         },
     }
-    assert _propose(platform, console, _REMOVE).status_code == 200
+    quote = _quote(_propose(platform, console, _REMOVE))
     platform.now += timedelta(seconds=PROPOSAL_SECONDS)
-    expired = _submit(platform, console, _REMOVE)
+    expired = _submit(platform, console, _REMOVE, proposal_sha256=quote)
     assert expired.status_code == 409
     assert expired.json()["error"] == "the change has no valid proposal; propose it again"
 
@@ -543,7 +558,7 @@ def test_a_submission_needs_a_current_proposal(platform: Platform) -> None:
 def test_a_proposal_names_the_exact_change_its_effects_and_the_registry_revision(
     platform: Platform,
 ) -> None:
-    first = PlatformChange.model_validate_json(
+    first = ConsoleProposal.model_validate_json(
         _propose(platform, platform.console(_ALICE), _ROLE).text
     )
     assert first.change == _ROLE
@@ -562,13 +577,68 @@ def test_a_proposal_names_the_exact_change_its_effects_and_the_registry_revision
         | {"amount": "3"},
         headers=platform.console(_ADMIN),
     )
-    second = PlatformChange.model_validate_json(
+    second = ConsoleProposal.model_validate_json(
         _propose(platform, platform.console(_ALICE), _ROLE).text
     )
     # Any registry change advances the revision; only a relevant one changes the basis.
     assert second.registry_revision == first.registry_revision + 1
     assert second.basis == first.basis
-    assert _submit(platform, platform.console(_ALICE), _ROLE).status_code == 200
+    assert (
+        _submit(
+            platform, platform.console(_ALICE), _ROLE, proposal_sha256=first.proposal_sha256
+        ).status_code
+        == 200
+    )
+
+
+def test_console_tabs_submit_their_own_review_and_replay_requires_the_same_digest(
+    platform: Platform,
+) -> None:
+    console = platform.console(_ALICE)
+    old = ConsoleProposal.model_validate_json(_propose(platform, console, _ALLOCATION).content)
+    direct = platform.client.post(
+        "/v1/operations",
+        json={"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "6"},
+        headers=platform.console(_ADMIN),
+    )
+    assert direct.status_code == 200
+    new = ConsoleProposal.model_validate_json(_propose(platform, console, _ALLOCATION).content)
+    assert old.basis["allocated"] == "5"
+    assert new.basis["allocated"] == "6"
+    assert old.proposal_sha256 != new.proposal_sha256
+    assert _submit(platform, console, _ALLOCATION).status_code == 422
+    assert _submit(platform, console, _ALLOCATION, proposal_sha256="invalid").status_code == 422
+    assert (
+        _submit(
+            platform, platform.console(_BOB), _ALLOCATION, proposal_sha256=new.proposal_sha256
+        ).status_code
+        == 409
+    )
+
+    stale = _submit(platform, console, _ALLOCATION, "old-tab", proposal_sha256=old.proposal_sha256)
+    assert stale.status_code == 409
+    assert stale.json()["current"] == new.basis
+    replay = _submit(platform, console, _ALLOCATION, "old-tab", proposal_sha256=old.proposal_sha256)
+    assert replay.status_code == 409
+    assert "identifier is spent" in replay.json()["error"]
+    different = _submit(
+        platform, console, _ALLOCATION, "old-tab", proposal_sha256=new.proposal_sha256
+    )
+    assert different.json() == {"error": "operation identifier conflict"}
+
+    accepted = _submit(
+        platform, console, _ALLOCATION, "new-tab", proposal_sha256=new.proposal_sha256
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["basis"] == new.basis
+    assert platform.journal.entries()[-1]["proposal_sha256"] == new.proposal_sha256
+    replay = _submit(platform, console, _ALLOCATION, "new-tab", proposal_sha256=new.proposal_sha256)
+    assert replay.status_code == 200
+    assert replay.json() == accepted.json()
+    different = _submit(
+        platform, console, _ALLOCATION, "new-tab", proposal_sha256=old.proposal_sha256
+    )
+    assert different.json() == {"error": "operation identifier conflict"}
 
 
 def test_a_stale_waiting_request_is_shown_with_the_current_state_and_can_only_be_denied(
@@ -616,14 +686,17 @@ def test_a_repeated_operation_identifier_returns_the_request_and_other_content_c
     platform: Platform,
 ) -> None:
     console = platform.console(_ALICE)
-    request = _request(platform, console, _ROLE, operation_id="operation-1")
+    quote = _quote(_propose(platform, console, _ROLE))
+    submitted = _submit(platform, console, _ROLE, "operation-1", proposal_sha256=quote)
+    assert submitted.status_code == 200
+    request = submitted.json()
     entries = len(platform.journal.entries())
-    repeated = _submit(platform, console, _ROLE, "operation-1")
+    repeated = _submit(platform, console, _ROLE, "operation-1", proposal_sha256=quote)
     assert repeated.status_code == 200
     assert repeated.json() == request
     assert len(platform.journal.entries()) == entries
-    assert _propose(platform, console, _REMOVE).status_code == 200
-    conflict = _submit(platform, console, _REMOVE, "operation-1")
+    other = _quote(_propose(platform, console, _REMOVE))
+    conflict = _submit(platform, console, _REMOVE, "operation-1", proposal_sha256=other)
     assert conflict.status_code == 409
     assert conflict.json() == {"error": "operation identifier conflict"}
     # Identifiers are the requester's own: another person's same identifier is another request.
@@ -641,8 +714,8 @@ def test_an_unseen_identifier_is_reported_as_failed_and_refused_afterwards(
         "reason": "The service never received this operation.",
         "request": None,
     }
-    assert _propose(platform, console, _ROLE).status_code == 200
-    late = _submit(platform, console, _ROLE, "operation-2")
+    quote = _quote(_propose(platform, console, _ROLE))
+    late = _submit(platform, console, _ROLE, "operation-2", proposal_sha256=quote)
     assert late.status_code == 409
     assert late.json() == {"error": "the operation identifier was reported as not received"}
 
@@ -854,6 +927,71 @@ def test_a_removed_members_project_token_observes_and_withdraws_nothing(
     assert platform.client.get("/v1/launch-context", headers=session).status_code == 403
 
 
+def test_project_tokens_observe_withdraw_and_replay_only_in_the_stored_context(
+    platform: Platform,
+) -> None:
+    demo = _session(platform, _ALICE)
+    other = _session(platform, _ALICE, "other")
+    console = platform.console(_ALICE)
+    request = _request(platform, demo, _ALLOCATION, operation_id="demo-request")
+    _request(
+        platform,
+        other,
+        {**_ALLOCATION, "project": "other"},
+        operation_id="other-request",
+        project="other",
+    )
+    denied = _submit(platform, demo, {**_ALLOCATION, "amount": "23"}, "refused")
+    assert denied.status_code == 409
+
+    def observe(headers: dict[str, str], operation: str, project: str = "") -> Response:
+        return platform.client.get(f"/v1/requests/operations/{operation}{project}", headers=headers)
+
+    def withdraw(headers: dict[str, str], project: str, operation: str) -> Response:
+        return platform.client.post(
+            "/v1/requests/withdrawals",
+            json={
+                "project_id": project,
+                "operation_id": operation,
+                "target_operation_id": "demo-request",
+            },
+            headers=headers,
+        )
+
+    assert observe(demo, "refused").json()["status"] == "denied"
+    assert observe(demo, "absent").json()["status"] == "failed"
+    before = platform.journal.entries()
+    assert observe(other, "demo-request", "?project_id=demo").status_code == 403
+    for operation in ("demo-request", "refused", "absent"):
+        refused = observe(other, operation, "?project_id=other")
+        assert refused.status_code == 403
+        assert refused.json() == {"error": "the operation is outside the session's scope"}
+    assert observe(other, "demo-request").status_code == 403
+    assert withdraw(other, "other", "foreign-withdrawal").status_code == 403
+    assert _submit(platform, other, _ALLOCATION, "demo-request", project="other").status_code == 403
+    assert platform.journal.entries() == before
+    assert observe(demo, "demo-request").json()["request"] == request
+    listed = platform.client.get("/v1/requests?own=true", headers=console).json()["requests"]
+    assert {item["project_id"] for item in listed} == {"demo", "other"}
+
+    completed = withdraw(demo, "demo", "withdrawal")
+    assert completed.status_code == 200
+    assert completed.json()["request"]["state"] == "withdrawn"
+    assert observe(other, "withdrawal").status_code == 403
+    assert withdraw(other, "other", "withdrawal").status_code == 403
+    assert observe(demo, "withdrawal").json() == completed.json()
+
+    platform.registry.delete_session(_ALICE, "demo")
+    assert observe(demo, "demo-request").json() == {"error": "no session in the project"}
+    replacement = platform.registry.session(_ALICE, "demo", create=True)
+    assert replacement is not None
+    assert replacement.id != request["session"]
+    assert observe(demo, "demo-request").status_code == 403
+    assert _submit(platform, demo, _ALLOCATION, "demo-request").status_code == 403
+    assert withdraw(demo, "demo", "withdrawal").status_code == 403
+    assert observe(console, "demo-request").json()["request"]["state"] == "withdrawn"
+
+
 def test_unseen_identifiers_are_recorded_for_members_only_and_bounded(
     platform: Platform, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -875,12 +1013,17 @@ def test_unseen_identifiers_are_recorded_for_members_only_and_bounded(
 
 def test_a_proposal_is_submitted_once(platform: Platform) -> None:
     console = platform.console(_ALICE)
-    request = _request(platform, console, _ROLE, operation_id="operation-1")
-    again = _submit(platform, console, _ROLE, "operation-2")
+    quote = _quote(_propose(platform, console, _ROLE))
+    first = _submit(platform, console, _ROLE, "operation-1", proposal_sha256=quote)
+    assert first.status_code == 200
+    again = _submit(platform, console, _ROLE, "operation-2", proposal_sha256=quote)
     assert again.status_code == 409
     assert again.json() == {"error": "the change has no valid proposal; propose it again"}
     # A retry under the same identifier returns the request without a proposal.
-    assert _submit(platform, console, _ROLE, "operation-1").json() == request
+    assert (
+        _submit(platform, console, _ROLE, "operation-1", proposal_sha256=quote).json()
+        == first.json()
+    )
 
 
 @pytest.mark.parametrize(
@@ -1043,6 +1186,49 @@ def test_a_withdrawn_request_leaves_the_list(platform: Platform) -> None:
     assert _pending(platform, _ADMIN) == []
 
 
+def test_own_waiting_requests_are_scoped_to_the_requester_and_have_no_decisions(
+    platform: Platform,
+) -> None:
+    alice = platform.console(_ALICE)
+    operation_id = str(uuid.uuid4())
+    request = _request(platform, alice, _INVITE, operation_id=operation_id)
+    other = _request(platform, platform.console(_BOB), _ALLOCATION, operation_id=operation_id)
+    denied = _request(platform, alice, _ROLE)
+    assert _decide(platform, _OWNER, denied["request"], "deny").status_code == 200
+    withdrawn = _request(platform, alice, _PROJECT)
+    response = platform.client.post(
+        "/v1/requests/withdrawals",
+        json={"operation_id": str(uuid.uuid4()), "target_operation_id": withdrawn["operation_id"]},
+        headers=alice,
+    )
+    assert response.status_code == 200
+
+    listed = platform.client.get("/v1/requests?own=true", headers=alice)
+    assert listed.status_code == 200
+    (item,) = listed.json()["requests"]
+    assert item["request"] == request["request"] != other["request"]
+    assert item["state"] == "waiting"
+    assert item["decisions"] == []
+    assert item["change"]["email_bound"] is True
+    assert item["effects"]
+    assert _INVITE["email"] not in listed.text
+    assert _pending(platform, _ALICE) == []
+    assert platform.client.get("/v1/requests?own=false", headers=alice).json() == {"requests": []}
+    assert platform.client.get("/v1/requests?own=wrong", headers=alice).status_code == 422
+    assert platform.client.get(
+        "/v1/requests?own=true", headers=platform.console(_ADMIN)
+    ).json() == {"requests": []}
+    assert (
+        platform.client.get(
+            "/v1/requests?own=true", headers=platform.researcher(_ALICE, "demo")
+        ).status_code
+        == 403
+    )
+
+    platform.now += RequestLimits().lifetime + timedelta(seconds=1)
+    assert platform.client.get("/v1/requests?own=true", headers=alice).json() == {"requests": []}
+
+
 def test_an_invitation_request_names_its_address_to_its_decider_only(
     platform: Platform,
 ) -> None:
@@ -1086,7 +1272,7 @@ def test_an_orphaned_request_shows_no_address_to_the_administrator(platform: Pla
 
 def test_a_submission_in_the_values_mode_is_refused(tmp_path: Path) -> None:
     platform = _platform(tmp_path, managed=False)
-    submitted = _submit(platform, platform.console(_ALICE), _ROLE)
+    submitted = _submit(platform, platform.console(_ALICE), _ROLE, proposal_sha256=_UNKNOWN_QUOTE)
     assert submitted.status_code == 403
     assert submitted.json() == {"error": "the registry follows the chart values"}
     assert platform.journal.entries()[-1]["outcome"] == "refused"

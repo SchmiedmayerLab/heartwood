@@ -178,12 +178,61 @@ def _withdraw(cluster: Cluster, pod: str, agent: Agent, operation: str) -> dict[
     return observed
 
 
-def _listed(browser: Browser) -> dict[str, dict[str, Any]]:
-    """Return the console's waiting requests of the administrator by operation identifier."""
-    status, headers, text = console.fetch(browser, f"{CONSOLE}/api/requests")
+def _listed(browser: Browser, *, own: bool = False) -> dict[str, dict[str, Any]]:
+    """Return the requested console queue by operation identifier."""
+    suffix = "?own=true" if own else ""
+    status, headers, text = console.fetch(browser, f"{CONSOLE}/api/requests{suffix}")
     assert status == 200, text[:300]
     assert headers["cache-control"] == ["no-store"]
     return {item["operation_id"]: item for item in json.loads(text)["requests"]}
+
+
+def test_a_member_proposes_submits_lists_and_withdraws_their_request_in_the_console(
+    cluster: Cluster, pod: str
+) -> None:
+    member = _signed_in(cluster, pod, "researcher-two")
+    change = {
+        "kind": "project.request",
+        "project": f"requested-{uuid.uuid4().hex[:8]}",
+        "billing_attribution_ref": "synthetic-billing",
+        "policy_ref": "synthetic-policy",
+    }
+    csrf = console.csrf(member)
+    status, proposal = console.change(
+        member, "/api/requests/proposals", {"change": change}, csrf=csrf
+    )
+    assert status == 200, proposal
+    assert proposal["deciding_role"] == "administrator"
+    assert proposal["effects"]
+    operation = str(uuid.uuid4())
+    status, request = console.change(
+        member,
+        "/api/requests",
+        {
+            "change": change,
+            "operation_id": operation,
+            "proposal_sha256": proposal["proposal_sha256"],
+        },
+        csrf=csrf,
+    )
+    assert status == 200, request
+    assert request["state"] == "waiting"
+    waiting = _listed(member, own=True)[operation]
+    assert waiting["requester"] == researcher(SECOND)
+    assert waiting["decisions"] == []
+    assert waiting["effects"] == proposal["effects"]
+    assert operation not in _listed(member)
+
+    status, withdrawn = console.change(
+        member,
+        "/api/requests/withdrawals",
+        {"operation_id": str(uuid.uuid4()), "target_operation_id": operation},
+        csrf=csrf,
+    )
+    assert status == 200, withdrawn
+    assert withdrawn["status"] == "completed"
+    assert withdrawn["request"]["state"] == "withdrawn"
+    assert operation not in _listed(member, own=True)
 
 
 def _decide(cluster: Cluster, pod: str, number: int, decision: str) -> dict[str, Any]:

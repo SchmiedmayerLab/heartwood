@@ -16,6 +16,17 @@ from collections.abc import Mapping
 
 from heartwood.schemas import JsonValue
 
+SESSION_STOP_EFFECTS = (
+    "Stops the session's gateway, which ends a running agent turn.",
+    "The session's files, settings and inference reservation stay for the next launch.",
+)
+SESSION_DELETE_EFFECTS = (
+    "Deletes the session with its files, workspace, model keys and settings. "
+    "This cannot be undone.",
+    "Settles the session's inference reservation with what the session incurred and "
+    "releases the rest.",
+)
+
 
 def _article(role: object) -> str:
     return "an owner" if role == "owner" else "a researcher"
@@ -74,5 +85,17 @@ def operation_effects(
         return (
             f"The {operation['category']} allocation of {project} changes from {allocated}"
             f" to {operation['amount']} {unit}.",
+        )
+    if kind in ("member.invite", "member.remove", "role.set"):
+        return request_effects(operation, {}, unit)
+    if kind == "invitation.revoke":
+        return (
+            f"Invitation {operation['invitation']} to {project} is revoked."
+            " Its code can no longer be redeemed.",
+        )
+    if kind == "invitation.replace":
+        return (
+            f"Invitation {operation['invitation']} to {project} receives a new code."
+            " Its previous code stops working. Its recipient, role and expiry stay the same.",
         )
     raise ValueError(f"no effects for the kind {kind}")

@@ -119,7 +119,7 @@ def test_the_platform_administration_example_validates_and_its_rules_refuse_mism
     validator.validate(document)
     # The schema refuses a change the document does not know and an amount that is not one.
     changed = json.loads(content)
-    changed["projects"][0]["changes"] = ["member.remove"]
+    changed["projects"][0]["changes"] = ["session.launch"]
     assert not validator.is_valid(changed)
     changed = json.loads(content)
     changed["projects"][0]["budgets"][0]["allocated"] = "1e3"

@@ -18,16 +18,29 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import UTC, datetime
 
+from heartwood.schemas import PlatformRequestKind
 from heartwood.schemas.platform_administration import (
     AdministeredProject,
+    MemberSessionOffer,
+    MemberSessionOperation,
     PlatformAdministration,
     ProjectBudget,
+    ProjectChange,
+    ProjectInvitation,
     ProjectMember,
 )
 from heartwood_platform.common.tokens import ConsoleUser
 from heartwood_platform.control.budgets import Ledger
-from heartwood_platform.control.operations import CreateProject, SetAllocation, authorize
-from heartwood_platform.control.registry import Registry, RegistryState
+from heartwood_platform.control.effects import SESSION_DELETE_EFFECTS, SESSION_STOP_EFFECTS
+from heartwood_platform.control.invitations import Invitations
+from heartwood_platform.control.operations import (
+    CreateProject,
+    RemoveMember,
+    SetAllocation,
+    authorize,
+)
+from heartwood_platform.control.registry import Registry, RegistryState, Role
+from heartwood_platform.control.requests import Requests
 
 # A project identifier that names no project, with which the offer of project.create is
 # decided; authorize does not look at it.
@@ -42,12 +55,16 @@ class Administration:
         registry: Registry,
         ledger: Ledger,
         researcher_id: Callable[[str], str],
+        requests: Requests,
+        invitations: Invitations | None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         """Read projects and members from ``registry`` and budgets from ``ledger``."""
         self._registry = registry
         self._ledger = ledger
         self._researcher_id = researcher_id
+        self._requests = requests
+        self._invitations = invitations
         self._clock = clock
 
     def of(self, caller: ConsoleUser) -> PlatformAdministration:
@@ -63,36 +80,7 @@ class Administration:
                 (caller.subject, administrator),
             ).fetchall()
             projects = tuple(
-                AdministeredProject(
-                    project_id=project,
-                    role=role,
-                    # Owners first, then researchers, each by researcher identifier.
-                    members=tuple(
-                        sorted(
-                            (
-                                ProjectMember(researcher=self._researcher_id(subject), role=member)
-                                for subject, member in connection.execute(
-                                    "SELECT subject, role FROM member WHERE project_id = ?",
-                                    (project,),
-                                )
-                            ),
-                            key=lambda member: (member.role != "owner", member.researcher),
-                        )
-                    ),
-                    budgets=tuple(
-                        ProjectBudget(
-                            category=balance.category,
-                            allocated=format(balance.allocated, "f"),
-                            reserved=format(balance.reserved, "f"),
-                            spent=format(balance.spent, "f"),
-                            available=format(balance.available, "f"),
-                        )
-                        for balance in Ledger.project_balances(connection, project)
-                    ),
-                    changes=("allocation.set",)
-                    if self._offers_allocation(caller, actor, project, state)
-                    else (),
-                )
+                self._project(caller, actor, project, role, administrator, state)
                 for project, role in rows
             )
             creation = authorize(
@@ -113,14 +101,112 @@ class Administration:
                 administration=state.managed,
                 unit=self._ledger.denomination.unit,
                 changes=("project.create",) if creation.allowed else (),
+                request_kinds=tuple(
+                    PlatformRequestKind(kind=kind, deciding_role=decider)
+                    for kind, decider in self._requests.offered(caller, _ANY_PROJECT, state=state)
+                    if kind == "project.request"
+                ),
                 projects=projects,
             )
 
-    @staticmethod
-    def _offers_allocation(
-        caller: ConsoleUser, actor: str, project: str, state: RegistryState
-    ) -> bool:
+    def _project(
+        self,
+        caller: ConsoleUser,
+        actor: str,
+        project: str,
+        role: Role | None,
+        administrator: bool,
+        state: RegistryState,
+    ) -> AdministeredProject:
+        changes: list[ProjectChange] = []
         allocation = SetAllocation(
             kind="allocation.set", project=project, category="inference", amount="0"
         )
-        return authorize(allocation, caller, actor, state).allowed
+        if authorize(allocation, caller, actor, state).allowed:
+            changes.append("allocation.set")
+
+        invitations: tuple[ProjectInvitation, ...] = ()
+        # Member and invitation changes share the same project-role authorization.
+        removal = RemoveMember(kind="member.remove", project=project, researcher=actor)
+        if authorize(removal, caller, actor, state).allowed:
+            changes.extend(("member.remove", "role.set"))
+            if self._invitations is not None:
+                invitations = tuple(
+                    ProjectInvitation(
+                        id=item.invitation,
+                        role=item.role,
+                        inviter=self._researcher_id(item.inviter),
+                        expires_at=item.expires_at,
+                        allow_replace=item.inviter == caller.subject and item.email_bound,
+                    )
+                    for item in self._invitations.open_in(state, project)
+                )
+                changes.extend(("member.invite", "invitation.revoke"))
+                if any(item.allow_replace for item in invitations):
+                    changes.append("invitation.replace")
+
+        members = (
+            self._member(project, self._researcher_id(subject), member, exists, administrator)
+            for subject, member, exists in state.connection.execute(
+                "SELECT member.subject, member.role, session.id IS NOT NULL FROM member"
+                " LEFT JOIN session ON ? AND session.project_id = member.project_id"
+                " AND session.subject = member.subject WHERE member.project_id = ?",
+                (administrator, project),
+            )
+        )
+        return AdministeredProject(
+            project_id=project,
+            role=role,
+            members=tuple(
+                sorted(members, key=lambda member: (member.role != "owner", member.researcher))
+            ),
+            budgets=tuple(
+                ProjectBudget(
+                    category=balance.category,
+                    allocated=format(balance.allocated, "f"),
+                    reserved=format(balance.reserved, "f"),
+                    spent=format(balance.spent, "f"),
+                    available=format(balance.available, "f"),
+                )
+                for balance in Ledger.project_balances(state.connection, project)
+            ),
+            changes=tuple(changes),
+            invitations=invitations,
+            request_kinds=tuple(
+                PlatformRequestKind(kind=kind, deciding_role=decider)
+                for kind, decider in self._requests.offered(caller, project, state=state)
+                if kind != "project.request"
+            ),
+        )
+
+    @staticmethod
+    def _member(
+        project: str, researcher: str, role: Role, exists: int, administrator: bool
+    ) -> ProjectMember:
+        if not administrator:
+            return ProjectMember(researcher=researcher, role=role)
+        offers = (
+            (
+                MemberSessionOffer(
+                    operation=MemberSessionOperation(
+                        kind="session.stop", project=project, researcher=researcher
+                    ),
+                    effects=(
+                        f"Session of researcher {researcher} in {project}.",
+                        *SESSION_STOP_EFFECTS,
+                    ),
+                ),
+                MemberSessionOffer(
+                    operation=MemberSessionOperation(
+                        kind="session.delete", project=project, researcher=researcher
+                    ),
+                    effects=(
+                        f"Session of researcher {researcher} in {project}.",
+                        *SESSION_DELETE_EFFECTS,
+                    ),
+                ),
+            )
+            if exists
+            else ()
+        )
+        return ProjectMember(researcher=researcher, role=role, session=bool(exists), offers=offers)

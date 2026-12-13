@@ -312,7 +312,14 @@ class Platform:
                 jobs=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({JOBS})),
                 operations=self.operations,
                 requests=self.requests,
-                administration=Administration(self.registry, self.ledger, _id, clock=lambda: _NOW),
+                administration=Administration(
+                    self.registry,
+                    self.ledger,
+                    _id,
+                    self.requests,
+                    self.invitations,
+                    clock=lambda: _NOW,
+                ),
             )
         )
 

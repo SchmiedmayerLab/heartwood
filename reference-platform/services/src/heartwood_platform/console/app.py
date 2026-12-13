@@ -296,7 +296,7 @@ def create_app(
             "a %s request %s %s answered %d",
             person.interface,
             method,
-            path,
+            path.partition("?")[0],
             response.status_code,
         )
         if response.status_code == 401:
@@ -331,6 +331,16 @@ def create_app(
             return await run_in_threadpool(handled(handle))
 
         return endpoint
+
+    def requests_path(request: Request) -> str:
+        own = request.query_params.getlist("own")
+        if not own:
+            return "/v1/requests"
+        if own == ["true"]:
+            return "/v1/requests?own=true"
+        if own == ["false"]:
+            return "/v1/requests?own=false"
+        raise _RefusedError(422, "own must be true or false")
 
     def handled(handle: Callable[[], Response]) -> Callable[[], Response]:
         def wrapper() -> Response:
@@ -399,7 +409,18 @@ def create_app(
             Route("/api/session", session_state),
             Route("/api/sign-out", sign_out, methods=["POST"]),
             Route("/api/projects", api("GET", lambda _: "/v1/projects")),
-            Route("/api/requests", api("GET", lambda _: "/v1/requests")),
+            Route("/api/requests", api("GET", requests_path)),
+            Route("/api/requests", api("POST", lambda _: "/v1/requests"), methods=["POST"]),
+            Route(
+                "/api/requests/proposals",
+                api("POST", lambda _: "/v1/requests/proposals"),
+                methods=["POST"],
+            ),
+            Route(
+                "/api/requests/withdrawals",
+                api("POST", lambda _: "/v1/requests/withdrawals"),
+                methods=["POST"],
+            ),
             Route(
                 "/api/requests/{request:int}/decision",
                 api(

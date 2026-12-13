@@ -19,7 +19,15 @@ import type {
   PlatformProjection,
 } from "../platformProjection.generated";
 import { ChangeReview, WithdrawnReview } from "./ChangeReview";
-import { readJson, refusal, sendChange, type Notice } from "./consoleApi";
+import {
+  changeTimeoutMilliseconds,
+  operationReceiptSchema,
+  readJson,
+  refusal,
+  sendChange,
+  unknownChangeAnswer,
+  type Notice,
+} from "./consoleApi";
 import {
   changingStates,
   operationTitle,
@@ -61,40 +69,53 @@ const outcomes = {
 
 const ProjectSection = ({
   project,
+  listed,
   csrfToken,
   onChanged,
+  onRetaining,
   onSignedOut,
 }: {
   project: PlatformProject;
+  listed: boolean;
   csrfToken: string;
   onChanged: () => void;
+  onRetaining: (project: PlatformProject, retain: boolean) => void;
   onSignedOut: () => void;
 }) => {
   const headingId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const { view, offers } = useMemo(() => projectView(project), [project]);
-  const [reviewing, setReviewing] = useState<OfferedOperation | null>(null);
+  const [reviewing, setReviewing] = useState<{
+    offer: OfferedOperation;
+    sessionId: string | null;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [frozen, setFrozen] = useState(false);
   const [error, setError] = useState<Notice | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const session = project.session;
+  const sessionId = session?.session_id ?? null;
   // An offer that the current projection no longer makes cannot be confirmed.
   const current =
-    reviewing === null ? null : (
-      ([...offers.values()].find(
-        (offer) => offer.operation.kind === reviewing.operation.kind,
-      ) ?? null)
-    );
+    busy || frozen ? (reviewing?.offer ?? null)
+    : reviewing === null ? null
+    : ([...offers.values()].find(
+        (offer) => offer.operation.kind === reviewing.offer.operation.kind,
+      ) ?? null);
+  const reviewKey = JSON.stringify([
+    current,
+    busy || frozen ? reviewing?.sessionId : sessionId,
+  ]);
   const onPress = useCallback(
     (press: ViewPress) => {
       const offer = offers.get(press.control_id);
       if (offer === undefined) return;
       setError(null);
       setNotice(null);
-      setReviewing(offer);
+      setReviewing({ offer, sessionId });
     },
-    [offers],
+    [offers, sessionId],
   );
   const resolveReference = useCallback(
     (target: ReferenceTarget): string | null =>
@@ -108,6 +129,10 @@ const ProjectSection = ({
     [session],
   );
   const close = () => {
+    if (busy) return;
+    sendingRef.current = false;
+    onRetaining(project, false);
+    setFrozen(false);
     setReviewing(null);
     setError(null);
     headingRef.current?.focus();
@@ -118,19 +143,41 @@ const ProjectSection = ({
     if (sendingRef.current) return;
     sendingRef.current = true;
     setBusy(true);
+    setReviewing({ offer, sessionId });
+    onRetaining(project, true);
+    const attempt = { uncertain: false };
+    const lost = () => {
+      attempt.uncertain = true;
+      setFrozen(true);
+      setError({
+        tone: "warning",
+        text: "The console could not confirm the operation. Check the refreshed session for its result.",
+      });
+      onChanged();
+    };
     try {
       const response = await sendChange(
         "/api/operations",
         csrfToken,
         offer.operation,
+        AbortSignal.timeout(changeTimeoutMilliseconds),
       );
       const body = await readJson(response);
       if (response.status === 401) {
         onSignedOut();
         return;
       }
+      if (unknownChangeAnswer(response.status, body)) {
+        lost();
+        return;
+      }
       if (!response.ok) {
         setError(refusal(response.status, body, "operation"));
+        onChanged();
+        return;
+      }
+      if (!operationReceiptSchema.safeParse(body).success) {
+        lost();
         return;
       }
       setReviewing(null);
@@ -138,12 +185,12 @@ const ProjectSection = ({
       headingRef.current?.focus();
       onChanged();
     } catch {
-      setError({
-        tone: "warning",
-        text: "The console could not be reached. Try again.",
-      });
+      lost();
     } finally {
-      sendingRef.current = false;
+      if (!attempt.uncertain) {
+        sendingRef.current = false;
+        onRetaining(project, false);
+      }
       setBusy(false);
     }
   };
@@ -153,13 +200,15 @@ const ProjectSection = ({
         <h3 id={headingId} ref={headingRef} tabIndex={-1}>
           {project.project_id}
         </h3>
-        <HeartwoodView
-          disabled={busy || reviewing !== null}
-          resolveReference={resolveReference}
-          systemChanges
-          view={view}
-          onPress={onPress}
-        />
+        {listed && (
+          <HeartwoodView
+            disabled={busy || reviewing !== null}
+            resolveReference={resolveReference}
+            systemChanges
+            view={view}
+            onPress={onPress}
+          />
+        )}
         <p className="console-project-status" role="status">
           {notice}
         </p>
@@ -171,9 +220,11 @@ const ProjectSection = ({
           </WithdrawnReview>
         : <ChangeReview
             busy={busy}
+            confirmable={!frozen}
             effects={current.effects}
             error={error}
-            reviewKey={`${current.operation.project}:${current.operation.kind}`}
+            key={reviewKey}
+            reviewKey={reviewKey}
             reviewed={[
               {
                 label: "Operation sent to the platform",
@@ -231,6 +282,24 @@ export const ConsoleProjects = ({
       { kind: "loaded", projection: state.data }
     : state;
 
+  const [retainedProjects, setRetainedProjects] = useState<PlatformProject[]>(
+    [],
+  );
+  const retainProject = (project: PlatformProject, retain: boolean) => {
+    setRetainedProjects((current) =>
+      retain ?
+        [...current, project]
+      : current.filter((item) => item.project_id !== project.project_id),
+    );
+  };
+  const listed = projects.kind === "loaded" ? projects.projection.projects : [];
+  const listedIds = new Set(listed.map((project) => project.project_id));
+  // Keep the same keyed section if a refresh removes a project with an unsettled review.
+  const shown = [
+    ...listed,
+    ...retainedProjects.filter((project) => !listedIds.has(project.project_id)),
+  ];
+
   return (
     <section aria-labelledby="console-projects" className="console-projects">
       <h2 id="console-projects">Projects</h2>
@@ -265,18 +334,20 @@ export const ConsoleProjects = ({
         </p>
       )}
       {projects.kind === "loaded" &&
-        (projects.projection.projects.length === 0 ?
+        (shown.length === 0 ?
           <p className="console-entry-text">
             You are not a member of a project. A project owner or a platform
             administrator can add you.
           </p>
         : <ul className="console-project-list">
-            {projects.projection.projects.map((project) => (
+            {shown.map((project) => (
               <ProjectSection
                 csrfToken={csrfToken}
                 key={project.project_id}
                 project={project}
+                listed={listedIds.has(project.project_id)}
                 onChanged={refresh}
+                onRetaining={retainProject}
                 onSignedOut={onSignedOut}
               />
             ))}

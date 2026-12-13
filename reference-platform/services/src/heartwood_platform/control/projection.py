@@ -37,6 +37,7 @@ from heartwood.schemas.platform_projection import (
     SessionStartup,
     SessionState,
 )
+from heartwood_platform.control.effects import SESSION_DELETE_EFFECTS, SESSION_STOP_EFFECTS
 from heartwood_platform.control.gateways import GatewayPods
 from heartwood_platform.control.idle import SessionLimits
 from heartwood_platform.control.registry import Registry, Session
@@ -67,16 +68,6 @@ _LAUNCH = (
     "Starts the session's gateway with the session's files and settings.",
     "The session opens when the gateway is ready.",
 )
-_STOP = (
-    "Stops the session's gateway, which ends a running agent turn.",
-    "The session's files, settings and inference reservation stay for the next launch.",
-)
-_DELETE = (
-    "Deletes the session with its files, workspace, model keys and settings. "
-    "This cannot be undone.",
-    "Settles the session's inference reservation with what the session incurred and "
-    "releases the rest.",
-)
 
 
 def _offer(kind: str, project: str, effects: tuple[str, ...]) -> OfferedOperation:
@@ -93,12 +84,12 @@ def offered(project: str, state: SessionState | None) -> tuple[OfferedOperation,
     """
     if state is None:
         return (_offer("session.launch", project, _LAUNCH_FIRST),)
-    delete = _offer("session.delete", project, _DELETE)
+    delete = _offer("session.delete", project, SESSION_DELETE_EFFECTS)
     if state == "stopped":
         return (_offer("session.launch", project, _LAUNCH), delete)
     if state == "stopping":
         return (delete,)
-    return (_offer("session.stop", project, _STOP), delete)
+    return (_offer("session.stop", project, SESSION_STOP_EFFECTS), delete)
 
 
 def _time(value: str) -> datetime:
