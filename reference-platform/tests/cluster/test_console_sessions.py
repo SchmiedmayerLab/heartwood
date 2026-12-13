@@ -30,6 +30,7 @@ from hub import Browser, enable_mcp_service, wait_for_gateway
 from identity import (
     CONTROL,
     FIRST,
+    SECOND,
     SESSIONS,
     load_researcher_identifiers,
     probe,
@@ -38,7 +39,7 @@ from identity import (
 )
 from kube import Cluster
 from test_console_sign_in import _served
-from test_platform_operations import SECOND, THIRD, _console_token, _redeem
+from test_platform_operations import THIRD, _console_token, _redeem
 
 from heartwood.schemas.platform_administration import AdministeredProject, PlatformAdministration
 from heartwood.schemas.platform_projection import PlatformProjection
