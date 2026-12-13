@@ -11,6 +11,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -395,9 +396,9 @@ export const ConsoleRequests = ({
       setReviewed(null);
     }
   }, [reviewed, shown]);
-  // Leaving the page removes an issued code, so the browser asks first.
+  // Install the navigation guard before an issued code is painted.
   const showsCode = issued.length > 0;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!showsCode) return undefined;
     const ask = (event: BeforeUnloadEvent) => {
       event.preventDefault();

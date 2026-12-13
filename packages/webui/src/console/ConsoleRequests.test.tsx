@@ -570,7 +570,7 @@ describe("ConsoleRequests", () => {
         }),
       ],
     });
-    show();
+    const { container } = show();
     const leave = () => {
       const event = new Event("beforeunload", { cancelable: true });
       window.dispatchEvent(event);
@@ -584,14 +584,23 @@ describe("ConsoleRequests", () => {
       within(invitation).getByRole("button", { name: "Approve" }),
     );
     await settle();
+    let guardedWhenShown: boolean | undefined;
+    const observer = new MutationObserver(() => {
+      if (!screen.queryByRole("region", { name: "Invitation Code" })) return;
+      guardedWhenShown = leave();
+      observer.disconnect();
+    });
+    observer.observe(container, { childList: true, subtree: true });
     fireEvent.click(
       within(invitation).getByRole("button", { name: "Approve Request" }),
     );
-    const code = await screen.findByRole("region", { name: "Invitation Code" });
+    const code = await screen
+      .findByRole("region", { name: "Invitation Code" })
+      .finally(() => observer.disconnect());
     expect(code).toHaveTextContent(
       "Signing out, leaving or reloading this page removes the code",
     );
-    expect(leave()).toBe(true);
+    expect(guardedWhenShown).toBe(true);
     fireEvent.click(within(code).getByRole("button", { name: "Close" }));
     expect(leave()).toBe(false);
   });
