@@ -1909,17 +1909,21 @@ def test_the_terminal_announces_the_session_end_and_keeps_the_review_as_it_count
                 now[0] = _SESSION_END.ends_at - timedelta(minutes=minutes)
                 left = f"{minutes} minutes left"
                 await _wait_for_tui(pilot, shows(left), description=f"the notice with {left}")
-                # The countdown leaves the review, its selection and the focus as they are.
+                # Textual commits queued notifications after the details update.
+                await pilot.pause()
+                assert titles() == ["Session Ends at 00:00 UTC"]
+                # The countdown and its notifications leave the review selection and focus in place.
                 assert options.highlighted == 1
                 assert options.has_focus
-            assert titles() == ["Session Ends at 00:00 UTC"]
             now[0] = _SESSION_END.ends_at - timedelta(minutes=4)
             await _wait_for_tui(
                 pilot, lambda: "4 minutes left" in details(), description="the final notice"
             )
+            await pilot.pause()
             assert titles() == ["Session Ends at 00:00 UTC", "Session Ends at 00:00 UTC"]
             assert [n.severity for n in app._notifications] == ["warning", "error"]
             assert options.highlighted == 1
+            assert options.has_focus
 
     try:
         asyncio.run(exercise())
