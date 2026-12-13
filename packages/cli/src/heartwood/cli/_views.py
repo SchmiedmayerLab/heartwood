@@ -195,7 +195,10 @@ def _cell(value: object) -> str:
         return "-"
     if isinstance(value, bool):
         return "yes" if value else "no"
-    text = display_safe_text(format_number(value) if isinstance(value, int | float) else value)
+    if isinstance(value, int | float):
+        number = format_number(value)
+        return number if len(number) <= MAX_CELL_WIDTH else repr(value)
+    text = display_safe_text(value)
     return text if len(text) <= MAX_CELL_WIDTH else text[: MAX_CELL_WIDTH - 1] + "…"
 
 
