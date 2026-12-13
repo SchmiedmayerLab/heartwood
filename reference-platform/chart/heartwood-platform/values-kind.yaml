@@ -101,9 +101,7 @@ hub:
 # The deterministic synthetic model reports 1000 input and 500 output tokens per request.
 inference:
   models:
-    # The window holds the fixed prompt of a session with the catalog, jobs and planning
-    # tools, about 8300 tokens, and room for condensation, which Heartwood checks against
-    # half of three quarters of the window.
+    # The native-tool fixture covers sessions with catalog, jobs and planning tools.
     - name: synthetic-coder
       maxInputTokens: 32768
       maxOutputTokens: 1024
@@ -114,12 +112,9 @@ inference:
       apiKeySecret:
         name: synthetic-model
         key: api-key
-    # The hosted worker's fixed prompt, with its tools as prompt text, needs more than a
-    # 32768-token window allows; Heartwood checks it against half of three quarters of the
-    # window. With the view and planning tools and the first message the prompt is about
-    # 10800 tokens, which leaves about 1000 tokens of room for research-service tools.
+    # The TinyGemma fixture renders tools as prompt text and uses short replies in CI.
     - name: local-model
-      maxInputTokens: 36864
+      maxInputTokens: 28672
       maxOutputTokens: 64
       litellmParams:
         model: openai/local-model
@@ -136,8 +131,8 @@ inference:
     enabled: true
   localModel:
     enabled: true
-    # The local-model input window and 1024 tokens of slack.
-    contextSize: 37888
+    # Total runtime context for the local-model route above.
+    contextSize: 32768
     model:
       url: https://huggingface.co/ggml-org/tinygemma3-GGUF/resolve/7ba518b975467bdd36b350454045a24d46cfde8e/tinygemma3-Q8_0.gguf
       sha256: 7566ae7219c93ea2ecc692a931ee122d30c55261d0e2c3347acb8b939d2e9abd
