@@ -10,24 +10,37 @@ The browser is curl in a probe pod of the sessions namespace, as in
 ``test_console_sign_in.py``. The first researcher launches a session in demo, deleting
 a session left there first, and the second researcher, a member of demo
 without the administrator role, is the other member; an administrator may stop another
-person's session. The fourth researcher is a member of no project.
+person's session. The fourth researcher starts without a project and joins a registry-only
+project by invitation.
 """
 
 from __future__ import annotations
 
 import json
 import time
+import uuid
 from collections.abc import Iterator
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import console
 import pytest
-from browser import Browser
+from browser import DOMAIN, Browser, Server, enable_mcp_service, poll
 from console import CONSOLE
-from identity import FIRST, SESSIONS, load_researcher_identifiers, probe, researcher
+from identity import (
+    CONTROL,
+    FIRST,
+    FOURTH,
+    SESSIONS,
+    console_token,
+    load_researcher_identifiers,
+    probe,
+    request,
+    researcher,
+)
 from kube import Cluster
 from test_console_sign_in import _served
+from test_platform_operations import _redeem
 
 from heartwood.schemas.platform_projection import PlatformProjection
 
@@ -93,6 +106,99 @@ def test_a_non_member_sees_no_project_and_cannot_launch(cluster: Cluster, pod: s
         csrf=console.csrf(browser),
     )
     assert (status, answer) == (403, {"error": "not a member of the project"})
+
+
+def test_a_member_launches_in_a_registry_only_project(cluster: Cluster, pod: str) -> None:
+    administrator = _signed_in(cluster, pod, "researcher-one")
+    project = f"registry-{uuid.uuid4().hex[:8]}"
+    create = {
+        "kind": "project.create",
+        "project": project,
+        "billing_attribution_ref": "synthetic-billing",
+        "policy_ref": "synthetic-policy",
+    }
+    allocate = {
+        "kind": "allocation.set",
+        "project": project,
+        "category": "inference",
+        "amount": "10",
+    }
+    for operation in (create, allocate):
+        status, proposal = console.change(
+            administrator, "/api/operations/proposals", operation, csrf=console.csrf(administrator)
+        )
+        assert status == 200, proposal
+        assert proposal["operation"] == operation
+        assert proposal["effects"]
+        _send(administrator, proposal["operation"])
+
+    username = "researcher-four"
+    status, invitation = request(
+        cluster,
+        pod,
+        "POST",
+        f"{CONTROL}/v1/operations",
+        console_token(cluster, pod),
+        {"kind": "member.invite", "project": project, "email": f"{username}@example.invalid"},
+    )
+    assert status == 200
+    status, _ = _redeem(
+        cluster, pod, console_token(cluster, pod, username), invitation["invitation"]["code"]
+    )
+    assert status == 200
+
+    try:
+        member = _signed_in(cluster, pod, username)
+        _, answer = console.submit_launch(
+            member, _offer(_project(member, project), "session.launch")
+        )
+
+        def running() -> dict[str, Any] | None:
+            current = _project(member, project)["session"]
+            if current is None:
+                return None
+            if answer is not None:
+                assert current["session_id"] == answer["session"]
+            assert current["state"] in {"starting", "running"}, current
+            return current if current["state"] == "running" else None
+
+        current = poll("the registry-only gateway running", running, timeout=900)
+        session_id, origin = current["session_id"], current["origin"]
+        assert _pod_exists(cluster, session_id)
+        assert origin == f"https://{session_id}.{DOMAIN}"
+        server = Server(member, project, session=session_id, origin=origin)
+        server.wait_served()
+        server.capability = member.launch(origin)
+
+        # The gateway exchanges the fresh sign-in for its own control service token.
+        tested = enable_mcp_service(
+            server.api,
+            "control",
+            CONTROL,
+            ("submit_platform_change", "withdraw_platform_change"),
+        )
+        operations = tested["operations"]
+        assert operations is not None
+        assert operations["status"] == "available", operations
+        assert {item["tool"]: item["consistent"] for item in operations["operations"]} == {
+            "submit_platform_change": True,
+            "get_platform_change": True,
+            "withdraw_platform_change": True,
+            "propose_platform_change": True,
+        }
+    finally:
+        # Removing this project's test membership also revokes its session, including a
+        # launch that failed or has yet to finish.
+        status, removed = request(
+            cluster,
+            pod,
+            "POST",
+            f"{CONTROL}/v1/operations",
+            console_token(cluster, pod),
+            {"kind": "member.remove", "project": project, "researcher": researcher(FOURTH)},
+        )
+        assert status == 200, removed
+        assert removed["revoked"] is True, removed
 
 
 def test_a_session_launches_opens_stops_and_is_deleted_through_the_console(

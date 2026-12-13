@@ -49,6 +49,7 @@ from heartwood.schemas.gateway_activity import (
     GatewayDrainRequest,
     GatewayDrainResult,
 )
+from heartwood.schemas.platform_administration import PlatformAdministration
 from heartwood.schemas.platform_projection import PlatformProjection
 from heartwood.schemas.usage import ProjectUsageSummary
 from heartwood.schemas.views import view_catalog_document, view_profile_schema
@@ -83,6 +84,7 @@ _DRAFT_MODELS: dict[str, type[BaseModel]] = {
     "operation-capabilities.schema.json": PlatformOperationCapabilities,
     "planning-overview.schema.json": PlanningOverview,
     "platform-projection.schema.json": PlatformProjection,
+    "platform-administration.schema.json": PlatformAdministration,
 }
 # Messages of the activity listener, checked with their owning parsers like the drafts.
 _LISTENER_MODELS: dict[str, type[BaseModel]] = {

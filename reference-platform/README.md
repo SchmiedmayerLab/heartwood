@@ -136,8 +136,14 @@ A member is an OpenID Connect subject in the form the provider issues it: 1 to 2
 | `values` | The chart value `projects` replaces the projects, members, owners and budgets at each start | Session launch, stop and deletion; project, member, invitation, role and allocation changes are refused |
 
 In the managed mode a later change to `projects` has no effect; members join by [invitation](#invitations), and an approved `project.request` makes its requester the owner of the new project.
+Set `control.registryMode: values` to turn off project administration and requests while keeping session launch, stop and deletion available.
+
+When upgrading a 0.6.0 control database, move the existing database aside and start the service to reseed the registry from the chart values.
+The current member records require a role and the registry revision at which the membership began.
 
 A project that `project.create` adds has no bucket, datasets, client scope `project-<id>` or job policy, because the chart creates those from `projects`.
+The control service reserves identifiers from the current chart, including entries added after the managed registry's initial seed.
+Its first session needs an inference allocation with enough available budget for the session reservation.
 At each start the service revokes the session of every subject who is no longer a member of its project, as a member removal does.
 
 #### Platform Operations
@@ -150,7 +156,8 @@ The service decides each operation from the registry and the kind of token alone
 |---|---|---|
 | `project.create` | `billing_attribution_ref`, `policy_ref` | Administrators |
 | `allocation.set` | `category` (`inference` or `compute`), `amount` | Administrators |
-| `member.invite` | `role` (`researcher` by default or `owner`), `email` or `any_email` | Administrators and the project's owners, see [Invitations](#invitations) |
+| `member.invite` | `role` (`researcher` by default or `owner`), `email` | Administrators and the project's owners, see [Invitations](#invitations) |
+| `invitation.replace` | `invitation` | The issuer with current owner or administrator access |
 | `invitation.revoke` | `invitation` | Administrators and the project's owners |
 | `member.remove` | `researcher` | Administrators and the project's owners |
 | `role.set` | `researcher`, `role` (`researcher` or `owner`) | Administrators and the project's owners |
@@ -165,6 +172,8 @@ A decision is first checked for who may decide.
 A refused operation answers HTTP 403 with the reason, an operation on a researcher, project or session that does not exist HTTP 404, a `project.create` of an existing project HTTP 409, and an invalid operation HTTP 422.
 An operation that is carried out answers the `sequence` and the `outcome` of its newest journal entry; `session.launch` adds the `session` and its `origin`, and `member.remove` adds `revoked`.
 When the revocation fails, `revoked` is `false` and the outcome `failed`; the next start completes it, and so does a repeated `member.remove` of the former member by an owner or an administrator.
+`POST /v1/operations/proposals` accepts `project.create` and `allocation.set` and returns the exact `operation` with its `effects`.
+It applies the same authorization, recent sign-in and registry checks as the operation, and rolls the transaction back without applying or journaling the change.
 
 `session.stop` deletes the gateway's route, Service and pod, as [Hosted Gateways](#hosted-gateways) describes, and removes the session's gateway Secret and its redirect URI; the volume claim, the namespace, the keys and the reservation stay, and the next launch writes the Secret and the redirect URI again.
 `session.delete` also removes the volume claim.
@@ -268,7 +277,7 @@ The requester never decides their own request, and the decider approves or denie
 | Kind | Fields | Decided by | Applied as |
 |---|---|---|---|
 | `project.request` | `project`, `billing_attribution_ref`, `policy_ref` | An administrator | `project.create`, with the requester as the project's owner |
-| `member.invite` | `project`, `role`, `email` or `any_email` | Another owner of the project, or an administrator when the requester is the only owner | `member.invite`, whose code the decider receives |
+| `member.invite` | `project`, `role`, `email` | Another owner of the project, or an administrator when the requester is the only owner | `member.invite`, whose code the decider receives |
 | `member.remove` | `project`, `researcher` | Another owner of the project, or an administrator when the requester is the only owner | `member.remove` |
 | `role.set` | `project`, `researcher`, `role` | Another owner of the project, or an administrator when the requester is the only owner | `role.set` |
 | `allocation.request` | `project`, `category`, `amount` | An administrator | `allocation.set` |
@@ -279,7 +288,10 @@ The values mode offers no request kind and refuses every request.
 `GET /v1/projects/{project}/request-kinds` lists the kinds the caller may send for a project, each with its `deciding_role`.
 
 A request starts with a proposal: `POST /v1/requests/proposals` takes `{"change": ...}` and answers `heartwood.platform-change.v1` with the exact change, its effects, the deciding role, the registry revision, the `basis` and its validity of 15 minutes.
-The `basis` is the registry state the change depends on: the deciding role, the named member's role and the revisions at which the named member's and the requester's memberships began, so a member who left and joined again is another membership, whether the project exists, the current allocation, or whether invitations bind email addresses by default.
+The `basis` records the registry state the change depends on.
+For an invitation request it records the deciding role and the revision at which the requester's membership began.
+Other requests can also depend on the named member's role and membership revision, whether the project exists, or the current allocation.
+A person who leaves and rejoins has a new membership revision.
 The service records each proposal, at most 20 for each requester, because a submission carries only the change.
 `POST /v1/requests` takes `{"operation_id": ..., "change": ...}` and queues the request while its proposal is valid and the `basis` is unchanged, and each proposal is submitted once.
 Without a valid proposal it answers HTTP 409, and with a changed `basis` HTTP 409 with the `current` state; the requester then proposes again.
@@ -311,21 +323,26 @@ An administrator may deny any waiting request, so the list of an administrator a
 Members join a project by invitation.
 `member.invite` issues an invitation for a project and a role, and its answer carries `invitation` with the invitation's `id`, the `code` and its `expires_at`; an approved invitation request returns the same `invitation` in the answer to the approval.
 Nothing returns the code again: the request's observation, the request listings and the journal never hold it, and the database keeps only its SHA-256 digest.
-An invitation with `email` is bound to that address, of which the invitation keeps only a digest keyed with a key derived from the researcher identifier key; one with `any_email` may be redeemed by anybody who presents the code.
-An invitation request holds the address while it waits, for its decider, who sees it in `GET /v1/requests`, and for its requester in the console; an administrator who may only deny it sees `email_bound` there; a session sees only `email_bound`, and the request drops the address when it is decided, withdrawn or expires.
+Each invitation requires the recipient's email address and stores its keyed digest.
+The proposal response echoes the submitted address to the requester.
+For a waiting request, the approving decider and the requester can see the address in the console. Session responses and listings for an administrator who may only deny show `email_bound`.
+Decision, withdrawal and expiry remove the address from the stored request and its subsequent responses.
 Removed values are overwritten in the database file.
-With `keycloak.verifyEmail` set, an invitation names `email` or `any_email`; without it, both may be left out, and the invitation is not bound.
+The issuer can submit `invitation.replace` with the project and invitation identifier while they retain owner or administrator access.
+For an open invitation, the operation invalidates the previous code and returns the replacement once, with the same identifier, recipient, role and expiry.
+In the response to `invitation.replace`, only the issuer with current authority receives HTTP 409 if the invitation was already redeemed.
+Other callers with permission to manage members receive the same HTTP 404 as for a missing, expired or revoked invitation.
 An invitation is valid for `control.invitations.lifetimeHours`, 72 by default.
 `invitation.revoke` with the `invitation` identifier revokes an open invitation of the project, for its owners and administrators, and `GET /v1/projects/{project}/invitations` lists the open ones to them with their identifier, role, `email_bound`, inviter and expiry, without codes or addresses.
 
-`keycloak.verifyEmail` sets the realm's `verifyEmail` and the control service's default binding.
-Keycloak imports the realm only at its first start, so the value reaches the realm at the first installation only, while the control service takes the value of every upgrade; to change it later, change `verifyEmail` in the realm too.
+Keycloak imports the chart's `keycloak.verifyEmail` realm setting at first installation.
 With `true`, the realm needs an SMTP server, which the chart does not configure, to send verification mail.
-On a realm that does not verify email addresses, a bound invitation is redeemed only by users whose address an administrator or a trusted identity provider marked as verified.
+On a realm with verification mail disabled, a user can redeem an invitation once an administrator or a trusted identity provider has marked their address as verified.
 
 A person who signed in at the console client redeems a code with `POST /v1/invitations/redemption`, which takes `{"code": ...}` with a console token.
 The redemption makes the token's subject a member of the project with the invitation's role, once; a used, expired or unknown code answers HTTP 404, a project token HTTP 403, and a member of the project HTTP 409, which leaves the invitation open.
-An invitation bound to an email address is redeemed only by a token whose `email` claim is that address, compared without regard to case, and whose `email_verified` claim is true; another token answers HTTP 403.
+Redemption requires a token whose `email` claim matches the named address, compared without regard to case, and whose `email_verified` claim is true.
+A token with a missing, mismatched or unverified address receives HTTP 403.
 Each subject may fail 5 redemptions within 15 minutes; further attempts answer HTTP 429 before the code is looked at and are not journaled.
 The values mode refuses invitations and redemptions.
 
@@ -341,7 +358,8 @@ The MCP endpoint `/mcp` also serves platform requests to a session's gateway as 
 | `get_platform_change` | Observation, read-only | `project_id`, `operation_id` | The observation of the request, the refused submission or the withdrawal, or `failed` for an identifier never received |
 | `withdraw_platform_change` | Cancellation | `project_id`, `operation_id`, `target_operation_id` | `completed`, with a limitation that says whether the request was withdrawn or had been decided before |
 
-The `change` of a submission is one of the request kinds of [Platform Requests](#platform-requests); administrator operations and session operations are not part of its schema.
+The `change` of a submission can request a researcher invitation, a member removal or an allocation within the session's project.
+Role changes, owner invitations and new project requests require a console token.
 An operation identifier used for another change, or observed before its submission, is a tool error.
 Each observation names the session's launch context as `project_context_id`, the request as `backend_operation_ref` and its waiting journal entry as `platform_record_ref`.
 
@@ -354,7 +372,13 @@ The journal entries of such a request carry the gateway's operation identifier a
 The service journals the decision on each operation that an authenticated caller sends, in the transaction that decides it, in the operation journal in its database.
 An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, or `platform` for the service's own decisions, the `channel` (`console` for a console token, `cli` for a console token of a command line call that the console names with `X-Heartwood-Interface: cli`, `agent` for a project token, `platform` for the service's own decisions), the `operation`, the `outcome`, the `reason` of a refusal or failure, or the rule of a stop by the platform, the `decision` it completes, the `request` it decides, withdraws or expires, the `operation_id`, `session` and `proposal_sha256` of a request, the `previous_hash` of the entry before it and its own `entry_hash`.
 A refused operation has one entry with the outcome `refused`.
-An invitation's entry records `email_bound` instead of the address and the `invitation` identifier; a revocation has an entry with the kind `invitation.revoke`, a redemption one with the kind `invitation.redeem` and the redeemer as actor, a refused redemption one with the outcome `refused`, and an invitation that nobody redeemed before its lifetime ended one with the outcome `expired`.
+An invitation's entry records its `invitation` identifier and `email_bound`.
+Replacement and revocation use the kinds `invitation.replace` and `invitation.revoke`.
+The journal available to administrators records successful redemption as `invitation.redeem` with the redeemer as actor, the invitation identifier, the project and the granted role.
+Refused replacements of unavailable invitations use the generic journal reason `no open invitation`.
+These entries omit the recipient address and the code.
+A refused redemption uses the outcome `refused`.
+An invitation that nobody redeems before its lifetime ends uses the outcome `expired`.
 A submitted request has an entry with the outcome `waiting`, whose sequence is the request's identifier in `POST /v1/requests/{request}/decision`; its decision, withdrawal or expiry appends an entry with the outcome of the applied operation, `denied`, `withdrawn` or `expired`, whose `request` names it.
 The `proposal_sha256` of a waiting entry is the SHA-256 digest of the canonical JSON of the request's `heartwood.platform-change.v1`, with an invitation's email address replaced by its keyed digest; it is not the digest that a Heartwood gateway computes over its own review record, and the journal entry and the gateway's records are linked by `operation_id` and `session`.
 Project, role and allocation changes commit with one entry with the outcome `applied`.
@@ -389,7 +413,9 @@ A Heartwood gateway reaches its MCP endpoint as the planning service of its `[pl
 | `POST /v1/projects/{project}/client-secret` | Platform operator | A new secret of the project client, generated by Keycloak and written to the gateway Secrets of the members' sessions; the reply lists the rewritten sessions and those that could not be prepared, see [Recovery and Client Secret Rotation](#recovery-and-client-secret-rotation) |
 | `GET /v1/launch-context` | Heartwood gateway | The launch context of the researcher and project that the token names |
 | `POST /v1/operations` | Platform console | Apply one platform operation, see [Platform Operations](#platform-operations) |
+| `POST /v1/operations/proposals` | Platform console | Review the operation and effects of project creation or an allocation change |
 | `GET /v1/projects` | Platform console | The caller's own projects and sessions, see [Session States](#session-states) |
+| `GET /v1/administration` | Platform console | Projects visible to the caller, with member roles, budgets and offered changes |
 | `GET /v1/journal` | Platform console | The operation journal, to administrators |
 | `POST /v1/invitations/redemption` | Platform console | Join a project with an invitation code, see [Invitations](#invitations) |
 | `GET /v1/projects/{project}/invitations` | Platform console | The project's open invitations, to its owners and administrators |
@@ -448,13 +474,19 @@ The page at `/` loads without the session cookie and asks `GET /api/session` for
 `POST /api/sign-out` ends the console session and the Keycloak session.
 Once signed in, the page shows the person's projects and sessions from `GET /api/projects` as [system views](../documentation/architecture/views.md#platform-console), with the session state and the startup progress, a link to a running session, and launch, stop and delete, each after a review of its effects and the exact operation.
 Below them, the page lists the requests that wait for the person's decision from `GET /api/requests`, each with its effects, its requester, where it came from (the agent of a session with the session and the operation identifier, the console or the command line) and its times; Approve and Deny open the same review with the requested change and the exact decision, and an approved invitation request shows its code once.
+Project Administration lists the members, roles and budgets of each project visible to the signed-in person.
+Administrators see all projects and can create a registry project or set an inference or compute allocation after reviewing the platform's proposal.
+In values mode, the section displays the registry from the chart and provides no change controls.
 While its tab is visible, the page asks for the projects again every two seconds while a session starts, drains or stops, every ten seconds while one has failed, and every 30 seconds otherwise, and for the requests every 30 seconds and after each decision, so a withdrawn, expired or elsewhere decided request leaves the list; after failed requests it waits 2, 4, 8 and 16 seconds, then 30.
+It asks for the administration view every 30 seconds and after a project or allocation change.
 The console API forwards these requests to the control service with a token that the console exchanges for `heartwood-control`:
 
 | Console request | Control service request |
 |---|---|
 | `GET /api/projects` | `GET /v1/projects` |
+| `GET /api/administration` | `GET /v1/administration` |
 | `POST /api/operations` | `POST /v1/operations` |
+| `POST /api/operations/proposals` | `POST /v1/operations/proposals` |
 | `POST /api/requests/{request}/decision` | `POST /v1/requests/{request}/decision` |
 | `GET /api/requests` | `GET /v1/requests` |
 
@@ -1123,6 +1155,7 @@ The third researcher is a member of project demo only, and the fourth researcher
 `test_hosted_gateways.py` launches a session of project `demo` with a console token and checks its five objects, the sign-in at the session host through the route with `__Host-` cookies, the refusal of a second researcher there, the end of an open event stream and of the sign-in within the check interval after a sign-out in the console in the same browser, the activity report over mutual TLS from the control service, the network policies of both ports after their positive controls, the admission of the gateway pods, routes, Services and BackendTLSPolicies with one refusal for each condition, the restore of a deleted route after a restart of the control service without a restart of the gateway, a launch interrupted by a restart right after it wrote the gateway Secret, and that the ServiceAccounts of the data plane pods and of the console cannot read Secrets, pods or volume claims in `heartwood-sessions`.
 `test_console_sign_in.py` checks the console's cookies and response headers through the route, the refusal of a change without each CSRF protection, the refusal of a non-member at the control service, also for a forged request that names another researcher's session and for the same request with a console token sent to the control service directly, the refusal of an administrator change and of a decision on a waiting request after the bound, also with a command line token taken before it, and their acceptance after a fresh sign-in that shows the password form, a command line token for the console alone and the refusal of a project token, a console sign-in and a command line token of an account created through Keycloak's admin API with a temporary administrator client, a sign-out that ends the Keycloak session, and that the console's account has no rights and its pod mounts only its client secret and serving certificate.
 `test_console_sessions.py` checks that a researcher who is a member of no project sees none and cannot launch one, and that a researcher launches a session with the operation that the console's projection offers, follows its start until it runs, opens it without input through the Keycloak session of the console sign-in, stops it and deletes it, while another member of the project without the administrator role sees nothing of the session and is refused when a forged stop or deletion names it.
+It also exercises a registry-only project created and funded through the console, from invitation and launch to discovery, selection and enabling of the control service's tools through the running gateway using its token exchange.
 `test_platform_commands.py` runs `heartwood platform` from the hosted gateway image in a pod of `heartwood-sessions` under a pseudo-terminal, confirms each device code with curl in a probe pod, and checks that the commands list projects and sessions and launch, stop and delete a session, journaled with the channel `cli`, that a change without a terminal is refused before the sign-in, and that a decision whose device sign-in reused a Keycloak session older than the bound is refused with the console's fresh sign-in and accepted after it.
 `test_console_requests.py` checks that allocation requests that a session sends with its project token and the operation binding appear in an administrator's console list with the requester, the session and the channel `agent`, that a withdrawn request leaves the list, that a request denied in the console is not withdrawn afterwards, and that a request approved in the console is applied.
 `test_gateway_lifetimes.py` keeps a server-sent event stream and a WebSocket open through the route, runs a synthetic agent turn without browser traffic over several idle limits, and checks the idle, review-limit and maximum-duration stops and a session key whose budget ends; `HEARTWOOD_CONNECTION_SECONDS` and `HEARTWOOD_TURN_SECONDS` set how long the streams stay open and the turn runs, and the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) sets both.

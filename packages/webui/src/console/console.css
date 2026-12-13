@@ -82,19 +82,22 @@ body {
 }
 
 .console-projects,
-.console-requests {
+.console-requests,
+.console-administration {
   margin-top: 40px;
 }
 
 .console-projects > h2,
-.console-requests > h2 {
+.console-requests > h2,
+.console-administration > h2 {
   margin: 0 0 16px;
   font-size: 1.125rem;
   font-weight: 600;
 }
 
 .console-project-list,
-.console-request-list {
+.console-request-list,
+.console-administered-list {
   display: grid;
   gap: 28px;
   margin: 0;
@@ -103,7 +106,8 @@ body {
 }
 
 .console-project h3,
-.console-request h3 {
+.console-request h3,
+.console-administered h3 {
   margin: 0 0 8px;
   font-size: 1rem;
   font-weight: 600;
@@ -113,6 +117,7 @@ body {
 .console-project h3:focus-visible,
 .console-request h3:focus-visible,
 .console-requests > h2:focus-visible,
+.console-administration > h2:focus-visible,
 .console-review h3:focus-visible,
 .console-review h4:focus-visible,
 .console-review p:focus-visible {
@@ -161,6 +166,7 @@ body {
   margin: 0 0 12px;
   padding-left: 20px;
   list-style: disc;
+  overflow-wrap: anywhere;
 }
 
 .console-review-label {
@@ -240,4 +246,68 @@ body {
 
 .console-refresh-status:empty {
   margin: 0;
+}
+
+.console-administered {
+  font-size: 0.875rem;
+}
+
+.console-administered-list {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.console-administered + .console-administered-list,
+.console-administered > .console-change-form + .console-review {
+  margin-top: 28px;
+}
+
+.console-administered table {
+  margin: 8px 0 12px;
+}
+
+.console-administered :is(th, td) {
+  padding-inline: clamp(0.25rem, 1.5vw, 1rem);
+}
+
+.console-administered .view-number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.console-identifier {
+  overflow-wrap: anywhere;
+}
+
+.console-change-form {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+  justify-items: start;
+}
+
+.console-change-form h3 {
+  margin: 0;
+}
+
+.console-change-form .console-entry-hint {
+  margin: 0;
+}
+
+.console-change-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  width: 100%;
+}
+
+.console-change-field {
+  display: grid;
+  gap: 6px;
+  min-width: 12rem;
+  flex: 1 1 12rem;
+}
+
+.console-change-label {
+  font-size: 0.875rem;
+  font-weight: 500;
 }

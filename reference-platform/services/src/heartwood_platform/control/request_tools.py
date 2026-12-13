@@ -40,12 +40,12 @@ from heartwood.schemas import (
 from heartwood_platform.common.tokens import Researcher
 from heartwood_platform.control.operations import OperationRefusedError
 from heartwood_platform.control.requests import (
-    Change,
     IdentifierError,
     Observed,
     OperationId,
     ProposalBody,
     Requests,
+    SessionChange,
     SubmissionBody,
     WithdrawalBody,
     observation,
@@ -95,7 +95,8 @@ def add_request_tools(
         """Declare the request tools and the request kinds this session may send.
 
         Each request is decided by a person other than the requester. Administrator
-        operations, session operations and administrator role changes are not requests.
+        operations, session operations, role changes, invitations with the owner role and
+        new projects are not requests from a session.
         """
         researcher, _ = caller(project_id)
         operations: tuple[tuple[str, Literal["submit", "status", "cancel", "proposal"]], ...] = (
@@ -156,14 +157,20 @@ def add_request_tools(
 
     @server.tool(annotations=_SUBMIT)
     def submit_platform_change(
-        project_id: str, operation_id: OperationId, change: Change
+        project_id: str, operation_id: OperationId, change: SessionChange
     ) -> PlatformOperationObservation:
         """Queue a proposed request for the person who decides it, once per operation identifier.
 
         The observation reports it as queued while it waits.
         """
         researcher, context = caller(project_id)
-        body = SubmissionBody(project_id=project_id, operation_id=operation_id, change=change)
+        body = SubmissionBody.model_validate(
+            {
+                "project_id": project_id,
+                "operation_id": operation_id,
+                "change": change.model_dump(mode="json"),
+            }
+        )
         try:
             requests.submit(researcher, body)
         except IdentifierError as error:

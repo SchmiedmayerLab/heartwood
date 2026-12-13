@@ -15,8 +15,10 @@ authors = [{ name = "Stanford University and the project authors" }]
 dependencies = [
     "httpx==0.29.0",
     "heartwood-gateway",
+    "heartwood-persistence",
     "heartwood-schemas",
     "heartwood-session",
+    "keyring==25.7.0",
     "packaging==26.4",
     "rich==15.0.0",
     "textual==8.2.8",
@@ -35,6 +37,7 @@ packages = ["src/heartwood"]
 
 [tool.uv.sources]
 heartwood-gateway = { workspace = true }
+heartwood-persistence = { workspace = true }
 heartwood-schemas = { workspace = true }
 heartwood-session = { workspace = true }
 

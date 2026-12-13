@@ -46,13 +46,13 @@ from browser import (
     SESSION_LABEL,
     Browser,
     Server,
+    enable_mcp_service,
     error_codes,
     events_of,
     gateway_pods,
     pending_group,
     poll,
 )
-from console import CONSOLE
 from identity import (
     FIRST,
     PLATFORM,
@@ -94,9 +94,6 @@ _WAITING = ["finish", {"message": "Waiting for the reviewed result."}]
 
 
 _SUBJECTS = {"researcher-one": FIRST, "researcher-two": SECOND}
-# The console answers a launch with one of these when the control service or the data plane
-# does not answer in time; the control service goes on with the launch.
-_UNANSWERED = {502, 503, 504}
 
 
 @dataclass
@@ -117,23 +114,14 @@ def _launch(server: Server) -> None:
     recorded on the server and printed as one JSON line.
     """
     browser = server.browser
-    body = json.dumps({"kind": "session.launch", "project": server.project})
-    headers = (
-        "Content-Type: application/json",
-        f"Origin: {CONSOLE}",
-        f"X-Heartwood-CSRF: {console.csrf(browser)}",
-    )
     started = time.monotonic()
-    # The data plane's own answer to a timeout is text, so the body is read only on 200.
-    status, _, text = console.fetch(
-        browser, f"{CONSOLE}/api/operations", method="POST", headers=headers, body=body
+    status, answer = console.submit_launch(
+        browser, {"kind": "session.launch", "project": server.project}
     )
-    if status == 200:
-        answer = json.loads(text)
+    if answer is not None:
         server.session = answer["session"]
         assert answer["origin"] == f"https://{server.session}.{DOMAIN}", answer
     else:
-        assert status in _UNANSWERED, (status, text[:300])
 
         def running() -> dict[str, Any] | None:
             current = _project(browser, server.project)["session"]
@@ -177,10 +165,13 @@ def platform(cluster: Cluster, probe_image: str) -> Iterator[Platform]:
                 _launch(server)
             # The first researcher's demo session uses the model route and both services.
             found.demo.connect(_ROUTE, _MODEL)
-            _enable(
-                found.demo, "catalog", _DATA, ("list_datasets", "list_objects", "resolve_object")
+            enable_mcp_service(
+                found.demo.api,
+                "catalog",
+                _DATA,
+                ("list_datasets", "list_objects", "resolve_object"),
             )
-            _enable(found.demo, "jobs", _JOBS, ("create_task", "cancel_task"))
+            enable_mcp_service(found.demo.api, "jobs", _JOBS, ("create_task", "cancel_task"))
             # Enabled tools reach the conversations created afterwards.
             found.demo.create_conversation()
             yield found
@@ -233,28 +224,6 @@ def test_each_researcher_launches_one_session_per_project_with_its_launch_contex
         budgets = json.dumps(planning)
         assert server.session in budgets
         assert server.project in budgets
-
-
-def _enable(server: Server, server_id: str, url: str, tools: tuple[str, ...]) -> None:
-    """Add a platform service as a research service and enable the given tools."""
-    status, answer = server.api(
-        "POST",
-        "/settings/mcp-servers",
-        {"server_id": server_id, "label": server_id, "url": f"{url}/mcp"},
-    )
-    assert status == 200, answer
-    status, tested = server.api("POST", f"/settings/mcp-servers/{server_id}/test", {})
-    assert status == 200, tested
-    digests = {tool["name"]: tool["sha256"] for tool in tested["tools"]}
-    chosen = [{"name": name, "sha256": digests[name]} for name in tools]
-    status, answer = server.api(
-        "PUT", f"/settings/mcp-servers/{server_id}/tools", {"tools": chosen}
-    )
-    assert status == 200, answer
-    status, answer = server.api(
-        "PUT", f"/settings/mcp-servers/{server_id}/enabled", {"enabled": True}
-    )
-    assert status == 200, answer
 
 
 def _records(events: list[dict[str, Any]], kind: str) -> dict[str, dict[str, Any]]:

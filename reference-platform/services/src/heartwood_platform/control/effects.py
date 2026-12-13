@@ -26,22 +26,16 @@ def request_effects(
 ) -> tuple[str, ...]:
     """Return the effects of a requested change against its ``basis``.
 
-    An invitation names whether it is bound to an email address, never the address, by
-    ``email`` or, once redacted, by ``email_bound``. ``unit`` is the denomination of
+    Invitation effects leave the recipient address out. ``unit`` is the denomination of
     allocations.
     """
     kind, project = change["kind"], change["project"]
     if kind == "project.request":
         return (f"Project {project} is created with the requester as its owner.",)
     if kind == "member.invite":
-        bound = change.get("email") is not None or change.get("email_bound") is True
         return (
             f"An invitation to {project} as {_article(change.get('role'))} is issued, which"
-            + (
-                " the verified email address it is bound to redeems once."
-                if bound
-                else " anybody who presents its code redeems once."
-            ),
+            " a person with the named verified email address can redeem once.",
         )
     if kind == "allocation.request":
         return (
@@ -56,5 +50,29 @@ def request_effects(
         return (
             f"Researcher {change['researcher']} is removed from {project}, and their"
             " session in it is revoked.",
+        )
+    raise ValueError(f"no effects for the kind {kind}")
+
+
+def operation_effects(
+    operation: Mapping[str, JsonValue], allocated: str | None, unit: str
+) -> tuple[str, ...]:
+    """Return the effects of a direct change, as its proposal states them.
+
+    ``allocated`` is the current amount of the budget that an ``allocation.set`` sets.
+    """
+    kind, project = operation["kind"], operation["project"]
+    if kind == "project.create":
+        return (
+            f"Project {project} is created without members, with the billing attribution"
+            f" {operation['billing_attribution_ref']} and the policy {operation['policy_ref']}.",
+            f"A project created at run time has no bucket, datasets, client scope"
+            f" project-{project} or job policy, and a session in it launches only after its"
+            " inference budget has an allocation.",
+        )
+    if kind == "allocation.set":
+        return (
+            f"The {operation['category']} allocation of {project} changes from {allocated}"
+            f" to {operation['amount']} {unit}.",
         )
     raise ValueError(f"no effects for the kind {kind}")

@@ -29,6 +29,7 @@ def fetch(
     method: str = "GET",
     headers: tuple[str, ...] = (),
     body: str | None = None,
+    max_time: int = 60,
 ) -> tuple[int, dict[str, list[str]], str]:
     """Send one request with the browser's cookies; return status, headers and body.
 
@@ -40,7 +41,9 @@ def fetch(
         arguments += ["--write-out", "\n%{http_code}"]
         if body is not None:
             arguments += ["--data-binary", "@-"]
-        output = curl(browser.cluster, browser.pod, *arguments, url, text_input=body or "")
+        output = curl(
+            browser.cluster, browser.pod, *arguments, url, text_input=body or "", max_time=max_time
+        )
     response, _, status = output.rpartition("\n")
     # kubectl's output arrives with universal newlines, so header lines end in "\n".
     head, _, text = response.replace("\r\n", "\n").partition("\n\n")
@@ -102,6 +105,31 @@ def change(
     status, _, text = fetch(
         browser, f"{CONSOLE}{path}", method="POST", headers=tuple(headers), body=json.dumps(body)
     )
+    answer = json.loads(text)
+    assert isinstance(answer, dict)
+    return status, answer
+
+
+def submit_launch(browser: Browser, operation: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
+    """Submit a launch once. The caller follows the projection if it gets no launch result."""
+    status, _, text = fetch(
+        browser,
+        f"{CONSOLE}/api/operations",
+        method="POST",
+        headers=(
+            "Content-Type: application/json",
+            f"Origin: {CONSOLE}",
+            f"X-Heartwood-CSRF: {csrf(browser)}",
+        ),
+        body=json.dumps(operation),
+        # Let the console's 60-second control timeout and the route's 90-second
+        # deadline answer before curl gives up. The kubectl runner allows 300 seconds.
+        max_time=120,
+    )
+    # Provisioning may continue after a gateway error, whose body can be plain text.
+    if status in {502, 503, 504}:
+        return status, None
+    assert status == 200, (status, text[:300])
     answer = json.loads(text)
     assert isinstance(answer, dict)
     return status, answer

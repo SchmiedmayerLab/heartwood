@@ -207,6 +207,38 @@ def gateway_pods(cluster: Cluster, session: str | None = None) -> list[dict[str,
     return items
 
 
+def enable_mcp_service(
+    api: Callable[[str, str, dict[str, Any]], tuple[int, Any]],
+    server_id: str,
+    origin: str,
+    tools: tuple[str, ...],
+) -> dict[str, Any]:
+    """Discover and select exact tool definitions, then enable the research service."""
+    path = f"/settings/mcp-servers/{server_id}"
+    status, answer = api(
+        "POST",
+        "/settings/mcp-servers",
+        {"server_id": server_id, "label": server_id, "url": f"{origin}/mcp"},
+    )
+    assert status == 200, answer
+    status, tested = api("POST", f"{path}/test", {})
+    assert status == 200, tested
+    assert isinstance(tested, dict)
+    digests = {tool["name"]: tool["sha256"] for tool in tested["tools"]}
+    chosen = [{"name": name, "sha256": digests[name]} for name in tools]
+    status, answer = api("PUT", f"{path}/tools", {"tools": chosen})
+    assert status == 200, answer
+    status, answer = api("PUT", f"{path}/enabled", {"enabled": True})
+    assert status == 200, answer
+    (server,) = [server for server in answer["servers"] if server["server_id"] == server_id]
+    assert server["enabled"] is True
+    assert {tool["name"]: tool["sha256"] for tool in server["tools"]} == {
+        name: digests[name] for name in tools
+    }
+    assert set(server["enabled_tools"]) == {tool["worker_tool"] for tool in server["tools"]}
+    return tested
+
+
 @dataclass
 class Server:
     """A researcher's session in a project, with the gateway that the control service runs."""

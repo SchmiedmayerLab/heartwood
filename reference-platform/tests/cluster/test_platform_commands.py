@@ -8,9 +8,9 @@
 
 The commands run in a pod of the hosted gateway image, which holds the Heartwood command
 line, in heartwood-sessions, under a pseudo-terminal that Python's ``pty`` module opens,
-as a person's terminal would. Each command signs in with its own device grant, whose code
-curl in a probe pod confirms with the cookie jar of a ``browser.Browser``; a browser with a
-live Keycloak session confirms it without the password, as a person's browser does.
+as a person's terminal would. Routine commands use the in-memory mode in the pod.
+Curl in a probe pod uses the cookie jar of a ``browser.Browser`` to confirm each device grant.
+A browser with a live Keycloak session confirms the grant without the password.
 values-kind.yaml sets the recent sign-in bound to 60 seconds.
 """
 
@@ -140,6 +140,7 @@ def _platform(
         "heartwood",
         "platform",
         *arguments,
+        *([] if arguments[0] == "decide" else ["--ephemeral"]),
         "--console",
         CONSOLE,
         "--issuer",

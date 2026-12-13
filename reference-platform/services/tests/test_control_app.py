@@ -33,7 +33,13 @@ from fakes import (
 )
 from heartwood_platform.common.kubernetes import Kubernetes
 from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
-from heartwood_platform.control.__main__ import SessionLimitSettings, Settings
+from heartwood_platform.control.__main__ import (
+    ProjectSettings,
+    SessionLimitSettings,
+    Settings,
+    load_registry,
+)
+from heartwood_platform.control.administration import Administration
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
@@ -156,6 +162,8 @@ class Platform:
         gateways: GatewayPodSettings = SETTINGS,
         hosted: HostedGateway | None = None,
         limits: Callable[[str], SessionLimits] | None = None,
+        chart_projects: tuple[ProjectSettings, ...] | None = None,
+        administrators: frozenset[str] = frozenset(),
     ) -> None:
         self.key = SigningKey()
         self.keycloak = FakeKeycloak()
@@ -166,12 +174,6 @@ class Platform:
             "user": {"username": _DATA},
         }
         self.registry = Registry(directory / "control.sqlite3")
-        self.registry.synchronize(
-            [
-                Project("demo", "grant-demo", "policy-1", frozenset({_ALICE, _BOB})),
-                Project("other", "grant-other", "policy-1", frozenset({_ALICE})),
-            ]
-        )
         keycloak = Keycloak(
             self.keycloak.client(), "heartwood", "heartwood-control", lambda: "control-secret"
         )
@@ -195,13 +197,25 @@ class Platform:
         )
         prices = prices or PriceSheet.model_validate_json(json.dumps(SYNTHETIC_PRICES))
         self.ledger = Ledger(directory / "control.sqlite3", prices.denomination, clock=lambda: _NOW)
-        self.ledger.synchronize(
-            [
-                Allocation("demo", "inference", Decimal(5)),
-                Allocation("demo", "compute", Decimal(50)),
-                Allocation("other", "inference", Decimal("1.5")),
-            ]
-        )
+        if chart_projects is None:
+            self.registry.synchronize(
+                [
+                    Project("demo", "grant-demo", "policy-1", frozenset({_ALICE, _BOB})),
+                    Project("other", "grant-other", "policy-1", frozenset({_ALICE})),
+                ]
+            )
+            self.ledger.synchronize(
+                [
+                    Allocation("demo", "inference", Decimal(5)),
+                    Allocation("demo", "compute", Decimal(50)),
+                    Allocation("other", "inference", Decimal("1.5")),
+                ]
+            )
+            configured_projects = frozenset({"demo", "other"})
+        else:
+            configured_projects = load_registry(
+                self.registry, self.ledger, chart_projects, administrators
+            )
         self.inference = FakeInference()
         project_data = None
         if grants:
@@ -272,6 +286,7 @@ class Platform:
             _id,
             clock=lambda: _NOW,
             invitations=self.invitations,
+            configured_projects=configured_projects,
         )
         self.requests = Requests(
             self.registry,
@@ -297,6 +312,7 @@ class Platform:
                 jobs=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({JOBS})),
                 operations=self.operations,
                 requests=self.requests,
+                administration=Administration(self.registry, self.ledger, _id, clock=lambda: _NOW),
             )
         )
 

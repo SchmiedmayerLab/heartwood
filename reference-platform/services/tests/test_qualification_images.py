@@ -15,24 +15,49 @@ import os
 import subprocess
 import sys
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import yaml
+from heartwood_platform.common.kubernetes import Kubernetes
+from heartwood_platform.control.gateways import SESSION_LABEL, GatewayPods
+from test_control_app import SETTINGS
 from test_publish_images import _COMMIT, _record
 
 _ROOT = Path(__file__).resolve().parents[3]
 
 
 @pytest.fixture
-def observed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+def observed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> tuple[Path, Path]:
     """Feed the collector a synthetic live pod response for each requested selector."""
     monkeypatch.syspath_prepend(str(_ROOT / "reference-platform/tools"))
     import qualification_images as images
 
     record = _record()
     session = "ab1234"
+    stage = getattr(request, "param", "hosted")
+    namespace = f"hw-s-{session}"
+    other_workloads = {
+        "platform-services": (
+            "heartwood-platform",
+            "app.kubernetes.io/component=control",
+            "control",
+        ),
+        "funnel": ("hw-jobs-small", "heartwood.platform/role=funnel-server", "server"),
+        "litellm": ("heartwood-platform", "app.kubernetes.io/component=litellm", "litellm"),
+        "runtime": (
+            "heartwood-platform",
+            "app.kubernetes.io/component=llama-server",
+            "llama-server",
+        ),
+        "sandbox-gateway": (namespace, "app.kubernetes.io/name=openshell", "openshell-gateway"),
+        "worker": (namespace, "heartwood.role=worker", "agent"),
+    }
     pods = {}
     blobs = {}
 
@@ -42,8 +67,7 @@ def observed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
         blobs[digest] = raw
         return digest
 
-    for name, (namespace, selector, container) in images.workloads(session).items():
-        item = record["images"][name]
+    for name, item in record["images"].items():
         media = "application/vnd.oci.image.manifest.v1+json"
         child = blob({"schemaVersion": 2, "mediaType": media, "config": {"digest": item["digest"]}})
         item["digest"] = blob(
@@ -61,18 +85,30 @@ def observed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
             }
         )
         ref = f"{item['repository']}@{item['digest']}"
-        pod = {
-            "metadata": {"namespace": namespace, "name": name, "uid": f"uid-{name}"},
-            "spec": {"nodeName": "node", "containers": [{"name": container, "image": ref}]},
-            "status": {
-                "containerStatuses": [
-                    {
-                        "name": container,
-                        "imageID": "docker-pullable://" + item["repository"] + "@" + child,
-                        "state": {"running": {}},
-                    }
-                ]
-            },
+        if name == "hosted-gateway":
+            with httpx.Client() as client:
+                pod = GatewayPods(Kubernetes(client), replace(SETTINGS, image=ref)).pod(session)
+            metadata = pod["metadata"]
+            namespace = metadata["namespace"]
+            selector = f"{SESSION_LABEL}={metadata['labels'][SESSION_LABEL]}"
+            (gateway,) = pod["spec"]["containers"]
+            container = gateway["name"]
+        else:
+            namespace, selector, container = other_workloads[name]
+            pod = {
+                "metadata": {"namespace": namespace, "name": name},
+                "spec": {"containers": [{"name": container, "image": ref}]},
+            }
+        pod["metadata"]["uid"] = f"uid-{name}"
+        pod["spec"]["nodeName"] = "node"
+        pod["status"] = {
+            "containerStatuses": [
+                {
+                    "name": container,
+                    "imageID": "docker-pullable://" + item["repository"] + "@" + child,
+                    "state": {"running": {}},
+                }
+            ]
         }
         pods[(namespace, selector)] = {"items": [pod]}
     record_path = tmp_path / "published-images.json"
@@ -101,7 +137,7 @@ def observed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
             "qualification_images.py",
             "observe",
             "--stage",
-            "hosted",
+            stage,
             "--run",
             "17",
             "--attempt",
@@ -119,7 +155,16 @@ def observed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
         ],
     )
     images.main()
+    assert json.loads(evidence_path.read_bytes())["producer"]["stage"] == stage
     return record_path, evidence_path
+
+
+@pytest.mark.parametrize("observed", ["platform", "hosted", "worker"], indirect=True)
+def test_each_stage_observes_the_hosted_gateway(observed: tuple[Path, Path]) -> None:
+    evidence = json.loads(observed[1].read_bytes())
+    gateway = evidence["observations"]["hosted-gateway"]
+    assert gateway["pod"] == f"hw-gw-{evidence['session']}"
+    assert gateway["container"] == "gateway"
 
 
 @pytest.mark.parametrize(
