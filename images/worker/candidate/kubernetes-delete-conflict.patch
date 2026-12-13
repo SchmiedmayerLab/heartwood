@@ -1,8 +1,8 @@
 diff --git a/crates/openshell-driver-kubernetes/src/driver.rs b/crates/openshell-driver-kubernetes/src/driver.rs
-index e1a4226..092163c 100644
+index e1a4226..9038ea4 100644
 --- a/crates/openshell-driver-kubernetes/src/driver.rs
 +++ b/crates/openshell-driver-kubernetes/src/driver.rs
-@@ -611,6 +611,9 @@ fn admission_error(error: tonic::Status) -> KubernetesDriverError {
+@@ -611,6 +611,9 @@
          _ => KubernetesDriverError::Message(error.message().into()),
      }
  }
@@ -12,7 +12,7 @@ index e1a4226..092163c 100644
  const SANDBOX_RUNTIME_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
  fn random_sandbox_runtime_token() -> Result<String, KubernetesDriverError> {
      use std::fmt::Write as _;
-@@ -1324,6 +1327,7 @@ impl KubernetesComputeDriver {
+@@ -1324,6 +1327,7 @@
                  "openshell/kubernetes",
                  openshell_core::VERSION,
                  [
@@ -20,7 +20,154 @@ index e1a4226..092163c 100644
                      openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION
                          .to_string(),
                  ],
-@@ -4925,10 +4929,21 @@ impl KubernetesComputeDriver {
+@@ -4813,46 +4817,14 @@
+             .await?;
+         let selector = self.sandbox_lookup_selector(sandbox_id);
+         let lp = ListParams::default().labels(&selector);
+-        let (kube_name, obj_namespace, _workspace, preconditions, pod_name, placement) =
++        let mut snapshot =
+             match tokio::time::timeout(KUBE_API_TIMEOUT, lookup_api.api.list(&lp)).await {
+                 Ok(Ok(list)) => {
+-                    if let Some(obj) = list.items.into_iter().next() {
+-                        match obj.metadata.name.clone() {
+-                            Some(name) => {
+-                                let ns = obj
+-                                    .metadata
+-                                    .namespace
+-                                    .clone()
+-                                    .unwrap_or_else(|| self.config.namespace.clone());
+-                                let ws = obj
+-                                    .metadata
+-                                    .labels
+-                                    .as_ref()
+-                                    .and_then(|l| l.get(LABEL_SANDBOX_WORKSPACE).cloned())
+-                                    .unwrap_or_default();
+-                                // An unreadable placement leaves any instance to reconciliation.
+-                                let placement = supervisor_placement(&obj).ok();
+-                                let pc = Preconditions {
+-                                    uid: obj.metadata.uid,
+-                                    resource_version: obj.metadata.resource_version,
+-                                };
+-                                let pod_name = obj
+-                                    .metadata
+-                                    .annotations
+-                                    .as_ref()
+-                                    .and_then(|annotations| {
+-                                        annotations.get(SANDBOX_POD_NAME_ANNOTATION)
+-                                    })
+-                                    .cloned()
+-                                    .unwrap_or_else(|| name.clone());
+-                                (name, ns, ws, pc, pod_name, placement)
+-                            }
+-                            None => return Ok(false),
+-                        }
+-                    } else {
++                    let Some(object) = list.items.into_iter().next() else {
+                         debug!(sandbox_id = %sandbox_id, "Sandbox not found in Kubernetes (already deleted)");
+                         return Ok(false);
+-                    }
++                    };
++                    object
+                 }
+                 Ok(Err(err)) => {
+                     warn!(
+@@ -4874,27 +4846,89 @@
+                     ));
+                 }
+             };
+-
++        let Some(kube_name) = snapshot.metadata.name.clone() else {
++            return Ok(false);
++        };
++        let obj_namespace = snapshot
++            .metadata
++            .namespace
++            .clone()
++            .unwrap_or_else(|| self.config.namespace.clone());
+         let delete_api = self
+             .supported_agent_sandbox_api(self.client.clone(), &obj_namespace)
+             .await?;
+-        let dp = DeleteParams::default().preconditions(preconditions);
+-        match tokio::time::timeout(KUBE_API_TIMEOUT, delete_api.api.delete(&kube_name, &dp)).await {
+-            Ok(Ok(_response)) => {
++        let (Some(uid), Some(mut resource_version)) = (
++            snapshot.metadata.uid.clone(),
++            snapshot.metadata.resource_version.clone(),
++        ) else {
++            return Err("Sandbox deletion requires a Kubernetes UID and resource version".into());
++        };
++        let delete = async {
++            let mut retries = 2;
++            loop {
++                let dp = DeleteParams::default().preconditions(Preconditions {
++                    uid: Some(uid.clone()),
++                    resource_version: Some(resource_version.clone()),
++                });
++                match delete_api.api.delete(&kube_name, &dp).await {
++                    Err(error) if retries > 0 && is_kube_resource_version_conflict(&error) => {
++                        // Refresh the snapshot, but keep every DELETE conditional on the
++                        // original UID even if the name is reused after this GET.
++                        let Some(current) = delete_api.api.get_opt(&kube_name).await? else {
++                            // This read alone does not confirm workload teardown.
++                            return Err(error);
++                        };
++                        let Some(version) = current.metadata.resource_version.as_ref() else {
++                            return Err(error);
++                        };
++                        let labels = current.metadata.labels.as_ref();
++                        let current_sandbox_id = labels
++                            .and_then(|labels| labels.get(LABEL_SANDBOX_ID))
++                            .map(String::as_str);
++                        if current.metadata.uid.as_deref() != Some(uid.as_str())
++                            || current.metadata.name.as_deref() != Some(kube_name.as_str())
++                            || current.metadata.namespace.as_deref() != Some(obj_namespace.as_str())
++                            || !is_namespace_owned_by_gateway(labels, &self.config.gateway_id)
++                            || current_sandbox_id != Some(sandbox_id)
++                            || version == &resource_version
++                        {
++                            return Err(error);
++                        }
++                        resource_version.clone_from(version);
++                        snapshot = current;
++                        retries -= 1;
++                    }
++                    Ok(_) => return Ok(snapshot),
++                    Err(error) => return Err(error),
++                }
++            }
++        };
++        match tokio::time::timeout(KUBE_API_TIMEOUT, delete).await {
++            Ok(Ok(deleted)) => {
+                 info!(sandbox_id = %sandbox_id, namespace = %obj_namespace, "Sandbox deleted from Kubernetes");
+                 // The workload is going away, so its sandbox instance cannot
+                 // stop it gracefully; end the instance without delaying the
+                 // delete.
+-                if let Some(placement @ SupervisorPlacement::Shared { .. }) = placement {
++                // Both cleanup targets belong to the snapshot whose DELETE succeeded.
++                // An unreadable placement leaves any instance to reconciliation.
++                if let Ok(placement @ SupervisorPlacement::Shared { .. }) =
++                    supervisor_placement(&deleted)
++                {
+                     self.remove_shared_instance(&placement);
+                 }
+                 {
++                    let pod_name = deleted
++                        .metadata
++                        .annotations
++                        .as_ref()
++                        .and_then(|annotations| annotations.get(SANDBOX_POD_NAME_ANNOTATION))
++                        .map_or(kube_name.as_str(), String::as_str);
+                     let pod_api = Api::<Pod>::namespaced(self.client.clone(), &obj_namespace);
+                     let deadline = tokio::time::Instant::now()
+                         + DEFAULT_POD_TERMINATION_GRACE_PERIOD
+                         + KUBE_API_TIMEOUT;
+                     loop {
+-                        match kubernetes_sandbox_pod_is_gone(&pod_api, &pod_name, deadline).await {
++                        match kubernetes_sandbox_pod_is_gone(&pod_api, pod_name, deadline).await {
+                             Ok(true) => break,
+                             Ok(false) if tokio::time::Instant::now() < deadline => {
+                                 tokio::time::sleep(STOP_INITIAL_POLL_INTERVAL).await;
+@@ -4925,9 +4959,20 @@
                  }
                  Ok(true)
              }
@@ -29,7 +176,7 @@ index e1a4226..092163c 100644
 +            Ok(Err(KubeError::Api(err))) if err.code == 404 => {
 +                debug!(sandbox_id = %sandbox_id, "Sandbox not found in Kubernetes (already deleted)");
                  Ok(false)
-             }
++            }
 +            // The delete carries the UID and resourceVersion read by the lookup above.
 +            // A conflict means another writer changed or replaced the Sandbox in between,
 +            // so the resource may still exist. Report an error, never absence; the caller
@@ -40,14 +187,49 @@ index e1a4226..092163c 100644
 +                    "Sandbox changed during deletion; deletion must be retried"
 +                );
 +                Err("Sandbox resource changed during deletion; retry deletion".to_string())
-+            }
+             }
              Ok(Err(err)) => {
                  warn!(
-                     sandbox_id = %sandbox_id,
-@@ -14259,6 +14274,87 @@ mod tests {
+@@ -14259,6 +14304,201 @@
          assert!(steps.lock().unwrap().is_empty());
      }
  
++    const SANDBOX_DELETE_PATH: &str =
++        "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes/sandbox-cr";
++
++    fn sandbox_delete_snapshot(uid: &str, version: &str) -> serde_json::Value {
++        serde_json::json!({
++            "apiVersion": "agents.x-k8s.io/v1beta1",
++            "kind": "Sandbox",
++            "metadata": {
++                "name": "sandbox-cr",
++                "namespace": "openshell",
++                "uid": uid,
++                "resourceVersion": version,
++                "labels": {
++                    LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
++                    LABEL_GATEWAY_ID: "gateway-a",
++                    LABEL_SANDBOX_ID: "sandbox-1"
++                },
++                "annotations": {SANDBOX_POD_NAME_ANNOTATION: "stale-workload-pod"}
++            }
++        })
++    }
++
++    fn sandbox_delete_conflict() -> http::Response<kube::client::Body> {
++        kube_test_response(
++            http::StatusCode::CONFLICT,
++            serde_json::json!({
++                "apiVersion": "v1",
++                "kind": "Status",
++                "status": "Failure",
++                "message": "the object has been modified",
++                "reason": "Conflict",
++                "code": 409
++            }),
++        )
++    }
++
 +    fn sandbox_delete_steps(response: http::Response<kube::client::Body>) -> Vec<KubeTestStep> {
 +        vec![
 +            (
@@ -58,72 +240,150 @@ index e1a4226..092163c 100644
 +                    serde_json::json!({
 +                        "apiVersion": "agents.x-k8s.io/v1beta1",
 +                        "kind": "SandboxList",
-+                        "items": [{
-+                            "apiVersion": "agents.x-k8s.io/v1beta1",
-+                            "kind": "Sandbox",
-+                            "metadata": {
-+                                "name": "sandbox-cr",
-+                                "namespace": "openshell",
-+                                "uid": "sandbox-uid",
-+                                "resourceVersion": "41"
-+                            }
-+                        }]
++                        "items": [sandbox_delete_snapshot("sandbox-uid", "41")]
 +                    }),
 +                ),
 +            ),
-+            (
-+                http::Method::DELETE,
-+                "/apis/agents.x-k8s.io/v1beta1/namespaces/openshell/sandboxes/sandbox-cr",
-+                response,
-+            ),
++            (http::Method::DELETE, SANDBOX_DELETE_PATH, response),
 +        ]
 +    }
 +
-+    #[tokio::test]
-+    async fn delete_reports_a_conflict_as_an_error_not_as_absence() {
-+        let (driver, steps, bodies) = scripted_driver(
-+            KubernetesComputeConfig::default(),
-+            sandbox_delete_steps(kube_test_response(
-+                http::StatusCode::CONFLICT,
-+                serde_json::json!({
-+                    "apiVersion": "v1",
-+                    "kind": "Status",
-+                    "status": "Failure",
-+                    "message": "the object has been modified",
-+                    "reason": "Conflict",
-+                    "code": 409
-+                }),
-+            )),
-+        );
++    fn sandbox_delete_refresh(snapshot: serde_json::Value) -> KubeTestStep {
++        (
++            http::Method::GET,
++            SANDBOX_DELETE_PATH,
++            kube_test_response(http::StatusCode::OK, snapshot),
++        )
++    }
++
++    fn sandbox_delete_driver(steps: Vec<KubeTestStep>) -> ScriptedDriver {
++        let config = KubernetesComputeConfig {
++            gateway_id: "gateway-a".to_string(),
++            ..KubernetesComputeConfig::default()
++        };
++        let (driver, steps, bodies) = scripted_driver(config, steps);
 +        driver
 +            .sandbox_api_version
 +            .set(SANDBOX_VERSION_V1BETA1)
 +            .expect("set test Sandbox API version");
++        (driver, steps, bodies)
++    }
 +
-+        let error = driver
-+            .delete_sandbox("sandbox-1")
-+            .await
-+            .expect_err("a conflicting delete must not report absence");
++    #[tokio::test]
++    async fn delete_retries_a_version_conflict_and_checks_the_refreshed_workload() {
++        let mut refreshed = sandbox_delete_snapshot("sandbox-uid", "42");
++        refreshed["metadata"]["annotations"][SANDBOX_POD_NAME_ANNOTATION] =
++            serde_json::json!("current-workload-pod");
++        let mut requests = sandbox_delete_steps(sandbox_delete_conflict());
++        requests.extend([
++            sandbox_delete_refresh(refreshed),
++            (
++                http::Method::DELETE,
++                SANDBOX_DELETE_PATH,
++                kube_test_response(
++                    http::StatusCode::OK,
++                    serde_json::json!({"kind": "Status", "status": "Success", "code": 200}),
++                ),
++            ),
++            (
++                http::Method::GET,
++                "/api/v1/namespaces/openshell/pods/current-workload-pod",
++                kube_test_not_found("pods", "current-workload-pod"),
++            ),
++            (
++                http::Method::GET,
++                SANDBOX_DELETE_PATH,
++                kube_test_not_found("sandboxes", "sandbox-cr"),
++            ),
++        ]);
++        let (driver, steps, bodies) = sandbox_delete_driver(requests);
 +
-+        assert!(error.contains("retry deletion"), "{error}");
++        assert_eq!(driver.delete_sandbox("sandbox-1").await, Ok(true));
 +        assert!(steps.lock().unwrap().is_empty());
-+        // The conflict is only meaningful because the delete is conditional.
++        let bodies = bodies.lock().unwrap();
++        assert_eq!(bodies.len(), 2);
 +        assert_eq!(
-+            bodies.lock().unwrap()[0]["preconditions"],
++            bodies[0]["preconditions"],
 +            serde_json::json!({"resourceVersion": "41", "uid": "sandbox-uid"})
 +        );
++        assert_eq!(
++            bodies[1]["preconditions"],
++            serde_json::json!({"resourceVersion": "42", "uid": "sandbox-uid"})
++        );
++    }
++
++    #[tokio::test]
++    async fn delete_fails_closed_when_the_conflict_cannot_be_reconciled() {
++        let mut relabeled = sandbox_delete_snapshot("sandbox-uid", "42");
++        relabeled["metadata"]["labels"][LABEL_GATEWAY_ID] = serde_json::json!("gateway-b");
++        for refresh in [
++            sandbox_delete_refresh(sandbox_delete_snapshot("replacement-uid", "42")),
++            sandbox_delete_refresh(sandbox_delete_snapshot("sandbox-uid", "41")),
++            sandbox_delete_refresh(relabeled),
++            (
++                http::Method::GET,
++                SANDBOX_DELETE_PATH,
++                kube_test_not_found("sandboxes", "sandbox-cr"),
++            ),
++        ] {
++            let mut requests = sandbox_delete_steps(sandbox_delete_conflict());
++            requests.push(refresh);
++            let (driver, steps, bodies) = sandbox_delete_driver(requests);
++
++            let error = driver
++                .delete_sandbox("sandbox-1")
++                .await
++                .expect_err("an unresolved conflict must not prove absence");
++            assert!(error.contains("retry deletion"), "{error}");
++            assert!(steps.lock().unwrap().is_empty());
++            assert_eq!(bodies.lock().unwrap().len(), 1);
++        }
++    }
++
++    #[tokio::test]
++    async fn delete_stops_after_two_version_retries() {
++        let mut requests = sandbox_delete_steps(sandbox_delete_conflict());
++        for version in ["42", "43"] {
++            requests.push(sandbox_delete_refresh(sandbox_delete_snapshot("sandbox-uid", version)));
++            requests.push((
++                http::Method::DELETE,
++                SANDBOX_DELETE_PATH,
++                sandbox_delete_conflict(),
++            ));
++        }
++        let (driver, steps, bodies) = sandbox_delete_driver(requests);
++
++        assert!(driver.delete_sandbox("sandbox-1").await.is_err());
++        assert!(steps.lock().unwrap().is_empty());
++        assert_eq!(bodies.lock().unwrap().len(), 3);
++    }
++
++    #[tokio::test]
++    async fn delete_fails_on_an_unrelated_error_without_retrying() {
++        let response = kube_test_response(
++            http::StatusCode::INTERNAL_SERVER_ERROR,
++            serde_json::json!({
++                "apiVersion": "v1",
++                "kind": "Status",
++                "status": "Failure",
++                "message": "unrelated delete failure",
++                "reason": "InternalError",
++                "code": 500
++            }),
++        );
++        let (driver, steps, bodies) = sandbox_delete_driver(sandbox_delete_steps(response));
++
++        let error = driver.delete_sandbox("sandbox-1").await.unwrap_err();
++        assert!(error.contains("unrelated delete failure"), "{error}");
++        assert!(steps.lock().unwrap().is_empty());
++        assert_eq!(bodies.lock().unwrap().len(), 1);
 +    }
 +
 +    #[tokio::test]
 +    async fn delete_reports_a_missing_sandbox_as_absent() {
-+        let (driver, steps, _) = scripted_driver(
-+            KubernetesComputeConfig::default(),
-+            sandbox_delete_steps(kube_test_not_found("sandboxes", "sandbox-cr")),
-+        );
-+        driver
-+            .sandbox_api_version
-+            .set(SANDBOX_VERSION_V1BETA1)
-+            .expect("set test Sandbox API version");
++        let (driver, steps, _) = sandbox_delete_driver(sandbox_delete_steps(
++            kube_test_not_found("sandboxes", "sandbox-cr"),
++        ));
 +
 +        assert_eq!(driver.delete_sandbox("sandbox-1").await, Ok(false));
 +        assert!(steps.lock().unwrap().is_empty());
@@ -132,10 +392,12 @@ index e1a4226..092163c 100644
      #[test]
      fn namespace_owned_with_correct_labels() {
          let labels = BTreeMap::from([
-@@ -14343,6 +14439,20 @@ mod tests {
+@@ -14341,6 +14581,20 @@
+         let gpu = resources.gpu.unwrap();
+         assert!(gpu.default_selection_supported);
          assert!(gpu.count_selection_supported);
-     }
- 
++    }
++
 +    #[tokio::test]
 +    async fn capabilities_report_delete_awaiting_provisioning() {
 +        let driver = KubernetesComputeDriver::new_for_test(KubernetesComputeConfig::default());
@@ -148,8 +410,6 @@ index e1a4226..092163c 100644
 +                .iter()
 +                .any(|capability| capability == DELETE_AWAITS_PROVISIONING)
 +        );
-+    }
-+
+     }
+ 
      #[test]
-     fn sandbox_runtime_control_availability_requires_a_ready_pod() {
-         let mut pod = Pod::default();
