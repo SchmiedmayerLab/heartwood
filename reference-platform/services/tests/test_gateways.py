@@ -285,6 +285,7 @@ def _report(**counts: Any) -> GatewayActivity:  # noqa: ANN401
         "open_reviews": 0,
         "oldest_review_age_seconds": None,
         "outside_operations": {"submitting": 0, "unknown": 0},
+        "model_transfers": 0,
         "client_connections": 0,
         "idle_seconds": 0,
     } | counts
