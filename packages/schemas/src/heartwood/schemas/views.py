@@ -20,11 +20,11 @@ optional ``a2ui`` extra installs.
 from __future__ import annotations
 
 import json
-import math
 import re
 import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from functools import cache
 from typing import Annotated, Any, Literal, Self
 
@@ -36,6 +36,7 @@ from pydantic import (
     PrivateAttr,
     TypeAdapter,
     ValidationError,
+    WithJsonSchema,
     model_validator,
 )
 
@@ -97,6 +98,7 @@ __all__ = [
     "ViewRecord",
     "ViewRefusedError",
     "control_summary",
+    "format_number",
     "literal",
     "origin_label",
     "resolve_control",
@@ -147,7 +149,15 @@ type ComponentId = Annotated[
 type RequestName = Annotated[str, Field(pattern=_NAME, max_length=128)]
 type ViewString = Annotated[str, Field(max_length=MAX_STRING_LENGTH)]
 type InputString = Annotated[str, Field(max_length=MAX_INPUT_LENGTH)]
-type ViewNumber = Annotated[int | float, Field(ge=-MAX_NUMBER, le=MAX_NUMBER)]
+type OptionValue = Annotated[str, Field(min_length=1, max_length=MAX_INPUT_LENGTH)]
+_VIEW_NUMBER_SCHEMA = {"type": "number", "minimum": -MAX_NUMBER, "maximum": MAX_NUMBER}
+# The bounds on a union need their own JSON Schema; Pydantic would emit "ge" and "le",
+# which are not JSON Schema keywords, so validators of the generated schema ignored them.
+type ViewNumber = Annotated[
+    int | float,
+    Field(ge=-MAX_NUMBER, le=MAX_NUMBER),
+    WithJsonSchema(_VIEW_NUMBER_SCHEMA),
+]
 
 
 class _ViewModel(BaseModel):
@@ -274,7 +284,7 @@ class ChoiceOption(_ViewModel):
     """One option of a choice picker."""
 
     label: DynamicString
-    value: InputString
+    value: OptionValue
 
 
 class ChoicePickerComponent(_Component):
@@ -582,6 +592,45 @@ class ViewRecord(BaseModel):
     message: ViewMessage
     _root: ViewNode = PrivateAttr()
 
+    @classmethod
+    def model_validate_json(
+        cls,
+        json_data: str | bytes | bytearray,
+        *,
+        strict: bool | None = None,
+        extra: Literal["allow", "ignore", "forbid"] | None = None,
+        context: Any = None,  # noqa: ANN401 - matches Pydantic's validation context
+        by_alias: bool | None = None,
+        by_name: bool | None = None,
+    ) -> Self:
+        """Decode and validate a raw record, checking numbers before rounding."""
+        try:
+            text = json_data.decode() if isinstance(json_data, bytes | bytearray) else json_data
+            parsed = json.loads(text, object_pairs_hook=_unique_keys, parse_float=_parse_view_float)
+            _compact_json(parsed)
+        except ViewRefusedError as error:
+            raise ValidationError.from_exception_data(
+                cls.__name__,
+                [{"type": "value_error", "input": None, "ctx": {"error": error}}],
+                input_type="json",
+                hide_input=True,
+            ) from None
+        except (ValueError, TypeError, RecursionError) as error:
+            raise ValidationError.from_exception_data(
+                cls.__name__,
+                [{"type": "json_invalid", "input": None, "ctx": {"error": str(error)}}],
+                input_type="json",
+                hide_input=True,
+            ) from None
+        return cls.model_validate(
+            parsed,
+            strict=strict,
+            extra=extra,
+            context=context,
+            by_alias=by_alias,
+            by_name=by_name,
+        )
+
     @model_validator(mode="after")
     def _profile(self) -> Self:
         self._root = _check_profile(self.message, self.origin)
@@ -630,6 +679,18 @@ def origin_label(origin: ViewOrigin) -> str | None:
     if origin.kind == "service":
         return f"Service view from {origin.service_id}: not verified by Heartwood"
     return None
+
+
+def format_number(value: float) -> str:
+    """Write a view number as every interface shows it, from its value alone.
+
+    JSON does not keep ``12.0`` apart from ``12``, so an integral value is written without a
+    fraction, and every other value in positional notation from its shortest round-trip
+    form, such as ``0.0000001`` for ``1e-07``.
+    """
+    if float(value).is_integer():
+        return str(int(value))
+    return format(Decimal(repr(float(value))), "f")
 
 
 def control_summary(request: ControlRequest) -> str:
@@ -794,7 +855,7 @@ def _check_data_model(value: JsonValue, path: str, depth: int, *, untrusted: boo
     elif (
         isinstance(value, int | float)
         and not isinstance(value, bool)
-        and not (math.isfinite(value) and abs(value) <= MAX_NUMBER)
+        and not -MAX_NUMBER <= value <= MAX_NUMBER
     ):
         raise _refuse(f"Data model numbers must be finite and at most {MAX_NUMBER}", path)
 
@@ -1249,6 +1310,23 @@ def _refuse_constant(name: str) -> None:
     raise ValueError(f"non-finite number {name}")
 
 
+def _parse_view_float(token: str) -> float:
+    try:
+        exact = Decimal(token)
+    except InvalidOperation:
+        # Even an exponent outside Decimal's range leaves a zero significand unchanged.
+        significand = token.lower().partition("e")[0]
+        if not significand.strip("-0."):
+            return float(token)
+        raise _refuse("View number is outside the supported range", None) from None
+    if exact.copy_abs() > MAX_NUMBER:
+        raise _refuse(f"View numbers must be finite and at most {MAX_NUMBER} in magnitude", None)
+    value = float(token)
+    if value == 0 and not exact.is_zero():
+        raise _refuse("View number is too small in magnitude to represent", None)
+    return value
+
+
 def _parse(document: str | bytes) -> dict[str, Any]:
     try:
         raw = document.encode() if isinstance(document, str) else document
@@ -1263,7 +1341,14 @@ def _parse(document: str | bytes) -> dict[str, Any]:
     if _json_depth(text) > MAX_JSON_DEPTH:
         raise _refuse(f"View nests deeper than {MAX_JSON_DEPTH} levels", None)
     try:
-        parsed = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_refuse_constant)
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_unique_keys,
+            parse_constant=_refuse_constant,
+            parse_float=_parse_view_float,
+        )
+    except ViewRefusedError:
+        raise
     except ValueError as error:
         raise _refuse(f"View is not strict JSON: {error}", None) from None
     try:
@@ -1379,9 +1464,37 @@ def _without_null(schema: Any) -> Any:  # noqa: ANN401 - JSON Schema fragment
     return {key: _without_null(value) for key, value in schema.items()}
 
 
+def _data_model_definitions() -> dict[str, Any]:
+    """Describe the recursive data model in both exported documents."""
+    value = {"$ref": "#/$defs/ViewDataValue"}
+    return {
+        "ViewDataModel": {
+            "type": "object",
+            # Match fullmatch even in validators where $ can precede a final newline.
+            "propertyNames": {"pattern": _IDENTIFIER + r"(?![\s\S])"},
+            "additionalProperties": value,
+        },
+        "ViewDataValue": {
+            "anyOf": [
+                {"$ref": "#/$defs/ViewDataModel"},
+                {"type": "array", "items": value, "maxItems": MAX_ROWS},
+                {"type": "string", "maxLength": MAX_STRING_LENGTH},
+                dict(_VIEW_NUMBER_SCHEMA),
+                {"type": "boolean"},
+                {"type": "null"},
+            ]
+        },
+    }
+
+
 def view_profile_schema() -> dict[str, Any]:
-    """Return the JSON Schema of a profile message; rules on values are described, not encoded."""
+    """Return the JSON Schema of a profile message."""
     schema: dict[str, Any] = _without_null(ViewMessage.model_json_schema(mode="validation"))
+    definitions = schema["$defs"]
+    definitions["CreateSurface"]["properties"]["dataModel"].pop("additionalProperties")
+    definitions["CreateSurface"]["properties"]["dataModel"]["$ref"] = "#/$defs/ViewDataModel"
+    del definitions["JsonValue"]
+    definitions.update(_data_model_definitions())
     schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
     schema["description"] = (
         "One A2UI 1.0 createSurface message of Heartwood's profile heartwood.view.v1. "
@@ -1452,5 +1565,6 @@ def view_catalog_document() -> dict[str, Any]:
             },
             "anyFunction": {"not": {}},
             **leaves,
+            **_data_model_definitions(),
         },
     }

@@ -52,6 +52,7 @@ from heartwood.schemas.views import (
     ViewNode,
     ViewRecord,
     control_summary,
+    format_number,
     literal,
     origin_label,
 )
@@ -182,7 +183,7 @@ def _spec(node: ViewNode, visible: Collection[tuple[str, str]]) -> ViewWidgetSpe
         )
         return _html(
             f"<p>{_escape(literal(component.label))}<br>"
-            f"<strong>{_escape(literal(component.value))}{unit}</strong>{comparison}</p>"
+            f"<strong>{_escape(format_number(literal(component.value)))}{unit}</strong>{comparison}</p>"
         )
     if isinstance(component, StatusComponent):
         return _html(
@@ -262,7 +263,7 @@ def _cell(value: object) -> str:
         return ""
     if isinstance(value, bool):
         return "yes" if value else "no"
-    return _escape(value)
+    return _escape(format_number(value) if isinstance(value, int | float) else value)
 
 
 def _table(component: TableComponent, rows: tuple[Mapping[str, JsonValue], ...]) -> str:
