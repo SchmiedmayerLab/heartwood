@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from heartwood_platform.common.tokens import ConsoleUser, Researcher
 from heartwood_platform.control import requests as requests_module
+from heartwood_platform.control.__main__ import ProjectSettings
 from heartwood_platform.control.journal import Journal
 from heartwood_platform.control.operations import OperationRefusedError
 from heartwood_platform.control.registry import Project
@@ -441,6 +442,74 @@ def test_a_session_and_a_requester_have_bounded_waiting_requests(platform: Platf
 
 
 # Staleness
+
+
+def test_chart_update_refuses_new_project_requests_and_marks_waiting_ones_stale(
+    tmp_path: Path,
+) -> None:
+    demo = ProjectSettings(
+        id="demo",
+        billing_attribution_ref="grant-demo",
+        policy_ref="policy-1",
+        members=frozenset({_ALICE}),
+    )
+    administrators = frozenset({_ADMIN})
+    original = Platform(tmp_path, chart_projects=(demo,), administrators=administrators)
+    creator = original.console(_ALICE)
+    waiting = _request(original, creator, _PROJECT, operation_id="waiting")
+    assert _propose(original, creator, _PROJECT).status_code == 200
+    before = original.journal.entries()
+
+    fresh = ProjectSettings(id="fresh", billing_attribution_ref="chart-f", policy_ref="chart-p")
+    restarted = Platform(tmp_path, chart_projects=(demo, fresh), administrators=administrators)
+    creator = restarted.console(_ALICE)
+    reason = "the project is configured in the chart"
+    proposed = _propose(restarted, creator, _PROJECT)
+    assert proposed.status_code == 409
+    assert proposed.json() == {"error": reason}
+
+    response = restarted.client.get("/v1/requests", headers=restarted.console(_ADMIN))
+    assert response.status_code == 200
+    (shown,) = response.json()["requests"]
+    assert shown["request"] == waiting["request"]
+    assert shown["state"] == "waiting"
+    assert shown["basis"] == waiting["basis"]
+    assert shown["stale"] is True
+    assert shown["current"] == {"refused": reason}
+    assert shown["decisions"] == ["deny"]
+    assert restarted.journal.entries() == before
+
+    submitted = _submit(restarted, creator, _PROJECT, "new-submission")
+    assert submitted.status_code == 409
+    assert submitted.json() == proposed.json()
+    retried = _submit(restarted, creator, _PROJECT, "new-submission")
+    assert retried.status_code == 409
+    assert retried.json() == {
+        "error": f"{reason}; the operation identifier is spent, so submit again under a new one"
+    }
+    (*prior, refused) = restarted.journal.entries()
+    assert prior == before
+    assert (_kind(refused), refused["outcome"], refused["reason"], refused["operation_id"]) == (
+        "project.request",
+        "refused",
+        reason,
+        "new-submission",
+    )
+
+    approved = _decide(restarted, _ADMIN, waiting["request"], "approve")
+    assert approved.status_code == 409
+    assert approved.json()["current"] == shown["current"]
+    approval = restarted.journal.entries()[-1]
+    assert (_kind(approval), approval["outcome"], approval["request"]) == (
+        "project.create",
+        "refused",
+        waiting["request"],
+    )
+    denied = _decide(restarted, _ADMIN, waiting["request"], "deny")
+    assert denied.status_code == 200
+    assert denied.json()["state"] == "denied"
+    assert restarted.journal.entries()[-1]["outcome"] == "denied"
+    assert not restarted.registry.has_project("fresh")
 
 
 def test_a_submission_needs_a_current_proposal(platform: Platform) -> None:

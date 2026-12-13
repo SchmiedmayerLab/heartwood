@@ -251,6 +251,56 @@ _ACCEPTED = {
 }
 
 
+def test_a_project_token_cannot_request_roles_or_new_projects(platform: Platform) -> None:
+    token = platform.third.control
+    status, answer = _mcp(
+        platform, CONTROL, token, "describe_platform_operations", project_id="demo"
+    )
+    assert status == 200, answer
+    assert answer["result"]["isError"] is False, answer
+    kinds = {item["kind"] for item in answer["result"]["structuredContent"]["request_kinds"]}
+    assert kinds == {"member.invite", "member.remove", "allocation.request"}
+
+    for change, reason in (
+        (
+            {
+                "kind": "role.set",
+                "project": "demo",
+                "researcher": researcher(SECOND),
+                "role": "owner",
+            },
+            "a session cannot request role.set",
+        ),
+        (
+            {
+                "kind": "member.invite",
+                "project": "demo",
+                "email": "owner@example.invalid",
+                "role": "owner",
+            },
+            "a session invites researchers only",
+        ),
+        (
+            {
+                "kind": "project.request",
+                "project": "requested",
+                "billing_attribution_ref": "synthetic-billing",
+                "policy_ref": "synthetic-policy",
+            },
+            "a session cannot request project.request",
+        ),
+    ):
+        status, answer = request(
+            platform.cluster,
+            platform.pod,
+            "POST",
+            f"{CONTROL}/v1/requests/proposals",
+            token,
+            {"project_id": "demo", "change": change},
+        )
+        assert (status, answer) == (403, {"error": reason})
+
+
 def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
     platform: Platform,
 ) -> None:

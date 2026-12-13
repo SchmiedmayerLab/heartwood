@@ -270,14 +270,47 @@ def wait_for_gateway(browser: Browser, base: str, timeout: float = 420) -> None:
     """Wait until the proxy routes to the gateway and the gateway answers."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        status, _, _ = browser.get(f"{base}/")
+        try:
+            status, location, _ = browser.get(f"{base}/")
+        except AssertionError:
+            status, location = 0, ""
         # The gateway redirects a browser without a sign-in; the Hub answers otherwise.
-        if status in {302, 303, 307}:
-            location = browser.get(f"{base}/")[1]
-            if "identity/login" in location:
-                return
+        if status in {302, 303, 307} and "identity/login" in location:
+            return
         time.sleep(3)
     raise AssertionError(f"the gateway at {base} did not answer")
+
+
+def enable_mcp_service(
+    api: Callable[[str, str, dict[str, Any]], tuple[int, Any]],
+    server_id: str,
+    origin: str,
+    tools: tuple[str, ...],
+) -> dict[str, Any]:
+    """Discover and select exact tool definitions, then enable the research service."""
+    path = f"/settings/mcp-servers/{server_id}"
+    status, answer = api(
+        "POST",
+        "/settings/mcp-servers",
+        {"server_id": server_id, "label": server_id, "url": f"{origin}/mcp"},
+    )
+    assert status == 200, answer
+    status, tested = api("POST", f"{path}/test", {})
+    assert status == 200, tested
+    assert isinstance(tested, dict)
+    digests = {tool["name"]: tool["sha256"] for tool in tested["tools"]}
+    chosen = [{"name": name, "sha256": digests[name]} for name in tools]
+    status, answer = api("PUT", f"{path}/tools", {"tools": chosen})
+    assert status == 200, answer
+    status, answer = api("PUT", f"{path}/enabled", {"enabled": True})
+    assert status == 200, answer
+    (server,) = [server for server in answer["servers"] if server["server_id"] == server_id]
+    assert server["enabled"] is True
+    assert {tool["name"]: tool["sha256"] for tool in server["tools"]} == {
+        name: digests[name] for name in tools
+    }
+    assert set(server["enabled_tools"]) == {tool["worker_tool"] for tool in server["tools"]}
+    return tested
 
 
 @dataclass

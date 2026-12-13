@@ -38,7 +38,6 @@ from heartwood_platform.control.launch import LaunchService, NoSessionError
 from heartwood_platform.control.litellm import InferenceGatewayError
 from heartwood_platform.control.openshell import ProviderError
 from heartwood_platform.control.registry import (
-    ExistingProjectError,
     NotAMemberError,
     Project,
     Registry,
@@ -321,12 +320,15 @@ class Operations:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         invitations: Invitations | None = None,
         recent_sign_in: timedelta = timedelta(minutes=15),
+        *,
+        configured_projects: frozenset[str],
     ) -> None:
         """Apply operations to the registry, the ledger and the sessions of ``launches``.
 
         ``invitations`` issues the codes of ``member.invite``; without it, none is offered.
         ``recent_sign_in`` bounds how long before a decision on a request or a change that
         only the administrator role allows the person last entered their password.
+        ``configured_projects`` reserves the chart's identifiers for projects it provisions.
         """
         self._registry = registry
         self._journal = journal
@@ -336,6 +338,7 @@ class Operations:
         self._clock = clock
         self.invitations = invitations
         self._recent_sign_in = recent_sign_in
+        self._configured_projects = configured_projects
 
     def require_recent_sign_in(self, caller: Researcher | ConsoleUser) -> None:
         """Refuse a console caller whose last password entry is older than the bound.
@@ -360,6 +363,13 @@ class Operations:
     def journal_entries(self) -> list[dict[str, object]]:
         """Return the verified journal."""
         return self._journal.entries()
+
+    def require_available_project_id(self, project: str, state: RegistryState) -> None:
+        """Refuse a new project identifier in use by the registry or chart."""
+        if state.has_project(project):
+            raise OperationRefusedError(409, "the project exists")
+        if project in self._configured_projects:
+            raise OperationRefusedError(409, "the project is configured in the chart")
 
     def may_manage_members(self, subject: str, project: str) -> bool:
         """Return whether a subject owns a project or holds the administrator role."""
@@ -573,6 +583,7 @@ class Operations:
                 except LookupError:
                     raise OperationRefusedError(404, "no open invitation") from None
             if isinstance(operation, CreateProject):
+                self.require_available_project_id(operation.project, state)
                 state.create_project(
                     Project(
                         operation.project, operation.billing_attribution_ref, operation.policy_ref
@@ -594,8 +605,6 @@ class Operations:
                         raise
             elif isinstance(operation, SetRole):
                 state.set_role(subject, operation.project, operation.role)
-        except ExistingProjectError:
-            raise OperationRefusedError(409, "the project exists") from None
         except NotAMemberError:
             raise OperationRefusedError(404, "not a member of the project") from None
         return {}

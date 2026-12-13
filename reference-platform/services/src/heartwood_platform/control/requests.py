@@ -793,8 +793,7 @@ class Requests:
             # that made the request.
             basis["requester_since"] = state.member_since(requester, change.project)
         if isinstance(change, RequestProject):
-            if state.has_project(change.project):
-                raise OperationRefusedError(409, "the project exists")
+            self._operations.require_available_project_id(change.project, state)
             basis["project_exists"] = False
         elif isinstance(change, InviteMember):
             invitations = self._operations.invitations

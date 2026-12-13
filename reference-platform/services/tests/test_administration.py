@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from heartwood_platform.control.__main__ import ProjectSettings
 from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.registry import Project
 from test_control_app import _ALICE, _BOB, _NOW, Platform, _id
@@ -216,6 +217,36 @@ def test_a_proposal_of_an_existing_project_is_refused(platform: Platform) -> Non
     refused = _propose(platform, _ADMIN, {**_CREATE, "project": "demo"})
     assert refused.status_code == 409
     assert refused.json() == {"error": "the project exists"}
+
+
+def test_a_project_added_to_the_chart_after_seeding_is_reserved(tmp_path: Path) -> None:
+    demo = ProjectSettings(id="demo", billing_attribution_ref="grant-demo", policy_ref="policy-1")
+    administrators = frozenset({_ADMIN})
+    original = Platform(tmp_path, chart_projects=(demo,), administrators=administrators)
+    assert _propose(original, _ADMIN, _CREATE).status_code == 200
+
+    fresh = ProjectSettings(id="fresh", billing_attribution_ref="chart-f", policy_ref="chart-p")
+    restarted = Platform(tmp_path, chart_projects=(demo, fresh), administrators=administrators)
+    before = _state(restarted)
+    assert before == (0, False, Decimal(0))
+    assert _propose(restarted, _ALICE, _CREATE).json() == {
+        "error": "the operation needs the administrator role"
+    }
+    assert _propose(restarted, _ADMIN, _CREATE, auth_time=_STALE).json()["code"] == (
+        "sign-in-not-recent"
+    )
+    proposed = _propose(restarted, _ADMIN, _CREATE)
+    assert proposed.status_code == 409
+    assert proposed.json() == {"error": "the project is configured in the chart"}
+    assert _state(restarted) == before
+
+    applied = restarted.client.post(
+        "/v1/operations", json=_CREATE, headers=restarted.console(_ADMIN)
+    )
+    assert applied.status_code == proposed.status_code
+    assert applied.json() == proposed.json()
+    assert _state(restarted) == (1, False, Decimal(0))
+    assert restarted.journal.entries()[0]["outcome"] == "refused"
 
 
 def test_the_values_mode_refuses_every_proposal(tmp_path: Path) -> None:
