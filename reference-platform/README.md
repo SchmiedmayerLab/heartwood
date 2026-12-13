@@ -944,7 +944,7 @@ Its health and model list answer without the key, so the network policy admits o
 The model is a model of the route, listed in `inference.models` with the name `inference.localModel.alias`, `api_base` `https://llama-server.<namespace>.svc.cluster.local:8443/v1` and `apiKeySecret` `{name: llama-server, key: api-key}`.
 When the runtime is not running, LiteLLM answers the model's requests with an error.
 
-`values-kind.yaml` serves the tinygemma3 test model with a 33,792-token context for local route and outage tests.
+`values-kind.yaml` serves the TinyGemma test model for local route and outage tests with a 32,768-token runtime context, a 28,672-token input limit, and a 64-token reply limit.
 
 ### Network Policies
 
