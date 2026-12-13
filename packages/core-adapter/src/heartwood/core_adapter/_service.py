@@ -2140,16 +2140,21 @@ class SessionService:
                 if isinstance(event, BackendExecutionSettledEvent):
                     execution_settled = live
                     continue
+                source_event_id = event.source_event_id
+                if (
+                    isinstance(event, BackendLifecycleEvent)
+                    and event.deferred_start_source_event_id is not None
+                    and source_event_id in known_source_event_ids
+                ):
+                    source_event_id = event.deferred_start_source_event_id
                 if (
                     not isinstance(event, BackendToolCallEvent)
-                    and event.source_event_id is not None
-                    and event.source_event_id in known_source_event_ids
+                    and source_event_id is not None
+                    and source_event_id in known_source_event_ids
                 ):
                     continue
                 source_payload: dict[str, JsonValue] = (
-                    {"source_event_id": event.source_event_id}
-                    if event.source_event_id is not None
-                    else {}
+                    {"source_event_id": source_event_id} if source_event_id is not None else {}
                 )
                 if self._reserved_external_event(event):
                     # Retaining the source identity records the rejection once, not on every replay.

@@ -327,6 +327,8 @@ class BackendToolExecutionEvent(_BackendEvent):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BackendLifecycleEvent(_BackendEvent):
     lifecycle: BackendLifecycle
+    # A deferred start still needs a journal identity when its snapshot source is already known.
+    deferred_start_source_event_id: str | None = None
     kind: Literal[BackendEventKind.LIFECYCLE] = field(
         default=BackendEventKind.LIFECYCLE,
         init=False,
