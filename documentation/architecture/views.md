@@ -129,7 +129,7 @@ Input components write only to the view's local data model; their values reach n
 
 Validation at write, `validate_view`, runs in a fixed order, and a document passes only when every step passes:
 
-1. Heartwood's limits on the raw document, then strict JSON parsing that refuses duplicate keys and non-finite numbers.
+1. Heartwood's limits on the raw document, then strict JSON parsing that refuses duplicate keys and checks numeric tokens before accepting rounded values.
 2. The message type check, which accepts only one `createSurface` message.
 3. Structural A2UI validation with [`a2ui-core`](https://github.com/a2ui-project/a2ui/tree/main/python/a2ui_core), using only the Heartwood catalog, strict validation and a new processor for each document.
 4. The profile rules for the view's origin.
@@ -144,10 +144,16 @@ The `a2ui` extra of `heartwood-schemas` installs `a2ui-core`, pinned to one exac
 Without the extra, validation at write fails closed.
 The terminal and notebook renderers parse recorded views with the same models and do not use `a2ui-core`; the browser validates them with its own copy of the profile, described under [Browser](#browser).
 
+`validate_view` accepts raw message JSON, and `ViewRecord.model_validate_json` accepts raw record JSON.
+Both entry points refuse duplicate keys, check numeric tokens for the magnitude limit, and refuse nonzero numbers that would round to zero.
+Pydantic's generic adapters and validation of decoded objects apply the profile to the values available after decoding.
+The exported profile schema and the catalog's `#/$defs/ViewDataModel` schema constrain object keys, array lengths, string lengths, and numeric magnitudes throughout the data model.
+The standard A2UI message schema leaves the initial data model open.
+
 ## Agent Views
 
 The agent presents a view by calling the fixed client tool `present_view`, which every session's agent receives on the same OpenHands client-tool path as the research service tools.
-Its argument `view` is one `createSurface` message, and its description carries the catalog's instructions and a summary of every component schema, generated from the profile models so it fits the fixed prompt of the smallest supported context window.
+Its argument `view` is one `createSurface` message, and its description carries the catalog's instructions and a concise summary of each component schema generated from the profile models.
 A call is a local action of the session: it never creates an outside operation and reaches no service.
 
 The session checks every `present_view` call in a pending action set before any decision applies to the set.
@@ -263,6 +269,7 @@ The content-minimized audit record of the operation keeps the view event, the or
 Each interface renders a view from the recorded document with trusted code, and the profile defines the rendering of every component in the catalog table.
 In session views, every interface renders a `Reference` as unavailable; the [platform console](#platform-console) links a session reference to the running session.
 Every interface writes numbers from their value alone, because JSON does not keep `12.0` apart from `12`: an integral value without a fraction, such as `12`, and any other value in positional notation from its shortest round-trip form, such as `0.0000001`; `format_number` in `heartwood.schemas.views` is the rule, and the browser follows it.
+Terminal table cells use scientific notation when the positional form exceeds the cell width.
 The terminal renderer produces plain text lines and the notebook renderer `ipywidgets`, both through `display_safe_text`, so markup, control characters and ANSI sequences render as inert, visible text.
 The notebook builds HTML only from escaped strings and shows input labels as escaped HTML, because `ipywidgets` typesets input descriptions as math.
 Agent and service views render in a marked frame with a header that names their origin; in the terminal, every line of the view carries the frame and is wrapped inside it to the width the caller passes.
