@@ -1082,11 +1082,22 @@ def test_other_process_cannot_edit_during_command(
     handle = SessionService.handle
 
     def wait_after_admission(
-        service: SessionService, command: SessionCommand, **kwargs: bool
+        service: SessionService,
+        command: SessionCommand,
+        *,
+        unavailable_reason: str | None = None,
+        retained_dispatch_refusal: str | None = None,
+        reconcile_before_command: bool = True,
     ) -> SessionResult:
         admitted.set()
         assert release.wait(timeout=45), "the admitted command was not released"
-        return handle(service, command, **kwargs)
+        return handle(
+            service,
+            command,
+            unavailable_reason=unavailable_reason,
+            retained_dispatch_refusal=retained_dispatch_refusal,
+            reconcile_before_command=reconcile_before_command,
+        )
 
     monkeypatch.setattr(SessionService, "handle", wait_after_admission)
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -1168,7 +1179,7 @@ def anthropic_gateway(
         assert request.url.path == "/v1/messages"
         body = json.loads(request.content)
         requests.append(body)
-        frames = [
+        frames: list[dict[str, object]] = [
             {
                 "type": "message_start",
                 "message": {

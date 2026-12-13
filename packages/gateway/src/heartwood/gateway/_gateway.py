@@ -929,8 +929,8 @@ class SessionGateway:
 
         The gateway and configuration locks cover resolving the service and deciding
         availability. A worker session's command runs after they are released, so a
-        stalled worker delays no other session or settings call; a local session's
-        command keeps both, so a settings change waits for its turn. Commands to one
+        stalled worker delays no other session or settings call. The model activity
+        lease refuses conflicting model changes for either kind of command. Commands to one
         session stay serialized, and a command refused because its service was replaced
         meanwhile, which accepts nothing, is decided again with the current service.
         """
@@ -1666,6 +1666,7 @@ class SessionGateway:
         return planner.projection()
 
     @property
+    @gateway_operation
     def platform_planning(self) -> PlatformPlanning | None:
         """Return the planning state an embedding links reviewed proposals and records to."""
         return self._planning
@@ -2082,9 +2083,13 @@ class SessionGateway:
             raise CapabilityNotOfferedError
         return model_source_configuration(current, option.source_id, self.env)
 
-    @contextmanager
-    def prepare_model_setup(self, model_source: str) -> Iterator[None]:
+    @gateway_operation
+    def prepare_model_setup(self, model_source: str) -> AbstractContextManager[None]:
         """Prepare a source only if discovery needs a different policy or connection set."""
+        return self._prepare_model_setup(model_source)
+
+    @contextmanager
+    def _prepare_model_setup(self, model_source: str) -> Iterator[None]:
         with self._operations.enter():
             current = self.config_store.load()
             candidate = self._source_configuration(current, model_source)

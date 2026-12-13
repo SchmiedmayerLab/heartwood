@@ -90,6 +90,16 @@ def test_every_public_gateway_entry_rejects_calls_after_shutdown(tmp_path: Path)
     assert not gateway.project.state_root.exists()
 
 
+def test_model_setup_context_cannot_enter_after_shutdown(tmp_path: Path) -> None:
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={}, backend_id="deterministic")
+    preparation = gateway.prepare_model_setup("openai")
+    gateway.stop()
+
+    with pytest.raises(GatewayClosedError, match="shutting down or stopped"), preparation:
+        pytest.fail("model setup entered after shutdown")
+    assert not gateway.project.state_root.exists()
+
+
 def test_failed_call_releases_admission_and_shutdown_is_idempotent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

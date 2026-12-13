@@ -313,12 +313,14 @@ Fencing and revocation journal during that wait; a worker answer that arrives af
 A request waiting for its response ends as soon as its attempt is fenced, without waiting for the deadline.
 Closing a session waits for its command in progress and holds no lock that revocation needs.
 A worker session's close never asks the control plane on the caller's thread: once the session has prepared a worker, its revocation, preparation release and service close run on the managed session's own thread, after any preparation, launch or prompt revocation under way, and revoke any attempt a launch created before it connects.
-A setting or Skill change therefore saves the change under the gateway state lock and reports it at once; the services it replaces are detached, and no control-plane call runs under that lock.
+A model setting change takes a project activity lock and is refused while it conflicts with a command in progress, a running or paused session, or a session waiting for review.
+An admitted setting or Skill change saves under the gateway state lock and reports it at once; the services it replaces are detached, and no control-plane call runs under that lock.
 Until the close finishes, the session stays owned, a read returns its journal, and a command waits at most 10 seconds and is otherwise refused as retryable.
 While the attempt's revocation is not observed, the close retries it with the same backoff as a prompt revocation, so the session stays fenced and refused until the control plane answers and needs no reset or stop.
 A close that fails after revocation was recorded, such as in native client shutdown, caches the service again, and its next command replaces it.
 The gateway stop gives each close one more attempt and waits at most 30 seconds for each; a close that still fails leaves the session owned, and a later stop or the next gateway start retries it.
-A local session's commands keep the gateway locks, so a project setting change from another gateway waits for its turn; a worker session's command does not hold them, and a setting change applies to its next command.
+A local session's commands keep the gateway state and configuration locks.
+A worker session's commands release those locks, so other sessions can continue and a Skill change can replace the worker.
 
 ### Response and Event Admission
 
