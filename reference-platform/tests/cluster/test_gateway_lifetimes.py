@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import subprocess
 import tempfile
@@ -453,6 +454,52 @@ def _outside_review(gateway: Gateway, kind: str) -> str:
     return poll(f"the {kind} review", review, timeout=420)
 
 
+def _staging_event_summary(gateway: Gateway) -> str:
+    try:
+        events = gateway.browser.cluster.kubectl(
+            "get",
+            "events",
+            f"--namespace=hw-s-{gateway.session}",
+            "--request-timeout=5s",
+            "--no-headers",
+            "-o=custom-columns=NAME:.involvedObject.name,REASON:.reason,TEXT:.message",
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        events = None
+    if events is None or events.returncode:
+        return "staging events unavailable"
+
+    classifications = (
+        r"^(?:failedscheduling|failedbinding|failedprovisioning|provisioningfailed|waitforfirstconsumer)\b"
+        r"|insufficient cpu|insufficient memory|exceeded quota"
+    )
+    findings = set()
+    for line in events.stdout.splitlines():
+        name, _, detail = line.strip().partition(" ")
+        if re.fullmatch(
+            r"hw-(?:staging-[0-9a-f]{32}|attempt-[0-9a-f]{32}-(?:inputs|skills))", name
+        ):
+            findings.update(re.findall(classifications, detail.lstrip().lower()))
+    return ", ".join(sorted(findings)) or "no matching staging events"
+
+
+def _second_budget_review(gateway: Gateway, prompt: str) -> str:
+    gateway.command("chat", {"prompt": prompt})
+    try:
+        outcome = gateway.wait(lambda events: error_codes(events) or pending_group(events))
+    except AssertionError as error:
+        error.add_note(_staging_event_summary(gateway))
+        raise
+    if isinstance(outcome, str):
+        return outcome
+    known = r"HW-(?:AGENT-(?:00[1-9]|01[0-4]|999)|MODEL-00[12]|WORKER-00[1-3])"
+    codes = ", ".join(code for code in outcome if re.fullmatch(known, code))
+    failure = codes or "unclassified session error"
+    pytest.fail(
+        f"Second budget chat failed ({failure}). {_staging_event_summary(gateway)}", pytrace=False
+    )
+
+
 def test_an_exhausted_key_stops_model_calls_and_leaves_review_release_and_export(
     cluster: Cluster, probe_pod: str
 ) -> None:
@@ -467,8 +514,7 @@ def test_an_exhausted_key_stops_model_calls_and_leaves_review_release_and_export
         # The second request proposes a planning call. After its approval, the third
         # request finds the key's budget used up.
         gateway.create_conversation()
-        gateway.command("chat", {"prompt": _script([["planning_overview", {}], _WAITING])})
-        call = gateway.wait(pending_group)
+        call = _second_budget_review(gateway, _script([["planning_overview", {}], _WAITING]))
         gateway.command("approve", {"target_type": "action-set", "target_id": call})
         codes = gateway.wait(error_codes)
         assert "HW-AGENT-009" in codes, _story(gateway.events())
