@@ -32,7 +32,7 @@ from heartwood_platform.common.tokens import ConsoleUser, Researcher
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
 from heartwood_platform.control.invitations import InvitationRedeemedError, Invitations, Issued
 from heartwood_platform.control.journal import Channel, Journal, Outcome
-from heartwood_platform.control.launch import LaunchService, NoSessionError
+from heartwood_platform.control.launch import LaunchService
 from heartwood_platform.control.litellm import InferenceGatewayError
 from heartwood_platform.control.openshell import ProviderError
 from heartwood_platform.control.registry import (
@@ -130,12 +130,6 @@ class LaunchSession(_SessionOperation):
     kind: Literal["session.launch"]
 
 
-class StopSession(_SessionOperation):
-    """Remove a session's gateway Secret and redirect URI until its next launch."""
-
-    kind: Literal["session.stop"]
-
-
 class DeleteSession(_SessionOperation):
     """Remove a session with its namespace, keys and reservation."""
 
@@ -151,7 +145,6 @@ Operation = Annotated[
     | SetRole
     | SetAllocation
     | LaunchSession
-    | StopSession
     | DeleteSession,
     Field(discriminator="kind"),
 ]
@@ -164,7 +157,6 @@ Kind = Literal[
     "role.set",
     "allocation.set",
     "session.launch",
-    "session.stop",
     "session.delete",
 ]
 KINDS: tuple[Kind, ...] = (
@@ -176,7 +168,6 @@ KINDS: tuple[Kind, ...] = (
     "role.set",
     "allocation.set",
     "session.launch",
-    "session.stop",
     "session.delete",
 )
 # Kinds that change projects, members, roles or allocations, which follow the chart
@@ -193,7 +184,7 @@ REGISTRY_KINDS: frozenset[str] = frozenset(
     }
 )
 # Kinds that act outside the database after they are decided.
-_ACTING_KINDS = frozenset({"member.remove", "session.launch", "session.stop", "session.delete"})
+_ACTING_KINDS = frozenset({"member.remove", "session.launch", "session.delete"})
 _ADMINISTRATOR_KINDS = frozenset({"project.create", "allocation.set"})
 _OWNER_KINDS = frozenset(
     {"member.invite", "invitation.revoke", "invitation.replace", "member.remove", "role.set"}
@@ -539,13 +530,8 @@ class Operations:
         try:
             if isinstance(operation, LaunchSession):
                 details["session"] = self._launches.prepare(subject, operation.project).session
-            elif isinstance(operation, StopSession):
-                self._launches.stop(subject, operation.project)
             else:
                 self._launches.delete(subject, operation.project)
-        except NoSessionError:
-            complete("refused", "no session")
-            raise OperationRefusedError(404, "no session") from None
         except NotAMemberError:
             complete("refused", "not a member of the project")
             raise OperationRefusedError(403, "not a member of the project") from None

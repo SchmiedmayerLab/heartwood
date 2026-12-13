@@ -735,6 +735,8 @@ class SessionGateway:
             state_lock=self._state_lock,
             authorize_selection=self._require_permitted_route,
             on_selection_changed=self._reset_services,
+            clock=lambda: self._operations.clock(),
+            admit_transfer=lambda: self._operations.model_transfer(),
         )
         self.local_model_manager = self.local_models.local_model_manager
         self.model_transfer_manager = self.local_models.model_transfer_manager
@@ -964,6 +966,11 @@ class SessionGateway:
             commands=operations.commands,
             last_command_at=operations.last_command_at,
             sessions=tuple(signals),
+            model_transfers=(
+                self.local_model_manager.downloading()
+                + self.model_transfer_manager.running()
+                + operations.imports
+            ),
             client_connections=self._streams.connection_count(),
             last_activity_at=max(
                 moment
@@ -971,6 +978,9 @@ class SessionGateway:
                     operations.started_at,
                     operations.last_command_end,
                     self._streams.last_closed_at,
+                    self.local_model_manager.last_finished_at,
+                    self.model_transfer_manager.last_finished_at,
+                    operations.last_import_end,
                     *(session.last_event_at for session in signals),
                 )
                 if moment is not None
@@ -2499,7 +2509,6 @@ class SessionGateway:
         )
 
     @gateway_operation
-    @_serialized_state
     def import_local_model(
         self,
         source: Path,
@@ -2509,15 +2518,20 @@ class SessionGateway:
         license_posture: str,
         context_window: int,
     ) -> LocalModelImportResponse:
-        """Import and select a reviewed local GGUF file or vLLM snapshot."""
+        """Import and select a reviewed local GGUF file or vLLM snapshot.
+
+        The copy runs outside the state lock and counts as a model transfer, so a drain
+        neither waits for it nor answers ``drained`` while it runs.
+        """
         self._project_activity.initialize()
-        return self.local_models.import_local_model(
-            source,
-            source_repository=source_repository,
-            source_revision=source_revision,
-            license_posture=license_posture,
-            context_window=context_window,
-        )
+        with self._operations.local_import():
+            return self.local_models.import_local_model(
+                source,
+                source_repository=source_repository,
+                source_revision=source_revision,
+                license_posture=license_posture,
+                context_window=context_window,
+            )
 
     @gateway_operation
     def inspect_local_model_bundle(self, path: Path) -> ModelTransferPlanResponse:

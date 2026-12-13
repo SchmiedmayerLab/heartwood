@@ -17,7 +17,7 @@ import threading
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path, PurePosixPath
-from time import monotonic
+from time import monotonic, time
 from typing import ClassVar, Literal, Self
 from zipfile import ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
@@ -236,7 +236,13 @@ class ModelTransfer:
 class ModelTransferManager:
     """Run verified model exports and imports with shared progress and cancellation."""
 
-    def __init__(self, *, models_dir: Path, on_import_ready: ImportReadyCallback) -> None:
+    def __init__(
+        self,
+        *,
+        models_dir: Path,
+        on_import_ready: ImportReadyCallback,
+        clock: Callable[[], float] = time,
+    ) -> None:
         self.models_dir = models_dir
         self.on_import_ready = on_import_ready
         self._transfers: dict[str, ModelTransfer] = {}
@@ -245,6 +251,9 @@ class ModelTransferManager:
         self._next_sequence = 0
         self._threads: list[threading.Thread] = []
         self._closed = False
+        self._clock = clock
+        self.last_finished_at: float | None = None
+        """When a transfer last finished, failed or was cancelled, for the gateway's idle time."""
 
     def start_export(
         self,
@@ -311,6 +320,14 @@ class ModelTransferManager:
             transfer,
             lambda cancel: self._import_worker(transfer_id, plan=plan, cancel=cancel),
         )
+
+    def running(self) -> int:
+        """Return the number of exports and imports in progress, including cancelling ones."""
+        with self._lock:
+            return sum(
+                transfer.status in {"running", "cancelling"}
+                for transfer in self._transfers.values()
+            )
 
     def statuses(self) -> tuple[ModelTransfer, ...]:
         """Return stable snapshots of current transfer operations."""
@@ -390,6 +407,7 @@ class ModelTransferManager:
                 self._transfers[transfer.transfer_id] = replace(
                     transfer, status="error", error="Unable to start the model transfer worker."
                 )
+                self.last_finished_at = self._clock()
                 raise
             self._threads = [worker for worker in self._threads if worker.is_alive()]
             self._threads.append(thread)
@@ -481,6 +499,7 @@ class ModelTransferManager:
                 bytes_processed=current.bytes_total,
                 result_path=str(result),
             )
+            self.last_finished_at = self._clock()
 
     def _cancelled(self, transfer_id: str) -> None:
         with self._lock:
@@ -490,6 +509,7 @@ class ModelTransferManager:
                 status="cancelled",
                 error=None,
             )
+            self.last_finished_at = self._clock()
 
     def _failed(self, transfer_id: str, error: Exception) -> None:
         with self._lock:
@@ -499,6 +519,7 @@ class ModelTransferManager:
                 status="error",
                 error=_safe_transfer_error(error),
             )
+            self.last_finished_at = self._clock()
 
 
 def model_transfer_identity(choice: LocalModelChoice) -> tuple[object, ...]:

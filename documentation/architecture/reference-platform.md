@@ -194,7 +194,7 @@ The control service changes projects, members, roles, allocations and sessions t
 - A project token of a session's gateway names the researcher and the project of its client and makes no direct change.
 
 A project member is a researcher or an owner, and the operator grants the administrator role by subject in the chart values.
-Administrators create projects and set allocations, owners and administrators invite and remove members and set project roles, and members launch, stop and delete their own sessions, administrators any session.
+Administrators create projects and set allocations, owners and administrators invite and remove members and set project roles, and members launch and delete their own sessions, administrators any session.
 In the managed mode, the default, the chart values seed the registry once and operations and invitations change it afterwards; in the values mode the chart values replace it at every start and only session operations are offered.
 
 An invitation is a single-use code for a project and a role that the inviting owner or administrator receives once, in the answer to the invitation.
