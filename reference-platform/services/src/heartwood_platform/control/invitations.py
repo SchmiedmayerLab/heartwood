@@ -7,15 +7,12 @@
 """Member invitations: single-use codes that make the person who redeems one a member.
 
 An owner or an administrator invites with ``member.invite`` and receives the code once,
-in the answer to the invitation or to the approval of an invitation request; nothing
-returns it again. The registry keeps only the code's SHA-256 digest, and of an expected
-email address only a digest keyed with the platform's key. An invitation expires after
-its lifetime, may be revoked while it is open, and is redeemed once, by the subject of
-the console token that presents the code; an invitation bound to an email address is
-redeemed only by a token whose verified email claim is that address. Failed
-redemptions are limited per subject. Each invitation, redemption, refused redemption,
-revocation and expiry is journaled with the invitation's identifier, never with the
-code or the email address.
+in the answer to the invitation or to the approval of an invitation request. The registry
+stores digests of the code and the recipient's email address. The issuer can rotate an
+open invitation's code. An invitation expires after its lifetime, may be revoked while
+open, and is redeemed once by a console token whose verified email matches the recipient.
+Failed redemptions are limited per subject. The journal records invitation identifiers
+and omits codes and email addresses.
 """
 
 from __future__ import annotations
@@ -44,7 +41,7 @@ CREATE TABLE IF NOT EXISTS invitation (
     project_id TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('researcher', 'owner')),
     code_sha256 TEXT NOT NULL UNIQUE,
-    email_sha256 TEXT,
+    email_sha256 TEXT NOT NULL,
     inviter TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
@@ -68,21 +65,16 @@ class RedemptionBody(BaseModel):
 
 @dataclass(frozen=True)
 class InvitationPolicy:
-    """How long an invitation lasts, how it binds email, and how often redemption may fail.
-
-    ``email_by_default`` is set when the realm verifies email addresses: an invitation
-    then names the expected address unless the inviter states that anybody may redeem it.
-    """
+    """Invitation lifetime and failed redemption limits."""
 
     lifetime: timedelta = timedelta(hours=72)
-    email_by_default: bool = False
     failures: int = 5
     window: timedelta = timedelta(minutes=15)
 
 
 @dataclass(frozen=True)
 class Issued:
-    """A new invitation and its code, which nothing returns again."""
+    """An invitation and its one-time code response."""
 
     invitation: str
     code: str
@@ -97,6 +89,10 @@ class RedemptionRefusedError(Exception):
         super().__init__(reason)
         self.status = status
         self.reason = reason
+
+
+class InvitationRedeemedError(LookupError):
+    """The issuer's invitation has already been redeemed."""
 
 
 def email_digest(email: str, key: bytes) -> str:
@@ -148,19 +144,8 @@ class Invitations:
             for statement in _SCHEMA.split(";"):
                 state.connection.execute(statement)
 
-    def binding_refusal(self, email: str | None, any_email: bool) -> str | None:
-        """Return why an invitation's email binding is not accepted, or None."""
-        if email is not None and any_email:
-            return "an invitation names an email address or anybody, not both"
-        if email is None and not any_email and self.policy.email_by_default:
-            return (
-                "the realm verifies email addresses, so an invitation names the expected"
-                " address or states that anybody may redeem it"
-            )
-        return None
-
     def create(
-        self, state: RegistryState, project: str, role: Role, email: str | None, inviter: str
+        self, state: RegistryState, project: str, role: Role, email: str, inviter: str
     ) -> Issued:
         """Issue an invitation in the transaction that decides it."""
         now = self._clock()
@@ -177,7 +162,7 @@ class Invitations:
                 project,
                 role,
                 _digest(issued.code),
-                None if email is None else self.email_digest(email),
+                self.email_digest(email),
                 inviter,
                 now.isoformat(),
                 issued.expires_at.isoformat(),
@@ -188,6 +173,26 @@ class Invitations:
     def email_digest(self, email: str) -> str:
         """Return the keyed digest of an email address."""
         return email_digest(email, self._email_key)
+
+    def replace(self, state: RegistryState, project: str, invitation: str, issuer: str) -> Issued:
+        """Rotate the digest in place, preserving the recipient, role and original expiry."""
+        self.expire(state, self._clock())
+        code = secrets.token_urlsafe(24)
+        row = state.connection.execute(
+            "UPDATE invitation SET code_sha256 = ? WHERE id = ? AND project_id = ?"
+            " AND inviter = ? AND state = 'open' AND email_sha256 IS NOT NULL RETURNING expires_at",
+            (_digest(code), invitation, project, issuer),
+        ).fetchone()
+        if row is None:
+            redeemed = state.connection.execute(
+                "SELECT 1 FROM invitation WHERE id = ? AND project_id = ?"
+                " AND inviter = ? AND state = 'redeemed'",
+                (invitation, project, issuer),
+            ).fetchone()
+            if redeemed is not None:
+                raise InvitationRedeemedError(invitation)
+            raise LookupError(invitation)
+        return Issued(invitation, code, datetime.fromisoformat(row[0]))
 
     def revoke(self, state: RegistryState, project: str, invitation: str) -> None:
         """Revoke an open invitation of a project in the transaction that decides it."""
@@ -229,9 +234,9 @@ class Invitations:
         """
         if not isinstance(caller, ConsoleUser):
             raise RedemptionRefusedError(403, "an invitation is redeemed with a console token")
-        now = self._clock()
         refusal: RedemptionRefusedError | None = None
         with self._registry.change() as state:
+            now = self._clock()
             self.expire(state, now)
             connection = state.connection
             since = (now - self.policy.window).isoformat()
@@ -255,8 +260,9 @@ class Invitations:
                 refusal = RedemptionRefusedError(403, "the registry follows the chart values")
             elif row is None or row[4] != "open":
                 refusal = RedemptionRefusedError(404, "no valid invitation has this code")
-            elif row[3] is not None and (
-                caller.email is None
+            elif (
+                row[3] is None
+                or caller.email is None
                 or not caller.email_verified
                 or not hmac.compare_digest(self.email_digest(caller.email), row[3])
             ):

@@ -975,8 +975,8 @@ def _pending(platform: Platform, subject: str) -> list[dict[str, Any]]:
         (
             {"kind": "member.invite", "project": "demo", "email": "carol@example.test"},
             [
-                "An invitation to demo as a researcher is issued, which the verified email"
-                " address it is bound to redeems once."
+                "An invitation to demo as a researcher is issued, which a person with the named"
+                " verified email address can redeem once."
             ],
         ),
     ],

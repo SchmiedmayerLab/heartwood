@@ -707,35 +707,43 @@ class Requests:
         """
         if not isinstance(caller, ConsoleUser):
             raise OperationRefusedError(403, "a project token decides no request")
-        now = self._clock()
+        deny = body.decision == "deny"
         refusal: OperationRefusedError | None = None
         with self._registry.change() as state:
-            self._expire(state, now)
-            request = self._by_sequence(state, sequence)
-            if body.decision == "deny":
-                self._check_decider(request, caller.subject, state, deny=True)
-                decider = _Caller(caller.subject, caller.interface, None)
-                try:
-                    self._operations.require_recent_sign_in(caller)
-                except OperationRefusedError as refused:
-                    # The refusal is journaled; the transaction commits it.
-                    self._append(
-                        state,
-                        decider,
-                        request.change,
-                        "refused",
-                        reason=refused.reason,
-                        request=request.sequence,
-                    )
-                    refusal = refused
-                else:
-                    self._close(state, request, "denied", "the decider denied it", decider)
-                    return self._reload(state, request), {}
+            self._expire(state, self._clock())
+            try:
+                request = self._by_sequence(state, sequence)
+                # Closed requests may have dropped fields that an operation requires.
+                if deny or request.state != "waiting":
+                    self._check_decider(request, caller.subject, state, deny=deny)
+            except OperationRefusedError as refused:
+                # Commit expiry, redaction and their journal entries before returning a refusal.
+                refusal = refused
+            else:
+                if deny:
+                    decider = _Caller(caller.subject, caller.interface, None)
+                    try:
+                        self._operations.require_recent_sign_in(caller)
+                    except OperationRefusedError as refused:
+                        # The refusal is journaled; the transaction commits it.
+                        self._append(
+                            state,
+                            decider,
+                            request.change,
+                            "refused",
+                            reason=refused.reason,
+                            request=request.sequence,
+                        )
+                        refusal = refused
+                    else:
+                        self._close(state, request, "denied", "the decider denied it", decider)
+                        return self._reload(state, request), {}
         if refusal is not None:
             raise refusal
         operation = self._operation(request)
 
         def check(state: RegistryState) -> None:
+            self._expire(state, self._clock())
             current = self._by_sequence(state, sequence)
             self._check_decider(current, caller.subject, state)
             # Operations.run journals this refusal with the request.
@@ -796,13 +804,8 @@ class Requests:
             self._operations.require_available_project_id(change.project, state)
             basis["project_exists"] = False
         elif isinstance(change, InviteMember):
-            invitations = self._operations.invitations
-            if invitations is None:
+            if self._operations.invitations is None:
                 raise OperationRefusedError(403, "invitations are not offered")
-            refusal = invitations.binding_refusal(change.email, change.any_email)
-            if refusal is not None:
-                raise OperationRefusedError(422, refusal)
-            basis["email_by_default"] = invitations.policy.email_by_default
         elif isinstance(change, RequestAllocation):
             allocated = Ledger.allocated(state.connection, change.project, change.category)
             if allocated == Decimal(change.amount):
