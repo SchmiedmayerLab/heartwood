@@ -57,7 +57,8 @@ When selecting an already-running model over its private socket, Heartwood requi
 | 65,536 | 61,440 | 4,096 |
 
 32,768 tokens is the smallest agent-capable tier, and Heartwood uses it whenever model-size or memory information is unavailable.
-A smaller window cannot hold the session's system prompt and tool schemas with room for condensation; see [`HW-AGENT-014`](../reference/troubleshooting.md#hw-agent-014-model-input-window-is-too-small).
+The effective input window needs room for the session's instructions, tool schemas, and the newest request.
+When these cannot fit with room to continue, see [`HW-AGENT-014`](../reference/troubleshooting.md#hw-agent-014-model-input-window-is-too-small).
 Larger tiers range from 65,536 up to the model limit and Heartwood's maximum of 1,048,576 tokens.
 Before history exceeds the input budget, OpenHands condenses it, keeping recent events and a summary.
 A larger window helps with broad repositories and long analyses but increases key/value-cache memory and latency, so prefer the largest window that fits with headroom over the value on a model card.

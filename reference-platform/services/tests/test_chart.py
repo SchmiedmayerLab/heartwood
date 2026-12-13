@@ -1154,7 +1154,7 @@ def test_the_local_model_serves_tls_with_a_key_file_and_no_web_interface() -> No
         ("--ssl-cert-file", "/etc/llama-server/tls/tls.crt"),
         ("--api-key-file", "/etc/llama-server/key/api-key"),
         ("--alias", "local-model"),
-        ("--ctx-size", "37888"),
+        ("--ctx-size", "32768"),
     ):
         assert arguments[arguments.index(flag) + 1] == value
     assert "--no-webui" in arguments
@@ -1183,7 +1183,10 @@ def test_the_local_model_serves_tls_with_a_key_file_and_no_web_interface() -> No
         "api_base": "https://llama-server.heartwood-platform.svc.cluster.local:8443/v1",
         "api_key": "os.environ/HW_MODEL_KEY_1",
     }
-    assert models["local-model"]["model_info"]["input_cost_per_token"] == pytest.approx(1e-7)
+    local_info = models["local-model"]["model_info"]
+    assert local_info["max_input_tokens"] == 28_672
+    assert local_info["max_output_tokens"] == 64
+    assert local_info["input_cost_per_token"] == pytest.approx(1e-7)
     litellm = _named(objects, "Deployment", "litellm")["spec"]["template"]["spec"]
     environment_names = {item["name"]: item for item in litellm["containers"][0]["env"]}
     assert environment_names["HW_MODEL_KEY_1"]["valueFrom"]["secretKeyRef"] == {

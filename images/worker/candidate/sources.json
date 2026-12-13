@@ -44,31 +44,36 @@
         },
         {
           "path": "action-outcome-binding.patch",
-          "sha256": "636169afa87237f88ff6052ba23034cfea0768a942685393ddf5c2bbb7cbba52",
-          "purpose": "Bind each action outcome to its immutable SDK action ID, reject duplicate tool call IDs in one model response, and record an interruption for each unfinished action when a worker restarts."
+          "sha256": "9800dbdff7040280d66bd97bd6e747264eea226a1e206e1086a8eb2aa661b810",
+          "purpose": "Bind outcomes to immutable action IDs, record interrupted actions, and compact completed history within the model input budget while preserving the current request and tool exchanges."
         },
         {
           "path": "text-tool-structured-arguments.patch",
           "sha256": "08b1732e7994b74a47e97543147cb8256b97be295737d7944ca718dc36a9e5c4",
           "purpose": "Decode unambiguous structured arguments in fresh text tool calls, refuse repeated parameters, and render validated nested scalar constants."
+        },
+        {
+          "path": "responses-token-accounting.patch",
+          "sha256": "fbcabfe42b1ae4a14846f3565f421d1b673f4f04ea6f9ae469478f0b5d620dc3",
+          "purpose": "Estimate Responses input using the serialized request and retained reasoning usage, and reject a secondary route when its input size is unavailable."
         }
       ],
       "packages": [
         {
           "path": "openhands-sdk",
-          "version": "1.62.0+heartwood.7",
+          "version": "1.62.0+heartwood.9",
           "original_version": "1.62.0",
           "name": "openhands-sdk"
         },
         {
           "path": "openhands-tools",
-          "version": "1.62.0+heartwood.7",
+          "version": "1.62.0+heartwood.9",
           "original_version": "1.62.0",
           "name": "openhands-tools"
         },
         {
           "path": "openhands-agent-server",
-          "version": "1.62.0+heartwood.7",
+          "version": "1.62.0+heartwood.9",
           "original_version": "1.62.0",
           "name": "openhands-agent-server"
         }
@@ -105,14 +110,14 @@
     "version_suffix": "+heartwood.1",
     "dependency_replacements": {
       "filelock==4.3.1": "filelock==4.3.1",
-      "openhands-sdk==1.62.0+heartwood.7": "openhands-sdk==1.62.0+heartwood.7",
-      "openhands-tools==1.62.0+heartwood.7": "openhands-tools==1.62.0+heartwood.7"
+      "openhands-sdk==1.62.0+heartwood.9": "openhands-sdk==1.62.0+heartwood.9",
+      "openhands-tools==1.62.0+heartwood.9": "openhands-tools==1.62.0+heartwood.9"
     }
   },
   "wheels_sha256": {
-    "openhands_agent_server-1.62.0+heartwood.7-py3-none-any.whl": "47fc94bf26bc1346d35be3cc6d42154a8182ab5bbe613fc6fbed4232205e7688",
-    "openhands_sdk-1.62.0+heartwood.7-py3-none-any.whl": "957ac541a2dd3dbc3b11e7f654110e1517da2630bd29925044bb5e28d748c60e",
-    "openhands_tools-1.62.0+heartwood.7-py3-none-any.whl": "bf25113fdb2c614a203d2a490d4b49ebf3b2bfe0c405b7227e83cfada10c0da2",
+    "openhands_agent_server-1.62.0+heartwood.9-py3-none-any.whl": "7c5fdf1830dabcafa6d174bdbc204a009473e0326cf336e23f036a85d2b7c3b2",
+    "openhands_sdk-1.62.0+heartwood.9-py3-none-any.whl": "ece0fa602e6db172ede42e1afab68f87e487e9e7f7bebadf900364f780d012ba",
+    "openhands_tools-1.62.0+heartwood.9-py3-none-any.whl": "6e7a510cfa2d5298e0a50bfccdd118d49572d7fe051ff1ec82f342a05a2ed61e",
     "openshell-0.1.9+heartwood.2-py3-none-any.whl": "4f628d5f8cc9b451ad1be2de16ff453c3f82dc88ef053b22454ba9c95b18a87f"
   }
 }
