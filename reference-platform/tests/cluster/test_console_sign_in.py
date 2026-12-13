@@ -180,7 +180,11 @@ def _waiting_request(cluster: Cluster, pod: str) -> int:
         cluster, pod, "POST", f"{CONTROL}/v1/requests/proposals", token, {"change": change}
     )
     assert status == 200, answer
-    body = {"change": change, "operation_id": str(uuid.uuid4())}
+    body = {
+        "change": change,
+        "operation_id": str(uuid.uuid4()),
+        "proposal_sha256": answer["proposal_sha256"],
+    }
     status, answer = request(cluster, pod, "POST", f"{CONTROL}/v1/requests", token, body)
     assert status == 200, answer
     assert answer["state"] == "waiting"

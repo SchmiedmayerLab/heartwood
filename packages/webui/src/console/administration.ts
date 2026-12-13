@@ -6,21 +6,46 @@
  * SPDX-License-Identifier: MIT
  */
 
-/**
- * The administration document `heartwood.platform-administration.v1` and the direct
- * changes the console builds from it.
- *
- * The document is validated with the JSON Schema that `contracts:generate` exports from
- * `heartwood.schemas.platform_administration`. The console offers a change only when the
- * document names it, and the control service decides it again when it arrives.
- */
-
 import { z } from "zod";
 import type {
   AdministeredProject,
+  MemberSessionOffer,
   PlatformAdministration,
 } from "../platformAdministration.generated";
 import { platformAdministrationJsonSchema } from "../platformAdministrationSchema.generated";
+
+export type {
+  AdministeredProject,
+  PlatformAdministration,
+} from "../platformAdministration.generated";
+
+export type Category = "inference" | "compute";
+export type MemberRole = "owner" | "researcher";
+
+interface ProjectChange {
+  kind: "project.create" | "project.request";
+  project: string;
+  billing_attribution_ref: string;
+  policy_ref: string;
+}
+interface AllocationChange {
+  kind: "allocation.set" | "allocation.request";
+  project: string;
+  category: Category;
+  amount: string;
+}
+type MemberChange =
+  | { kind: "member.invite"; project: string; email: string; role: MemberRole }
+  | { kind: "member.remove"; project: string; researcher: string }
+  | { kind: "role.set"; project: string; researcher: string; role: MemberRole };
+interface InvitationChange {
+  kind: "invitation.revoke" | "invitation.replace";
+  project: string;
+  invitation: string;
+}
+export type Change =
+  ProjectChange | AllocationChange | MemberChange | InvitationChange;
+export type SessionOffer = MemberSessionOffer;
 
 const administrationSchema = z.fromJSONSchema(
   platformAdministrationJsonSchema as unknown as Parameters<
@@ -28,7 +53,6 @@ const administrationSchema = z.fromJSONSchema(
   >[0],
 ) as z.ZodType<PlatformAdministration>;
 
-/** Return the document in a response body, or null when it is not one. */
 export const parseAdministration = (
   body: unknown,
 ): PlatformAdministration | null => {
@@ -36,27 +60,19 @@ export const parseAdministration = (
   return parsed.success ? parsed.data : null;
 };
 
-export type Category = "inference" | "compute";
-
-/** A direct change the console sends, exactly as the control service takes it. */
-export type DirectChange =
-  | {
-      kind: "project.create";
-      project: string;
-      billing_attribution_ref: string;
-      policy_ref: string;
-    }
-  | {
-      kind: "allocation.set";
-      project: string;
-      category: Category;
-      amount: string;
-    };
-
-export const changeTitles: Record<DirectChange["kind"], string> = {
+export const changeTitles = {
   "project.create": "Create Project",
+  "project.request": "Request Project",
   "allocation.set": "Set Allocation",
-};
+  "allocation.request": "Request Allocation",
+  "member.invite": "Invite Member",
+  "member.remove": "Remove Member",
+  "role.set": "Change Role",
+  "invitation.revoke": "Revoke Invitation",
+  "invitation.replace": "Replace Code",
+  "session.stop": "Stop Session",
+  "session.delete": "Delete Session",
+} satisfies Record<Change["kind"] | SessionOffer["operation"]["kind"], string>;
 
 export const categoryLabels: Record<Category, string> = {
   inference: "Inference",

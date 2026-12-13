@@ -8,6 +8,7 @@
   "changes": [
     "project.create"
   ],
+  "request_kinds": [],
   "projects": [
     {
       "project_id": "demo",
@@ -52,7 +53,9 @@
       ],
       "changes": [
         "allocation.set"
-      ]
+      ],
+      "invitations": [],
+      "request_kinds": []
     },
     {
       "project_id": "fresh",
@@ -61,7 +64,9 @@
       "budgets": [],
       "changes": [
         "allocation.set"
-      ]
+      ],
+      "invitations": [],
+      "request_kinds": []
     },
     {
       "project_id": "other",
@@ -83,7 +88,9 @@
       ],
       "changes": [
         "allocation.set"
-      ]
+      ],
+      "invitations": [],
+      "request_kinds": []
     }
   ]
 }

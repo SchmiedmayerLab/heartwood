@@ -8,6 +8,22 @@
 
 /** The console API as the page uses it: answers, refusals and changes. */
 
+import { z } from "zod";
+
+// Longer than the console's control-service timeout and shorter than its route.
+export const changeTimeoutMilliseconds = 75000;
+
+export const operationReceiptSchema = z.object({
+  sequence: z.number().int().nonnegative(),
+  outcome: z.literal("applied"),
+});
+
+export const pendingRevocationNotice =
+  "The member was removed. Session revocation is still pending and will be retried when the platform restarts.";
+
+export const unknownChangeAnswer = (status: number, body: unknown): boolean =>
+  body === null || status === 408 || status >= 500;
+
 export interface Notice {
   tone: "info" | "warning";
   text: string;

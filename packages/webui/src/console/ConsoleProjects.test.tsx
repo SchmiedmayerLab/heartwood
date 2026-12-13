@@ -160,6 +160,83 @@ describe("ConsoleProjects", () => {
     );
   });
 
+  it.each([408, 502, 200])(
+    "freezes an unconfirmed session operation on HTTP %s",
+    async (status) => {
+      const fetchMock = mockFetch({
+        "/api/projects": [answer(200, steady), answer(200, steady)],
+        "/api/operations": [answer(status, { error: "no receipt" })],
+      });
+      render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+      const demo = await screen.findByRole("region", { name: "demo" });
+      fireEvent.click(within(demo).getByRole("button", { name: "Launch" }));
+      await settle();
+      const confirm = within(demo).getByRole("button", {
+        name: "Launch Session",
+      });
+      fireEvent.click(confirm);
+      await within(demo).findByText(/could not confirm the operation/);
+      fireEvent.keyDown(confirm, { key: "Enter" });
+      fireEvent.click(confirm);
+      expect(
+        within(demo).queryByRole("button", { name: "Launch Session" }),
+      ).toBeNull();
+      expect(
+        fetchMock.mock.calls.filter(
+          ([path]) => requestPath(path) === "/api/operations",
+        ),
+      ).toHaveLength(1);
+      expect(
+        fetchMock.mock.calls.filter(
+          ([path]) => requestPath(path) === "/api/projects",
+        ),
+      ).toHaveLength(2);
+    },
+  );
+
+  it("rearms a session operation when the platform refreshes its effects", async () => {
+    const updated = {
+      ...steady,
+      projects: steady.projects.map((project) => ({
+        ...project,
+        operations: project.operations.map((offer) =>
+          offer.operation.kind === "session.launch" ?
+            { ...offer, effects: ["The reservation for this launch changed."] }
+          : offer,
+        ),
+      })),
+    };
+    const fetchMock = mockFetch({
+      "/api/projects": [answer(200, steady), answer(200, updated)],
+      "/api/operations": [answer(200, { sequence: 18, outcome: "applied" })],
+    });
+    render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
+    const demo = await screen.findByRole("region", { name: "demo" });
+    fireEvent.click(within(demo).getByRole("button", { name: "Launch" }));
+    await settle();
+    fireEvent.keyDown(
+      within(demo).getByRole("button", { name: "Launch Session" }),
+      { key: "Tab" },
+    );
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await within(demo).findByText("The reservation for this launch changed.");
+    const review = within(demo).getByRole("region", { name: "Launch Session" });
+    const confirm = within(review).getByRole("button", {
+      name: "Launch Session",
+    });
+    expect(confirm).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(confirm);
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      "/api/operations",
+      expect.anything(),
+    );
+    await settle();
+    fireEvent.click(confirm);
+    await within(demo).findByText(/The launch was accepted/);
+  });
+
   it("shows a refusal in the review with the fresh sign-in", async () => {
     mockFetch({
       "/api/projects": [answer(200, steady)],
@@ -191,7 +268,7 @@ describe("ConsoleProjects", () => {
     ).toHaveFocus();
   });
 
-  it("reports an unreachable console in the review", async () => {
+  it("freezes the review when the console cannot be reached", async () => {
     mockFetch({
       "/api/projects": [answer(200, steady)],
       "/api/operations": [new Error("offline")],
@@ -204,7 +281,7 @@ describe("ConsoleProjects", () => {
       within(survey).getByRole("button", { name: "Launch Session" }),
     );
     expect(await within(survey).findByRole("alert")).toHaveTextContent(
-      "The console could not be reached.",
+      "The console could not confirm the operation.",
     );
   });
 

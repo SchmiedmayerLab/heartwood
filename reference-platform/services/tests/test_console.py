@@ -28,8 +28,9 @@ import httpx
 import jwt
 import pytest
 from fakes import ISSUER, SigningKey
+from heartwood_platform.common.serving import access_without_query
 from heartwood_platform.common.tokens import ResearcherTokens
-from heartwood_platform.console.__main__ import Settings, access_without_query
+from heartwood_platform.console.__main__ import Settings
 from heartwood_platform.console.app import create_app
 from heartwood_platform.console.oidc import Keycloak
 from heartwood_platform.console.sessions import SESSION_COOKIE, SIGN_IN_COOKIE, Sessions
@@ -174,7 +175,9 @@ class FakeControl:
             raise httpx.ConnectError("unreachable")
         token = request.headers["authorization"].removeprefix("Bearer ")
         claims = jwt.decode(token, options={"verify_signature": False})
-        self.calls.append((request.method, request.url.path, claims, request.content))
+        self.calls.append(
+            (request.method, request.url.raw_path.decode("ascii"), claims, request.content)
+        )
         self.interfaces.append(request.headers.get_list("x-heartwood-interface"))
         assert claims["aud"] == "heartwood-control"
         if self.answers:
@@ -624,6 +627,66 @@ def test_decisions_and_the_waiting_requests_reach_their_control_routes(console: 
         ("POST", "/v1/requests/7/decision"),
     ]
     assert console.client.get("/api/requests/x/decision").status_code == 404
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_the_own_waiting_queue_forwards_its_canonical_filter_without_logging_it(
+    console: Console, caplog: pytest.LogCaptureFixture, value: str
+) -> None:
+    console.sign_in()
+    console.control.answers.append(httpx.Response(200, json={"requests": []}))
+    with caplog.at_level("INFO", logger="heartwood_platform.console.app"):
+        response = console.client.get(f"/api/requests?own={value}&project=other")
+    assert response.status_code == 200
+    assert response.json() == {"requests": []}
+    ((method, path, _, sent),) = console.control.calls
+    assert (method, path, sent) == ("GET", f"/v1/requests?own={value}", b"")
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "heartwood_platform.console.app"
+    ]
+    assert messages == ["a console request GET /v1/requests answered 200"]
+
+
+@pytest.mark.parametrize("query", ["own=TRUE", "own=", "own=true&own=false", "own=true%26other=1"])
+def test_the_queue_refuses_invalid_or_ambiguous_filters_before_forwarding(
+    console: Console, query: str
+) -> None:
+    console.sign_in()
+    refused = console.client.get(f"/api/requests?{query}")
+    assert refused.status_code == 422
+    assert refused.json() == {"error": "own must be true or false"}
+    assert console.control.calls == []
+
+
+@pytest.mark.parametrize(
+    ("suffix", "body"),
+    [
+        ("/proposals", {"change": {"kind": "member.remove", "project": "demo"}}),
+        (
+            "",
+            {
+                "operation_id": "submit",
+                "change": {"kind": "member.remove", "project": "demo"},
+                "proposal_sha256": "0" * 64,
+            },
+        ),
+        ("/withdrawals", {"operation_id": "withdraw", "target_operation_id": "submit"}),
+    ],
+)
+def test_request_posts_use_the_existing_csrf_and_forwarding_path(
+    console: Console, suffix: str, body: dict[str, Any]
+) -> None:
+    console.sign_in()
+    path = f"/api/requests{suffix}"
+    assert console.change(path, body).status_code == 403
+    assert console.control.calls == []
+    response = console.change(path, body, **{"x-heartwood-csrf": console.csrf()})
+    assert response.status_code == 200
+    ((method, path, claims, sent),) = console.control.calls
+    assert (method, path, json.loads(sent)) == ("POST", f"/v1/requests{suffix}", body)
+    assert claims["sub"] == _ALICE
 
 
 def test_a_decisions_reported_invitation_reaches_the_command_line_unchanged(

@@ -11,7 +11,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { HeartwoodMark } from "../components/HeartwoodMark";
 import { ConsoleAdministration } from "./ConsoleAdministration";
 import { ConsoleProjects } from "./ConsoleProjects";
-import { ConsoleRequests } from "./ConsoleRequests";
 
 export const signInPath = "/oauth/sign-in";
 export const freshSignInPath = "/oauth/sign-in?fresh=1";
@@ -72,11 +71,16 @@ export const ConsoleEntry = () => {
   const [signingOut, setSigningOut] = useState(false);
   // After a sign-out, focus moves to the heading of the page's new state.
   const signedOutHeadingRef = useRef<HTMLHeadingElement>(null);
+  const providerRedirectRef = useRef<string | null>(null);
   const [signedOutBySignOut, setSignedOutBySignOut] = useState(false);
 
   useEffect(() => {
     if (signedOutBySignOut && state.kind === "signed-out") {
       signedOutHeadingRef.current?.focus();
+      const redirect = providerRedirectRef.current;
+      providerRedirectRef.current = null;
+      // The signed-in content and its invitation codes have unmounted at this point.
+      if (redirect !== null) window.location.assign(redirect);
     }
   }, [signedOutBySignOut, state.kind]);
 
@@ -114,13 +118,17 @@ export const ConsoleEntry = () => {
 
   // The console refused the session at a later call, for example after a restart.
   const sessionEnded = useCallback(() => {
-    setState({
-      kind: "signed-out",
-      notice: {
-        tone: "warning",
-        text: "Your console session ended. Sign in again to continue.",
-      },
-    });
+    setState((current) =>
+      current.kind === "signed-in" ?
+        {
+          kind: "signed-out",
+          notice: {
+            tone: "warning",
+            text: "Your console session ended. Sign in again to continue.",
+          },
+        }
+      : current,
+    );
   }, []);
 
   const signOut = useCallback(async (csrfToken: string) => {
@@ -148,16 +156,21 @@ export const ConsoleEntry = () => {
             text: "You signed out of the console and of your session gateways.",
           },
         });
-      } else if (response.ok && endSession !== null) {
-        // Only the identity provider can end its session now; it asks to confirm.
-        window.location.assign(endSession);
-      } else if (response.status === 503 && body.signed_out === false) {
+      } else if (
+        body.signed_out === false &&
+        (response.ok || response.status === 503)
+      ) {
+        const redirect = response.ok ? endSession : null;
+        providerRedirectRef.current = redirect;
         setSignedOutBySignOut(true);
         setState({
           kind: "signed-out",
           notice: {
-            tone: "warning",
-            text: "You signed out of the console, but the identity provider session could not be ended. Your session gateways stay signed in until it ends.",
+            tone: redirect === null ? "warning" : "info",
+            text:
+              redirect === null ?
+                "You signed out of the console, but the identity provider session could not be ended. Your session gateways stay signed in until it ends."
+              : "You signed out of the console. Finish signing out at the identity provider.",
             link: endSession ?? undefined,
           },
         });
@@ -276,12 +289,6 @@ export const ConsoleEntry = () => {
       )}
       {state.kind === "signed-in" && (
         <ConsoleProjects
-          csrfToken={state.csrfToken}
-          onSignedOut={sessionEnded}
-        />
-      )}
-      {state.kind === "signed-in" && (
-        <ConsoleRequests
           csrfToken={state.csrfToken}
           onSignedOut={sessionEnded}
         />
