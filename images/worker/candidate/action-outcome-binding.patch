@@ -21,7 +21,16 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
  )
  from openhands.sdk.context.prompts.presets import PromptPreset, create_registry
  from openhands.sdk.conversation import (
-@@ -744,6 +748,24 @@
+@@ -413,7 +417,7 @@
+         if should_continue and followup:
+             on_event(
+                 MessageEvent(
+-                    source="user",
++                    source="environment",
+                     llm_message=Message(
+                         role="user",
+                         content=[TextContent(text=followup)],
+@@ -744,6 +748,21 @@
              mark_finished=lambda: self._mark_conversation_finished(state),
          )
  
@@ -32,13 +41,10 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
 +            isinstance(condenser, LLMSummarizingCondenser)
 +            and condenser.retained_tail_reserve
 +        ):
-+            prefix = tuple(
-+                conversation.state.view.events[: max(1, condenser.keep_first)]
-+            )
 +            return replace(
 +                context,
 +                validate_input_budget=partial(
-+                    condenser.validate_retained_prefix, prefix
++                    condenser.validate_model_view, tuple(conversation.state.view.events)
 +                ),
 +            )
 +        return context
@@ -46,7 +52,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
      @observe(name="agent.step", ignore_inputs=["state", "on_event"])
      def step(
          self,
-@@ -793,10 +815,6 @@
+@@ -793,10 +812,6 @@
                  "skipping hook check for legacy conversation state."
              )
  
@@ -57,7 +63,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
          # Establish route-aware runtime metadata (cached, no I/O on a hit)
          # before the condenser decides a token threshold, so a routed model's
          # real endpoint limit drives condensation on the first step.
-@@ -804,6 +822,7 @@
+@@ -804,6 +819,7 @@
  
          # Prepare LLM messages from the cached, incrementally-maintained view.
          # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
@@ -65,7 +71,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
          _messages_or_condensation = prepare_llm_messages(
              state.view, condenser=self.condenser, llm=self.llm
          )
-@@ -813,6 +832,7 @@
+@@ -813,6 +829,7 @@
              on_event(_messages_or_condensation)
              return
  
@@ -73,7 +79,34 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
          _messages = _messages_or_condensation
  
          if _should_handle_non_multimodal_image_input(self.llm, _messages):
-@@ -1014,8 +1034,6 @@
+@@ -862,7 +879,7 @@
+         except FunctionCallValidationError as e:
+             logger.warning(f"LLM generated malformed function call: {e}")
+             error_message = MessageEvent(
+-                source="user",
++                source="environment",
+                 llm_message=Message(
+                     role="user",
+                     content=[TextContent(text=str(e))],
+@@ -876,7 +893,7 @@
+             logger.warning(f"LLM output blocked by content filter: {e}")
+             on_event(
+                 MessageEvent(
+-                    source="user",
++                    source="environment",
+                     llm_message=Message(
+                         role="user",
+                         content=[
+@@ -929,7 +946,7 @@
+                 logger.warning(
+                     "LLM raised context window exceeded error, triggering condensation"
+                 )
+-                on_event(CondensationRequest())
++                on_event(CondensationRequest(provider_overflow=True))
+                 return
+             # No condenser available or doesn't handle requests; log helpful warning
+             self._log_context_window_exceeded_warning()
+@@ -1014,8 +1031,6 @@
                  "skipping hook check for legacy conversation state."
              )
  
@@ -82,7 +115,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
          # Establish route-aware runtime metadata (cached, no I/O on a hit)
          # before the condenser decides a token threshold, so a routed model's
          # real endpoint limit drives condensation on the first step.
-@@ -1023,6 +1041,7 @@
+@@ -1023,6 +1038,7 @@
  
          # Prepare LLM messages from the cached, incrementally-maintained view.
          # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
@@ -90,7 +123,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
          _messages_or_condensation = await aprepare_llm_messages(
              state.view, condenser=self.condenser, llm=self.llm
          )
-@@ -1031,6 +1050,7 @@
+@@ -1031,6 +1047,7 @@
              on_event(_messages_or_condensation)
              return
  
@@ -98,7 +131,34 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
          _messages = _messages_or_condensation
  
          if _should_handle_non_multimodal_image_input(self.llm, _messages):
-@@ -1354,7 +1374,6 @@
+@@ -1084,7 +1101,7 @@
+         except FunctionCallValidationError as e:
+             logger.warning(f"LLM generated malformed function call: {e}")
+             error_message = MessageEvent(
+-                source="user",
++                source="environment",
+                 llm_message=Message(
+                     role="user",
+                     content=[TextContent(text=str(e))],
+@@ -1098,7 +1115,7 @@
+             logger.warning(f"LLM output blocked by content filter: {e}")
+             on_event(
+                 MessageEvent(
+-                    source="user",
++                    source="environment",
+                     llm_message=Message(
+                         role="user",
+                         content=[
+@@ -1154,7 +1171,7 @@
+                 logger.warning(
+                     "LLM raised context window exceeded error, triggering condensation"
+                 )
+-                on_event(CondensationRequest())
++                on_event(CondensationRequest(provider_overflow=True))
+                 return
+             # No condenser available; log helpful warning
+             self._log_context_window_exceeded_warning()
+@@ -1354,7 +1371,6 @@
          self,
          *,
          error: str,
@@ -106,7 +166,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
          span_name: str,
          conversation: LocalConversation,
          tool_call: MessageToolCall,
-@@ -1365,6 +1384,7 @@
+@@ -1365,6 +1381,7 @@
          thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None,
          responses_reasoning_item: ReasoningItemModel | None = None,
          stream: StreamContext | None = None,
@@ -114,7 +174,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
          validation_errors: list[ToolValidationError] | None = None,
      ) -> None:
          try:
-@@ -1395,14 +1415,16 @@
+@@ -1395,14 +1412,16 @@
              tool_name=tool_call.name,
              tool_call_id=tool_call.id,
              llm_response_id=llm_response_id,
@@ -132,7 +192,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
              tool_call_id=tool_call.id,
              classification=AGENT_OUTCOME,
              validation_errors=validation_errors,
-@@ -1428,6 +1450,7 @@
+@@ -1428,6 +1447,7 @@
          thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None,
          responses_reasoning_item: ReasoningItemModel | None = None,
          stream: StreamContext | None = None,
@@ -140,7 +200,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
      ) -> ActionEvent | None:
          """Converts a tool call into an ActionEvent, validating arguments.
  
-@@ -1460,11 +1483,11 @@
+@@ -1460,11 +1480,11 @@
                  logger.error(err)
                  self._emit_tool_error(
                      error=err,
@@ -153,7 +213,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
                      on_event=on_event,
                      thought=thought,
                      reasoning_content=reasoning_content,
-@@ -1523,11 +1546,11 @@
+@@ -1523,11 +1543,11 @@
              err = f"Error validating tool '{display_tool_name}': {e}. {params}"
              self._emit_tool_error(
                  error=err,
@@ -166,7 +226,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
                  on_event=on_event,
                  thought=thought,
                  reasoning_content=reasoning_content,
-@@ -1567,6 +1590,7 @@
+@@ -1567,6 +1587,7 @@
              tool_call_id=normalized_tool_call.id,
              tool_call=normalized_tool_call,
              llm_response_id=llm_response_id,
@@ -174,7 +234,7 @@ diff --git a/openhands-sdk/openhands/sdk/agent/agent.py b/openhands-sdk/openhand
              security_risk=security_risk,
              summary=summary,
          )
-@@ -1634,6 +1658,7 @@
+@@ -1634,6 +1655,7 @@
              err = f"Error executing tool '{tool.name}': {e}"
              logger.warning(err)
              error_event = AgentErrorEvent(
@@ -669,7 +729,15 @@ diff --git a/openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py
  from openhands.sdk.event.reaction import (
      check_reaction_emoji,
      find_reaction_target,
-@@ -2383,6 +2387,7 @@
+@@ -2200,6 +2204,7 @@
+ 
+             user_msg_event = MessageEvent(
+                 source="user",
++                user_submitted=True,
+                 llm_message=message,
+                 activated_skills=activated_skill_names,
+                 extended_content=extended_content,
+@@ -2383,6 +2388,7 @@
                          self._state.transition(
                              ConversationExecutionStatus.RUNNING,
                              "pending actions confirmed",
@@ -677,7 +745,7 @@ diff --git a/openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py
                          )
  
                      # Mark the step as holding the state lock so state-mutating
-@@ -2614,6 +2619,7 @@
+@@ -2614,6 +2620,7 @@
                          self._state.transition(
                              ConversationExecutionStatus.RUNNING,
                              "pending actions confirmed",
@@ -685,7 +753,7 @@ diff --git a/openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py
                          )
  
                      if isinstance(self.agent, ACPAgent):
-@@ -3142,13 +3148,18 @@
+@@ -3142,13 +3149,18 @@
              )
              self._on_event(
                  AgentErrorEvent(
@@ -852,22 +920,109 @@ diff --git a/openhands-sdk/openhands/sdk/event/base.py b/openhands-sdk/openhands
 diff --git a/openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py b/openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py
 --- a/openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py
 +++ b/openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py
-@@ -51,6 +51,14 @@
+@@ -1,6 +1,8 @@
+ import os
+ from collections.abc import Sequence
+ from enum import Enum
++from itertools import pairwise
++from math import ceil
+ from typing import Final
+ 
+ from pydantic import Field, model_validator
+@@ -16,8 +18,15 @@
+ )
+ from openhands.sdk.context.prompts import render_template
+ from openhands.sdk.context.view import View
++from openhands.sdk.context.view.observation_disposition import bind_action_outcomes
++from openhands.sdk.event import (
++    ActionEvent,
++    MessageEvent,
++    ObservationEvent,
++    UserRejectObservation,
++)
+ from openhands.sdk.event.base import LLMConvertibleEvent
+-from openhands.sdk.event.condenser import Condensation
++from openhands.sdk.event.condenser import Condensation, CondensationSummaryEvent
+ from openhands.sdk.event.llm_convertible import SystemPromptEvent
+ from openhands.sdk.llm import LLM, Message, TextContent
+ from openhands.sdk.logger import get_logger
+@@ -26,6 +35,9 @@
+ 
+ 
+ logger = get_logger(__name__)
++
++_SOFT_CONTEXT_CEILING = 32_768
++_MAX_SUMMARY_TOKENS = 1_024
+ 
+ 
+ def _leading_system_prompt_index(events: Sequence[LLMConvertibleEvent]) -> int | None:
+@@ -48,7 +60,65 @@
+ 
+     REQUEST = "request"
+     TOKENS = "tokens"
++    SOFT_TOKENS = "soft_tokens"
      EVENTS = "events"
- 
- 
++
++
 +class MissingContextLimitError(ValueError):
 +    """A guarded condenser cannot determine the agent's input budget."""
 +
 +
-+class RetainedContextBudgetError(ValueError):
-+    """The condenser cannot keep its fixed prefix and configured turn reserve."""
++class RetainedContextBudgetError(ValueError, NoCondensationAvailableException):
++    """The required context cannot fit in the available input window."""
 +
 +
- class LLMSummarizingCondenser(RollingCondenser):
-     """LLM-based condenser that summarizes forgotten events.
++class ContextTokenCountError(ValueError):
++    """The SDK could not count the rendered input."""
++
++
++def resolve_context_limit(
++    agent_llm: LLM | None, configured_limit: int | None
++) -> int | None:
++    """Use the stricter of the configured and resolved model input limits."""
++    return min(
++        (
++            limit
++            for limit in (
++                configured_limit,
++                agent_llm.effective_max_input_tokens if agent_llm is not None else None,
++            )
++            if limit is not None
++        ),
++        default=None,
++    )
++
++
++def _count_context(events: Sequence[LLMConvertibleEvent], agent_llm: LLM) -> int:
++    tokens = get_total_token_count(
++        events, agent_llm, include_trailing_user_message=True
++    )
++    if tokens <= 0:
++        raise ContextTokenCountError("The rendered context could not be counted")
++    return tokens
++
++
++def retained_context_budget(
++    events: Sequence[LLMConvertibleEvent],
++    agent_llm: LLM,
++    *,
++    configured_limit: int | None,
++    reserve: int,
++) -> tuple[int, int]:
++    """Count required input and verify that it fits with the requested headroom."""
++    limit = resolve_context_limit(agent_llm, configured_limit)
++    if limit is None:
++        raise MissingContextLimitError("The agent input limit is unavailable")
++    tokens = _count_context(events, agent_llm)
++    if tokens + reserve > limit:
++        raise RetainedContextBudgetError(
++            "The required conversation context exceeds the available input window"
++        )
++    return limit, tokens
  
-@@ -68,6 +76,7 @@
+ 
+ class LLMSummarizingCondenser(RollingCondenser):
+@@ -68,6 +138,7 @@
      """Minimum number of events to preserve at the start of the view. The first
      `keep_first` events in the conversation will never be condensed or summarized.
      """
@@ -875,36 +1030,437 @@ diff --git a/openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_conde
  
      minimum_progress: float = Field(default=0.1, gt=0.0, lt=1.0)
      """Minimum fraction of events that must be condensed (0.0-1.0). If fewer than
-@@ -137,6 +146,18 @@
-         ]
-         return min(limits) if limits else None
+@@ -91,8 +162,7 @@
+         events_from_tail = self.max_size // 2 - self.keep_first - 1
+         if events_from_tail <= 0:
+             raise ValueError(
+-                "keep_first must be less than max_size // 2 to leave room for "
+-                "condensation"
++                "keep_first must be less than max_size // 2 to leave room for condensation"
+             )
+         return self
  
+@@ -127,15 +197,37 @@
+ 
+         Returns ``None`` when no limit is configured.
+         """
+-        limits = [
+-            limit
+-            for limit in (
+-                self.max_tokens,
+-                agent_llm.effective_max_input_tokens if agent_llm is not None else None,
+-            )
+-            if limit is not None
+-        ]
+-        return min(limits) if limits else None
++        return resolve_context_limit(agent_llm, self.max_tokens)
++
 +    def validate_retained_prefix(
 +        self, prefix: Sequence[LLMConvertibleEvent], agent_llm: LLM
 +    ) -> None:
-+        limit = self._effective_max_tokens(agent_llm)
-+        if limit is None:
-+            raise MissingContextLimitError("The agent input limit is unavailable")
-+        tokens = get_total_token_count(prefix, agent_llm)
-+        if tokens <= 0 or tokens + self.retained_tail_reserve > limit // 2:
-+            raise RetainedContextBudgetError(
-+                "The retained prefix leaves insufficient space for new history"
-+            )
++        retained_context_budget(
++            prefix,
++            agent_llm,
++            configured_limit=self.max_tokens,
++            reserve=self.retained_tail_reserve,
++        )
 +
++    def validate_model_view(
++        self, events: Sequence[LLMConvertibleEvent], agent_llm: LLM
++    ) -> None:
++        """Recheck the chosen view if provider metadata changes before dispatch."""
++        self.validate_retained_prefix(
++            events[: self._protected_prefix(events)], agent_llm
++        )
++        retained_context_budget(
++            events, agent_llm, configured_limit=self.max_tokens, reserve=0
++        )
++
++    def _protected_prefix(self, events: Sequence[LLMConvertibleEvent]) -> int:
++        system_idx = _leading_system_prompt_index(events)
++        return max(self.keep_first, (system_idx + 1) if system_idx is not None else 0)
++
++    def _retention_thresholds(self, limit: int) -> tuple[int, int]:
++        reserve = self.retained_tail_reserve
++        trigger = min(limit - reserve, _SOFT_CONTEXT_CEILING + reserve)
++        return trigger, trigger - reserve
+ 
      def get_condensation_reasons(
          self, view: View, agent_llm: LLM | None = None
-     ) -> set[Reason]:
-@@ -158,6 +179,10 @@
+@@ -158,17 +250,29 @@
  
          # Reason 2: Token limit is provided and exceeded.
          max_tokens = self._effective_max_tokens(agent_llm)
 +        if self.retained_tail_reserve and agent_llm is not None:
 +            self.validate_retained_prefix(
-+                view.events[: max(1, self.keep_first)], agent_llm
++                view.events[: self._protected_prefix(view.events)], agent_llm
 +            )
          if max_tokens is not None and agent_llm is not None:
-             total_tokens = get_total_token_count(view.events, agent_llm)
+-            total_tokens = get_total_token_count(view.events, agent_llm)
++            total_tokens = (
++                _count_context(view.events, agent_llm)
++                if self.retained_tail_reserve
++                else get_total_token_count(view.events, agent_llm)
++            )
              if total_tokens > max_tokens:
+                 logger.info(
+-                    "Condenser token limit exceeded: total_tokens=%d max_tokens=%d "
+-                    "events=%d",
++                    "Condenser token limit exceeded: total_tokens=%d max_tokens=%d events=%d",
+                     total_tokens,
+                     max_tokens,
+                     len(view),
+                 )
+                 reasons.add(Reason.TOKENS)
++            elif (
++                self.retained_tail_reserve
++                and total_tokens > self._retention_thresholds(max_tokens)[0]
++            ):
++                reasons.add(Reason.SOFT_TOKENS)
+ 
+         # Reason 3: View exceeds maximum size in number of events.
+         if len(view) > self.max_size:
+@@ -195,7 +299,7 @@
+         # If the remaining reasons are for resource constraints, we can treat them as
+         # a soft requirement. We want to condense when we can, but there's still space
+         # in the context window or we'd also see Reason.REQUEST.
+-        resource_reasons = {Reason.EVENTS}
++        resource_reasons = {Reason.EVENTS, Reason.SOFT_TOKENS}
+         if reasons.issubset(resource_reasons):
+             return CondensationRequirement.SOFT
+ 
+@@ -225,6 +329,30 @@
+             Message(role="user", content=[TextContent(text=events_prompt)]),
+         ]
+ 
++    def _summary_messages(
++        self,
++        forgotten_events: Sequence[LLMConvertibleEvent],
++        max_event_str_length: int | None,
++    ) -> list[Message]:
++        event_strings = [str(event) for event in forgotten_events]
++        limit = (
++            self.llm.effective_max_input_tokens if self.retained_tail_reserve else None
++        )
++        while True:
++            messages = self._build_summary_messages(
++                [
++                    maybe_truncate(text, truncate_after=max_event_str_length)
++                    for text in event_strings
++                ]
++            )
++            if limit is None or 0 < self.llm.get_token_count(messages) <= limit:
++                return messages
++            max_event_str_length = (
++                max_event_str_length or max(map(len, event_strings))
++            ) // 2
++            if max_event_str_length <= 0:
++                raise NoCondensationAvailableException("The summary input cannot fit")
++
+     def _generate_condensation(
+         self,
+         forgotten_events: Sequence[LLMConvertibleEvent],
+@@ -248,13 +376,7 @@
+         """
+         assert len(forgotten_events) > 0, "No events to condense."
+ 
+-        # Convert events to strings for the template
+-        event_strings = [
+-            maybe_truncate(str(forgotten_event), truncate_after=max_event_str_length)
+-            for forgotten_event in forgotten_events
+-        ]
+-
+-        messages = self._build_summary_messages(event_strings)
++        messages = self._summary_messages(forgotten_events, max_event_str_length)
+ 
+         # Do not pass extra_body explicitly. The LLM handles forwarding
+         # litellm_extra_body only when it is non-empty.
+@@ -279,6 +401,190 @@
+             llm_response_id=llm_response.id,
+         )
+ 
++    def _adaptive_selection(
++        self, view: View, agent_llm: LLM
++    ) -> tuple[list[LLMConvertibleEvent], int, int, int]:
++        reasons = self.get_condensation_reasons(view, agent_llm)
++        events = view.events
++        prefix = self._protected_prefix(events)
++        latest_request = next(
++            (
++                i
++                for i in range(len(events) - 1, -1, -1)
++                if isinstance(event := events[i], MessageEvent) and event.user_submitted
++            ),
++            -1,
++        )
++        latest_feedback = next(
++            (
++                i
++                for i in range(len(events) - 1, latest_request, -1)
++                if isinstance(event := events[i], MessageEvent)
++                and event.source == "environment"
++                and event.llm_message.role == "user"
++            ),
++            -1,
++        )
++        bindings = bind_action_outcomes(events)
++        settled_actions = set(bindings.values())
++        latest_outcome = next(
++            (i for i in range(len(events) - 1, -1, -1) if events[i].id in bindings),
++            -1,
++        )
++        # A newer validation error must not replace the last execution or rejection.
++        latest_result = next(
++            (
++                i
++                for i in range(len(events) - 1, -1, -1)
++                if isinstance(
++                    event := events[i], (ObservationEvent, UserRejectObservation)
++                )
++                and event.id in bindings
++            ),
++            -1,
++        )
++        required = set(range(prefix)) | {
++            latest_request,
++            latest_feedback,
++            latest_outcome,
++            latest_result,
++        }
++        # Saved histories can predate submission provenance. Retain unclassified
++        # user messages newer than the latest proven submission.
++        required.update(
++            i
++            for i in range(latest_request + 1, len(events))
++            if isinstance(event := events[i], MessageEvent) and event.source == "user"
++        )
++        required.update(
++            i
++            for i, event in enumerate(events)
++            if isinstance(event, ActionEvent) and event.id not in settled_actions
++        )
++        # The end of a pending exchange is protected by the matching property.
++        # Use it as a terminator only, so the whole remaining exchange stays intact.
++        boundaries = sorted(view.manipulation_indices | {len(events)})
++        blocks = list(pairwise(boundaries))
++        optional = [
++            (start, end)
++            for start, end in blocks
++            if required.isdisjoint(range(start, end))
++        ]
++
++        def retained(first: int) -> list[LLMConvertibleEvent]:
++            forgotten = {
++                i for start, end in optional[:first] for i in range(start, end)
++            }
++            return [event for i, event in enumerate(events) if i not in forgotten]
++
++        essentials = retained(len(optional))
++        limit, required_tokens = retained_context_budget(
++            essentials, agent_llm, configured_limit=self.max_tokens, reserve=0
++        )
++        original_tokens = _count_context(events, agent_llm)
++        trigger, normal_target = self._retention_thresholds(limit)
++        summary_tokens = min(_MAX_SUMMARY_TOKENS, self.retained_tail_reserve)
++        minimum_reduction = 1
++        if view.provider_overflow:
++            # A provider rejected this view even if its estimated input fit.
++            # Require a measured reduction after inserting the new summary.
++            minimum_reduction = min(
++                self.retained_tail_reserve,
++                ceil(original_tokens * self.minimum_progress),
++            )
++        target = min(
++            limit,
++            original_tokens - minimum_reduction,
++            max(required_tokens + summary_tokens, normal_target),
++        )
++        if Reason.SOFT_TOKENS in reasons and Reason.REQUEST not in reasons:
++            # Leave room to grow after a soft compaction, even when protected
++            # context needs more space than the normal target allows.
++            target = min(target, trigger, original_tokens - self.retained_tail_reserve)
++        summary_tokens = min(summary_tokens, target - required_tokens)
++        if summary_tokens <= 0 or not optional:
++            raise RetainedContextBudgetError("No room to summarize older history")
++
++        event_limit = len(view)
++        count_progress_by_events = (
++            not view.provider_overflow
++            and Reason.TOKENS not in reasons
++            and Reason.SOFT_TOKENS not in reasons
++        )
++        if Reason.EVENTS in reasons:
++            event_limit = self.max_size // 2 - 1
++        if Reason.REQUEST in reasons and not view.provider_overflow:
++            event_limit = min(event_limit, len(view) // 2 - 1)
++        if count_progress_by_events:
++            event_limit = min(
++                event_limit, len(view) - ceil(len(view) * self.minimum_progress)
++            )
++        # Protected atomic units can exceed the event-count target.
++        event_limit = max(event_limit, len(essentials))
++
++        # Rewrite the prior summary only when there is new history to fold into it.
++        first = next(
++            (
++                i
++                for i, (start, end) in enumerate(optional, start=1)
++                if any(
++                    not isinstance(event, CondensationSummaryEvent)
++                    for event in events[start:end]
++                )
++            ),
++            None,
++        )
++        if first is None:
++            raise RetainedContextBudgetError("No older events remain to summarize")
++        # Find how much recent history fits after reserving space for the summary.
++        last = len(optional)
++        while first < last:
++            middle = (first + last) // 2
++            candidate = retained(middle)
++            if (
++                len(candidate) <= event_limit
++                and _count_context(candidate, agent_llm) <= target - summary_tokens
++            ):
++                last = middle
++            else:
++                first = middle + 1
++        forgotten = [
++            event for start, end in optional[:first] for event in events[start:end]
++        ]
++        if (
++            count_progress_by_events
++            and len(forgotten) < len(view) * self.minimum_progress
++        ):
++            raise NoCondensationAvailableException(
++                "Too little history can be summarized"
++            )
++        # Keep the summary before the live tail, including a newer user request.
++        offset = next(index for index in boundaries if index >= prefix)
++        return forgotten, offset, target, summary_tokens
++
++    def _validate_condensed_view(
++        self,
++        view: View,
++        condensation: Condensation,
++        agent_llm: LLM,
++        target: int,
++        summary_tokens: int,
++    ) -> Condensation:
++        summary = (condensation.summary or "").strip()
++        while summary:
++            candidate = condensation.model_copy(update={"summary": summary})
++            tokens = _count_context(candidate.apply(view.events), agent_llm)
++            if (
++                tokens <= target
++                and _count_context([candidate.summary_event], agent_llm)
++                <= summary_tokens
++            ):
++                return candidate
++            summary = summary[: len(summary) // 2].rstrip()
++        raise RetainedContextBudgetError(
++            "The summary cannot fit in the retained context"
++        )
++
+     def _get_forgotten_events(
+         self, view: View, agent_llm: LLM | None = None
+     ) -> tuple[Sequence[LLMConvertibleEvent], int]:
+@@ -338,10 +644,7 @@
+         # The leading SystemPromptEvent must never be forgotten, otherwise the
+         # condensed view would open with a non-system message. Floor the start
+         # of the forgetting range just past it (this also covers keep_first=0).
+-        protected_prefix = self.keep_first
+-        system_idx = _leading_system_prompt_index(view.events)
+-        if system_idx is not None:
+-            protected_prefix = max(protected_prefix, system_idx + 1)
++        protected_prefix = self._protected_prefix(view.events)
+ 
+         # Find actual forgetting_start: smallest manipulation index >= protected_prefix
+         forgetting_start = view.manipulation_indices.find_next(protected_prefix)
+@@ -367,6 +670,9 @@
+         the view is too large for the summarizing LLM to handle). In that case, we keep
+         trimming down the contents until a summary can be generated.
+         """
++        if self.retained_tail_reserve:
++            # A provider overflow must preserve the same events as token compaction.
++            return None
+         # Preserve the leading SystemPromptEvent: it must stay at the head of the
+         # view so the request still opens with a system message. Summarize the
+         # events *after* it and insert the summary right behind it.
+@@ -412,6 +718,14 @@
+     def get_condensation(
+         self, view: View, agent_llm: LLM | None = None
+     ) -> Condensation:
++        if self.retained_tail_reserve and agent_llm is not None:
++            forgotten, offset, target, summary_tokens = self._adaptive_selection(
++                view, agent_llm
++            )
++            condensation = self._generate_condensation(forgotten, offset)
++            return self._validate_condensed_view(
++                view, condensation, agent_llm, target, summary_tokens
++            )
+         # The condensation is dependent on the events we want to drop and the previous
+         # summary. If we fail to find an appropriate set of events to forget raise an
+         # exception so the conversation can keep going until conditions change.
+@@ -433,8 +747,7 @@
+ 
+         if len(forgotten_events) < len(view) * self.minimum_progress:
+             raise NoCondensationAvailableException(
+-                "Cannot apply condensation: events forgotten below minimum progress "
+-                "threshold."
++                "Cannot apply condensation: events forgotten below minimum progress threshold."
+             )
+ 
+         return self._generate_condensation(
+@@ -455,12 +768,7 @@
+         """Async variant of :meth:`_generate_condensation`."""
+         assert len(forgotten_events) > 0, "No events to condense."
+ 
+-        event_strings = [
+-            maybe_truncate(str(fe), truncate_after=max_event_str_length)
+-            for fe in forgotten_events
+-        ]
+-
+-        messages = self._build_summary_messages(event_strings)
++        messages = self._summary_messages(forgotten_events, max_event_str_length)
+ 
+         try:
+             llm_response = await self.llm.agenerate(messages=messages, store=False)
+@@ -486,6 +794,14 @@
+         self, view: View, agent_llm: LLM | None = None
+     ) -> Condensation:
+         """Async variant of :meth:`get_condensation`."""
++        if self.retained_tail_reserve and agent_llm is not None:
++            forgotten, offset, target, summary_tokens = self._adaptive_selection(
++                view, agent_llm
++            )
++            condensation = await self._agenerate_condensation(forgotten, offset)
++            return self._validate_condensed_view(
++                view, condensation, agent_llm, target, summary_tokens
++            )
+         try:
+             forgotten_events, summary_offset = self._get_forgotten_events(
+                 view, agent_llm=agent_llm
+@@ -505,8 +821,7 @@
+ 
+         if len(forgotten_events) < len(view) * self.minimum_progress:
+             raise NoCondensationAvailableException(
+-                "Cannot apply condensation: events forgotten below minimum "
+-                "progress threshold."
++                "Cannot apply condensation: events forgotten below minimum progress threshold."
+             )
+ 
+         return await self._agenerate_condensation(
+@@ -520,6 +835,8 @@
+         agent_llm: LLM | None = None,  # noqa: ARG002
+     ) -> Condensation | None:
+         """Async variant of :meth:`hard_context_reset`."""
++        if self.retained_tail_reserve:
++            return None
+         # Preserve the leading SystemPromptEvent (see hard_context_reset).
+         system_idx = _leading_system_prompt_index(view.events)
+         preserve = (system_idx + 1) if system_idx is not None else 0
 diff --git a/openhands-sdk/openhands/sdk/settings/model.py b/openhands-sdk/openhands/sdk/settings/model.py
 --- a/openhands-sdk/openhands/sdk/settings/model.py
 +++ b/openhands-sdk/openhands/sdk/settings/model.py
@@ -1097,3 +1653,284 @@ diff --git a/openhands-sdk/openhands/sdk/llm/llm.py b/openhands-sdk/openhands/sd
  
          _caller_kwargs = kwargs.copy()
          user_enable_streaming = bool(kwargs.get("stream", False)) or self.stream
+diff --git a/openhands-sdk/openhands/sdk/agent/utils.py b/openhands-sdk/openhands/sdk/agent/utils.py
+--- a/openhands-sdk/openhands/sdk/agent/utils.py
++++ b/openhands-sdk/openhands/sdk/agent/utils.py
+@@ -23,10 +23,11 @@
+ from pydantic import BaseModel
+ 
+ from openhands.sdk.context.condenser.base import CondenserBase
++from openhands.sdk.context.condenser.utils import ensure_trailing_user_message
+ from openhands.sdk.context.view import View
+ from openhands.sdk.event.base import LLMConvertibleEvent
+ from openhands.sdk.event.condenser import Condensation
+-from openhands.sdk.llm import LLM, Message, TextContent
++from openhands.sdk.llm import LLM, Message
+ from openhands.sdk.llm.mixins.fn_call_converter import (
+     TERMINAL_COMMAND_PREFIX_ALIASES,
+     TOOL_NAME_ALIASES,
+@@ -551,13 +552,6 @@
+     return normalized_tool_name, normalized_arguments
+ 
+ 
+-_TRAILING_ASSISTANT_NUDGE = (
+-    "Your previous response has already been delivered to the user. If the user "
+-    "sent a new message above that your previous response did not address, "
+-    "respond to it now. Otherwise, continue the task."
+-)
+-
+-
+ def _ensure_trailing_user_message(messages: list[Message]) -> None:
+     """Append a request-only user turn when the history ends with the assistant.
+ 
+@@ -568,15 +562,11 @@
+     trailing assistant message on models without prefill support. The nudge is
+     not persisted: it only shapes this request.
+     """
+-    if not messages or messages[-1].role != "assistant":
+-        return
+-    logger.warning(
+-        "LLM history ends with an assistant message; appending a user turn so "
+-        "the request does not end with assistant prefill."
+-    )
+-    messages.append(
+-        Message(role="user", content=[TextContent(text=_TRAILING_ASSISTANT_NUDGE)])
+-    )
++    if ensure_trailing_user_message(messages):
++        logger.warning(
++            "LLM history ends with an assistant message; appending a user turn so "
++            "the request does not end with assistant prefill."
++        )
+ 
+ 
+ @overload
+diff --git a/openhands-sdk/openhands/sdk/context/condenser/utils.py b/openhands-sdk/openhands/sdk/context/condenser/utils.py
+--- a/openhands-sdk/openhands/sdk/context/condenser/utils.py
++++ b/openhands-sdk/openhands/sdk/context/condenser/utils.py
+@@ -2,12 +2,35 @@
+ 
+ from openhands.sdk.event.base import LLMConvertibleEvent
+ from openhands.sdk.event.llm_convertible.system import SystemPromptEvent
+-from openhands.sdk.llm import LLM
++from openhands.sdk.llm import LLM, Message, TextContent
++
++
++def ensure_trailing_user_message(messages: list[Message]) -> bool:
++    """Add the request-only continuation turn when the history ends with an agent reply."""
++    if not messages or messages[-1].role != "assistant":
++        return False
++    messages.append(
++        Message(
++            role="user",
++            content=[
++                TextContent(
++                    text=(
++                        "Your previous response has already been delivered to the user. If the user "
++                        "sent a new message above that your previous response did not address, "
++                        "respond to it now. Otherwise, continue the task."
++                    )
++                )
++            ],
++        )
++    )
++    return True
+ 
+ 
+ def get_total_token_count(
+     events: Sequence[LLMConvertibleEvent],
+     llm: LLM,
++    *,
++    include_trailing_user_message: bool = False,
+ ) -> int:
+     """Calculate the total token count for a list of LLM convertible events.
+ 
+@@ -38,6 +61,8 @@
+         >>> print(f"Total tokens: {token_count}")
+     """
+     messages = LLMConvertibleEvent.events_to_messages(list(events))
++    if include_trailing_user_message:
++        ensure_trailing_user_message(messages)
+     tools = next(
+         (event.tools for event in events if isinstance(event, SystemPromptEvent)),
+         None,
+diff --git a/openhands-sdk/openhands/sdk/context/view/properties/batch_atomicity.py b/openhands-sdk/openhands/sdk/context/view/properties/batch_atomicity.py
+--- a/openhands-sdk/openhands/sdk/context/view/properties/batch_atomicity.py
++++ b/openhands-sdk/openhands/sdk/context/view/properties/batch_atomicity.py
+@@ -1,6 +1,4 @@
+-from collections import defaultdict
+ from collections.abc import Sequence
+-from itertools import pairwise
+ 
+ from openhands.sdk.context.view.manipulation_indices import ManipulationIndices
+ from openhands.sdk.context.view.properties.base import ViewPropertyBase
+@@ -8,14 +6,12 @@
+ 
+ 
+ class BatchAtomicityProperty(ViewPropertyBase):
+-    """Ensures all events from the same batch (sharing the same llm_response_id) form an
+-    atomic unit.
++    """Ensures all actions from one model response form an atomic unit.
+ 
+     When an LLM makes a single response containing multiple tool calls, those calls are
+     considered semantically related. However, we split each tool call into a separate
+     event, and so to reproduce the original message we must maintain all events from the
+-    same batch. If we forget any one of those events (via condensation, say), then we
+-    must forget all of them to maintain consistency.
++    same batch. If condensation forgets one action, it must forget all of them.
+     """
+ 
+     def enforce(
+@@ -23,26 +19,14 @@
+         current_view_events: list[LLMConvertibleEvent],
+         all_events: Sequence[Event],
+     ) -> set[EventID]:
+-        """Enforce batch atomicity by removing all events from a partially-removed
+-        batch.
+-
+-        If any ActionEvent in a batch is missing, this method will mark all other
+-        ActionEvent objects from that batch for removal. Relies on all_events to detect
+-        and identify batches.
+-        """
+-        all_batches = self._build_batches(all_events)
++        """Remove visible members of a partially retained batch."""
++        in_view = {event.id for event in current_view_events}
+         events_to_remove: set[EventID] = set()
+ 
+-        for llm_response_id, view_batch_ids in self._build_batches(
+-            current_view_events
+-        ).items():
+-            # We assume that the current view events are a strict subset of the elements
+-            # of the all_events sequence -- if the batch ids in the view aren't exactly
+-            # one-to-one with the batch ids generated by the all_events sequence, that
+-            # can only mean something has been forgotten and we need to drop the entire
+-            # batch.
+-            if view_batch_ids != all_batches[llm_response_id]:
+-                events_to_remove.update(view_batch_ids)
++        for batch in self._build_batches(all_events):
++            present = {event_id for _, event_id in batch if event_id in in_view}
++            if len(present) != len(batch):
++                events_to_remove.update(present)
+ 
+         return events_to_remove
+ 
+@@ -50,39 +34,27 @@
+         self,
+         current_view_events: list[LLMConvertibleEvent],
+     ) -> ManipulationIndices:
+-        """Calculate manipulation indices that respect batch atomicity.
++        """Allow changes at batch boundaries, including across interleaved errors."""
++        indices = ManipulationIndices.complete(current_view_events)
++        # A malformed call can emit its error before the other calls in the batch.
++        for batch in self._build_batches(current_view_events):
++            indices.difference_update(range(batch[0][0] + 1, batch[-1][0] + 1))
++        return indices
+ 
+-        Within a batch (from the start index to the end), no manipulation is allowed, so
+-        the manipulation indices lie on the batch boundaries.
+-        """
+-        # We'll start with a complete set of manipulation indices and remove the
+-        # inter-batch indices.
+-        manipulation_indices: ManipulationIndices = ManipulationIndices.complete(
+-            current_view_events
+-        )
+-
+-        for index, (left, right) in enumerate(pairwise(current_view_events)):
+-            # If the left and right event correspond to action events with the same LLM
+-            # response ID, they're part of the same batch. We need to remove the index
+-            # between them -- the enumeration index corresponds to the index for `left`,
+-            # so we remove `index + 1`.
+-            if (
+-                isinstance(left, ActionEvent)
+-                and isinstance(right, ActionEvent)
+-                and left.llm_response_id == right.llm_response_id
+-            ):
+-                manipulation_indices.remove(index + 1)
+-
+-        return manipulation_indices
+-
+-    def _build_batches(self, events: Sequence[Event]) -> dict[EventID, set[EventID]]:
+-        """Utility function that builds a map from LLM response IDs to the event IDs of
+-        actions in that batch.
+-        """
+-        batches: dict[EventID, set[EventID]] = defaultdict(set)
+-
+-        for event in events:
++    def _build_batches(
++        self, events: Sequence[Event]
++    ) -> list[list[tuple[int, EventID]]]:
++        """Group action positions by response start and response ID."""
++        batches: list[list[tuple[int, EventID]]] = []
++        response_id: EventID | None = None
++        for index, event in enumerate(events):
+             if isinstance(event, ActionEvent):
+-                batches[event.llm_response_id].add(event.id)
+-
++                if (
++                    not batches
++                    or event.starts_response
++                    or event.llm_response_id != response_id
++                ):
++                    batches.append([])
++                batches[-1].append((index, event.id))
++                response_id = event.llm_response_id
+         return batches
+diff --git a/openhands-sdk/openhands/sdk/context/view/view.py b/openhands-sdk/openhands/sdk/context/view/view.py
+--- a/openhands-sdk/openhands/sdk/context/view/view.py
++++ b/openhands-sdk/openhands/sdk/context/view/view.py
+@@ -32,6 +32,8 @@
+ 
+     unhandled_condensation_request: bool = False
+     """Whether there is an unhandled condensation request in the view."""
++    provider_overflow: bool = False
++    """Whether a pending request follows a provider rejecting the input size."""
+ 
+     def __len__(self) -> int:
+         return len(self.events)
+@@ -122,9 +124,11 @@
+             case Condensation():
+                 self.events = event.apply(self.events)
+                 self.unhandled_condensation_request = False
++                self.provider_overflow = False
+ 
+             case CondensationRequest():
+                 self.unhandled_condensation_request = True
++                self.provider_overflow |= event.provider_overflow
+ 
+             # The agent's own reactions: its react call is already in view.
+             case ReactionEvent(source="agent"):
+diff --git a/openhands-sdk/openhands/sdk/event/condenser.py b/openhands-sdk/openhands/sdk/event/condenser.py
+--- a/openhands-sdk/openhands/sdk/event/condenser.py
++++ b/openhands-sdk/openhands/sdk/event/condenser.py
+@@ -104,6 +104,7 @@
+     """
+ 
+     source: SourceType = "environment"
++    provider_overflow: bool = False
+ 
+     @property
+     def visualize(self) -> Text:
+diff --git a/openhands-sdk/openhands/sdk/event/llm_convertible/message.py b/openhands-sdk/openhands/sdk/event/llm_convertible/message.py
+--- a/openhands-sdk/openhands/sdk/event/llm_convertible/message.py
++++ b/openhands-sdk/openhands/sdk/event/llm_convertible/message.py
+@@ -30,6 +30,10 @@
+     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
+ 
+     source: SourceType
++    user_submitted: bool = Field(
++        default=False,
++        description="The message entered through the conversation submission API.",
++    )
+     llm_message: Message = Field(
+         ..., description="The exact LLM message for this message event"
+     )
+diff --git a/openhands-sdk/openhands/sdk/hooks/conversation_hooks.py b/openhands-sdk/openhands/sdk/hooks/conversation_hooks.py
+--- a/openhands-sdk/openhands/sdk/hooks/conversation_hooks.py
++++ b/openhands-sdk/openhands/sdk/hooks/conversation_hooks.py
+@@ -304,6 +304,7 @@
+             # MessageEvent is frozen, so create a new one
+             event = MessageEvent(
+                 source=event.source,
++                user_submitted=event.user_submitted,
+                 llm_message=event.llm_message,
+                 llm_response_id=event.llm_response_id,
+                 activated_skills=event.activated_skills,

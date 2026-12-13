@@ -6,61 +6,73 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
+import tomllib
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, Self, cast
 from unittest.mock import MagicMock
 
 import pytest
 from litellm.types.utils import ChatCompletionMessageToolCall, Choices, ModelResponse
 from mcp.types import Tool as McpTool
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
+from openhands.sdk.context.condenser.llm_summarizing_condenser import (
+    Reason,
+    RetainedContextBudgetError,
+    resolve_context_limit,
+)
 from openhands.sdk.context.condenser.utils import get_total_token_count
+from openhands.sdk.context.view import View
 from openhands.sdk.conversation import (
     BaseConversation,
     ConversationExecutionStatus,
     LocalConversation,
     RemoteConversation,
 )
+from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.request import StartConversationRequest
 from openhands.sdk.event import (
     ActionEvent,
+    AgentErrorEvent,
     Condensation,
+    CondensationRequest,
     LLMConvertibleEvent,
     MessageEvent,
     ObservationEvent,
     StreamingDeltaEvent,
     SystemPromptEvent,
+    UserRejectObservation,
 )
 from openhands.sdk.event import Event as OpenHandsEvent
-from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
-from openhands.sdk.llm.exceptions import FunctionCallValidationError
+from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.llm import LLM, LLMResponse, Message, MessageToolCall, TextContent
+from openhands.sdk.llm.exceptions import FunctionCallValidationError, LLMContextWindowExceedError
 from openhands.sdk.llm.mixins.fn_call_converter import convert_tools_to_description
 from openhands.sdk.security import AlwaysConfirm
 from openhands.sdk.settings import OpenHandsAgentSettings
 from openhands.sdk.skills import Skill
 from openhands.sdk.testing import TestLLM
-from openhands.sdk.tool import Tool
+from openhands.sdk.tool import Tool, ToolDefinition
 from openhands.sdk.tool.client_tool import ClientTool, ClientToolSpec, extract_client_tool_specs
 from openhands.sdk.tool.registry import get_tool_module_qualnames
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.file_editor.utils.constants import MAX_RESPONSE_LEN_CHAR
 from openhands.tools.preset import TaskOutcome
+from openhands.tools.terminal.definition import TerminalObservation
 from pydantic import PrivateAttr, SecretStr
 
 import heartwood.gateway._openhands_sdk as adapter
 from heartwood.core_adapter import BackendErrorCode, pending_action_group
 from heartwood.core_adapter.worker_attempts import WorkerAttemptError, WorkerAttemptLease
 from heartwood.gateway._credentials import CredentialStore
-from heartwood.gateway._local_model_contract import (
-    MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW,
-    managed_model_token_budgets,
-)
+from heartwood.gateway._gateway import _NATIVE_LLAMA_CPP_ARTIFACT_SHA256
+from heartwood.gateway._local_model_contract import managed_model_token_budgets
 from heartwood.gateway._mcp_policy import (
     McpDestination,
     McpServerSetting,
@@ -69,10 +81,7 @@ from heartwood.gateway._mcp_policy import (
 )
 from heartwood.gateway._mcp_servers import McpOutsideAdapter, McpServerManager
 from heartwood.gateway._model_settings import ModelProfile
-from heartwood.gateway._openhands_context_budget import (
-    AGENT_TURN_TOKEN_RESERVE,
-    condenser_token_limit,
-)
+from heartwood.gateway._openhands_context_budget import AGENT_TURN_TOKEN_RESERVE
 from heartwood.gateway._openhands_sdk import (
     OpenHandsSdkBackend,
     OpenHandsSdkError,
@@ -211,7 +220,8 @@ def test_remote_request_reuses_agent_contract_without_resolving_host_credentials
     ("prompt_words", "expected"),
     [
         (100, None),
-        (20_000, BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL),
+        (20_000, None),
+        (32_000, BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL),
         (None, BackendErrorCode.INVALID_STATE),
     ],
 )
@@ -335,64 +345,16 @@ def _hosted_client_tools(scope: str) -> tuple[ClientToolSpec, ...]:
 
 
 @pytest.mark.parametrize(
-    ("scope", "budget", "native", "admitted"),
+    ("scope", "budget", "native"),
     [
-        pytest.param("planning", None, False, True, id="kind-planning-text"),
-        pytest.param("stack", None, False, False, id="kind-stack-text"),
-        pytest.param("stack", None, True, True, id="kind-stack-native"),
-        pytest.param("workflow", None, False, False, id="kind-workflow-text"),
-        pytest.param("workflow", None, True, True, id="kind-workflow-native"),
-        pytest.param(
-            "workflow", managed_model_token_budgets(65_536), False, True, id="65536-workflow-text"
-        ),
-        pytest.param(
-            "planning", (MINIMUM_AGENT_RUNTIME_CONTEXT_WINDOW, 64), False, False, id="minimum-text"
-        ),
-        pytest.param("current", (36_864, 64), False, False, id="36864-input-current-text"),
-        pytest.param("stack", (36_864, 64), False, False, id="36864-input-stack-text"),
-        pytest.param("stack", (40_960, 64), False, True, id="40960-input-stack-text"),
-        pytest.param("stack", (65_536, 64), False, True, id="65536-input-stack-text"),
-        pytest.param("stack", (36_864, 1_024), True, True, id="36864-input-stack-native"),
-        pytest.param("stack", (40_960, 1_024), True, True, id="40960-input-stack-native"),
-        pytest.param("stack", (65_536, 1_024), True, True, id="65536-input-stack-native"),
-        pytest.param(
-            "stack",
-            managed_model_token_budgets(36_864),
-            False,
-            False,
-            id="36864-runtime-stack-text",
-        ),
-        pytest.param(
-            "stack",
-            managed_model_token_budgets(40_960),
-            False,
-            False,
-            id="40960-runtime-stack-text",
-        ),
-        pytest.param(
-            "stack", managed_model_token_budgets(65_536), False, True, id="65536-runtime-stack-text"
-        ),
-        pytest.param(
-            "stack",
-            managed_model_token_budgets(36_864),
-            True,
-            True,
-            id="36864-runtime-stack-native",
-        ),
-        pytest.param(
-            "stack",
-            managed_model_token_budgets(40_960),
-            True,
-            True,
-            id="40960-runtime-stack-native",
-        ),
-        pytest.param(
-            "stack",
-            managed_model_token_budgets(65_536),
-            True,
-            True,
-            id="65536-runtime-stack-native",
-        ),
+        pytest.param("planning", None, False, id="kind-planning-text"),
+        pytest.param("stack", None, False, id="kind-stack-text"),
+        pytest.param("stack", None, True, id="kind-stack-native"),
+        pytest.param("workflow", None, False, id="kind-workflow-text"),
+        pytest.param("workflow", None, True, id="kind-workflow-native"),
+        pytest.param("qwen", None, True, id="qwen-32768-managed-native"),
+        pytest.param("qwen", None, False, id="qwen-32768-text-override"),
+        pytest.param("workflow", managed_model_token_budgets(65_536), False, id="65536-text"),
     ],
 )
 def test_hosted_worker_prompt_admission(
@@ -402,14 +364,22 @@ def test_hosted_worker_prompt_admission(
     scope: str,
     budget: tuple[int, int] | None,
     native: bool,
-    admitted: bool,
 ) -> None:
     """Measure the rendered, protected worker prompt and check gateway admission."""
     model = "synthetic-coder" if native else "local-model"
-    input_tokens, output_tokens = (
-        _kind_model_budget(model, native=native) if budget is None else budget
-    )
-    structured = scope == "workflow"
+    if scope == "qwen":
+        snapshot_path = _ROOT / "images/generic/local-runtime/models/qwen25-7b-instruct-q4_k_m.toml"
+        snapshot = tomllib.loads(snapshot_path.read_text())
+        assert snapshot["artifact_sha256"] == _NATIVE_LLAMA_CPP_ARTIFACT_SHA256
+        assert snapshot["context_window"] == 32_768
+        model = snapshot["artifact_id"]
+        input_tokens, output_tokens = managed_model_token_budgets(snapshot["context_window"])
+        assert (input_tokens, output_tokens) == (28_672, 4_096)
+    else:
+        input_tokens, output_tokens = (
+            _kind_model_budget(model, native=native) if budget is None else budget
+        )
+    structured = scope in {"workflow", "qwen"}
     # A hosted worker does not see the profiles saved on the machine running the test.
     monkeypatch.setattr("openhands.sdk.agent.base.has_vision_profile_available", lambda: False)
     catalog = load_specialist_catalog(_ROOT / "agents/verified", _ROOT / _BUNDLED_SKILLS)
@@ -493,6 +463,8 @@ def test_hosted_worker_prompt_admission(
         try:
             conversation.send_message("Summarize the synthetic cohort and show the result.")
             branch = tuple(conversation.state.events)
+            if scope == "qwen":
+                _exercise_qwen_compaction(conversation, monkeypatch, native=native)
         finally:
             conversation.close()
 
@@ -520,25 +492,29 @@ def test_hosted_worker_prompt_admission(
             *(spec.name for spec in client_tools),
         }
         assert len(prompt.tools) == len(expected_tools)
+        if structured:
+            assert len(prompt.tools) == 17
         assert set(by_name) == expected_tools
         assert isinstance(by_name["file_editor"], ProjectFileEditorTool)
         assert by_name["finish"].response_schema is (TaskOutcome if structured else None)
         llm = request.agent.llm
         assert llm.effective_max_input_tokens == input_tokens
-        limit = condenser_token_limit(llm, condenser.max_tokens)
+        limit = resolve_context_limit(llm, condenser.max_tokens)
         assert limit is not None
+        assert limit == input_tokens
+        assert llm.effective_max_output_tokens == output_tokens
         fixed = get_total_token_count(kept, llm)
         assert fixed > 0
         reserve = condenser.retained_tail_reserve
         assert reserve == AGENT_TURN_TOKEN_RESERVE
-        margin = limit // 2 - fixed - reserve
+        margin = limit - fixed - reserve
         measurement = (
             f"SDK input={input_tokens}, output={output_tokens}, condenser limit={limit}, "
             f"fixed={fixed}, "
             f"reserve={reserve}, retained margin={margin}"
         )
         print(measurement)
-        assert (margin >= 0) is admitted, measurement
+        assert margin >= 0, measurement
         monkeypatch.setattr(
             backend,
             "_read",
@@ -546,8 +522,7 @@ def test_hosted_worker_prompt_admission(
                 branch, ConversationExecutionStatus.IDLE, ()
             ),
         )
-        expected = None if admitted else BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL
-        assert backend._fixed_prompt_error(remote) == expected, measurement
+        assert backend._fixed_prompt_error(remote) is None, measurement
     finally:
         backend.close()
 
@@ -569,6 +544,24 @@ class _ScriptedChat(LLM):
         self, *, messages: list[dict[str, Any]], **_kwargs: object
     ) -> ModelResponse:
         return self._transport_call(messages=messages)
+
+
+class _RecordingTestLLM(TestLLM):
+    _requests: list[list[Message]] = PrivateAttr(default_factory=list)
+
+    @classmethod
+    def with_script(cls, messages: list[Message | Exception]) -> Self:
+        return cast(Self, cls.from_messages(messages, max_input_tokens=28_672))
+
+    def completion(
+        self,
+        messages: list[Message],
+        tools: Sequence[ToolDefinition[Any, Any]] | None = None,
+        *_args: object,
+        **_kwargs: object,
+    ) -> LLMResponse:
+        self._requests.append(messages)
+        return super().completion(messages, tools)
 
 
 def _model_tool_reply(
@@ -598,6 +591,544 @@ def _model_text_reply(content: str) -> ModelResponse:
     return ModelResponse(
         choices=[{"message": {"role": "assistant", "content": content}, "index": 0}]
     )
+
+
+def _exercise_qwen_compaction(
+    conversation: BaseConversation, monkeypatch: pytest.MonkeyPatch, *, native: bool
+) -> None:
+    """Drive the full hosted agent through compaction with only transport stubbed."""
+    received: list[tuple[str, list[dict[str, Any]], dict[str, object]]] = []
+    # The condenser inherits this route's 4,096 output allowance. This reply is
+    # deliberately larger than the history allotted to its persisted summary.
+    summary = "Older synthetic progress. " * 600
+
+    def transport(llm: LLM, *, messages: list[dict[str, Any]], **kwargs: object) -> ModelResponse:
+        received.append((llm.usage_id, messages, kwargs))
+        return _model_text_reply(summary if llm.usage_id == "condenser" else "Review complete.")
+
+    monkeypatch.setattr(LLM, "_transport_call", transport)
+    for _ in range(7):
+        conversation.send_message("Superseded synthetic cohort notes. " * 1_000)
+    latest = "Use the validated synthetic cohort for the final comparison."
+    conversation.send_message(latest)
+    state = cast(LocalConversation, conversation).state
+    agent_llm = state.agent.llm
+    original = list(state.view.events)
+    count = get_total_token_count(original, agent_llm)
+    assert count > 28_672
+    conversation.run()
+    (condensation,) = [event for event in state.events if isinstance(event, Condensation)]
+    retained = condensation.apply(original)
+    assert retained[0:2] == original[0:2]
+    assert retained[-1] == original[-1]
+    assert condensation.summary
+    assert condensation.summary != summary.strip()
+    counted_input = get_total_token_count(retained, agent_llm, include_trailing_user_message=True)
+    assert 0 < counted_input <= 24_576
+    assert 0 < get_total_token_count([condensation.summary_event], agent_llm) <= 1_024
+    retained_without_summary = [
+        event for event in original if event.id not in condensation.forgotten_event_ids
+    ]
+    assert 0 < counted_input - get_total_token_count(retained_without_summary, agent_llm) <= 1_024
+    assert [usage for usage, _, _ in received] == ["condenser", "agent"]
+    summary_options, agent_options = received[0][2], received[1][2]
+    assert summary_options["max_completion_tokens"] == 4_096
+    assert agent_options["max_completion_tokens"] == 4_096
+    tools = agent_options.get("tools")
+    assert (len(tools) if isinstance(tools, list) else 0) == (17 if native else 0)
+    assert latest in json.dumps(received[1][1][-1])
+    print(f"Qwen {'native' if native else 'text override'} compacted input={counted_input}")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_provider_overflow_stops_when_only_the_protected_request_remains(
+    tmp_path: Path, asynchronous: bool
+) -> None:
+    llm = TestLLM.from_messages(
+        [LLMContextWindowExceedError(), LLMContextWindowExceedError()],
+        max_input_tokens=28_672,
+    )
+    summary = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="Earlier context summarized.")])]
+    )
+    condenser = LLMSummarizingCondenser(
+        llm=summary, keep_first=2, retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE
+    )
+    agent = OpenHandsAgentSettings(llm=llm, tools=[]).create_agent()
+    conversation: BaseConversation = LocalConversation(
+        agent=agent.model_copy(update={"condenser": condenser}),
+        workspace=tmp_path,
+        visualizer=None,
+    )
+    try:
+        conversation.send_message("Original research goal.")
+        conversation.send_message("Old detour. " * 200)
+        conversation.send_message("Exact newest research request.")
+        state = cast(LocalConversation, conversation).state
+        latest = state.view.events[-1]
+        if asynchronous:
+            with pytest.raises(ConversationRunError):
+                asyncio.run(conversation.arun())
+        else:
+            with pytest.raises(ConversationRunError):
+                conversation.run()
+        events = tuple(conversation.state.events)
+        requests = [event for event in events if isinstance(event, CondensationRequest)]
+        assert len(requests) == 2
+        assert all(request.provider_overflow for request in requests)
+        (compaction,) = [event for event in events if isinstance(event, Condensation)]
+        assert latest.id not in compaction.forgotten_event_ids
+        assert latest == state.view.events[-1]
+        assert llm.call_count == 2
+        assert summary.call_count == 1
+        assert any(
+            isinstance(event, ConversationErrorEvent) and event.code == "RetainedContextBudgetError"
+            for event in events
+        )
+    finally:
+        conversation.close()
+
+
+def _history_message(text: str, source: Literal["user", "agent"] = "user") -> MessageEvent:
+    return MessageEvent(
+        source=source,
+        user_submitted=source == "user",
+        llm_message=Message(
+            role="user" if source == "user" else "assistant", content=[TextContent(text=text)]
+        ),
+    )
+
+
+def test_recovery_feedback_keeps_the_researcher_request_on_dispatch_and_reopen(
+    tmp_path: Path,
+) -> None:
+    latest = "Research request: check the cohort provenance."
+    feedback = "Synthetic function validation feedback."
+    llm = _RecordingTestLLM.with_script(
+        [
+            FunctionCallValidationError(feedback),
+            LLMContextWindowExceedError(),
+            Message(role="assistant", content=[TextContent(text="Provenance reviewed.")]),
+        ],
+    )
+    summary = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="Earlier notes summarized.")])]
+    )
+    condenser = LLMSummarizingCondenser(llm=summary, retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE)
+    agent = OpenHandsAgentSettings(llm=llm, tools=[]).create_agent()
+    workspace = tmp_path / "project"
+    state_dir = tmp_path / "state"
+    local = LocalConversation(
+        agent=agent.model_copy(update={"condenser": condenser}),
+        workspace=workspace,
+        persistence_dir=state_dir,
+        visualizer=None,
+        delete_on_close=False,
+    )
+    conversation = cast(BaseConversation, local)
+    try:
+        conversation.send_message("First research goal.")
+        conversation.send_message(latest)
+        submission = local.state.view.events[-1]
+        detour = _history_message("Superseded detour. " * 1_200, "agent")
+        local._on_event(detour)
+        conversation.run()
+        (compaction,) = [event for event in local.state.events if isinstance(event, Condensation)]
+        assert compaction.forgotten_event_ids == {detour.id}
+        recovery = next(
+            event
+            for event in local.state.events
+            if isinstance(event, MessageEvent) and feedback in event.llm_message.model_dump_json()
+        )
+        assert recovery.source == "environment"
+        assert not recovery.user_submitted
+        assert recovery.llm_message.role == "user"
+        assert isinstance(submission, MessageEvent)
+        assert submission.user_submitted
+        request = "".join(message.model_dump_json() for message in llm._requests[-1])
+        assert latest in request
+        assert feedback in request
+    finally:
+        conversation.close()
+
+    restored = LocalConversation(
+        agent=None,
+        workspace=workspace,
+        persistence_dir=state_dir,
+        conversation_id=local.id,
+        visualizer=None,
+        delete_on_close=False,
+    )
+    conversation = cast(BaseConversation, restored)
+    try:
+        persisted = {
+            event.id: event.user_submitted
+            for event in restored.state.view.events
+            if isinstance(event, MessageEvent)
+        }
+        assert persisted[submission.id]
+        assert persisted[recovery.id] is False
+        resumed = _RecordingTestLLM.with_script(
+            [Message(role="assistant", content=[TextContent(text="Follow-up reviewed.")])],
+        )
+        restored.switch_llm(resumed)
+        conversation.send_message("Confirm the provenance finding.")
+        conversation.run()
+        (messages,) = resumed._requests
+        request = "".join(message.model_dump_json() for message in messages)
+        assert latest in request
+        assert feedback in request
+    finally:
+        conversation.close()
+
+
+@pytest.mark.parametrize("outcome", ["approved", "rejected", "error"])
+def test_compaction_keeps_interleaved_batch_outcomes_after_new_validation_error(
+    tmp_path: Path, outcome: str
+) -> None:
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    existing = workspace / "evidence.txt"
+    existing.write_text("Verified synthetic evidence.")
+    path = workspace / "missing.txt" if outcome == "error" else existing
+    calls = [
+        MessageToolCall(id="malformed", name="file_editor", arguments="{}", origin="completion"),
+        MessageToolCall(
+            id="reviewed",
+            name="file_editor",
+            origin="completion",
+            arguments=json.dumps(
+                {
+                    "command": "view",
+                    "path": str(path),
+                    "summary": "Read synthetic evidence",
+                }
+            ),
+        ),
+    ]
+    llm = _RecordingTestLLM.with_script(
+        [
+            Message(role="assistant", tool_calls=calls),
+            Message(role="assistant", content=[TextContent(text="Evidence checked.")]),
+            Message(
+                role="assistant",
+                tool_calls=[
+                    MessageToolCall(
+                        id="malformed-only", name="file_editor", arguments="{}", origin="completion"
+                    )
+                ],
+            ),
+            LLMContextWindowExceedError(),
+            Message(role="assistant", content=[TextContent(text="Review continued.")]),
+        ],
+    )
+    summary = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="Earlier notes summarized.")])]
+    )
+    condenser = LLMSummarizingCondenser(llm=summary, retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE)
+    agent = OpenHandsAgentSettings(
+        llm=llm,
+        tools=[Tool(name=PROJECT_FILE_EDITOR_SPEC, params={"project_root": str(workspace)})],
+    ).create_agent()
+    state_dir = tmp_path / "state"
+    local = LocalConversation(
+        agent=agent.model_copy(update={"condenser": condenser}),
+        workspace=workspace,
+        persistence_dir=state_dir,
+        visualizer=None,
+        delete_on_close=False,
+    )
+    conversation = cast(BaseConversation, local)
+    try:
+        conversation.set_confirmation_policy(AlwaysConfirm())
+        conversation.send_message("First research goal.")
+        conversation.send_message("Review the synthetic evidence.")
+        conversation.run()
+        assert local.state.execution_status is ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        malformed, reviewed = [
+            event for event in local.state.events if isinstance(event, ActionEvent)
+        ]
+        (error,) = [event for event in local.state.events if isinstance(event, AgentErrorEvent)]
+        assert error.action_id == malformed.id
+        assert malformed.llm_response_id == reviewed.llm_response_id
+        boundary = next(
+            i for i, event in enumerate(local.state.view.events) if event.id == reviewed.id
+        )
+        assert local.state.view.events[boundary - 1].id == error.id
+        assert boundary not in local.state.view.manipulation_indices
+        if outcome == "rejected":
+            conversation.reject_pending_actions("Declined by the researcher.")
+        conversation.run()
+        (result,) = [
+            event
+            for event in local.state.events
+            if isinstance(event, (ObservationEvent, UserRejectObservation, AgentErrorEvent))
+            and event.action_id == reviewed.id
+        ]
+        if outcome == "rejected":
+            assert isinstance(result, UserRejectObservation)
+        else:
+            assert isinstance(result, ObservationEvent)
+            assert result.observation.is_error is (outcome == "error")
+
+        conversation.send_message("Superseded detour. " * 1_200)
+        detour_id = local.state.view.events[-1].id
+        conversation.send_message("Continue with the verified evidence.")
+        conversation.run()
+        (compaction,) = [event for event in local.state.events if isinstance(event, Condensation)]
+        (later_error,) = [
+            event
+            for event in local.state.events
+            if isinstance(event, AgentErrorEvent) and event.tool_call_id == "malformed-only"
+        ]
+        expected_ids = {malformed.id, error.id, reviewed.id, result.id, later_error.id}
+        assert detour_id in compaction.forgotten_event_ids
+        assert compaction.forgotten_event_ids.isdisjoint(expected_ids)
+        assert {
+            message.tool_call_id for message in llm._requests[-1] if message.role == "tool"
+        } == {"malformed", "reviewed", "malformed-only"}
+    finally:
+        conversation.close()
+
+    restored = LocalConversation(
+        agent=None,
+        workspace=workspace,
+        persistence_dir=state_dir,
+        conversation_id=local.id,
+        visualizer=None,
+        delete_on_close=False,
+    )
+    conversation = cast(BaseConversation, restored)
+    try:
+        replayed_ids = {event.id for event in restored.state.view.events}
+        assert expected_ids <= replayed_ids
+        resumed = _RecordingTestLLM.with_script(
+            [Message(role="assistant", content=[TextContent(text="Follow-up checked.")])]
+        )
+        restored.switch_llm(resumed)
+        conversation.send_message("Check the prior tool outcomes.")
+        conversation.run()
+        (messages,) = resumed._requests
+        assert {message.tool_call_id for message in messages if message.role == "tool"} == {
+            "malformed",
+            "reviewed",
+            "malformed-only",
+        }
+    finally:
+        conversation.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_provider_overflow_compacts_one_token_heavy_event_below_the_soft_trigger(
+    tmp_path: Path, asynchronous: bool
+) -> None:
+    llm = _RecordingTestLLM.with_script(
+        [
+            LLMContextWindowExceedError(),
+            Message(role="assistant", content=[TextContent(text="Review complete.")]),
+        ],
+    )
+    summary = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="Earlier notes summarized.")])]
+    )
+    condenser = LLMSummarizingCondenser(llm=summary, retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE)
+    agent = OpenHandsAgentSettings(llm=llm, tools=[]).create_agent()
+    local = LocalConversation(
+        agent=agent.model_copy(update={"condenser": condenser}),
+        workspace=tmp_path,
+        visualizer=None,
+    )
+    conversation = cast(BaseConversation, local)
+    try:
+        conversation.send_message("First research goal.")
+        conversation.send_message("Check the exact research evidence.")
+        latest = local.state.view.events[-1]
+        detour = _history_message("Superseded detour. " * 1_500, "agent")
+        local._on_event(detour)
+        # A single model response supplies an atomic group of settled calls.
+        for index in range(8):
+            label = f"outcome-{index}"
+            action = ActionEvent(
+                thought=[],
+                tool_name="terminal",
+                tool_call_id=label,
+                tool_call=MessageToolCall(
+                    id=label, name="terminal", arguments="{}", origin="completion"
+                ),
+                llm_response_id="same-response",
+                starts_response=index == 0,
+            )
+            local._on_event(action)
+            local._on_event(
+                AgentErrorEvent(
+                    action_id=action.id,
+                    tool_name=action.tool_name,
+                    tool_call_id=label,
+                    error="Synthetic tool validation feedback.",
+                )
+            )
+        original = list(local.state.view.events)
+        count = get_total_token_count(original, llm, include_trailing_user_message=True)
+        assert count < 26_624
+        assert len(original) > 10
+        if asynchronous:
+            asyncio.run(conversation.arun())
+        else:
+            conversation.run()
+        (compaction,) = [event for event in local.state.events if isinstance(event, Condensation)]
+        assert compaction.forgotten_event_ids == {detour.id}
+        retained = compaction.apply(original)
+        assert latest in retained
+        assert count - get_total_token_count(
+            retained, llm, include_trailing_user_message=True
+        ) >= min(AGENT_TURN_TOKEN_RESERVE, count * condenser.minimum_progress)
+        assert llm.call_count == 2
+        assert summary.call_count == 1
+    finally:
+        conversation.close()
+
+
+@pytest.mark.parametrize(
+    ("limit", "trigger", "target"),
+    [(28_672, 26_624, 24_576), (65_536, 34_816, 32_768)],
+    ids=["qwen-managed-window", "larger-window"],
+)
+def test_soft_token_trigger_leaves_room_before_the_next_compaction(
+    limit: int, trigger: int, target: int
+) -> None:
+    llm = LLM(model="openai/synthetic", max_input_tokens=limit)
+    reply = Message(role="assistant", content=[TextContent(text="Verified older notes.")])
+    summary = TestLLM.from_messages([reply, reply])
+    condenser = LLMSummarizingCondenser(
+        llm=summary, keep_first=2, retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE
+    )
+    view = View(
+        events=[
+            SystemPromptEvent(
+                source="agent", system_prompt=TextContent(text="Synthetic study."), tools=[]
+            ),
+            _history_message("First research goal."),
+        ]
+    )
+    for calls in (1, 2):
+        tokens = get_total_token_count(view.events, llm)
+        view.append_event(_history_message(" note" * (trigger - tokens - 768)))
+        assert trigger - 1_024 < get_total_token_count(view.events, llm) <= trigger
+        assert condenser.condense(view, llm) is view
+        assert summary.call_count == calls - 1
+        latest = _history_message(" new" * 1_200)
+        view.append_event(latest)
+        assert trigger < get_total_token_count(view.events, llm) < limit
+        assert condenser.get_condensation_reasons(view, llm) == {Reason.SOFT_TOKENS}
+        compaction = condenser.condense(view, llm)
+        assert isinstance(compaction, Condensation)
+        view.append_event(compaction)
+        assert view.events[-1] == latest
+        assert get_total_token_count(view.events, llm) <= target
+        view.append_event(_history_message("Small follow-up."))
+        assert condenser.condense(view, llm) is view
+        assert summary.call_count == calls
+
+
+def test_compaction_keeps_latest_request_completed_and_pending_tool_exchanges() -> None:
+    def action(response: str) -> ActionEvent:
+        return ActionEvent(
+            thought=[],
+            tool_name="terminal",
+            tool_call_id="reused-provider-label",
+            tool_call=MessageToolCall(
+                id="reused-provider-label", name="terminal", arguments="{}", origin="completion"
+            ),
+            llm_response_id=response,
+        )
+
+    llm = LLM(model="openai/synthetic", max_input_tokens=65_536, native_tool_calling=True)
+    summary = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="Old material summarized.")])]
+    )
+    condenser = LLMSummarizingCondenser(
+        llm=summary, keep_first=2, retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE
+    )
+    completed, pending = action("completed-response"), action("pending-response")
+    observation = ObservationEvent(
+        tool_name=completed.tool_name,
+        tool_call_id=completed.tool_call_id,
+        action_id=completed.id,
+        observation=TerminalObservation.from_text("Verified progress.", command="printf evidence"),
+    )
+    latest = _history_message("Keep the exact newest request.")
+    view = View(
+        events=[
+            SystemPromptEvent(
+                source="agent", system_prompt=TextContent(text="Synthetic study."), tools=[]
+            ),
+            _history_message("First research goal."),
+            latest,
+            _history_message("Stale reasoning. " * 12_000, source="agent"),
+            completed,
+            observation,
+            pending,
+        ]
+    )
+    assert 32_768 < get_total_token_count(view.events, llm) < 65_536
+    compaction = condenser.condense(view, llm)
+    assert isinstance(compaction, Condensation)
+    kept = compaction.apply(view.events)
+    assert all(event in kept for event in (latest, completed, observation, pending))
+    assert kept[2].id == compaction.summary_event.id
+    assert kept[3:] == [latest, completed, observation, pending]
+    assert 0 < get_total_token_count(kept, llm) <= 32_768
+
+
+def test_event_pressure_still_triggers_compaction_below_the_token_threshold() -> None:
+    llm = LLM(model="openai/synthetic", max_input_tokens=28_672)
+    summary = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="Older notes summarized.")])]
+    )
+    condenser = LLMSummarizingCondenser(
+        llm=summary, max_size=8, keep_first=2, retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE
+    )
+    view = View(
+        events=[
+            SystemPromptEvent(
+                source="agent", system_prompt=TextContent(text="Synthetic study."), tools=[]
+            ),
+            _history_message("First research goal."),
+            *(_history_message("Old synthetic note.") for _ in range(6)),
+        ]
+    )
+    assert condenser.condense(view, llm) is view
+    latest = _history_message("Newest research request.")
+    view.append_event(latest)
+    assert condenser.get_condensation_reasons(view, llm) == {Reason.EVENTS}
+    compaction = condenser.condense(view, llm)
+    assert isinstance(compaction, Condensation)
+    view.append_event(compaction)
+    assert len(view) <= 4
+    assert view.events[-1] == latest
+    assert condenser.condense(view, llm) is view
+    assert summary.call_count == 1
+
+
+def test_compaction_refuses_a_newest_request_that_cannot_fit() -> None:
+    llm = LLM(model="openai/synthetic", max_input_tokens=28_672)
+    summary = TestLLM.from_messages([])
+    condenser = LLMSummarizingCondenser(
+        llm=summary, keep_first=2, retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE
+    )
+    view = View(
+        events=[
+            SystemPromptEvent(
+                source="agent", system_prompt=TextContent(text="Synthetic study."), tools=[]
+            ),
+            _history_message("First research goal."),
+            _history_message("Older notes."),
+            _history_message("Exact newest request. " * 8_000),
+        ]
+    )
+    with pytest.raises(RetainedContextBudgetError):
+        condenser.condense(view, llm)
+    assert summary.call_count == 0
 
 
 @pytest.mark.parametrize("case", ["view", "job", "request"])
@@ -931,7 +1462,10 @@ def test_text_tool_continuation_keeps_the_latest_turn_and_bounds_editor_output(
         )
     )
     summary = TestLLM.from_messages(
-        [Message(role="assistant", content=[TextContent(text="Old planning summary.")])]
+        [
+            Message(role="assistant", content=[TextContent(text="Old planning summary.")]),
+            Message(role="assistant", content=[TextContent(text="Updated planning summary.")]),
+        ]
     )
     condenser = LLMSummarizingCondenser(
         llm=summary, max_tokens=18_000, keep_first=2, retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE
@@ -945,6 +1479,7 @@ def test_text_tool_continuation_keeps_the_latest_turn_and_bounds_editor_output(
         workspace=tmp_path,
         persistence_dir=tmp_path / "state",
         visualizer=None,
+        delete_on_close=False,
     )
     try:
         analyzer, policy = _security_configuration()
@@ -980,6 +1515,9 @@ def test_text_tool_continuation_keeps_the_latest_turn_and_bounds_editor_output(
         ]
         assert result.action_id == action.id
         (_, continued) = llm._requests
+        assert latest in json.dumps(continued)
+        assert "Updated planning summary." in json.dumps(continued)
+        assert summary.call_count == 2
         report = next(
             message["content"]
             for message in continued
@@ -992,6 +1530,33 @@ def test_text_tool_continuation_keeps_the_latest_turn_and_bounds_editor_output(
         assert "Omitted middle marker." not in captured
         assert len(captured) < len(content) // 2
         assert path.read_text() == content
+    finally:
+        conversation.close()
+
+    recovered = LocalConversation(
+        agent=None,
+        workspace=tmp_path,
+        persistence_dir=tmp_path / "state",
+        conversation_id=conversation.id,
+        visualizer=None,
+        delete_on_close=False,
+    )
+    conversation = cast(BaseConversation, recovered)
+    try:
+        resumed_llm = _ScriptedChat(
+            model="openai/synthetic-reopened", max_input_tokens=32_768, native_tool_calling=False
+        )
+        resumed_llm._replies.append(_model_text_reply("Evidence confirmed."))
+        recovered.switch_llm(resumed_llm)
+        follow_up = "Confirm the exact report evidence."
+        conversation.send_message(follow_up)
+        conversation.run()
+        (resumed_request,) = resumed_llm._requests
+        for expected in (latest, follow_up, "Updated planning summary.", "Report ends."):
+            assert expected in json.dumps(resumed_request)
+        assert [
+            event.id for event in conversation.state.events if isinstance(event, ObservationEvent)
+        ] == [result.id]
     finally:
         conversation.close()
 

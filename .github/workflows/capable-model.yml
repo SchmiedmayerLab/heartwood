@@ -88,6 +88,8 @@ jobs:
             --pids-limit 512 \
             --env HEARTWOOD_CAPABLE_PROJECT=/workspace \
             --env HEARTWOOD_PRESERVE_PROJECT_MODEL_STATE=1 \
+            --env HEARTWOOD_QUALIFY_COMPACTION=1 \
+            --env HEARTWOOD_LOCAL_MODEL_CONTEXT=32768 \
             --env HEARTWOOD_LOCAL_MODEL_THREADS="$(nproc)" \
             --env HEARTWOOD_LOCAL_MODEL_PATH=/workspace/.heartwood/models/qwen25-7b-instruct-q4_k_m/Qwen2.5-7B-Instruct-Q4_K_M.gguf \
             heartwood-capable:local \
