@@ -241,11 +241,10 @@ Do not edit or delete the persistence marker to bypass this check; pending actio
 
 The session's fixed prompt leaves too little of the model's input window for the conversation.
 The fixed prompt is the system prompt together with the schemas of every tool the session offers, including the tools of enabled research services.
-With an explicit input limit, Heartwood configures OpenHands to condense at three quarters of that limit. Otherwise OpenHands uses the resolved input limit.
-The condenser targets half of its limit and protects the fixed prefix, including the first message. Before a model run, Heartwood refuses to proceed if that prefix and a reserve of 2,048 tokens do not fit.
-Without this check, every condensation would drop the latest message and the agent would answer an earlier request.
-A latest message longer than the reserve can still be dropped by condensation.
-Select a model with a larger input window or enable fewer research services, then continue in a new session.
+Heartwood uses the effective input limit for the selected route.
+Compaction must leave space for the protected instructions and tool schemas, the newest request, and enough room to continue the turn.
+For a large request, send a smaller excerpt or keep the source material in the workspace for the agent to read in parts.
+If the fixed prompt takes up too much space, select a model with a larger input window or enable fewer research services, then continue in a new session.
 
 ### `HW-AGENT-999`: The Agent Runtime Reported an Error
 
