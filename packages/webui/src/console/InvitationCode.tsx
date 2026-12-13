@@ -7,7 +7,7 @@
  */
 
 import { Button } from "@schmiedmayerlab/grove-design-system/components/Button";
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useId, useLayoutEffect, useState } from "react";
 import { z } from "zod";
 
 export interface IssuedInvitation {
@@ -40,7 +40,8 @@ export const issuedInvitation = (
 
 /** A code is held in React state by the review that received it. */
 export const useInvitationUnloadWarning = (showsCode: boolean) => {
-  useEffect(() => {
+  // Install the navigation guard before an issued code is painted.
+  useLayoutEffect(() => {
     if (!showsCode) return undefined;
     const ask = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener("beforeunload", ask);
