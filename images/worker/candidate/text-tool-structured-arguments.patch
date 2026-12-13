@@ -1,0 +1,202 @@
+diff --git a/openhands-sdk/openhands/sdk/llm/mixins/fn_call_converter.py b/openhands-sdk/openhands/sdk/llm/mixins/fn_call_converter.py
+--- a/openhands-sdk/openhands/sdk/llm/mixins/fn_call_converter.py
++++ b/openhands-sdk/openhands/sdk/llm/mixins/fn_call_converter.py
+@@ -8,6 +8,7 @@
+ 
+ import copy
+ import json
++import math
+ import re
+ from collections.abc import Iterable
+ from typing import Any, Final, Literal, NotRequired, TypedDict, cast
+@@ -224,6 +225,30 @@
+     return []
+ 
+ 
++def _scalar_const(schema: object) -> str | None:
++    if not isinstance(schema, dict) or "const" not in schema:
++        return None
++    value = schema["const"]
++    value_types = {
++        type(None): {"null"},
++        bool: {"boolean"},
++        int: {"integer", "number"},
++        float: {"number"},
++        str: {"string"},
++    }.get(type(value), set())
++    if isinstance(value, float) and value.is_integer():
++        value_types.add("integer")
++    if not value_types or (
++        "type" in schema and not value_types & _declared_parameter_types(schema)
++    ):
++        return None
++    try:
++        # Keep the literal on one line and escape the text tool's tag delimiters.
++        return json.dumps(value, allow_nan=False).replace("<", r"\u003c").replace(">", r"\u003e")
++    except ValueError:
++        return None
++
++
+ def _format_object_details(schema: dict[str, Any], indent: int) -> list[str]:
+     lines: list[str] = []
+     properties = schema.get("properties", {})
+@@ -234,9 +259,11 @@
+             prop_type = _summarize_schema_type(prop)
+             required_flag = "required" if name in required else "optional"
+             prop_desc = _get_description(prop if isinstance(prop, dict) else None)
++            literal = _scalar_const(prop)
++            fixed = "" if literal is None else f" = {literal}"
+             lines.append(
+                 f"{_indent(_nested_indent(indent))}- {name} ({prop_type},"
+-                f" {required_flag}): {prop_desc}"
++                f" {required_flag}){fixed}: {prop_desc}"
+             )
+             lines.extend(_format_schema_detail(prop, _nested_indent(indent, 2)))
+     lines.extend(
+@@ -512,10 +539,57 @@
+     return unframed if "\n" in stripped else stripped
+ 
+ 
++_JSON_SCHEMA_TYPES = frozenset(
++    {"array", "boolean", "integer", "null", "number", "object", "string"}
++)
++
++
++def _declared_parameter_types(schema: object) -> set[str]:
++    """Find explicit types, or the types of a fully declared union."""
++    if not isinstance(schema, dict):
++        return set()
++    unions = [key for key in ("anyOf", "oneOf") if key in schema]
++    if "type" in schema:
++        raw = schema["type"]
++        declared = [raw] if isinstance(raw, str) else raw
++        if (
++            unions
++            or not isinstance(declared, list)
++            or not declared
++            or not all(isinstance(item, str) and item in _JSON_SCHEMA_TYPES for item in declared)
++        ):
++            return set()
++        types = set(declared)
++        return types if len(types) == len(declared) else set()
++    if len(unions) == 1:
++        branches = schema[unions[0]]
++        if isinstance(branches, list) and branches:
++            branch_types = [_declared_parameter_types(branch) for branch in branches]
++            if all(branch_types):
++                return set().union(*branch_types)
++    return set()
++
++
++def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
++    result = dict(pairs)
++    if len(result) != len(pairs):
++        raise ValueError("duplicate object key")
++    return result
++
++
++def _finite_json_float(value: str) -> float:
++    number = float(value)
++    if not math.isfinite(number):
++        raise ValueError("non-finite number")
++    return number
++
++
+ def _extract_and_validate_params(
+     matching_tool: ChatCompletionToolParamFunctionChunk,
+     param_matches: Iterable[re.Match],
+     fn_name: str,
++    *,
++    decode_collections: bool,
+ ) -> dict:
+     parameters = matching_tool.get("parameters") or {}
+     properties: dict[str, dict] = parameters.get("properties") or {}
+@@ -528,6 +602,8 @@
+     for param_match in param_matches:
+         param_name = param_match.group(1)
+         param_value: Any = _unframe_param_value(param_match.group(2))
++        if decode_collections and param_name in found_params:
++            raise FunctionCallValidationError(f"Parameter '{param_name}' is repeated.")
+ 
+         # security_risk is excluded here for the same reason it's excluded from
+         # missing_params below: read-only tools (e.g. finish) never declare it
+@@ -553,13 +629,34 @@
+                 raise FunctionCallValidationError(
+                     f"Parameter '{param_name}' is expected to be an integer."
+                 )
+-        elif param_type == "array":
++        elif param_type == "array" and not decode_collections:
+             try:
+                 param_value = json.loads(param_value)
+             except json.JSONDecodeError:
+                 raise FunctionCallValidationError(
+                     f"Parameter '{param_name}' is expected to be an array."
+                 )
++
++        elif decode_collections:
++            declared = _declared_parameter_types(prop)
++            shapes = declared - {"null"}
++            if shapes in ({"object"}, {"array"}):
++                shape = next(iter(shapes))
++                expected = dict if shape == "object" else list
++                error = f"Parameter '{param_name}' is expected to be a JSON {shape}."
++                try:
++                    param_value = json.loads(
++                        param_value,
++                        object_pairs_hook=_unique_json_object,
++                        parse_constant=_finite_json_float,
++                        parse_float=_finite_json_float,
++                    )
++                except (ValueError, RecursionError):
++                    raise FunctionCallValidationError(error) from None
++                if not isinstance(param_value, expected) and not (
++                    param_value is None and "null" in declared
++                ):
++                    raise FunctionCallValidationError(error)
+ 
+         enum = prop.get("enum")
+         if enum is not None and param_value not in enum:
+@@ -842,6 +939,8 @@
+     content: Content,
+     tools: list[ChatCompletionToolParam],
+     tool_call_counter: int,
++    *,
++    decode_collections: bool,
+ ) -> tuple[dict, int]:
+     """Convert assistant message to function-call format.
+ 
+@@ -860,7 +959,9 @@
+ 
+     # Parse parameters
+     param_matches = re.finditer(FN_PARAM_REGEX_PATTERN, fn_body, re.DOTALL)
+-    params = _extract_and_validate_params(matching_tool, param_matches, fn_name)
++    params = _extract_and_validate_params(
++        matching_tool, param_matches, fn_name, decode_collections=decode_collections
++    )
+ 
+     # Create tool call
+     tool_call = {
+@@ -892,7 +993,7 @@
+     tool_call_counter = 1
+     first_user_message_encountered = False
+ 
+-    for message in messages:
++    for index, message in enumerate(messages):
+         role = message["role"]
+         content: Content = message.get("content") or ""
+ 
+@@ -913,7 +1014,13 @@
+             # reference the previous counter value
+         elif role == "assistant":
+             converted_msg, tool_call_counter = _convert_assistant_to_fncall(
+-                message, content, tools, tool_call_counter
++                message,
++                content,
++                tools,
++                tool_call_counter,
++                # Only the newest assistant response will be returned to the agent.
++                # Historical calls may contain strings accepted by an older converter.
++                decode_collections=index == len(messages) - 1,
+             )
+             converted_messages.append(converted_msg)
+         else:
