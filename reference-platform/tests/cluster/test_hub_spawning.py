@@ -550,14 +550,29 @@ def test_deleting_the_named_server_removes_the_session(server: Server, cluster: 
             break
         time.sleep(5)
     assert cluster.kubectl("get", "namespace", f"hw-s-{server.session}").returncode != 0
-    for kind in ("secret", "serviceaccount", "persistentvolumeclaim"):
-        name = (
-            f"hw-home-{server.session}"
-            if kind == "persistentvolumeclaim"
-            else f"hw-gw-{server.session}"
-        )
-        result = cluster.kubectl("get", f"--namespace={SESSIONS}", kind, name)
-        assert result.returncode != 0, (kind, result.stdout)
+    # The Hub deletes the volume claim only after the control service has retired the
+    # session's namespace, so each object is awaited until it is gone.
+    for kind, name in (
+        ("secret", f"hw-gw-{server.session}"),
+        ("serviceaccount", f"hw-gw-{server.session}"),
+        ("persistentvolumeclaim", f"hw-home-{server.session}"),
+    ):
+        while True:
+            result = cluster.kubectl(
+                "get",
+                f"--namespace={SESSIONS}",
+                kind,
+                name,
+                "--ignore-not-found",
+                "--output=jsonpath={.metadata.name} {.metadata.deletionTimestamp}",
+            )
+            assert result.returncode == 0, (kind, result.stderr)
+            found = result.stdout.split()
+            if not found or time.monotonic() >= deadline:
+                break
+            time.sleep(5)
+        state = f"terminating since {found[1]}" if len(found) > 1 else "not terminating"
+        assert not found, f"{kind} {name} remains, {state}"
 
 
 def test_hub_logout_requires_a_new_hub_sign_in(server: Server) -> None:
