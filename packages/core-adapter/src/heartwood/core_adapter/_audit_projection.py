@@ -328,10 +328,12 @@ def _selected_audit_fields(
 
 
 def _view_refusal_audit_fields(refusal: JsonValue | None) -> dict[str, JsonValue]:
-    """Keep a refused view's code; its path and message can hold agent text and stay out."""
+    """Keep a refused view's code and repair; its path and message can hold agent text."""
     if not isinstance(refusal, dict):
         return {}
-    return {"refusal": _selected_audit_fields(refusal, "tool_call_id", "code")}
+    return {
+        "refusal": _selected_audit_fields(refusal, "tool_call_id", "code", "format_error", "repair")
+    }
 
 
 def _data_handling_audit_fields(model_profile: Mapping[str, JsonValue]) -> dict[str, JsonValue]:

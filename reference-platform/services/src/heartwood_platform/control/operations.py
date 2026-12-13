@@ -30,9 +30,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from heartwood_platform.common.tokens import ConsoleUser, Researcher
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
-from heartwood_platform.control.invitations import Invitations
+from heartwood_platform.control.invitations import InvitationRedeemedError, Invitations, Issued
 from heartwood_platform.control.journal import Channel, Journal, Outcome
-from heartwood_platform.control.launch import LaunchService, NoSessionError
+from heartwood_platform.control.launch import LaunchService
 from heartwood_platform.control.litellm import InferenceGatewayError
 from heartwood_platform.control.openshell import ProviderError
 from heartwood_platform.control.registry import (
@@ -90,22 +90,24 @@ class SetRole(_Operation):
 
 
 class InviteMember(_Operation):
-    """Invite a person to a project with a role, by a code that is redeemed once.
-
-    ``email`` binds the invitation to a verified email claim; ``any_email`` states that
-    anybody who presents the code may redeem it.
-    """
+    """Invite the person with the named verified address to join a project."""
 
     kind: Literal["member.invite"]
     role: Role = "researcher"
-    email: Email | None = None
-    any_email: bool = False
+    email: Email
 
 
 class RevokeInvitation(_Operation):
     """Revoke an open invitation of a project, so its code no longer redeems."""
 
     kind: Literal["invitation.revoke"]
+    invitation: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{16}$")]
+
+
+class ReplaceInvitation(_Operation):
+    """Replace the code of an open invitation issued by the caller."""
+
+    kind: Literal["invitation.replace"]
     invitation: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{16}$")]
 
 
@@ -128,12 +130,6 @@ class LaunchSession(_SessionOperation):
     kind: Literal["session.launch"]
 
 
-class StopSession(_SessionOperation):
-    """Remove a session's gateway Secret and redirect URI until its next launch."""
-
-    kind: Literal["session.stop"]
-
-
 class DeleteSession(_SessionOperation):
     """Remove a session with its namespace, keys and reservation."""
 
@@ -144,11 +140,11 @@ Operation = Annotated[
     CreateProject
     | InviteMember
     | RevokeInvitation
+    | ReplaceInvitation
     | RemoveMember
     | SetRole
     | SetAllocation
     | LaunchSession
-    | StopSession
     | DeleteSession,
     Field(discriminator="kind"),
 ]
@@ -156,22 +152,22 @@ Kind = Literal[
     "project.create",
     "member.invite",
     "invitation.revoke",
+    "invitation.replace",
     "member.remove",
     "role.set",
     "allocation.set",
     "session.launch",
-    "session.stop",
     "session.delete",
 ]
 KINDS: tuple[Kind, ...] = (
     "project.create",
     "member.invite",
     "invitation.revoke",
+    "invitation.replace",
     "member.remove",
     "role.set",
     "allocation.set",
     "session.launch",
-    "session.stop",
     "session.delete",
 )
 # Kinds that change projects, members, roles or allocations, which follow the chart
@@ -181,15 +177,19 @@ REGISTRY_KINDS: frozenset[str] = frozenset(
         "project.create",
         "member.invite",
         "invitation.revoke",
+        "invitation.replace",
         "member.remove",
         "role.set",
         "allocation.set",
     }
 )
 # Kinds that act outside the database after they are decided.
-_ACTING_KINDS = frozenset({"member.remove", "session.launch", "session.stop", "session.delete"})
+_ACTING_KINDS = frozenset({"member.remove", "session.launch", "session.delete"})
 _ADMINISTRATOR_KINDS = frozenset({"project.create", "allocation.set"})
-_OWNER_KINDS = frozenset({"member.invite", "invitation.revoke", "member.remove", "role.set"})
+_OWNER_KINDS = frozenset(
+    {"member.invite", "invitation.revoke", "invitation.replace", "member.remove", "role.set"}
+)
+_NO_OPEN_INVITATION = "no open invitation"
 
 
 def journaled(operation: Mapping[str, object]) -> dict[str, object]:
@@ -373,7 +373,11 @@ class Operations:
             if isinstance(issued, dict):
                 recorded["invitation"] = issued["id"]
             if refusal is not None:
-                append(state, "refused", refusal.reason)
+                reason = refusal.reason
+                if isinstance(operation, ReplaceInvitation) and refusal.status == 409:
+                    # The journal is visible to administrators other than the issuer.
+                    reason = _NO_OPEN_INVITATION
+                append(state, "refused", reason)
             else:
                 if operation.kind in REGISTRY_KINDS:
                     state.advance_revision()
@@ -437,13 +441,22 @@ class Operations:
         try:
             if isinstance(operation, InviteMember):
                 return self._invite(operation, subject, state)
-            if isinstance(operation, RevokeInvitation):
+            if isinstance(operation, (RevokeInvitation, ReplaceInvitation)):
                 if self.invitations is None:
                     raise OperationRefusedError(403, "invitations are not offered")
                 try:
+                    if isinstance(operation, ReplaceInvitation):
+                        issued = self.invitations.replace(
+                            state, operation.project, operation.invitation, subject
+                        )
+                        return self._issued(issued)
                     self.invitations.revoke(state, operation.project, operation.invitation)
+                except InvitationRedeemedError:
+                    raise OperationRefusedError(
+                        409, "the invitation was already redeemed"
+                    ) from None
                 except LookupError:
-                    raise OperationRefusedError(404, "no open invitation") from None
+                    raise OperationRefusedError(404, _NO_OPEN_INVITATION) from None
             if isinstance(operation, CreateProject):
                 state.create_project(
                     Project(
@@ -477,14 +490,15 @@ class Operations:
     ) -> dict[str, object]:
         if self.invitations is None:
             raise OperationRefusedError(403, "invitations are not offered")
-        refusal = self.invitations.binding_refusal(operation.email, operation.any_email)
-        if refusal is not None:
-            raise OperationRefusedError(422, refusal)
         if not state.has_project(operation.project):
             raise OperationRefusedError(404, "unknown project")
         issued = self.invitations.create(
             state, operation.project, operation.role, operation.email, inviter
         )
+        return self._issued(issued)
+
+    @staticmethod
+    def _issued(issued: Issued) -> dict[str, object]:
         return {
             "invitation": {
                 "id": issued.invitation,
@@ -516,13 +530,8 @@ class Operations:
         try:
             if isinstance(operation, LaunchSession):
                 details["session"] = self._launches.prepare(subject, operation.project).session
-            elif isinstance(operation, StopSession):
-                self._launches.stop(subject, operation.project)
             else:
                 self._launches.delete(subject, operation.project)
-        except NoSessionError:
-            complete("refused", "no session")
-            raise OperationRefusedError(404, "no session") from None
         except NotAMemberError:
             complete("refused", "not a member of the project")
             raise OperationRefusedError(403, "not a member of the project") from None
