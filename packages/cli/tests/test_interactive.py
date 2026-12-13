@@ -12,7 +12,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from textual.containers import Vertical
@@ -377,6 +377,42 @@ def test_terminal_ignores_a_worker_result_after_app_exit(tmp_path: Path, close_l
         gateway.stop()
     assert returned.is_set()
     assert not applied.is_set()
+
+
+def test_terminal_ignores_a_worker_result_before_mount(tmp_path: Path) -> None:
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={})
+    app = HeartwoodTerminalApp(InteractiveSession(gateway, session_id="shutdown"))
+    apply_result = Mock()
+
+    try:
+        app._finish_from_worker(apply_result)
+    finally:
+        gateway.stop()
+
+    apply_result.assert_not_called()
+
+
+def test_terminal_propagates_worker_scheduling_failure_on_open_loop(tmp_path: Path) -> None:
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={})
+    app = HeartwoodTerminalApp(InteractiveSession(gateway, session_id="shutdown"))
+    error = RuntimeError("Worker result scheduling failed.")
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        apply_result = Mock()
+        with (
+            patch.object(app, "_worker_result_loop", loop),
+            patch.object(loop, "call_soon_threadsafe", side_effect=error),
+            pytest.raises(RuntimeError) as raised,
+        ):
+            app._finish_from_worker(apply_result)
+        assert raised.value is error
+        apply_result.assert_not_called()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        gateway.stop()
 
 
 def test_terminal_activity_status_is_not_refreshed_during_shutdown(tmp_path: Path) -> None:
