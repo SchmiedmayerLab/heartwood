@@ -1448,26 +1448,51 @@ def test_kubernetes_worker_container_is_never_restarted(
     try:
         ready = fixture.control.wait_ready(name, workspace=WORKSPACE, timeout_seconds=240)
         assert ready.id == sandbox_id
-        spec = json.loads(fixture.outside("get", "pod", pod, "--output=json"))["spec"]
+        workload = json.loads(fixture.outside("get", "pod", pod, "--output=json"))
+        spec = workload["spec"]
         assert spec["restartPolicy"] == "Never"
+        pod_uid = workload["metadata"]["uid"]
+
+        def agent_status(observed: dict[str, Any]) -> dict[str, Any]:
+            assert observed["metadata"]["uid"] == pod_uid, "the workload pod was replaced"
+            statuses: list[dict[str, Any]] = observed["status"]["containerStatuses"]
+            (status,) = (item for item in statuses if item["name"] == "agent")
+            return status
+
         with contextlib.suppress(grpc.RpcError):
             fixture.exec(name, [PYTHON, "-I", "-c", _EXHAUST_MEMORY], timeout=120)
         agent: dict[str, Any] = {}
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
-            status = json.loads(fixture.outside("get", "pod", pod, "--output=json"))["status"]
-            (agent,) = [item for item in status["containerStatuses"] if item["name"] == "agent"]
+            agent = agent_status(json.loads(fixture.outside("get", "pod", pod, "--output=json")))
             if "terminated" in agent["state"]:
                 break
             time.sleep(2)
-        assert "terminated" in agent["state"], agent
-        # The container stays ended, and the gateway no longer reports the sandbox ready.
-        time.sleep(30)
-        status = json.loads(fixture.outside("get", "pod", pod, "--output=json"))["status"]
-        (agent,) = [item for item in status["containerStatuses"] if item["name"] == "agent"]
+        assert agent.get("state", {}).get("terminated", {}).get("reason") == "OOMKilled", agent
         assert agent["restartCount"] == 0, agent
-        assert agent["state"].get("terminated", {}).get("reason") == "OOMKilled", agent
-        phase = fixture.control.get(name, workspace=WORKSPACE).phase
+
+        # Suspending the sandbox may remove its terminated workload before this check.
+        time.sleep(30)
+        observed = fixture.outside("get", "pod", pod, "--ignore-not-found", "--output=json")
+        if observed:
+            final_agent = agent_status(json.loads(observed))
+            assert final_agent["restartCount"] == 0, final_agent
+            termination = final_agent["state"].get("terminated", {})
+            assert termination.get("reason") == "OOMKilled", final_agent
+        else:
+            (owner,) = (
+                item
+                for item in workload["metadata"]["ownerReferences"]
+                if item["kind"] == "Sandbox" and item.get("controller") is True
+            )
+            sandbox = json.loads(
+                fixture.outside("get", "sandboxes.agents.x-k8s.io", owner["name"], "--output=json")
+            )
+            assert sandbox["metadata"]["uid"] == owner["uid"], "the sandbox resource was replaced"
+            assert sandbox["spec"]["operatingMode"] == "Suspended", sandbox["spec"]["operatingMode"]
+        settled = fixture.control.get(name, workspace=WORKSPACE)
+        assert settled.id == sandbox_id
+        phase = settled.phase
         assert phase != pb.SANDBOX_PHASE_READY, phase
         _evidence(
             fixture,
