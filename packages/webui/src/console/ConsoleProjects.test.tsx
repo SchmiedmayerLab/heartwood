@@ -186,11 +186,13 @@ describe("ConsoleProjects", () => {
           ([path]) => requestPath(path) === "/api/operations",
         ),
       ).toHaveLength(1);
-      expect(
-        fetchMock.mock.calls.filter(
-          ([path]) => requestPath(path) === "/api/projects",
-        ),
-      ).toHaveLength(2);
+      await vi.waitFor(() =>
+        expect(
+          fetchMock.mock.calls.filter(
+            ([path]) => requestPath(path) === "/api/projects",
+          ),
+        ).toHaveLength(2),
+      );
     },
   );
 
