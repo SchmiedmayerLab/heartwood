@@ -373,9 +373,7 @@ keycloak:
   # Empty selects the in-cluster Service URL, served with the certificate of the platform CA.
   url: ""
   # Whether the realm verifies email addresses, which needs an SMTP server configured in
-  # the realm. Invitations then name the expected verified email address unless the
-  # inviter states that anybody may redeem them. Keycloak imports the realm at its first
-  # start only, so a later change also needs the same change in the realm.
+  # the realm. Changes after initial import must also be applied to the realm.
   verifyEmail: false
 
 versitygw:
