@@ -1,0 +1,340 @@
+diff --git a/openhands-sdk/openhands/sdk/llm/llm.py b/openhands-sdk/openhands/sdk/llm/llm.py
+--- a/openhands-sdk/openhands/sdk/llm/llm.py
++++ b/openhands-sdk/openhands/sdk/llm/llm.py
+@@ -72,6 +72,8 @@
+ 
+ 
+ if TYPE_CHECKING:  # type hints only, avoid runtime import cycle
++    from openai.types.responses import FunctionToolParam
++
+     from openhands.sdk.llm.auth import SupportedVendor
+     from openhands.sdk.llm.auth.openai import OpenAIAuthMethod
+     from openhands.sdk.llm.call_context import LLMCallContext
+@@ -92,6 +94,7 @@
+     acompletion as litellm_acompletion,
+     completion as litellm_completion,
+ )
++from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
+ from litellm.exceptions import (
+     APIConnectionError,
+     BadGatewayError,
+@@ -100,6 +103,7 @@
+     ServiceUnavailableError,
+     Timeout as LiteLLMTimeout,
+ )
++from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+ from litellm.responses.main import (
+     aresponses as litellm_aresponses,
+     responses as litellm_responses,
+@@ -1307,13 +1311,64 @@
+             raw_response=resp,
+         )
+ 
++    def _requested_replay_cap(self, kwargs: dict[str, Any]) -> int | None:
++        """Capture the native direct route's proposed cap for this attempt."""
++        if self.is_subscription or kwargs.get("custom_llm_provider") != "openai":
++            return None
++        if kwargs.get("use_chat_completions_api") or kwargs["model"].startswith(
++            "chat_completions/"
++        ):
++            return None
++        if (
++            kwargs.get("base_url")
++            or kwargs.get("prompt_id")
++            or kwargs.get("mock_response")
++        ):
++            return None
++        extra = kwargs.get("extra_body") or {}
++        cap = extra.get("max_output_tokens", kwargs.get("max_output_tokens"))
++        if type(cap) is not int or cap <= 0:
++            return None
++        config = OpenAIResponsesAPIConfig()
++        if (
++            config.get_complete_url(kwargs.get("api_base"), {})
++            != "https://api.openai.com/v1/responses"
++        ):
++            return None
++        # Explicit pass-through parameters and extra_body are applied after mapping.
++        if "max_output_tokens" in extra or "max_output_tokens" in (
++            kwargs.get("allowed_openai_params") or ()
++        ):
++            return cap
++        return config.map_openai_params(
++            {"max_output_tokens": cap}, kwargs["model"], False
++        )["max_output_tokens"]
++
+     def _build_responses_result(
+-        self, resp: ResponsesAPIResponse, session: LLMSession | None = None
++        self,
++        resp: ResponsesAPIResponse,
++        session: LLMSession | None = None,
++        *,
++        requested_cap: int | None = None,
+     ) -> LLMResponse:
+         """Convert a raw :class:`ResponsesAPIResponse` into an :class:`LLMResponse`."""
+         if session is None:
+             session = self.session
+         message = Message.from_llm_responses_output(resp.output)
++        item = message.responses_reasoning_item
++        if item is not None and resp.usage is not None:
++            details = resp.usage.output_tokens_details
++            reasoning = details.reasoning_tokens if details is not None else None
++            item.replay_token_reserve = (
++                reasoning if reasoning is not None else resp.usage.output_tokens
++            )
++        elif (
++            item is not None
++            and requested_cap is not None
++            and resp.max_output_tokens == requested_cap
++        ):
++            # The completed response confirms the bound applied by the producer.
++            item.replay_token_reserve = requested_cap
+         return LLMResponse(
+             message=message,
+             metrics=session.metrics.get_snapshot(),
+@@ -1684,16 +1739,7 @@
+ 
+         # Convert Tool objects to Responses ToolParam
+         # (Responses path always supports function tools)
+-        resp_tools = (
+-            [
+-                t.to_responses_tool(
+-                    add_security_risk_prediction=add_security_risk_prediction,
+-                )
+-                for t in tools
+-            ]
+-            if tools
+-            else None
+-        )
++        resp_tools = self._responses_tools(tools, add_security_risk_prediction)
+ 
+         # Normalize/override Responses kwargs consistently
+         call_kwargs = select_responses_options(
+@@ -2179,13 +2225,17 @@
+             call_context=call_context,
+         )
+ 
++        requested_cap: int | None = None
++
+         @self._make_retry_decorator()
+         def _one_attempt(**retry_kwargs: Any) -> ResponsesAPIResponse:
++            nonlocal requested_cap
+             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
+             final_kwargs = {**call_kwargs, **retry_kwargs}
+             litellm_kwargs = self._build_responses_call_kwargs(
+                 input_items, instructions, resp_tools, final_kwargs
+             )
++            requested_cap = self._requested_replay_cap(litellm_kwargs)
+             ret = litellm_responses(**litellm_kwargs)
+ 
+             if isinstance(ret, ResponsesAPIResponse):
+@@ -2236,7 +2286,8 @@
+             raise AssertionError(f"Expected ResponsesAPIResponse, got {type(ret)}")
+ 
+         try:
+-            return self._build_responses_result(_one_attempt(), session)
++            response = _one_attempt()
++            return self._build_responses_result(response, session, requested_cap=requested_cap)
+         except Exception as e:
+             # If the prompt cache content is too small for the provider's
+             # minimum token threshold (e.g., Vertex AI requires ≥4096 tokens),
+@@ -2346,11 +2397,14 @@
+             call_context=call_context,
+         )
+ 
++        requested_cap: int | None = None
++
+         @self._make_retry_decorator()
+         @self._async_hard_timeout_decorator()
+         async def _one_attempt(
+             **retry_kwargs: Any,
+         ) -> ResponsesAPIResponse:
++            nonlocal requested_cap
+             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
+             final_kwargs = {**call_kwargs, **retry_kwargs}
+             auth_values = await self._aget_litellm_auth_values()
+@@ -2361,6 +2415,7 @@
+                 final_kwargs,
+                 auth_values=auth_values,
+             )
++            requested_cap = self._requested_replay_cap(litellm_kwargs)
+             ret = await litellm_aresponses(**litellm_kwargs)
+ 
+             if isinstance(ret, ResponsesAPIResponse):
+@@ -2430,7 +2485,10 @@
+             raise AssertionError(f"Expected ResponsesAPIResponse, got {type(ret)}")
+ 
+         try:
+-            return self._build_responses_result(await _one_attempt(), session)
++            response = await _one_attempt()
++            return self._build_responses_result(
++                response, session, requested_cap=requested_cap
++            )
+         except Exception as e:
+             # If the prompt cache content is too small for the provider's
+             # minimum token threshold (e.g., Vertex AI requires ≥4096 tokens),
+@@ -3303,12 +3361,98 @@
+         )
+         return self._build_responses_payload(msgs)
+ 
++    @staticmethod
++    def _responses_tools(
++        tools: Sequence[ToolDefinition] | None, add_security_risk_prediction: bool
++    ) -> list[FunctionToolParam] | None:
++        return [
++            tool.to_responses_tool(
++                add_security_risk_prediction=add_security_risk_prediction
++            )
++            for tool in tools or ()
++        ] or None
++
++    def _estimate_responses_tokens(
++        self,
++        messages: list[Message],
++        tools: Sequence[ToolDefinition] | None,
++        add_security_risk_prediction: bool,
++    ) -> int:
++        """Estimate visible request framing and reserve usage for replayed reasoning.
++
++        Reasoning usage describes its producing response. The provider decides how
++        much to reuse on this input. Older opaque items without usage have no
++        local estimate. Zero follows get_token_count's unavailable-count convention.
++        """
++        # Use dispatch's item serializer without fetching images during sizing.
++        instructions, items = self._build_responses_payload(
++            self._prepare_responses_messages(messages)
++        )
++        reasoning_items = (
++            item
++            for message in messages
++            if message.role == "assistant"
++            and (item := message.responses_reasoning_item) is not None
++            and item.id is not None
++        )
++        hidden_tokens = 0
++        media_tokens = 0
++        for item_data in items:
++            kind = item_data.get("type", "message")
++            if kind == "reasoning":
++                source = next(reasoning_items, None)
++                if (
++                    source is None
++                    or source.id != item_data["id"]
++                    or source.replay_token_reserve is None
++                ):
++                    logger.warning(
++                        "Cannot estimate replayed reasoning without producing usage or a confirmed output cap"
++                    )
++                    return 0
++                hidden_tokens += source.replay_token_reserve
++                item_data.pop("encrypted_content", None)
++            elif kind not in ("message", "function_call", "function_call_output"):
++                return 0
++            # Use LiteLLM's offline image allowance. Actual image usage depends
++            # on the provider, dimensions and detail level.
++            parts = item_data.get("output", item_data.get("content"))
++            if isinstance(parts, list):
++                for part in parts:
++                    if part.get("type") == "input_image":
++                        if DEFAULT_IMAGE_TOKEN_COUNT <= 0:
++                            return 0
++                        part.pop("image_url")
++                        media_tokens += DEFAULT_IMAGE_TOKEN_COUNT
++
++        payload = {
++            "instructions": instructions,
++            "input": items or "",
++            "tools": self._responses_tools(tools, add_security_risk_prediction),
++        }
++        visible = token_counter(
++            model=self.model,
++            text=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
++            custom_tokenizer=self._tokenizer,
++        )
++        return visible + hidden_tokens + media_tokens if visible > 0 else 0
++
+     def get_token_count(
+         self,
+         messages: list[Message],
+         tools: Sequence[ToolDefinition] | None = None,
+         add_security_risk_prediction: bool = False,
+     ) -> int:
++        if self.uses_responses_api():
++            try:
++                return self._estimate_responses_tokens(
++                    messages, tools, add_security_risk_prediction
++                )
++            except Exception:
++                logger.warning(
++                    "Could not estimate Responses input tokens for %s", self.model
++                )
++                return 0
+         logger.debug(
+             "Message objects now include serialized tool calls in token counting"
+         )
+diff --git a/openhands-sdk/openhands/sdk/llm/message.py b/openhands-sdk/openhands/sdk/llm/message.py
+--- a/openhands-sdk/openhands/sdk/llm/message.py
++++ b/openhands-sdk/openhands/sdk/llm/message.py
+@@ -159,6 +159,8 @@
+     summary: list[str] = Field(default_factory=list)
+     content: list[str] | None = Field(default=None)
+     encrypted_content: str | None = Field(default=None)
++    # Local replay estimate from the producing response. Never a wire field.
++    replay_token_reserve: int | None = Field(default=None, ge=0)
+     status: str | None = Field(default=None)
+ 
+ 
+diff --git a/openhands-sdk/openhands/sdk/llm/router/impl/multimodal.py b/openhands-sdk/openhands/sdk/llm/router/impl/multimodal.py
+--- a/openhands-sdk/openhands/sdk/llm/router/impl/multimodal.py
++++ b/openhands-sdk/openhands/sdk/llm/router/impl/multimodal.py
+@@ -28,38 +28,21 @@
+ 
+     def select_llm(self, messages: list[Message]) -> str:
+         """Select LLM based on multimodal content and token limits."""
+-        route_to_primary = False
++        if any(message.contains_image for message in messages):
++            logger.info("Routing image input to the primary model")
++            return self.PRIMARY_MODEL_KEY
+ 
+-        # Check for multimodal content in messages
+-        for message in messages:
+-            if message.contains_image:
+-                logger.info(
+-                    "Multimodal content detected in messages. "
+-                    "Routing to the primary model."
+-                )
+-                route_to_primary = True
+-
+-        # Check if `messages` exceeds context window of the secondary model
+-        # Assuming the secondary model has a lower context window limit
+-        # compared to the primary model
+-        secondary_llm = self.llms_for_routing.get(self.SECONDARY_MODEL_KEY)
+-        if secondary_llm and (
+-            secondary_llm.effective_max_input_tokens
+-            and secondary_llm.get_token_count(messages)
+-            > secondary_llm.effective_max_input_tokens
+-        ):
+-            logger.warning(
+-                f"Messages having {secondary_llm.get_token_count(messages)} tokens, exceeded secondary model's max input tokens ({secondary_llm.effective_max_input_tokens} tokens). "  # noqa: E501
+-                "Routing to the primary model."
++        secondary = self.llms_for_routing[self.SECONDARY_MODEL_KEY]
++        count = secondary.get_token_count(messages)
++        limit = secondary.effective_max_input_tokens
++        if count <= 0 or (limit is not None and count > limit):
++            logger.info(
++                "Secondary input estimate %d is unavailable or exceeds limit %s",
++                count,
++                limit,
+             )
+-            route_to_primary = True
+-
+-        if route_to_primary:
+-            logger.info("Routing to the primary model...")
+             return self.PRIMARY_MODEL_KEY
+-        else:
+-            logger.info("Routing to the secondary model...")
+-            return self.SECONDARY_MODEL_KEY
++        return self.SECONDARY_MODEL_KEY
+ 
+     @model_validator(mode="after")
+     def _validate_llms_for_routing(self) -> "MultimodalRouter":
