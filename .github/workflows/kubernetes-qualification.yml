@@ -388,9 +388,11 @@ jobs:
         working-directory: reference-platform/services
         run: |
           # A worker's deployment binds it to one qualified model.
+          # Allow CPU prompt prefill more time after the synthetic tests have run at 45 seconds.
           helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
             heartwood-platform ../chart/heartwood-platform --reuse-values \
-            --set-string hub.modelRoute.model=local-model --wait --timeout 8m
+            --set-string hub.modelRoute.model=local-model \
+            --set inference.requestTimeoutSeconds=120 --wait --timeout 8m
           uv run pytest -c pyproject.toml "${LOCAL_ROUTE_TEST}" --cluster-context kind-heartwood \
             --staging-image "${WORKER_IMAGE}" \
             --junitxml ../../test-results/kubernetes-qualification/hosted-local-route.xml
