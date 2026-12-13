@@ -26,22 +26,16 @@ def request_effects(
 ) -> tuple[str, ...]:
     """Return the effects of a requested change against its ``basis``.
 
-    An invitation names whether it is bound to an email address, never the address, by
-    ``email`` or, once redacted, by ``email_bound``. ``unit`` is the denomination of
+    Invitation effects leave the recipient address out. ``unit`` is the denomination of
     allocations.
     """
     kind, project = change["kind"], change["project"]
     if kind == "project.request":
         return (f"Project {project} is created with the requester as its owner.",)
     if kind == "member.invite":
-        bound = change.get("email") is not None or change.get("email_bound") is True
         return (
             f"An invitation to {project} as {_article(change.get('role'))} is issued, which"
-            + (
-                " the verified email address it is bound to redeems once."
-                if bound
-                else " anybody who presents its code redeems once."
-            ),
+            " a person with the named verified email address can redeem once.",
         )
     if kind == "allocation.request":
         return (

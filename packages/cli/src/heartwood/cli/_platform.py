@@ -6,13 +6,9 @@
 
 """Platform sessions and request decisions from a terminal, through the platform console.
 
-Each command signs in with its own device grant for the console's scope alone, keeps the
-access token in memory while it runs and stores nothing. The console answers with the
-person's projects and sessions in the platform projection. A session change prints the
-operation that the projection offers with its effects, as the console page shows them,
-and sends that operation unchanged after the person confirms it at the terminal. A
-decision on a request also needs a terminal, and its device grant is the fresh sign-in
-that the platform's recent sign-in bound checks.
+Routine commands refresh a sign-in from the operating system credential store. Decisions
+always start their own in-memory device sign-in. The platform enforces the recent
+sign-in bound for decisions and administrator changes.
 """
 
 from __future__ import annotations
@@ -29,11 +25,23 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from heartwood.cli._identity import (
+    DeviceEndpoints,
+    DeviceTokens,
     IdentityTokenError,
     _client,
-    device_access_token,
+    device_endpoints,
+    device_tokens,
+    endpoint_origin,
+    parse_endpoint,
     printable,
     read_bounded,
+    refresh_device_tokens,
+    url_contains_secret,
+    validate_issuer,
+)
+from heartwood.cli._platform_credentials import (
+    PlatformCredentialError,
+    platform_credentials,
 )
 from heartwood.gateway import display_safe_text
 from heartwood.gateway._transport import require_protected_transport
@@ -111,40 +119,56 @@ class _WaitingRequests(BaseModel):
 
 def configure_platform(parser: argparse.ArgumentParser) -> None:
     """Attach the commands that manage the person's platform sessions and decide requests."""
+    parser.set_defaults(ephemeral=False)
     connection = argparse.ArgumentParser(add_help=False)
     connection.add_argument(
         "--console", required=True, help="Origin of the platform console, such as https://host."
     )
     connection.add_argument("--issuer", required=True, help="OpenID Connect issuer URL.")
     connection.add_argument("--client-id", required=True, help="Public client of this command.")
-    connection.add_argument(
+    authentication = argparse.ArgumentParser(add_help=False, parents=[connection])
+    authentication.add_argument(
         "--ca-file", type=Path, help="PEM certificate authorities for the provider and console."
     )
-    connection.add_argument(
+    authentication.add_argument(
         "--timeout",
         type=float,
         default=600.0,
         help="Seconds to wait for the sign-in; the provider's code lifetime also applies.",
     )
+    routine = argparse.ArgumentParser(add_help=False, parents=[authentication])
+    routine.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Run a device sign-in in memory without accessing the credential store.",
+    )
     commands = parser.add_subparsers(
         dest="platform_command", required=True, metavar="<platform-command>"
     )
     commands.add_parser(
-        "projects", parents=[connection], help="List your projects and what each offers now."
+        "sign-in", parents=[authentication], help="Establish or renew the cached platform sign-in."
     )
-    commands.add_parser("sessions", parents=[connection], help="List your sessions and states.")
+    commands.add_parser(
+        "sign-out",
+        parents=[connection],
+        help="Remove the platform's cached sign-in on this device.",
+    )
+    commands.add_parser(
+        "projects", parents=[routine], help="List your projects and what each offers now."
+    )
+    commands.add_parser("sessions", parents=[routine], help="List your sessions and states.")
     for name, summary in (
         ("launch", "Launch your session in a project after confirming the proposal."),
         ("stop", "Stop your session in a project after confirming the proposal."),
         ("delete", "Delete your session in a project after confirming the proposal."),
     ):
-        commands.add_parser(name, parents=[connection], help=summary).add_argument("project")
+        commands.add_parser(name, parents=[routine], help=summary).add_argument("project")
     commands.add_parser(
-        "requests", parents=[connection], help="List the requests that wait for your decision."
+        "requests", parents=[routine], help="List the requests that wait for your decision."
     )
     decide = commands.add_parser(
         "decide",
-        parents=[connection],
+        parents=[authentication],
         help="Approve or deny a request after a fresh sign-in and confirmation at a terminal.",
     )
     decide.add_argument("request", type=_request_number, metavar="REQUEST")
@@ -158,7 +182,7 @@ def _request_number(value: str) -> int:
 
 
 def handle_platform(args: argparse.Namespace) -> int:
-    """Run one platform command with its own device sign-in; nothing is stored."""
+    """Run one platform command using a cached or fresh device sign-in."""
     command = args.platform_command
     changing = command in _KINDS or command == "decide"
     if changing and not sys.stdin.isatty():
@@ -170,27 +194,35 @@ def handle_platform(args: argparse.Namespace) -> int:
         return 1
     try:
         console = _console_origin(args.console)
+        validate_issuer(args.issuer)
+        if command == "sign-out":
+            with platform_credentials(console, args.issuer, args.client_id, SCOPES) as credentials:
+                credentials.delete()
+            print("Signed out of the platform CLI on this device.")
+            return 0
         if command == "decide":
             print(_FRESH_SIGN_IN, file=sys.stderr)
         with _client(args.ca_file) as http:
-            token = device_access_token(
-                http,
-                issuer=args.issuer,
-                client_id=args.client_id,
-                scopes=list(SCOPES),
-                timeout_seconds=args.timeout,
-            )
+            token = _access_token(http, args, console, fresh=command == "decide" or args.ephemeral)
+            if command == "sign-in":
+                print("Signed in to the platform CLI.")
+                return 0
             api = _Console(http, console, token)
             if command == "projects":
-                print(format_projects(api.projection()))
+                print(api.redact(format_projects(api.projection())))
             elif command == "sessions":
-                print(format_sessions(api.projection()))
+                print(api.redact(format_sessions(api.projection())))
             elif command == "requests":
-                print(format_requests(api.waiting()))
+                print(api.redact(format_requests(api.waiting())))
             elif command in _KINDS:
                 _operate(api, _KINDS[command], args.project)
             else:
                 _decide(api, args.request, args.decision)
+    except PlatformCredentialError as error:
+        print(f"Platform sign-in storage failed: {error}.", file=sys.stderr)
+        if command != "sign-out":
+            print("Use --ephemeral on a routine command for an in-memory sign-in.", file=sys.stderr)
+        return 1
     except IdentityTokenError as error:
         print(f"Sign-in failed: {error}", file=sys.stderr)
         return 1
@@ -209,6 +241,43 @@ def handle_platform(args: argparse.Namespace) -> int:
     return 0
 
 
+def _access_token(
+    http: httpx.Client, args: argparse.Namespace, console: str, *, fresh: bool
+) -> str:
+    def sign_in(endpoints: DeviceEndpoints) -> DeviceTokens:
+        return device_tokens(
+            http,
+            endpoints,
+            client_id=args.client_id,
+            scopes=list(SCOPES),
+            timeout_seconds=args.timeout,
+            include_refresh=not fresh,
+        )
+
+    if fresh:
+        return sign_in(device_endpoints(http, args.issuer)).access_token
+
+    with platform_credentials(console, args.issuer, args.client_id, SCOPES) as credentials:
+        cached = credentials.load()
+        endpoints = device_endpoints(http, args.issuer)
+        if cached is not None:
+            if not printable(cached):
+                raise PlatformCredentialError("the cached sign-in is unusable; run sign-out")
+            refreshed = refresh_device_tokens(
+                http, endpoints, client_id=args.client_id, refresh_token=cached
+            )
+            if refreshed is not None:
+                if refreshed.refresh_token is not None and refreshed.refresh_token != cached:
+                    credentials.save(refreshed.refresh_token)
+                return refreshed.access_token
+            credentials.delete()
+        tokens = sign_in(endpoints)
+        if tokens.refresh_token is None:
+            raise PlatformCredentialError("the identity provider issued no refresh credential")
+        credentials.save(tokens.refresh_token)
+        return tokens.access_token
+
+
 class _Console:
     """The console API with one command's bearer token, which never leaves this object."""
 
@@ -220,19 +289,33 @@ class _Console:
     def __repr__(self) -> str:
         return f"_Console({self._origin!r})"
 
+    def redact(self, text: str) -> str:
+        """Remove the active bearer from text, rendered JSON, and percent-encoded echoes."""
+        escaped = json.dumps(self._token)[1:-1]
+        redacted = text.replace(escaped, "[redacted]").replace(self._token, "[redacted]")
+        if not url_contains_secret(redacted, self._token):
+            return redacted
+        # Drop only the affected lines without decoding unrelated text or changing its meaning.
+        return "\n".join(
+            "[redacted]" if url_contains_secret(line, self._token) else line
+            for line in redacted.split("\n")
+        )
+
     def projection(self) -> PlatformProjection:
         _, content = self._call("GET", "/api/projects")
         try:
             return PlatformProjection.model_validate_json(content)
         except ValidationError:
-            raise PlatformCommandError("the console returned an unusable projection") from None
+            pass
+        raise PlatformCommandError("the console returned an unusable projection")
 
     def waiting(self) -> list[WaitingRequest]:
         _, content = self._call("GET", "/api/requests")
         try:
             return _WaitingRequests.model_validate_json(content).requests
         except ValidationError:
-            raise PlatformCommandError("the console returned an unusable request list") from None
+            pass
+        raise PlatformCommandError("the console returned an unusable request list")
 
     def send(self, path: str, body: str) -> dict[str, object]:
         _, content = self._call("POST", path, body)
@@ -261,27 +344,27 @@ class _Console:
             )
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.InvalidURL):
             # Nothing reached the console.
-            raise PlatformCommandError("the console could not be reached") from None
+            failure = "the console could not be reached"
         except httpx.HTTPError:
             # A change may have reached the console before the connection broke.
+            failure = "the console's answer did not arrive"
             if changing:
+                failure += f"; {_MAY_COMPLETE}"
+        else:
+            if content is None:
                 raise PlatformCommandError(
-                    f"the console's answer did not arrive; {_MAY_COMPLETE}"
-                ) from None
-            raise PlatformCommandError("the console's answer did not arrive") from None
-        if content is None:
-            raise PlatformCommandError(
-                "the console returned an unusable answer"
-                + (f"; {_MAY_COMPLETE}" if changing else "")
-            )
-        if status != 200:
-            self._refused(status, content, changing=changing)
-        return status, content
+                    "the console returned an unusable answer"
+                    + (f"; {_MAY_COMPLETE}" if changing else "")
+                )
+            if status != 200:
+                self._refused(status, content, changing=changing)
+            return status, content
+        raise PlatformCommandError(failure)
 
     def _refused(self, status: int, content: bytes, *, changing: bool) -> NoReturn:
         again = ""
         if status == 401:
-            again = "; run the command again to sign in anew"
+            again = "; run the command again. Use sign-out first to clear a cached sign-in"
         elif changing and status >= 500:
             # The console, or the route in front of it, stops waiting before a launch ends.
             again = f"; {_MAY_COMPLETE}"
@@ -292,42 +375,32 @@ class _Console:
         if not isinstance(answer, dict):
             raise PlatformCommandError(f"the console answered {status}{again}")
         if status == 403 and answer.get("code") == SIGN_IN_NOT_RECENT:
-            url = answer.get("sign_in_url")
-            # Only the console's own sign-in is offered as the place to sign in again.
+            link = answer.get("sign_in_url")
+            url = (
+                parse_endpoint(link)
+                if isinstance(link, str) and len(link) <= _SIGN_IN_URL_LENGTH
+                else None
+            )
             offered = (
-                url
-                if printable(url)
-                and isinstance(url, str)
-                and len(url) <= _SIGN_IN_URL_LENGTH
-                and url.startswith(f"{self._origin}/")
+                str(url)
+                if url is not None
+                and endpoint_origin(url) == self._origin
+                and not url_contains_secret(str(url), self._token)
                 else None
             )
             raise _NotRecentError(offered)
         error = answer.get("error")
-        reason = display_safe_text(error)[:500] if isinstance(error, str) and error else None
+        reason = display_safe_text(self.redact(error))[:500] if isinstance(error, str) else ""
         raise PlatformCommandError(
             f"the console answered {status}" + (f": {reason}" if reason else "") + again
         )
 
 
 def _console_origin(value: str) -> str:
-    try:
-        parts = urlsplit(value)
-        port = parts.port
-    except ValueError:
-        port = -1
-    if (
-        port == -1
-        or parts.scheme not in {"http", "https"}
-        or not parts.hostname
-        or parts.username is not None
-        or parts.password is not None
-        or parts.path not in {"", "/"}
-        or parts.query
-        or parts.fragment
-    ):
+    url = parse_endpoint(value)
+    if url is None or urlsplit(value).path not in {"", "/"} or "?" in value:
         raise PlatformCommandError("the console is an http(s) origin without path or query")
-    origin = f"{parts.scheme}://{parts.netloc}"
+    origin = endpoint_origin(url)
     try:
         require_protected_transport(origin)
     except ValueError:
@@ -365,7 +438,7 @@ def _operate(api: _Console, kind: str, project_id: str) -> None:
             f"the platform offers no {kind} in {project_id} now; the project {state}"
         )
     body = _compact(offer.operation.model_dump(mode="json"))
-    print(format_proposal(offer), file=sys.stderr)
+    print(api.redact(format_proposal(offer)), file=sys.stderr)
     if not _confirm(f"{_TITLES[kind]} in {project_id}?"):
         print("Nothing was changed.")
         return
@@ -395,14 +468,14 @@ def _decide(api: _Console, number: int, decision: str) -> None:
             + " decides; the platform accepts only a denial from you"
         )
     body = _compact({"decision": decision})
-    print(format_decision(request, body), file=sys.stderr)
+    print(api.redact(format_decision(request, body)), file=sys.stderr)
     if not _confirm(f"{decision.capitalize()} request {number}?"):
         print("Nothing was changed.")
         return
     answer = api.send(f"/api/requests/{number}/decision", body)
     state = answer.get("state")
     print(
-        f"Request {number} is {display_safe_text(state)}."
+        f"Request {number} is {display_safe_text(api.redact(state))}."
         if isinstance(state, str)
         else f"Request {number} was decided."
     )
@@ -412,7 +485,7 @@ def _decide(api: _Console, number: int, decision: str) -> None:
     ):
         # The decision's answer is the only place where the platform shows the code.
         fields = [display_safe_text(invitation.get(name)) for name in ("id", "code", "expires_at")]
-        print(f"Invitation {fields[0]}: code {fields[1]}, expires {fields[2]}")
+        print(api.redact(f"Invitation {fields[0]}: code {fields[1]}, expires {fields[2]}"))
         print(
             "The platform shows this code only once; if it is lost, request a replacement "
             "invitation."
