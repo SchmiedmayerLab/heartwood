@@ -1190,22 +1190,25 @@ python3 deploy/qualify-kubernetes-worker.py run --cluster heartwood \
   --output test-results/kubernetes-qualification/worker
 ```
 
-Run the local-runtime outage case after the other chart tests. Set `hub.modelRoute.model` to `local-model` so the hosted worker qualifies the route used by the test.
+Run the local-runtime outage case after the other chart tests.
+Select `local-model` for the hosted worker and allow 120 seconds for CPU prompt prefill and the response.
 
 ```bash
 helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
   heartwood-platform reference-platform/chart/heartwood-platform --reuse-values \
-  --set-string hub.modelRoute.model=local-model --wait --timeout 8m
+  --set-string hub.modelRoute.model=local-model \
+  --set inference.requestTimeoutSeconds=120 --wait --timeout 8m
 (cd reference-platform/services && uv run pytest -c pyproject.toml \
   "${local_route_test}" --cluster-context kind-heartwood --staging-image "${worker}")
 ```
 
-The end-to-end suite keeps servers idle between cases. Qualify the synthetic model for it and increase the idle cull interval.
+The end-to-end suite keeps servers idle between cases. Restore the `synthetic-coder` route and the 45-second kind request deadline, and increase the idle cull interval.
 
 ```bash
 helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
   heartwood-platform reference-platform/chart/heartwood-platform --reuse-values \
-  --set-string hub.modelRoute.model=synthetic-coder --set jupyterhub.cull.timeout=3600 \
+  --set-string hub.modelRoute.model=synthetic-coder \
+  --set inference.requestTimeoutSeconds=45 --set jupyterhub.cull.timeout=3600 \
   --wait --timeout 8m
 (cd reference-platform/services && uv run pytest -c pyproject.toml \
   ../tests/cluster/test_end_to_end.py --cluster-context kind-heartwood --staging-image "${worker}")
