@@ -871,35 +871,40 @@ def test_the_control_service_creates_only_gateway_pods_of_the_admitted_shape(
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
         "metadata": {"name": f"hw-home-{gateway.session}x", "namespace": SESSIONS},
-        "spec": {
-            "accessModes": ["ReadWriteOnce"],
-            "resources": {"requests": {"storage": "1Gi"}},
-            "dataSource": {"kind": "PersistentVolumeClaim", "name": f"hw-home-{gateway.session}"},
-        },
+        "spec": claim_spec,
     }
-    _refused(gateway.browser.cluster, claim, "name no data source")
-    plain = {
-        **claim,
-        "spec": {key: value for key, value in claim["spec"].items() if key != "dataSource"},
-    }
-    for document in (
-        # Another name than hw-home-<session>.
-        {**plain, "metadata": {**plain["metadata"], "name": "hw-data-other"}},
-        # A bound volume, a selector of volumes, or a populator.
-        {**plain, "spec": {**plain["spec"], "volumeName": "pvc-other"}},
-        {**plain, "spec": {**plain["spec"], "selector": {"matchLabels": {"volume": "other"}}}},
-        {
-            **plain,
-            "spec": {
-                **plain["spec"],
-                "dataSourceRef": {
-                    "kind": "PersistentVolumeClaim",
-                    "name": f"hw-home-{gateway.session}",
-                },
-            },
-        },
+    returncode, refusal = _as_control(gateway.browser.cluster, claim)
+    assert returncode == 0, refusal
+    claim_shape = (
+        "gateway volume claims are named hw-home-<session> and name no data source or volume"
+    )
+    claim_scope = (
+        "the control service writes only objects named hw-gw-<session>, "
+        f"and volume claims named hw-home-<session>, in {SESSIONS}"
+    )
+    returncode, refusal = _as_control(
+        gateway.browser.cluster,
+        {**claim, "metadata": {**claim["metadata"], "name": "hw-data-other"}},
+    )
+    assert returncode != 0, "the wrong-prefix claim was admitted"
+    assert claim_scope in refusal or claim_shape in refusal, refusal
+    _refused(
+        gateway.browser.cluster,
+        {**claim, "metadata": {**claim["metadata"], "name": "hw-home-bad-name"}},
+        claim_shape,
+    )
+    source = {"kind": "PersistentVolumeClaim", "name": f"hw-home-{gateway.session}"}
+    for override in (
+        {"volumeName": "pvc-other"},
+        {"selector": {"matchLabels": {"volume": "other"}}},
+        {"dataSource": source},
+        {"dataSourceRef": source},
     ):
-        _refused(gateway.browser.cluster, document, "name no data source")
+        _refused(
+            gateway.browser.cluster,
+            {**claim, "spec": {**claim_spec, **override}},
+            claim_shape,
+        )
 
 
 def test_the_gateway_serves_only_https(gateway: Server, record_property: Any) -> None:  # noqa: ANN401
