@@ -125,17 +125,7 @@ def test_a_worker_admits_the_tool_and_its_calls_are_classified_as_views() -> Non
 
 @pytest.mark.parametrize(
     "native_tool_calling",
-    [
-        True,
-        pytest.param(
-            False,
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="With tools as prompt text the view tool exceeds the fixed prompt "
-                "budget of the minimum window; the remedy awaits a decision.",
-            ),
-        ),
-    ],
+    [True, False],
     ids=["native", "text"],
 )
 def test_the_agent_tools_fit_the_smallest_supported_context_window(
