@@ -228,6 +228,9 @@ SPDX-License-Identifier: MIT
 **OpenTelemetry Protocol (OTLP)**
 : A standard protocol for exporting telemetry such as logs, metrics and traces to a collector.
 
+**Operation journal**
+: The control service's hash-chained record of platform operations in the Kubernetes reference platform: an entry for each decision, applied, accepted or refused, and for the outcome of each accepted operation, with the actor's researcher identifier, the channel and the operation.
+
 **Operator-bound deployment**
 : A project started with `heartwood gateway serve --deployment` and an operator's deployment manifest, with protected state outside the research directory and optionally an isolated worker.
 
@@ -239,6 +242,9 @@ SPDX-License-Identifier: MIT
 
 **Platform job service**
 : A research MCP server that runs work, such as batch or GPU jobs, which the gateway proposes with the platform's description and estimate, sends after review, reconciles by operation identifier, and can cancel by naming an earlier operation.
+
+**Platform operation**
+: A typed change that the Kubernetes reference platform's control service authorizes, applies and journals, such as a member removal or a session launch.
 
 **Pilot evaluation**
 : A bounded trial in which a small group of researchers uses one standard research environment so the deployment can record installation, workflow, reproducibility, and support evidence before a wider rollout.

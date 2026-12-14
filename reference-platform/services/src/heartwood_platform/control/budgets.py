@@ -7,9 +7,10 @@
 """Allocations, reservations and incurred spending of the projects.
 
 Each project has one budget for each category of work, with the amount that the chart
-allocates to it. Running work holds a reservation on a budget: a session holds one on
-its project's inference budget from its first launch until its deletion, and a batch
-job holds one on its project's compute budget from its submission until its task ends.
+values or an administrator allocate to it. Running work holds a reservation on a
+budget: a session holds one on its project's inference budget from its first launch
+until its deletion, and a batch job holds one on its project's compute budget from its
+submission until its task ends.
 Settling a reservation records what the work incurred, which can exceed the reservation,
 and releases the rest. Every change is one SQLite transaction that checks availability,
 so concurrent sessions and jobs cannot reserve more than a budget holds.
@@ -227,6 +228,17 @@ class Ledger:
                         "INSERT INTO budget VALUES (?, ?, ?, ?, 1)",
                         (identifier, item.project, item.category, str(item.amount)),
                     )
+
+    @staticmethod
+    def set_allocation(connection: sqlite3.Connection, allocation: Allocation) -> None:
+        """Set the amount allocated to one budget in the caller's write transaction."""
+        identifier = budget_id(allocation.project, allocation.category)
+        connection.execute(
+            "INSERT INTO budget VALUES (?, ?, ?, ?, 1) ON CONFLICT (id) DO UPDATE"
+            " SET allocated = excluded.allocated, revision = revision + 1"
+            " WHERE allocated != excluded.allocated",
+            (identifier, allocation.project, allocation.category, str(allocation.amount)),
+        )
 
     @staticmethod
     def _balance(connection: sqlite3.Connection, row: tuple[str, str, str, str, int]) -> Balance:

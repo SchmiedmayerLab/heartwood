@@ -76,7 +76,7 @@ Upstream components are deployed unchanged or with recorded patches, and the ope
 | Heartwood gateway, `hosted-gateway-image` stage of `images/Dockerfile` | Heartwood | `heartwood-sessions` | Verifies the researcher, owns the session, launches, admits and revokes workers, and authorizes outside operations |
 | Heartwood worker image | Heartwood | Session namespace | OpenHands agent server in the workload pod |
 | Kubernetes worker adapter, `worker_kubernetes.py` | Heartwood | In the gateway | Stages inputs, reads pods for admission and checks absence after revocation, through `kubectl` |
-| Control service | Reference platform | `heartwood-platform` | Project registry, launch and session provisioning, price sheet, estimates, allocations and reservations, in one process with one SQLite database |
+| Control service | Reference platform | `heartwood-platform` | Project registry with roles, platform operations and their journal, launch and session provisioning, price sheet, estimates, allocations and reservations, in one process with one SQLite database |
 | Data service | Reference platform | `heartwood-platform` | Catalog over MCP, DRS 1.5 read endpoints and presigned object access |
 | Job service | Reference platform | `heartwood-platform` | MCP tools for batch tasks, in front of each project's TES executor |
 | Keycloak | Upstream | `heartwood-platform` | Identity provider and standard token exchange |
@@ -186,6 +186,23 @@ The exchanged token keeps the researcher's subject, carries the project client a
 The service verifies signature, issuer, expiry and audience, takes the project from `azp`, and checks membership in the registry.
 Keycloak refuses the exchange to another project's client and refuses an audience without its scope.
 
+### Platform Operations
+
+The control service changes projects, members, roles, allocations and sessions through typed platform operations, decided by one function from the registry and the kind of token alone:
+
+- A console token, which the console client `heartwood-console` obtained by token exchange for the control service, names the person; the operation names the project.
+- A project token of a session's gateway names the researcher and the project of its client and makes no direct change.
+
+A project member is a researcher or an owner, and the operator grants the administrator role by subject in the chart values.
+Administrators create projects and set allocations, owners and administrators remove members and set project roles, and members launch and delete their own sessions, administrators any session.
+In the values mode, the default, the chart values replace the registry at every start and only session operations are offered; in the managed mode the chart values seed it once and operations change it afterwards.
+
+The service journals each decision in the transaction that makes it, in the operation journal, whose entries carry the hash of the entry before them.
+Registry changes commit with their entry; member removals and session operations commit an accepted entry before they act and record the outcome in a second entry.
+The service verifies the chain at each start and does not start on a broken one; without signed checkpoints, removing the newest entries is not detected.
+Removing a member revokes the member's session as a deletion does, which deletes the member's session workspace in that project, and the control, data and job services ask the registry on every call, so they refuse the former member's tokens, which Keycloak issued earlier and which stay valid until they expire.
+`reference-platform/README.md` lists the operations and the fields of the journal.
+
 ### Worker Launch and Admission
 
 The gateway launches each worker attempt through the session's OpenShell gateway, with its client certificate:
@@ -253,6 +270,10 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Internal authentication | Projected ServiceAccount tokens with one audience per service, verified by TokenReview | No client secret for internal calls |
 | Browser origins | One HTTPS host per researcher and project, under a dedicated DNS zone | Cookies and browser storage of one project's gateway are out of reach of another's |
 | Researcher names | A keyed identifier of issuer and subject in Hub user names, paths and redirect URIs | Subjects stay out of URLs and access logs |
+| Registry source | Replaced from the chart values at each start by default, or managed at runtime with a one-time seed from them | An operator keeps projects and members in values, and a platform that manages them at runtime changes them without a chart upgrade |
+| Platform authorization | One function decides each operation from the registry and the token kind; console tokens name the person and project tokens make no direct change | The console and the agent path share one decision, and no review in the console or in Heartwood grants platform authority |
+| Operation journal | Hash-chained entries in the control service's database, written in the transaction that decides an operation and verified at each start | A changed or removed entry before the newest is detected with the functions that the session audit log uses; the journal is not signed, so a party that can write the database can rewrite it or remove its newest entries |
+| Membership checks | The data and job services ask the control service on each call, the catalog tools through the launch context | A removed member is refused at once, without waiting for the expiry of tokens that Keycloak issued earlier |
 | Object store | versitygw in the cluster on kind and on GKE | One chart path and no cloud storage API or cloud identity in platform services |
 | Large datasets | Read-only Mountpoint volumes of granted, sealed versions; copy at launch for small data | Large data is not copied per session, the reader credential stays outside the worker pod, and a session reads one immutable version |
 | Job executor | Funnel, one server per project in its own namespace, behind the job service's `TesExecutor` interface | An existing GA4GH TES implementation, with per-project credentials, quota and policies; recorded patches add TLS, per-task worker credentials and the GPU count |

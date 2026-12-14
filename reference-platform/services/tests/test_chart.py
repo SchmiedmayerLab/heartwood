@@ -453,7 +453,65 @@ def test_synthetic_researchers_keep_the_subjects_of_the_registry() -> None:
     )
     members = {member for project in configuration["projects"] for member in project["members"]}
     assert subjects == members
-    assert len(subjects) == 2
+    assert len(subjects) == 3
+    assert configuration["registry_mode"] == "managed"
+    assert configuration["administrators"] == ["6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001"]
+    assert configuration["console_client"] == "heartwood-console"
+
+
+def test_the_console_client_is_confidential_and_exchanges_for_the_control_service(
+    objects: list[dict[str, Any]],
+) -> None:
+    realm = json.loads(
+        _named(objects, "ConfigMap", "keycloak-realm")["data"]["heartwood-realm.json"]
+    )
+    (console,) = [
+        client for client in realm["clients"] if client["clientId"] == "heartwood-console"
+    ]
+    assert console["publicClient"] is False
+    assert console["secret"] == "${HEARTWOOD_CONSOLE_CLIENT_SECRET}"
+    assert console["directAccessGrantsEnabled"] is False
+    assert console["serviceAccountsEnabled"] is False
+    assert console["attributes"] == {"standard.token.exchange.enabled": "true"}
+    assert console["optionalClientScopes"] == ["svc-control"]
+    assert console["redirectUris"] == [
+        "https://console.heartwood-platform.svc.cluster.local/oauth/callback"
+    ]
+    environment = {
+        variable["name"]: variable.get("valueFrom", {}).get("secretKeyRef")
+        for variable in _named(objects, "Deployment", "keycloak")["spec"]["template"]["spec"][
+            "containers"
+        ][0]["env"]
+    }
+    assert environment["HEARTWOOD_CONSOLE_CLIENT_SECRET"] == {
+        "name": "heartwood-console-keycloak",
+        "key": "client-secret",
+    }
+
+
+def test_the_values_mode_and_project_owners_reach_the_control_service() -> None:
+    output = subprocess.run(
+        [
+            *_TEMPLATE,
+            "--values",
+            str(_CHART / "values-kind.yaml"),
+            "--set",
+            "registry.mode=values",
+            "--set-json",
+            'projects=[{"id":"demo","billingAttributionRef":"grant","policyRef":"policy",'
+            '"members":["alice"],"owners":["bob"]}]',
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    objects = [item for item in yaml.safe_load_all(output) if item is not None]
+    configuration = json.loads(
+        _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    )
+    assert configuration["registry_mode"] == "values"
+    (project,) = configuration["projects"]
+    assert (project["members"], project["owners"]) == (["alice"], ["bob"])
 
 
 def test_platform_ca_certificate_is_a_certificate_authority(
@@ -1166,3 +1224,13 @@ def test_chart_passes_worker_runtime_inventory_to_control(tmp_path: Path) -> Non
         json.loads(config["data"]["configuration.json"])["hosted"]["worker"]["runtime_images"]
         == inventory
     )
+
+
+def test_the_values_mode_is_the_default() -> None:
+    configuration = json.loads(
+        _named(_render("values.yaml"), "ConfigMap", "heartwood-control")["data"][
+            "configuration.json"
+        ]
+    )
+    assert configuration["registry_mode"] == "values"
+    assert configuration["administrators"] == []

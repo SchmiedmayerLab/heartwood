@@ -14,18 +14,18 @@ import sys
 import tempfile
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Self
+from typing import Any, Literal, Self
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.applications import Starlette
 
 from heartwood_platform.common.kubernetes import Kubernetes, in_cluster_client
 from heartwood_platform.common.serving import TlsSettings, serve
 from heartwood_platform.common.subjects import Subject
 from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
-from heartwood_platform.control.app import ProjectId, create_app
+from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
 from heartwood_platform.control.hosted import (
@@ -40,21 +40,17 @@ from heartwood_platform.control.inference import (
     RouteModel,
     request_headroom,
 )
+from heartwood_platform.control.journal import Journal
 from heartwood_platform.control.keycloak import Keycloak
 from heartwood_platform.control.launch import LaunchService
 from heartwood_platform.control.litellm import LiteLLM
 from heartwood_platform.control.openshell import OpenShellProviders, ProviderRoute
+from heartwood_platform.control.operations import Amount, Operations, ProjectId, Reference
 from heartwood_platform.control.prices import PriceSheet
 from heartwood_platform.control.project_data import ProjectData, ProjectDataSettings
 from heartwood_platform.control.registry import Project, Registry
 from heartwood_platform.control.researchers import read_key, researcher_id
 from heartwood_platform.control.sessions import ApiServerAddress, Sessions, SessionSettings
-
-# The form of the references in a launch context.
-Reference = Annotated[str, StringConstraints(pattern=r"^\S{1,512}$")]
-# An amount in the denomination of the price sheet, with at most 18 integer and 12
-# fractional digits.
-Amount = Annotated[str, StringConstraints(pattern=r"^(0|[1-9][0-9]{0,17})(\.[0-9]{1,12})?$")]
 
 
 class _Settings(BaseModel):
@@ -80,6 +76,7 @@ class ProjectSettings(_Settings):
     billing_attribution_ref: Reference
     policy_ref: Reference
     members: frozenset[Subject] = frozenset()
+    owners: frozenset[Subject] = frozenset()
     # The amounts allocated to each category of the project's work.
     budgets: dict[Category, Amount] = Field(default_factory=dict)
 
@@ -172,6 +169,14 @@ class Settings(_Settings):
     sessions: SessionNamespaceSettings
     gateway_tls: GatewayTlsSettings
     projects: tuple[ProjectSettings, ...]
+    # values: the projects replace the registry at every start, and platform operations
+    # change sessions only. managed: the projects seed the registry once, and platform
+    # operations change it.
+    registry_mode: Literal["managed", "values"] = "values"
+    # Subjects that the operator grants the administrator role, in both modes.
+    administrators: frozenset[Subject] = frozenset()
+    # The client of the platform console, whose tokens name the person and no project.
+    console_client: str | None = None
     synthetic_prices: PriceSheet
     inference: InferenceSettings
     # How project data volumes are filled; without it, sessions get none.
@@ -253,19 +258,47 @@ def _inference(settings: Settings, ca_file: Path) -> ManagedInference:
     )
 
 
-def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
-    """Assemble the application from its configuration."""
-    ledger = Ledger(settings.database, settings.synthetic_prices.denomination)
-    registry = Registry(settings.database)
+def load_registry(
+    registry: Registry,
+    ledger: Ledger,
+    projects: tuple[ProjectSettings, ...],
+    administrators: frozenset[str],
+) -> None:
+    """Apply the chart values at start: administrators always, projects as the mode says.
+
+    In the values mode the projects, members, owners and budgets replace the registry's at
+    every start; in the managed mode they seed it once.
+    """
+    registry.set_administrators(administrators)
+    if not registry.needs_seed():
+        return
     registry.synchronize(
-        Project(project.id, project.billing_attribution_ref, project.policy_ref, project.members)
-        for project in settings.projects
+        Project(
+            project.id,
+            project.billing_attribution_ref,
+            project.policy_ref,
+            project.members,
+            project.owners,
+        )
+        for project in projects
     )
     ledger.synchronize(
         Allocation(project.id, category, Decimal(amount))
-        for project in settings.projects
+        for project in projects
         for category, amount in project.budgets.items()
     )
+    # Marked last, so a start that stops before this seeds again.
+    registry.mark_seeded()
+
+
+def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
+    """Assemble the application from its configuration."""
+    ledger = Ledger(settings.database, settings.synthetic_prices.denomination)
+    registry = Registry(settings.database, managed=settings.registry_mode == "managed")
+    journal = Journal(settings.database)
+    # A changed or removed journal entry stops the service before it serves.
+    journal.verify()
+    load_registry(registry, ledger, settings.projects, settings.administrators)
     client = httpx.Client(
         base_url=settings.keycloak.url,
         timeout=30,
@@ -350,10 +383,15 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
             namespaces.gateway_namespace,
         ),
     )
-    launches.reconcile_dataset_grants()
+    launches.reconcile_grants()
     return create_app(
         launches,
-        ResearcherTokens(settings.keycloak.issuer, settings.audience, keys),
+        ResearcherTokens(
+            settings.keycloak.issuer,
+            settings.audience,
+            keys,
+            console_client=settings.console_client,
+        ),
         ServiceTokens(kubernetes.review_token, settings.audience, settings.service_callers),
         settings.synthetic_prices,
         ledger,
@@ -368,6 +406,13 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
         jobs=ServiceTokens(kubernetes.review_token, settings.audience, settings.job_callers)
         if settings.job_callers
         else None,
+        operations=Operations(
+            registry,
+            journal,
+            launches,
+            ledger,
+            lambda subject: researcher_id(issuer, subject, researcher_key),
+        ),
     )
 
 

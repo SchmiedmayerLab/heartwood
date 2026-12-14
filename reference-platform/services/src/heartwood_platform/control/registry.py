@@ -4,7 +4,13 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""The project registry: projects, their members and the sessions of researchers."""
+"""The project registry: projects, their members and roles, and the sessions of researchers.
+
+A member of a project is a researcher or an owner of it. Administrators are a platform
+role that the operator grants by subject in the chart values. In the managed mode the
+chart values seed projects and members once, and later changes are platform operations;
+in the values mode the chart values replace them at every start.
+"""
 
 from __future__ import annotations
 
@@ -15,6 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS project (
@@ -25,7 +32,14 @@ CREATE TABLE IF NOT EXISTS project (
 CREATE TABLE IF NOT EXISTS member (
     project_id TEXT NOT NULL REFERENCES project (id) ON DELETE CASCADE,
     subject TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('researcher', 'owner')),
     PRIMARY KEY (project_id, subject)
+) STRICT;
+CREATE TABLE IF NOT EXISTS administrator (
+    subject TEXT PRIMARY KEY
+) STRICT;
+CREATE TABLE IF NOT EXISTS registry_seed (
+    id INTEGER PRIMARY KEY CHECK (id = 1)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS session (
     id TEXT PRIMARY KEY,
@@ -44,18 +58,30 @@ CREATE TABLE IF NOT EXISTS retiring_session (
 """
 
 
+Role = Literal["researcher", "owner"]
+
+
 class NotAMemberError(Exception):
     """The subject is not a member of the project, or the project does not exist."""
 
 
+class ExistingProjectError(Exception):
+    """The registry already holds a project with this identifier."""
+
+
 @dataclass(frozen=True)
 class Project:
-    """A platform project with its billing binding and policy."""
+    """A platform project with its billing binding, policy and members.
+
+    ``members`` are researchers of the project and ``owners`` its owners; a subject in
+    both is an owner.
+    """
 
     id: str
     billing_attribution_ref: str
     policy_ref: str
     members: frozenset[str] = frozenset()
+    owners: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -68,15 +94,104 @@ class Session:
     created_at: datetime
 
 
-class Registry:
-    """Projects, members and sessions in one SQLite database."""
+class RegistryState:
+    """The registry within one write transaction, in which a platform operation is decided.
 
-    def __init__(self, path: Path) -> None:
-        """Open the database at a path and create its tables."""
+    The decision, the change and its journal entry see one state and commit together.
+    """
+
+    def __init__(self, connection: sqlite3.Connection, *, managed: bool) -> None:
+        """Read and change the registry through an open transaction."""
+        self.connection = connection
+        # Whether projects, members and roles change at runtime, or follow the chart values.
+        self.managed = managed
+
+    def is_administrator(self, subject: str) -> bool:
+        """Return whether the operator granted a subject the administrator role."""
+        row = self.connection.execute(
+            "SELECT 1 FROM administrator WHERE subject = ?", (subject,)
+        ).fetchone()
+        return row is not None
+
+    def role(self, subject: str, project: str) -> Role | None:
+        """Return the role of a member in a project, or None for anybody else."""
+        row = self.connection.execute(
+            "SELECT role FROM member WHERE project_id = ? AND subject = ?", (project, subject)
+        ).fetchone()
+        return None if row is None else row[0]
+
+    def has_project(self, project: str) -> bool:
+        """Return whether the registry holds a project."""
+        row = self.connection.execute("SELECT 1 FROM project WHERE id = ?", (project,)).fetchone()
+        return row is not None
+
+    def create_project(self, project: Project) -> None:
+        """Add a project without members."""
+        if self.has_project(project.id):
+            raise ExistingProjectError(project.id)
+        self.connection.execute(
+            "INSERT INTO project VALUES (?, ?, ?)",
+            (project.id, project.billing_attribution_ref, project.policy_ref),
+        )
+
+    def remove_member(self, subject: str, project: str) -> None:
+        """Remove a member and mark the member's session in the project for revocation."""
+        removed = self.connection.execute(
+            "DELETE FROM member WHERE project_id = ? AND subject = ?", (project, subject)
+        )
+        if not removed.rowcount:
+            raise NotAMemberError
+        # The mark keeps the revocation going after a restart, even if it fails now.
+        self.connection.execute(
+            "INSERT OR IGNORE INTO retiring_session"
+            " SELECT id FROM session WHERE subject = ? AND project_id = ?",
+            (subject, project),
+        )
+
+    def is_retiring(self, subject: str, project: str) -> bool:
+        """Return whether a subject's session in a project awaits its revocation."""
+        row = self.connection.execute(
+            "SELECT 1 FROM retiring_session JOIN session ON session.id = session_id"
+            " WHERE subject = ? AND project_id = ?",
+            (subject, project),
+        ).fetchone()
+        return row is not None
+
+    def set_role(self, subject: str, project: str, role: Role) -> None:
+        """Give a member a role in a project."""
+        changed = self.connection.execute(
+            "UPDATE member SET role = ? WHERE project_id = ? AND subject = ?",
+            (role, project, subject),
+        )
+        if not changed.rowcount:
+            raise NotAMemberError
+
+
+class Registry:
+    """Projects, members, administrators and sessions in one SQLite database."""
+
+    def __init__(self, path: Path, *, managed: bool = True) -> None:
+        """Open the database at a path and create its tables.
+
+        ``managed`` selects the managed mode; otherwise the registry follows the chart values.
+        """
         self._path = path
+        self.managed = managed
         with self._transaction() as connection:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(member)")}
+            if columns and "role" not in columns:
+                raise ValueError(
+                    "The control database predates member roles. Move it aside and start the "
+                    "service again, which seeds a new registry from the chart values."
+                )
             for statement in _SCHEMA.split(";"):
                 connection.execute(statement)
+
+    @contextmanager
+    def change(self) -> Iterator[RegistryState]:
+        """Open one write transaction for deciding and applying a platform operation."""
+        with self._transaction() as connection:
+            yield RegistryState(connection, managed=self.managed)
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -94,9 +209,10 @@ class Registry:
             connection.close()
 
     def synchronize(self, projects: Iterable[Project]) -> None:
-        """Replace the projects and their members with the configured ones.
+        """Replace the projects, their members and roles with the configured ones.
 
-        Sessions are kept. A session of a removed member can no longer be launched.
+        Sessions are kept. A session of a removed member can no longer be launched, and
+        is revoked when the control service starts.
         """
         with self._transaction() as connection:
             connection.execute("DELETE FROM project")
@@ -106,9 +222,40 @@ class Registry:
                     (project.id, project.billing_attribution_ref, project.policy_ref),
                 )
                 connection.executemany(
-                    "INSERT INTO member VALUES (?, ?)",
-                    [(project.id, subject) for subject in sorted(project.members)],
+                    "INSERT INTO member VALUES (?, ?, ?)",
+                    [
+                        (
+                            project.id,
+                            subject,
+                            "owner" if subject in project.owners else "researcher",
+                        )
+                        for subject in sorted(project.members | project.owners)
+                    ],
                 )
+
+    def needs_seed(self) -> bool:
+        """Return whether the chart values replace projects and members at this start.
+
+        They do at every start in the values mode, and in the managed mode until the first
+        seed completed.
+        """
+        if not self.managed:
+            return True
+        with self._transaction() as connection:
+            return connection.execute("SELECT 1 FROM registry_seed").fetchone() is None
+
+    def mark_seeded(self) -> None:
+        """Record that the chart values seeded the registry, so later starts keep its changes."""
+        with self._transaction() as connection:
+            connection.execute("INSERT OR IGNORE INTO registry_seed VALUES (1)")
+
+    def set_administrators(self, subjects: Iterable[str]) -> None:
+        """Replace the administrators with the subjects that the operator named."""
+        with self._transaction() as connection:
+            connection.execute("DELETE FROM administrator")
+            connection.executemany(
+                "INSERT INTO administrator VALUES (?)", [(subject,) for subject in set(subjects)]
+            )
 
     def subjects(self) -> list[str]:
         """Return every subject that is a member of a project or holds a session."""
@@ -136,6 +283,14 @@ class Registry:
                 (subject,),
             ).fetchall()
         return [Project(*row) for row in rows]
+
+    def is_member(self, subject: str, project: str) -> bool:
+        """Return whether a subject is a member of a project."""
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM member WHERE project_id = ? AND subject = ?", (project, subject)
+            ).fetchone()
+        return row is not None
 
     def project(self, subject: str, project: str) -> Project:
         """Return a project of which the subject is a member."""

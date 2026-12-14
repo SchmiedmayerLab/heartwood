@@ -13,7 +13,7 @@ values = yaml.safe_load(Path(sys.argv[1]).read_text())
 projects = {item["id"]: item for item in values["projects"]}
 subjects = {item["username"]: item["subject"] for item in values["researchers"]}
 first, second = subjects["researcher-one"], subjects["researcher-two"]
-assert set(projects["demo"]["members"]) == {first, second}
+assert {first, second} <= set(projects["demo"]["members"])
 assert projects["other"]["members"] == projects["small"]["members"] == [first]
 projects["other"]["members"].append(second)
 print(json.dumps({"projects": values["projects"]}))

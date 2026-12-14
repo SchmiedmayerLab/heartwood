@@ -42,9 +42,12 @@ def _object(name: str, content: bytes) -> dict[str, object]:
     }
 
 
-def _catalog(
-    *, members: tuple[str, ...] = (_ALICE, _BOB), objects: dict[str, bytes] | None = None
-) -> Catalog:
+def members() -> dict[str, set[str]]:
+    """The members of the projects in the control service's registry."""
+    return {"demo": {_ALICE, _BOB}, "other": {_ALICE}}
+
+
+def _catalog(*, objects: dict[str, bytes] | None = None) -> Catalog:
     created = "2026-11-01T00:00:00+00:00"
     objects = _CONTENT if objects is None else objects
     return Catalog.model_validate(
@@ -52,7 +55,6 @@ def _catalog(
             "projects": [
                 {
                     "id": "demo",
-                    "members": members,
                     "datasets": [
                         {
                             "id": "synthetic-cohort",
@@ -65,7 +67,6 @@ def _catalog(
                 },
                 {
                     "id": "other",
-                    "members": [_ALICE],
                     "datasets": [
                         {
                             "id": "other-panel",
@@ -82,7 +83,9 @@ def _catalog(
 
 
 class Service:
-    def __init__(self, catalog: Catalog | None = None) -> None:
+    def __init__(
+        self, catalog: Catalog | None = None, registry: dict[str, set[str]] | None = None
+    ) -> None:
         self.key = SigningKey()
         self.reviews = TokenReviews()
         self.reviews.tokens["control-token"] = {
@@ -91,6 +94,8 @@ class Service:
             "user": {"username": _CONTROL},
         }
         self.catalog = _catalog() if catalog is None else catalog
+        self.members = members() if registry is None else registry
+        self.control_unavailable = False
         app = create_app(
             self.catalog,
             ResearcherTokens(ISSUER, _AUDIENCE, self.key.key_set),
@@ -101,10 +106,16 @@ class Service:
                 lambda: Credentials("data", "data-secret"),
                 lambda: _NOW,
             ),
+            self.membership,
             hostname="heartwood-data.heartwood-platform.svc.cluster.local:8443",
             platform_id="reference-platform",
         )
         self.client = TestClient(app)
+
+    def membership(self, subject: str, project: str) -> bool:
+        if self.control_unavailable:
+            raise httpx.ConnectError("control service unreachable")
+        return subject in self.members.get(project, set())
 
     def researcher(
         self, subject: str = _ALICE, project: str = "demo", **claims: object
@@ -241,6 +252,29 @@ def test_tokens_of_non_members_other_audiences_and_no_token_are_refused(service:
     assert service.client.get(path, headers=service.researcher(_BOB, "other")).status_code == 403
 
 
+def test_a_member_removed_at_the_control_service_is_refused_with_a_valid_token(
+    service: Service,
+) -> None:
+    path = "/ga4gh/drs/v1/objects/synthetic-cohort.participants.csv"
+    alice, bob = service.researcher(), service.researcher(_BOB)
+    assert service.client.get(path, headers=bob).status_code == 200
+
+    service.members["demo"].discard(_BOB)
+
+    assert service.client.get(path, headers=bob).status_code == 403
+    assert service.client.get(f"{path}/access/https", headers=bob).status_code == 403
+    assert service.client.get(path, headers=alice).status_code == 200
+
+
+def test_an_unavailable_registry_refuses_every_read(service: Service) -> None:
+    service.control_unavailable = True
+    path = "/ga4gh/drs/v1/objects/synthetic-cohort.participants.csv"
+    response = service.client.get(path, headers=service.researcher())
+    assert response.status_code == 502
+    # Volume plans do not ask back: the control service asks for them during a launch.
+    assert _plan(service, {"subject": _BOB, "project": "demo"}).status_code == 200
+
+
 def test_access_is_a_url_for_the_object_that_expires_with_its_size(service: Service) -> None:
     response = service.client.get(
         "/ga4gh/drs/v1/objects/synthetic-cohort.README.md/access/https",
@@ -290,17 +324,14 @@ def test_the_control_service_receives_the_access_plan_of_a_members_project(
 
 @pytest.mark.parametrize("subject", ["synthetic@example.test", "a" * 255])
 def test_volume_plan_accepts_supported_oidc_subjects(subject: str) -> None:
-    service = Service(_catalog(members=(subject,)))
+    service = Service(registry={"demo": {subject}})
 
     assert _plan(service, {"subject": subject, "project": "demo"}).status_code == 200
-    assert _plan(service, {"subject": subject, "project": "other"}).status_code == 403
 
 
 @pytest.mark.parametrize(
     ("token", "body", "status"),
     [
-        ("control-token", {"subject": _BOB, "project": "other"}, 403),
-        ("control-token", {"subject": _BOB, "project": "missing"}, 403),
         ("control-token", {"subject": _BOB}, 400),
         ("control-token", {"subject": _BOB, "project": "demo", "extra": 1}, 400),
         ("control-token", {"subject": " researcher-2", "project": "demo"}, 400),
@@ -310,7 +341,7 @@ def test_volume_plan_accepts_supported_oidc_subjects(subject: str) -> None:
         ("unknown", {"subject": _BOB, "project": "demo"}, 401),
     ],
 )
-def test_access_plans_are_refused_to_other_callers_and_non_members(
+def test_access_plans_are_refused_to_other_callers_and_invalid_requests(
     service: Service, token: str, body: object, status: int
 ) -> None:
     assert _plan(service, body, token).status_code == status
