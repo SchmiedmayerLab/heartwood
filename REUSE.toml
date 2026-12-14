@@ -50,6 +50,15 @@ SPDX-License-Identifier = "MIT"
 # Preserve the imported upstream files byte-for-byte.
 [[annotations]]
 path = [
+    "packages/schemas/tests/fixtures/a2ui-v1.0/*.json",
+    "packages/schemas/tests/fixtures/a2ui-v1.0/LICENSE.txt",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2024 Google LLC"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = [
     "packages/schemas/src/heartwood/schemas/upstream/mcp-tasks.schema.json",
     "packages/schemas/src/heartwood/schemas/upstream/mcp-tasks.LICENSE.txt",
 ]
@@ -64,7 +73,7 @@ SPDX-FileCopyrightText = "2026 Stanford University and the project authors (see 
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
-path = ["images/worker/candidate/conversation-admission.patch", "images/worker/candidate/dependency-compatibility.patch", "images/worker/candidate/terminal-environment.patch", "images/worker/candidate/inference-gateway-refusals.patch", "images/worker/candidate/subprocess-pty-completion.patch", "images/worker/candidate/quota-rate-limit.patch", "images/worker/candidate/action-outcome-binding.patch"]
+path = ["images/worker/candidate/conversation-admission.patch", "images/worker/candidate/dependency-compatibility.patch", "images/worker/candidate/terminal-environment.patch", "images/worker/candidate/inference-gateway-refusals.patch", "images/worker/candidate/subprocess-pty-completion.patch", "images/worker/candidate/quota-rate-limit.patch", "images/worker/candidate/action-outcome-binding.patch", "images/worker/candidate/text-tool-structured-arguments.patch", "images/worker/candidate/responses-token-accounting.patch"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = ["2026 OpenHands contributors", "2026 Stanford University and the project authors (see CONTRIBUTORS.md)"]
 SPDX-License-Identifier = "MIT"
@@ -124,19 +133,6 @@ SPDX-License-Identifier = "Apache-2.0"
 # Synthetic datasets of the reference platform, served byte for byte, so they carry no header.
 [[annotations]]
 path = ["reference-platform/chart/heartwood-platform/files/datasets/**"]
-precedence = "aggregate"
-SPDX-FileCopyrightText = "2026 Stanford University and the project authors (see CONTRIBUTORS.md)"
-SPDX-License-Identifier = "MIT"
-
-# The Zero to JupyterHub chart archive, byte for byte as the chart repository serves it.
-[[annotations]]
-path = ["reference-platform/chart/heartwood-platform/charts/jupyterhub-4.4.5.tgz"]
-precedence = "aggregate"
-SPDX-FileCopyrightText = "2017 Project Jupyter Contributors"
-SPDX-License-Identifier = "BSD-3-Clause"
-
-[[annotations]]
-path = ["reference-platform/chart/heartwood-platform/Chart.lock"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Stanford University and the project authors (see CONTRIBUTORS.md)"
 SPDX-License-Identifier = "MIT"

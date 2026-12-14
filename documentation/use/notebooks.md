@@ -84,6 +84,13 @@ session.select_action_review_mode("review-changes")
 
 See [Review Modes](actions-audit.md#review-modes) for what each mode allows and when it is available.
 
+## Agent Views
+
+`view.views` holds the views the agent presented, and `render_views(view, press=session.press)` renders them with a button for each control.
+A button sends the gateway's [control press](../architecture/views.md#control-presses) with the values of the inputs the control binds, and the gateway opens an outside operation review of the request, which you approve or reject as above.
+`session.press(view_event_id, control_id, values={...})` sends the same command, with input values by data model path, and raises `RuntimeError` with the reason when the gateway refuses the press.
+Nothing is sent to the platform before you approve the review, and the agent receives your values and the result only through the result release you approve after it.
+
 ## Read the Session
 
 | Attribute | Contents |
@@ -94,6 +101,7 @@ See [Review Modes](actions-audit.md#review-modes) for what each mode allows and 
 | `view.subagents` | Specialist work and its parent lineage |
 | `view.suggestions` | Up to two editable next-step requests, the same as in the terminal and browser |
 | `view.experiments` | Experiment records of the active session's workflow |
+| `view.session_end_notice` | The notice of the platform's session end from its notice time, with its label, detail and the minutes left, or `None` |
 
 `session.specialist_settings()` returns the same [specialist](specialists.md) catalog as the other interfaces.
 

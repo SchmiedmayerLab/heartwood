@@ -50,6 +50,8 @@ import type {
   ProjectionSuggestion,
   SessionProjection,
 } from "../types";
+import { useAllowArmed } from "./allowArming";
+import { HeartwoodView, type ViewPress } from "./HeartwoodView";
 import {
   displayBoundedSafeText,
   displaySafeText,
@@ -73,6 +75,8 @@ interface ConversationWorkspaceProps {
   onRetryApproval: (() => void) | null;
   onOpenSettings: () => void;
   onPauseToggle: () => void;
+  /** Sends a press of a control in one of the session's views. */
+  onPress: (press: ViewPress) => void;
   onPrompt: (prompt: string) => void;
   onSubmit: () => void;
 }
@@ -90,6 +94,7 @@ export const ConversationWorkspace = ({
   onRetryApproval,
   onOpenSettings,
   onPauseToggle,
+  onPress,
   onPrompt,
   onSubmit,
 }: ConversationWorkspaceProps) => {
@@ -171,6 +176,22 @@ export const ConversationWorkspace = ({
           actions={completedActions}
           actionPresentation={actionPresentation}
         />
+        {projection !== null && projection.views.length > 0 ?
+          <section
+            aria-labelledby="session-views-heading"
+            className="session-views"
+          >
+            <h2 id="session-views-heading">Views</h2>
+            {projection.views.map((view) => (
+              <HeartwoodView
+                disabled={requestStatus === "busy" || pendingApproval !== null}
+                key={view.eventId}
+                view={view}
+                onPress={onPress}
+              />
+            ))}
+          </section>
+        : null}
         {projection?.streamingText ?
           <StreamingMessage content={projection.streamingText} />
         : null}
@@ -610,6 +631,12 @@ const outsideReviewCopy = {
   },
 } as const;
 
+const pressOrigins = {
+  agent: "an agent view",
+  service: "a service view",
+  system: "a Heartwood view",
+} as const;
+
 const outsideCopyFor = (action: ProjectionActionRecord | undefined) =>
   (
     action?.details.kind === "outside-operation" ||
@@ -640,6 +667,18 @@ const OutsideReview = ({ action }: { action: ProjectionActionRecord }) => {
             <dd>{displaySafeText(details.destination)}</dd>
             <dt>Operation</dt>
             <dd>{displaySafeText(action.toolName)}</dd>
+            {details.press === null ? null : (
+              <>
+                <dt>Requested from</dt>
+                <dd>
+                  {displaySafeText(
+                    `Control ${details.press.controlId} in ${pressOrigins[details.press.origin]}`,
+                  )}
+                </dd>
+                <dt>Pressed by</dt>
+                <dd>{displaySafeText(details.press.actorId)}</dd>
+              </>
+            )}
             <dt>Inputs</dt>
             <dd>
               {details.inputs.length === 0 ?
@@ -891,6 +930,21 @@ const ApprovalRequest = ({
   useEffect(() => {
     headingRef.current?.focus();
   }, [approval.groupId]);
+  const openedByPress = approval.actions.some(
+    (action) =>
+      action.details.kind === "outside-operation" &&
+      action.details.press !== null,
+  );
+  const {
+    armed: allowArmed,
+    isArmed: allowIsArmed,
+    takesClick: allowTakesClick,
+  } = useAllowArmed(approval.groupId, openedByPress);
+  // A press of the inert Allow neither focuses it nor leaves focus on it, so a later
+  // Space or Enter cannot approve what the pointer could not.
+  const keepInertAllowUnfocused = (event: { preventDefault: () => void }) => {
+    if (!allowIsArmed()) event.preventDefault();
+  };
   const countLabel = actionCountLabel(approval.actions.length);
   const outsideCopy =
     approval.actions.length === 1 ? outsideCopyFor(approval.actions[0]) : null;
@@ -996,6 +1050,11 @@ const ApprovalRequest = ({
         </ol>
       </div>
       <div className="approval-actions">
+        {openedByPress && !retained ?
+          <p aria-live="polite" className="visually-hidden">
+            {allowArmed ? `${allowLabel} is available.` : ""}
+          </p>
+        : null}
         <Button
           aria-label={`${rejectLabel} (${countLabel})`}
           disabled={busy || !canDeny}
@@ -1016,10 +1075,22 @@ const ApprovalRequest = ({
             </Button>
           : null
         : <Button
+            aria-disabled={allowArmed ? undefined : true}
             aria-label={`${allowLabel} (${countLabel})`}
+            className={allowArmed ? undefined : "approval-allow-inert"}
             disabled={busy || !canApprove}
             size="sm"
-            onClick={() => onDecision("approve", approval)}
+            onClick={(event) => {
+              // An inert Allow stays hit-testable, so a tap can arm it and then press it.
+              // A click without a pointer, from assistive technology, has no detail.
+              if (allowTakesClick(event.detail !== 0)) {
+                onDecision("approve", approval);
+              } else {
+                headingRef.current?.focus();
+              }
+            }}
+            onMouseDown={keepInertAllowUnfocused}
+            onPointerDown={keepInertAllowUnfocused}
           >
             {allowLabel}
           </Button>

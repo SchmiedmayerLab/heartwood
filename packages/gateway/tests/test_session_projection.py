@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from heartwood.core_adapter import BackendErrorCode
@@ -15,13 +17,16 @@ from heartwood.core_adapter.action_review import AUTOMATIC_REVIEW_ACTOR
 from heartwood.core_adapter.session_activity import session_activity
 from heartwood.gateway import (
     ProjectionTaskActionDetails,
+    SessionEndNotice,
     SessionLifecycle,
     action_arguments_label,
     action_heading,
     action_review_heading,
     project_session,
+    session_end_notice,
     specialist_review_lines,
 )
+from heartwood.gateway._session_projection import projection_session_end
 from heartwood.schemas.execution import NativeTaskExecution
 from heartwood.session import EventKind, JsonValue, SessionEvent
 
@@ -2313,3 +2318,48 @@ def test_revoked_worker_with_an_unsettled_run_reports_the_replacement_blocker() 
     assert notice is not None
     assert (notice.code, notice.tone) == ("worker-replacement-unavailable", "attention")
     assert "run did not settle" in notice.detail
+
+
+def test_the_session_end_notice_shows_from_its_notice_time_and_turns_final_near_the_end() -> None:
+    end = projection_session_end(datetime(2026, 11, 20, tzinfo=UTC), 900)
+    assert project_session((), session_id="s").session_end is None
+    assert project_session((), session_id="s", session_end=end).session_end == end
+
+    def at(minutes: float) -> SessionEndNotice | None:
+        return session_end_notice(end, end.ends_at - timedelta(minutes=minutes))
+
+    assert session_end_notice(None, end.ends_at) is None
+    assert at(15.5) is None
+    first = at(15)
+    assert first is not None
+    assert not first.final
+    assert first.label == "Session Ends at 00:00 UTC"
+    assert first.remaining == "15 minutes left"
+    assert first.text().startswith("Session Ends at 00:00 UTC: 15 minutes left. The platform")
+    final = at(4.5)
+    assert final is not None
+    assert final.final
+    # The label stays the same, so an interface can announce the final notice once.
+    assert (final.label, final.detail) == (first.label, first.detail)
+    assert final.remaining == "5 minutes left"
+    one = at(0.5)
+    assert one is not None
+    assert one.remaining == "1 minute left"
+    ended = at(0)
+    assert ended is not None
+    assert ended.final
+    assert (ended.label, ended.remaining) == ("Session Ending", None)
+    # A notice time shorter than the final one makes the first notice final.
+    short = projection_session_end(end.ends_at, 120)
+    early = session_end_notice(short, short.notice_at)
+    assert early is not None
+    assert early.final
+
+
+def test_the_session_end_notice_names_the_day_of_an_end_more_than_12_hours_ahead() -> None:
+    long = projection_session_end(datetime(2026, 11, 20, tzinfo=UTC), 20 * 3600)
+    near = session_end_notice(long, long.ends_at - timedelta(minutes=10))
+    far = session_end_notice(long, long.notice_at)
+    assert near is not None
+    assert far is not None
+    assert near.label == far.label == "Session Ends at 20 Nov 00:00 UTC"

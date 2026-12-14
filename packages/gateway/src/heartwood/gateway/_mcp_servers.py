@@ -978,6 +978,43 @@ class McpOutsideAdapter:
             operation=review,
         )
 
+    def prepare_platform_request(
+        self, operation: str, arguments: dict[str, JsonValue]
+    ) -> ExternalActionRequest:
+        """Prepare a platform request from a view control as a call of the request tool.
+
+        The request tool must be enabled for this session. Its ``change`` names the
+        request kind as ``kind`` beside the control's arguments, and the platform's
+        read-only proposal tool describes it, as for a worker's call of the same tool.
+        """
+        candidates = [
+            item
+            for item in self._bound.values()
+            if item.destination.operations is not None
+            and item.destination.operations.request_tool == item.tool.name
+        ]
+        if not candidates:
+            raise ExternalActionError(
+                "the researcher has not enabled a platform request service for this session"
+            )
+        if len(candidates) > 1:
+            raise ExternalActionError(
+                "the session has several platform request services; enable one of them"
+            )
+        (bound,) = candidates
+        if self._manager.live_identity(bound) is None:
+            raise ExternalActionError(
+                f"the platform request service {bound.server.label} is no longer enabled"[:512]
+            )
+        if "kind" in arguments:
+            raise ExternalActionError("a platform request names its kind only as its operation")
+        prepared = self.prepare(bound.worker_name, {"change": {"kind": operation, **arguments}})
+        if prepared.destination == REFUSAL_DESTINATION:
+            raise ExternalActionError(json.loads(prepared.request_json)["refusal"])
+        return prepared.model_copy(
+            update={"summary": f"Send platform request {operation} to {bound.server.label}"[:512]}
+        )
+
     def _refusal(self, bound: McpBoundTool, tool_name: str, reason: str) -> ExternalActionRequest:
         """Describe a refused call; once released, the agent receives the reason.
 
@@ -1392,6 +1429,8 @@ def _advance(
         settling = any(
             record.phase in {"submitting", "unknown"}
             or (record.observation is not None and not record.terminal)
+            # An open press review closes once it expires or its view is replaced.
+            or (record.phase == "proposed" and record.proposal.press is not None)
             for record in records.values()
         )
         released = _current_result_reviews(service)

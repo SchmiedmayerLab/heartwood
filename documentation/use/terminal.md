@@ -75,6 +75,7 @@ In a project without Git, it shows only successful file changes from typed file-
 | `/allow` | Allow the complete pending action set once |
 | `/reject` | Reject the complete pending action set, or withdraw an approval that was recorded but not sent |
 | `/retry` | Resend the approval this terminal recorded but could not send, as the same command |
+| `/press VIEW CONTROL [INPUT=VALUE ...]` | Press a control of an [agent view](../architecture/views.md#control-presses), numbered as under **Views**, with the inputs set by their identifier, or inside a template by their data model path: text as written, `yes` or `no` for a checkbox, option values separated by commas for a choice; the gateway opens an outside operation review of the request; the press is refused when the numbered view changed since the terminal showed it |
 | `/pause` | Pause active work |
 | `/resume` | Resume a paused session |
 | `/specialists` | Show the [research specialists](specialists.md) available to the agent |

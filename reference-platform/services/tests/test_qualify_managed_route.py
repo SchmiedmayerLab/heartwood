@@ -76,13 +76,13 @@ def _render(values: dict[str, Any], tmp_path: Path) -> list[dict[str, Any]]:
         "images.litellm": f"registry.example.test/litellm{digest}",
         "images.modelRuntime": f"registry.example.test/runtime{digest}",
         "images.funnel": f"registry.example.test/funnel{digest}",
-        "hub.worker.image": f"registry.example.test/worker{digest}",
+        "control.worker.image": f"registry.example.test/worker{digest}",
     }
     command = ["helm", "template", "heartwood-platform", str(_CHART)]
     command += ["--namespace", "heartwood-platform", "--values", str(path)]
     for key, value in images.items():
         command += ["--set", f"{key}={value}"]
-    command += ["--set-json", 'hub.modelRoute.binaries=["/opt/heartwood/bin/python"]']
+    command += ["--set-json", 'control.modelRoute.binaries=["/opt/heartwood/bin/python"]']
     command += ["--set-json", 'sessions.apiServer=[{"cidr":"10.96.0.1/32","port":443}]']
     output = subprocess.run(command, check=True, capture_output=True, text=True).stdout
     return [item for item in yaml.safe_load_all(output) if item is not None]
@@ -233,20 +233,20 @@ def test_the_record_names_the_first_failed_step() -> None:
 def test_the_record_names_the_deployed_images() -> None:
     values: dict[str, Any] = {
         "images": {"litellm": "registry.test/litellm@sha256:" + "1" * 64, "funnel": "f"},
-        "hub": {"worker": {"image": "registry.test/worker@sha256:" + "2" * 64}},
+        "control": {"worker": {"image": "registry.test/worker@sha256:" + "2" * 64}},
     }
     assert qualifier.deployed_images(values) == {
-        "hub.modelRoute.binaries": "[]",
-        "hub.worker.image": "registry.test/worker@sha256:" + "2" * 64,
+        "control.modelRoute.binaries": "[]",
+        "control.worker.image": "registry.test/worker@sha256:" + "2" * 64,
         "images.funnel": "f",
         "images.litellm": "registry.test/litellm@sha256:" + "1" * 64,
         "sessions.stagingImages": "[]",
     }
     values["sessions"] = {"stagingImages": ["registry.test/worker@sha256:" + "2" * 64]}
-    values["hub"]["modelRoute"] = {"binaries": ["/opt/heartwood/bin/python"]}
+    values["control"]["modelRoute"] = {"binaries": ["/opt/heartwood/bin/python"]}
     images = qualifier.deployed_images(values)
     assert json.loads(images["sessions.stagingImages"]) == values["sessions"]["stagingImages"]
-    assert json.loads(images["hub.modelRoute.binaries"]) == ["/opt/heartwood/bin/python"]
+    assert json.loads(images["control.modelRoute.binaries"]) == ["/opt/heartwood/bin/python"]
 
 
 def test_the_settled_spending_is_checked_against_the_priced_usage() -> None:

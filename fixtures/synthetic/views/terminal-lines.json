@@ -1,0 +1,121 @@
+{
+  "agent-analysis-summary": [
+    "┌ Agent view: composed by the agent, not verified by Heartwood",
+    "│ Cohort summary",
+    "│ Data: 3 samples per arm. File: results.csv was written at 10:00 with a ratio of 2:1.",
+    "│ Participants: 240",
+    "│ Validation AUC: 0.81 (+0.03 against the baseline)",
+    "│ Arm        Participants  Mean age",
+    "│ ---------  ------------  --------",
+    "│ Control    120           54.2",
+    "│ Treatment  120           53.8",
+    "│ Token budget: 12,000 tokens",
+    "│ Status:       Draft result, not released",
+    "│ - File: unavailable",
+    "│ - Experiment record: unavailable",
+    "└"
+  ],
+  "agent-request-form": [
+    "┌ Agent view: composed by the agent, not verified by Heartwood",
+    "│ Request more GPU hours",
+    "│ Additional hours [hours]: (For example 20)",
+    "│ Partitions [partition]:",
+    "│   [x] GPU = gpu",
+    "│   [ ] Large memory = large-memory",
+    "│ [ ] Notify me when decided [notify]",
+    "│ 1) Review request  [Opens a review of platform request allocation.increase]",
+    "└"
+  ],
+  "service-allocation-status": [
+    "┌ Service view from control-service: not verified by Heartwood",
+    "│ Allocation request status",
+    "│ Running: Under review",
+    "│ Review steps: 33%",
+    "│ - 2026-01-15 09:00  Request received",
+    "│ - Waiting for the owner",
+    "└"
+  ],
+  "system-allocations": [
+    "Allocations",
+    "Compute:",
+    "  GPU hours remaining: 152.5 h (of 200 h allocated)",
+    "  GPU hours used: 24%",
+    "Storage:",
+    "  Storage used: 120 GB"
+  ],
+  "system-audit": [
+    "Audit",
+    "OK: Hash chain verified",
+    "- 2026-01-15T09:00:00Z  Session started",
+    "- 2026-01-15T09:12:30Z  Action set approved",
+    "  Two file changes",
+    "- 2026-01-15T09:40:05Z  Result released",
+    "1) Export audit  [Runs command audit.export]"
+  ],
+  "system-changes": [
+    "Platform changes",
+    "Change               State     Decided",
+    "-------------------  --------  -------",
+    "allocation.increase  approved  yes",
+    "membership.invite    pending   no",
+    "Operation: unavailable"
+  ],
+  "system-files": [
+    "Project files",
+    "- File: unavailable",
+    "- File: unavailable",
+    "- File: unavailable"
+  ],
+  "system-members": [
+    "Members",
+    "Name          Role        Active",
+    "------------  ----------  ------",
+    "Researcher A  owner       yes",
+    "Researcher B  researcher  no",
+    "[Invite a member]",
+    "  Display name [invite_name]: (empty)",
+    "  Role [invite_role]:",
+    "    (•) Researcher = researcher",
+    "    ( ) Owner = owner",
+    "  Reason [invite_reason]: (empty)",
+    "  1) Review invitation  [Opens a review of platform change membership.invite]"
+  ],
+  "system-planning": [
+    "Research planning",
+    "Estimated cost: 48 allocation units (Plan revision 2)",
+    "Budget used: 35%",
+    "Artifact: unavailable"
+  ],
+  "system-project-home": [
+    "Synthetic Cohort Study",
+    "Project overview for the synthetic cohort.",
+    "OK: Gateway ready",
+    "Active sessions: 2",
+    "Project storage: 24%",
+    "Project:             synthetic-cohort",
+    "Data classification: synthetic",
+    "Owner:               Researcher A",
+    "────────────────────────────────",
+    "[Recent sessions]",
+    "  - Session: unavailable",
+    "  - Session: unavailable"
+  ],
+  "system-requests": [
+    "Requests awaiting a decision",
+    "- [Extend GPU allocation]",
+    "    Requester: Researcher B",
+    "    Reason:    Second training run for the synthetic model.",
+    "    Pending: Awaiting owner decision",
+    "    1) Review approval  [Opens a review of platform change request.approve]",
+    "    2) Review denial  [Opens a review of platform change request.deny]"
+  ],
+  "system-sessions": [
+    "Sessions",
+    "Session       Title                     State    Events",
+    "------------  ------------------------  -------  ------",
+    "session-0002  Model comparison          running  17",
+    "session-0001  Cohort summary statisti…  idle     42",
+    "- 1) Cohort summary statistics  [Runs command session.open]",
+    "- 2) Model comparison  [Runs command session.open]"
+  ]
+}

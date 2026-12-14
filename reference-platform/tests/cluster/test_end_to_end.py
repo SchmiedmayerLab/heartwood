@@ -6,15 +6,21 @@
 
 """The reference platform end to end, with two synthetic researchers.
 
-Both researchers sign in through the Hub. The first starts the servers of projects demo
-and other, the second the server of project demo. In the first researcher's demo session,
-a worker on the OpenShell Kubernetes driver follows a script of the synthetic model: it
-lists, resolves and reads the project's dataset through the data catalog and the read-only
-data volume, runs a batch job and cancels a second one through the job service. Each call
-is reviewed in the gateway before it reaches a platform service, and each result before it
-reaches the worker. The session's inference reservation is settled when its server is
-deleted, and its audit export verifies. The second researcher is refused the first
-researcher's server, data and jobs, and neither reaches another project's data or jobs.
+Both researchers sign in at the platform console and launch their sessions through the
+console's operations API: the first in projects demo and other, the second in project
+demo. When the console answers a launch with 502, 503 or 504, the test follows the
+console's projection until the session runs. Each researcher opens their gateways at the
+session hosts with the browser of the console sign-in, so both sign-ins share one Keycloak
+session. In the first researcher's demo session, a worker on the OpenShell Kubernetes
+driver follows a script of the synthetic model: it lists, resolves and reads the project's
+dataset through the data catalog and the read-only data volume, runs a batch job and
+cancels a second one through the job service. Each call is reviewed in the gateway before
+it reaches a platform service, and each result before it reaches the worker. The session's
+audit export verifies, and its inference reservation is settled when the session is
+deleted. The second researcher is refused the first researcher's session, data and jobs,
+neither researcher reaches another project's data or jobs, and each session host accepts
+only its own capability, origin and sign-in. A console sign-out ends the researcher's
+gateway sign-ins within the gateways' check interval.
 """
 
 from __future__ import annotations
@@ -32,21 +38,38 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import console
+import identity
 import pytest
-from hub import Browser, Server, error_codes, events_of, gateway_pods, pending_group, project_url
+from browser import (
+    DOMAIN,
+    SESSION_LABEL,
+    Browser,
+    Server,
+    enable_mcp_service,
+    error_codes,
+    events_of,
+    gateway_pods,
+    pending_group,
+    poll,
+)
 from identity import (
     FIRST,
     PLATFORM,
     SECOND,
     SESSIONS,
     exchange,
+    load_researcher_identifiers,
     probe,
     request,
+    researcher,
     secret,
     sign_in,
 )
 from jobs import TASK_IMAGE, store
 from kube import Cluster
+from test_console_sessions import _project
+from test_console_sign_in import _served
 
 _ROUTE = "platform-route"
 _MODEL = "synthetic-coder"
@@ -70,9 +93,12 @@ _READ = (
 _WAITING = ["finish", {"message": "Waiting for the reviewed result."}]
 
 
+_SUBJECTS = {"researcher-one": FIRST, "researcher-two": SECOND}
+
+
 @dataclass
 class Platform:
-    """The servers of both researchers."""
+    """The sessions of both researchers."""
 
     demo: Server
     other: Server
@@ -81,67 +107,113 @@ class Platform:
     reviewed: set[str] = field(default_factory=set)
 
 
-def _start(server: Server) -> None:
-    server.browser.sign_in_to_hub()
-    server.start()
+def _launch(server: Server) -> None:
+    """Launch a session through the console, wait until its host serves, and sign in.
+
+    The duration from the launch request until the route serves the session host is
+    recorded on the server and printed as one JSON line.
+    """
+    browser = server.browser
+    started = time.monotonic()
+    status, answer = console.submit_launch(
+        browser, {"kind": "session.launch", "project": server.project}
+    )
+    if answer is not None:
+        server.session = answer["session"]
+        assert answer["origin"] == f"https://{server.session}.{DOMAIN}", answer
+    else:
+
+        def running() -> dict[str, Any] | None:
+            current = _project(browser, server.project)["session"]
+            return current if current is not None and current["state"] == "running" else None
+
+        # A first launch in a project provisions its namespace and fills its data volume.
+        server.session = poll("the launched session running", running, timeout=900)["session_id"]
+    server.origin = f"https://{server.session}.{DOMAIN}"
+    server.wait_served()
+    server.startup_seconds = time.monotonic() - started
+    print(
+        json.dumps(
+            {
+                "launch": {
+                    "researcher": browser.username,
+                    "project": server.project,
+                    "status": status,
+                    "seconds": round(server.startup_seconds, 1),
+                }
+            }
+        )
+    )
+    server.capability = browser.launch(server.origin)
 
 
 @pytest.fixture(scope="module")
 def platform(cluster: Cluster, probe_image: str) -> Iterator[Platform]:
+    load_researcher_identifiers(cluster)
     with (
         probe(cluster, "hw-e2e-first", probe_image) as first_pod,
         probe(cluster, "hw-e2e-second", probe_image) as second_pod,
     ):
         first = Browser(cluster, first_pod, "researcher-one")
         second = Browser(cluster, second_pod, "researcher-two")
-        found = Platform(
-            Server(first, FIRST, "demo"),
-            Server(first, FIRST, "other"),
-            Server(second, SECOND, "demo"),
-        )
+        found = Platform(Server(first, "demo"), Server(first, "other"), Server(second, "demo"))
         try:
+            for browser in (first, second):
+                _served(browser)
+                console.sign_in(browser)
             for server in (found.demo, found.other, found.second):
-                _start(server)
+                _launch(server)
             # The first researcher's demo session uses the model route and both services.
             found.demo.connect(_ROUTE, _MODEL)
-            _enable(
-                found.demo, "catalog", _DATA, ("list_datasets", "list_objects", "resolve_object")
+            enable_mcp_service(
+                found.demo.api,
+                "catalog",
+                _DATA,
+                ("list_datasets", "list_objects", "resolve_object"),
             )
-            _enable(found.demo, "jobs", _JOBS, ("create_task", "cancel_task"))
+            enable_mcp_service(found.demo.api, "jobs", _JOBS, ("create_task", "cancel_task"))
             # Enabled tools reach the conversations created afterwards.
             found.demo.create_conversation()
             yield found
         finally:
-            for server in (found.demo, found.other, found.second):
-                server.remove()
+            # Each deletion signs in anew; a session deleted by a test is answered with 404.
+            answers = [
+                identity.delete(
+                    cluster, server.browser.pod, server.browser.username, server.project
+                )
+                for server in (found.demo, found.other, found.second)
+            ]
+            for status, answer in answers:
+                assert status == 200 or (status, answer) == (404, {"error": "no session"}), answer
 
 
 def _researcher_actor(cluster: Cluster, subject: str) -> str:
     """The actor that the gateways record for a subject, from the deployment's actor key."""
-    result = cluster.kubectl(
-        "get", f"--namespace={PLATFORM}", "configmap", "heartwood-hub", "--output=json"
-    )
-    assert result.returncode == 0, result.stderr
-    issuer = json.loads(json.loads(result.stdout)["data"]["settings.json"])["issuer"]
     key = secret(cluster, PLATFORM, "heartwood-actor-key", "actor-key").removesuffix("\n")
-    digest = hmac.new(key.encode(), f"{issuer}\0{subject}".encode(), hashlib.sha256)
-    return f"oidc-{digest.hexdigest()}"
+    message = f"{identity.issuer(cluster)}\0{subject}".encode()
+    return f"oidc-{hmac.new(key.encode(), message, hashlib.sha256).hexdigest()}"
 
 
-def test_each_researcher_starts_one_server_per_project_with_its_launch_context(
-    platform: Platform, cluster: Cluster
+def test_each_researcher_launches_one_session_per_project_with_its_launch_context(
+    platform: Platform, cluster: Cluster, record_property: Callable[[str, object], None]
 ) -> None:
     servers = (platform.demo, platform.other, platform.second)
     assert len({server.session for server in servers}) == 3
     for server in servers:
-        pod = server.pod()
-        labels = pod["metadata"]["labels"]
-        assert labels["hub.jupyter.org/username"] == server.user
-        assert labels["hub.jupyter.org/servername"] == server.project
-        # The gateway reads the platform launch context of its session.
-        context = json.loads(
-            secret(cluster, SESSIONS, f"hw-gw-{server.session}", "launch-context.json")
+        username = server.browser.username
+        record_property(
+            f"launch_seconds_{username}_{server.project}", round(server.startup_seconds, 1)
         )
+        pod = server.pod_object()
+        assert pod is not None
+        assert pod["metadata"]["name"] == server.name
+        assert pod["metadata"]["labels"][SESSION_LABEL] == server.session
+        # The gateway Secret carries the launch of the researcher's session in the project.
+        launched = json.loads(secret(cluster, SESSIONS, server.name, "launch.json"))
+        assert (launched["session"], launched["project"]) == (server.session, server.project)
+        assert launched["researcher"] == researcher(_SUBJECTS[username])
+        assert launched["redirect_uri"] == f"{server.origin}/oauth_callback"
+        context = launched["launch_context"]
         assert (context["project_id"], context["project_context_id"]) == (
             server.project,
             server.session,
@@ -152,28 +224,6 @@ def test_each_researcher_starts_one_server_per_project_with_its_launch_context(
         budgets = json.dumps(planning)
         assert server.session in budgets
         assert server.project in budgets
-
-
-def _enable(server: Server, server_id: str, url: str, tools: tuple[str, ...]) -> None:
-    """Add a platform service as a research service and enable the given tools."""
-    status, answer = server.api(
-        "POST",
-        "/settings/mcp-servers",
-        {"server_id": server_id, "label": server_id, "url": f"{url}/mcp"},
-    )
-    assert status == 200, answer
-    status, tested = server.api("POST", f"/settings/mcp-servers/{server_id}/test", {})
-    assert status == 200, tested
-    digests = {tool["name"]: tool["sha256"] for tool in tested["tools"]}
-    chosen = [{"name": name, "sha256": digests[name]} for name in tools]
-    status, answer = server.api(
-        "PUT", f"/settings/mcp-servers/{server_id}/tools", {"tools": chosen}
-    )
-    assert status == 200, answer
-    status, answer = server.api(
-        "PUT", f"/settings/mcp-servers/{server_id}/enabled", {"enabled": True}
-    )
-    assert status == 200, answer
 
 
 def _records(events: list[dict[str, Any]], kind: str) -> dict[str, dict[str, Any]]:
@@ -532,13 +582,12 @@ def _control_rows(cluster: Cluster, holder: str) -> list[tuple[str, str, str]]:
 def _tokens(cluster: Cluster, server: Server, username: str, service: str) -> str:
     """Sign a researcher in at the project client of a session; exchange for one service."""
     client_id = f"hw-proj-{server.project}"
-    client_secret = secret(cluster, SESSIONS, f"hw-gw-{server.session}", "keycloak-client-secret")
-    redirect = project_url(server.base + "/oauth_callback")
+    client_secret = secret(cluster, SESSIONS, server.name, "keycloak-client-secret")
     signed_in = sign_in(
         cluster,
         server.browser.pod,
         username=username,
-        redirect_uri=redirect,
+        redirect_uri=f"{server.origin}/oauth_callback",
         client_id=client_id,
         client_secret=client_secret,
     )
@@ -578,19 +627,16 @@ def _tool(
     return result
 
 
-def test_the_second_researcher_is_refused_the_first_researchers_server_data_and_jobs(
+def test_the_second_researcher_is_refused_the_first_researchers_session_data_and_jobs(
     platform: Platform, jobs: Jobs, cluster: Cluster
 ) -> None:
     second = platform.second
     browser = second.browser
-    # The first researcher's servers, through the Hub's API and at the gateway.
-    for project in ("demo", "other"):
-        status, _ = browser.hub_api("POST", f"/users/{platform.demo.user}/servers/{project}")
-        assert status in {403, 404}
-    status, _, body = browser.sign_in_to_gateway(platform.demo.base)
+    # The first researcher's gateway refuses the second researcher's sign-in.
+    status, _, body = browser.sign_in_to_gateway(platform.demo.origin)
     assert status == 403
     assert "HW-INGRESS-004" in body
-    status, answer = browser.api(platform.demo.base, "GET", "/sessions", None)
+    status, answer = browser.api(platform.demo.origin, "GET", "/sessions", None)
     assert status == 401, answer
 
     pod = browser.pod
@@ -718,9 +764,9 @@ def test_the_audit_export_verifies_and_names_the_keyed_actor(
         "exec",
         "--stdin",
         f"--namespace={SESSIONS}",
-        demo.pod()["metadata"]["name"],
+        demo.name,
         "-c",
-        "notebook",
+        "gateway",
         "--",
         "/opt/heartwood/.venv/bin/python",
         "-I",
@@ -742,28 +788,28 @@ def test_the_audit_export_verifies_and_names_the_keyed_actor(
         assert base64.b64encode(raw.encode()).decode() not in content
 
 
-def test_project_origins_and_logout(platform: Platform) -> None:
+def test_each_session_host_accepts_only_its_own_capability_origin_and_sign_in(
+    platform: Platform,
+) -> None:
     demo, other, second = platform.demo, platform.other, platform.second
-    origin = project_url(demo.base).split("/user/")[0]
-    assert demo.browser.get(origin + "/hub/home")[0] == 404
+    # Another session of the same researcher and another researcher's session.
     for peer in (other, second):
-        status, _ = demo.browser.api(peer.base, "GET", "/sessions", demo.capability)
+        status, _ = demo.browser.api(peer.origin, "GET", "/sessions", demo.capability)
         assert status == 401
-        status, _, _ = peer.browser.get(
-            project_url(peer.base) + "/sessions", "--header", f"Origin: {origin}"
+        status, _ = peer.browser.api(
+            peer.origin, "GET", "/sessions", peer.capability, headers=(f"Origin: {demo.origin}",)
         )
         assert status == 403
-        status, _, _ = demo.browser.get(origin + peer.base + "/sessions")
-        assert status == 404
+    # The gateway's logout ends its own sign-in, and the other session keeps its own.
     status, _ = demo.api("POST", "/logout")
     assert status == 204
     assert demo.api("GET", "/sessions")[0] == 401
     assert other.api("GET", "/sessions")[0] == 200
-    demo.capability = demo.browser.launch(demo.base)
+    demo.capability = demo.browser.launch(demo.origin)
     assert demo.api("GET", "/sessions")[0] == 200
 
 
-def test_deleting_the_server_settles_the_sessions_inference_reservation(
+def test_deleting_the_session_settles_its_inference_reservation(
     platform: Platform, cluster: Cluster
 ) -> None:
     demo = platform.demo
@@ -783,3 +829,26 @@ def test_deleting_the_server_settles_the_sessions_inference_reservation(
     assert requests >= 10
     assert requests == pytest.approx(round(requests))
     assert not gateway_pods(cluster, demo.session)
+
+
+def test_a_console_sign_out_ends_the_gateway_sign_ins_within_the_check_interval(
+    platform: Platform, cluster: Cluster
+) -> None:
+    result = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "configmap", "heartwood-control", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    configuration = json.loads(json.loads(result.stdout)["data"]["configuration.json"])
+    interval = configuration["hosted"]["session_check_seconds"]
+    for server in (platform.other, platform.second):
+        browser = server.browser
+        # The console's sign-in returns at once with the Keycloak session of the gateways'.
+        console.sign_in(browser)
+        status, answer = console.change(browser, "/api/sign-out", {}, csrf=console.csrf(browser))
+        assert (status, answer) == (200, {"signed_out": True})
+
+        def refused(server: Server = server) -> bool:
+            status, answer = server.api("GET", "/sessions")
+            return status == 401 and isinstance(answer, dict) and answer["code"] == "HW-INGRESS-004"
+
+        poll("the gateway refusing the signed-out browser", refused, timeout=interval + 30)

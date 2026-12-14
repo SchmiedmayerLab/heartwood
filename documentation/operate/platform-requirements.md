@@ -221,7 +221,7 @@ For each main-branch commit that passes native qualification and whose native ev
 
 | Image | Content | Chart value |
 |---|---|---|
-| `ghcr.io/schmiedmayerlab/heartwood-worker` | The managed worker | `hub.worker.image`, `sessions.stagingImages` |
+| `ghcr.io/schmiedmayerlab/heartwood-worker` | The managed worker | `control.worker.image`, `sessions.stagingImages` |
 | `ghcr.io/schmiedmayerlab/heartwood-runtime` | The Heartwood runtime with `llama-server` | `images.modelRuntime` |
 | `ghcr.io/schmiedmayerlab/heartwood-hosted-gateway` | The hosted Heartwood gateway | `images.hostedGateway` |
 | `ghcr.io/schmiedmayerlab/heartwood-sandbox-gateway` | The [sandbox gateway](#sandbox-gateway) build | `images.openshellGateway` |
@@ -233,7 +233,7 @@ The workflow pushes each image once under the tag `sha-<commit>` and refuses to 
 Registry tags can be moved by anyone with write access to the package, so a deployment names each image by digest.
 The images are built from the candidate wheels and the gateway build that the run qualified, with the same build steps.
 The Kubernetes qualification jobs install the published digests on kind. A successful main-branch qualification run confirms the cluster checks passed for those digests.
-For runtimes that report a platform manifest or configuration digest, supply `hub.worker.runtimeImages` from the cluster's trusted image inventory. The gateway uses the scheduled node name, container role and requested reference to select the evidence. It hashes the manifest bytes and checks the Linux/amd64 child and its config digest. Refresh the inventory when replacing nodes or rotating images. A deployment without this inventory requires the runtime to report the full requested reference.
+For runtimes that report a platform manifest or configuration digest, supply `control.worker.runtimeImages` from the cluster's trusted image inventory. The gateway uses the scheduled node name, container role and requested reference to select the evidence. It hashes the manifest bytes and checks the Linux/amd64 child and its config digest. Refresh the inventory when replacing nodes or rotating images. A deployment without this inventory requires the runtime to report the full requested reference.
 
 Each digest has a GitHub build provenance attestation of that run.
 The run's artifact `published-images-<commit>` records the digests and the worker image's interpreter, and has an attestation of its own.
@@ -255,7 +255,7 @@ Deploy the verified reference `${image}@${digest}`, never the tag.
 
 ### Sandbox Gateway
 
-Heartwood provides a sandbox gateway build: the upstream OpenShell gateway at the revision recorded in `images/worker/candidate/gateway.json`, with the patches listed there, both the Docker and the Kubernetes compute drivers, and version `0.1.9+heartwood.5`, a local version that no upstream release uses.
+Heartwood provides a sandbox gateway build: the upstream OpenShell gateway at the revision recorded in `images/worker/candidate/gateway.json`, with the patches listed there, both the Docker and the Kubernetes compute drivers, and version `0.1.9+heartwood.6`, a local version that no upstream release uses.
 An `UpdateProvider` request must carry the provider’s immutable ID and positive resource version. A changed binding causes the gateway to refuse the update.
 Native qualification runs against this build on both drivers, and revocation and cleanup claims apply to this build only.
 The patches, their purpose and the upstream change that allows their removal are listed in [Testing and Evidence](../architecture/testing.md#candidate-builds).
@@ -306,10 +306,11 @@ The revocation and cleanup evidence depends on these behaviors, which the unmodi
   The driver reports it as capability `openshell.compute.delete-awaits-provisioning`.
 - An explicit delete of a sandbox already marked as deleting calls the driver again; without it, a failed deletion stays marked as deleting, later requests are acknowledged without cleanup, and revocation times out without evidence of absence.
   The gateway reports it as capability `openshell.compute.delete-retries-deleting` on its compute driver.
-- The Kubernetes driver reports a delete that the Kubernetes API answers with a conflict as an error, because the Sandbox resource may still exist; the upstream release reports that delete as absence.
-  A missing Sandbox resource is still reported as absent.
+- The Kubernetes driver retries a resource version conflict up to twice per delete request when it can refresh the same owned Sandbox UID.
+  It reports an unresolved conflict as an error because the workload may still exist.
+  A Sandbox already absent at the initial lookup is still reported as absent.
   The driver reports capability `openshell.compute.delete-awaits-provisioning`, which Heartwood's check requires under an `openshell-kubernetes` manifest.
-  Revocation through the Kubernetes driver sends such a deletion again.
+  Revocation through the Kubernetes driver retries a deletion that still reports a conflict.
 - A deletion that finds no sandbox under a workspace and name records that name in the gateway's store and answers `ALREADY_ABSENT`.
   For 24 hours after the last such deletion, the gateway rejects a creation under that name before it asks the compute driver to create the sandbox, with status `FAILED_PRECONDITION` and reason `SANDBOX_NAME_CONFIRMED_ABSENT`.
   A creation request that was still in flight when the deletion answered therefore creates no sandbox.
@@ -332,12 +333,14 @@ The Kubernetes driver deletes a sandbox as follows, and Heartwood's revocation e
   A deletion sent while the creation call is in flight waits until that call returns or is refused with `FAILED_PRECONDITION`, and Heartwood sends it again.
   A deletion that arrives before the gateway has a record of the sandbox answers `ALREADY_ABSENT`, and the gateway then rejects the creation as described above.
 - The driver finds the Sandbox resource by its sandbox ID label and deletes it with UID and resource version preconditions.
+  It uses the workload pod name and supervisor placement from the snapshot whose conditional delete succeeds.
   It then waits a bounded time for the workload pod and checks the Sandbox resource once, and answers `COMPLETED` also when neither is confirmed gone.
   It does not wait for the supervisor pod, which can remain for its termination grace period after the gateway answers `COMPLETED`.
 - The preconditions fail with a conflict when another writer changed the Sandbox resource between the driver's lookup and its delete.
   The Agent Sandbox controller's status updates, the driver's bootstrap completion and its periodic reconciliation are such writers, mostly around pod start and readiness.
   The upstream release reports the conflict as absence: the gateway removes its record and answers `COMPLETED` while the Sandbox resource and both pods remain, a ready worker keeps running with its mounts, and no later gateway call can remove it.
-  With `kubernetes-delete-conflict.patch` the conflict is an error, the gateway keeps its record of the sandbox, and Heartwood sends the deletion again.
+  With `kubernetes-delete-conflict.patch`, the driver refreshes the version for the same owned UID and retries within the request.
+  If it cannot resolve the conflict, the gateway keeps its record of the sandbox and Heartwood sends the deletion again.
 - The driver removes a sandbox whose bootstrap never completes after a configurable grace period.
 
 Because `COMPLETED` does not show that every pod is gone, revocation through the Kubernetes driver requires that the cluster show neither the Sandbox resource nor any pod of the attempt, as described in [Worker Attempt Ownership](../architecture/system.md#worker-attempt-ownership).

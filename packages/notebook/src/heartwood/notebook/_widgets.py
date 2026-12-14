@@ -11,9 +11,10 @@ from __future__ import annotations
 import html
 import importlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from heartwood.gateway import (
     SPECIALIST_RESULT_LABEL,
@@ -34,8 +35,11 @@ from heartwood.gateway import (
     specialist_review_lines,
 )
 from heartwood.notebook._view_model import NotebookViewModel
-from heartwood.schemas import ProjectReadinessResponse
+from heartwood.schemas import JsonValue, ProjectReadinessResponse
 from heartwood.schemas.planning import PlanningProjection
+
+if TYPE_CHECKING:
+    from heartwood.notebook._views import ViewWidgetSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +276,8 @@ def _action_items(view_model: NotebookViewModel) -> tuple[str, ...]:
 
 def _runtime_items(view_model: NotebookViewModel) -> tuple[str, ...]:
     items = [f"Status: {view_model.researcher_status.label}"]
+    if (end := view_model.session_end_notice) is not None:
+        items.append(end.text())
     if view_model.researcher_notice is not None:
         items.append(f"{view_model.researcher_notice.label}: {view_model.researcher_notice.detail}")
     if view_model.usage is not None:
@@ -345,8 +351,50 @@ def render_policy(readiness: ProjectReadinessResponse) -> object:
     return _factory(widgets, "HTML")(value=_section_html(spec.title, spec.items))
 
 
-def render_widgets(view_model: NotebookViewModel) -> object:
-    """Render ``ipywidgets`` if installed, otherwise return widget specifications."""
+def build_view_specs(view_model: NotebookViewModel) -> tuple[ViewWidgetSpec, ...]:
+    """Describe the session's current views as widgets, the most recently presented last."""
+    # The view renderer builds on this module's widget loading, so it is imported here.
+    from heartwood.notebook._views import build_view_spec
+
+    return tuple(build_view_spec(view.record) for view in view_model.views)
+
+
+def render_views(
+    view_model: NotebookViewModel,
+    *,
+    press: Callable[[str, str, str, dict[str, JsonValue]], object] | None = None,
+) -> object:
+    """Render the current views with ``ipywidgets`` if installed, otherwise their specifications.
+
+    With ``press``, such as ``NotebookSession.press``, a control's button sends the view's
+    event identifier, the control, its template scope and the values of its inputs.
+    """
+    from heartwood.notebook._views import render_view
+
+    widgets = _load_widgets()
+    if widgets is None:
+        return build_view_specs(view_model)
+
+    def bound(event_id: str) -> Callable[[str, str, dict[str, JsonValue]], object] | None:
+        if press is None:
+            return None
+        return lambda control_id, scope, values: press(event_id, control_id, scope, values)
+
+    return _factory(widgets, "VBox")(
+        [render_view(view.record, press=bound(view.event_id)) for view in view_model.views]
+    )
+
+
+def render_widgets(
+    view_model: NotebookViewModel,
+    *,
+    press: Callable[[str, str, str, dict[str, JsonValue]], object] | None = None,
+) -> object:
+    """Render ``ipywidgets`` if installed, otherwise return widget specifications.
+
+    The current views follow the sections; without ``ipywidgets``, ``build_view_specs``
+    describes them. ``press`` connects their controls as in ``render_views``.
+    """
     widgets = _load_widgets()
     if widgets is None:
         return build_widget_spec(view_model)
@@ -356,6 +404,9 @@ def render_widgets(view_model: NotebookViewModel) -> object:
         html_widget(value=_section_html(spec.title, spec.items))
         for spec in build_widget_spec(view_model)
     ]
+    if view_model.views:
+        sections.append(html_widget(value="<section><h3>Views</h3></section>"))
+        sections.append(render_views(view_model, press=press))
     return vbox(sections)
 
 

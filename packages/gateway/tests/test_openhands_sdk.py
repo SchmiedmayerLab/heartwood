@@ -550,7 +550,7 @@ def test_openhands_llm_and_condenser_settings_follow_the_profile_budget() -> Non
     assert _llm_max_message_chars(profile) == 114_688
     assert _llm_max_message_chars(_local_profile()) == 30_000
     assert condenser == LLMSummarizingCondenserSettings(
-        max_tokens=21_504,
+        max_tokens=28_672,
         max_size=240,
         keep_first=2,
         retained_tail_reserve=2_048,
@@ -1734,22 +1734,21 @@ def test_real_sdk_test_llm_turn_runs_in_background_and_reconciles_once(
     ("max_input_tokens", "sdk_limit", "admitted"),
     [
         (16_384, None, False),
-        (24_576, None, False),
+        (24_576, None, True),
         (32_768, None, True),
         (None, 16_384, False),
         (None, 32_768, True),
         (None, None, False),
     ],
 )
-def test_a_fixed_prompt_above_half_the_condenser_limit_is_refused_before_any_request(
+def test_fixed_prompt_admission_uses_configured_or_resolved_input_limit(
     tmp_path: Path, max_input_tokens: int | None, sdk_limit: int | None, admitted: bool
 ) -> None:
-    # Heartwood's own tools and research services make the fixed prompt; condensation keeps
-    # it and fills the rest of half its limit with the newest events.
+    # The protected prompt includes the tools and the first researcher request.
     services = [
         ClientToolSpec(
             name=f"catalog__synthetic_{index}",
-            description="Return one synthetic catalog record. " * 40,
+            description="Return one synthetic catalog record. " * 300,
             parameters={
                 "type": "object",
                 "properties": {"identifier": {"type": "string", "description": "Record."}},
@@ -1804,8 +1803,8 @@ def test_a_fixed_prompt_above_half_the_condenser_limit_is_refused_before_any_req
             assert llm.effective_max_input_tokens == sdk_limit
             limit = sdk_limit
         else:
-            assert limit == max_input_tokens * 3 // 4
-        assert (limit is not None and fixed + 2_048 <= limit // 2) is admitted
+            assert limit == max_input_tokens
+        assert (limit is not None and fixed + 2_048 <= limit) is admitted
         if not admitted:
             error = (
                 BackendErrorCode.MODEL_CONFIGURATION_INVALID
@@ -1897,8 +1896,13 @@ def test_admitted_session_checks_a_smaller_sdk_limit_before_model_io(
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("responses_api", [False, True])
-def test_request_rechecks_prefix_after_final_route_refresh(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asynchronous: bool, responses_api: bool
+@pytest.mark.parametrize("refreshed_limit", [2_048, 16_384], ids=["fixed-prefix", "full-view"])
+def test_request_rechecks_context_after_final_route_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    responses_api: bool,
+    refreshed_limit: int,
 ) -> None:
     from openhands.sdk.context.condenser.llm_summarizing_condenser import (
         LLMSummarizingCondenser,
@@ -1911,7 +1915,7 @@ def test_request_rechecks_prefix_after_final_route_refresh(
     def refresh(current: LLM) -> None:
         nonlocal refreshes
         refreshes += 1
-        current._effective_max_input_tokens = 32_768 if refreshes == 1 else 2_048
+        current._effective_max_input_tokens = 32_768 if refreshes == 1 else refreshed_limit
 
     async def arefresh(current: LLM) -> None:
         refresh(current)
@@ -1921,7 +1925,15 @@ def test_request_rechecks_prefix_after_final_route_refresh(
 
     monkeypatch.setattr(LLM, "resolve_runtime_metadata", refresh)
     monkeypatch.setattr(LLM, "aresolve_runtime_metadata", arefresh)
-    monkeypatch.setattr(LLM, "get_token_count", lambda *_args, **_kwargs: 256)
+    monkeypatch.setattr(
+        LLM,
+        "get_token_count",
+        lambda _llm, messages, **_: (
+            20_000
+            if any("latest evidence" in str(message.content) for message in messages)
+            else 256
+        ),
+    )
     monkeypatch.setattr(LLM, "_prepare_completion_params", unexpected_request)
     monkeypatch.setattr(LLM, "_aprepare_completion_params", unexpected_request)
     monkeypatch.setattr(LLM, "_prepare_responses_params", unexpected_request)
@@ -1937,7 +1949,9 @@ def test_request_rechecks_prefix_after_final_route_refresh(
         visualizer=None,
     )
     try:
-        cast(BaseConversation, conversation).send_message("Review the evidence")
+        base = cast(BaseConversation, conversation)
+        base.send_message("Review the evidence.")
+        base.send_message("Use the latest evidence and finish the review.")
         with pytest.raises(RetainedContextBudgetError):
             _step_once(conversation, conversation._on_event, asynchronous=asynchronous)
         assert refreshes == 2
@@ -2521,7 +2535,11 @@ def test_a_stop_during_an_approved_step_never_runs_the_set_again(
         original = backend.resolve_confirmation
 
         def stop_after_dispatch(
-            *, session_id: str, action_group_id: str, approved: bool
+            *,
+            session_id: str,
+            action_group_id: str,
+            approved: bool,
+            reason: str | None = None,  # noqa: ARG001
         ) -> tuple[BackendEvent, ...]:
             original(session_id=session_id, action_group_id=action_group_id, approved=approved)
             _copy_state_during_step(service, workspace, live, stopped)
@@ -3082,6 +3100,62 @@ def test_submit_rechecks_state_when_run_stops_during_send_message(
         release.set()
         conversation.release.set()
         backend.close()
+
+
+@pytest.mark.parametrize(
+    "native_status",
+    [BackendLifecycle.RUNNING, BackendLifecycle.FINISHED],
+    ids=["running", "finished"],
+)
+def test_deferred_progress_announces_running_on_the_first_successful_batch(
+    tmp_path: Path, native_status: BackendLifecycle
+) -> None:
+    backend = _backend(
+        tmp_path, _conversation_factory(tmp_path, TestLLM.from_messages([]), tools=[])
+    )
+    service = SessionService.local_default(
+        tmp_path / "sessions", session_id="session-1", backend=backend, env={}
+    )
+    publisher = backend._event_sink
+    assert isinstance(publisher, BackendEventPublisher)
+    progress = BackendAgentMessageEvent(message="Progress", source_event_id="message")
+    native = BackendLifecycleEvent(lifecycle=native_status, source_event_id="native-lifecycle")
+    offers: list[tuple[BackendEvent, ...]] = []
+
+    def offer(batch: tuple[BackendEvent, ...]) -> bool:
+        offers.append(batch)
+        return len(offers) > 1 and publisher.try_publish_progress(batch)
+
+    backend.bind_runtime(
+        event_sink=BackendEventPublisher(publisher, offer), token_sink=lambda _: None
+    )
+    backend._announce_running = True
+    try:
+        assert backend._publish_progress((progress,)) == ()
+        assert backend._publish_progress((progress, native)) == ("message", "native-lifecycle")
+        if native_status == BackendLifecycle.RUNNING:
+            message, running = offers[1]
+            assert message == progress
+            assert isinstance(running, BackendLifecycleEvent)
+            assert running.source_event_id == native.source_event_id
+            assert running.deferred_start_source_event_id is not None
+            expected_sources = [native.source_event_id]
+        else:
+            started, *published = offers[1]
+            assert isinstance(started, BackendLifecycleEvent)
+            assert started.lifecycle == BackendLifecycle.RUNNING
+            assert started.source_event_id != native.source_event_id
+            assert published == [progress, native]
+            expected_sources = [started.source_event_id, native.source_event_id]
+        assert backend._publish_progress((native,)) == ("native-lifecycle",)
+        assert offers[2] == (native,)
+        assert [
+            event.payload["source_event_id"]
+            for event in service.replay_events()
+            if event.kind == EventKind.AGENT_LIFECYCLE_UPDATED
+        ] == expected_sources
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize("interval", ["native_return", "final_publication"])
@@ -5457,7 +5531,7 @@ def test_parent_pause_interrupts_both_native_specialist_model_calls(
 @pytest.mark.parametrize(
     ("input_limit", "condenser_limit", "diagnostic"),
     [
-        (16_384, 4096, "HW-AGENT-014"),
+        (16_384, 2048, "HW-AGENT-014"),
         (None, None, "HW-AGENT-011"),
     ],
 )

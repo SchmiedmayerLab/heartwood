@@ -151,6 +151,8 @@ checkpoint_evidence = false
 | `[[mcp_destinations]]` | Optional origins for research MCP servers; requires `[worker]`; see [MCP Destinations](#mcp-destinations) |
 | `[identity]` | Optional OpenID Connect client and researcher; required by `identity-proxy` ingress and refused with every other mode; see [Identity](#identity) |
 | `[planning]` | Optional planning service and platform launch context; requires `[identity]`; see [Planning Service](#planning-service) |
+| `[activity_listener]` | Optional listener for the platform's activity and drain calls; see [Activity Listener](#activity-listener) |
+| `[session_end]` | Optional time at which the platform stops the gateway; see [Session End](#session-end) |
 
 Any other key, at any level, is rejected.
 The manifest must be an absolute path that traverses no symbolic link, lie outside the research directory and the state root, be a regular file of at most 64 KiB owned by root or the gateway user, and not be writable by group or others.
@@ -175,12 +177,13 @@ subject = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 | Key | Requirement |
 |---|---|
 | `issuer` | Exact `iss` value of the provider's tokens and the origin the browser is sent to for sign-in |
-| `client_id` | The gateway's client at the provider; accepted tokens name it in `aud` |
+| `client_id` | The gateway's client at the provider; an accepted access token names it as its only `aud` |
 | `client_secret_file` | Absolute file that holds the client secret: printable ASCII without spaces, at most 4096 bytes, one trailing newline allowed |
 | `actor_key_file` | Absolute file that holds the deployment's actor key: a UTF-8 file of at most 4096 bytes whose content without one trailing newline is the key, at least 32 bytes long; the gateway does not start without it |
 | `subject` | The only `sub` value the gateway accepts, exactly as the provider issues it: 1 to 255 characters without control or format characters and without leading or trailing whitespace |
 | `provider_url` | Optional base URL where the gateway itself reaches the provider's discovery document, token endpoint and keys; default `issuer` |
 | `ca_file` | Optional absolute PEM file of certificate authorities that replaces the default certificate bundle for requests to the provider |
+| `session_check_seconds` | Optional interval in seconds, 1 to 3600, at which the gateway asks the provider whether the browser sign-ins in use still hold; default 30 |
 
 Commands record an actor derived from `issuer` and `subject` under the actor key, as [Researcher Identity](../operate/security.md#researcher-identity) describes, so a change of either value or of the key changes the actor of later records.
 `issuer` and `provider_url` are `http` or `https` URLs without credentials, query, fragment, whitespace or control characters.
@@ -425,6 +428,7 @@ cancel_tool = "cancel_task"
 | `capabilities_tool` | Read-only tool that declares the service's operations, their permissions and its optional capabilities; not selectable |
 | `proposal_tool` | Read-only tool that describes a submission before review; not selectable |
 | `cancel_tool` | Optional; a selectable tool that cancels an earlier operation named by `target_operation_id`; every other selectable tool submits work |
+| `request_tool` | Optional; the selectable submission tool that takes [platform requests from view controls](../architecture/views.md#control-presses), with the request as `change` |
 
 Each origin may appear once, and the section requires `[worker]`.
 Without the section, every research MCP server is refused.
@@ -456,6 +460,52 @@ audience = "heartwood-control"
 
 Without a live sign-in the planning service counts as unavailable, and an exchange the identity provider refuses counts as refused.
 The gateway reads the launch context once at start, and a changed `[planning]` table stops dispatch until the next start.
+
+### Activity Listener
+
+The `[activity_listener]` table enables a second listener with the platform's [activity and drain calls](../operate/platform-contract.md#activity-and-drain).
+Without it, the gateway serves no such listener.
+
+```toml
+[activity_listener]
+host = "0.0.0.0"
+port = 8444
+certificate_file = "/etc/heartwood/activity/tls.crt"
+key_file = "/etc/heartwood/activity/tls.key"
+client_ca_file = "/etc/heartwood/activity/ca.crt"
+client_subject = "CN=heartwood-control,O=Heartwood"
+reopen_after_seconds = 120
+```
+
+| Key | Requirement |
+|---|---|
+| `host`, `port` | Address and port the listener binds; a bind failure stops the launch |
+| `certificate_file`, `key_file` | Absolute PEM files of the listener's certificate chain and private key; the key must be unreadable by group and others |
+| `client_ca_file` | Absolute PEM file of the certificate authorities that issue the platform client's certificate |
+| `client_subject` | The client certificate's exact subject as an RFC 4514 distinguished name: the most specific attribute first, such as `CN=heartwood-control,O=Heartwood`, with no space after a comma; `openssl x509 -noout -subject -nameopt RFC2253 -in client.crt` prints it after `subject=` |
+| `reopen_after_seconds` | Optional; seconds after a `drained` answer until session commands are admitted again if the gateway keeps running, from 1 to 3600; default 120 |
+
+The three files follow the [rules for operator files](#identity), and the gateway does not start when they do not load as a TLS 1.3 server context.
+[Activity Listener](../operate/security.md#activity-listener) describes the caller authentication.
+
+### Session End
+
+The `[session_end]` table names the end of the platform's maximum session duration, at which the platform stops the gateway.
+Without it, sessions have no set end.
+
+```toml
+[session_end]
+ends_at = "2026-03-02T22:00:00Z"
+notice_seconds = 900
+```
+
+| Key | Requirement |
+|---|---|
+| `ends_at` | Time with a UTC offset, as a TOML date-time or an RFC 3339 string |
+| `notice_seconds` | Seconds before `ends_at` from which the terminal, browser and notebook show a notice of the end, from 1 to 86400 |
+
+The session projection carries the end as `sessionEnd`, with `endsAt`, `noticeAt` and `finalNoticeAt`; from `finalNoticeAt`, five minutes before the end or at `noticeAt` if that is later, the interfaces show the notice again more prominently.
+The gateway does not stop itself at that time; the platform stops it.
 
 ## Credential Binding Names
 

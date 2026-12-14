@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -447,7 +448,7 @@ def test_dependency_updates_can_resolve_the_local_workspace_sources() -> None:
     assert {rule["dependency-name"] for rule in uv["ignore"]} == set(local)
 
 
-def test_only_capable_model_acceptance_and_the_end_to_end_stage_use_the_large_runner() -> None:
+def test_large_runner_scope_for_capable_model_and_kubernetes_qualification() -> None:
     workflow_root = Path(".github/workflows")
     workflows = {
         path.name: path.read_text(encoding="utf-8") for path in workflow_root.glob("*.yml")
@@ -463,13 +464,19 @@ def test_only_capable_model_acceptance_and_the_end_to_end_stage_use_the_large_ru
     }
     large = {name for name, text in workflows.items() if "heartwood-ubuntu-large" in text}
     assert large == {"capable-model.yml", "kubernetes-qualification.yml"}
-    # In the cluster qualification only the end-to-end stage uses the large runner.
-    stages = _workflow(".github/workflows/kubernetes-qualification.yml")["jobs"]["cluster"][
-        "strategy"
-    ]["matrix"]["include"]
-    assert {entry["stage"] for entry in stages if entry["runner"] != "ubuntu-24.04"} == {
-        "end-to-end"
-    }
+    cluster = _workflow(".github/workflows/kubernetes-qualification.yml")["jobs"]["cluster"]
+    assert cluster["runs-on"] == (
+        "${{ (matrix.stage == 'end-to-end' || matrix.stage == 'worker' || (matrix.stage == 'gateways' && !inputs.release-lifetimes)) "
+        "&& 'heartwood-ubuntu-large' || 'ubuntu-24.04' }}"
+    )
+    # Full release qualification selects only gateways and keeps the standard runner.
+    assert cluster["strategy"]["matrix"]["stage"] == (
+        "${{ inputs.release-lifetimes && fromJSON('[\"gateways\"]') "
+        '|| fromJSON(\'["platform","hosted","end-to-end","gateways","worker"]\') }}'
+    )
+    lifetimes = _workflow(".github/workflows/create-release.yml")["jobs"]["gateway-lifetimes"]
+    assert lifetimes["uses"] == "./.github/workflows/kubernetes-qualification.yml"
+    assert lifetimes["with"] == {"published-images": "true", "release-lifetimes": "true"}
     capable = workflows["capable-model.yml"]
     assert capable.count("runs-on: heartwood-ubuntu-large") == 1
     assert "runs-on: ubuntu-24.04" not in capable
@@ -505,6 +512,81 @@ def test_release_gate_is_fail_fast_and_uses_readiness_check() -> None:
     assert "for attempt in" not in workflow
     assert "sleep 30" not in workflow
     assert "release-required-checks.txt" not in workflow
+
+
+@pytest.mark.parametrize("state", ["success", "failure", "in_progress", "skipped", "main advanced"])
+def test_draft_and_image_promotion_recheck_current_commit_readiness(
+    tmp_path: Path, state: str
+) -> None:
+    workflow = _workflow(".github/workflows/create-release.yml")
+    jobs = workflow["jobs"]
+    name = "Verify release readiness on the exact commit"
+    gate = next(step for step in jobs["verify"]["steps"] if step.get("name") == name)
+    for job, write in (
+        ("prepare", "Create draft GitHub Release with assets"),
+        ("publish", "Publish immutable release image tags"),
+    ):
+        assert jobs[job]["permissions"]["checks"] == "read"
+        steps = jobs[job]["steps"]
+        selected = next(i for i, step in enumerate(steps) if step.get("name") == write)
+        assert steps[selected - 1] == gate
+
+    requirements = [
+        "Release Candidate Ready",
+        "Analyze (python)",
+        "Analyze (javascript-typescript)",
+    ]
+    checks = [
+        {"name": name, "id": index, "status": "completed", "conclusion": "success"}
+        for index, name in enumerate(requirements, start=1)
+    ]
+    if state not in {"success", "main advanced"}:
+        checks.append(
+            {
+                "name": requirements[0],
+                "id": 4,
+                "status": "in_progress" if state == "in_progress" else "completed",
+                "conclusion": None if state == "in_progress" else state,
+            }
+        )
+    response = tmp_path / "check-runs.json"
+    response.write_text(json.dumps([{"check_runs": checks}]))
+    sha = "1" * 40
+    completed = subprocess.run(
+        [
+            "bash",
+            "-e",
+            "-c",
+            """gh() {
+  case "$*" in
+    'api repos/local/heartwood/git/ref/heads/main --jq .object.sha') printf '%s\\n' "$MAIN_SHA" ;;
+    "api --paginate --slurp repos/local/heartwood/commits/$EXPECTED_SHA/check-runs?per_page=100")
+      cat "$CHECK_RUNS" ;;
+    *) return 1 ;;
+  esac
+}
+"""
+            + gate["run"],
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_REPOSITORY": "local/heartwood",
+            "GITHUB_SHA": sha,
+            "EXPECTED_SHA": sha,
+            "MAIN_SHA": "2" * 40 if state == "main advanced" else sha,
+            "CHECK_RUNS": str(response),
+            "RELEASE_VERSION": tomllib.loads(Path("VERSION.toml").read_text())["version"],
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == {"success": 0, "in_progress": 2}.get(state, 1), completed.stdout
+    assert ("all required checks passed" in completed.stdout) is (state == "success")
+    if state == "main advanced":
+        assert "no longer the tip of main" in completed.stderr
+    elif state != "success":
+        assert "Release Candidate Ready" in completed.stdout
 
 
 def test_documentation_is_validated_continuously_and_published_from_releases() -> None:

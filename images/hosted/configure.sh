@@ -23,6 +23,10 @@ for name in deployment.toml platform-ca.crt actor-key kubeconfig worker-policy.j
   cp "${source}/${name}" "${work}/deployment/${name}"
 done
 cp "${source}/keycloak-client-secret" "${work}/deployment/client-secret"
+# The authority of the control service's client certificate, for the activity listener.
+if [ -f "${source}/activity-ca.crt" ]; then
+  cp "${source}/activity-ca.crt" "${work}/deployment/activity-ca.crt"
+fi
 
 mtls="${work}/native/openshell/gateways/openshell/mtls"
 mkdir -p "${mtls}"

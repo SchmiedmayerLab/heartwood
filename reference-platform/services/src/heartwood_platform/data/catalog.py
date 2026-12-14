@@ -68,10 +68,9 @@ class Dataset(_Model):
 
 
 class CatalogProject(_Model):
-    """A project, its members and its datasets."""
+    """A project and its datasets."""
 
     id: ProjectId
-    members: frozenset[str] = frozenset()
     datasets: tuple[Dataset, ...] = ()
 
 
@@ -144,10 +143,6 @@ class Catalog(_Model):
         if len(set(datasets)) != len(datasets):
             raise ValueError("dataset identifiers must be unique across projects")
         return self
-
-    def is_member(self, subject: str, project: str) -> bool:
-        """Return whether a subject is a member of a project."""
-        return any(p.id == project and subject in p.members for p in self.projects)
 
     def datasets(self, project: str) -> tuple[Dataset, ...]:
         """Return the datasets of a project."""

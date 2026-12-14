@@ -1,0 +1,58 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "system"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "planning",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "heading",
+            "estimate",
+            "budget",
+            "plan"
+          ]
+        },
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": "Research planning"
+        },
+        {
+          "id": "estimate",
+          "component": "Metric",
+          "label": "Estimated cost",
+          "value": {
+            "@path": "/estimate"
+          },
+          "unit": "allocation units",
+          "comparison": "Plan revision 2"
+        },
+        {
+          "id": "budget",
+          "component": "Progress",
+          "label": "Budget used",
+          "value": 0.35
+        },
+        {
+          "id": "plan",
+          "component": "Reference",
+          "target": {
+            "kind": "artifact",
+            "id": "plan-r2"
+          },
+          "title": "Research plan revision 2"
+        }
+      ],
+      "dataModel": {
+        "estimate": 48
+      }
+    }
+  }
+}

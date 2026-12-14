@@ -30,7 +30,7 @@ is read from files/datasets/<dataset>/<file>, and its size and checksum are comp
 {{- end -}}
 {{- $datasets = append $datasets (dict "id" $dataset.id "name" $dataset.name "description" $dataset.description "created" $dataset.created "objects" $objects) -}}
 {{- end -}}
-{{- $projects = append $projects (dict "id" $project.id "members" ($project.members | default list) "datasets" $datasets) -}}
+{{- $projects = append $projects (dict "id" $project.id "datasets" $datasets) -}}
 {{- if and $datasets (not $.Values.sessions.attemptStorageClass.provisioner) -}}
 {{- fail "projects with datasets need sessions.attemptStorageClass.provisioner for their project data volumes" -}}
 {{- end -}}

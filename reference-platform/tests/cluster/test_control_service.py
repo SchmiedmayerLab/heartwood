@@ -4,10 +4,10 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""The control service on the cluster: callers, the registry and the project client.
+"""The control service on the cluster: launches, the registry and the project client.
 
-A ServiceAccount hub in heartwood-sessions stands in for the spawner. Requests are sent
-from a pod in heartwood-sessions, the namespace that the network policy admits.
+The researchers launch with console tokens. Requests are sent from a pod in
+heartwood-sessions, the namespace that the network policy admits.
 """
 
 from __future__ import annotations
@@ -20,15 +20,12 @@ from typing import Any
 from urllib.parse import quote, urlencode
 
 import pytest
-from hub import project_url
-from identity import curl, researcher
+from identity import curl, delete, launch, operation
 from kube import PROBE_CA, Cluster
 
 _SESSIONS = "heartwood-sessions"
 _CONTROL = "https://heartwood-control.heartwood-platform.svc.cluster.local:8443"
 _KEYCLOAK = "https://keycloak.heartwood-platform.svc.cluster.local:8443"
-_FIRST = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001"
-_SECOND = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0002"
 _POD = "hw-control-probe"
 
 
@@ -72,19 +69,13 @@ def caller(cluster: Cluster, probe_image: str) -> Iterator[None]:
     )
     assert ready.returncode == 0, ready.stderr
     yield
-    for subject, project in ((_FIRST, "demo"), (_FIRST, "other"), (_SECOND, "demo")):
-        _call(cluster, "DELETE", _launch(subject, project), _token(cluster))
+    for username, project in (
+        ("researcher-one", "demo"),
+        ("researcher-one", "other"),
+        ("researcher-two", "demo"),
+    ):
+        delete(cluster, _POD, username, project)
     cluster.kubectl("delete", f"--namespace={_SESSIONS}", f"pod/{_POD}", "--wait")
-
-
-def _token(cluster: Cluster, account: str = "hub", audience: str = "heartwood-control") -> str:
-    """Return a token of the Hub's account, or of another account of the sessions namespace."""
-    namespace = "heartwood-platform" if account == "hub" else _SESSIONS
-    result = cluster.kubectl(
-        "create", "token", account, f"--namespace={namespace}", f"--audience={audience}"
-    )
-    assert result.returncode == 0, result.stderr
-    return result.stdout.strip()
 
 
 def _call(cluster: Cluster, method: str, url: str, token: str | None = None) -> tuple[int, Any]:
@@ -107,10 +98,6 @@ def _call(cluster: Cluster, method: str, url: str, token: str | None = None) -> 
         return int(status), json.loads(body)
     except json.JSONDecodeError:
         return int(status), body
-
-
-def _launch(subject: str, project: str) -> str:
-    return f"{_CONTROL}/v1/researchers/{researcher(subject)}/projects/{project}/launch"
 
 
 def _redirect_uri_is_registered(cluster: Cluster, project: str, uri: str) -> bool:
@@ -161,8 +148,7 @@ def _project_client(cluster: Cluster, project: str) -> dict[str, Any]:
 def test_project_client_is_confidential_with_token_exchange_and_service_scopes(
     cluster: Cluster,
 ) -> None:
-    status, launch = _call(cluster, "PUT", _launch(_FIRST, "other"), _token(cluster))
-    assert status == 200, launch
+    launched = launch(cluster, _POD, "researcher-one", "other")
 
     client = _project_client(cluster, "other")
 
@@ -173,69 +159,40 @@ def test_project_client_is_confidential_with_token_exchange_and_service_scopes(
     assert client["serviceAccountsEnabled"] is False
     assert client["attributes"]["standard.token.exchange.enabled"] == "true"
     assert {"svc-control", "svc-data", "svc-jobs"} <= set(client["optionalClientScopes"])
-    assert client["redirectUris"] == [launch["redirect_uri"]]
+    assert client["redirectUris"] == [launched["redirect_uri"]]
 
 
-def test_spawner_launches_a_member_and_the_project_client_is_prepared(cluster: Cluster) -> None:
-    token = _token(cluster)
+def test_a_launch_prepares_the_session_and_its_project_client(cluster: Cluster) -> None:
+    first = launch(cluster, _POD, "researcher-one", "demo")
 
-    status, launch = _call(cluster, "PUT", _launch(_FIRST, "demo"), token)
-
-    assert status == 200, launch
-    assert re.fullmatch(r"[0-9a-f]{16}", launch["session"])
-    assert launch["client_id"] == "hw-proj-demo"
-    assert launch["launch_context"]["project_id"] == "demo"
-    assert launch["launch_context"]["billing_attribution_ref"] == "synthetic-grant-demo"
-    assert launch["launch_context"]["project_context_id"] == launch["session"]
-    assert _redirect_uri_is_registered(cluster, "demo", launch["redirect_uri"])
-    assert not _redirect_uri_is_registered(cluster, "demo", launch["redirect_uri"] + "/other")
-
-    assert _call(cluster, "PUT", _launch(_FIRST, "demo"), token)[1]["session"] == launch["session"]
-    status, second = _call(cluster, "PUT", _launch(_SECOND, "demo"), token)
-    assert status == 200
-    assert second["session"] != launch["session"]
-    assert _redirect_uri_is_registered(cluster, "demo", launch["redirect_uri"])
-    assert _redirect_uri_is_registered(cluster, "demo", second["redirect_uri"])
-
-    assert _call(cluster, "DELETE", _launch(_FIRST, "demo"), token)[0] == 204
-    assert not _redirect_uri_is_registered(cluster, "demo", launch["redirect_uri"])
-    assert _redirect_uri_is_registered(cluster, "demo", second["redirect_uri"])
-
-
-def test_spawner_lists_the_projects_of_a_researcher(cluster: Cluster) -> None:
-    token = _token(cluster)
-
-    def projects(subject: str) -> Any:  # noqa: ANN401
-        return _call(
-            cluster, "GET", f"{_CONTROL}/v1/researchers/{researcher(subject)}/projects", token
-        )
-
-    assert projects(_FIRST) == (200, {"projects": ["demo", "other", "small"]})
-    assert projects(_SECOND) == (200, {"projects": ["demo"]})
-
-
-def test_launch_outside_the_registry_is_refused(cluster: Cluster) -> None:
-    token = _token(cluster)
-
-    assert _call(cluster, "PUT", _launch(_SECOND, "other"), token)[0] == 403
-    assert _call(cluster, "PUT", _launch(_SECOND, "missing"), token)[0] == 403
-    assert not _redirect_uri_is_registered(
-        cluster,
-        "other",
-        project_url(f"/user/{researcher(_SECOND)}/other/oauth_callback"),
+    assert re.fullmatch(r"[0-9a-f]{16}", first["session"])
+    assert first["client_id"] == "hw-proj-demo"
+    assert (
+        first["redirect_uri"]
+        == f"https://{first['session']}.sessions.heartwood.test/oauth_callback"
     )
+    assert first["launch_context"]["project_id"] == "demo"
+    assert first["launch_context"]["billing_attribution_ref"] == "synthetic-grant-demo"
+    assert first["launch_context"]["project_context_id"] == first["session"]
+    assert _redirect_uri_is_registered(cluster, "demo", first["redirect_uri"])
+    assert not _redirect_uri_is_registered(cluster, "demo", first["redirect_uri"] + "/other")
+
+    assert launch(cluster, _POD, "researcher-one", "demo")["session"] == first["session"]
+    second = launch(cluster, _POD, "researcher-two", "demo")
+    assert second["session"] != first["session"]
+    assert _redirect_uri_is_registered(cluster, "demo", first["redirect_uri"])
+    assert _redirect_uri_is_registered(cluster, "demo", second["redirect_uri"])
+
+    assert delete(cluster, _POD, "researcher-one", "demo")[0] == 200
+    assert not _redirect_uri_is_registered(cluster, "demo", first["redirect_uri"])
+    assert _redirect_uri_is_registered(cluster, "demo", second["redirect_uri"])
 
 
-def test_other_callers_are_refused(cluster: Cluster) -> None:
-    for token in (
-        None,
-        "not-a-token",
-        _token(cluster, audience="heartwood-data"),
-        _token(cluster, audience="https://kubernetes.default.svc.cluster.local"),
-        _token(cluster, account="default"),
-    ):
-        assert _call(cluster, "PUT", _launch(_FIRST, "demo"), token)[0] == 401
-        assert _call(cluster, "GET", f"{_CONTROL}/v1/launch-context", token)[0] == 401
+def test_a_launch_outside_the_registry_is_refused(cluster: Cluster) -> None:
+    # The second researcher is no member of other, and no project is named missing.
+    for project in ("other", "missing"):
+        status, answer = operation(cluster, _POD, "researcher-two", "session.launch", project)
+        assert status == 403, answer
 
 
 def test_control_service_serves_only_https_with_a_certificate_of_the_platform_ca(

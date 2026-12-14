@@ -278,9 +278,9 @@ def test_the_chart_runs_the_pinned_images(tmp_path: Path) -> None:
     pinned = yaml.safe_load(arguments.output.read_text(encoding="utf-8"))
     worker = f"{_REGISTRY}/heartwood-worker@{_digest(1)}"
 
-    assert pinned["hub"]["worker"]["image"] == worker
+    assert pinned["control"]["worker"]["image"] == worker
     assert pinned["sessions"]["stagingImages"] == [worker]
-    assert pinned["hub"]["modelRoute"]["binaries"] == [_record()["worker_interpreter"]]
+    assert pinned["control"]["modelRoute"]["binaries"] == [_record()["worker_interpreter"]]
     models = (
         'inference.models=[{"name":"synthetic-coder","maxInputTokens":32768,'
         '"maxOutputTokens":4096,"litellmParams":{"model":"openai/synthetic-coder",'
@@ -316,7 +316,8 @@ def test_the_chart_runs_the_pinned_images(tmp_path: Path) -> None:
     for name in ("platform-services", "funnel", "litellm"):
         image = _record()["images"][name]
         assert f"{image['repository']}@{image['digest']}" in rendered, name
-    # The Hub starts the hosted gateway, the worker and the sandbox gateway from its settings.
+    # The control service starts the hosted gateway, the worker and the sandbox gateway from
+    # its settings.
     for name in ("hosted-gateway", "sandbox-gateway", "worker"):
         image = _record()["images"][name]
         assert f"{image['repository']}@{image['digest']}" in output, name

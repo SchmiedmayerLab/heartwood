@@ -29,7 +29,7 @@ _TEMPLATE += ["--namespace", "heartwood-platform"]
 _SERVICES = "images.platformServices=registry.example.test/services@sha256:" + "0" * 64
 _GATEWAY = "images.openshellGateway=registry.example.test/gateway@sha256:" + "1" * 64
 _HOSTED = "images.hostedGateway=registry.example.test/hosted-gateway@sha256:" + "4" * 64
-_WORKER = "hub.worker.image=registry.example.test/worker@sha256:" + "5" * 64
+_WORKER = "control.worker.image=registry.example.test/worker@sha256:" + "5" * 64
 _LITELLM = "images.litellm=registry.example.test/litellm@sha256:" + "8" * 64
 # The model route, which has no default either.
 _MODELS = (
@@ -38,9 +38,11 @@ _MODELS = (
 )
 # The worker's interpreter, which has no default either.
 _BINARIES = (
-    "hub.modelRoute.binaries="
+    "control.modelRoute.binaries="
     '["/opt/heartwood/python/cpython-3.12.15-linux-x86_64-gnu/bin/python3.12"]'
 )
+# The Gateway and console values, which have no default, before any other values file.
+_STAND_INS = ["--values", str(Path(__file__).parent / "fixtures" / "chart-stand-ins.yaml")]
 _IMAGES = ["--set", _SERVICES, "--set", _GATEWAY, "--set", _HOSTED, "--set", _WORKER]
 _IMAGES += ["--set", _LITELLM]
 _RUNTIME = "images.modelRuntime=registry.example.test/runtime@sha256:" + "6" * 64
@@ -48,8 +50,8 @@ _FUNNEL = "images.funnel=registry.example.test/funnel@sha256:" + "7" * 64
 _IMAGES += ["--set-json", _MODELS, "--set-json", _BINARIES, "--set", _RUNTIME, "--set", _FUNNEL]
 # Without a cluster, Helm cannot read the API server addresses.
 _API_SERVER = ["--set-json", 'sessions.apiServer=[{"cidr":"10.96.0.1/32","port":443}]']
-_IMAGES += _API_SERVER
-_BASE = list(_TEMPLATE)
+_IMAGES += _API_SERVER + _STAND_INS
+_BASE = [*_TEMPLATE, *_STAND_INS]
 _TEMPLATE += _IMAGES
 _FIXED_ROLES = {
     "heartwood-openshell-sandbox",
@@ -103,6 +105,24 @@ def _pod_specs(objects: list[dict[str, Any]]) -> Iterator[tuple[str, dict[str, A
             yield item["metadata"]["name"], item["spec"]["template"]["spec"]
 
 
+@pytest.mark.parametrize("values", ["values-kind.yaml", "values-gke.yaml", None])
+def test_the_chart_renders_no_hub_proxy_or_culler(values: str | None) -> None:
+    extra = [] if values is None else ["--values", str(_CHART / values)]
+    output = subprocess.run(
+        [*_TEMPLATE, *extra],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    # Generated keys and certificates are random text, which may hold any word.
+    text = re.sub(r"(?m)^(\s*[\w.-]+: )[A-Za-z0-9+/=]{16,}$", r"\1", output)
+    text = re.sub(r"-----BEGIN [A-Z ]+-----[^-]*-----END [A-Z ]+-----", "", text).lower()
+    for word in ("jupyterhub", "heartwood-hub", "proxy-public", "configurable-http-proxy", "cull"):
+        assert word not in text, word
+    names = [item["metadata"]["name"] for item in yaml.safe_load_all(output) if item is not None]
+    assert [name for name in names if re.search(r"(^|-)(hub|proxy|culler)(-|$)", name)] == []
+
+
 @pytest.mark.parametrize("values", ["values-kind.yaml", "values-gke.yaml"])
 def test_chart_passes_lint(values: str) -> None:
     subprocess.run(
@@ -134,9 +154,9 @@ def test_schema_rejects_an_image_without_a_digest() -> None:
 
 def test_pods_meet_the_restricted_pod_security_standard(objects: list[dict[str, Any]]) -> None:
     for name, spec in _pod_specs(objects):
-        # The control and data services, the Hub and the Funnel servers use their
-        # ServiceAccount tokens.
-        tokens = {"heartwood-control", "heartwood-data", "hub", "funnel-server"}
+        # The control and data services and the Funnel servers use their ServiceAccount
+        # tokens.
+        tokens = {"heartwood-control", "heartwood-data", "funnel-server"}
         assert spec["automountServiceAccountToken"] is (name in tokens), name
         assert spec["securityContext"]["runAsNonRoot"] is True, name
         assert spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}, name
@@ -163,7 +183,6 @@ def test_fixed_cluster_roles_grant_no_role_management(objects: list[dict[str, An
     assert {role["metadata"]["name"] for role in roles} == _FIXED_ROLES | {
         "heartwood-control",
         "heartwood-data",
-        "heartwood-hub-spawner",
     } | ({"funnel-server", "funnel-worker"} if _jobs_namespaces(objects) else set())
     for role in roles:
         for rule in role["rules"]:
@@ -264,22 +283,6 @@ def test_control_service_reads_the_generated_actor_key(objects: list[dict[str, A
     ] == ["heartwood-control"]
 
 
-@pytest.mark.parametrize("keycloak", [None, "https://id.example.test"])
-def test_the_hub_and_the_control_service_derive_identifiers_from_one_issuer(
-    keycloak: str | None,
-) -> None:
-    extra = [] if keycloak is None else ["--set", f"keycloak.url={keycloak}"]
-    rendered = subprocess.run([*_TEMPLATE, *extra], capture_output=True, text=True, check=True)
-    objects = [item for item in yaml.safe_load_all(rendered.stdout) if item]
-    hub = json.loads(_named(objects, "ConfigMap", "heartwood-hub")["data"]["settings.json"])
-    control = json.loads(
-        _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
-    )
-
-    assert hub["issuer"] == control["keycloak"]["issuer"]
-    assert keycloak is None or hub["issuer"] == f"{keycloak}/realms/heartwood"
-
-
 def test_researchers_are_named_by_identifier_under_a_kept_key(
     objects: list[dict[str, Any]],
 ) -> None:
@@ -288,21 +291,17 @@ def test_researchers_are_named_by_identifier_under_a_kept_key(
     )
     secret = _named(objects, "Secret", "heartwood-researcher-ids")
 
-    assert configuration["redirect_uri_template"] == (
-        "https://{researcher}.{project}.projects.heartwood.test"
-        "/user/{researcher}/{project}/oauth_callback"
-    )
     assert len(base64.b64decode(secret["data"]["key"])) >= 32
     assert secret["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     for document in ("heartwood-actor-key", "heartwood-researcher-ids"):
         annotations = _named(objects, "Secret", document)["metadata"]["annotations"]
         assert annotations["helm.sh/resource-policy"] == "keep"
-    # The control service and the Hub mount the key; the gateways never receive it.
-    assert sorted(
+    # Only the control service mounts the key; the gateways never receive it.
+    assert [
         document["metadata"]["name"]
         for document in objects
         if "heartwood-researcher-ids" in json.dumps(document.get("spec", {}))
-    ) == ["heartwood-control", "hub"]
+    ] == ["heartwood-control"]
     spec = _named(objects, "StatefulSet", "heartwood-control")["spec"]["template"]["spec"]
     (volume,) = [
         item
@@ -386,11 +385,7 @@ def test_credentials_are_generated_for_each_installation() -> None:
             for item in objects
             if item["kind"] == "Secret"
             for key, value in item["data"].items()
-            # The JupyterHub chart's values.yaml key holds its rendered values, which carry
-            # no generated credential.
-            if key not in {"username", "access-key"}
-            and not key.endswith("-access-key")
-            and f"{item['metadata']['name']}/{key}" != "hub/values.yaml"
+            if key not in {"username", "access-key"} and not key.endswith("-access-key")
         }
 
     first, second = secrets(_render("values-kind.yaml")), secrets(_render("values-kind.yaml"))
@@ -439,7 +434,20 @@ def test_realm_import_holds_scopes_and_no_credential(objects: list[dict[str, Any
         for index, user in enumerate(researchers)
     }
     projects = {scope for scope in scopes if scope.startswith("project-")}
-    assert set(clients["heartwood-cli"]["optionalClientScopes"]) == projects
+    assert set(clients["heartwood-cli"]["optionalClientScopes"]) == projects | {"svc-console"}
+    # The consent page shows the console scope with its text.
+    (console_scope,) = [scope for scope in realm["clientScopes"] if scope["name"] == "svc-console"]
+    assert console_scope["attributes"] == {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Act as you in the Heartwood console",
+    }
+    assert [
+        mapper["config"]["included.client.audience"] for mapper in console_scope["protocolMappers"]
+    ] == ["heartwood-console"]
+    # A command line token names only the audiences of its scopes, such as one project's
+    # client, and no client of the default roles, which every gateway would refuse.
+    assert clients["heartwood-cli"]["fullScopeAllowed"] is False
 
 
 def test_synthetic_researchers_keep_the_subjects_of_the_registry() -> None:
@@ -452,8 +460,77 @@ def test_synthetic_researchers_keep_the_subjects_of_the_registry() -> None:
         _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
     )
     members = {member for project in configuration["projects"] for member in project["members"]}
-    assert subjects == members
-    assert len(subjects) == 2
+    # The fourth researcher is a member of no project.
+    assert subjects - members == {"6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0004"}
+    assert members < subjects
+    assert configuration["registry_mode"] == "managed"
+    assert configuration["administrators"] == ["6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001"]
+    assert configuration["console_client"] == "heartwood-console"
+
+
+@pytest.mark.parametrize(
+    ("values", "host"),
+    [
+        ("values-kind.yaml", "console.sessions.heartwood.test"),
+        ("values-gke.yaml", "console.sessions.example.test"),
+    ],
+)
+def test_the_console_client_is_confidential_and_exchanges_for_the_control_service(
+    values: str, host: str
+) -> None:
+    objects = _render(values)
+    realm = json.loads(
+        _named(objects, "ConfigMap", "keycloak-realm")["data"]["heartwood-realm.json"]
+    )
+    (console,) = [
+        client for client in realm["clients"] if client["clientId"] == "heartwood-console"
+    ]
+    assert console["publicClient"] is False
+    assert console["secret"] == "${HEARTWOOD_CONSOLE_CLIENT_SECRET}"
+    assert console["directAccessGrantsEnabled"] is False
+    assert console["serviceAccountsEnabled"] is False
+    assert console["attributes"] == {
+        "standard.token.exchange.enabled": "true",
+        "post.logout.redirect.uris": f"https://{host}/",
+        "pkce.code.challenge.method": "S256",
+    }
+    assert console["optionalClientScopes"] == ["svc-control"]
+    assert console["redirectUris"] == [f"https://{host}/oauth/callback"]
+    environment = {
+        variable["name"]: variable.get("valueFrom", {}).get("secretKeyRef")
+        for variable in _named(objects, "Deployment", "keycloak")["spec"]["template"]["spec"][
+            "containers"
+        ][0]["env"]
+    }
+    assert environment["HEARTWOOD_CONSOLE_CLIENT_SECRET"] == {
+        "name": "heartwood-console-keycloak",
+        "key": "client-secret",
+    }
+
+
+def test_the_values_mode_and_project_owners_reach_the_control_service() -> None:
+    output = subprocess.run(
+        [
+            *_TEMPLATE,
+            "--values",
+            str(_CHART / "values-kind.yaml"),
+            "--set",
+            "control.registryMode=values",
+            "--set-json",
+            'projects=[{"id":"demo","billingAttributionRef":"grant","policyRef":"policy",'
+            '"members":["alice"],"owners":["bob"]}]',
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    objects = [item for item in yaml.safe_load_all(output) if item is not None]
+    configuration = json.loads(
+        _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    )
+    assert configuration["registry_mode"] == "values"
+    (project,) = configuration["projects"]
+    assert (project["members"], project["owners"]) == (["alice"], ["bob"])
 
 
 def test_platform_ca_certificate_is_a_certificate_authority(
@@ -472,8 +549,9 @@ def test_platform_ca_certificate_is_a_certificate_authority(
         for item in objects
         if item["kind"] == "ConfigMap" and item["metadata"]["name"] == "platform-ca"
     ]
-    # The release namespace and each project's jobs namespace hold the certificate.
-    assert len(published) == 1 + len(_jobs_namespaces(objects))
+    # The release namespace, the sessions namespace and each project's jobs namespace hold
+    # the certificate.
+    assert len(published) == 2 + len(_jobs_namespaces(objects))
     for text in published:
         assert text.strip() == certificate.decode().strip()
         assert "PRIVATE KEY" not in text
@@ -588,7 +666,7 @@ def test_release_must_use_the_platform_namespace() -> None:
     assert "heartwood-platform" in result.stderr
 
 
-@pytest.mark.parametrize("namespace", ["heartwood-platform", "hw-s-hub"])
+@pytest.mark.parametrize("namespace", ["heartwood-platform", "hw-s-demo"])
 def test_sessions_namespace_is_neither_the_platform_nor_a_session_namespace(namespace: str) -> None:
     result = subprocess.run(
         [*_TEMPLATE, "--set", f"sessions.namespace={namespace}"], capture_output=True, text=True
@@ -637,12 +715,25 @@ def test_sandbox_image_repository_is_passed_to_the_control_service(
     assert sessions["openshell_repository"] == repository
 
 
+@pytest.mark.parametrize(
+    ("values", "seconds", "recent"), [("values-gke.yaml", 30, 900), ("values-kind.yaml", 5, 60)]
+)
+def test_hosted_gateways_check_sign_ins_at_the_chart_interval(
+    values: str, seconds: int, recent: int
+) -> None:
+    config = _named(_render(values), "ConfigMap", "heartwood-control")
+    configuration = json.loads(config["data"]["configuration.json"])
+    assert configuration["hosted"]["session_check_seconds"] == seconds
+    assert configuration["recent_sign_in_seconds"] == recent
+
+
 def test_control_service_configuration_holds_the_registry(objects: list[dict[str, Any]]) -> None:
     config = _named(objects, "ConfigMap", "heartwood-control")
     configuration = json.loads(config["data"]["configuration.json"])
     assert configuration["audience"] == "heartwood-control"
     assert configuration["keycloak"]["issuer"].endswith("/realms/heartwood")
-    assert configuration["service_callers"] == ["system:serviceaccount:heartwood-platform:hub"]
+    assert "service_callers" not in configuration
+    assert "redirect_uri_template" not in configuration
     sessions = configuration["sessions"]
     assert sessions["openshell_gateway_image"].startswith("registry.example.test/gateway@sha256:")
     assert sessions["control_namespace"] == "heartwood-platform"
@@ -660,24 +751,18 @@ def test_control_service_configuration_holds_the_registry(objects: list[dict[str
                         "matchLabels": {"kubernetes.io/metadata.name": "heartwood-sessions"}
                     }
                 },
-                {
-                    "podSelector": {
-                        "matchLabels": {
-                            "app.kubernetes.io/name": "jupyterhub",
-                            "app.kubernetes.io/instance": "heartwood-platform",
-                            "app.kubernetes.io/component": "hub",
+                *(
+                    {
+                        "podSelector": {
+                            "matchLabels": {
+                                "app.kubernetes.io/name": "heartwood-platform",
+                                "app.kubernetes.io/instance": "heartwood-platform",
+                                "app.kubernetes.io/component": component,
+                            }
                         }
                     }
-                },
-                {
-                    "podSelector": {
-                        "matchLabels": {
-                            "app.kubernetes.io/name": "heartwood-platform",
-                            "app.kubernetes.io/instance": "heartwood-platform",
-                            "app.kubernetes.io/component": "jobs",
-                        }
-                    }
-                },
+                    for component in ("jobs", "console")
+                ),
             ],
             "ports": [{"protocol": "TCP", "port": 8443}],
         }
@@ -698,7 +783,9 @@ def test_the_model_route_needs_the_programs_of_the_worker_image() -> None:
     command += _API_SERVER
     result = subprocess.run(command, capture_output=True, text=True)
     assert result.returncode != 0
-    assert "hub.modelRoute.binaries must name the programs of hub.worker.image" in result.stderr
+    assert "control.modelRoute.binaries must name the programs of control.worker.image" in (
+        result.stderr
+    )
     # The kind values name the program of their stand-in worker image, which is refused
     # with any other worker image.
     command += ["--values", str(_CHART / "values-kind.yaml")]
@@ -763,7 +850,6 @@ def test_the_operator_account_may_only_rotate_client_secrets(
     )
     operator = "system:serviceaccount:heartwood-platform:heartwood-operator"
     assert configuration["operator_callers"] == [operator]
-    assert operator not in configuration["service_callers"]
 
 
 def test_staging_names_are_left_to_the_gateway_accounts_of_the_sessions_namespace(
@@ -828,6 +914,8 @@ def test_control_service_configuration_holds_the_budgets() -> None:
         "demo": {"inference": "5", "compute": "50"},
         "other": {"inference": "1.5", "compute": "20"},
         "small": {"inference": "0.020192"},
+        "idle": {"inference": "5"},
+        "brief": {"inference": "5"},
     }
     assert settings.inference.session_reservation == "1"
 
@@ -1096,7 +1184,7 @@ def test_the_local_model_serves_tls_with_a_key_file_and_no_web_interface() -> No
         ("--ssl-cert-file", "/etc/llama-server/tls/tls.crt"),
         ("--api-key-file", "/etc/llama-server/key/api-key"),
         ("--alias", "local-model"),
-        ("--ctx-size", "33792"),
+        ("--ctx-size", "32768"),
     ):
         assert arguments[arguments.index(flag) + 1] == value
     assert "--no-webui" in arguments
@@ -1125,7 +1213,10 @@ def test_the_local_model_serves_tls_with_a_key_file_and_no_web_interface() -> No
         "api_base": "https://llama-server.heartwood-platform.svc.cluster.local:8443/v1",
         "api_key": "os.environ/HW_MODEL_KEY_1",
     }
-    assert models["local-model"]["model_info"]["input_cost_per_token"] == pytest.approx(1e-7)
+    local_info = models["local-model"]["model_info"]
+    assert local_info["max_input_tokens"] == 28_672
+    assert local_info["max_output_tokens"] == 64
+    assert local_info["input_cost_per_token"] == pytest.approx(1e-7)
     litellm = _named(objects, "Deployment", "litellm")["spec"]["template"]["spec"]
     environment_names = {item["name"]: item for item in litellm["containers"][0]["env"]}
     assert environment_names["HW_MODEL_KEY_1"]["valueFrom"]["secretKeyRef"] == {
@@ -1152,7 +1243,7 @@ def test_the_local_model_needs_the_runtime_image_and_its_weights() -> None:
 def test_chart_passes_worker_runtime_inventory_to_control(tmp_path: Path) -> None:
     inventory = {"node-1": {"platform": "linux/amd64", "images": {}}}
     values = tmp_path / "inventory.json"
-    values.write_text(json.dumps({"hub": {"worker": {"runtimeImages": inventory}}}))
+    values.write_text(json.dumps({"control": {"worker": {"runtimeImages": inventory}}}))
     rendered = subprocess.check_output(
         [*_TEMPLATE, "--values", str(_CHART / "values-kind.yaml"), "--values", str(values)]
     )
@@ -1163,3 +1254,45 @@ def test_chart_passes_worker_runtime_inventory_to_control(tmp_path: Path) -> Non
         json.loads(config["data"]["configuration.json"])["hosted"]["worker"]["runtime_images"]
         == inventory
     )
+
+
+def test_the_managed_mode_is_the_default() -> None:
+    output = subprocess.run(_TEMPLATE, check=True, capture_output=True, text=True).stdout
+    objects = [item for item in yaml.safe_load_all(output) if item is not None]
+    configuration = json.loads(
+        _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    )
+    assert configuration["registry_mode"] == "managed"
+    assert configuration["administrators"] == []
+    assert configuration["invitations"] == {"lifetime_hours": 72}
+    # Requests wait in bounded numbers, for a week at most.
+    assert configuration["requests"] == {
+        "waiting_per_session": 5,
+        "waiting_per_requester": 10,
+        "lifetime_hours": 168,
+    }
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_realm_email_verification_is_independent_of_invitation_settings(verify: bool) -> None:
+    output = subprocess.run(
+        [
+            *_TEMPLATE,
+            "--values",
+            str(_CHART / "values-kind.yaml"),
+            "--set",
+            f"keycloak.verifyEmail={str(verify).lower()}",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    objects = [item for item in yaml.safe_load_all(output) if item is not None]
+    realm = json.loads(
+        _named(objects, "ConfigMap", "keycloak-realm")["data"]["heartwood-realm.json"]
+    )
+    configuration = json.loads(
+        _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    )
+    assert realm["verifyEmail"] is verify
+    assert configuration["invitations"] == {"lifetime_hours": 72}

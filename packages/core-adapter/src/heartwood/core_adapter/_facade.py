@@ -22,12 +22,13 @@ from heartwood.schemas.execution import NativeTaskExecution
 from heartwood.schemas.review import ReviewProposals
 from heartwood.schemas.workflows import WorkflowOutcomeStatus
 
-type ReviewClass = Literal["read", "plan", "workspace", "other"]
+type ReviewClass = Literal["read", "plan", "workspace", "view", "other"]
 """What a typed action can affect, as established by the gateway and never by the model.
 
 ``read`` views a file the gateway resolved inside the project, ``plan`` updates the
 task tracker, ``workspace`` runs a command or changes a file in the session workspace,
-and ``other`` is everything the gateway cannot classify.
+``view`` presents a view through the fixed ``present_view`` tool, and ``other`` is
+everything the gateway cannot classify.
 """
 
 
@@ -326,6 +327,8 @@ class BackendToolExecutionEvent(_BackendEvent):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BackendLifecycleEvent(_BackendEvent):
     lifecycle: BackendLifecycle
+    # A deferred start still needs a journal identity when its snapshot source is already known.
+    deferred_start_source_event_id: str | None = None
     kind: Literal[BackendEventKind.LIFECYCLE] = field(
         default=BackendEventKind.LIFECYCLE,
         init=False,
@@ -490,8 +493,13 @@ class AgentBackend(Protocol):
         session_id: str,
         action_group_id: str,
         approved: bool,
+        reason: str | None = None,
     ) -> tuple[BackendEvent, ...]:
-        """Apply a gateway-recorded decision to the complete pending action group."""
+        """Apply a gateway-recorded decision to the complete pending action group.
+
+        ``reason`` replaces the generic rejection text the agent receives for a rejected
+        group, such as the refusal of a view.
+        """
 
     def pause(self, *, session_id: str) -> tuple[BackendEvent, ...]:
         """Pause the conversation after reaching a stable execution boundary."""
@@ -634,6 +642,7 @@ class DeterministicAgentBackend:
         session_id: str,
         action_group_id: str,
         approved: bool,
+        reason: str | None = None,  # noqa: ARG002 - the synthetic agent reads no result
     ) -> tuple[BackendEvent, ...]:
         """Apply a gateway-recorded decision and clear the pending synthetic action."""
         pending = self._pending
@@ -815,6 +824,7 @@ class LocalWorkspaceAgentBackend(DeterministicAgentBackend):
         session_id: str,
         action_group_id: str,
         approved: bool,
+        reason: str | None = None,
     ) -> tuple[BackendEvent, ...]:
         """Apply a gateway-recorded decision and optionally write the artifact."""
         pending = self._pending
@@ -824,6 +834,7 @@ class LocalWorkspaceAgentBackend(DeterministicAgentBackend):
                 session_id=session_id,
                 action_group_id=action_group_id,
                 approved=approved,
+                reason=reason,
             )
         self._pending = None
         self._persist_pending()
@@ -901,6 +912,8 @@ def _persisted_review_class(value: object) -> ReviewClass:
         return "plan"
     if value == "workspace":
         return "workspace"
+    if value == "view":
+        return "view"
     return "other"
 
 

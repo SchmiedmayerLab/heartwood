@@ -24,14 +24,14 @@ from identity import (
     SECOND,
     SESSIONS,
     claims,
+    delete,
     device_sign_in,
     exchange,
-    launch_url,
+    launch,
     probe,
     request,
     secret,
     sign_in,
-    spawner_token,
 )
 from kube import Cluster
 
@@ -90,27 +90,24 @@ class Platform:
 
 @pytest.fixture(scope="module")
 def platform(cluster: Cluster, probe_image: str) -> Iterator[Platform]:
-    """Launch the first researcher in both projects, as the spawner would."""
+    """Launch the first researcher in both projects with console tokens."""
     with probe(cluster, "hw-identity-probe", probe_image) as pod:
         clients = {}
         try:
             for project in ("demo", "other"):
-                status, launch = request(
-                    cluster, pod, "PUT", launch_url(FIRST, project), spawner_token(cluster)
-                )
-                assert status == 200, launch
+                launched = launch(cluster, pod, "researcher-one", project)
                 clients[project] = Client(
-                    client_id=launch["client_id"],
+                    client_id=launched["client_id"],
                     client_secret=secret(
-                        cluster, SESSIONS, f"hw-gw-{launch['session']}", "keycloak-client-secret"
+                        cluster, SESSIONS, f"hw-gw-{launched['session']}", "keycloak-client-secret"
                     ),
-                    redirect_uri=launch["redirect_uri"],
-                    session=launch["session"],
+                    redirect_uri=launched["redirect_uri"],
+                    session=launched["session"],
                 )
             yield Platform(cluster, pod, clients["demo"], clients["other"])
         finally:
             for project in ("demo", "other"):
-                request(cluster, pod, "DELETE", launch_url(FIRST, project), spawner_token(cluster))
+                delete(cluster, pod, "researcher-one", project)
 
 
 @pytest.fixture(scope="module")
@@ -236,9 +233,8 @@ def test_command_line_token_is_exchanged_by_the_project_client(platform: Platfor
     access = claims(tokens["access_token"])
     assert access["sub"] == FIRST
     assert access["azp"] == "heartwood-cli"
-    audiences = access["aud"] if isinstance(access["aud"], list) else [access["aud"]]
-    assert "hw-proj-demo" in audiences
-    assert "hw-proj-other" not in audiences
+    # The project's client alone, which a gateway requires of a bearer token.
+    assert access["aud"] in ("hw-proj-demo", ["hw-proj-demo"])
 
     # The gateway authenticates with HTTP Basic; the client of project demo may exchange.
     status, exchanged = platform.exchange(

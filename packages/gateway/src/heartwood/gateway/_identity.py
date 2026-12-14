@@ -19,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 import ssl
 import time
@@ -26,8 +27,9 @@ import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Event, Lock, RLock, Thread
 from typing import Any, Literal, Self
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
@@ -60,6 +62,9 @@ CALLBACK_PATH = IDENTITY_CALLBACK_PATH
 SIGN_IN_COOKIE = "heartwood-sign-in"
 # Lets the index document load once after a sign-in; it authorizes nothing.
 LOGIN_COOKIE = "heartwood-login"
+# A gateway at the root of an https origin gives both cookies this prefix, with which a
+# browser accepts them only from that origin, with Secure and Path=/ and without Domain.
+_HOST_COOKIE_PREFIX = "__Host-"
 
 # Asymmetric signatures only: a token never selects an unsigned or shared-secret algorithm.
 _ALGORITHMS = ("RS256", "ES256")
@@ -73,6 +78,11 @@ _SIGN_IN_LIFETIME_SECONDS = 600
 _MAXIMUM_USED_STATES = 1024
 # A failed discovery or key fetch is answered from memory for this long.
 _PROVIDER_RETRY_SECONDS = 5.0
+_SESSION_CHECK_SECONDS = 30
+# How long a request waits for another sign-in check in progress before it is refused.
+_CHECK_WAIT_SECONDS = 5.0
+# A background check that fails this slowly, or finds the provider unreachable, ends its round.
+_SLOW_CHECK_SECONDS = 1.0
 _MAXIMUM_LOGINS = 8
 _LAUNCH_LIFETIME_SECONDS = 60
 _REFRESH_MARGIN_SECONDS = 30.0
@@ -87,6 +97,8 @@ _JOINERS = frozenset({"\u200c", "\u200d"})
 MINIMUM_ACTOR_KEY_BYTES = 32
 
 type _TokenUse = Literal["id", "issued", "bearer"]
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def researcher_actor(issuer: str, subject: str, key: bytes) -> str:
@@ -129,6 +141,8 @@ class IdentityDeployment(BaseModel):
     subject: str = Field(min_length=1, max_length=_MAXIMUM_SUBJECT_LENGTH)
     provider_url: str | None = Field(default=None, min_length=1, max_length=2048)
     ca_file: Path | None = None
+    # How often the gateway asks the provider whether the sign-ins in use still hold.
+    session_check_seconds: int = Field(default=_SESSION_CHECK_SECONDS, ge=1, le=3600, strict=True)
 
     @property
     def provider(self) -> str:
@@ -175,6 +189,10 @@ class _SignInRefusedError(Exception):
     """The provider or a token did not establish the bound researcher."""
 
 
+class _CheckPendingError(AccessUnavailableError):
+    """Another sign-in check held the provider for too long; the request is refused."""
+
+
 @dataclass(slots=True, repr=False)
 class _Login:
     access_token: str
@@ -183,8 +201,12 @@ class _Login:
     expires_at: float
     launch_token: str | None
     launch_expires_at: float
+    # When the provider last confirmed the sign-in, on the gateway's clock.
+    checked_at: float
     # A display value from the identity token; it authorizes nothing and is never recorded.
     display_name: str | None = None
+    # Whether a request or an open stream used the sign-in since the last background check.
+    in_use: bool = False
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -249,9 +271,14 @@ class IdentityAccess:
             raise IngressConfigurationError(
                 "identity-proxy ingress requires an ASCII external origin and base path"
             )
+        secure = ingress.external_origin.startswith("https://")
         self._cookie_attributes = f"Path={ingress.external_base_path}; HttpOnly; SameSite=Lax" + (
-            "; Secure" if ingress.external_origin.startswith("https://") else ""
+            "; Secure" if secure else ""
         )
+        prefix = _HOST_COOKIE_PREFIX if secure and ingress.external_base_path == "/" else ""
+        self._sign_in_cookie = f"{prefix}{SIGN_IN_COOKIE}"
+        self._login_cookie = f"{prefix}{LOGIN_COOKIE}"
+        self._check_seconds = float(deployment.session_check_seconds)
         # The key lives as long as the process, so a restart ends every sign-in in progress.
         self._seal = Fernet(Fernet.generate_key())
         self._http = http
@@ -270,6 +297,10 @@ class IdentityAccess:
         self._keys: dict[str, jwt.PyJWK] = {}
         self._keys_fetched_at: float | None = None
         self._provider_failure: tuple[float, int] | None = None
+        self._checks_stopped = Event()
+        self._checker: Thread | None = None
+        # After the provider failed a refresh, requests ask it again no sooner than this.
+        self._requests_ask_after = 0.0
 
     @classmethod
     def create(cls, deployment: IdentityDeployment, ingress: IngressPolicy) -> IdentityAccess:
@@ -310,11 +341,74 @@ class IdentityAccess:
         return None
 
     def principal(self, headers: Mapping[str, tuple[str, ...]]) -> str | None:
-        """Return the researcher's actor for a signed-in browser or a valid access token."""
+        """Return the researcher's actor for a signed-in browser or a valid access token.
+
+        A browser sign-in that the provider has not confirmed within the check interval
+        is checked with the provider first, so this blocks and runs on a worker thread.
+        """
         for value in headers.get(CAPABILITY_HEADER, ()):
+            if self._checked_login(value.strip()) is not None:
+                return self._actor
+        return None if self._bearer_expiry(headers) is None else self._actor
+
+    def stream_validity(self, headers: Mapping[str, tuple[str, ...]]) -> Callable[[], bool] | None:
+        """Admit an event stream and return the check that keeps it open, or None.
+
+        A stream of a browser sign-in stays open while the sign-in lasts, and a stream of
+        an access token until the token expires. The returned check reads memory only.
+        Admission may ask the provider, so it runs on a worker thread.
+        """
+        for value in headers.get(CAPABILITY_HEADER, ()):
+            capability = value.strip()
+            if self._checked_login(capability) is not None:
+                return partial(self.capability_active, capability)
+        expires_at = self._bearer_expiry({"authorization": headers.get("authorization", ())})
+        # A token inside the clock skew allowance after its expiry opens no stream.
+        if expires_at is None or expires_at <= self._clock():
+            return None
+        return lambda: self._clock() < expires_at
+
+    def capability_active(self, capability: str) -> bool:
+        """Return whether a browser sign-in is live, from memory, and mark it in use."""
+        with self._lock:
+            found = self._find(capability)
+            if found is None:
+                return False
+            found[1].in_use = True
+            return True
+
+    def _checked_login(self, capability: str) -> _Login | None:
+        """Return a live sign-in, checked with the provider when its last check is stale.
+
+        While the provider cannot be reached, the sign-in is kept, and requests of any
+        sign-in ask it again no sooner than the provider's retry pause. A request that
+        cannot start its check because another one holds the provider is refused with
+        ``AccessUnavailableError``.
+        """
+        with self._lock:
+            found = self._find(capability)
+            if found is None:
+                return None
+            key, login = found
+            login.in_use = True
+            now = self._clock()
+            if (
+                login.refresh_token is None
+                or now - login.checked_at < self._check_seconds
+                or now < self._requests_ask_after
+            ):
+                return login
+        try:
+            live = self._refresh(key, login, since=now - self._check_seconds, lazy=True)
+        except _CheckPendingError:
+            raise
+        except AccessUnavailableError:
             with self._lock:
-                if self._login(value.strip()) is not None:
-                    return self._actor
+                return login if self._logins.get(key) is login else None
+        return login if live else None
+
+    def _bearer_expiry(self, headers: Mapping[str, tuple[str, ...]]) -> float | None:
+        """Verify the request's one access token and return its expiry on the gateway's clock."""
         authorization = headers.get("authorization", ())
         if len(authorization) != 1:
             return None
@@ -342,7 +436,74 @@ class IdentityAccess:
                 self._bearer = _Bearer(token.strip(), expires_at, session_id, binding)
             if not signed_in:
                 self._sign_in_revision += 1
-        return self._actor
+        return expires_at
+
+    def check_sessions(self) -> None:
+        """Ask the provider once whether each sign-in used since the last check still holds.
+
+        A refresh that the provider refuses ends the sign-in, and its streams close at
+        their next check. A sign-in that nobody used is left to its next request. While
+        the provider cannot be reached, the check stops, and every sign-in in use is kept
+        and checked again next time.
+        """
+        started = self._clock()
+        with self._lock:
+            self._purge()
+            due = [(key, login) for key, login in self._logins.items() if login.in_use]
+            for _, login in due:
+                login.in_use = False
+        for index, (key, login) in enumerate(due):
+            if self._checks_stopped.is_set():
+                break
+            asked = time.monotonic()
+            try:
+                self._refresh(key, login, since=started)
+            except AccessUnavailableError as error:
+                slow = time.monotonic() - asked >= _SLOW_CHECK_SECONDS
+                with self._lock:
+                    login.in_use = True
+                    # An unreachable or slow provider ends the round, so the remaining
+                    # sign-ins wait for the next check instead of each for a timeout.
+                    if error.status_code == 503 or slow:
+                        for _, waiting in due[index:]:
+                            waiting.in_use = True
+                        return
+
+    def start_session_checks(self) -> None:
+        """Run ``check_sessions`` at the manifest's interval on a thread until stopped.
+
+        Raises ``RuntimeError`` while the thread of an earlier start still waits for the
+        provider, so at most one checker runs.
+        """
+        if self._checker is not None:
+            if self._checker.is_alive() and self._checks_stopped.is_set():
+                raise RuntimeError("the earlier sign-in checks have not stopped")
+            if self._checker.is_alive():
+                return
+        self._checks_stopped.clear()
+
+        def run() -> None:
+            while not self._checks_stopped.wait(self._check_seconds):
+                try:
+                    self.check_sessions()
+                except Exception as error:
+                    # The checks continue; the message names the error type only, since
+                    # the error can carry tokens or provider text.
+                    _LOGGER.error("a sign-in check failed with %s", type(error).__name__)
+
+        self._checker = Thread(target=run, name="heartwood-session-checks", daemon=True)
+        self._checker.start()
+
+    def stop_session_checks(self) -> None:
+        """Stop the background checks, waiting at most one provider timeout for a check.
+
+        A check that still waits for the provider ends with the process.
+        """
+        self._checks_stopped.set()
+        if self._checker is not None:
+            self._checker.join(timeout=_PROVIDER_TIMEOUT_SECONDS)
+            if not self._checker.is_alive():
+                self._checker = None
 
     def display_name(self, headers: Mapping[str, tuple[str, ...]]) -> str | None:
         """Return the name of the browser sign-in that the request's capability belongs to.
@@ -351,9 +512,9 @@ class IdentityAccess:
         """
         for value in headers.get(CAPABILITY_HEADER, ()):
             with self._lock:
-                login = self._login(value.strip())
-                if login is not None:
-                    return login.display_name
+                found = self._find(value.strip())
+                if found is not None:
+                    return found[1].display_name
         return None
 
     def exchange_launch_token(self, token: str) -> str | None:
@@ -381,7 +542,10 @@ class IdentityAccess:
     ) -> AccessResponse | None:
         """Start a sign-in, complete one, or send the index document's reader to sign in."""
         if method == "POST" and path == "/logout":
-            cookies = (self._cookie(LOGIN_COOKIE, "", 0), self._cookie(SIGN_IN_COOKIE, "", 0))
+            cookies = (
+                self._cookie(self._login_cookie, "", 0),
+                self._cookie(self._sign_in_cookie, "", 0),
+            )
             with self._lock:
                 for value in headers.get(CAPABILITY_HEADER, ()):
                     if self._logins.pop(value.strip(), None) is not None:
@@ -398,7 +562,7 @@ class IdentityAccess:
             return AccessResponse(error.status_code, check_id="gateway-identity-provider")
         except _SignInRefusedError:
             return AccessResponse(403, check_id=self.refusal_check)
-        if path == "/" and _cookie_value(headers, LOGIN_COOKIE) != "1":
+        if path == "/" and _cookie_value(headers, self._login_cookie) != "1":
             return AccessResponse(302, location=f"{self._base_url}{LOGIN_PATH}")
         return None
 
@@ -520,20 +684,40 @@ class IdentityAccess:
         refresh it. A bearer token that a client presented is used only while no browser
         sign-in is live, and only until that token expires.
         """
-        with self._refresh_lock:
+        with self._lock:
+            now = self._purge()
+            if not self._logins:
+                return None if self._bearer is None else (self._bearer, self._bearer.access_token)
+            capability, login = next(reversed(self._logins.items()))
+            if login.access_expires_at - now > _REFRESH_MARGIN_SECONDS:
+                return login, login.access_token
+        if not self._refresh(capability, login, since=now):
+            return None
+        with self._lock:
+            return login, login.access_token
+
+    def _refresh(self, capability: str, login: _Login, *, since: float, lazy: bool = False) -> bool:
+        """Refresh one sign-in's tokens unless a refresh completed after ``since``.
+
+        Refreshes run one at a time, so concurrent requests for one sign-in share one
+        provider call. Returns whether the sign-in is still live: the provider's refusal
+        ends it. Raises ``AccessUnavailableError`` when the provider cannot be reached, and
+        the sign-in is kept. A ``lazy`` refresh for a request then raises it without asking
+        the provider until the retry pause has passed. It raises ``_CheckPendingError`` when
+        it waited ``_CHECK_WAIT_SECONDS`` for another refresh, so a stalled provider delays a
+        request by at most that wait and one provider timeout.
+        """
+        if not self._refresh_lock.acquire(timeout=_CHECK_WAIT_SECONDS if lazy else -1):
+            raise _CheckPendingError
+        try:
             with self._lock:
-                now = self._purge()
-                if not self._logins:
-                    return (
-                        None if self._bearer is None else (self._bearer, self._bearer.access_token)
-                    )
-                capability, login = next(reversed(self._logins.items()))
-                if (
-                    login.access_expires_at - now > _REFRESH_MARGIN_SECONDS
-                    or login.refresh_token is None
-                ):
-                    return login, login.access_token
+                if self._logins.get(capability) is not login:
+                    return False
                 refresh_token = login.refresh_token
+                if login.checked_at > since or refresh_token is None:
+                    return True
+                if lazy and self._clock() < self._requests_ask_after:
+                    raise AccessUnavailableError
             try:
                 refreshed = self._tokens(
                     self._token_request(
@@ -543,16 +727,24 @@ class IdentityAccess:
                 )
             except _SignInRefusedError:
                 with self._lock:
-                    self._logins.pop(capability, None)
-                return None
+                    if self._logins.get(capability) is login:
+                        del self._logins[capability]
+                return False
+            except AccessUnavailableError:
+                with self._lock:
+                    self._requests_ask_after = self._clock() + _PROVIDER_RETRY_SECONDS
+                raise
             with self._lock:
-                if capability not in self._logins:
-                    return None
+                if self._logins.get(capability) is not login:
+                    return False
                 login.access_token = refreshed.access_token
                 login.refresh_token = refreshed.refresh_token
                 login.access_expires_at = refreshed.access_expires_at
                 login.expires_at = refreshed.expires_at
-                return login, login.access_token
+                login.checked_at = refreshed.checked_at
+                return True
+        finally:
+            self._refresh_lock.release()
 
     def _begin_sign_in(self) -> AccessResponse:
         endpoint = self._discovered().authorization
@@ -581,7 +773,9 @@ class IdentityAccess:
         return AccessResponse(
             302,
             location=f"{endpoint}{'&' if '?' in endpoint else '?'}{query}",
-            cookies=(self._cookie(SIGN_IN_COOKIE, sealed.decode(), _SIGN_IN_LIFETIME_SECONDS),),
+            cookies=(
+                self._cookie(self._sign_in_cookie, sealed.decode(), _SIGN_IN_LIFETIME_SECONDS),
+            ),
         )
 
     def _complete_sign_in(
@@ -631,8 +825,8 @@ class IdentityAccess:
             302,
             location=f"{self._base_url}/#{urlencode({'launch': launch_token})}",
             cookies=(
-                self._cookie(SIGN_IN_COOKIE, "", 0),
-                self._cookie(LOGIN_COOKIE, "1", _LAUNCH_LIFETIME_SECONDS),
+                self._cookie(self._sign_in_cookie, "", 0),
+                self._cookie(self._login_cookie, "1", _LAUNCH_LIFETIME_SECONDS),
             ),
         )
 
@@ -647,7 +841,7 @@ class IdentityAccess:
         """
         try:
             now = self._clock()
-            sealed = _cookie_value(headers, SIGN_IN_COOKIE).encode()
+            sealed = _cookie_value(headers, self._sign_in_cookie).encode()
             started, nonce, verifier = json.loads(
                 self._seal.decrypt_at_time(sealed, _SIGN_IN_LIFETIME_SECONDS, int(now))
             )
@@ -667,7 +861,8 @@ class IdentityAccess:
     def _cookie(self, name: str, value: str, lifetime: int) -> str:
         return f"{name}={value}; Max-Age={lifetime}; {self._cookie_attributes}"
 
-    def _login(self, capability: str) -> _Login | None:
+    def _find(self, capability: str) -> tuple[str, _Login] | None:
+        """Return the live sign-in of a capability and its key; the caller holds the lock."""
         try:
             presented = capability.encode()
         except UnicodeError:
@@ -675,7 +870,7 @@ class IdentityAccess:
         self._purge()
         for known, login in self._logins.items():
             if secrets.compare_digest(known.encode(), presented):
-                return login
+                return known, login
         return None
 
     def _purge(self) -> float:
@@ -720,6 +915,7 @@ class IdentityAccess:
             + (lifetime if refresh_token is None or refresh_lifetime is None else refresh_lifetime),
             launch_token=None,
             launch_expires_at=now,
+            checked_at=now,
         )
 
     def _verified(self, token: str, use: _TokenUse) -> dict[str, Any]:
@@ -759,10 +955,11 @@ class IdentityAccess:
             # A provider may leave the requesting client out of its own access token's audience.
             accepted = self._client_id in audiences or authorized_party == self._client_id
         else:
-            # An identity token names this client as its audience too, and it is no
-            # access token: its marks are refused.
+            # The token is for this gateway alone, so the gateway never holds a token that
+            # another service accepts. An identity token names this client as its audience
+            # too, and it is no access token: its marks are refused.
             accepted = (
-                self._client_id in audiences
+                audiences == [self._client_id]
                 and not _IDENTITY_TOKEN_CLAIMS.intersection(claims)
                 and str(claims.get("typ")).lower() != "id"
             )
@@ -866,6 +1063,9 @@ class IdentityAccess:
             data=dict(form),
             auth=(quote(self._client_id, safe=""), quote(self._client_secret, safe="")),
         )
+        # A timeout or rate limit says nothing about the grant, so it counts as unreachable.
+        if response.status_code in {408, 429}:
+            raise AccessUnavailableError(503)
         if 400 <= response.status_code < 500:
             raise _SignInRefusedError
         return self._provider_json(response)

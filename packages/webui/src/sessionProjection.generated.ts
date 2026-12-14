@@ -38,6 +38,7 @@ export type ProjectionActionDetails =
  * that dispatch changed since the session's previous one.
  * ``ACTION_DISPATCH_STARTED`` is journaled before an approved action set is handed
  * to the backend; without its resolution, the set's outcome is unknown.
+ * ``VIEW_PRESENTED`` records a validated interface view that a session shows.
  */
 export type EventKind =
   | "command.received"
@@ -65,7 +66,8 @@ export type EventKind =
   | "external_action.recorded"
   | "external_result.recorded"
   | "workflow.updated"
-  | "workflow.execution.recorded";
+  | "workflow.execution.recorded"
+  | "view.presented";
 export type Reference = string;
 export type ExperimentPath = string;
 export type Digest = string;
@@ -82,7 +84,8 @@ export type CommandKind =
   | "resume"
   | "replay"
   | "audit.export"
-  | "workflow";
+  | "workflow"
+  | "control.press";
 export type WorkflowIdentifier = string;
 export type ReviewCategory = "coding" | "statistical" | "reproducibility";
 export type ReviewSeverity = "low" | "medium" | "high" | "critical";
@@ -119,6 +122,7 @@ export interface SessionProjection {
   reviewExecution: ProjectionReviewExecution | null;
   revision: number;
   schema_version: "heartwood.session-projection.v1";
+  sessionEnd: ProjectionSessionEnd | null;
   sessionId: string;
   streamEpoch: string;
   streamRevision: number;
@@ -128,6 +132,7 @@ export interface SessionProjection {
   taskPlan: ProjectionTask[];
   usage: ProjectionUsage | null;
   usageByPurpose: ProjectionUsage[];
+  views: ProjectionView[];
   workflow: WorkflowRun | null;
   workflowControls: WorkflowControl[];
   workspaceRevision: number;
@@ -205,6 +210,8 @@ export interface ProjectionTaskActionDetails {
 }
 /**
  * A gateway-issued operation that leaves the sandbox for a deployment service.
+ *
+ * ``press`` is set when a researcher's control press, not a worker call, proposed it.
  */
 export interface ProjectionOutsideOperationActionDetails {
   destination: string;
@@ -212,6 +219,7 @@ export interface ProjectionOutsideOperationActionDetails {
   inputs: ProjectionOutsideInput[];
   kind: "outside-operation";
   operation: ProjectionPlatformOperation | null;
+  press: ProjectionControlPress | null;
   request: ProjectionOutsideContent;
   serviceId: string;
 }
@@ -290,6 +298,16 @@ export interface ProjectionResourceLimit {
   unit: string;
 }
 /**
+ * The control a researcher pressed in a view, which opened an outside operation.
+ */
+export interface ProjectionControlPress {
+  actorId: string;
+  controlId: string;
+  operation: string;
+  origin: "system" | "agent" | "service";
+  viewEventId: string;
+}
+/**
  * Exact JSON that leaves the session: its identity and a bounded leading preview.
  *
  * The size and digest describe the canonical UTF-8 JSON bound by the review.
@@ -311,6 +329,7 @@ export interface ProjectionOutsideResultActionDetails {
   modelRoute: {
     [k: string]: JsonValue;
   };
+  press: ProjectionOutsideContent | null;
 }
 /**
  * Typed fallback for an OpenHands tool without a specialized renderer.
@@ -516,6 +535,14 @@ export interface ExecutionBudget {
   maximum_seconds: number;
   maximum_tokens: number;
 }
+/**
+ * When the platform stops this gateway, and from when interfaces show a notice.
+ */
+export interface ProjectionSessionEnd {
+  endsAt: string;
+  finalNoticeAt: string;
+  noticeAt: string;
+}
 export interface ProjectionSubagent {
   agentName: string;
   invocationId: string;
@@ -595,6 +622,21 @@ export interface ProjectionUsage {
   purposeLabel: string;
   reasoningTokens: number;
   usageId: string;
+}
+/**
+ * One current view of the session, named by the event that recorded it.
+ */
+export interface ProjectionView {
+  eventId: string;
+  /**
+   * A heartwood.view.v1 view record: its origin and A2UI message.
+   */
+  record: {
+    [k: string]: any;
+  };
+  sequence: number;
+  toolCallId: string;
+  viewSha256: string;
 }
 /**
  * Authoritative stage snapshot stored in the paired session and audit journal.

@@ -1,0 +1,65 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "system"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "audit",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "heading",
+            "verified",
+            "timeline",
+            "export"
+          ]
+        },
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": "Audit"
+        },
+        {
+          "id": "verified",
+          "component": "Status",
+          "state": "success",
+          "label": "Hash chain verified"
+        },
+        {
+          "id": "timeline",
+          "component": "Timeline",
+          "items": [
+            {
+              "title": "Session started",
+              "time": "2026-01-15T09:00:00Z"
+            },
+            {
+              "title": "Action set approved",
+              "time": "2026-01-15T09:12:30Z",
+              "detail": "Two file changes"
+            },
+            {
+              "title": "Result released",
+              "time": "2026-01-15T09:40:05Z"
+            }
+          ]
+        },
+        {
+          "id": "export",
+          "component": "Control",
+          "label": "Export audit",
+          "request": {
+            "kind": "command",
+            "command": "audit.export"
+          }
+        }
+      ],
+      "dataModel": {}
+    }
+  }
+}

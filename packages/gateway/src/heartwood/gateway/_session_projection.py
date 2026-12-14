@@ -10,16 +10,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, ClassVar, Literal, cast
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    WithJsonSchema,
+    computed_field,
+    field_serializer,
+)
 
 from heartwood.core_adapter import BackendErrorCode, backend_error_is_fatal, backend_error_message
 from heartwood.core_adapter.action_review import AUTOMATIC_REVIEW_ACTOR
+from heartwood.core_adapter.agent_views import current_views
 from heartwood.core_adapter.external_actions import ExternalActionRecord
 from heartwood.core_adapter.external_results import (
     ExternalResultProposal,
@@ -38,6 +49,7 @@ from heartwood.schemas.execution import ExecutionBudget, ExecutionUsage, NativeT
 from heartwood.schemas.experiments import ExperimentRun, reduce_experiment_events
 from heartwood.schemas.project_paths import ProjectPathError, project_relative_path
 from heartwood.schemas.review import ReviewProposals
+from heartwood.schemas.views import ViewRecord
 from heartwood.schemas.workflows import WorkflowControl, WorkflowRun
 from heartwood.session import CommandKind, EventKind, JsonValue, SessionEvent
 
@@ -213,8 +225,21 @@ class ProjectionPlatformOperation(_ProjectionRecord):
     diagnostic: str | None = None
 
 
+class ProjectionControlPress(_ProjectionRecord):
+    """The control a researcher pressed in a view, which opened an outside operation."""
+
+    view_event_id: str = Field(serialization_alias="viewEventId")
+    control_id: str = Field(serialization_alias="controlId")
+    origin: Literal["system", "agent", "service"]
+    actor_id: str = Field(serialization_alias="actorId")
+    operation: str
+
+
 class ProjectionOutsideOperationActionDetails(_ProjectionRecord):
-    """A gateway-issued operation that leaves the sandbox for a deployment service."""
+    """A gateway-issued operation that leaves the sandbox for a deployment service.
+
+    ``press`` is set when a researcher's control press, not a worker call, proposed it.
+    """
 
     kind: Literal["outside-operation"] = "outside-operation"
     service_id: str = Field(serialization_alias="serviceId")
@@ -223,6 +248,7 @@ class ProjectionOutsideOperationActionDetails(_ProjectionRecord):
     inputs: tuple[ProjectionOutsideInput, ...] = ()
     expires_at: str = Field(serialization_alias="expiresAt")
     operation: ProjectionPlatformOperation | None = None
+    press: ProjectionControlPress | None = None
 
 
 class ProjectionOutsideResultActionDetails(_ProjectionRecord):
@@ -232,6 +258,8 @@ class ProjectionOutsideResultActionDetails(_ProjectionRecord):
     model_route: dict[str, JsonValue] = Field(serialization_alias="modelRoute")
     content: ProjectionOutsideContent
     expires_at: str = Field(serialization_alias="expiresAt")
+    # The control and request of a researcher's control press, released with its result.
+    press: ProjectionOutsideContent | None = None
 
 
 type ProjectionActionDetails = Annotated[
@@ -358,6 +386,73 @@ class ProjectionResearcherNotice(_ProjectionRecord):
     tone: Literal["attention", "danger"]
 
 
+# The notice of the session end turns urgent this long before the end.
+_FINAL_SESSION_END_NOTICE = timedelta(minutes=5)
+_LONG_NOTICE = timedelta(hours=12)
+
+
+class ProjectionSessionEnd(_ProjectionRecord):
+    """When the platform stops this gateway, and from when interfaces show a notice."""
+
+    ends_at: AwareDatetime = Field(serialization_alias="endsAt")
+    notice_at: AwareDatetime = Field(serialization_alias="noticeAt")
+    # From then on, the notice says that the end is near.
+    final_notice_at: AwareDatetime = Field(serialization_alias="finalNoticeAt")
+
+
+def projection_session_end(ends_at: datetime, notice_seconds: int) -> ProjectionSessionEnd:
+    """Return the session end of a gateway that stops at ``ends_at``."""
+    notice_at = ends_at - timedelta(seconds=notice_seconds)
+    return ProjectionSessionEnd(
+        ends_at=ends_at,
+        notice_at=notice_at,
+        final_notice_at=max(notice_at, ends_at - _FINAL_SESSION_END_NOTICE),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SessionEndNotice:
+    """The session end notice that the terminal and the notebook show."""
+
+    label: str
+    detail: str
+    # The time left, which changes every minute; None once the end is reached.
+    remaining: str | None
+    final: bool
+
+    @property
+    def message(self) -> str:
+        """Return the time left and the detail."""
+        return self.detail if self.remaining is None else f"{self.remaining}. {self.detail}"
+
+    def text(self) -> str:
+        """Return the notice as one line."""
+        return f"{self.label}: {self.message}"
+
+
+def session_end_notice(end: ProjectionSessionEnd | None, now: datetime) -> SessionEndNotice | None:
+    """Return the notice of the session end at ``now``, or None outside its notice time."""
+    if end is None or now < end.notice_at:
+        return None
+    if now >= end.ends_at:
+        return SessionEndNotice(
+            "Session Ending",
+            "The maximum session duration was reached, and the platform stops this session.",
+            remaining=None,
+            final=True,
+        )
+    minutes = math.ceil((end.ends_at - now).total_seconds() / 60)
+    # A notice that can start more than 12 hours ahead names the day too.
+    time_format = "%d %b %H:%M UTC" if end.ends_at - end.notice_at > _LONG_NOTICE else "%H:%M UTC"
+    return SessionEndNotice(
+        f"Session Ends at {end.ends_at.astimezone(UTC).strftime(time_format)}",
+        "The platform stops this session at its maximum duration, also while the agent "
+        "works. Files and the session history stay for the next launch.",
+        remaining=f"{minutes} minute{'' if minutes == 1 else 's'} left",
+        final=now >= end.final_notice_at,
+    )
+
+
 class ProjectionCommandOutcome(_ProjectionRecord):
     """Gateway-owned outcome of the most recently accepted command."""
 
@@ -479,6 +574,32 @@ def _review_execution(run: WorkflowRun | None) -> ProjectionReviewExecution | No
     )
 
 
+class ProjectionView(_ProjectionRecord):
+    """One current view of the session, named by the event that recorded it."""
+
+    event_id: str = Field(serialization_alias="eventId")
+    sequence: int = Field(ge=0)
+    tool_call_id: str = Field(serialization_alias="toolCallId")
+    view_sha256: str = Field(serialization_alias="viewSha256")
+    # Interfaces validate the record with the view profile; the browser schema of the
+    # profile is its own contract, so the projection schema describes only an object.
+    record: Annotated[
+        ViewRecord,
+        WithJsonSchema(
+            {
+                "type": "object",
+                "additionalProperties": True,
+                "description": "A heartwood.view.v1 view record: its origin and A2UI message.",
+            }
+        ),
+    ]
+
+    @field_serializer("record", when_used="json")
+    def _record_document(self, record: ViewRecord) -> dict[str, JsonValue]:
+        """Omit unset optional properties, as the profile requires and the digest covers."""
+        return record.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
 class SessionProjection(_ProjectionRecord):
     """Complete session projection owned by the gateway."""
 
@@ -527,6 +648,10 @@ class SessionProjection(_ProjectionRecord):
         default=None,
         serialization_alias="lastCommandOutcome",
     )
+    session_end: ProjectionSessionEnd | None = Field(
+        default=None,
+        serialization_alias="sessionEnd",
+    )
     task_plan: tuple[ProjectionTask, ...] = Field(default=(), serialization_alias="taskPlan")
     usage: ProjectionUsage | None = None
     usage_by_purpose: tuple[ProjectionUsage, ...] = Field(
@@ -534,6 +659,8 @@ class SessionProjection(_ProjectionRecord):
         serialization_alias="usageByPurpose",
     )
     subagents: tuple[ProjectionSubagent, ...] = ()
+    views: tuple[ProjectionView, ...] = ()
+    """The session's current views, the most recently presented last."""
     suggestions: tuple[ProjectionSuggestion, ...] = ()
     streaming_text: str = Field(default="", serialization_alias="streamingText")
     available_commands: tuple[Literal["chat", "pause", "resume", "approve", "deny"], ...] = Field(
@@ -602,8 +729,12 @@ def project_session(
     stream_epoch: str = "standalone",
     stream_revision: int = 0,
     parallel_reviews_available: bool = False,
+    session_end: ProjectionSessionEnd | None = None,
 ) -> SessionProjection:
-    """Reduce durable session events once at the gateway boundary."""
+    """Reduce durable session events once at the gateway boundary.
+
+    ``session_end`` is when the platform stops the gateway, if it set an end.
+    """
     reduction = _SessionReduction()
     # Malformed outside-result records must fail the projection before any event is reduced.
     external_result_records(events)
@@ -714,10 +845,21 @@ def project_session(
             ),
         ),
         last_command_outcome=reduction.command_outcome,
+        session_end=session_end,
         task_plan=reduction.tasks,
         usage=reduction.usage,
         usage_by_purpose=tuple(reduction.usage_by_purpose.values()),
         subagents=projected_subagents,
+        views=tuple(
+            ProjectionView(
+                event_id=view.event_id,
+                sequence=view.sequence,
+                tool_call_id=view.tool_call_id,
+                view_sha256=view.view_sha256,
+                record=view.record,
+            )
+            for view in current_views(events)
+        ),
         suggestions=_suggestions(
             lifecycle=lifecycle_status,
             conversation=tuple(reduction.conversation),
@@ -1053,6 +1195,18 @@ def _reduce_approval_recorded(reduction: _SessionReduction, event: SessionEvent)
         action_count=len(tool_call_ids),
         reported_resolutions=reduction.reported_resolutions,
         automatic_rule=automatic_rule,
+        refusal=_view_refusal_text(event.payload.get("refusal")),
+    )
+
+
+def _view_refusal_text(value: JsonValue | None) -> str | None:
+    refusal = _mapping(value)
+    if not refusal:
+        return None
+    path = _string(refusal.get("path"))
+    return (
+        f"{_string(refusal.get('code'))}{f' at {path}' if path else ''}: "
+        f"{_string(refusal.get('message'))}"
     )
 
 
@@ -1277,8 +1431,10 @@ def _reduce_error_recorded(reduction: _SessionReduction, event: SessionEvent) ->
         reduction.integrity_message = reduction.integrity_message or error_message
         if tool_call_id := _string(event.payload.get("tool_call_id")):
             reduction.integrity_failed_action_ids.add(tool_call_id)
-    # A worker call that no review could open for yet; it answers no command.
+    # A worker call that no review could open for yet, and a press review the gateway closed
+    # on its own; neither answers a command.
     pending_call = "pending_call" in event.payload
+    press_closed = event.payload.get("press_closed") is True
     refusal = event.payload.get("approval_preflight_refused") is True
     stale_refusal = (
         refusal
@@ -1293,6 +1449,10 @@ def _reduce_error_recorded(reduction: _SessionReduction, event: SessionEvent) ->
         content=(
             "A research service call cannot be reviewed yet"
             if pending_call
+            else "A control press review closed"
+            if press_closed
+            else "The control press was refused"
+            if event.payload.get("command") == CommandKind.CONTROL_PRESS.value
             else "The task could not be completed"
         ),
         detail=error_message,
@@ -1300,6 +1460,7 @@ def _reduce_error_recorded(reduction: _SessionReduction, event: SessionEvent) ->
     if (
         reduction.command_outcome is not None
         and not pending_call
+        and not press_closed
         and (
             not refusal
             or event.payload.get("command_id") == reduction.command_outcome.command_id
@@ -1528,6 +1689,7 @@ def _outside_details(
             model_route=json.loads(proposal.model_route_json),
             content=_outside_content(proposal.content_json),
             expires_at=expires_at,
+            press=None if proposal.press_json is None else _outside_content(proposal.press_json),
         )
     request = proposal.request
     return ProjectionOutsideOperationActionDetails(
@@ -1547,6 +1709,17 @@ def _outside_details(
             None
             if not isinstance(record, ExternalActionRecord)
             else _platform_operation(record, actions)
+        ),
+        press=(
+            None
+            if (press := proposal.press) is None
+            else ProjectionControlPress(
+                view_event_id=proposal.source_event_id,
+                control_id=press.control_id,
+                origin=press.origin.kind,
+                actor_id=press.actor_id,
+                operation=press.operation,
+            )
         ),
     )
 
@@ -1728,6 +1901,7 @@ def _append_approval_message(
     action_count: int,
     reported_resolutions: set[str],
     automatic_rule: str | None = None,
+    refusal: str | None = None,
 ) -> None:
     if group_id in reported_resolutions:
         return
@@ -1739,14 +1913,19 @@ def _append_approval_message(
         role="trace",
         label="Approval",
         content=(
-            f"Action set allowed automatically ({action_count} {action_label})"
+            f"Action set refused because of a view outside the profile or limits "
+            f"({action_count} {action_label})"
+            if refusal is not None
+            else f"Action set allowed automatically ({action_count} {action_label})"
             if automatic_rule is not None
             else f"Action set approved ({action_count} {action_label})"
             if decision == "approved"
             else f"Action set rejected ({action_count} {action_label})"
         ),
         detail=(
-            f"Heartwood applied review rule {automatic_rule} to every action in the set."
+            f"No action in the set ran, and the agent received the refusal: {refusal}"
+            if refusal is not None
+            else f"Heartwood applied review rule {automatic_rule} to every action in the set."
             if automatic_rule is not None
             else "The decision applied to every action in the set."
         ),
@@ -1887,7 +2066,10 @@ def _activity_detail(event: SessionEvent) -> str:
             for value in (
                 _string(event.payload.get("decision")),
                 (
-                    "automatic rule " + _string(_mapping(event.payload.get("review")).get("rule"))
+                    "refused view " + _string(_mapping(event.payload.get("refusal")).get("code"))
+                    if "refusal" in event.payload
+                    else "automatic rule "
+                    + _string(_mapping(event.payload.get("review")).get("rule"))
                     if event.payload.get("actor_id") == AUTOMATIC_REVIEW_ACTOR
                     else ""
                 ),
@@ -1897,6 +2079,8 @@ def _activity_detail(event: SessionEvent) -> str:
         )
     if kind == EventKind.TOOL_CALL_PROPOSED.value:
         return _string(event.payload.get("tool_name"))
+    if kind == EventKind.VIEW_PRESENTED.value:
+        return _string(event.payload.get("view_sha256"))
     if kind == EventKind.TOOL_EXECUTION_RECORDED.value:
         tool_name = _string(event.payload.get("tool_name"))
         exit_code = _string(event.payload.get("exit_code"))
@@ -2398,6 +2582,7 @@ _ACTIVITY_LABELS = {
     EventKind.TOOL_EXECUTION_RECORDED.value: "Tool execution",
     EventKind.TOOL_CALL_PROPOSED.value: "Tool proposed",
     EventKind.USER_MESSAGE_RECORDED.value: "Researcher message",
+    EventKind.VIEW_PRESENTED.value: "View presented",
     EventKind.WORKER_ATTEMPT_RECORDED.value: "Worker attempt",
 }
 

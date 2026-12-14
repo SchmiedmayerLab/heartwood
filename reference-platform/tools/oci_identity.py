@@ -38,11 +38,16 @@ def node_identity(node: str, reference: str, architecture: str) -> dict[str, Any
 
 
 def main() -> None:
-    """Prepare digest evidence for the native worker cases inside their unprivileged controller."""
+    """Prepare digest evidence for the kind worker admission policy."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True)
     parser.add_argument("--images", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--without-replacement-worker",
+        action="store_true",
+        help="Inspect only the published worker and its OpenShell runtime images.",
+    )
     args = parser.parse_args()
     nodes = json.loads(
         subprocess.check_output(["kubectl", "--context", args.context, "get", "nodes", "-ojson"])
@@ -54,11 +59,14 @@ def main() -> None:
     ):
         raise ValueError("qualification requires Linux amd64 kind nodes")
     refs = json.loads(args.images.read_text())["image_references"]
+    roles = ["worker", "supervisor", "sandbox"]
+    if not args.without_replacement_worker:
+        roles.insert(1, "replacement_worker")
     evidence = {}
     for item in nodes:
         node = item["metadata"]["name"]
         images = {}
-        for role in ("worker", "replacement_worker", "supervisor", "sandbox"):
+        for role in roles:
             reference = refs[role]
             subprocess.run(
                 ["docker", "exec", node, "crictl", "pull", reference], check=True, timeout=300

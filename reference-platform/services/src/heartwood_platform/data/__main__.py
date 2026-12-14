@@ -57,7 +57,7 @@ class ObjectStoreSettings(_Settings):
 
 
 class ControlSettings(_Settings):
-    """Where the data service reads researchers' launch contexts."""
+    """Where the data service reads researchers' memberships and launch contexts."""
 
     url: str = Field(pattern=r"^https://[^/]+$")
     # A projected service account token for the control service.
@@ -119,19 +119,29 @@ def build(
         verify=ssl.create_default_context(cafile=settings.keycloak.ca_file),
     )
 
-    def launch_context(subject: str, project: str) -> str:
+    def ask(path: str, subject: str, project: str) -> httpx.Response:
         token = settings.control.token_file.read_text(encoding="utf-8").strip()
+        # The subject travels in the body, so that no subject appears in a URL.
         response = control.post(
-            f"/v1/projects/{quote(project, safe='')}/launch-context",
+            f"/v1/projects/{quote(project, safe='')}/{path}",
             json={"subject": subject},
             headers={"Authorization": f"Bearer {token}"},
         )
-        if response.status_code in {httpx.codes.FORBIDDEN, httpx.codes.NOT_FOUND}:
-            raise LookupError(subject, project)
         if response.status_code == httpx.codes.UNAUTHORIZED:
             # A wrong audience or caller list, which an operator corrects.
             _LOGGER.warning("the control service refused the data service's token")
             raise PermissionError(subject, project)
+        return response
+
+    def membership(subject: str, project: str) -> bool:
+        response = ask("membership", subject, project)
+        response.raise_for_status()
+        return response.json().get("member") is True
+
+    def launch_context(subject: str, project: str) -> str:
+        response = ask("launch-context", subject, project)
+        if response.status_code in {httpx.codes.FORBIDDEN, httpx.codes.NOT_FOUND}:
+            raise LookupError(subject, project)
         response.raise_for_status()
         context = response.json().get("project_context_id")
         if not isinstance(context, str) or not context:
@@ -152,6 +162,7 @@ def build(
         researchers,
         ServiceTokens(kubernetes.review_token, settings.audience, settings.service_callers),
         ObjectAccess(store.endpoint, store.region, credentials, clock),
+        membership,
         hostname=settings.hostname,
         platform_id=settings.platform_id,
         catalog_tools=tools,

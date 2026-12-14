@@ -45,8 +45,8 @@ Model-written summaries and risk ratings never cause an action to run without yo
 | Mode | Heartwood allows without asking | Heartwood asks you about |
 |---|---|---|
 | **Review Every Action** (`review-all`) | Nothing | Every action set |
-| **Review Changes** (`review-changes`) | Viewing a file inside the project, and plan updates in the task tracker | Every terminal command, every file change, specialist tasks, and anything else |
-| **Review Outside Effects** (`review-outside-effects`) | Terminal commands, file operations, and plan updates inside the isolated worker | Specialist tasks, anything bound to an outside service, and anything else |
+| **Review Changes** (`review-changes`) | Viewing a file inside the project, plan updates in the task tracker, and a view the agent presents as the only action in its set | Every terminal command, every file change, specialist tasks, and anything else |
+| **Review Outside Effects** (`review-outside-effects`) | Terminal commands, file operations, and plan updates inside the isolated worker, and a view the agent presents as the only action in its set | Specialist tasks, anything bound to an outside service, and anything else |
 
 A lone thinking note with no effect is the only proposal OpenHands runs without pausing.
 
@@ -136,6 +136,7 @@ The session journal holds a `command.received` event and an `approval.recorded` 
 | `read.file-view` | The file editor views a project file under **Review Changes** |
 | `plan.task-tracker` | The task tracker reads or updates the plan under **Review Changes** |
 | `sandbox.contained` | A terminal, file-editor, or task-tracker action runs in an admitted, active worker under **Review Outside Effects** |
+| `present.view` | The agent presents one [view](../architecture/views.md#agent-views), alone in its set, under **Review Changes** or **Review Outside Effects** |
 
 The audit export keeps the actor, mode, rule, action-set identifier, and action count.
 The decision binds the exact set: if the pending set differs when the decision is applied, nothing runs.
@@ -160,6 +161,10 @@ Without expanding anything, the review shows:
 - the size and SHA-256 digest of the canonical JSON that would be sent;
 - each submitted input by reference, size, and digest, without its bytes;
 - the time until which the review is valid.
+
+A review that a [control press](../architecture/views.md#control-presses) in an agent view opened names you as the requester, the control and the view's origin, and states that the gateway sends it for you.
+Its result release also shows the size and digest of the control and request it passes to the agent with your input values; the agent receives neither before you approve that release.
+A press review that expires, whose view the agent replaces, or that was open when the gateway restarted closes without sending anything and says why; press the control again for a new review.
 
 For a [platform job](../operate/platform-contract.md#platform-job-operations), the review also shows the platform's description of the job with its runtime profile, resource limits, data scope and results destination, the plan estimate it refers to or why there is none, the platform project context, and that approval is not admission.
 A cancellation names the earlier job it cancels and states that it undoes no completed work or incurred charges.

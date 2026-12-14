@@ -10,7 +10,8 @@ A Heartwood gateway calls them with a researcher's exchanged token. Every reques
 authenticated with the same verifier as the launch context and checked against the
 registry; the project and its launch context come from the token and the registry.
 ``get_budgets`` reports the project's budgets and ``estimate_workload`` prices a plan;
-neither reserves nor authorizes anything.
+neither reserves nor authorizes anything. The same endpoint serves the request tools of
+``request_tools`` to the gateway's research service destination for the control service.
 """
 
 from __future__ import annotations
@@ -46,6 +47,8 @@ from heartwood_platform.control.keycloak import project_client
 from heartwood_platform.control.launch import LaunchService, NoSessionError
 from heartwood_platform.control.prices import EstimateRequestError, PriceSheet, estimate
 from heartwood_platform.control.registry import NotAMemberError
+from heartwood_platform.control.request_tools import add_request_tools
+from heartwood_platform.control.requests import Requests
 
 MCP_PATH = "/mcp"
 # The answer when Keycloak or the Kubernetes API does not answer as expected.
@@ -151,7 +154,7 @@ class _ExchangedTokens(TokenVerifier):
 
     def _member(self, token: str) -> Researcher | None:
         researcher = self._researchers.verify(token)
-        if researcher.project not in self._launches.projects(researcher.subject):
+        if not self._launches.is_member(researcher.subject, researcher.project):
             return None
         return researcher
 
@@ -183,8 +186,12 @@ def create_planning_app(
     prices: PriceSheet,
     ledger: Ledger,
     clock: Callable[[], datetime],
+    requests: Requests | None = None,
 ) -> StarletteWithLifespan:
-    """Build the MCP application that serves the planning tools at ``MCP_PATH``."""
+    """Build the MCP application that serves the planning tools at ``MCP_PATH``.
+
+    With ``requests``, it also serves the request tools of the operation profile.
+    """
     server = FastMCP(
         "Heartwood control service",
         auth=_ExchangedTokens(researchers, launches),
@@ -249,4 +256,15 @@ def create_planning_app(
         except EstimateRequestError as error:
             raise ToolError(str(error)) from None
 
+    if requests is not None:
+
+        def context_id(subject: str, project: str) -> str:
+            try:
+                return launches.context(subject, project).project_context_id
+            except NotAMemberError:
+                raise ToolError("not a member of the project") from None
+            except NoSessionError:
+                raise ToolError("no session in the project") from None
+
+        add_request_tools(server, requests, context_id, clock)
     return server.http_app(path=MCP_PATH, json_response=True, stateless_http=True)

@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Serving certificates of the session gateways, which the proxy and the Hub verify.
+"""Serving certificates of the session gateways, which the data plane and the culler verify.
 
 Each gateway pod has the host name ``hw-gw-<session>`` under the headless Service of the
 gateways, so its names are ``hw-gw-<session>.<service>.<namespace>.svc`` and the same
@@ -117,7 +117,7 @@ def create_issuer(
             critical=True,
         )
         # The issuing CA signs serving certificates only, so none of its certificates is
-        # a client certificate that the Hub accepts.
+        # a client certificate.
         .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .add_extension(
             x509.NameConstraints(

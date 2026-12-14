@@ -17,8 +17,10 @@ from typing import Any
 
 import pytest
 from heartwood_platform.control.hosted import (
+    ActivityListener,
     HostedGateway,
     HostedGatewaySettings,
+    SessionEnd,
     _table,
     sandbox_digests,
 )
@@ -68,28 +70,37 @@ _LAUNCH = PlatformLaunchContext(
     policy_ref="policy",
     issued_at=datetime(2026, 11, 19, tzinfo=UTC),
 )
+_ACTIVITY = ActivityListener(8444, "CN=heartwood-control,O=Heartwood", "activity CA")
+_END = SessionEnd(datetime(2026, 11, 19, 23, 30, tzinfo=UTC), 900)
+
+
+def hosted_gateway() -> HostedGateway:
+    """Return the renderer of the files of a hosted gateway with synthetic settings."""
+    supervisor, sandbox = sandbox_digests(_OBJECTS.read_text(encoding="utf-8"))
+    return HostedGateway(
+        HostedGatewaySettings.model_validate(HOSTED),
+        issuer="https://keycloak.example.test/realms/heartwood",
+        supervisor=supervisor,
+        sandbox=sandbox,
+        models=MODELS,
+        activity=_ACTIVITY,
+    )
 
 
 def _files(
     session: str = "abc123",
     subject: str = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001",
     project_data: ProjectDataVolume | None = None,
+    session_end: SessionEnd = _END,
 ) -> dict[str, str]:
-    supervisor, sandbox = sandbox_digests(_OBJECTS.read_text(encoding="utf-8"))
-    gateway = HostedGateway(
-        HostedGatewaySettings.model_validate(HOSTED),
-        issuer="https://keycloak.example.test/realms/heartwood",
-        supervisor=supervisor,
-        sandbox=sandbox,
-        models=MODELS,
-    )
-    return gateway.files(
+    return hosted_gateway().files(
         session=session,
         subject=subject,
         client_id="hw-proj-demo",
         namespace=f"hw-s-{session}",
         launch_context=_LAUNCH,
         project_data=project_data,
+        session_end=session_end,
     )
 
 
@@ -106,6 +117,7 @@ def test_manifest_binds_the_researcher_the_session_worker_and_the_planning_servi
         "actor_key_file": "/etc/heartwood/deployment/actor-key",
         "subject": "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001",
         "ca_file": "/etc/heartwood/deployment/platform-ca.crt",
+        "session_check_seconds": 30,
     }
     worker = manifest["worker"]
     assert worker["driver"] == "openshell-kubernetes"
@@ -176,6 +188,7 @@ def test_the_files_are_the_ones_the_manifest_names() -> None:
         "kubeconfig",
         "worker-policy.json",
         "launch-context.json",
+        "activity-ca.crt",
     }
 
 
@@ -188,6 +201,7 @@ def test_a_worker_image_without_a_registry_path_keeps_its_name() -> None:
         supervisor=supervisor,
         sandbox=sandbox,
         models=MODELS,
+        activity=_ACTIVITY,
     )
     files = gateway.files(
         session="abc123",
@@ -195,6 +209,7 @@ def test_a_worker_image_without_a_registry_path_keeps_its_name() -> None:
         client_id="hw-proj-demo",
         namespace="hw-s-abc123",
         launch_context=_LAUNCH,
+        session_end=_END,
     )
     assert tomllib.loads(files["deployment.toml"])["worker"]["image_repository"] == "worker"
 
@@ -244,7 +259,23 @@ def test_the_manifest_declares_the_sessions_project_data_volume() -> None:
 
 def test_the_manifest_offers_the_data_catalog_and_the_job_service_with_exchanged_tokens() -> None:
     manifest = tomllib.loads(_files()["deployment.toml"])
+    control = {
+        "service_id": "heartwood-control",
+        "origin": HOSTED["control_url"],
+        "tools": ["submit_platform_change", "withdraw_platform_change"],
+        "observation_tool": "get_platform_change",
+        "private_address": True,
+        "ca_file": "/etc/heartwood/deployment/platform-ca.crt",
+        "operations": {
+            "capabilities_tool": "describe_platform_operations",
+            "proposal_tool": "propose_platform_change",
+            "cancel_tool": "withdraw_platform_change",
+            "request_tool": "submit_platform_change",
+        },
+        "token_exchange": {"scope": "svc-control", "audience": "heartwood-control"},
+    }
     assert manifest["mcp_destinations"] == [
+        control,
         {
             "service_id": "heartwood-data",
             "origin": "https://heartwood-data.heartwood-platform.svc.cluster.local:8443",
@@ -279,14 +310,17 @@ def test_the_manifest_offers_the_data_catalog_and_the_job_service_with_exchanged
         supervisor=supervisor,
         sandbox=sandbox,
         models=MODELS,
+        activity=_ACTIVITY,
     ).files(
         session="abc123",
         subject="6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001",
         client_id="hw-proj-demo",
         namespace="hw-s-abc123",
         launch_context=_LAUNCH,
+        session_end=_END,
     )
-    assert "mcp_destinations" not in tomllib.loads(files["deployment.toml"])
+    # The control service's request tools are always offered.
+    assert tomllib.loads(files["deployment.toml"])["mcp_destinations"] == [control]
 
 
 def test_hosted_manifest_carries_node_bound_image_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -304,3 +338,39 @@ def test_hosted_manifest_carries_node_bound_image_evidence(monkeypatch: pytest.M
     }
     monkeypatch.setitem(HOSTED["worker"], "runtime_images", images)
     assert tomllib.loads(_files()["deployment.toml"])["worker"]["runtime_images"] == images
+
+
+def test_a_gateway_of_the_control_service_serves_the_activity_listener() -> None:
+    supervisor, sandbox = sandbox_digests(_OBJECTS.read_text(encoding="utf-8"))
+    gateway = HostedGateway(
+        HostedGatewaySettings.model_validate(HOSTED),
+        issuer="https://keycloak.example.test/realms/heartwood",
+        supervisor=supervisor,
+        sandbox=sandbox,
+        models=MODELS,
+        activity=_ACTIVITY,
+    )
+    files = gateway.files(
+        session="abc123",
+        subject="6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001",
+        client_id="hw-proj-demo",
+        namespace="hw-s-abc123",
+        launch_context=_LAUNCH,
+        session_end=_END,
+    )
+    # The listener presents the gateway's serving certificate, whose names the control
+    # service verifies, and accepts the control service's client certificate alone.
+    assert tomllib.loads(files["deployment.toml"])["activity_listener"] == {
+        "host": "0.0.0.0",
+        "port": 8444,
+        "certificate_file": "/etc/heartwood/deployment/gateway-tls.crt",
+        "key_file": "/etc/heartwood/deployment/gateway-tls.key",
+        "client_ca_file": "/etc/heartwood/deployment/activity-ca.crt",
+        "client_subject": "CN=heartwood-control,O=Heartwood",
+    }
+    assert files["activity-ca.crt"] == "activity CA"
+
+
+def test_the_manifest_names_the_session_end_that_the_control_service_set() -> None:
+    manifest = tomllib.loads(_files()["deployment.toml"])
+    assert manifest["session_end"] == {"ends_at": "2026-11-19T23:30:00Z", "notice_seconds": 900}

@@ -27,15 +27,14 @@ from typing import Any
 import pytest
 from heartwood_platform.jobs.tes import TesExecutorSpec, TesOutput, TesResources, TesTask
 from identity import (
-    FIRST,
     SESSIONS,
+    delete,
     exchange,
-    launch_url,
+    launch,
     probe,
     request,
     secret,
     sign_in,
-    spawner_token,
 )
 from jobs import (
     TASK_IMAGE,
@@ -61,21 +60,18 @@ class Researcher:
         self.sessions: dict[str, str] = {}
         self.tokens: dict[str, str] = {}
         for project in ("demo", "other"):
-            status, launch = request(
-                cluster, pod, "PUT", launch_url(FIRST, project), spawner_token(cluster)
-            )
-            assert status == 200, launch
+            launched = launch(cluster, pod, "researcher-one", project)
             client = {
-                "client_id": launch["client_id"],
+                "client_id": launched["client_id"],
                 "client_secret": secret(
-                    cluster, SESSIONS, f"hw-gw-{launch['session']}", "keycloak-client-secret"
+                    cluster, SESSIONS, f"hw-gw-{launched['session']}", "keycloak-client-secret"
                 ),
             }
             signed_in = sign_in(
                 cluster,
                 pod,
                 username="researcher-one",
-                redirect_uri=launch["redirect_uri"],
+                redirect_uri=launched["redirect_uri"],
                 **client,
             )
             status, exchanged = exchange(
@@ -87,7 +83,7 @@ class Researcher:
                 **client,
             )
             assert status == 200, exchanged.get("error_description")
-            self.sessions[project] = launch["session"]
+            self.sessions[project] = launched["session"]
             self.tokens[project] = exchanged["access_token"]
 
     def call(
@@ -128,7 +124,12 @@ class Researcher:
 @pytest.fixture(scope="module")
 def researcher(cluster: Cluster, probe_image: str) -> Iterator[Researcher]:
     with probe(cluster, "hw-probe-jobs", probe_image) as pod:
-        yield Researcher(cluster, pod)
+        try:
+            yield Researcher(cluster, pod)
+        finally:
+            # A session that was not launched is answered with 404.
+            for project in ("demo", "other"):
+                delete(cluster, pod, "researcher-one", project)
 
 
 def _count_task(operation: str, **changes: Any) -> dict[str, Any]:  # noqa: ANN401

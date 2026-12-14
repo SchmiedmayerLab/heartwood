@@ -27,15 +27,14 @@ from uuid import uuid4
 
 import pytest
 from identity import (
-    FIRST,
     PLATFORM,
     SESSIONS,
     curl,
-    launch_url,
+    delete,
+    launch,
     probe,
     request,
     secret,
-    spawner_token,
 )
 from kube import Cluster
 
@@ -434,18 +433,12 @@ def test_an_estimate_not_yet_applied_counts_against_the_key_budget(proxy: Proxy)
 
 
 def _launch(proxy: Proxy) -> dict[str, Any]:
-    """Launch the first researcher's session of demo, which waits for its gateway."""
-    status, launch = request(
-        proxy.cluster,
-        proxy.pod,
-        "PUT",
-        launch_url(FIRST, "demo"),
-        spawner_token(proxy.cluster),
-        max_time=300,
-    )
-    assert status == 200, launch
-    assert isinstance(launch, dict)
-    return launch
+    """Launch the first researcher's session of demo, which starts its gateway pod.
+
+    The gateway lists the route's models with its discovery key when it starts, so
+    the key's own /v1/models calls are expected beside the test's.
+    """
+    return launch(proxy.cluster, proxy.pod, "researcher-one", "demo")
 
 
 @pytest.fixture(scope="module")
@@ -454,13 +447,7 @@ def launched(proxy: Proxy) -> Iterator[dict[str, Any]]:
     try:
         yield launch
     finally:
-        request(
-            proxy.cluster,
-            proxy.pod,
-            "DELETE",
-            launch_url(FIRST, "demo"),
-            spawner_token(proxy.cluster),
-        )
+        delete(proxy.cluster, proxy.pod, "researcher-one", "demo")
 
 
 def test_a_launch_gives_the_gateway_a_key_that_only_lists_models(
@@ -510,10 +497,8 @@ def test_a_relaunch_replaces_the_discovery_key(proxy: Proxy, launched: dict[str,
 def test_a_deletion_settles_and_revokes_the_keys(proxy: Proxy, launched: dict[str, Any]) -> None:
     account = launched["gateway_service_account"]
     discovery = secret(proxy.cluster, SESSIONS, account, "model-discovery-key")
-    status, _ = request(
-        proxy.cluster, proxy.pod, "DELETE", launch_url(FIRST, "demo"), spawner_token(proxy.cluster)
-    )
-    assert status == 204
+    status, answer = delete(proxy.cluster, proxy.pod, "researcher-one", "demo")
+    assert status == 200, answer
     assert proxy.call(discovery, "GET", "/v1/models")[0] == 401
     # Deleting a key that is gone succeeds, so a repeated settlement completes.
     status, answer = proxy.call(proxy.master, "POST", "/key/delete", {"keys": [_hash(discovery)]})

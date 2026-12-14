@@ -547,3 +547,78 @@ def test_only_a_completed_operation_carries_a_result() -> None:
         json.dumps({**observed, "status": "failed", "result": None})
     )
     assert "result" not in absent.model_dump(mode="json")
+
+
+def _platform_change() -> dict[str, Any]:
+    return {
+        "kind": "role.set",
+        "project_id": "demo",
+        "change": {"kind": "role.set", "project": "demo", "researcher": "r-1", "role": "owner"},
+        "effects": ["r-1 becomes an owner of demo."],
+        "deciding_role": "owner",
+        "registry_revision": 3,
+        "basis": {"role": "researcher"},
+        "proposed_at": NOW,
+        "valid_until": LATER,
+    }
+
+
+def test_a_proposal_carries_a_platform_change_only_when_the_platform_names_one() -> None:
+    from heartwood.schemas import PlatformOperationProposal
+
+    proposal = {
+        "service_id": "control",
+        "tool": "submit_platform_change",
+        "description": "Request a role change",
+        "data_scope": "No project data",
+        "destination": "Project registry of demo",
+    }
+    plain = PlatformOperationProposal.model_validate_json(json.dumps(proposal))
+    # A proposal without a change keeps the bytes it had, so earlier review digests hold.
+    assert "platform_change" not in plain.model_dump(mode="json")
+    change = PlatformOperationProposal.model_validate_json(
+        json.dumps({**proposal, "platform_change": _platform_change()})
+    )
+    assert change.platform_change is not None
+    assert change.platform_change.schema_version == "heartwood.platform-change.v1"
+    assert change.model_dump(mode="json")["platform_change"]["basis"] == {"role": "researcher"}
+    schema = PlatformOperationProposal.model_json_schema()
+    assert Draft202012Validator(schema).is_valid(
+        {**proposal, "platform_change": _platform_change()}
+    )
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"valid_until": NOW},
+        {"effects": []},
+        {"registry_revision": -1},
+        {"unexpected": True},
+    ],
+)
+def test_a_platform_change_refuses_an_invalid_period_effects_or_fields(
+    changed: dict[str, Any],
+) -> None:
+    from heartwood.schemas import PlatformChange
+
+    with pytest.raises(ValidationError):
+        PlatformChange.model_validate_json(json.dumps({**_platform_change(), **changed}))
+
+
+def test_capabilities_list_each_request_kind_once() -> None:
+    from heartwood.schemas import PlatformOperationCapabilities
+
+    declared: dict[str, Any] = {
+        "service_id": "control",
+        "operations": [
+            {"tool": "submit_platform_change", "operation": "submit", "required_permission": "m"}
+        ],
+        "request_kinds": [{"kind": "role.set", "deciding_role": "owner"}],
+    }
+    parsed = PlatformOperationCapabilities.model_validate_json(json.dumps(declared))
+    assert [item.kind for item in parsed.request_kinds] == ["role.set"]
+    kind = {"kind": "role.set", "deciding_role": "owner"}
+    repeated = {**declared, "request_kinds": [kind, kind]}
+    with pytest.raises(ValidationError, match="request kinds must be unique"):
+        PlatformOperationCapabilities.model_validate_json(json.dumps(repeated))

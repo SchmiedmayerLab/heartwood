@@ -26,7 +26,7 @@ from heartwood.gateway import (
     load_project_deployment,
 )
 from heartwood.gateway._credentials import CredentialStoreError
-from heartwood.gateway._deployment import DeploymentRequirements
+from heartwood.gateway._deployment import DeploymentError, DeploymentRequirements
 from heartwood.gateway._project_config import LocalModelSelection
 from heartwood.model_policy import POLICY_RESTRICTIONS
 from heartwood.schemas import EffectivePolicyResponse, JsonValue
@@ -554,3 +554,35 @@ def test_credential_backends_outside_the_policy_cannot_hold_credentials(tmp_path
         assert gateway.credential_store.resolve("OPERATOR_KEY") == "synthetic-operator-binding"
     finally:
         gateway.stop()
+
+
+def test_the_manifest_session_end_reaches_every_session_projection(tmp_path: Path) -> None:
+    manifest, workspace, record = _manifest(tmp_path)
+    assert load_project_deployment(manifest, project_root=workspace, env={}).session_end is None
+    for refused in (
+        {"ends_at": "2026-11-20T00:00:00", "notice_seconds": 900},
+        {"ends_at": "2026-11-20T00:00:00Z", "notice_seconds": 0},
+        {"ends_at": "2026-11-20T00:00:00Z"},
+        {"ends_at": "2026-11-20T00:00:00Z", "notice_seconds": 900, "warning": True},
+    ):
+        _write(manifest, {**record, "session_end": refused})
+        with pytest.raises(DeploymentError, match="invalid session_end table"):
+            load_project_deployment(manifest, project_root=workspace, env={})
+    _write(
+        manifest,
+        {**record, "session_end": {"ends_at": "2026-11-20T00:00:00Z", "notice_seconds": 900}},
+    )
+    gateway = SessionGateway(
+        deployment=load_project_deployment(manifest, project_root=workspace, env={}),
+        env={},
+        backend_id="deterministic",
+    )
+    try:
+        projection = gateway.session_projection(session_id="synthetic-session")
+    finally:
+        gateway.stop()
+    assert projection.safe_dict()["sessionEnd"] == {
+        "endsAt": "2026-11-20T00:00:00Z",
+        "noticeAt": "2026-11-19T23:45:00Z",
+        "finalNoticeAt": "2026-11-19T23:55:00Z",
+    }

@@ -22,7 +22,7 @@ from starlette.applications import Starlette
 from heartwood_platform.common.serving import TlsSettings, serve
 from heartwood_platform.common.signing import MAX_EXPIRES_SECONDS, Credentials
 from heartwood_platform.common.tokens import ResearcherTokens
-from heartwood_platform.control.app import ProjectId
+from heartwood_platform.control.operations import ProjectId
 from heartwood_platform.jobs.app import create_jobs_app
 from heartwood_platform.jobs.objects import ProjectBucket, StoreObjects
 from heartwood_platform.jobs.platform import ControlBudgets, ControlContexts

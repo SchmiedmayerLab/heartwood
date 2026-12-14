@@ -24,7 +24,7 @@ from heartwood_platform.control.litellm import Spend
 from heartwood_platform.control.planning import MCP_PATH
 from heartwood_platform.control.prices import PriceSheet
 from starlette.testclient import TestClient
-from test_control_app import Platform, _id
+from test_control_app import UNLISTED, Platform, _id
 
 from heartwood.schemas import BudgetObservation
 
@@ -32,7 +32,6 @@ _UNIT = PriceSheet.model_validate_json(json.dumps(SYNTHETIC_PRICES)).denominatio
 
 _ALICE = "0b9f5d1e-7c64-4f0e-9d53-6f6f3f0f1a01"
 _BOB = "0b9f5d1e-7c64-4f0e-9d53-6f6f3f0f1a02"
-_HUB = {"Authorization": "Bearer hub-token"}
 _ACCEPT = {"Accept": "application/json, text/event-stream"}
 
 
@@ -171,9 +170,7 @@ def test_a_launch_without_an_available_amount_is_refused_before_provisioning(
     )
     namespaces = set(platform.kubernetes.kind("Namespace"))
 
-    response = platform.client.put(
-        f"/v1/researchers/{_id(_BOB)}/projects/demo/launch", headers=_HUB
-    )
+    response = platform.operate(_BOB, "session.launch", "demo")
 
     assert response.status_code == 409
     assert response.json() == {"error": "the project's inference budget has nothing available"}
@@ -190,17 +187,15 @@ def test_deletion_settles_what_the_session_incurred_and_releases_the_rest(
     platform.inference.incurred[bob] = Spend(Decimal("1.4"), Decimal("0.4"))
 
     for subject in (_BOB, _ALICE):
-        response = platform.client.delete(
-            f"/v1/researchers/{_id(subject)}/projects/demo/launch", headers=_HUB
-        )
-        assert response.status_code == 204
+        response = platform.operate(subject, "session.delete", "demo")
+        assert response.status_code == 200
 
     assert platform.inference.settlements == [bob, alice]
     assert _balance(platform.ledger) == (5, 0, Decimal("1.4"), Decimal("3.6"))
     (balance,) = [item for item in platform.ledger.balances("demo") if item.category == "inference"]
     assert balance.estimated == Decimal("0.4")
     # A repeated deletion settles nothing again.
-    platform.client.delete(f"/v1/researchers/{_id(_BOB)}/projects/demo/launch", headers=_HUB)
+    platform.operate(_BOB, "session.delete", "demo")
     assert platform.inference.settlements == [bob, alice]
 
 
@@ -261,7 +256,7 @@ def test_the_overview_follows_reservations_and_spending(overview: Overview) -> N
     before = inference()
     alice = str(overview.platform.launch(_ALICE, "demo")["session"])
     overview.platform.inference.incurred[alice] = Spend(Decimal("0.75"), Decimal("0.5"))
-    overview.client.delete(f"/v1/researchers/{_id(_ALICE)}/projects/demo/launch", headers=_HUB)
+    overview.platform.operate(_ALICE, "session.delete", "demo")
 
     after = inference()
     assert (after.reserved, after.spent, after.available) == ("1", "0.75", "3.25")
@@ -298,7 +293,7 @@ def test_a_refused_first_launch_leaves_no_session_and_a_rotation_admits_nothing(
 ) -> None:
     alice = str(platform.launch(_ALICE, "demo")["session"])
     platform.ledger.synchronize([Allocation("demo", "inference", Decimal(1))])
-    refused = platform.client.put(f"/v1/researchers/{_id(_BOB)}/projects/demo/launch", headers=_HUB)
+    refused = platform.operate(_BOB, "session.launch", "demo")
     assert refused.status_code == 409
     assert platform.registry.session(_BOB, "demo") is None
     # Bob has no launch context, so the planning tools do not answer for him.
@@ -341,12 +336,10 @@ def test_a_session_key_leaves_one_request_of_headroom_and_needs_more_than_that(
     assert platform.inference.budgets[session] == Decimal("0.75")
     platform.ledger.synchronize([Allocation("demo", "inference", Decimal("1.25"))])
 
-    refused = platform.client.put(
-        f"/v1/researchers/{_id(_ALICE)}/projects/demo/launch", headers=_HUB
-    )
+    refused = platform.operate(_ALICE, "session.launch", "demo")
 
     assert refused.status_code == 409
-    platform.client.delete(f"/v1/researchers/{_id(_BOB)}/projects/demo/launch", headers=_HUB)
+    platform.operate(_BOB, "session.delete", "demo")
     assert platform.inference.forgotten == [session]
 
 
@@ -355,7 +348,7 @@ def test_an_operator_rotates_the_model_key_of_a_session(platform: Platform) -> N
     path = f"/v1/researchers/{_id(_BOB)}/projects/demo/model-key"
     operator = {"Authorization": "Bearer operator-token"}
 
-    assert platform.client.post(path, headers=_HUB).status_code == 401
+    assert platform.client.post(path, headers=UNLISTED).status_code == 401
     assert (
         platform.client.post(
             f"/v1/researchers/{_id(_ALICE)}/projects/demo/model-key", headers=operator
@@ -375,9 +368,7 @@ def test_a_session_whose_deletion_did_not_finish_is_not_launched_again(
     session = str(platform.launch(_BOB, "demo")["session"])
     platform.inference.settlements.append(session)
 
-    response = platform.client.put(
-        f"/v1/researchers/{_id(_BOB)}/projects/demo/launch", headers=_HUB
-    )
+    response = platform.operate(_BOB, "session.launch", "demo")
 
     assert response.status_code == 503
     assert response.json() == {"error": "the session is being deleted"}

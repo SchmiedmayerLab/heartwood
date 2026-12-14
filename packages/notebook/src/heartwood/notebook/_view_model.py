@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -30,12 +30,15 @@ from heartwood.gateway import (
     ProjectionSuggestion,
     ProjectionTask,
     ProjectionUsage,
+    ProjectionView,
+    SessionEndNotice,
     SessionGateway,
     SessionProjection,
     approval_retry_unavailable_reason,
     retained_approval,
     retained_approval_notice,
     retained_approval_sendable,
+    session_end_notice,
 )
 from heartwood.schemas import (
     ActionSettingsResponse,
@@ -72,7 +75,7 @@ from heartwood.schemas.workflows import (
     WorkflowRequest,
     WorkflowRun,
 )
-from heartwood.session import CommandKind, JsonValue, SessionCommand, new_command_id
+from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand, new_command_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +83,13 @@ class NotebookViewModel:
     """Notebook presentation of one authoritative gateway projection."""
 
     projection: SessionProjection
+    # When the presentation was made, which decides whether the session end notice shows.
+    now: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    @property
+    def session_end_notice(self) -> SessionEndNotice | None:
+        """Return the notice of the platform's session end, from its notice time."""
+        return session_end_notice(self.projection.session_end, self.now)
 
     @property
     def workflow(self) -> WorkflowRun | None:
@@ -170,6 +180,11 @@ class NotebookViewModel:
     def subagents(self) -> tuple[ProjectionSubagent, ...]:
         """Return projected parent and specialist-agent lineage."""
         return self.projection.subagents
+
+    @property
+    def views(self) -> tuple[ProjectionView, ...]:
+        """Return the session's current views, the most recently presented last."""
+        return self.projection.views
 
     @property
     def suggestions(self) -> tuple[ProjectionSuggestion, ...]:
@@ -584,6 +599,34 @@ class NotebookSession:
             {"target_type": "action-set", "target_id": group_id},
         )
 
+    def press(
+        self,
+        view_event_id: str,
+        control_id: str,
+        scope: str = "",
+        values: dict[str, JsonValue] | None = None,
+    ) -> NotebookViewModel:
+        """Press a control of a current view, as its button in ``render_views`` does.
+
+        ``values`` maps the data model path of each input the control binds to its value.
+        The gateway opens an outside operation review of the request, which nothing sends
+        before ``approve``. Raise ``RuntimeError`` with the reason when it refuses the press.
+        """
+        command = self._command(
+            CommandKind.CONTROL_PRESS,
+            {
+                "view_event_id": view_event_id,
+                "control_id": control_id,
+                "scope": scope,
+                "values": {} if values is None else values,
+            },
+        )
+        events = self.gateway.handle(command).events
+        refusal = next((event for event in events if event.kind == EventKind.ERROR_RECORDED), None)
+        if refusal is not None:
+            raise RuntimeError(f"The press was refused: {refusal.payload.get('reason', '')}")
+        return self._view_model()
+
     def pause(self) -> NotebookViewModel:
         """Pause the session."""
         return self._handle(CommandKind.PAUSE)
@@ -636,9 +679,11 @@ _RETAINED_APPROVAL_CHOICES = (
 )
 
 
-def build_view_model(projection: SessionProjection) -> NotebookViewModel:
+def build_view_model(
+    projection: SessionProjection, now: datetime | None = None
+) -> NotebookViewModel:
     """Wrap the gateway-owned projection without reducing session events."""
-    return NotebookViewModel(projection=projection)
+    return NotebookViewModel(projection=projection, now=now or datetime.now(UTC))
 
 
 def _utc_now() -> str:

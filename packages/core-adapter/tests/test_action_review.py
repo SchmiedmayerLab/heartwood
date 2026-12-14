@@ -126,7 +126,12 @@ class _ScriptedBackend(DeterministicAgentBackend):
         return self._propose()
 
     def resolve_confirmation(
-        self, *, session_id: str, action_group_id: str, approved: bool
+        self,
+        *,
+        session_id: str,
+        action_group_id: str,
+        approved: bool,
+        reason: str | None = None,  # noqa: ARG002
     ) -> tuple[BackendEvent, ...]:
         self.before_resolution()
         group = self.pending_action_group(session_id=session_id)
@@ -260,6 +265,9 @@ def test_complete_review_never_decides_for_the_researcher(
         ("review-outside-effects", False, "read", None),
         ("review-outside-effects", False, "plan", None),
         ("review-outside-effects", False, "workspace", None),
+        ("review-changes", False, "view", "present.view"),
+        ("review-changes", True, "view", "present.view"),
+        ("review-outside-effects", True, "view", "present.view"),
     ],
 )
 def test_each_mode_allows_only_its_typed_classes(
@@ -280,6 +288,10 @@ def test_each_mode_allows_only_its_typed_classes(
         ("review-changes", False, ("read", "plan")),
         ("review-changes", False, ("plan", "other")),
         ("review-outside-effects", True, ("workspace", "other")),
+        ("review-changes", False, ("view", "read")),
+        ("review-changes", False, ("view", "view")),
+        ("review-outside-effects", True, ("view", "workspace")),
+        ("review-outside-effects", True, ("view", "view")),
     ],
 )
 def test_a_group_with_any_unmatched_action_goes_to_the_researcher_whole(
@@ -295,7 +307,11 @@ def test_a_group_with_any_unmatched_action_goes_to_the_researcher_whole(
 @pytest.mark.parametrize("risk", ["high", "unknown"])
 @pytest.mark.parametrize(
     ("mode", "sandboxed", "review_class"),
-    [("review-changes", False, "read"), ("review-outside-effects", True, "workspace")],
+    [
+        ("review-changes", False, "read"),
+        ("review-outside-effects", True, "workspace"),
+        ("review-changes", False, "view"),
+    ],
 )
 def test_a_flagged_or_unassessed_action_is_never_automatic(
     risk: str, mode: ActionReviewMode, sandboxed: bool, review_class: ReviewClass
@@ -781,7 +797,12 @@ def test_a_decision_the_backend_may_have_acted_on_is_never_reported_as_not_appli
 ) -> None:
     class _FailsAfterDispatch(_ScriptedBackend):
         def resolve_confirmation(
-            self, *, session_id: str, action_group_id: str, approved: bool
+            self,
+            *,
+            session_id: str,
+            action_group_id: str,
+            approved: bool,
+            reason: str | None = None,  # noqa: ARG002
         ) -> tuple[BackendEvent, ...]:
             super().resolve_confirmation(
                 session_id=session_id, action_group_id=action_group_id, approved=approved
@@ -816,7 +837,12 @@ def test_a_decision_raised_after_the_backend_started_the_run_is_an_unknown_outco
 
     class _StartsRun(_ScriptedBackend):
         def resolve_confirmation(
-            self, *, session_id: str, action_group_id: str, approved: bool
+            self,
+            *,
+            session_id: str,
+            action_group_id: str,
+            approved: bool,
+            reason: str | None = None,  # noqa: ARG002
         ) -> tuple[BackendEvent, ...]:
             del session_id
             group = pending_action_group(self._group)
@@ -1061,7 +1087,12 @@ def test_no_automatic_decision_follows_a_rejected_steering_message(tmp_path: Pat
 def test_no_automatic_decision_follows_a_denial(tmp_path: Path) -> None:
     class _Persistent(_ScriptedBackend):
         def resolve_confirmation(
-            self, *, session_id: str, action_group_id: str, approved: bool
+            self,
+            *,
+            session_id: str,
+            action_group_id: str,
+            approved: bool,
+            reason: str | None = None,  # noqa: ARG002
         ) -> tuple[BackendEvent, ...]:
             resolved = super().resolve_confirmation(
                 session_id=session_id, action_group_id=action_group_id, approved=approved
@@ -1465,7 +1496,11 @@ def _interrupt_after_dispatch(
     original = backend.resolve_confirmation
 
     def resolve(
-        *, session_id: str, action_group_id: str, approved: bool
+        *,
+        session_id: str,
+        action_group_id: str,
+        approved: bool,
+        reason: str | None = None,  # noqa: ARG001
     ) -> tuple[BackendEvent, ...]:
         stale = backend.pending_action_group(session_id=session_id)
         original(session_id=session_id, action_group_id=action_group_id, approved=approved)
@@ -1910,7 +1945,12 @@ class _RecordingBackend(DeterministicAgentBackend):
         self.resolutions: list[str] = []
 
     def resolve_confirmation(
-        self, *, session_id: str, action_group_id: str, approved: bool
+        self,
+        *,
+        session_id: str,
+        action_group_id: str,
+        approved: bool,
+        reason: str | None = None,  # noqa: ARG002
     ) -> tuple[BackendEvent, ...]:
         self.resolutions.append(action_group_id)
         return super().resolve_confirmation(

@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from typing import Literal, Self, cast
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from heartwood.core_adapter._facade import ProposedToolCall, pending_action_group
 from heartwood.core_adapter.external_actions import (
@@ -49,12 +49,19 @@ class ExternalResultProposal(BaseModel):
     content_json: str
     created_at: AwareDatetime
     expires_at: AwareDatetime
+    # For a researcher's control press: the control and the request it sent, released
+    # with the result, because the agent did not make the call.
+    press_json: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _content(self) -> Self:
         if self.expires_at <= self.created_at:
             raise ValueError("result release requires a positive validity interval")
-        for value in (self.content_json, self.model_route_json):
+        for value in (
+            self.content_json,
+            self.model_route_json,
+            *(() if self.press_json is None else (self.press_json,)),
+        ):
             if canonical_request(value) != value:
                 raise ValueError("result release requires canonical bounded JSON")
         # Bound the actual native message, including its provenance envelope.
@@ -71,6 +78,7 @@ class ExternalResultProposal(BaseModel):
                 "operation_id": str(self.operation_id),
                 "operation_sha256": self.operation_sha256,
                 "content": json.loads(self.content_json),
+                **({} if self.press_json is None else {"press": json.loads(self.press_json)}),
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -96,6 +104,9 @@ class ExternalResultProposal(BaseModel):
         arguments["content"] = json.loads(self.content_json)
         arguments["model_route"] = json.loads(self.model_route_json)
         del arguments["content_json"], arguments["model_route_json"]
+        if self.press_json is not None:
+            arguments["press"] = json.loads(self.press_json)
+            del arguments["press_json"]
         return ProposedToolCall(
             tool_call_id=self.action_id,
             action_id=self.action_id,

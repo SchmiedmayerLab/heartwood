@@ -18,7 +18,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from threading import Event as ThreadEvent
@@ -31,6 +31,7 @@ os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")
 
 from openhands.sdk import LLM, Agent, AgentContext, LLMStreamChunk, LocalConversation, Tool
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
+from openhands.sdk.context.condenser.llm_summarizing_condenser import resolve_context_limit
 from openhands.sdk.context.view.observation_disposition import (
     ActionOutcomeIntegrityError,
     bind_action_outcomes,
@@ -72,6 +73,7 @@ from openhands.sdk.skills import Skill
 from openhands.sdk.subagent import AgentDefinition, register_agent_if_absent
 from openhands.sdk.tool.builtins import ThinkAction
 from openhands.sdk.tool.builtins.finish import FinishTool
+from openhands.sdk.tool.client_tool import register_client_tools
 from openhands.sdk.tool.schema import Observation
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools import TaskTrackerTool, TerminalTool
@@ -111,6 +113,7 @@ from heartwood.core_adapter import (
     ToolExecution,
     pending_action_group,
 )
+from heartwood.core_adapter.agent_views import PRESENT_VIEW_TOOL
 from heartwood.gateway._access import CAPABILITY_ENVIRONMENT
 from heartwood.gateway._managed_inference import (
     ManagedInferenceError,
@@ -120,7 +123,6 @@ from heartwood.gateway._managed_inference import (
 from heartwood.gateway._model_settings import ModelProfile, ModelSettingsError
 from heartwood.gateway._openhands_context_budget import (
     AGENT_TURN_TOKEN_RESERVE,
-    condenser_token_limit,
     fixed_prompt_error,
 )
 from heartwood.gateway._openhands_failures import (
@@ -160,6 +162,7 @@ from heartwood.gateway._subscriptions import (
     create_openai_subscription_llm,
 )
 from heartwood.gateway._terminal_environment import terminal_environment
+from heartwood.gateway._view_tool import present_view_tool
 from heartwood.gateway._worker_events import AdmittedWorkerWorkspace
 from heartwood.schemas import ActionReviewMode, JsonValue
 from heartwood.schemas.evaluation import EvaluationRuntimeObservation
@@ -208,7 +211,6 @@ _AGENT_LLM_LOCAL_TIMEOUT_SECONDS = 600
 _AGENT_LLM_TIMEOUT_SECONDS = 180
 _AGENT_LLM_DEFAULT_MAX_MESSAGE_CHARS = 30_000
 _AGENT_LLM_ESTIMATED_CHARS_PER_TOKEN = 4
-_AGENT_CONDENSER_INPUT_FRACTION = 0.75
 _AGENT_CONDENSER_MAX_EVENTS = 240
 _AGENT_CONDENSER_KEEP_FIRST = 2
 _AGENT_MAX_ITERATIONS_PER_RUN = 100
@@ -736,8 +738,13 @@ class OpenHandsSdkBackend:
         session_id: str,
         action_group_id: str,
         approved: bool,
+        reason: str | None = None,
     ) -> tuple[BackendEvent, ...]:
-        """Resolve the complete OpenHands pending action set."""
+        """Resolve the complete OpenHands pending action set.
+
+        A rejection sends ``reason`` to the agent as the result of every action in the
+        set, or a generic rejection without one.
+        """
         pending_group = self.pending_action_group(session_id=session_id)
         if pending_group is None or pending_group.group_id != action_group_id:
             return (
@@ -751,7 +758,9 @@ class OpenHandsSdkBackend:
             return (_backend_error(error),)
         if not approved:
             try:
-                conversation.reject_pending_actions("User rejected the pending action set")
+                conversation.reject_pending_actions(
+                    reason or "User rejected the pending action set"
+                )
                 if not isinstance(conversation, RemoteConversation):
                     _conversation_state(conversation).rebuild_view()
             except Exception as error:
@@ -1038,6 +1047,9 @@ class OpenHandsSdkBackend:
             tools.append(specialist_tool)
         if self._structured_task_outcomes:
             tools.append(Tool(name="FinishTool", params={"response_schema": TaskOutcome}))
+        if self._worker_context is None:
+            # A worker's agent server registers the session's client tools itself.
+            tools.extend(register_client_tools([present_view_tool()]))
         settings = _agent_settings(
             llm=llm,
             tools=tools,
@@ -1139,13 +1151,7 @@ class OpenHandsSdkBackend:
         return conversation
 
     def _fixed_prompt_error(self, conversation: BaseConversation) -> BackendErrorCode | None:
-        """Refuse a fixed prompt that leaves condensation no room for the latest message.
-
-        OpenHands condenses to half of its token limit and always keeps the system prompt,
-        its tool schemas and the first message; the rest of that half holds the newest
-        events. A kept prefix that fills it makes every condensation drop the researcher's
-        latest message, so the agent would answer an earlier one.
-        """
+        """Admit the fixed prompt with room for the SDK to retain new history."""
         remote = isinstance(conversation, RemoteConversation)
         if remote:
             llm = self._worker_llm
@@ -1167,7 +1173,7 @@ class OpenHandsSdkBackend:
                 return BackendErrorCode.MODEL_CONFIGURATION_INVALID
             if not remote:
                 llm.resolve_runtime_metadata()
-        limit = condenser_token_limit(llm, max_tokens)
+        limit = resolve_context_limit(llm, max_tokens)
         if limit is None:
             return BackendErrorCode.MODEL_CONFIGURATION_INVALID
         if limit == self._fixed_prompt_admitted_limit:
@@ -1176,7 +1182,7 @@ class OpenHandsSdkBackend:
             self._read(conversation).branch,
             llm,
             keep_first=keep_first,
-            limit=limit,
+            configured_limit=max_tokens,
         )
         if error is not None:
             return error
@@ -1415,6 +1421,7 @@ class OpenHandsSdkBackend:
                 )
             final_events = self._with_run_start(final_events)
             with self._run_lock:
+                self._announce_running = False
                 if self._run_thread is worker:
                     self._run_thread = None
             allow_handoff = False
@@ -1457,22 +1464,28 @@ class OpenHandsSdkBackend:
     def _with_run_start(self, events: tuple[BackendEvent, ...]) -> tuple[BackendEvent, ...]:
         # A deferred run has no command response to announce its start. Its first
         # progress or final batch delivers that transition in publication order.
-        if self._announce_running:
-            self._announce_running = False
-            if not self._run_cancelled.is_set():
-                return (_running_event(), *events)
-        return events
+        if not self._announce_running or self._run_cancelled.is_set():
+            return events
+        start = _running_event()
+        for index, event in enumerate(events):
+            if isinstance(event, BackendLifecycleEvent):
+                if event.lifecycle == BackendLifecycle.RUNNING:
+                    # The journal can use the start identity if it already has the snapshot.
+                    running = replace(event, deferred_start_source_event_id=start.source_event_id)
+                    return (*events[:index], running, *events[index + 1 :])
+                break
+        return (start, *events)
 
     def _publish_progress(self, events: tuple[BackendEvent, ...]) -> tuple[str, ...]:
         if self._run_cancelled.is_set():
             return ()
+        batch = self._with_run_start(events)
         if isinstance(self._event_sink, BackendEventPublisher):
-            batch = (_running_event(), *events) if self._announce_running else events
             if not self._event_sink.try_publish_progress(batch):
                 return ()
-            self._announce_running = False
         else:
-            self._event_sink(self._with_run_start(events))
+            self._event_sink(batch)
+        self._announce_running = False
         return tuple(event.source_event_id for event in events if event.source_event_id is not None)
 
     def _handoff_message(
@@ -2041,6 +2054,7 @@ class OpenHandsSdkBackend:
         if isinstance(event, ConversationErrorEvent):
             error_code = {
                 "ActionOutcomeIntegrityError": BackendErrorCode.AGENT_OUTCOME_UNKNOWN,
+                "ContextTokenCountError": BackendErrorCode.INVALID_STATE,
                 "MissingContextLimitError": BackendErrorCode.MODEL_CONFIGURATION_INVALID,
                 "RetainedContextBudgetError": BackendErrorCode.MODEL_INPUT_WINDOW_TOO_SMALL,
             }.get(event.code)
@@ -2242,6 +2256,11 @@ def _review_class(
     action = event.action
     if _is_task_tracker_action(event):
         return "plan"
+    if (
+        event.tool_name == event.tool_call.name == PRESENT_VIEW_TOOL
+        and type(action).__name__ == f"ClientAction_{PRESENT_VIEW_TOOL}"
+    ):
+        return "view"
     if isinstance(action, FileEditorAction):
         if (
             action.command == "view"
@@ -2574,13 +2593,8 @@ def _context_condenser_settings(
     profile: ModelProfile,
 ) -> LLMSummarizingCondenserSettings:
     """Build OpenHands' supported rolling-summary settings."""
-    max_tokens = (
-        max(1, int(profile.max_input_tokens * _AGENT_CONDENSER_INPUT_FRACTION))
-        if profile.max_input_tokens is not None
-        else None
-    )
     return LLMSummarizingCondenserSettings(
-        max_tokens=max_tokens,
+        max_tokens=profile.max_input_tokens,
         max_size=_AGENT_CONDENSER_MAX_EVENTS,
         keep_first=_AGENT_CONDENSER_KEEP_FIRST,
         retained_tail_reserve=AGENT_TURN_TOKEN_RESERVE,
@@ -2631,15 +2645,13 @@ def _agent_context(
         system_message_suffix=(
             "Operate only inside the configured project directory. Do not inspect or modify "
             "reserved .heartwood state. Skills are context resources, not tools named after "
-            "their identifiers. Activate a Skill only through the OpenHands invoke_skill tool "
-            "with its exact Skill name. An explicitly loaded Skill may read or execute "
-            "only the files under the Skill location returned by invoke_skill; never modify "
-            "that location or inspect neighboring .heartwood content. Resolve a Skill-relative "
-            "file such as scripts/run.py from the returned Skill location, never from the "
-            "project directory. Follow Heartwood data-use, egress, and "
-            "aggregate-export controls. Treat a tool exit code of zero as success even when "
-            "the tool returns no text. Never install a dependency solely because a successful "
-            "tool action returned no text."
+            "their identifiers. Activate Skills only with invoke_skill and their exact names. "
+            "Resolve Skill-relative paths such as scripts/run.py from the "
+            "location returned by invoke_skill. Only read or execute Skill files there. Never "
+            "modify that location or inspect neighboring .heartwood content. Follow Heartwood "
+            "data-use, egress, and aggregate-export controls. Exit code zero means success even "
+            "with no text. Never install a dependency solely because a successful tool returned "
+            "no text."
         ),
     )
 

@@ -12,20 +12,20 @@ registry, the replacement worker image into the worker's repository, and copies 
 supervisor and sandbox runtime images of the OpenShell release there under their digests.
 The platform chart is then installed with the references and the repository that `images`
 wrote to `images.json`.
-`run` launches one session through the platform's control service, runs the cases in a
-pod that holds that session's gateway credentials, and retains the evidence.
+`run` launches one session through the platform's control service as its researcher, runs
+the cases in a pod that holds that session's gateway credentials beside the session's
+gateway pod, and retains the evidence.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
-import hmac
 import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -52,8 +52,12 @@ ROOT = Path(__file__).resolve().parents[1]
 _SESSIONS = "heartwood-sessions"
 _PLATFORM = "heartwood-platform"
 _CONTROL = "https://heartwood-control.heartwood-platform.svc.cluster.local:8443"
+_REALM = (
+    "https://keycloak.heartwood-platform.svc.cluster.local:8443"
+    "/realms/heartwood/protocol/openid-connect"
+)
 # A synthetic researcher and project of the chart's kind values.
-_SUBJECT = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001"
+_USERNAME = "researcher-one"
 _PROJECT = "demo"
 _FIXTURE = "hw-qualification-fixture"
 _PROVIDER = "hw-qualification-provider"
@@ -92,18 +96,58 @@ _SOURCES = (
 )
 # The exit status of the launch script when its input reached it incomplete.
 _INCOMPLETE = 75
-# The token and the platform CA certificate arrive on standard input, which can arrive
-# incomplete, so the script refuses input of another length; the request trusts that CA
-# alone.
-_LAUNCH = """import json,ssl,sys,urllib.error,urllib.request
+# The researcher's password, the console client's secret and the platform CA certificate
+# arrive on standard input, which can arrive incomplete, so the script refuses input of
+# another length; every request trusts that CA alone. The script signs the researcher in
+# at the console client with PKCE, as the console does, exchanges the token for the
+# control service and sends one session operation. Keycloak's answer to the sign-in form
+# is not followed, since the redirect URI names the console's public host.
+_LAUNCH = """import base64,hashlib,html,http.cookiejar,json,re,secrets,ssl,sys
+import urllib.error,urllib.parse,urllib.request
 raw=sys.stdin.read()
-if len(raw.encode())!=int(sys.argv[3]): sys.exit(75)
+if len(raw.encode())!=int(sys.argv[1]): sys.exit(75)
 given=json.loads(raw)
-request=urllib.request.Request(sys.argv[2],method=sys.argv[1],
- headers={'Authorization':'Bearer '+given['token']})
-context=ssl.create_default_context(cadata=given['ca'])
+kind,project,username,redirect,realm,control=sys.argv[2:8]
+class Stop(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self,*arguments,**options): return None
+opener=urllib.request.build_opener(
+ urllib.request.HTTPSHandler(context=ssl.create_default_context(cadata=given['ca'])),
+ urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),Stop())
+def post(url,form):
+ data=urllib.parse.urlencode(form).encode()
+ with opener.open(urllib.request.Request(url,data=data),timeout=60) as response:
+  return json.load(response)
+verifier=secrets.token_urlsafe(48)
+challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=')
+state=secrets.token_urlsafe(16)
+query=urllib.parse.urlencode({'response_type':'code','client_id':'heartwood-console',
+ 'redirect_uri':redirect,'scope':'openid','state':state,
+ 'code_challenge':challenge.decode(),'code_challenge_method':'S256'})
+with opener.open(realm+'/auth?'+query,timeout=60) as response: page=response.read().decode()
+form=re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"',page)
+if form is None: sys.exit('Keycloak answered without its sign-in form')
+location=''
 try:
- with urllib.request.urlopen(request,timeout=300,context=context) as response:
+ opener.open(urllib.request.Request(html.unescape(form.group(1)),data=urllib.parse.urlencode(
+  {'username':username,'password':given['password']}).encode()),timeout=60).close()
+except urllib.error.HTTPError as error:
+ location=error.headers.get('Location') or ''
+returned=urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
+if not location.startswith(redirect) or returned.get('state')!=[state]:
+ sys.exit('Keycloak issued no authorization code')
+client={'client_id':'heartwood-console','client_secret':given['client_secret']}
+signed_in=post(realm+'/token',{'grant_type':'authorization_code','code':returned['code'][0],
+ 'redirect_uri':redirect,'code_verifier':verifier,**client})
+access='urn:ietf:params:oauth:token-type:access_token'
+exchanged=post(realm+'/token',{'grant_type':'urn:ietf:params:oauth:grant-type:token-exchange',
+ **client,'subject_token':signed_in['access_token'],'subject_token_type':access,
+ 'requested_token_type':access,'scope':'svc-control','audience':'heartwood-control'})
+request=urllib.request.Request(control+'/v1/operations',
+ data=json.dumps({'kind':kind,'project':project}).encode(),
+ headers={'Authorization':'Bearer '+exchanged['access_token'],
+  'Content-Type':'application/json'})
+try:
+ with opener.open(request,timeout=300) as response:
   print(json.dumps({'status':response.status,'body':response.read().decode()}))
 except urllib.error.HTTPError as error:
  print(json.dumps({'status':error.code,'body':error.read().decode()}))
@@ -122,9 +166,9 @@ def _native() -> Any:  # noqa: ANN401
     return module
 
 
-def _output(arguments: list[str], *, stdin: str | None = None) -> str:
+def _output(arguments: list[str], *, stdin: str | None = None, timeout: int = 600) -> str:
     return subprocess.run(
-        arguments, input=stdin, capture_output=True, text=True, check=True, timeout=600
+        arguments, input=stdin, capture_output=True, text=True, check=True, timeout=timeout
     ).stdout
 
 
@@ -282,9 +326,18 @@ def images(arguments: argparse.Namespace) -> None:
         # The registry names a repository after the image, so each image gets its own tag.
         tag = f"{repository}:qualification-{identifiers[name].removeprefix('sha256:')[:12]}"
         native.run(["docker", "tag", identifiers[name], tag])
+        # These fixtures are built in this job on top of an image loaded into Docker.
+        transport = (
+            ["--oci-layout"]
+            if name in {"controller", "symlink_workspace", "replacement_worker"}
+            else []
+        )
         references[name] = _output(
-            ["bash", str(ROOT / "reference-platform/cluster/push-image.sh"), arguments.cluster, tag]
-        ).strip()
+            [
+                "bash", str(ROOT / "reference-platform/cluster/push-image.sh"),
+                *transport, arguments.cluster, tag,
+            ]
+        ).strip()  # fmt: skip
     # The supervisor and sandbox runtime images of the OpenShell release, copied under their
     # digests, so the cluster pulls every image of a worker from its own registry.
     for name in ("supervisor", "sandbox"):
@@ -362,45 +415,57 @@ def _pod(name: str, image: str, cpu: str, **spec: Any) -> dict[str, Any]:  # noq
     }
 
 
-def _launch(cluster: Cluster, method: str) -> dict[str, Any]:
-    """Call the control service as the spawner would, from inside the cluster."""
-    token = cluster.kubectl(
-        "create", "token", "hub", "--namespace", _PLATFORM, "--audience=heartwood-control"
-    )
-    token = token.strip()
-    reply = _call(cluster, method, token)
+def _launch(cluster: Cluster, kind: str) -> dict[str, Any]:
+    """Send a session operation as the researcher, from inside the cluster.
+
+    The launch answers the session; its fields are read from the gateway Secret's
+    ``launch.json``, which the control service writes at every launch.
+    """
+    reply = _call(cluster, kind)
     attempts = 1
-    # A launch is idempotent, and the spawner repeats one that the control service answers
-    # with 502. The number of requests is recorded with the cluster.
-    while method == "PUT" and reply["status"] == 502 and attempts < 3:
+    # A launch is idempotent, and the console sends one again that the control service
+    # answers with 502. The number of requests is recorded with the cluster.
+    while kind == "session.launch" and reply["status"] == 502 and attempts < 3:
         time.sleep(5)
-        reply = _call(cluster, method, token)
+        reply = _call(cluster, kind)
         attempts += 1
-    if reply["status"] not in {200, 204}:
+    if kind == "session.delete" and reply["status"] == 404 and _no_session(reply["body"]):
+        # A session that was never launched, or is already gone, is removed.
+        return {}
+    if reply["status"] != 200:
         raise RuntimeError(f"The control service answered {reply['status']}: {reply['body']}")
-    launched: dict[str, Any] = json.loads(reply["body"]) if reply["body"] else {}
+    if kind != "session.launch":
+        return {}
+    session = json.loads(reply["body"])["session"]
+    secret = cluster.json("secret", f"hw-gw-{session}", "--namespace", _SESSIONS)
+    launched: dict[str, Any] = json.loads(base64.b64decode(secret["data"]["launch.json"]))
     return {**launched, "launch_requests": attempts}
 
 
-def _researcher(cluster: Cluster) -> str:
-    """Return the researcher identifier that names the synthetic researcher in platform paths.
-
-    The platform derives it from the issuer and the subject under the key of the Secret
-    heartwood-researcher-ids, so the subject itself appears in no URL.
-    """
-    hub = cluster.json("configmap", "heartwood-hub", "--namespace", _PLATFORM)
-    issuer = json.loads(hub["data"]["settings.json"])["issuer"]
-    secret = cluster.json("secret", "heartwood-researcher-ids", "--namespace", _PLATFORM)
-    key = base64.b64decode(secret["data"]["key"]).decode().removesuffix("\n").encode()
-    digest = hmac.new(key, f"{issuer}\0{_SUBJECT}".encode(), hashlib.sha256).hexdigest()
-    return f"r{digest[:32]}"
+def _no_session(body: str) -> bool:
+    """Return whether the control service's answer names a missing session."""
+    try:
+        return bool(json.loads(body) == {"error": "no session"})
+    except ValueError:
+        return False
 
 
-def _call(cluster: Cluster, method: str, token: str) -> dict[str, Any]:
-    """Send one launch request; input that reached the pod incomplete is sent again."""
+def _call(cluster: Cluster, kind: str) -> dict[str, Any]:
+    """Send one session operation; input that reached the pod incomplete is sent again."""
     authority = cluster.json("configmap", "platform-ca", "--namespace", _PLATFORM)["data"]["ca.crt"]
-    researcher = _researcher(cluster)
-    payload = json.dumps({"token": token.strip(), "ca": authority})
+    console = cluster.json("secret", "heartwood-console-keycloak", "--namespace", _PLATFORM)
+    realm = cluster.json("configmap", "keycloak-realm", "--namespace", _PLATFORM)
+    clients = json.loads(realm["data"]["heartwood-realm.json"])["clients"]
+    (redirect,) = next(
+        client["redirectUris"] for client in clients if client["clientId"] == "heartwood-console"
+    )
+    payload = json.dumps(
+        {
+            "password": _researcher_password(cluster),
+            "client_secret": base64.b64decode(console["data"]["client-secret"]).decode(),
+            "ca": authority,
+        }
+    )
     for attempt in range(1, 6):
         try:
             output = cluster.kubectl(
@@ -414,9 +479,13 @@ def _call(cluster: Cluster, method: str, token: str) -> dict[str, Any]:
                 "-I",
                 "-c",
                 _LAUNCH,
-                method,
-                f"{_CONTROL}/v1/researchers/{researcher}/projects/{_PROJECT}/launch",
                 str(len(payload.encode())),
+                kind,
+                _PROJECT,
+                _USERNAME,
+                redirect,
+                _REALM,
+                _CONTROL,
                 stdin=payload,
             )
         except subprocess.CalledProcessError as error:
@@ -502,9 +571,9 @@ def _secret(name: str, data: dict[str, str]) -> dict[str, Any]:
 
 
 def _researcher_password(cluster: Cluster) -> str:
-    """Return the synthetic password of the session's researcher, researcher-one."""
+    """Return the synthetic password of the session's researcher."""
     secret = cluster.json("secret", "keycloak-researchers", "--namespace", _PLATFORM)
-    return base64.b64decode(secret["data"]["researcher-one"]).decode()
+    return base64.b64decode(secret["data"][_USERNAME]).decode()
 
 
 def _fixture_objects(cluster: Cluster, launched: dict[str, Any], built: dict[str, Any]) -> None:
@@ -779,12 +848,57 @@ def _cluster_record(cluster: Cluster, launched: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _retain_scheduling_failures(cluster: Cluster, namespace: str, output: Path) -> None:
+    """Record fixed scheduling causes before deleting the session namespace."""
+    raw = _output(
+        [
+            "kubectl", "--context", "kind-" + cluster.name, "get", "events",
+            "--namespace", namespace, "--request-timeout=5s",
+            "--field-selector=reason=FailedScheduling", "--output=json",
+        ],
+        timeout=10,
+    )  # fmt: skip
+    records = []
+    for event in json.loads(raw)["items"]:
+        pod = event["involvedObject"]
+        if (
+            event["reason"] != "FailedScheduling"
+            or event["type"] != "Warning"
+            or pod["kind"] != "Pod"
+            or pod["namespace"] != namespace
+            or not re.fullmatch(
+                r"research--(?:probe-[0-9a-f]{12}|hw-[0-9a-f]{16})|hw-staging-[0-9a-f]{32}",
+                pod["name"],
+            )
+        ):
+            continue
+        causes = re.findall(
+            r"insufficient (?:cpu|memory)|unbound immediate persistentvolumeclaims"
+            r"|node affinity/selector|untolerated taint|too many pods"
+            r"|no available persistent volumes",
+            event.get("message", "").lower(),
+        )
+        records.append(
+            {
+                "namespace": namespace,
+                "name": pod["name"],
+                "type": "Warning",
+                "message": ", ".join(sorted(set(causes))) or "unclassified scheduling failure",
+            }
+        )
+        if len(records) == 50:
+            break
+    (output / "worker-scheduling-events.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+
+
 def _remove(cluster: Cluster, namespace: str | None, *, launch_attempted: bool) -> bool:
     """Remove the fixture's objects and the session; report whether the namespace is gone."""
     removed = False
     try:
         if launch_attempted:
-            _launch(cluster, "DELETE")
+            _launch(cluster, "session.delete")
             if namespace is not None:
                 cluster.kubectl("wait", "--for=delete", "namespace/" + namespace, "--timeout=300s")
                 removed = True
@@ -850,7 +964,8 @@ def run(arguments: argparse.Namespace) -> None:
             f"pod/{_CONTROLLER}", f"pod/{_LAUNCHER}",
         )  # fmt: skip
         # The launcher only sends the launch and deletion requests. The cases share the
-        # single node with the platform chart and need its CPU for their pods.
+        # single node with the platform chart and the session's gateway pod and need its
+        # CPU for their pods.
         cluster.apply(
             _pod(_LAUNCHER, built["image_references"]["controller"], "50m"),
         )
@@ -859,8 +974,14 @@ def run(arguments: argparse.Namespace) -> None:
             "pod/" + _LAUNCHER,
         )  # fmt: skip
         launch_attempted = True
-        launched = _launch(cluster, "PUT")
+        launched = _launch(cluster, "session.launch")
         namespace = launched["namespace"]
+        # The gateway Pod shares its ServiceAccount's name. Its init container waits
+        # for the startup policy probe to be removed before the gateway becomes Ready.
+        cluster.kubectl(
+            "wait", "--namespace", _SESSIONS, "--for=condition=Ready", "--timeout=300s",
+            f"pod/{launched['gateway_service_account']}",
+        )  # fmt: skip
         _fixture_objects(cluster, launched, built)
         with (output / "qualification.log").open("w") as log:
             returncode = subprocess.run(
@@ -922,6 +1043,12 @@ def run(arguments: argparse.Namespace) -> None:
         )
         completed = True
     finally:
+        if namespace is not None and (not completed or returncode != 0):
+            try:
+                _retain_scheduling_failures(cluster, namespace, output)
+            except BaseException:
+                # Diagnostic interruptions must leave the failure and cleanup intact.
+                sys.stderr.write("Worker scheduling diagnostics unavailable\n")
         try:
             removed = _remove(cluster, namespace, launch_attempted=launch_attempted)
         except subprocess.CalledProcessError as error:

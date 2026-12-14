@@ -13,6 +13,7 @@ import os
 import shlex
 import time
 from collections.abc import Callable, Iterable, Sequence
+from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import ClassVar, cast
 
@@ -56,6 +57,7 @@ from heartwood.cli._workspace_presentation import (
 )
 from heartwood.gateway import (
     ActionSettingsError,
+    SessionEndNotice,
     SessionProjection,
     action_arguments_label,
     action_mode_label,
@@ -67,6 +69,7 @@ from heartwood.gateway import (
     outside_review_title,
     retained_approval_notice,
     retained_approval_sendable,
+    session_end_notice,
     specialist_review_lines,
 )
 from heartwood.gateway import (
@@ -309,8 +312,13 @@ class HeartwoodTerminalApp(App[None]):
     def __init__(
         self,
         session: InteractiveSession,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         super().__init__()
+        self._clock = clock
+        # The session end notice last rendered, and whether the last announced one was final.
+        self._session_end: SessionEndNotice | None = None
+        self._session_end_final: bool | None = None
         for theme in (HEARTWOOD_DARK_THEME, HEARTWOOD_LIGHT_THEME):
             self.register_theme(theme)
         self.theme = HEARTWOOD_DARK_THEME.name
@@ -496,7 +504,7 @@ class HeartwoodTerminalApp(App[None]):
 
     def _sync_projection_details(self, projection: SessionProjection) -> None:
         details = self.query_one("#projection-details", RichLog)
-        lines = format_runtime_lines(projection)
+        lines = format_runtime_lines(self.session.shown(projection), now=self._clock())
         details.clear()
         details.display = bool(lines)
         for line in lines:
@@ -549,6 +557,15 @@ class HeartwoodTerminalApp(App[None]):
         ):
             return
         approval = projection.pending_approval
+        end = session_end_notice(projection.session_end, self._clock())
+        if end is not None and end.final is not self._session_end_final:
+            self._session_end_final = end.final
+            self.notify(
+                end.message,
+                title=end.label,
+                severity="error" if end.final else "warning",
+                timeout=30,
+            )
         signature = (
             projection.revision,
             projection.stream_revision,
@@ -580,6 +597,11 @@ class HeartwoodTerminalApp(App[None]):
             self._sync_runtime_status(projection)
         else:
             self._projection = projection
+            if end != self._session_end:
+                # The notice changes with time alone; only the details render again, so
+                # the review, its selection and the focus stay as they are.
+                self._sync_projection_details(projection)
+        self._session_end = end
         if projection.workspace_revision != self._workspace_revision:
             self._workspace_revision = projection.workspace_revision
             self._request_workspace_overview()

@@ -11,7 +11,17 @@ import { getEslintReactConfig } from "@schmiedmayerlab/grove-configurations";
 export default [
   ...getEslintReactConfig({ tsconfigRootDir: import.meta.dirname }),
   {
-    ignores: ["dist/**/*", "coverage/**/*", "playwright-report/**/*"],
+    ignores: [
+      "dist/**/*",
+      "dist-console/**/*",
+      "coverage/**/*",
+      "playwright-report/**/*",
+    ],
+  },
+  {
+    // Generated contracts disable linting whether or not they need it.
+    files: ["src/*.generated.ts"],
+    linterOptions: { reportUnusedDisableDirectives: "off" },
   },
   {
     files: ["scripts/*.cjs", "tests/*.cjs"],
