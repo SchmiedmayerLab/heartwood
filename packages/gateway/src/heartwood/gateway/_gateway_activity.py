@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from heartwood.core_adapter.external_actions import external_action_records
-from heartwood.gateway._session_projection import SessionLifecycle, project_session
+from heartwood.gateway._session_projection import SessionLifecycle, project_session_activity
 from heartwood.schemas.gateway_activity import (
     DrainReason,
     GatewayActivity,
@@ -27,34 +27,25 @@ class SessionSignals:
     """What one session's journal contributes to the gateway's activity."""
 
     running: bool
-    review_opened_at: float | None
+    review_opened_at: tuple[float, ...]
     submitting: int
     unknown: int
     last_event_at: float | None
 
 
-def session_signals(
-    events: tuple[SessionEvent, ...], *, session_id: str, served: bool
-) -> SessionSignals:
-    """Read a session's run, open review and unsettled outside operations.
+def session_signals(events: tuple[SessionEvent, ...], *, served: bool) -> SessionSignals:
+    """Read a session's run, open reviews and unsettled outside operations.
 
     Only a session this gateway serves can run a turn; a journal that a stopped process
     left running has no turn behind it. Open reviews and outside operations are read from
     every journal, because they stay open across restarts.
     """
-    projection = project_session(events, session_id=session_id)
-    opened = None
-    if projection.pending_approval is not None:
-        times = {event.sequence: event.occurred_at for event in events}
-        opened = min(
-            _seconds(times[action.proposed_sequence])
-            for action in projection.pending_approval.actions
-            if action.proposed_sequence in times
-        )
+    lifecycle, review_sequences = project_session_activity(events)
+    times = {event.sequence: event.occurred_at for event in events} if review_sequences else {}
     phases = [record.phase for record in external_action_records(events).values()]
     return SessionSignals(
-        running=served and projection.lifecycle.status == SessionLifecycle.RUNNING,
-        review_opened_at=opened,
+        running=served and lifecycle == SessionLifecycle.RUNNING,
+        review_opened_at=tuple(_seconds(times[sequence]) for sequence in review_sequences),
         submitting=phases.count("submitting"),
         unknown=phases.count("unknown"),
         last_event_at=_seconds(events[-1].occurred_at) if events else None,
@@ -83,9 +74,9 @@ class ActivityState:
     @property
     def review_ages(self) -> tuple[float, ...]:
         return tuple(
-            max(0.0, self.observed_at - session.review_opened_at)
+            max(0.0, self.observed_at - opened_at)
             for session in self.sessions
-            if session.review_opened_at is not None
+            for opened_at in session.review_opened_at
         )
 
     @property
@@ -114,7 +105,7 @@ class ActivityState:
             last_command_at=None if self.last_command_at is None else _time(self.last_command_at),
             commands=self.commands,
             running_turns=self.running_turns,
-            open_reviews=len(ages),
+            open_reviews=sum(bool(session.review_opened_at) for session in self.sessions),
             oldest_review_age_seconds=int(max(ages)) if ages else None,
             outside_operations=operations,
             model_transfers=self.model_transfers,

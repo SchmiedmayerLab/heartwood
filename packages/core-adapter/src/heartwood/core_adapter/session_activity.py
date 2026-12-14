@@ -54,6 +54,8 @@ class SessionActivity:
     """Action sets, in the order they were first reviewed, that wait for a researcher decision."""
     retained_approvals: tuple[str, ...] = ()
     """Approved outside action sets that were neither sent, withdrawn nor expired."""
+    open_review_sequences: tuple[int, ...] = ()
+    """Journal sequences at which the currently open action sets began waiting."""
 
     @property
     def settled(self) -> bool:
@@ -88,6 +90,7 @@ class SessionActivityReducer:
     review_groups: dict[str, list[str]] = field(default_factory=dict)
     """Every reviewed action set, in the order it was first reviewed, with its actions."""
     review_decisions: dict[str, ReviewDecision | None] = field(default_factory=dict)
+    review_openings: dict[str, int] = field(default_factory=dict)
     review_resolutions: dict[str, dict[str, ReviewDecision]] = field(default_factory=dict)
     review_commands: dict[str, str] = field(default_factory=dict)
     review_dispatch_required: dict[str, bool] = field(default_factory=dict)
@@ -142,7 +145,7 @@ class SessionActivityReducer:
                 and self.review_commands.get(group_id) == command_id
             ):
                 self.review_refusal_event_id = event.event_id
-                self.review_decisions[group_id] = None
+                self._set_review_decision(group_id, None, sequence=event.sequence)
                 self.review_resolutions.pop(group_id, None)
                 self.review_dispatched.discard(group_id)
                 self.stopped_by = "review" if review_withdrawn else "error"
@@ -151,13 +154,13 @@ class SessionActivityReducer:
             ):
                 self.stopped_by = "error"
         elif kind == EventKind.CONFIRMATION_REQUESTED.value:
-            self._review_requested(payload.get("request"))
+            self._review_requested(payload.get("request"), sequence=event.sequence)
         elif kind == EventKind.APPROVAL_RECORDED.value:
-            self._decision_recorded(payload)
+            self._decision_recorded(payload, sequence=event.sequence)
         elif kind == EventKind.ACTION_DISPATCH_STARTED.value:
             self._dispatch_recorded(payload)
         elif kind == EventKind.CONFIRMATION_RESOLVED.value:
-            self._review_resolved(payload)
+            self._review_resolved(payload, sequence=event.sequence)
         elif kind in {
             EventKind.EXTERNAL_ACTION_RECORDED.value,
             EventKind.EXTERNAL_RESULT_RECORDED.value,
@@ -166,19 +169,21 @@ class SessionActivityReducer:
 
     def activity(self) -> SessionActivity:
         """Return what the events applied so far establish."""
+        open_reviews = tuple(
+            group_id for group_id in self.review_groups if group_id in self.review_openings
+        )
         return SessionActivity(
             status=self.status,
             paused=self.paused,
             fatal=self.fatal,
             awaiting_review=frozenset(self.awaiting_review),
             stopped_by=self.stopped_by,
-            open_reviews=tuple(
-                group_id
-                for group_id in self.review_groups
-                if self.review_decisions.get(group_id) is None
-            ),
+            open_reviews=open_reviews,
             retained_approvals=tuple(
                 group_id for group_id in self.review_groups if group_id in self.retained_groups
+            ),
+            open_review_sequences=tuple(
+                self.review_openings[group_id] for group_id in open_reviews
             ),
         )
 
@@ -215,7 +220,16 @@ class SessionActivityReducer:
             # The researcher continued the agent; neither state is settled.
             self.status = "running"
 
-    def _review_requested(self, request: object) -> None:
+    def _set_review_decision(
+        self, group_id: str, decision: ReviewDecision | None, *, sequence: int
+    ) -> None:
+        self.review_decisions[group_id] = decision
+        if decision is None:
+            self.review_openings.setdefault(group_id, sequence)
+        else:
+            self.review_openings.pop(group_id, None)
+
+    def _review_requested(self, request: object, *, sequence: int) -> None:
         if not isinstance(request, dict):
             self.awaiting_review.add("")
             request = {}
@@ -229,9 +243,10 @@ class SessionActivityReducer:
         group = self.review_groups.setdefault(group_id, [])
         if tool_call_id not in group:
             group.append(tool_call_id)
-        self.review_decisions.setdefault(group_id, None)
+        if self.review_decisions.get(group_id) is None:
+            self._set_review_decision(group_id, None, sequence=sequence)
 
-    def _decision_recorded(self, payload: Mapping[str, object]) -> None:
+    def _decision_recorded(self, payload: Mapping[str, object], *, sequence: int) -> None:
         group_id = _text(payload.get("group_id"))
         decision = _decision(payload.get("decision"))
         listed = payload.get("tool_call_ids")
@@ -242,7 +257,7 @@ class SessionActivityReducer:
             return
         group = self.review_groups.setdefault(group_id, [])
         group.extend(item for item in tool_call_ids if item not in group)
-        self.review_decisions[group_id] = decision
+        self._set_review_decision(group_id, decision, sequence=sequence)
         self.review_resolutions[group_id] = dict.fromkeys(tool_call_ids, decision)
         self.review_commands[group_id] = _text(payload.get("command_id"))
         self.review_dispatched.discard(group_id)
@@ -274,7 +289,7 @@ class SessionActivityReducer:
             )
         )
 
-    def _review_resolved(self, payload: Mapping[str, object]) -> None:
+    def _review_resolved(self, payload: Mapping[str, object], *, sequence: int) -> None:
         tool_call_id = _text(payload.get("tool_call_id"))
         group_id = _text(payload.get("group_id")) or self.review_group(tool_call_id)
         decision = _decision(payload.get("decision"))
@@ -300,7 +315,7 @@ class SessionActivityReducer:
         resolutions = self.review_resolutions.setdefault(group_id, {})
         resolutions[tool_call_id] = decision
         if recorded is None and all(resolutions.get(item) == decision for item in group):
-            self.review_decisions[group_id] = decision
+            self._set_review_decision(group_id, decision, sequence=sequence)
             self.stopped_by = "decision"
 
     def _outside_recorded(self, event: SessionEvent) -> None:
@@ -316,7 +331,7 @@ class SessionActivityReducer:
         )
         group_id = record.proposal.group_id
         self.review_groups[group_id] = [record.proposal.action_id]
-        self.review_decisions[group_id] = (
+        decision = (
             # Closed before dispatch, so neither awaiting review nor sent.
             "denied"
             if record.phase in {"expired", "withdrawn"}
@@ -324,6 +339,7 @@ class SessionActivityReducer:
             if record.decision is None
             else record.decision.decision
         )
+        self._set_review_decision(group_id, decision, sequence=event.sequence)
         if record.phase == "authorized":
             self.retained_groups.add(group_id)
         else:

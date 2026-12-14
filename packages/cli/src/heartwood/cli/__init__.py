@@ -297,7 +297,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     configure_platform(
         subparsers.add_parser(
-            "platform", help="Manage your platform sessions and decide requests from a terminal."
+            "platform", help="Manage your platform sessions and requests from a terminal."
         )
     )
 

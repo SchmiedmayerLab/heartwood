@@ -26,6 +26,7 @@ from heartwood.gateway import (
     session_end_notice,
     specialist_review_lines,
 )
+from heartwood.gateway._gateway_activity import ActivityState, session_signals
 from heartwood.gateway._session_projection import projection_session_end
 from heartwood.schemas.execution import NativeTaskExecution
 from heartwood.session import EventKind, JsonValue, SessionEvent
@@ -767,32 +768,49 @@ def test_a_withdrawn_gateway_decision_returns_the_action_set_to_the_researcher()
 @pytest.mark.parametrize(("code", "recoverable"), [("HW-AGENT-011", True), ("HW-AGENT-014", False)])
 def test_a_preflight_refusal_projects_an_unexecuted_action(code: str, recoverable: bool) -> None:
     reviewed = _reviewed_events({"actor_id": "human", "command_id": "approve-1"})[:3]
-    projection = project_session(
-        (
-            *reviewed,
-            _event(
-                3,
-                EventKind.ERROR_RECORDED,
-                {
-                    "code": code,
-                    "command_id": "approve-1",
-                    "group_id": "set-1",
-                    "approval_preflight_refused": True,
-                },
-            ),
-        ),
-        session_id="session-1",
+    refusal = _event(
+        3,
+        EventKind.ERROR_RECORDED,
+        {
+            "code": code,
+            "command_id": "approve-1",
+            "group_id": "set-1",
+            "approval_preflight_refused": True,
+        },
     )
-
+    events = (*reviewed, refusal)
+    projection = project_session(events, session_id="session-1")
+    refused_at = datetime.fromisoformat(refusal.occurred_at).timestamp()
+    activity = ActivityState(
+        observed_at=refused_at + 11,
+        drained=False,
+        commands=0,
+        last_command_at=None,
+        sessions=(session_signals(events, served=False),),
+        model_transfers=0,
+        client_connections=0,
+        last_activity_at=refused_at,
+    )
+    report = activity.report()
+    reasons = activity.busy_reasons(
+        idle_limit_seconds=1,
+        review_limit_seconds=None,
+    )
     assert projection.actions[0].state == "awaiting-review"
     assert projection.actions[0].decision is None
     if recoverable:
         assert projection.pending_approval is not None
         assert projection.pending_approval.group_id == "set-1"
         assert projection.lifecycle.status == SessionLifecycle.WAITING_FOR_CONFIRMATION
+        assert report.open_reviews == 1
+        assert report.oldest_review_age_seconds == 11
+        assert reasons == ("review",)
     else:
         assert projection.pending_approval is None
         assert projection.lifecycle.status == SessionLifecycle.ERROR
+        assert report.open_reviews == 0
+        assert report.oldest_review_age_seconds is None
+        assert reasons == ()
 
 
 @pytest.mark.parametrize("refused_command", ["old", "current"])
