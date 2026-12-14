@@ -32,8 +32,8 @@ from heartwood_platform.control.hosted import _control_destination
 from pydantic import AnyHttpUrl
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from test_control_app import _ALICE, _BOB, Platform, _id
-from test_operations import _OWNER, _platform
-from test_requests import _ROLE, _decide
+from test_operations import _ADMIN, _OWNER, _platform
+from test_requests import _ALLOCATION, _ROLE, _decide, _pending
 
 from heartwood.core_adapter import SessionService
 from heartwood.core_adapter.external_actions import ExternalActionRecord, external_action_records
@@ -385,6 +385,28 @@ def test_a_request_waits_until_a_person_decides_it(
     with platform.control.registry.change() as state:
         assert state.role(_BOB, "demo") == ("owner" if decision == "approve" else "researcher")
     assert platform.markers() == 0
+
+
+def test_an_agent_allocation_request_reaches_the_administrator_queue_after_review(
+    platform: Gateway,
+) -> None:
+    record = platform.call("submit_platform_change", {"change": _ALLOCATION})
+    # Nothing reaches the platform before the researcher approved the call in the session.
+    assert _pending(platform.control, _ADMIN) == []
+
+    platform.approve(record)
+
+    assert platform.status(record) == "queued"
+    (listed,) = _pending(platform.control, _ADMIN)
+    assert listed["request"] == platform.request(record)
+    assert (listed["requester"], listed["channel"], listed["session"], listed["operation_id"]) == (
+        _id(_ALICE),
+        "agent",
+        platform.context,
+        str(record.proposal.operation_id),
+    )
+    assert listed["change"] == _ALLOCATION
+    assert listed["decisions"] == ["approve", "deny"]
 
 
 def test_a_waiting_request_is_withdrawn_through_the_cancellation(platform: Gateway) -> None:

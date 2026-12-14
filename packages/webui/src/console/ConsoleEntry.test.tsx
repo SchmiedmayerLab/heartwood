@@ -18,7 +18,8 @@ const answer = (status: number, body: unknown): Response =>
     headers: { "Content-Type": "application/json" },
   });
 
-// The signed-in page also asks for the person's projects, which these tests leave empty.
+// The signed-in page also asks for the person's projects and the requests that wait for
+// their decision, which these tests leave empty.
 const noProjects = {
   schema_version: "heartwood.platform-projection.v1",
   observed_at: "2026-11-19T12:00:00Z",
@@ -30,6 +31,8 @@ const mockFetch = (...answers: Array<Response | Error>) => {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     if (requestPath(input) === "/api/projects")
       return Promise.resolve(answer(200, noProjects));
+    if (requestPath(input) === "/api/requests")
+      return Promise.resolve(answer(200, { requests: [] }));
     const next = answers.shift();
     if (next === undefined || next instanceof Error)
       throw next ?? new Error("no answer");
@@ -73,13 +76,17 @@ describe("ConsoleEntry", () => {
       "href",
       "/oauth/sign-in?fresh=1",
     );
-    // The projects list asks first, so the sign-out is the last request.
-    await vi.waitFor(() =>
+    // The projects and requests lists ask first, so the sign-out is the last request.
+    await vi.waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
         "/api/projects",
         expect.anything(),
-      ),
-    );
+      );
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/requests",
+        expect.anything(),
+      );
+    });
     fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     expect(
       await screen.findByText(

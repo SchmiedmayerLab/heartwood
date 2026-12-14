@@ -107,6 +107,8 @@ class WaitingRequest(BaseModel):
     expires_at: str
     stale: bool
     current: dict[str, JsonValue] | None
+    # The decisions the platform accepts from the person now.
+    decisions: tuple[Literal["approve", "deny"], ...] = Field(min_length=1)
 
 
 class _WaitingRequests(BaseModel):
@@ -455,6 +457,16 @@ def _decide(api: _Console, number: int, decision: str) -> None:
             f"request {number} is stale: the registry changed since it was submitted, "
             "and the platform accepts only a denial"
         )
+    if decision not in request.decisions:
+        raise PlatformCommandError(
+            f"you do not decide request {number}, which "
+            + (
+                "an owner of its project"
+                if request.deciding_role == "owner"
+                else "an administrator"
+            )
+            + " decides; the platform accepts only a denial from you"
+        )
     body = _compact({"decision": decision})
     print(api.redact(format_decision(request, body)), file=sys.stderr)
     if not _confirm(f"{decision.capitalize()} request {number}?"):
@@ -506,6 +518,8 @@ def format_decision(request: WaitingRequest, body: str) -> str:
         )
         if request.current is not None:
             lines.append(f"  Current state: {_compact(request.current)}")
+    elif request.decisions == ("deny",):
+        lines.append("  Another role decides the request; the platform accepts only a denial.")
     lines.append(f"Decision sent to the platform for request {request.request}: {body}")
     return "\n".join(display_safe_text(line) for line in lines)
 
@@ -562,7 +576,13 @@ def format_requests(requests: list[WaitingRequest]) -> str:
         lines.append(
             f"{request.request}  {request.kind} in {request.project_id}  "
             f"requested by {request.requester}  expires {request.expires_at}"
-            + ("  stale" if request.stale else "")
+            + (
+                "  stale"
+                if request.stale
+                else "  deny only"
+                if request.decisions == ("deny",)
+                else ""
+            )
         )
         lines.append(f"    {_compact(request.change)}")
     return "\n".join(display_safe_text(line) for line in lines)

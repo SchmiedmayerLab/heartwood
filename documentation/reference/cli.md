@@ -239,6 +239,7 @@ Input typed before the prompt appears is discarded.
 The proposal and the prompt go to standard error, lists and outcomes to standard output.
 A change waits up to two minutes for the console's answer; when the answer does not arrive, is unusable or reports a server error, the command says that the change may still complete, and `sessions` or `requests` shows the outcome.
 A stale request, whose registry state changed since it was submitted, can only be denied.
+`requests` marks a request that the person may only deny, such as one that the project's owners decide in the list of an administrator, and `decide` refuses its approval before the prompt.
 Approving an invitation request prints the invitation's identifier, code and expiry; the platform shows the code only in this answer, so a lost code needs a replacement invitation.
 
 Every decision starts a new device grant in memory.
