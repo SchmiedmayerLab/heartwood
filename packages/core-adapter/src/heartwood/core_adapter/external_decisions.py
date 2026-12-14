@@ -645,21 +645,28 @@ def decide_external_result(
 
 
 def observe_external_actions_locked(
-    service: SessionService, adapter: ExternalActionAdapter
+    service: SessionService, adapter: ExternalActionAdapter | None, *, submitting_only: bool = False
 ) -> tuple[SessionEvent, ...]:
-    """Query retained outside operation IDs and record each outcome that changed."""
+    """Query retained outside operation IDs and record each outcome that changed.
+
+    With ``submitting_only``, only operations whose dispatch left no outcome are queried.
+    Record an unknown outcome if the service cannot be queried.
+    """
     emitted: list[SessionEvent] = []
     for record in external_action_records(service.replay_events()).values():
         if record.phase in {"proposed", "authorized", "denied"} or record.terminal:
             continue
+        if submitting_only and record.phase != "submitting":
+            continue
         if record.proposal.worker.project_id != service._worker_project_id:
             raise ExternalActionError("outside journal belongs to another project")
         try:
+            observation = adapter.observe(record.proposal) if adapter is not None else None
             observed = ExternalActionRecord(
-                phase="observed",
+                phase="unknown" if observation is None else "observed",
                 proposal=record.proposal,
                 decision=record.decision,
-                observation=adapter.observe(record.proposal),
+                observation=observation,
             )
             # Validate even an adapter returning an unchecked model_copy.
             observed = ExternalActionRecord.model_validate_json(observed.model_dump_json())

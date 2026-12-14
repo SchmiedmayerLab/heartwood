@@ -18,6 +18,12 @@ command without browser traffic. HEARTWOOD_CONNECTION_SECONDS and
 HEARTWOOD_TURN_SECONDS set how long; by default 360 and 840 seconds, several idle
 limits. Both start together, so the two checks overlap, and the turn outlasts the idle
 stop of the first researcher's gateway after its streams close.
+
+In project other, a stop while the job service holds an approved submission leaves the
+outside operation submitting. The test freezes the project's Funnel server and then the
+job service from the kind node with SIGSTOP, so the submission waits at a known point,
+and checks that the next launch records the operation as unknown before the next command
+reaches the worker.
 """
 
 from __future__ import annotations
@@ -28,17 +34,33 @@ import re
 import secrets
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, BinaryIO
 
 import pytest
-from browser import Browser, Server, error_codes, events_of, pending_group, poll
-from identity import CONTROL, SESSIONS, console_token, private_file, probe, request
+from browser import Browser, Server, enable_mcp_service, error_codes, events_of, pending_group, poll
+from heartwood_platform.jobs.service import OPERATION_TAG
+from heartwood_platform.jobs.tes import TaskFilter
+from identity import CONTROL, PLATFORM, SESSIONS, console_token, private_file, probe, request
+from jobs import TASK_IMAGE, executor, job_service_password
 from kube import Cluster
+from test_end_to_end import (
+    _JOBS,
+    _SCRIPT,
+    _WAITING,
+    _of_tool,
+    _operations,
+    _records,
+    _running,
+    _status,
+    _story,
+    _terminal,
+)
 from test_hosted_gateways import _activity_from_control, _json
 
 _ROUTE = "platform-route"
@@ -244,13 +266,18 @@ def long_checks(cluster: Cluster, probe_pod: str) -> Iterator[LongChecks]:
         turn_gateway = stack.enter_context(_gateway(cluster, probe_pod, "researcher-two", "idle"))
         turn_gateway.connect(_ROUTE, _MODEL)
         before = len(turn_gateway.events())
-        turn_gateway.command("chat", {"prompt": _command_script(_TURN_SECONDS)})
+        # Give approval and activity reporting time before the full observation starts.
+        turn_gateway.command("chat", {"prompt": _command_script(_TURN_SECONDS + 60)})
         group = turn_gateway.wait(lambda events: pending_group(events[before:]))
-        # The command can start before the approval answers.
-        started = time.monotonic()
         turn_gateway.command("approve", {"target_type": "action-set", "target_id": group})
         uid = turn_gateway.uid()
         assert uid is not None
+        poll(
+            "the active agent turn",
+            lambda: turn_gateway.activity()["running_turns"] == 1,
+            timeout=60,
+        )
+        started = time.monotonic()
         yield LongChecks(Streams(gateway, sse, websocket), Turn(turn_gateway, started, uid))
 
 
@@ -259,7 +286,9 @@ def _snapshots(stream: _Stream) -> int:
     return stream.received().count(b'"projection"')
 
 
-def test_event_streams_stay_open_through_the_route(long_checks: LongChecks) -> None:
+def test_event_streams_stay_open_through_the_route(
+    long_checks: LongChecks, record_property: Callable[[str, object], None]
+) -> None:
     streams = long_checks.streams
     poll(
         "the first snapshot of both streams",
@@ -267,7 +296,9 @@ def test_event_streams_stay_open_through_the_route(long_checks: LongChecks) -> N
         timeout=60,
     )
     uid = streams.gateway.uid()
+    started = time.monotonic()
     time.sleep(_CONNECTION_SECONDS)
+    observed = time.monotonic() - started
     for stream in (streams.sse, streams.websocket):
         assert stream.process.poll() is None, stream.received()[-500:]
     # Both streams are still open at the gateway, which counts them as activity.
@@ -281,6 +312,7 @@ def test_event_streams_stay_open_through_the_route(long_checks: LongChecks) -> N
         lambda: _snapshots(streams.sse) > before[0] and _snapshots(streams.websocket) > before[1],
         timeout=60,
     )
+    record_property("monotonic_seconds", observed)
 
 
 def test_an_idle_gateway_is_stopped_within_its_limit_and_keeps_its_volume(
@@ -312,31 +344,34 @@ def test_an_idle_gateway_is_stopped_within_its_limit_and_keeps_its_volume(
 
 
 def test_a_long_agent_turn_without_browser_traffic_is_not_stopped(
-    long_checks: LongChecks,
+    long_checks: LongChecks, record_property: Callable[[str, object], None]
 ) -> None:
     turn = long_checks.turn
     gateway = turn.gateway
     assert time.monotonic() - turn.started < _TURN_SECONDS - 30, "the turn ended before its checks"
     # Read only the platform's view until the command has run, so the browser sends
     # nothing during the turn.
-    while time.monotonic() - turn.started < _TURN_SECONDS - 30:
+    while True:
         assert gateway.uid() == turn.uid
+        observed = time.monotonic() - turn.started
         report = gateway.activity()
         assert report["running_turns"] == 1, report
         assert report["client_connections"] == 0, report
-        time.sleep(30)
+        if observed >= _TURN_SECONDS:
+            break
+        time.sleep(min(30, _TURN_SECONDS - observed))
     poll(
         "the end of the turn",
         lambda: gateway.activity()["running_turns"] == 0,
-        timeout=_TURN_SECONDS,
+        timeout=180,
     )
-    assert time.monotonic() - turn.started >= _TURN_SECONDS
     assert gateway.uid() == turn.uid
     assert not gateway.platform_stops()
     # The sign-in of the turn's start may have ended; the researcher signs in again.
     gateway.capability = gateway.browser.launch(gateway.origin)
     executed = gateway.wait(lambda events: events_of(events, "tool.execution.recorded"))
     assert executed[-1]["payload"]["exit_code"] == 0
+    record_property("monotonic_seconds", observed)
 
 
 def test_a_gateway_whose_only_activity_is_an_old_review_stops_and_keeps_it(
@@ -396,6 +431,29 @@ def test_the_maximum_duration_stops_a_busy_gateway_after_its_notice(
         )
 
 
+def _script(steps: list[list[Any]]) -> str:
+    """A prompt with a script of the synthetic model."""
+    return f"Continue the synthetic task. {_SCRIPT} {json.dumps(steps)}"
+
+
+def _outside_review(gateway: Gateway, kind: str) -> str:
+    """Wait for the gateway's review of an outside operation or result; return its group.
+
+    The gateway opens both reviews once the worker's turn has ended.
+    """
+
+    def review() -> str | None:
+        events, projection = gateway.snapshot()
+        pending = projection.get("pendingApproval")
+        if not pending or _running(events):
+            return None
+        kinds = {action["details"]["kind"] for action in pending["actions"]}
+        assert kinds == {kind}, (kinds, _story(events))
+        return str(pending["groupId"])
+
+    return poll(f"the {kind} review", review, timeout=420)
+
+
 def _staging_event_summary(gateway: Gateway) -> str:
     try:
         events = gateway.browser.cluster.kubectl(
@@ -442,7 +500,7 @@ def _second_budget_review(gateway: Gateway, prompt: str) -> str:
     )
 
 
-def test_an_exhausted_key_stops_model_calls_and_neither_reviews_nor_the_gateway(
+def test_an_exhausted_key_stops_model_calls_and_leaves_review_release_and_export(
     cluster: Cluster, probe_pod: str
 ) -> None:
     """The key of a session in project small ends after two requests."""
@@ -453,14 +511,37 @@ def test_an_exhausted_key_stops_model_calls_and_neither_reviews_nor_the_gateway(
         gateway.command("chat", {"prompt": "Record the synthetic value."})
         waiting = gateway.wait(pending_group)
         first = gateway.conversation
-        # The second request proposes another command; after its approval, the third
+        # The second request proposes a planning call. After its approval, the third
         # request finds the key's budget used up.
         gateway.create_conversation()
-        group = _second_budget_review(gateway, "Record the synthetic value again.")
-        gateway.command("approve", {"target_type": "action-set", "target_id": group})
+        call = _second_budget_review(gateway, _script([["planning_overview", {}], _WAITING]))
+        gateway.command("approve", {"target_type": "action-set", "target_id": call})
         codes = gateway.wait(error_codes)
-        assert "HW-AGENT-009" in codes, codes
-        # The open review can still be decided, and its command runs.
+        assert "HW-AGENT-009" in codes, _story(gateway.events())
+        # The researcher reviews the outside operation, which runs, and releases its result.
+        operation = _outside_review(gateway, "outside-operation")
+        gateway.command("approve", {"target_type": "action-set", "target_id": operation})
+        release = _outside_review(gateway, "outside-result")
+        (record,) = _operations(gateway.events()).values()
+        assert _status(record) == "completed", record
+        gateway.command("approve", {"target_type": "action-set", "target_id": release})
+        events = gateway.events()
+        released = _records(events, "external_result.recorded")
+        assert released[record["proposal"]["operation_id"]]["phase"] == "submitted", released
+        release_sequence = events_of(events, "external_result.recorded")[-1]["sequence"]
+        # The model call that the released result starts is stopped as well.
+        try:
+            gateway.wait(
+                lambda events: (
+                    "HW-AGENT-009"
+                    in error_codes(
+                        [event for event in events if event["sequence"] > release_sequence]
+                    )
+                )
+            )
+        except AssertionError:
+            raise AssertionError(_story(gateway.events())) from None
+        # The open command review can still be decided, and its command runs.
         gateway.conversation = first
         gateway.command("approve", {"target_type": "action-set", "target_id": waiting})
         (execution,) = gateway.wait(lambda events: events_of(events, "tool.execution.recorded"))
@@ -473,3 +554,193 @@ def test_an_exhausted_key_stops_model_calls_and_neither_reviews_nor_the_gateway(
         time.sleep(3 * _SWEEP_SECONDS)
         assert gateway.uid() == uid
         assert not gateway.platform_stops()
+
+
+# A short task of the job service, which runs once the held submission reaches Funnel.
+_TASK = {
+    "name": "reconciled submission",
+    "image": TASK_IMAGE,
+    "command": ["sh", "-c", "true"],
+    "resources": {"cpu_cores": 1, "ram_gb": 0.25, "max_runtime_seconds": 300},
+}
+
+
+def _container_process(
+    cluster: Cluster, namespace: str, pod: str, container: str
+) -> tuple[str, str]:
+    """Return the kind node of a pod and the node's process ID of one of its containers."""
+    found = _json(cluster, f"--namespace={namespace}", "pod", pod)
+    (status,) = [item for item in found["status"]["containerStatuses"] if item["name"] == container]
+    node = str(found["spec"]["nodeName"])
+    inspected = subprocess.run(
+        [
+            "docker",
+            "exec",
+            node,
+            "crictl",
+            "inspect",
+            "--output",
+            "go-template",
+            "--template",
+            "{{.info.pid}}",
+            status["containerID"].removeprefix("containerd://"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return node, inspected.stdout.strip()
+
+
+def _signal(node: str, pid: str, name: str) -> None:
+    subprocess.run(
+        ["docker", "exec", node, "sh", "-c", f'kill -{name} "$1"', "sh", pid],
+        capture_output=True,
+        timeout=60,
+        check=True,
+    )
+
+
+@contextmanager
+def _frozen(cluster: Cluster, namespace: str, pod: str, container: str) -> Iterator[None]:
+    """Stop a container's process from its kind node with SIGSTOP; continue it on exit."""
+    node, pid = _container_process(cluster, namespace, pod, container)
+    _signal(node, pid, "STOP")
+    try:
+        yield
+    finally:
+        _signal(node, pid, "CONT")
+
+
+def _job_state(cluster: Cluster, project: str, operation_id: str) -> str:
+    """The state of an operation in the job service's own record, or an empty string."""
+    query = (
+        "import sqlite3,sys;c=sqlite3.connect('/var/lib/heartwood-jobs/jobs.sqlite3');"
+        "r=c.execute('SELECT state FROM operation WHERE project = ? AND operation_id = ?',"
+        "sys.argv[1:3]).fetchone();print(r[0] if r else '')"
+    )
+    result = cluster.kubectl(
+        "exec",
+        f"--namespace={PLATFORM}",
+        "heartwood-jobs-0",
+        "--container=jobs",
+        "--",
+        "/opt/heartwood-platform/.venv/bin/python",
+        "-I",
+        "-c",
+        query,
+        project,
+        operation_id,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def _send(gateway: Gateway, kind: str, payload: dict[str, Any], answers: list[object]) -> None:
+    """Send a command and keep its outcome; a stopped gateway answers no command."""
+    try:
+        gateway.command(kind, payload)
+        answers.append("answered")
+    except AssertionError as error:
+        answers.append(error)
+
+
+def test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_dispatch(
+    cluster: Cluster, probe_pod: str
+) -> None:
+    project = "other"
+    with _gateway(cluster, probe_pod, "researcher-one", project) as gateway:
+        gateway.connect(_ROUTE, _MODEL)
+        enable_mcp_service(gateway.api, "jobs", _JOBS, ("create_task", "cancel_task"))
+        # Enabled tools reach the conversations created afterwards.
+        gateway.create_conversation()
+        gateway.command("chat", {"prompt": _script([["create_task", _TASK], _WAITING])})
+        call = gateway.wait(pending_group)
+        gateway.command("approve", {"target_type": "action-set", "target_id": call})
+        review = _outside_review(gateway, "outside-operation")
+        (operation_id,) = [
+            key
+            for key, record in _operations(gateway.events()).items()
+            if _of_tool(record, "create_task")
+        ]
+        (funnel,) = _json(
+            cluster,
+            f"--namespace=hw-jobs-{project}",
+            "pod",
+            "--selector=heartwood.platform/role=funnel-server",
+        )["items"]
+        answers: list[object] = []
+        approval = threading.Thread(
+            target=_send,
+            args=(gateway, "approve", {"target_type": "action-set", "target_id": review}, answers),
+        )
+        with ExitStack() as frozen:
+            # Funnel holds the job service at its executor call, which the job service
+            # makes after it received the submission and before it answers it. The job
+            # service waits 30 seconds for Funnel, and the gateway 60 for the job service.
+            held = frozen.enter_context(ExitStack())
+            held.enter_context(
+                _frozen(cluster, f"hw-jobs-{project}", funnel["metadata"]["name"], "server")
+            )
+            approval.start()
+            poll(
+                "the job service's executor call",
+                lambda: _job_state(cluster, project, operation_id) == "SUBMITTING",
+                timeout=20,
+            )
+            frozen.enter_context(_frozen(cluster, PLATFORM, "heartwood-jobs-0", "jobs"))
+            held.close()
+            stopped = gateway.uid()
+            gateway.stop()
+            approval.join(timeout=120)
+            assert not approval.is_alive()
+            assert answers != ["answered"], "the gateway answered the held approval"
+            # The next launch starts a new gateway on the session's volume while the job
+            # service still answers nothing.
+            gateway.start()
+            relaunched = gateway.pod_object()
+            assert relaunched is not None
+            assert relaunched["metadata"]["uid"] != stopped
+            created = datetime.fromisoformat(relaunched["metadata"]["creationTimestamp"])
+            # The researcher's first command after the launch starts a new agent turn.
+            gateway.command(
+                "chat", {"prompt": _script([["finish", {"message": "Continued after the stop."}]])}
+            )
+            events = gateway.events()
+            history = [
+                event
+                for event in events_of(events, "external_action.recorded")
+                if event["payload"]["record"]["proposal"]["operation_id"] == operation_id
+            ]
+            phases = [event["payload"]["record"]["phase"] for event in history]
+            assert phases == ["proposed", "authorized", "submitting", "unknown"], phases
+            submitting, unknown = history[-2:]
+            # The new gateway recorded the outcome as unknown, and before the new turn.
+            assert datetime.fromisoformat(unknown["occurred_at"]) >= created
+            print(_story(events))
+            received = [
+                event
+                for event in events_of(events, "command.received")
+                if event["payload"]["command_kind"] == "chat"
+            ][-1]
+            assert unknown["sequence"] < received["sequence"], _story(events)
+            assert not [
+                event
+                for event in events_of(events, "external_action.recorded")
+                if submitting["sequence"] < event["sequence"] < unknown["sequence"]
+            ]
+        # Once the job service continues, it completes the submission it held, and the
+        # gateway observes the operation by its identifier without submitting it again.
+        completed = gateway.wait(
+            lambda events: next(
+                (record for record in [_operations(events)[operation_id]] if _terminal(record)),
+                None,
+            ),
+            timeout=600,
+        )
+        assert _status(completed) == "completed", _story(gateway.events())
+        with executor(cluster, project) as found:
+            tes = found.client("jobsvc", job_service_password(cluster, project))
+            tasks = tes.list(filters=TaskFilter(tag_key=OPERATION_TAG, tag_value=operation_id))
+        assert len(tasks.tasks) == 1, tasks

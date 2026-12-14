@@ -6,9 +6,8 @@
 
 name: Kubernetes Qualification
 
-# The image and cluster jobs download the wheels and the gateway that the Worker
-# Dependency Candidate workflow built in the same run, so a caller runs this workflow
-# after it.
+# Routine qualification uses candidates from the same run. Create Release supplies
+# the publication record and chart values it verified for the release commit.
 on:
   workflow_call:
     outputs:
@@ -18,6 +17,10 @@ on:
     inputs:
       published-images:
         description: Install the published images for this commit by digest.
+        type: boolean
+        default: false
+      release-lifetimes:
+        description: Run the full-duration gateway lifetime tests for Create Release.
         type: boolean
         default: false
 
@@ -42,7 +45,16 @@ jobs:
         id: inputs
         env:
           EVENT_NAME: ${{ github.event_name }}
+          RELEASE_LIFETIMES: ${{ inputs.release-lifetimes }}
+          PUBLISHED_IMAGES: ${{ inputs.published-images }}
         run: |
+          if [[ "${RELEASE_LIFETIMES}" == true ]]; then
+            if [[ "${EVENT_NAME}" != workflow_dispatch || "${GITHUB_REF}" != refs/heads/main ||
+                  "${GITHUB_REF_PROTECTED}" != true || "${PUBLISHED_IMAGES}" != true ]]; then
+              echo "Gateway lifetime qualification requires protected main and verified published images" >&2
+              exit 1
+            fi
+          fi
           required=true
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
             required=false
@@ -73,7 +85,9 @@ jobs:
         if: inputs.published-images
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: verified-platform-images-${{ github.sha }}
+          name: >-
+            ${{ inputs.release-lifetimes && format('release-platform-images-{0}-{1}', github.run_attempt, github.sha)
+            || format('verified-platform-images-{0}', github.sha) }}
           path: test-results
       - name: Require the published record for this commit
         if: inputs.published-images
@@ -134,8 +148,8 @@ jobs:
   # Each stage runs on its own kind cluster with Envoy Gateway, the same images and
   # the kind values, so the stages run in parallel. A cluster test module that is not
   # named here runs in the platform stage, whose cluster adds a simulated GPU node for
-  # the job service tests. The end-to-end story runs a session worker and a batch task
-  # at once, whose CPU requests exceed a four-CPU node, so it runs on the larger runner.
+  # the job service tests. The end-to-end stage also tests gateway reconciliation with
+  # a live Funnel task. A session worker and a batch task together exceed a four-CPU node.
   cluster:
     name: Kubernetes qualification of the ${{ matrix.stage }} stage
     needs: [scope, images]
@@ -144,54 +158,49 @@ jobs:
       hosted: ${{ steps.receipt.outputs.hosted }}
       worker: ${{ steps.receipt.outputs.worker }}
     if: needs.scope.outputs.required == 'true'
-    runs-on: ${{ matrix.runner }}
-    # The gateways stage waits for its long checks, on main for its two-hour agent turn.
-    timeout-minutes: ${{ matrix.stage == 'gateways' && (inputs.published-images && 210 || 75) || 60 }}
+    # The worker and routine gateways drills need room for sandbox pods alongside the platform.
+    runs-on: >-
+      ${{ (matrix.stage == 'end-to-end' || matrix.stage == 'worker' || (matrix.stage == 'gateways' && !inputs.release-lifetimes))
+      && 'heartwood-ubuntu-large' || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ matrix.stage == 'gateways' && (inputs.release-lifetimes && 210 || 75) || 60 }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - stage: platform
-            runner: ubuntu-24.04
-            cluster: --gpu-node
-            tests: >-
-              ../tests/cluster
-              --ignore=../tests/cluster/test_hosted_recovery.py
-              --ignore=../tests/cluster/test_hosted_worker.py
-              --ignore=../tests/cluster/test_end_to_end.py
-              --ignore=../tests/cluster/test_hosted_gateways.py
-              --ignore=../tests/cluster/test_gateway_lifetimes.py
-              --ignore=../tests/cluster/test_console_sign_in.py
-              --ignore=../tests/cluster/test_console_sessions.py
-              --ignore=../tests/cluster/test_platform_commands.py
-              --ignore=../tests/cluster/test_console_requests.py
-          - stage: hosted
-            runner: ubuntu-24.04
-            tests: >-
-              ../tests/cluster/test_hosted_recovery.py
-              ../tests/cluster/test_hosted_worker.py
-              ../tests/cluster/test_hosted_gateways.py
-          - stage: end-to-end
-            runner: heartwood-ubuntu-large
-            tests: >-
-              ../tests/cluster/test_end_to_end.py
-          # The console, the platform commands and the session lifetimes of the kind
-          # projects.
-          - stage: gateways
-            # The synthetic budget drill needs room for two workers and a staging pod.
-            runner: heartwood-ubuntu-large
-            tests: >-
-              ../tests/cluster/test_console_sign_in.py
-              ../tests/cluster/test_console_sessions.py
-              ../tests/cluster/test_platform_commands.py
-              ../tests/cluster/test_console_requests.py
-              ../tests/cluster/test_gateway_lifetimes.py
-          - stage: worker
-            # The worker probe shares the kind node with the platform and its fixture.
-            runner: heartwood-ubuntu-large
-            tests: ""
+        stage: >-
+          ${{ inputs.release-lifetimes && fromJSON('["gateways"]')
+          || fromJSON('["platform","hosted","end-to-end","gateways","worker"]') }}
     env:
       QUALIFICATION_STAGE: ${{ matrix.stage }}
+      RELEASE_LIFETIMES: ${{ inputs.release-lifetimes }}
+      PLATFORM_TESTS: >-
+        ../tests/cluster
+        --ignore=../tests/cluster/test_hosted_recovery.py
+        --ignore=../tests/cluster/test_hosted_worker.py
+        --ignore=../tests/cluster/test_end_to_end.py
+        --ignore=../tests/cluster/test_hosted_gateways.py
+        --ignore=../tests/cluster/test_gateway_lifetimes.py
+        --ignore=../tests/cluster/test_console_sign_in.py
+        --ignore=../tests/cluster/test_console_sessions.py
+        --ignore=../tests/cluster/test_platform_commands.py
+        --ignore=../tests/cluster/test_console_requests.py
+      HOSTED_TESTS: >-
+        ../tests/cluster/test_hosted_recovery.py
+        ../tests/cluster/test_hosted_worker.py
+        ../tests/cluster/test_hosted_gateways.py
+      END_TO_END_TESTS: ../tests/cluster/test_end_to_end.py
+      BATCH_RECONCILIATION_TEST: >-
+        ../tests/cluster/test_gateway_lifetimes.py::test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_dispatch
+      GATEWAYS_TESTS: >-
+        ../tests/cluster/test_console_sign_in.py
+        ../tests/cluster/test_console_sessions.py
+        ../tests/cluster/test_platform_commands.py
+        ../tests/cluster/test_console_requests.py
+        ../tests/cluster/test_gateway_lifetimes.py
+      LIFETIME_TESTS: >-
+        ../tests/cluster/test_gateway_lifetimes.py::test_event_streams_stay_open_through_the_route
+        ../tests/cluster/test_gateway_lifetimes.py::test_a_long_agent_turn_without_browser_traffic_is_not_stopped
+      HEARTWOOD_CONNECTION_SECONDS: ${{ inputs.release-lifetimes && 1800 || 360 }}
+      HEARTWOOD_TURN_SECONDS: ${{ inputs.release-lifetimes && 7200 || 840 }}
       LOCAL_ROUTE_TEST: >-
         ../tests/cluster/test_hosted_worker.py::test_a_stopped_local_runtime_fails_the_hosted_worker_without_fallback
       KIND_VERSION: v0.33.0
@@ -230,6 +239,7 @@ jobs:
           version: "0.13.7"
           enable-cache: true
       - name: Download the pinned gateway build
+        if: ${{ !inputs.release-lifetimes }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: worker-gateway-candidate-${{ github.sha }}
@@ -247,7 +257,7 @@ jobs:
           rm -rf "${RUNNER_TEMP}/cluster-images"
       - name: Create the kind cluster with Calico, Agent Sandbox and Envoy Gateway
         env:
-          CLUSTER_OPTION: ${{ matrix.cluster }}
+          CLUSTER_OPTION: ${{ matrix.stage == 'platform' && '--gpu-node' || '' }}
         run: bash reference-platform/cluster/create-cluster.sh heartwood ${CLUSTER_OPTION:+"${CLUSTER_OPTION}"}
       - name: Require network policy enforcement
         run: >-
@@ -286,7 +296,9 @@ jobs:
         if: inputs.published-images
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: verified-platform-images-${{ github.sha }}
+          name: >-
+            ${{ inputs.release-lifetimes && format('release-platform-images-{0}-{1}', github.run_attempt, github.sha)
+            || format('verified-platform-images-{0}', github.sha) }}
           path: test-results/kubernetes-qualification
       - name: Select the verified platform images
         if: inputs.published-images
@@ -300,6 +312,7 @@ jobs:
             echo "PUBLISHED_GATEWAY_IMAGE=$(ref sandbox-gateway)"
           } >> "${GITHUB_ENV}"
       - name: Build the gateway and controller images and push them with the worker and OpenShell images
+        if: ${{ !inputs.release-lifetimes }}
         run: |
           runtime=heartwood-runtime:qualification
           gateway=()
@@ -324,6 +337,26 @@ jobs:
             echo "OPENSHELL_REPOSITORY=$(jq --raw-output .openshell_repository "${images}")"
             echo "WORKER_INTERPRETER=$(jq --compact-output '[.worker_interpreter]' "${images}")"
           } >> "${GITHUB_ENV}"
+      - name: Prepare the pinned runtime images for the lifetime tests
+        if: inputs.release-lifetimes
+        run: |
+          manifest=images/worker/candidate/gateway.json
+          directory=test-results/kubernetes-qualification/worker
+          mkdir -p "${directory}"
+          # Copy the upstream runtime images by digest into kind's registry.
+          supervisor="$(bash reference-platform/cluster/push-image.sh heartwood \
+            "$(jq -er '.images.supervisor' "${manifest}")" openshell/supervisor)"
+          sandbox="$(bash reference-platform/cluster/push-image.sh heartwood \
+            "$(jq -er '.images.sandbox' "${manifest}")" openshell/sandbox)"
+          jq -n --arg worker "${PUBLISHED_WORKER_IMAGE}" --arg supervisor "${supervisor}" \
+            --arg sandbox "${sandbox}" '{image_references: {worker: $worker, supervisor: $supervisor, sandbox: $sandbox}}' \
+            > "${directory}/images.json"
+          {
+            echo "WORKER_IMAGE=${PUBLISHED_WORKER_IMAGE}"
+            echo "STAGING_IMAGES=$(jq -cn --arg worker "${PUBLISHED_WORKER_IMAGE}" '[$worker]')"
+            echo "OPENSHELL_REPOSITORY=${supervisor%/supervisor@*}"
+            echo "WORKER_INTERPRETER=$(jq -c '[.worker_interpreter]' test-results/kubernetes-qualification/published-images.json)"
+          } >> "${GITHUB_ENV}"
       # Sessions run the built gateway, their pods pull the OpenShell release images from
       # the cluster's registry, and staging pods run the worker image or its replacement.
       # The worker's interpreter is the program that may send the model route's key.
@@ -334,8 +367,12 @@ jobs:
           jq --exit-status --argjson observed "${WORKER_INTERPRETER}" \
             '[.worker_interpreter] == $observed' "${record}"
           output=test-results/kubernetes-qualification/worker
+          args=()
+          if [[ "${RELEASE_LIFETIMES}" == true ]]; then
+            args=(--without-replacement-worker)
+          fi
           python3 reference-platform/tools/oci_identity.py --context kind-heartwood \
-            --images "${output}/images.json" --output "${output}/runtime-manifests.json"
+            --images "${output}/images.json" --output "${output}/runtime-manifests.json" "${args[@]}"
           jq '{control:{worker:{runtimeImages:.}}}' "${output}/runtime-manifests.json" > "${output}/admission-values.json"
           bash reference-platform/cluster/install-chart.sh heartwood \
             --values test-results/kubernetes-qualification/published-values.yaml --values "${output}/admission-values.json" \
@@ -359,18 +396,26 @@ jobs:
         if: matrix.stage != 'worker'
         working-directory: reference-platform/services
         env:
-          TESTS: ${{ matrix.tests }}
-          # How long the gateways stage holds its event streams open and runs its agent
-          # turn: 30 minutes and two hours on main, several idle limits in a pull request.
-          HEARTWOOD_CONNECTION_SECONDS: ${{ inputs.published-images && 1800 || 360 }}
-          HEARTWOOD_TURN_SECONDS: ${{ inputs.published-images && 7200 || 840 }}
           PUBLISHED_IMAGE_RECORD: >-
             ${{ inputs.published-images && matrix.stage == 'hosted' &&
             format('{0}/test-results/kubernetes-qualification/published-images.json', github.workspace) || '' }}
         run: |
-          read -ra tests <<<"${TESTS}"
-          if [[ "${QUALIFICATION_STAGE}" == hosted ]]; then
-            tests+=(-k "not ${LOCAL_ROUTE_TEST##*::}")
+          if [[ "${RELEASE_LIFETIMES}" == true ]]; then
+            read -ra tests <<<"${LIFETIME_TESTS}"
+          else
+            case "${QUALIFICATION_STAGE}" in
+              platform) read -ra tests <<<"${PLATFORM_TESTS}" ;;
+              hosted)
+                read -ra tests <<<"${HOSTED_TESTS}"
+                tests+=(-k "not ${LOCAL_ROUTE_TEST##*::}")
+                ;;
+              end-to-end) tests=("${END_TO_END_TESTS}" "${BATCH_RECONCILIATION_TEST}") ;;
+              gateways)
+                read -ra tests <<<"${GATEWAYS_TESTS}"
+                tests+=(--deselect "${BATCH_RECONCILIATION_TEST#../}")
+                ;;
+              *) exit 1 ;;
+            esac
           fi
           uv sync --locked
           # Tests replace the control pod, so its logs are followed into the evidence meanwhile.
@@ -379,9 +424,30 @@ jobs:
               --timestamps pod/heartwood-control-0 || true
             sleep 2
           done >> ../../test-results/kubernetes-qualification/control.log 2>&1 &
-          uv run pytest -c pyproject.toml "${tests[@]}" --cluster-context kind-heartwood \
-            --staging-image "${WORKER_IMAGE}" \
+          uv run pytest -c pyproject.toml --rootdir=.. "${tests[@]}" \
+            --cluster-context kind-heartwood --staging-image "${WORKER_IMAGE}" -o junit_family=xunit1 \
             --junitxml ../../test-results/kubernetes-qualification/platform-chart.xml
+      - name: Verify and package the full gateway lifetime results
+        if: inputs.release-lifetimes
+        run: |
+          evidence=test-results/kubernetes-qualification
+          python3 reference-platform/tools/verify_gateway_lifetimes.py "${evidence}/platform-chart.xml"
+          publication="$(sha256sum "${evidence}/published-images.json")"
+          jq -n --arg commit "${GITHUB_SHA}" --arg run "${GITHUB_RUN_ID}" \
+            --arg attempt "${GITHUB_RUN_ATTEMPT}" --arg publication "sha256:${publication%% *}" \
+            --argjson stream "${HEARTWOOD_CONNECTION_SECONDS}" --argjson turn "${HEARTWOOD_TURN_SECONDS}" \
+            '{commit:$commit, run:$run, attempt:$attempt, publication:$publication, stream_seconds:$stream, turn_seconds:$turn}' \
+            > "${evidence}/gateway-lifetimes.json"
+          tar -czf gateway-lifetime-evidence.tar.gz -C "${evidence}" \
+            platform-chart.xml gateway-lifetimes.json published-images.json
+      - name: Retain full gateway lifetime evidence
+        if: inputs.release-lifetimes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gateway-lifetimes-${{ github.run_attempt }}-${{ github.sha }}
+          path: gateway-lifetime-evidence.tar.gz
+          if-no-files-found: error
+          retention-days: 90
       - name: Qualify the hosted local model route
         if: matrix.stage == 'hosted'
         working-directory: reference-platform/services
@@ -446,7 +512,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: kubernetes-qualification-${{ matrix.stage }}-${{ github.sha }}
+          name: >-
+            ${{ inputs.release-lifetimes && format('gateway-lifetime-diagnostics-{0}-{1}', github.run_attempt, github.sha)
+            || format('kubernetes-qualification-{0}-{1}', matrix.stage, github.sha) }}
           path: |
             test-results/kubernetes-qualification/
             !test-results/kubernetes-qualification/worker/gateway/

@@ -169,25 +169,26 @@ def _workflow(name: str) -> dict[str, Any]:
     return workflow
 
 
-def _selected(workflow: str, changed: str) -> bool:
+def _selected(workflow: str, changed: str, output: Path) -> bool:
     selection = _workflow(workflow)["jobs"]["scope"]["steps"][1]["run"]
     comparison = '"$(git diff --name-only --no-renames HEAD^1 HEAD)"'
-    completed = subprocess.run(
+    output.write_text("")
+    subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", selection.replace(comparison, '"${CHANGED}"')],
         env={
             "EVENT_NAME": "pull_request",
             "CHANGED": changed,
-            "GITHUB_OUTPUT": "/dev/stdout",
+            "GITHUB_OUTPUT": str(output),
             "PATH": os.environ["PATH"],
         },
         capture_output=True,
         text=True,
         check=True,
     )
-    return completed.stdout == "required=true\n"
+    return output.read_text() == "required=true\n"
 
 
-def test_cluster_stage_runs_after_the_candidate_build_it_downloads() -> None:
+def test_cluster_stage_runs_after_the_candidate_build_it_downloads(tmp_path: Path) -> None:
     cluster = _workflow("kubernetes-qualification.yml")
     jobs = cluster["jobs"]
     steps = {
@@ -222,6 +223,7 @@ def test_cluster_stage_runs_after_the_candidate_build_it_downloads() -> None:
             assert "published-images" not in job.get("with", {})
         assert job["uses"] == "./.github/workflows/kubernetes-qualification.yml"
     # Every change that selects the cluster stage also selects the candidate build.
+    output = tmp_path / "output"
     for changed in (
         ".github/workflows/kubernetes-qualification.yml",
         ".github/workflows/worker-candidate.yml",
@@ -232,17 +234,16 @@ def test_cluster_stage_runs_after_the_candidate_build_it_downloads() -> None:
         "images/changed",
         "reference-platform/changed",
     ):
-        assert _selected("kubernetes-qualification.yml", changed)
-        assert _selected("worker-candidate.yml", changed)
-    assert not _selected("kubernetes-qualification.yml", "documentation/index.md")
+        assert _selected("kubernetes-qualification.yml", changed, output)
+        assert _selected("worker-candidate.yml", changed, output)
+    assert not _selected("kubernetes-qualification.yml", "documentation/index.md", output)
 
 
 def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
+    job = _workflow("kubernetes-qualification.yml")["jobs"]["cluster"]
     stages = {
-        entry["stage"]: entry["tests"].split()
-        for entry in _workflow("kubernetes-qualification.yml")["jobs"]["cluster"]["strategy"][
-            "matrix"
-        ]["include"]
+        stage: job["env"][stage.upper().replace("-", "_") + "_TESTS"].split()
+        for stage in ("platform", "hosted", "end-to-end", "gateways")
     }
     modules = {path.name for path in (_ROOT / "reference-platform/tests/cluster").glob("test_*.py")}
     prefix = "../tests/cluster/"
@@ -254,31 +255,32 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
         for item in stages[stage]
     ]
 
-    assert set(stages) == {"platform", "hosted", "end-to-end", "gateways", "worker"}
-    # Every stage installs the chart with the kind values alone, and only the platform
-    # stage's cluster adds a node.
-    entries = _workflow("kubernetes-qualification.yml")["jobs"]["cluster"]["strategy"]["matrix"][
-        "include"
-    ]
-    assert all("chart" not in entry for entry in entries)
-    assert {entry["stage"]: entry.get("cluster") for entry in entries if "cluster" in entry} == {
-        "platform": "--gpu-node"
-    }
+    (release, routine) = re.findall(r"fromJSON\('([^']+)'\)", job["strategy"]["matrix"]["stage"])
+    assert json.loads(release) == ["gateways"]
+    assert set(json.loads(routine)) == {*stages, "worker"}
     # The platform stage runs every module that another stage does not.
     assert platform[0] == "../tests/cluster"
     assert all(item.startswith("--ignore=" + prefix) for item in platform[1:])
     assert ignored == set(named)
     assert set(named) <= modules
     assert len(named) == len(set(named))
-    assert stages["worker"] == []
-    # The chart tests run the stage's modules, and only the worker stage qualifies workers.
-    steps = {
-        step["name"]: step
-        for step in _workflow("kubernetes-qualification.yml")["jobs"]["cluster"]["steps"]
-    }
+    steps = {step["name"]: step for step in job["steps"]}
+    create = steps["Create the kind cluster with Calico, Agent Sandbox and Envoy Gateway"]
+    assert create["env"]["CLUSTER_OPTION"] == (
+        "${{ matrix.stage == 'platform' && '--gpu-node' || '' }}"
+    )
     chart = steps["Test the installed chart"]
     assert chart["if"] == "matrix.stage != 'worker'"
-    assert chart["env"]["TESTS"] == "${{ matrix.tests }}"
+    for stage in stages:
+        variable = stage.upper().replace("-", "_") + "_TESTS"
+        assert f'"${{{variable}}}"' in chart["run"]
+    assert 'tests+=(--deselect "${BATCH_RECONCILIATION_TEST#../}")' in chart["run"]
+    assert 'tests=("${END_TO_END_TESTS}" "${BATCH_RECONCILIATION_TEST}")' in chart["run"]
+    path, case = job["env"]["BATCH_RECONCILIATION_TEST"].split("::")
+    assert path == prefix + "test_gateway_lifetimes.py"
+    assert (
+        case == "test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_dispatch"
+    )
     assert (
         "inputs.published-images && matrix.stage == 'hosted'"
         in chart["env"]["PUBLISHED_IMAGE_RECORD"]
@@ -291,20 +293,159 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
         assert steps[name]["if"] == "matrix.stage == 'worker'"
 
 
-def test_the_gateways_stage_on_main_runs_the_real_durations() -> None:
-    job = _workflow("kubernetes-qualification.yml")["jobs"]["cluster"]
-    chart = {step["name"]: step for step in job["steps"]}["Test the installed chart"]
-    # Published images mean a run on main, where #391 requires 30 minutes of open
-    # event streams and a two-hour agent turn; a pull request runs the short form.
-    assert chart["env"]["HEARTWOOD_CONNECTION_SECONDS"] == (
-        "${{ inputs.published-images && 1800 || 360 }}"
+def test_create_release_requires_full_gateway_lifetimes_from_the_current_attempt() -> None:
+    workflow = _workflow("kubernetes-qualification.yml")
+    job = workflow["jobs"]["cluster"]
+    steps = {step["name"]: step for step in job["steps"]}
+    release = _workflow("create-release.yml")["jobs"]
+    assert workflow["on"]["workflow_call"]["inputs"]["release-lifetimes"]["default"] == "false"
+    assert job["env"]["HEARTWOOD_CONNECTION_SECONDS"] == (
+        "${{ inputs.release-lifetimes && 1800 || 360 }}"
     )
-    assert chart["env"]["HEARTWOOD_TURN_SECONDS"] == (
-        "${{ inputs.published-images && 7200 || 840 }}"
+    assert job["env"]["HEARTWOOD_TURN_SECONDS"] == (
+        "${{ inputs.release-lifetimes && 7200 || 840 }}"
     )
     assert job["timeout-minutes"] == (
-        "${{ matrix.stage == 'gateways' && (inputs.published-images && 210 || 75) || 60 }}"
+        "${{ matrix.stage == 'gateways' && (inputs.release-lifetimes && 210 || 75) || 60 }}"
     )
+    gate_job = release["gateway-lifetimes"]
+    assert gate_job["needs"] == "verify"
+    assert gate_job["uses"] == "./.github/workflows/kubernetes-qualification.yml"
+    assert gate_job["with"] == {
+        "published-images": "true",
+        "release-lifetimes": "true",
+    }
+    assert steps["Download the pinned gateway build"]["if"] == "${{ !inputs.release-lifetimes }}"
+    image_build = (
+        "Build the gateway and controller images and push them with the worker and OpenShell images"
+    )
+    assert steps[image_build]["if"] == "${{ !inputs.release-lifetimes }}"
+    assert steps["Prepare the pinned runtime images for the lifetime tests"]["if"] == (
+        "inputs.release-lifetimes"
+    )
+    archive = steps["Retain full gateway lifetime evidence"]["with"]
+    assert archive["name"] == "gateway-lifetimes-${{ github.run_attempt }}-${{ github.sha }}"
+    for job_name, gate in (
+        ("prepare", "Attest native release assets"),
+        ("publish", "Verify candidate, editable draft, and assets"),
+    ):
+        assert "gateway-lifetimes" in release[job_name]["needs"]
+        by_name = {step["name"]: step for step in release[job_name]["steps"]}
+        download = "Require full gateway lifetime evidence from this attempt"
+        assert list(by_name).index(download) < list(by_name).index(gate)
+        assert by_name[download]["with"] == {"name": archive["name"], "path": "dist"}
+    assert archive["path"] in by_name[gate]["run"]
+
+
+@pytest.mark.parametrize(
+    ("event", "ref", "protected", "published", "passes"),
+    [
+        ("workflow_dispatch", "refs/heads/main", "true", "true", True),
+        ("push", "refs/heads/main", "true", "true", False),
+        ("workflow_dispatch", "refs/heads/other", "true", "true", False),
+        ("workflow_dispatch", "refs/heads/main", "false", "true", False),
+        ("workflow_dispatch", "refs/heads/main", "true", "false", False),
+    ],
+)
+def test_full_gateway_lifetimes_require_protected_main_and_published_images(
+    tmp_path: Path, event: str, ref: str, protected: str, published: str, passes: bool
+) -> None:
+    script = _workflow("kubernetes-qualification.yml")["jobs"]["scope"]["steps"][1]["run"]
+    output = tmp_path / "output"
+    completed = subprocess.run(
+        ["bash", "-e", "-c", script],
+        env={
+            "EVENT_NAME": event,
+            "GITHUB_REF": ref,
+            "GITHUB_REF_PROTECTED": protected,
+            "GITHUB_OUTPUT": str(output),
+            "PUBLISHED_IMAGES": published,
+            "RELEASE_LIFETIMES": "true",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (completed.returncode == 0) is passes
+    assert output.exists() is passes
+    if passes:
+        assert output.read_text() == "required=true\n"
+
+
+@pytest.mark.parametrize(
+    "change", ["", "short stream", "short turn", "skipped", "failed", "partial", "duplicate"]
+)
+def test_lifetime_evidence_requires_both_passing_full_duration_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.syspath_prepend(str(_ROOT / "reference-platform/tools"))
+    verifier = importlib.import_module("verify_gateway_lifetimes")
+    job = _workflow("kubernetes-qualification.yml")["jobs"]["cluster"]
+    lifetime_tests = job["env"]["LIFETIME_TESTS"]
+    selected = [test.split("::")[-1] for test in lifetime_tests.split()]
+    assert selected == [verifier.STREAM, verifier.TURN]
+    platform = tmp_path / "reference-platform"
+    services = platform / "services"
+    services.mkdir(parents=True)
+    (services / "pyproject.toml").write_bytes(
+        (_ROOT / "reference-platform/services/pyproject.toml").read_bytes()
+    )
+    cluster = platform / "tests/cluster"
+    cluster.mkdir(parents=True)
+    (cluster / "conftest.py").write_text(
+        "def pytest_addoption(parser):\n"
+        '    parser.addoption("--cluster-context")\n'
+        '    parser.addoption("--staging-image")\n'
+    )
+    outcome = {
+        "skipped": "pytest.skip('fixture')",
+        "failed": "pytest.fail('fixture')",
+        "duplicate": "record_property('monotonic_seconds', 7210)",
+    }.get(change, "")
+    stream_time = 360 if change == "short stream" else 1800.1
+    turn_time = 840 if change == "short turn" else 7200.1
+    (cluster / "test_gateway_lifetimes.py").write_text(
+        "import pytest\n"
+        f"def {verifier.STREAM}(record_property):\n"
+        f"    record_property('monotonic_seconds', {stream_time})\n"
+        f"def {verifier.TURN}(record_property):\n"
+        f"    record_property('monotonic_seconds', {turn_time})\n"
+        f"    {outcome}\n"
+    )
+    if change == "partial":
+        lifetime_tests = lifetime_tests.split()[0]
+    chart = next(step for step in job["steps"] if step["name"] == "Test the installed chart")
+    selection, _, preparation = chart["run"].partition("uv sync --locked\n")
+    _, _, invocation = preparation.partition("uv run pytest")
+    # Run the workflow's exact pytest invocation from services. Only CI's dependency
+    # setup and cluster log follower are omitted in this synthetic checkout.
+    completed = subprocess.run(
+        [
+            "bash",
+            "-e",
+            "-c",
+            'uv() { shift 2; "${PYTHON}" -m pytest "$@"; }\n'
+            f"{selection}uv run pytest{invocation}",
+        ],
+        cwd=services,
+        env={
+            **os.environ,
+            "PYTHON": sys.executable,
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTEST_ADDOPTS": "",
+            "RELEASE_LIFETIMES": "true",
+            "LIFETIME_TESTS": lifetime_tests,
+            "WORKER_IMAGE": "unused",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == (1 if change == "failed" else 0), completed.stdout
+    report = tmp_path / "test-results/kubernetes-qualification/platform-chart.xml"
+    if change:
+        with pytest.raises(ValueError, match="gateway lifetime"):
+            verifier.verify(report)
+    else:
+        verifier.verify(report)
 
 
 @pytest.mark.parametrize(

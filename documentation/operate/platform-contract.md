@@ -574,6 +574,7 @@ An approved operation that could not be sent is sent only by an exact retry of i
 Denial withdraws an authorization that has not been submitted; an undispatched authorization that reaches the end of its validity interval is recorded as expired and never sent.
 After a review expires, `propose_external_action` for the same worker proposal records the expiry and issues a new identifier and review.
 `reconcile_external_actions` queries the existing operation after an interruption and never resubmits; an observation must match project, service, operation and proposal digest.
+Every command other than an audit export first queries an operation left `submitting` by an earlier process and records its observation or `unknown`.
 Denying an already submitted operation does not cancel it.
 
 The audit records operation identifiers, digests, decisions and status without request or input payloads.

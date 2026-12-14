@@ -464,9 +464,17 @@ class SessionService:
         with self._backend_reconciled(lambda: reconciling) as observed, self._command_running():
             if self._closing:
                 raise RuntimeError("Session service is closed")
+            # An outside operation whose dispatch an earlier process left without an outcome
+            # is observed, or recorded as unknown, before this command can dispatch anything.
+            left = (
+                ()
+                if command_kind == CommandKind.AUDIT_EXPORT.value
+                else self._observe_left_submissions_locked()
+            )
             if reconciling:
                 reconciled = (
                     *observed,
+                    *left,
                     *self._recover_approval_commands_locked(
                         command, dispatch_refusal=retained_dispatch_refusal
                     ),
@@ -481,11 +489,14 @@ class SessionService:
             ):
                 # An exact retry resumes its retained outside authorization even when the
                 # caller has already reconciled, because reads never dispatch it.
-                reconciled = self._recover_external_approvals_locked(
-                    command, dispatch_refusal=retained_dispatch_refusal
+                reconciled = (
+                    *left,
+                    *self._recover_external_approvals_locked(
+                        command, dispatch_refusal=retained_dispatch_refusal
+                    ),
                 )
             else:
-                reconciled = ()
+                reconciled = left
             if reconciled:
                 self._event_sink(reconciled)
             persisted = self.replay_events()
@@ -1176,6 +1187,14 @@ class SessionService:
         if emitted:
             self._event_sink(emitted)
         return emitted
+
+    def _observe_left_submissions_locked(self) -> tuple[SessionEvent, ...]:
+        """Query the outside operations left submitting; commands hold the command lock.
+
+        A command dispatches an outside operation while it holds the command lock, so an
+        operation still submitting when a command starts was left by an earlier process.
+        """
+        return observe_external_actions_locked(self, self._external_actions, submitting_only=True)
 
     def _reserved_external_event(self, event: BackendEvent) -> bool:
         if isinstance(
