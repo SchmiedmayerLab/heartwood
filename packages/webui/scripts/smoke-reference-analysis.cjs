@@ -14,19 +14,16 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { chromium, expect } = require("@playwright/test");
+const { writeBrowserFrame } = require("./browser-frame.ts");
 
 const packageRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(packageRoot, "../..");
 const heartwoodExecutable = path.join(repoRoot, ".venv", "bin", "heartwood");
 const pythonExecutable = path.join(repoRoot, ".venv", "bin", "python");
 const webRoot = path.join(packageRoot, "dist");
-const stateRoot = fs.mkdtempSync(
-  path.join(os.tmpdir(), "heartwood-reference-analysis-"),
-);
-const socketRoot = fs.mkdtempSync(
-  path.join(fs.realpathSync("/tmp"), "hw-model-"),
-);
-const runtimeSocket = path.join(socketRoot, "model.sock");
+let stateRoot;
+let socketRoot;
+let runtimeSocket;
 const gatewayPort = process.env.HEARTWOOD_REFERENCE_GATEWAY_PORT || "4187";
 const origin = `http://127.0.0.1:${gatewayPort}`;
 const screenshotOption =
@@ -61,22 +58,7 @@ const processes = [];
 const logs = [];
 let launchLinksUsed = 0;
 let capability = "";
-const runtimeEnvironment = Object.assign({}, process.env, {
-  HEARTWOOD_MODEL_REQUEST_LOG: path.join(
-    stateRoot,
-    ".heartwood",
-    "runtime",
-    "reference-model-requests.jsonl",
-  ),
-  HEARTWOOD_RUNTIME_ROOT: repoRoot,
-  HEARTWOOD_LOCAL_MODEL_CONTEXT: "32768",
-  HEARTWOOD_LOCAL_RUNTIME_SOCKET: runtimeSocket,
-  HEARTWOOD_TOOL_PYTHON: "python",
-  LITELLM_LOCAL_MODEL_COST_MAP: "True",
-  OPENHANDS_SUPPRESS_BANNER: "1",
-  PATH: `${path.dirname(pythonExecutable)}${path.delimiter}${process.env.PATH || ""}`,
-  UV_CACHE_DIR: path.join(repoRoot, ".uv-cache"),
-});
+let runtimeEnvironment;
 
 main().catch((error) => {
   console.error(error);
@@ -85,6 +67,82 @@ main().catch((error) => {
 });
 
 async function main() {
+  const syntheticOnly = process.argv.includes("--synthetic-screenshots-only");
+  if (syntheticOnly && screenshotDirectory === null) {
+    throw new Error(
+      "--synthetic-screenshots-only requires a screenshot directory",
+    );
+  }
+  if (screenshotDirectory !== null) {
+    generateSyntheticScreenshots();
+  }
+  if (!syntheticOnly) await runReferenceAnalysis();
+}
+
+function generateSyntheticScreenshots() {
+  const scenes = [
+    "browser-reasoning-effort-settings.png",
+    "browser-agent-view.png",
+    "browser-view-control-review.png",
+    "browser-session-end-warning.png",
+    "console-projects.png",
+    "console-project-administration.png",
+  ];
+  const captureRoot = fs.mkdtempSync(
+    path.join(os.tmpdir(), "heartwood-screenshots-"),
+  );
+  try {
+    const result = spawnSync(
+      process.execPath,
+      [
+        require.resolve("@playwright/test/cli"),
+        "test",
+        "--grep",
+        "@documentation-screenshot",
+        "--workers",
+        "1",
+        "--output",
+        path.join(captureRoot, "test-results"),
+      ],
+      {
+        cwd: packageRoot,
+        env: {
+          ...process.env,
+          HEARTWOOD_DOCUMENTATION_SCREENSHOTS: captureRoot,
+        },
+        stdio: "inherit",
+      },
+    );
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      throw new Error("Synthetic documentation screenshot capture failed");
+    }
+
+    const screenshots = scenes.flatMap((scene) =>
+      ["light", "dark"].map((theme) =>
+        scene.replace(/\.png$/u, `-${theme}.png`),
+      ),
+    );
+    for (const filename of screenshots) {
+      if (fs.statSync(path.join(captureRoot, filename)).size < 1_000) {
+        throw new Error(
+          `Documentation screenshot is unexpectedly small: ${filename}`,
+        );
+      }
+    }
+    fs.mkdirSync(screenshotDirectory, { recursive: true });
+    for (const filename of screenshots) {
+      fs.copyFileSync(
+        path.join(captureRoot, filename),
+        path.join(screenshotDirectory, filename),
+      );
+    }
+  } finally {
+    fs.rmSync(captureRoot, { force: true, recursive: true });
+  }
+}
+
+async function runReferenceAnalysis() {
   if (!fs.existsSync(path.join(webRoot, "index.html"))) {
     throw new Error("web UI assets are missing; run npm run build first");
   }
@@ -93,6 +151,28 @@ async function main() {
       "Python workspace is missing; run uv sync --locked --all-extras",
     );
   }
+
+  stateRoot = fs.mkdtempSync(
+    path.join(os.tmpdir(), "heartwood-reference-analysis-"),
+  );
+  socketRoot = fs.mkdtempSync(path.join(fs.realpathSync("/tmp"), "hw-model-"));
+  runtimeSocket = path.join(socketRoot, "model.sock");
+  runtimeEnvironment = Object.assign({}, process.env, {
+    HEARTWOOD_MODEL_REQUEST_LOG: path.join(
+      stateRoot,
+      ".heartwood",
+      "runtime",
+      "reference-model-requests.jsonl",
+    ),
+    HEARTWOOD_RUNTIME_ROOT: repoRoot,
+    HEARTWOOD_LOCAL_MODEL_CONTEXT: "32768",
+    HEARTWOOD_LOCAL_RUNTIME_SOCKET: runtimeSocket,
+    HEARTWOOD_TOOL_PYTHON: "python",
+    LITELLM_LOCAL_MODEL_COST_MAP: "True",
+    OPENHANDS_SUPPRESS_BANNER: "1",
+    PATH: `${path.dirname(pythonExecutable)}${path.delimiter}${process.env.PATH || ""}`,
+    UV_CACHE_DIR: path.join(repoRoot, ".uv-cache"),
+  });
 
   let browser;
   try {
@@ -627,65 +707,6 @@ async function captureDesktopScreenshots(page, filename, stateName) {
         `reference screenshot is unexpectedly small: ${screenshotPath}`,
       );
     }
-  }
-}
-
-const browserFrameThemes = {
-  light: {
-    address: "#ffffff",
-    addressText: "#6e6e73",
-    border: "#d9d9de",
-    chrome: "#efeff1",
-    shadow: "0 24px 60px rgb(0 0 0 / 14%), 0 6px 18px rgb(0 0 0 / 8%)",
-  },
-  dark: {
-    address: "#0f0f10",
-    addressText: "#98989d",
-    border: "#2c2c2f",
-    chrome: "#1c1c1e",
-    shadow: "0 24px 60px rgb(0 0 0 / 55%), 0 6px 18px rgb(0 0 0 / 35%)",
-  },
-};
-
-async function writeBrowserFrame(page, capture, theme, screenshotPath) {
-  const colors = browserFrameThemes[theme];
-  const width = capture.readUInt32BE(16);
-  const height = capture.readUInt32BE(20);
-  const framePage = await page
-    .context()
-    .browser()
-    .newPage({ viewport: { width: width + 200, height: height + 300 } });
-  try {
-    await framePage.setContent(`<!doctype html><html><head><style>
-      html, body { margin: 0; background: transparent; }
-      .stage { display: inline-block; padding: 40px 48px 64px; }
-      .window { width: ${width}px; overflow: hidden; border: 1px solid ${colors.border};
-        border-radius: 12px; background: ${colors.chrome}; box-shadow: ${colors.shadow}; }
-      .bar { display: flex; height: 44px; align-items: center; gap: 16px; padding: 0 16px;
-        border-bottom: 1px solid ${colors.border}; }
-      .dots { display: flex; gap: 8px; }
-      .dots span { display: block; width: 12px; height: 12px; border-radius: 50%; }
-      .address { display: flex; flex: 1; max-width: 520px; height: 28px; margin: 0 auto;
-        align-items: center; justify-content: center; border-radius: 8px;
-        background: ${colors.address}; color: ${colors.addressText};
-        font: 13px -apple-system, "Segoe UI", Inter, sans-serif; }
-      .spacer { width: 52px; }
-      img { display: block; width: ${width}px; height: ${height}px; }
-    </style></head><body><div class="stage"><div class="window">
-      <div class="bar">
-        <div class="dots"><span style="background:#e0625a"></span><span style="background:#e5b447"></span><span style="background:#5fb562"></span></div>
-        <div class="address">heartwood</div>
-        <div class="spacer"></div>
-      </div>
-      <img alt="" src="data:image/png;base64,${capture.toString("base64")}">
-    </div></div></body></html>`);
-    await framePage.locator(".stage").screenshot({
-      animations: "disabled",
-      omitBackground: true,
-      path: screenshotPath,
-    });
-  } finally {
-    await framePage.close();
   }
 }
 
