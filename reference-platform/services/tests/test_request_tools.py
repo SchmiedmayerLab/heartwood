@@ -14,10 +14,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from heartwood_platform.common.tokens import Researcher
+from heartwood_platform.common.tokens import ConsoleUser, Researcher
 from heartwood_platform.control import requests as requests_module
 from heartwood_platform.control.planning import MCP_PATH
-from heartwood_platform.control.requests import IdentifierError, SubmissionBody
+from heartwood_platform.control.requests import IdentifierError, PlatformRequest, SubmissionBody
 from starlette.testclient import TestClient
 from test_control_app import _ALICE, _BOB, Platform, _id
 from test_operations import _OWNER, _platform
@@ -88,6 +88,32 @@ def session(tmp_path: Path) -> Iterator[Session]:
     platform = _platform(tmp_path)
     with TestClient(platform.client.app) as client:
         yield Session(platform, client)
+
+
+def test_request_tools_check_the_resolved_context_again_inside_the_registry_transaction(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.propose(_REMOVE)
+    session.observed(
+        "submit_platform_change", project_id="demo", operation_id="existing", change=_REMOVE
+    )
+    before = session.platform.journal.entries()
+    context = session.platform.launches.context(_ALICE, "demo")
+    stale = context.model_copy(update={"project_context_id": "stale-context"})
+    monkeypatch.setattr(session.platform.launches, "context", lambda _subject, _project: stale)
+
+    for tool, arguments in (
+        ("get_platform_change", {"operation_id": "existing"}),
+        ("submit_platform_change", {"operation_id": "existing", "change": _REMOVE}),
+        (
+            "withdraw_platform_change",
+            {"operation_id": "withdrawal", "target_operation_id": "existing"},
+        ),
+    ):
+        result = session.call(tool, project_id="demo", **arguments)
+        assert result["isError"] is True
+        assert result["content"][0]["text"] == "the operation is outside the session's scope"
+    assert session.platform.journal.entries() == before
 
 
 def test_the_tools_follow_the_operation_profile(session: Session) -> None:
@@ -162,6 +188,43 @@ def test_a_request_is_proposed_queued_decided_and_observed(session: Session) -> 
     )
     assert observed.status == "completed"
     assert observed.project_context_id == session.session
+
+
+def test_a_committed_submission_returns_its_receipt_if_membership_is_removed(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    email = "carol@example.test"
+    change = {"kind": "member.invite", "project": "demo", "email": email}
+    session.propose(change)
+    submit = session.platform.requests.submit
+
+    def submit_then_remove(
+        caller: ConsoleUser | Researcher, body: SubmissionBody, *, context_id: str | None = None
+    ) -> PlatformRequest:
+        request = submit(caller, body, context_id=context_id)
+        with session.platform.registry.change() as state:
+            state.remove_member(_ALICE, "demo")
+        return request
+
+    monkeypatch.setattr(session.platform.requests, "submit", submit_then_remove)
+    queued = session.observed(
+        "submit_platform_change", project_id="demo", operation_id="operation-1", change=change
+    )
+
+    entry = session.platform.journal.entries()[-1]
+    assert entry["outcome"] == "waiting"
+    assert queued.status == "queued"
+    assert queued.project_context_id == session.session
+    assert queued.operation_id == entry["operation_id"] == "operation-1"
+    assert queued.backend_operation_ref == f"request-{entry['sequence']}"
+    assert queued.platform_record_ref == f"journal-entry-{entry['sequence']}"
+    assert email not in queued.model_dump_json()
+
+    refused = session.client.get(
+        "/v1/requests/operations/operation-1?project_id=demo", headers=session.headers
+    )
+    assert refused.status_code == 403
+    assert refused.json() == {"error": "not a member of the project"}
 
 
 def test_a_refused_submission_is_reported_as_denied_and_a_conflict_as_an_error(

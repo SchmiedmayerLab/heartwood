@@ -30,6 +30,7 @@ from hub import Browser, enable_mcp_service, wait_for_gateway
 from identity import (
     CONTROL,
     FIRST,
+    SECOND,
     SESSIONS,
     load_researcher_identifiers,
     probe,
@@ -40,6 +41,7 @@ from kube import Cluster
 from test_console_sign_in import _served
 from test_platform_operations import THIRD, _console_token, _redeem
 
+from heartwood.schemas.platform_administration import AdministeredProject, PlatformAdministration
 from heartwood.schemas.platform_projection import PlatformProjection
 
 
@@ -85,6 +87,24 @@ def _send(browser: Browser, operation: dict[str, Any]) -> dict[str, Any]:
     )
     assert status == 200, answer
     return answer
+
+
+def _administered(browser: Browser, project: str) -> AdministeredProject:
+    status, headers, text = console.fetch(browser, f"{CONSOLE}/api/administration")
+    assert status == 200, status
+    assert headers["cache-control"] == ["no-store"]
+    document = PlatformAdministration.model_validate_json(text)
+    return next(item for item in document.projects if item.project_id == project)
+
+
+def _review_and_send(browser: Browser, operation: dict[str, Any]) -> dict[str, Any]:
+    status, proposal = console.change(
+        browser, "/api/operations/proposals", operation, csrf=console.csrf(browser)
+    )
+    assert status == 200, status
+    assert proposal["operation"] == operation
+    assert proposal["effects"]
+    return _send(browser, proposal["operation"])
 
 
 def _signed_in(cluster: Cluster, pod: str, username: str) -> Browser:
@@ -186,6 +206,22 @@ def test_a_member_launches_in_a_registry_only_project(cluster: Cluster, pod: str
                 "withdraw_platform_change": True,
                 "propose_platform_change": True,
             }
+            # The administrator stops another member using the complete offered operation.
+            admin_project = _administered(administrator, project)
+            (target,) = admin_project.members
+            assert target.researcher == researcher(THIRD)
+            assert target.session is True
+            assert target.offers is not None
+            stop, delete = (offer.operation for offer in target.offers)
+            assert stop.kind == "session.stop"
+            assert delete.kind == "session.delete"
+            assert stop.researcher == delete.researcher == target.researcher
+            console.sign_in(administrator, fresh=True)
+            _send(administrator, stop.model_dump(mode="json"))
+            deadline = time.monotonic() + 120
+            while _project(member, project)["session"]["state"] != "stopped":
+                assert time.monotonic() < deadline, "the administrator's stop did not finish"
+                time.sleep(2)
         finally:
             _send(member, _offer(_project(member, project), "session.delete"))
     finally:
@@ -200,6 +236,83 @@ def test_a_member_launches_in_a_registry_only_project(cluster: Cluster, pod: str
         )
         assert status == 200, removed
         assert removed["revoked"] is True, removed
+
+
+def test_an_owner_manages_a_named_invitation_and_the_member_through_the_console(
+    cluster: Cluster, pod: str
+) -> None:
+    administrator = _signed_in(cluster, pod, "researcher-one")
+    project = f"members-{uuid.uuid4().hex[:8]}"
+    _review_and_send(
+        administrator,
+        {
+            "kind": "project.create",
+            "project": project,
+            "billing_attribution_ref": "synthetic-billing",
+            "policy_ref": "synthetic-policy",
+        },
+    )
+    issued = _review_and_send(
+        administrator,
+        {
+            "kind": "member.invite",
+            "project": project,
+            "email": "researcher-two@example.invalid",
+            "role": "owner",
+        },
+    )["invitation"]
+    owner_token = _console_token(cluster, pod, "researcher-two")
+    assert _redeem(cluster, pod, owner_token, issued["code"])[0] == 200
+
+    try:
+        owner = _signed_in(cluster, pod, "researcher-two")
+        invited = _review_and_send(
+            owner,
+            {
+                "kind": "member.invite",
+                "project": project,
+                "email": "researcher-three@example.invalid",
+                "role": "researcher",
+            },
+        )["invitation"]
+        (listed,) = _administered(owner, project).invitations
+        assert listed.id == invited["id"]
+        assert listed.inviter == researcher(SECOND)
+        assert listed.allow_replace is True
+        (listed_by_admin,) = _administered(administrator, project).invitations
+        assert listed_by_admin.allow_replace is False
+
+        replaced = _review_and_send(
+            owner, {"kind": "invitation.replace", "project": project, "invitation": listed.id}
+        )["invitation"]
+        assert replaced["id"] == invited["id"]
+        assert replaced["expires_at"] == invited["expires_at"]
+        recipient = _console_token(cluster, pod, "researcher-three")
+        assert _redeem(cluster, pod, recipient, invited["code"])[0] == 404
+        assert _redeem(cluster, pod, recipient, replaced["code"])[0] == 200
+        assert _administered(owner, project).invitations == ()
+
+        target = researcher(THIRD)
+        assert any(
+            member.researcher == target and member.role == "researcher"
+            for member in _administered(owner, project).members
+        )
+        _review_and_send(
+            owner, {"kind": "role.set", "project": project, "researcher": target, "role": "owner"}
+        )
+        assert any(
+            member.researcher == target and member.role == "owner"
+            for member in _administered(owner, project).members
+        )
+        _review_and_send(owner, {"kind": "member.remove", "project": project, "researcher": target})
+        assert all(member.researcher != target for member in _administered(owner, project).members)
+    finally:
+        console.sign_in(administrator, fresh=True)
+        for member in _administered(administrator, project).members:
+            _send(
+                administrator,
+                {"kind": "member.remove", "project": project, "researcher": member.researcher},
+            )
 
 
 def test_a_session_launches_opens_stops_and_is_deleted_through_the_console(

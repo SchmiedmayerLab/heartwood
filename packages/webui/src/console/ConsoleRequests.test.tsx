@@ -9,11 +9,9 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { requestPath } from "../test/projectionFixture";
-import { requestsFixture } from "../test/requestsFixture";
-import {
-  ConsoleRequests,
-  decisionTimeoutMilliseconds,
-} from "./ConsoleRequests";
+import { decisionReceipt, requestsFixture } from "../test/requestsFixture";
+import { changeTimeoutMilliseconds } from "./consoleApi";
+import { ConsoleRequests } from "./ConsoleRequests";
 import { staleText } from "./requestViews";
 import { steadyRefreshMilliseconds } from "./useRefreshing";
 
@@ -129,7 +127,7 @@ describe("ConsoleRequests", () => {
     const fetchMock = mockFetch({
       "/api/requests": [answer(200, fixture), answer(200, without(12))],
       "/api/requests/12/decision": [
-        answer(200, { request: 12, state: "applied" }),
+        answer(200, decisionReceipt(12, "applied")),
       ],
     });
     show();
@@ -203,8 +201,7 @@ describe("ConsoleRequests", () => {
       "/api/requests": [answer(200, fixture), answer(200, without(14))],
       "/api/requests/14/decision": [
         answer(200, {
-          request: 14,
-          state: "applied",
+          ...decisionReceipt(14, "applied"),
           invitation: {
             id: "0123456789abcdef",
             code: "synthetic-invitation-code",
@@ -297,8 +294,7 @@ describe("ConsoleRequests", () => {
       ],
       "/api/requests/14/decision": [
         answer(200, {
-          request: 14,
-          state: "applied",
+          ...decisionReceipt(14, "applied"),
           invitation: {
             id: "0123456789abcdef",
             code: "synthetic-invitation-code",
@@ -306,9 +302,7 @@ describe("ConsoleRequests", () => {
           },
         }),
       ],
-      "/api/requests/12/decision": [
-        answer(200, { request: 12, state: "denied" }),
-      ],
+      "/api/requests/12/decision": [answer(200, decisionReceipt(12, "denied"))],
     });
     show();
     const invitation = await screen.findByRole("region", {
@@ -403,8 +397,7 @@ describe("ConsoleRequests", () => {
       "/api/requests/14/decision": [
         answer(502, { error: "the control service is unavailable" }),
         answer(200, {
-          request: 14,
-          state: "applied",
+          ...decisionReceipt(14, "applied"),
           invitation: {
             id: "0123456789abcdef",
             code: "synthetic-invitation-code",
@@ -444,11 +437,80 @@ describe("ConsoleRequests", () => {
     ).toBeNull();
   });
 
+  it.each([
+    { ...decisionReceipt(14, "applied"), request: 12 },
+    { ...decisionReceipt(14, "applied"), operation_id: "another-operation" },
+    decisionReceipt(14, "denied"),
+  ])(
+    "withholds an invitation code when the approval receipt does not confirm this request",
+    async (receipt) => {
+      const fetchMock = mockFetch({
+        "/api/requests": [answer(200, fixture), answer(200, fixture)],
+        "/api/requests/14/decision": [
+          answer(200, {
+            ...receipt,
+            invitation: {
+              id: "0123456789abcdef",
+              code: "synthetic-unconfirmed-code",
+              expires_at: "2026-12-14T09:30:00+00:00",
+            },
+          }),
+        ],
+      });
+      show();
+      const invitation = await screen.findByRole("region", {
+        name: "Invitation in cohort",
+      });
+      fireEvent.click(
+        within(invitation).getByRole("button", { name: "Approve" }),
+      );
+      await settle();
+      const confirm = within(invitation).getByRole("button", {
+        name: "Approve Request",
+      });
+      fireEvent.click(confirm);
+      await screen.findByText(/The invitation may have been issued/);
+      fireEvent.click(confirm);
+      expect(screen.queryByText("synthetic-unconfirmed-code")).toBeNull();
+      expect(sent(fetchMock, "/api/requests/14/decision")).toHaveLength(1);
+    },
+  );
+
+  it("reports pending session revocation after approving a member removal", async () => {
+    const removable = {
+      requests: fixture.requests.map((item) =>
+        item.request === 15 ?
+          { ...item, stale: false, current: null, decisions: ["approve"] }
+        : item,
+      ),
+    };
+    mockFetch({
+      "/api/requests": [answer(200, removable), answer(200, without(15))],
+      "/api/requests/15/decision": [
+        answer(200, { ...decisionReceipt(15, "applied"), revoked: false }),
+      ],
+    });
+    show();
+    const request = await screen.findByRole("region", {
+      name: "Member removal in demo",
+    });
+    fireEvent.click(within(request).getByRole("button", { name: "Approve" }));
+    await settle();
+    fireEvent.click(
+      within(request).getByRole("button", { name: "Approve Request" }),
+    );
+    expect(
+      await screen.findByText(
+        /The member was removed. Session revocation is still pending/,
+      ),
+    ).toBeVisible();
+  });
+
   it("treats an approved invitation without a code as lost", async () => {
     mockFetch({
       "/api/requests": [answer(200, fixture), answer(200, without(14))],
       "/api/requests/14/decision": [
-        answer(200, { request: 14, state: "applied" }),
+        answer(200, decisionReceipt(14, "applied")),
       ],
     });
     show();
@@ -477,9 +539,7 @@ describe("ConsoleRequests", () => {
         answer(200, without(15)),
         answer(200, without(15)),
       ],
-      "/api/requests/15/decision": [
-        answer(200, { request: 15, state: "denied" }),
-      ],
+      "/api/requests/15/decision": [answer(200, decisionReceipt(15, "denied"))],
       "/api/requests/12/decision": [new Error("offline")],
     });
     show();
@@ -560,8 +620,7 @@ describe("ConsoleRequests", () => {
       "/api/requests": [answer(200, fixture), answer(200, without(14))],
       "/api/requests/14/decision": [
         answer(200, {
-          request: 14,
-          state: "applied",
+          ...decisionReceipt(14, "applied"),
           invitation: {
             id: "0123456789abcdef",
             code: "synthetic-invitation-code",
@@ -630,9 +689,9 @@ describe("ConsoleRequests", () => {
     fireEvent.click(
       within(allocation).getByRole("button", { name: "Deny Request" }),
     );
-    expect(timeout).toHaveBeenCalledWith(decisionTimeoutMilliseconds);
-    expect(decisionTimeoutMilliseconds).toBeGreaterThan(60000);
-    expect(decisionTimeoutMilliseconds).toBeLessThan(90000);
+    expect(timeout).toHaveBeenCalledWith(changeTimeoutMilliseconds);
+    expect(changeTimeoutMilliseconds).toBeGreaterThan(60000);
+    expect(changeTimeoutMilliseconds).toBeLessThan(90000);
     // The review waits for the answer and holds the other requests.
     expect(
       within(
@@ -646,7 +705,7 @@ describe("ConsoleRequests", () => {
       "The console could not confirm the decision.",
     );
     // The review may be closed again, which releases the other requests.
-    fireEvent.click(within(allocation).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(within(allocation).getByRole("button", { name: "Close" }));
     expect(
       within(
         screen.getByRole("region", { name: "Invitation in cohort" }),
@@ -654,7 +713,7 @@ describe("ConsoleRequests", () => {
     ).toBeEnabled();
   });
 
-  it("keeps another decision available after a lost answer", async () => {
+  it("freezes the review after a lost answer", async () => {
     mockFetch({
       "/api/requests": [answer(200, fixture)],
       "/api/requests/12/decision": [new Error("offline")],
@@ -672,8 +731,8 @@ describe("ConsoleRequests", () => {
       "The console could not confirm the decision. The list shows its outcome once it is refreshed.",
     );
     expect(
-      within(allocation).getByRole("button", { name: "Deny Request" }),
-    ).toBeVisible();
+      within(allocation).queryByRole("button", { name: "Deny Request" }),
+    ).toBeNull();
   });
 
   it("shows a refusal for an old sign-in with the fresh sign-in", async () => {

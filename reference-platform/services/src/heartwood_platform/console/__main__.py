@@ -19,7 +19,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.types import ASGIApp
 
-from heartwood_platform.common.serving import TlsSettings, serve
+from heartwood_platform.common.serving import TlsSettings, access_without_query, serve
 from heartwood_platform.common.tokens import ResearcherTokens
 from heartwood_platform.console.app import create_app
 from heartwood_platform.console.oidc import Keycloak
@@ -129,18 +129,11 @@ def build(settings: Settings) -> ASGIApp:
     )
 
 
-def access_without_query(record: logging.LogRecord) -> bool:
-    """Leave the query out of an access log line, since a sign-in callback carries its code."""
-    if isinstance(record.args, tuple) and len(record.args) == 5:
-        client, method, path, version, status = record.args
-        record.args = (client, method, str(path).partition("?")[0], version, status)
-    return True
-
-
 def main() -> None:
     """Serve the console with the configuration file named on the command line."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     logging.getLogger("uvicorn.access").addFilter(access_without_query)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     settings = Settings.model_validate_json(Path(sys.argv[1]).read_text(encoding="utf-8"))
     serve(build(settings), settings.tls)
 

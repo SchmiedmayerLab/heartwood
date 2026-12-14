@@ -124,3 +124,23 @@ Operators configure the ingress mode, exact origin, base path, and trusted sourc
 | Live updates stop | The page first falls back to another live transport; if both stop, the saved conversation stays visible and **Reconnect** appears |
 
 See [Diagnostics and Troubleshooting](../reference/troubleshooting.md#browser-access).
+
+## Manage Projects in the Platform Console
+
+In the reference platform's console, open **Project Administration** to see members, budgets and the changes the platform offers.
+The console shows members by researcher identifier.
+Ask a member to share the identifier displayed in their console before changing their role or removing them.
+
+Project owners and platform administrators can invite a member by verified email address and choose the member's role.
+Review the invitation, then copy the code and give it to the recipient.
+The code appears once after confirmation and disappears when you close it, sign out or leave the page.
+Under **Open Invitations**, you can revoke an invitation or replace the code of an invitation you issued when the platform offers that action.
+Replacing the code invalidates the previous code and keeps the invitation's recipient, role and expiry.
+
+Platform administrators can stop or delete another member's session when the console offers the operation.
+Review its effects before confirming it.
+
+Use the offered request controls to ask for changes such as a new project or an allocation.
+The review names who decides and shows the change before submission.
+Open **Requests**, then **Your Waiting Requests**, to see your requests from the console, command line or an agent and withdraw one while it is waiting.
+Use the request number and submission time to identify a request before withdrawing it.

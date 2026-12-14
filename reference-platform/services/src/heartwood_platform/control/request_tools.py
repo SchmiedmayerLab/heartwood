@@ -43,6 +43,7 @@ from heartwood_platform.control.requests import (
     IdentifierError,
     Observed,
     OperationId,
+    OperationScopeError,
     ProposalBody,
     Requests,
     SessionChange,
@@ -130,14 +131,14 @@ def add_request_tools(
         """Describe the request that submit_platform_change would queue; nothing is sent."""
         # Read-only for the registry: it records the proposal, at most a bounded number per
         # requester, because the submission that the gateway sends carries only the change.
-        researcher, _ = caller(project_id)
+        researcher, context = caller(project_id)
         if tool != SUBMIT_TOOL:
             raise ToolError("no proposal for this tool")
         try:
             body = ProposalBody.model_validate_json(
                 json.dumps({"project_id": project_id, "change": arguments.get("change")})
             )
-            proposed = requests.propose(researcher, body)
+            proposed = requests.propose(researcher, body, context_id=context)
         except ValidationError:
             raise ToolError("invalid change") from None
         except OperationRefusedError as refused:
@@ -172,14 +173,14 @@ def add_request_tools(
             }
         )
         try:
-            requests.submit(researcher, body)
-        except IdentifierError as error:
+            submitted = requests.submit(researcher, body, context_id=context)
+        except (IdentifierError, OperationScopeError) as error:
             raise ToolError(error.reason) from None
         except OperationRefusedError as refused:
             # The refusal is recorded under the identifier, so the observation tool reports
             # it the same way.
             return report(Observed(operation_id, "denied", refused.reason), context)
-        return report(requests.observe(researcher, operation_id, project_id), context)
+        return report(Observed.from_request(submitted), context)
 
     @server.tool(annotations=_READ_ONLY)
     def get_platform_change(
@@ -188,7 +189,7 @@ def add_request_tools(
         """Report an operation; an identifier never received is reported failed for good."""
         researcher, context = caller(project_id)
         try:
-            observed = requests.observe(researcher, operation_id, project_id)
+            observed = requests.observe(researcher, operation_id, project_id, context_id=context)
         except OperationRefusedError as refused:
             raise ToolError(refused.reason) from None
         return report(observed, context)
@@ -205,7 +206,7 @@ def add_request_tools(
             target_operation_id=target_operation_id,
         )
         try:
-            observed = requests.withdraw(researcher, body)
+            observed = requests.withdraw(researcher, body, context_id=context)
         except OperationRefusedError as refused:
             raise ToolError(refused.reason) from None
         return report(observed, context)

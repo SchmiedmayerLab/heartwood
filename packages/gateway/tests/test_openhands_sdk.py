@@ -3102,6 +3102,62 @@ def test_submit_rechecks_state_when_run_stops_during_send_message(
         backend.close()
 
 
+@pytest.mark.parametrize(
+    "native_status",
+    [BackendLifecycle.RUNNING, BackendLifecycle.FINISHED],
+    ids=["running", "finished"],
+)
+def test_deferred_progress_announces_running_on_the_first_successful_batch(
+    tmp_path: Path, native_status: BackendLifecycle
+) -> None:
+    backend = _backend(
+        tmp_path, _conversation_factory(tmp_path, TestLLM.from_messages([]), tools=[])
+    )
+    service = SessionService.local_default(
+        tmp_path / "sessions", session_id="session-1", backend=backend, env={}
+    )
+    publisher = backend._event_sink
+    assert isinstance(publisher, BackendEventPublisher)
+    progress = BackendAgentMessageEvent(message="Progress", source_event_id="message")
+    native = BackendLifecycleEvent(lifecycle=native_status, source_event_id="native-lifecycle")
+    offers: list[tuple[BackendEvent, ...]] = []
+
+    def offer(batch: tuple[BackendEvent, ...]) -> bool:
+        offers.append(batch)
+        return len(offers) > 1 and publisher.try_publish_progress(batch)
+
+    backend.bind_runtime(
+        event_sink=BackendEventPublisher(publisher, offer), token_sink=lambda _: None
+    )
+    backend._announce_running = True
+    try:
+        assert backend._publish_progress((progress,)) == ()
+        assert backend._publish_progress((progress, native)) == ("message", "native-lifecycle")
+        if native_status == BackendLifecycle.RUNNING:
+            message, running = offers[1]
+            assert message == progress
+            assert isinstance(running, BackendLifecycleEvent)
+            assert running.source_event_id == native.source_event_id
+            assert running.deferred_start_source_event_id is not None
+            expected_sources = [native.source_event_id]
+        else:
+            started, *published = offers[1]
+            assert isinstance(started, BackendLifecycleEvent)
+            assert started.lifecycle == BackendLifecycle.RUNNING
+            assert started.source_event_id != native.source_event_id
+            assert published == [progress, native]
+            expected_sources = [started.source_event_id, native.source_event_id]
+        assert backend._publish_progress((native,)) == ("native-lifecycle",)
+        assert offers[2] == (native,)
+        assert [
+            event.payload["source_event_id"]
+            for event in service.replay_events()
+            if event.kind == EventKind.AGENT_LIFECYCLE_UPDATED
+        ] == expected_sources
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize("interval", ["native_return", "final_publication"])
 @pytest.mark.parametrize("sender", ["heartwood-user", "outside-result"])
 def test_settled_worker_hands_off_only_after_its_session_publication(

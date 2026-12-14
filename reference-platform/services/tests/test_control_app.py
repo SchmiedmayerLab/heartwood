@@ -297,7 +297,14 @@ class Platform:
                 projections=None
                 if pods is None
                 else Projections(self.registry, pods, project_limits, _id, clock=lambda: _NOW),
-                administration=Administration(self.registry, self.ledger, _id, clock=lambda: _NOW),
+                administration=Administration(
+                    self.registry,
+                    self.ledger,
+                    _id,
+                    self.requests,
+                    self.invitations,
+                    clock=lambda: _NOW,
+                ),
             )
         )
 

@@ -18,7 +18,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from threading import Event as ThreadEvent
@@ -1421,6 +1421,7 @@ class OpenHandsSdkBackend:
                 )
             final_events = self._with_run_start(final_events)
             with self._run_lock:
+                self._announce_running = False
                 if self._run_thread is worker:
                     self._run_thread = None
             allow_handoff = False
@@ -1463,22 +1464,28 @@ class OpenHandsSdkBackend:
     def _with_run_start(self, events: tuple[BackendEvent, ...]) -> tuple[BackendEvent, ...]:
         # A deferred run has no command response to announce its start. Its first
         # progress or final batch delivers that transition in publication order.
-        if self._announce_running:
-            self._announce_running = False
-            if not self._run_cancelled.is_set():
-                return (_running_event(), *events)
-        return events
+        if not self._announce_running or self._run_cancelled.is_set():
+            return events
+        start = _running_event()
+        for index, event in enumerate(events):
+            if isinstance(event, BackendLifecycleEvent):
+                if event.lifecycle == BackendLifecycle.RUNNING:
+                    # The journal can use the start identity if it already has the snapshot.
+                    running = replace(event, deferred_start_source_event_id=start.source_event_id)
+                    return (*events[:index], running, *events[index + 1 :])
+                break
+        return (start, *events)
 
     def _publish_progress(self, events: tuple[BackendEvent, ...]) -> tuple[str, ...]:
         if self._run_cancelled.is_set():
             return ()
+        batch = self._with_run_start(events)
         if isinstance(self._event_sink, BackendEventPublisher):
-            batch = (_running_event(), *events) if self._announce_running else events
             if not self._event_sink.try_publish_progress(batch):
                 return ()
-            self._announce_running = False
         else:
-            self._event_sink(self._with_run_start(events))
+            self._event_sink(batch)
+        self._announce_running = False
         return tuple(event.source_event_id for event in events if event.source_event_id is not None)
 
     def _handoff_message(

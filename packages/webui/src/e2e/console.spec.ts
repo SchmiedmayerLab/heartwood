@@ -9,7 +9,14 @@
 import { readFileSync } from "node:fs";
 import AccessibilityScanner from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
-import { requestsFixture } from "../test/requestsFixture";
+import {
+  administrationFixture,
+  memberAdministrationFixture,
+  ownInvitation,
+  otherMember,
+  projectionFixture,
+} from "../test/projectionFixture";
+import { decisionReceipt, requestsFixture } from "../test/requestsFixture";
 import { settle } from "./settle";
 
 // The console's own policy, so a page that needs anything else fails here.
@@ -32,15 +39,7 @@ const projection: unknown = JSON.parse(
   ),
 );
 // The control service's administration document of an administrator.
-const administration: Record<string, unknown> = JSON.parse(
-  readFileSync(
-    new URL(
-      "../../../../fixtures/synthetic/platform-contract/platform-administration.json",
-      import.meta.url,
-    ),
-    "utf8",
-  ),
-) as Record<string, unknown>;
+const administration = administrationFixture();
 const noAdministration = {
   ...administration,
   administrator: false,
@@ -61,13 +60,22 @@ const openConsole = async (
   projects: unknown = emptyProjection,
   requests: unknown = { requests: [] },
   administered: unknown = noAdministration,
+  own: unknown = { requests: [] },
 ): Promise<void> => {
   // A function answers each request with the list as it stands then.
   await page.route("**/api/projects", (route) =>
-    route.fulfill({ json: projects }),
+    route.fulfill({
+      json:
+        typeof projects === "function" ?
+          (projects as () => unknown)()
+        : projects,
+    }),
   );
   await page.route("**/api/administration", (route) =>
     route.fulfill({ json: administered }),
+  );
+  await page.route(/\/api\/requests\?own=true$/, (route) =>
+    route.fulfill({ json: own }),
   );
   await page.route("**/api/requests", (route) =>
     route.fulfill({
@@ -373,8 +381,7 @@ for (const [name, colorScheme, width, height] of [
       listed.requests = listed.requests.filter((item) => item.request !== 14);
       return route.fulfill({
         json: {
-          request: 14,
-          state: "applied",
+          ...decisionReceipt(14, "applied"),
           invitation: {
             id: "0123456789abcdef",
             code: "synthetic-invitation-code-5Qx2",
@@ -439,7 +446,7 @@ test("denies a request from the keyboard after the review settles", async ({
     expect(route.request().headers()["x-heartwood-csrf"]).toBe(
       "synthetic-csrf",
     );
-    await route.fulfill({ json: { request: 15, state: "denied" } });
+    await route.fulfill({ json: decisionReceipt(15, "denied") });
   });
   await openConsole(page, true, emptyProjection, requestsFixture());
   const role = request(page, "Member removal in demo");
@@ -616,9 +623,10 @@ for (const [name, colorScheme, width, height] of [
         administrator: false,
         administration: false,
         changes: [],
-        projects: (
-          administration.projects as Array<Record<string, unknown>>
-        ).map((project) => ({ ...project, changes: [] })),
+        projects: administration.projects.map((project) => ({
+          ...project,
+          changes: [],
+        })),
       },
     );
     await expect(
@@ -630,3 +638,348 @@ for (const [name, colorScheme, width, height] of [
     await scan(page, width);
     await keepProjects(`read-only-${name}`);
   });
+
+for (const [name, colorScheme, width] of [
+  ["light", "light", 1440],
+  ["dark", "dark", 1440],
+  ["phone-light", "light", 390],
+  ["phone-dark", "dark", 390],
+] as const) {
+  test(`reviews a member invitation and shows its one-time code in ${name}`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width, height: 844 });
+    const members = memberAdministrationFixture();
+    const own = {
+      ...requestsFixture().requests[0],
+      requester: members.researcher,
+      state: "waiting",
+      decisions: [],
+    };
+    const operation = {
+      kind: "member.invite",
+      project: "demo",
+      role: "researcher",
+      email: "named@example.test",
+    };
+    await page.route("**/api/operations/proposals", async (route) => {
+      expect(route.request().postDataJSON()).toEqual(operation);
+      await route.fulfill({
+        json: { operation, effects: ["Issue the named invitation."] },
+      });
+    });
+    let sent = 0;
+    await page.route("**/api/operations", async (route) => {
+      expect(route.request().postDataJSON()).toEqual(operation);
+      sent += 1;
+      await route.fulfill({
+        json: {
+          sequence: 8,
+          outcome: "applied",
+          invitation: {
+            id: ownInvitation,
+            code: "example-one-time-code",
+            expires_at: "2026-12-18T09:12:00Z",
+          },
+        },
+      });
+    });
+    await page.route("**/api/sign-out", (route) =>
+      route.fulfill({ json: { signed_out: true } }),
+    );
+    await openConsole(page, true, emptyProjection, { requests: [] }, members, {
+      requests: [own],
+    });
+    await expect(
+      page.getByRole("button", { name: `Stop Session for ${otherMember}` }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", {
+        name: `Replace code for invitation ${ownInvitation}`,
+      }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Review withdrawal of request 12" }),
+    ).toBeVisible();
+    const form = page.getByRole("form", { name: "Invite a Member" });
+    await form.getByLabel("Recipient email").fill(operation.email);
+    await form
+      .getByRole("button", { name: "Review invitation" })
+      .press("Enter");
+    const review = page.getByRole("region", { name: "Invite Member" });
+    await expect(review.getByText("Issue the named invitation.")).toBeVisible();
+    const confirm = review.getByRole("button", { name: "Invite Member" });
+    await expect(confirm).toHaveAttribute("aria-disabled", "true");
+    expect(sent).toBe(0);
+    await scan(page, width);
+    await page.keyboard.press("Tab");
+    await expect(confirm).toBeEnabled();
+    await scan(page, width);
+    await confirm.press("Enter");
+    const code = page.getByRole("region", { name: "Invitation Code" });
+    await expect(code.getByText("example-one-time-code")).toBeVisible();
+    await expect(code.getByRole("heading")).toBeFocused();
+    expect(sent).toBe(1);
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(code).toHaveCount(0);
+    expect(await policyViolations(page)).toEqual([]);
+  });
+}
+
+test("keeps a session review closed to confirmation after an unknown answer on a phone", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  let posts = 0;
+  await page.route("**/api/operations", async (route) => {
+    posts += 1;
+    await route.fulfill({
+      status: 502,
+      json: { error: "the control service is unavailable" },
+    });
+  });
+  await openConsole(page, true, projection);
+  const demo = project(page, "demo");
+  await demo.getByRole("button", { name: "Launch" }).press("Enter");
+  const review = demo.getByRole("region", { name: "Launch Session" });
+  const confirm = review.getByRole("button", { name: "Launch Session" });
+  await expect(confirm).toHaveAttribute("aria-disabled", "true");
+  await page.keyboard.press("Tab");
+  await expect(confirm).toBeEnabled();
+  await confirm.press("Enter");
+  await expect(review.getByRole("alert")).toContainText(
+    "could not confirm the operation",
+  );
+  await page.keyboard.press("Enter");
+  await expect(confirm).toHaveCount(0);
+  expect(posts).toBe(1);
+  await scan(page, 390);
+});
+
+test("clears the invitation and signed-in console before provider navigation that the browser cancels", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const administered = memberAdministrationFixture();
+  const operation = {
+    kind: "invitation.replace",
+    project: "demo",
+    invitation: ownInvitation,
+  };
+  await page.route("**/api/operations/proposals", (route) =>
+    route.fulfill({ json: { operation, effects: ["Replace the code."] } }),
+  );
+  await page.route("**/api/operations", (route) =>
+    route.fulfill({
+      json: {
+        sequence: 9,
+        outcome: "applied",
+        invitation: {
+          id: ownInvitation,
+          code: "example-replacement-code",
+          expires_at: "2026-12-18T09:12:00Z",
+        },
+      },
+    }),
+  );
+  const providerPath = "http://127.0.0.1:4174/provider-sign-out";
+  await page.route("**/api/sign-out", (route) =>
+    route.fulfill({
+      json: { signed_out: false, end_session_url: providerPath },
+    }),
+  );
+  await openConsole(
+    page,
+    true,
+    emptyProjection,
+    { requests: [] },
+    administered,
+  );
+  await page
+    .getByRole("button", {
+      name: `Replace code for invitation ${ownInvitation}`,
+    })
+    .press("Enter");
+  const review = page.getByRole("region", { name: "Replace Code" });
+  await expect(review.getByText("Replace the code.")).toBeVisible();
+  await page.keyboard.press("Tab");
+  const confirm = review.getByRole("button", { name: "Replace Code" });
+  await expect(confirm).toBeEnabled();
+  await confirm.press("Enter");
+  await expect(page.getByText("example-replacement-code")).toBeVisible();
+  expect(
+    await page.evaluate(() => {
+      const leave = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(leave);
+      return leave.defaultPrevented;
+    }),
+  ).toBe(true);
+  await page.evaluate(() => {
+    window.addEventListener("beforeunload", (event) => {
+      document.documentElement.dataset.invitationAtNavigation = String(
+        document.querySelector(".console-invitation-code") !== null,
+      );
+      event.preventDefault();
+    });
+  });
+  const prompt = page.waitForEvent("dialog");
+  const signOut = page
+    .getByRole("button", { name: "Sign out" })
+    .click({ noWaitAfter: true });
+  const dialog = await prompt;
+  expect(dialog.type()).toBe("beforeunload");
+  await dialog.dismiss();
+  await signOut;
+  await expect(page.locator("html")).toHaveAttribute(
+    "data-invitation-at-navigation",
+    "false",
+  );
+  await expect(
+    page.getByRole("heading", { name: "Not Signed In" }),
+  ).toBeFocused();
+  await expect(
+    page.getByRole("heading", { name: "Project Administration" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("link", { name: "End the identity provider session" }),
+  ).toHaveAttribute("href", providerPath);
+});
+
+test("keeps a pending stop review attached when a refresh removes Stop", async ({
+  page,
+}) => {
+  const before = projectionFixture();
+  const withoutStop = {
+    ...before,
+    projects: before.projects.map((item) =>
+      item.project_id === "cohort" ?
+        {
+          ...item,
+          operations: item.operations.filter(
+            ({ operation }) => operation.kind !== "session.stop",
+          ),
+        }
+      : item,
+    ),
+  };
+  let listed = before;
+  const release = Promise.withResolvers<undefined>();
+  let posts = 0;
+  await page.route("**/api/operations", async (route) => {
+    expect(route.request().postDataJSON()).toEqual({
+      kind: "session.stop",
+      project: "cohort",
+    });
+    posts += 1;
+    if (posts === 1) {
+      await release.promise;
+      await route.fulfill({
+        status: 502,
+        json: { error: "the control service is unavailable" },
+      });
+    } else {
+      await route.fulfill({ json: { sequence: 9, outcome: "applied" } });
+    }
+  });
+  await openConsole(page, true, () => listed);
+  const cohort = project(page, "cohort");
+  const stop = cohort.getByRole("button", { name: "Stop", exact: true });
+  await stop.click();
+  const review = cohort.getByRole("region", { name: "Stop Session" });
+  const confirm = review.getByRole("button", { name: "Stop Session" });
+  await armByPointer(page);
+  await confirm.press("Enter");
+  await expect.poll(() => posts).toBe(1);
+
+  listed = withoutStop;
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await expect(stop).toHaveCount(0);
+  await expect(review).toHaveAttribute("aria-busy", "true");
+  await expect(review.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  await expect(review.getByRole("button", { name: "Close" })).toHaveCount(0);
+
+  release.resolve(undefined);
+  await expect(review.getByRole("alert")).toContainText(
+    "could not confirm the operation",
+  );
+  await expect(confirm).toHaveCount(0);
+  listed = before;
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await expect(stop).toBeDisabled();
+  await expect(review.getByRole("alert")).toBeVisible();
+  await review.getByRole("button", { name: "Close" }).click();
+  await stop.click();
+  await expect(confirm).toHaveAttribute("aria-disabled", "true");
+  expect(posts).toBe(1);
+  await armByPointer(page);
+  await confirm.press("Enter");
+  await expect(cohort.getByText("The session was stopped.")).toBeVisible();
+  expect(posts).toBe(2);
+});
+
+test("keeps a pending decision review attached when a refresh removes its request", async ({
+  page,
+}) => {
+  const before = requestsFixture();
+  let listed = before;
+  const release = Promise.withResolvers<undefined>();
+  let posts = 0;
+  await page.route("**/api/requests/12/decision", async (route) => {
+    expect(route.request().postDataJSON()).toEqual({ decision: "deny" });
+    posts += 1;
+    if (posts === 1) {
+      await release.promise;
+      await route.fulfill({
+        status: 502,
+        json: { error: "the control service is unavailable" },
+      });
+    } else {
+      await route.fulfill({ json: decisionReceipt(12, "denied") });
+    }
+  });
+  await openConsole(page, true, emptyProjection, () => listed);
+  const allocation = request(page, "Allocation in demo");
+  const deny = allocation.getByRole("button", { name: "Deny", exact: true });
+  await deny.click();
+  const review = allocation.getByRole("region", { name: "Deny Request" });
+  const confirm = review.getByRole("button", { name: "Deny Request" });
+  await armByPointer(page);
+  await confirm.press("Enter");
+  await expect.poll(() => posts).toBe(1);
+
+  listed = { requests: before.requests.filter((item) => item.request !== 12) };
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await expect(deny).toHaveCount(0);
+  await expect(review).toHaveAttribute("aria-busy", "true");
+  await expect(review.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  await expect(review.getByRole("button", { name: "Close" })).toHaveCount(0);
+
+  release.resolve(undefined);
+  await expect(review.getByRole("alert")).toContainText(
+    "could not confirm the decision",
+  );
+  await expect(confirm).toHaveCount(0);
+  listed = before;
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await expect(deny).toBeDisabled();
+  await expect(review.getByRole("alert")).toBeVisible();
+  await review.getByRole("button", { name: "Close" }).click();
+  await deny.click();
+  await expect(confirm).toHaveAttribute("aria-disabled", "true");
+  expect(posts).toBe(1);
+  await armByPointer(page);
+  await confirm.press("Enter");
+  await expect(
+    page.getByText("Allocation in demo: The request was denied."),
+  ).toBeVisible();
+  expect(posts).toBe(2);
+});

@@ -6,9 +6,24 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { administrationFixture, requestPath } from "../test/projectionFixture";
+import {
+  administrationFixture,
+  memberAdministrationFixture,
+  otherInvitation,
+  otherMember,
+  ownInvitation,
+  requestPath,
+} from "../test/projectionFixture";
+import { requestsFixture } from "../test/requestsFixture";
 import { ConsoleAdministration } from "./ConsoleAdministration";
 import { steadyRefreshMilliseconds } from "./useRefreshing";
 
@@ -38,13 +53,21 @@ const allocationEffects = [
 
 /** Answer each request in order with the next answer for its path. */
 const mockFetch = (
-  answers: Record<string, Array<Response | Error | Promise<Response>>>,
+  answers: Record<
+    string,
+    Array<Response | Error | Promise<Response> | ((body: unknown) => Response)>
+  >,
 ) => {
-  const fetchMock = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
+  const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const path = requestPath(input);
     const next = answers[path]?.shift();
     if (next === undefined) return new Promise<Response>(() => undefined);
     if (next instanceof Error) return Promise.reject(next);
+    if (typeof next === "function") {
+      const body: unknown =
+        typeof init?.body === "string" ? JSON.parse(init.body) : null;
+      return Promise.resolve(next(body));
+    }
     return Promise.resolve(next);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -441,5 +464,597 @@ describe("ConsoleAdministration", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "The projects could not be loaded. The console tries again.",
     );
+  });
+});
+
+describe("member administration", () => {
+  const members = memberAdministrationFixture();
+  const replacement = {
+    kind: "invitation.replace",
+    project: "demo",
+    invitation: ownInvitation,
+  };
+  const invite = {
+    kind: "member.invite",
+    project: "demo",
+    role: "researcher",
+    email: "named@example.test",
+  };
+  const codeReceipt = {
+    sequence: 7,
+    outcome: "applied",
+    invitation: {
+      id: ownInvitation,
+      code: "example-one-time-code",
+      expires_at: "2026-12-18T09:12:00Z",
+    },
+  };
+  const [allocationRequest] = requestsFixture().requests;
+  if (allocationRequest === undefined)
+    throw new Error("Missing allocation request fixture");
+  const waiting = {
+    ...allocationRequest,
+    requester: members.researcher,
+    state: "waiting",
+    decisions: [],
+  };
+
+  it("requires a named recipient and shows the issued code once, across a list refresh", async () => {
+    const fetchMock = mockFetch({
+      "/api/administration": [
+        answer(200, { ...members, administrator: false }),
+        answer(200, { ...members, administrator: false }),
+      ],
+      "/api/operations/proposals": [
+        answer(200, {
+          operation: invite,
+          effects: ["Issue the named invitation."],
+        }),
+      ],
+      "/api/operations": [answer(200, codeReceipt)],
+    });
+    show();
+    const form = await screen.findByRole("form", { name: "Invite a Member" });
+    const start = within(form).getByRole("button", {
+      name: "Review invitation",
+    });
+    expect(start).toBeDisabled();
+    fireEvent.change(within(form).getByLabelText("Recipient email"), {
+      target: { value: invite.email },
+    });
+    fireEvent.click(start);
+    const effect = await screen.findByText("Issue the named invitation.");
+    expect(effect).toBeVisible();
+    expect(screen.queryByText(codeReceipt.invitation.code)).toBeNull();
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Invite Member" }));
+    const code = await screen.findByRole("region", { name: "Invitation Code" });
+    expect(code).toHaveTextContent(codeReceipt.invitation.code);
+    expect(sent(fetchMock, "/api/operations")[0]?.[1]).toMatchObject({
+      body: JSON.stringify(invite),
+    });
+    expect(
+      screen.queryByRole("button", { name: /Stop Session for/ }),
+    ).toBeNull();
+    expect(screen.queryByText("Session exists")).toBeNull();
+    expect(
+      screen.queryByRole("button", {
+        name: `Replace code for invitation ${otherInvitation}`,
+      }),
+    ).toBeNull();
+    fireEvent.click(within(code).getByRole("button", { name: "Close" }));
+    expect(screen.queryByText(codeReceipt.invitation.code)).toBeNull();
+  });
+
+  it("leaves a lost replacement closed to confirmation even when its offer is withdrawn", async () => {
+    const refreshed = {
+      ...members,
+      projects: members.projects.map((project) => ({
+        ...project,
+        invitations: [],
+      })),
+    };
+    const fetchMock = mockFetch({
+      "/api/administration": [answer(200, members), answer(200, refreshed)],
+      "/api/operations/proposals": [
+        answer(200, {
+          operation: replacement,
+          effects: ["Replace the code and invalidate the old one."],
+        }),
+      ],
+      "/api/operations": [new Error("connection lost")],
+    });
+    show();
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: `Replace code for invitation ${ownInvitation}`,
+      }),
+    );
+    await screen.findByText("Replace the code and invalidate the old one.");
+    await settle();
+    const confirm = screen.getByRole("button", {
+      name: "Replace Code",
+    });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    expect(
+      await screen.findByText(/The invitation may have changed/),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Replace Code" })).toBeNull();
+    expect(sent(fetchMock, "/api/operations")).toHaveLength(1);
+  });
+
+  it.each([
+    [
+      `Change to Researcher for ${otherMember}`,
+      "Change Role",
+      {
+        kind: "role.set",
+        project: "demo",
+        researcher: otherMember,
+        role: "researcher",
+      },
+    ],
+    [
+      `Remove Member for ${otherMember}`,
+      "Remove Member",
+      { kind: "member.remove", project: "demo", researcher: otherMember },
+    ],
+    [
+      `Revoke invitation ${otherInvitation}`,
+      "Revoke Invitation",
+      {
+        kind: "invitation.revoke",
+        project: "demo",
+        invitation: otherInvitation,
+      },
+    ],
+  ])(
+    "reviews %s as the exact offered change",
+    async (label, title, operation) => {
+      const fetchMock = mockFetch({
+        "/api/administration": [answer(200, members)],
+        "/api/operations/proposals": [
+          answer(200, { operation, effects: ["Apply the named change."] }),
+        ],
+        "/api/operations": [
+          answer(200, { sequence: 8, outcome: "applied", revoked: true }),
+        ],
+      });
+      show();
+      fireEvent.click(await screen.findByRole("button", { name: label }));
+      await screen.findByText("Apply the named change.");
+      const review = screen.getByRole("region", { name: title });
+      await settle();
+      fireEvent.click(within(review).getByRole("button", { name: title }));
+      await waitFor(() => expect(review).not.toBeInTheDocument());
+      await vi.waitFor(() =>
+        expect(sent(fetchMock, "/api/operations")[0]?.[1]).toMatchObject({
+          body: JSON.stringify(operation),
+        }),
+      );
+    },
+  );
+
+  it("withholds a replacement code when the receipt names another invitation", async () => {
+    const fetchMock = mockFetch({
+      "/api/administration": [answer(200, members), answer(200, members)],
+      "/api/operations/proposals": [
+        answer(200, { operation: replacement, effects: ["Rotate the code."] }),
+      ],
+      "/api/operations": [
+        answer(200, {
+          ...codeReceipt,
+          invitation: { ...codeReceipt.invitation, id: otherInvitation },
+        }),
+      ],
+    });
+    show();
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: `Replace code for invitation ${ownInvitation}`,
+      }),
+    );
+    await screen.findByText("Rotate the code.");
+    await settle();
+    const confirm = screen.getByRole("button", { name: "Replace Code" });
+    fireEvent.click(confirm);
+    await screen.findByText(/The invitation may have changed/);
+    fireEvent.click(confirm);
+    expect(screen.queryByText(codeReceipt.invitation.code)).toBeNull();
+    expect(sent(fetchMock, "/api/operations")).toHaveLength(1);
+  });
+
+  it("reports that the member was removed even if the session revocation failed", async () => {
+    const operation = {
+      kind: "member.remove",
+      project: "demo",
+      researcher: otherMember,
+    };
+    mockFetch({
+      "/api/administration": [answer(200, members), answer(200, members)],
+      "/api/operations/proposals": [
+        answer(200, { operation, effects: ["Remove the named member."] }),
+      ],
+      "/api/operations": [
+        answer(200, { sequence: 8, outcome: "failed", revoked: false }),
+      ],
+    });
+    show();
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: `Remove Member for ${otherMember}`,
+      }),
+    );
+    await screen.findByText("Remove the named member.");
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Remove Member" }));
+    expect(
+      await screen.findByText(
+        /The member was removed. Session revocation is still pending/,
+      ),
+    ).toBeVisible();
+  });
+
+  it("reviews an administrator's offered stop without asking for a proposal", async () => {
+    const fetchMock = mockFetch({
+      "/api/administration": [answer(200, members)],
+      "/api/operations": [answer(200, { sequence: 8, outcome: "applied" })],
+    });
+    show();
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: `Stop Session for ${otherMember}`,
+      }),
+    );
+    const review = screen.getByRole("region", { name: "Stop Session" });
+    expect(review).toHaveTextContent("Stop the other member's gateway.");
+    expect(screen.queryByRole("button", { name: /Delete Session/ })).toBeNull();
+    await settle();
+    fireEvent.click(
+      within(review).getByRole("button", { name: "Stop Session" }),
+    );
+    await screen.findByText("The session stop was accepted.");
+    expect(sent(fetchMock, "/api/operations/proposals")).toHaveLength(0);
+    expect(sent(fetchMock, "/api/operations")[0]?.[1]?.body).toBe(
+      JSON.stringify({
+        kind: "session.stop",
+        project: "demo",
+        researcher: otherMember,
+      }),
+    );
+  });
+
+  it("uses the request-specific proposal and submission payloads, then refreshes the own queue", async () => {
+    const change = {
+      kind: "allocation.request",
+      project: "demo",
+      category: "inference",
+      amount: "80",
+    };
+    const fetchMock = mockFetch({
+      "/api/administration": [answer(200, members)],
+      "/api/requests/proposals": [
+        answer(200, {
+          change,
+          effects: ["Set the inference allocation to 80 USD if approved."],
+          deciding_role: "administrator",
+          proposal_sha256: "a".repeat(64),
+          valid_until: new Date(Date.now() + 60_000).toISOString(),
+        }),
+      ],
+      "/api/requests": [
+        answer(200, { requests: [] }),
+        (body) =>
+          answer(200, {
+            request: 16,
+            state: "waiting",
+            status: "queued",
+            project_id: change.project,
+            kind: change.kind,
+            operation_id: (body as { operation_id: string }).operation_id,
+          }),
+      ],
+      "/api/requests?own=true": [
+        answer(200, { requests: [] }),
+        answer(200, { requests: [waiting] }),
+      ],
+    });
+    show();
+    const form = await screen.findByRole("form", {
+      name: "Request an allocation of demo",
+    });
+    expect(
+      screen.getByRole("form", { name: "Request a New Project" }),
+    ).toBeVisible();
+    fireEvent.change(within(form).getByLabelText("Allocated amount"), {
+      target: { value: change.amount },
+    });
+    fireEvent.click(
+      within(form).getByRole("button", { name: "Review allocation request" }),
+    );
+    await screen.findByText(
+      "Set the inference allocation to 80 USD if approved.",
+    );
+    const review = screen.getByRole("region", { name: "Request Allocation" });
+    const payload = JSON.parse(
+      within(review).getByLabelText("Operation sent to the platform")
+        .textContent,
+    ) as { operation_id: string; change: unknown };
+    expect(payload.operation_id).toMatch(/^[a-f0-9-]{36}$/);
+    expect(payload).toEqual({
+      operation_id: payload.operation_id,
+      change,
+      proposal_sha256: "a".repeat(64),
+    });
+    expect(sent(fetchMock, "/api/requests/proposals")[0]?.[1]?.body).toBe(
+      JSON.stringify({ change }),
+    );
+    await settle();
+    fireEvent.click(
+      within(review).getByRole("button", { name: "Request Allocation" }),
+    );
+    await screen.findByText("Your request is waiting for a decision.");
+    expect(
+      sent(fetchMock, "/api/requests").find(
+        ([, init]) => init?.method === "POST",
+      )?.[1]?.body,
+    ).toBe(JSON.stringify(payload));
+    await screen.findByRole("button", {
+      name: "Review withdrawal of request 12",
+    });
+  });
+
+  it("requires a new confirmation with the replacement digest after a stale request proposal", async () => {
+    const change = {
+      kind: "allocation.request",
+      project: "demo",
+      category: "inference",
+      amount: "80",
+    };
+    const validUntil = new Date(Date.now() + 60_000).toISOString();
+    const fetchMock = mockFetch({
+      "/api/administration": [answer(200, members), answer(200, members)],
+      "/api/requests/proposals": [
+        answer(200, {
+          change,
+          effects: ["Set the allocation from 5 to 80."],
+          deciding_role: "administrator",
+          proposal_sha256: "a".repeat(64),
+          valid_until: validUntil,
+        }),
+        answer(200, {
+          change,
+          effects: ["Set the allocation from 10 to 80."],
+          deciding_role: "administrator",
+          proposal_sha256: "b".repeat(64),
+          valid_until: validUntil,
+        }),
+      ],
+      "/api/requests": [
+        answer(200, { requests: [] }),
+        answer(409, {
+          error:
+            "the proposal is stale: the registry changed since it was proposed",
+        }),
+        (body) =>
+          answer(200, {
+            request: 16,
+            state: "waiting",
+            status: "queued",
+            kind: change.kind,
+            project_id: change.project,
+            operation_id: (body as { operation_id: string }).operation_id,
+          }),
+      ],
+    });
+    show();
+    const form = await screen.findByRole("form", {
+      name: "Request an allocation of demo",
+    });
+    fireEvent.change(within(form).getByLabelText("Allocated amount"), {
+      target: { value: change.amount },
+    });
+    fireEvent.click(
+      within(form).getByRole("button", { name: "Review allocation request" }),
+    );
+    await screen.findByText("Set the allocation from 5 to 80.");
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Request Allocation" }));
+    await screen.findByText("Set the allocation from 10 to 80.");
+    const next = screen.getByRole("button", { name: "Request Allocation" });
+    const posts = () =>
+      sent(fetchMock, "/api/requests").filter(
+        ([, init]) => init?.method === "POST",
+      );
+    expect(next).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(next);
+    expect(posts()).toHaveLength(1);
+    await settle();
+    fireEvent.click(next);
+    await screen.findByText("Your request is waiting for a decision.");
+    const submitted = posts().map(([, init]) => {
+      if (typeof init?.body !== "string") throw new Error("Missing submission");
+      return JSON.parse(init.body) as {
+        operation_id: string;
+        proposal_sha256: string;
+      };
+    });
+    expect(submitted.map((item) => item.proposal_sha256)).toEqual([
+      "a".repeat(64),
+      "b".repeat(64),
+    ]);
+    expect(submitted[0]?.operation_id).not.toBe(submitted[1]?.operation_id);
+  });
+
+  it("withdraws a waiting request loaded from the own queue and reports an intervening decision", async () => {
+    const fetchMock = mockFetch({
+      "/api/administration": [answer(200, members)],
+      "/api/requests?own=true": [
+        answer(200, {
+          requests: [
+            waiting,
+            {
+              ...waiting,
+              request: 19,
+              operation_id: "second-operation",
+              submitted_at: "2026-12-11T10:12:00Z",
+            },
+          ],
+        }),
+        answer(200, { requests: [] }),
+      ],
+      "/api/requests/withdrawals": [
+        (body) =>
+          answer(200, {
+            operation_id: (body as { operation_id: string }).operation_id,
+            status: "completed",
+            request: {
+              request: waiting.request,
+              operation_id: waiting.operation_id,
+              state: "applied",
+              status: "completed",
+            },
+          }),
+      ],
+    });
+    show();
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Review withdrawal of request 12",
+      }),
+    );
+    const review = screen.getByRole("region", { name: "Withdraw Request" });
+    expect(review).toHaveTextContent(waiting.operation_id);
+    expect(screen.getByText(/^Request 19, submitted/)).toBeVisible();
+    expect(screen.getByText(/^Request 12, submitted/)).toBeVisible();
+    expect(review).toHaveTextContent("Withdraw request 12 for demo, submitted");
+    expect(review).not.toHaveTextContent("second-operation");
+    expect(review).toHaveTextContent("Requested change: Allocation.");
+    expect(review).toHaveTextContent(
+      "If approved: The compute allocation of demo changes from 40 to 60 USD.",
+    );
+    const reviewedBody = within(review).getByLabelText(
+      "Operation sent to the platform",
+    ).textContent;
+    await settle();
+    fireEvent.click(
+      within(review).getByRole("button", { name: "Withdraw Request" }),
+    );
+    await screen.findByText("Your request was already approved.");
+    const withdrawals = sent(fetchMock, "/api/requests/withdrawals");
+    expect(withdrawals).toHaveLength(1);
+    expect(withdrawals[0]?.[1]?.body).toBe(
+      JSON.stringify(JSON.parse(reviewedBody)),
+    );
+
+    await screen.findByText("You have no waiting requests.");
+  });
+
+  it("shows only address-free invitation effects in a withdrawal review", async () => {
+    const recipient = "recipient@example.test";
+    mockFetch({
+      "/api/administration": [answer(200, members)],
+      "/api/requests?own=true": [
+        answer(200, {
+          requests: [
+            {
+              ...waiting,
+              kind: "member.invite",
+              change: {
+                project: "demo",
+                kind: "member.invite",
+                role: "researcher",
+                email: recipient,
+              },
+              effects: [
+                "An invitation to demo as a researcher is issued.",
+                `Send the invitation to ${recipient}.`,
+              ],
+            },
+          ],
+        }),
+      ],
+    });
+    show();
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Review withdrawal of request 12",
+      }),
+    );
+    const review = screen.getByRole("region", { name: "Withdraw Request" });
+    expect(review).toHaveTextContent("Requested change: Invitation.");
+    expect(review).toHaveTextContent(
+      "If approved: An invitation to demo as a researcher is issued.",
+    );
+    expect(screen.queryByText(new RegExp(recipient))).toBeNull();
+  });
+
+  it("freezes a withdrawal when the receipt names a different request", async () => {
+    const fetchMock = mockFetch({
+      "/api/administration": [answer(200, members)],
+      "/api/requests?own=true": [
+        answer(200, { requests: [waiting] }),
+        answer(200, { requests: [waiting] }),
+      ],
+      "/api/requests/withdrawals": [
+        (body) =>
+          answer(200, {
+            operation_id: (body as { operation_id: string }).operation_id,
+            status: "completed",
+            request: {
+              request: 19,
+              operation_id: waiting.operation_id,
+              state: "withdrawn",
+              status: "cancelled",
+            },
+          }),
+      ],
+    });
+    show();
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Review withdrawal of request 12",
+      }),
+    );
+    await settle();
+    const confirm = screen.getByRole("button", { name: "Withdraw Request" });
+    fireEvent.click(confirm);
+    await screen.findByText(/The console could not confirm the request change/);
+    fireEvent.click(confirm);
+    expect(screen.queryByText("Your request was withdrawn.")).toBeNull();
+    expect(sent(fetchMock, "/api/requests/withdrawals")).toHaveLength(1);
+  });
+
+  it("keeps only offered session maintenance in values mode", async () => {
+    mockFetch({
+      "/api/administration": [
+        answer(200, {
+          ...members,
+          administration: false,
+          changes: [],
+          request_kinds: [],
+          projects: members.projects.map((project) => ({
+            ...project,
+            changes: [],
+            request_kinds: [],
+            invitations: [],
+          })),
+        }),
+      ],
+      "/api/requests?own=true": [answer(200, { requests: [waiting] })],
+    });
+    show();
+    expect(
+      await screen.findByRole("button", {
+        name: `Stop Session for ${otherMember}`,
+      }),
+    ).toBeVisible();
+    expect(screen.queryByRole("form")).toBeNull();
+    expect(
+      screen.queryByRole("button", {
+        name: /Remove Member|Replace Code|Revoke Invitation|Review withdrawal/,
+      }),
+    ).toBeNull();
   });
 });

@@ -11,147 +11,44 @@ import {
   useCallback,
   useEffect,
   useId,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { HeartwoodView, type ViewPress } from "../components/HeartwoodView";
 import { ChangeReview, WithdrawnReview } from "./ChangeReview";
-import { readJson, refusal, sendChange, type Notice } from "./consoleApi";
+import {
+  changeTimeoutMilliseconds,
+  pendingRevocationNotice,
+  readJson,
+  refusal,
+  sendChange,
+  unknownChangeAnswer,
+  type Notice,
+} from "./consoleApi";
+import {
+  InvitationCode,
+  issuedInvitation,
+  useInvitationUnloadWarning,
+  type IssuedInvitation,
+} from "./InvitationCode";
 import {
   decisionTitle,
   kindLabel,
   parseRequests,
+  readDecisionReceipt,
   requestView,
   type Decision,
   type WaitingRequest,
 } from "./requestViews";
 import { steadyRefreshMilliseconds, useRefreshing } from "./useRefreshing";
 
-/**
- * How long the page waits for a decision's answer: longer than the console's 60-second
- * wait for the control service and shorter than its route's 90 seconds. A decision
- * without an answer by then counts as lost, so a hung connection holds no review.
- */
-export const decisionTimeoutMilliseconds = 75000;
-
 const denyEffects = [
   "The request is denied, and nothing changes.",
   "The requester sees the decision.",
 ];
 
-/** An invitation that an approval issued, whose code this answer alone carries. */
-interface IssuedInvitation {
-  /** The request whose approval issued it. */
-  request: number;
-  label: string;
-  bound: boolean;
-  code: string;
-  expiresAt: string;
-}
-
-const issuedInvitation = (
-  request: WaitingRequest,
-  body: unknown,
-): IssuedInvitation | null => {
-  if (typeof body !== "object" || body === null || !("invitation" in body))
-    return null;
-  const invitation = body.invitation;
-  if (
-    typeof invitation === "object" &&
-    invitation !== null &&
-    "code" in invitation &&
-    typeof invitation.code === "string" &&
-    "expires_at" in invitation &&
-    typeof invitation.expires_at === "string"
-  )
-    return {
-      request: request.request,
-      label: `${kindLabel(request.kind)} in ${request.project_id}`,
-      bound:
-        (typeof request.change.email === "string" &&
-          request.change.email !== "") ||
-        request.change.email_bound === true,
-      code: invitation.code,
-      expiresAt: invitation.expires_at,
-    };
-  return null;
-};
-
-/**
- * The code of an invitation that an approval issued. It is shown once, here, and lives
- * only in the list's state until the person closes it; no later decision replaces it.
- */
-const InvitationCode = ({
-  invitation,
-  onClose,
-}: {
-  invitation: IssuedInvitation;
-  onClose: () => void;
-}) => {
-  const headingId = useId();
-  const [copied, setCopied] = useState<boolean | null>(null);
-  const focus = useCallback((element: HTMLHeadingElement | null) => {
-    element?.focus();
-  }, []);
-  return (
-    <section
-      aria-labelledby={headingId}
-      className="console-review console-invitation-code"
-    >
-      <h3 id={headingId} ref={focus} tabIndex={-1}>
-        Invitation Code
-      </h3>
-      <p>
-        {invitation.label}: the invitation was issued. Its code is shown only
-        now. Give it to the invited person, who redeems it once after signing in
-        {invitation.bound ?
-          " with the email address the invitation is bound to."
-        : "."}
-      </p>
-      <pre tabIndex={0}>{invitation.code}</pre>
-      <p>
-        Signing out, leaving or reloading this page removes the code, and the
-        console cannot show it again.
-      </p>
-      <p>
-        It can be redeemed until{" "}
-        <time dateTime={invitation.expiresAt}>
-          {new Date(invitation.expiresAt).toLocaleString(undefined, {
-            dateStyle: "medium",
-            timeStyle: "short",
-          })}
-        </time>
-        .
-      </p>
-      <p aria-live="polite">
-        {copied === true ?
-          "The code was copied."
-        : copied === false ?
-          "The code could not be copied. Select it and copy it instead."
-        : ""}
-      </p>
-      <div className="console-review-actions">
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => {
-            navigator.clipboard.writeText(invitation.code).then(
-              () => setCopied(true),
-              () => setCopied(false),
-            );
-          }}
-        >
-          Copy code
-        </Button>
-        <Button size="sm" variant="outline" onClick={onClose}>
-          Close
-        </Button>
-      </div>
-    </section>
-  );
-};
+type RequestInvitation = IssuedInvitation & { request: number };
 
 /**
  * An invitation approval whose answer was lost. The invitation may have been issued, so
@@ -192,19 +89,22 @@ const outcomes: Record<Decision, string> = {
 
 const RequestSection = ({
   request,
+  listed,
   csrfToken,
   blocked,
   onDecided,
   onLost,
   onRefused,
+  onRetaining,
   onReviewing,
   onSignedOut,
 }: {
   request: WaitingRequest;
+  listed: boolean;
   csrfToken: string;
   /** Set while the review of another request is open, so one review is open at a time. */
   blocked: boolean;
-  onDecided: (decision: Decision, invitation: IssuedInvitation | null) => void;
+  onDecided: (message: string, invitation: RequestInvitation | null) => void;
   /**
    * Reports a decision whose answer was lost, and whether it was an invitation approval,
    * whose code is lost with it. The list asks again at once, so an applied request
@@ -213,6 +113,7 @@ const RequestSection = ({
   onLost: (invitation: boolean) => void;
   /** Asks for the list again after a refusal, which may come from a changed request. */
   onRefused: () => void;
+  onRetaining: (request: WaitingRequest | null) => void;
   /** Names the request while its review is open, so a refresh that removes it says so. */
   onReviewing: (request: WaitingRequest | null) => void;
   onSignedOut: () => void;
@@ -223,11 +124,16 @@ const RequestSection = ({
   const { view, decisions } = useMemo(() => requestView(request), [request]);
   const [reviewing, setReviewing] = useState<Decision | null>(null);
   const [busy, setBusy] = useState(false);
+  const [submittedRequest, setSubmittedRequest] =
+    useState<WaitingRequest | null>(null);
+  const [frozen, setFrozen] = useState(false);
+  const sendingRef = useRef(false);
   const [error, setError] = useState<Notice | null>(null);
   const onPress = useCallback(
     (press: ViewPress) => {
       const decision = decisions.get(press.control_id);
       if (decision === undefined) return;
+      sendingRef.current = false;
       setError(null);
       setReviewing(decision);
       onReviewing(request);
@@ -235,26 +141,37 @@ const RequestSection = ({
     [decisions, onReviewing, request],
   );
   const close = () => {
+    if (busy) return;
+    sendingRef.current = false;
+    setSubmittedRequest(null);
+    setFrozen(false);
+    onRetaining(null);
     setReviewing(null);
     onReviewing(null);
     setError(null);
     headingRef.current?.focus();
   };
-  const sendingRef = useRef(false);
   const confirm = async (decision: Decision) => {
     if (sendingRef.current) return;
     sendingRef.current = true;
     setBusy(true);
+    setSubmittedRequest(request);
+    onRetaining(request);
     const invitationApproval =
       decision === "approve" && request.kind === "member.invite";
+    const attempt = { uncertain: false };
     const lost = () => {
+      attempt.uncertain = true;
       if (invitationApproval) {
         // The list keeps the notice, and the review closes so nothing is sent again.
+        setSubmittedRequest(null);
         setReviewing(null);
+        onRetaining(null);
         onReviewing(null);
         onLost(true);
         return;
       }
+      setFrozen(true);
       onLost(false);
       setError({
         tone: "warning",
@@ -266,7 +183,7 @@ const RequestSection = ({
         `/api/requests/${String(request.request)}/decision`,
         csrfToken,
         { decision },
-        AbortSignal.timeout(decisionTimeoutMilliseconds),
+        AbortSignal.timeout(changeTimeoutMilliseconds),
       );
       const body = await readJson(response);
       if (response.status === 401) {
@@ -275,7 +192,7 @@ const RequestSection = ({
       }
       // The console answers 502 when the control service did not answer in time, and
       // the decision may still have been applied.
-      if (body === null || response.status >= 500) {
+      if (unknownChangeAnswer(response.status, body)) {
         lost();
         return;
       }
@@ -284,7 +201,20 @@ const RequestSection = ({
         onRefused();
         return;
       }
-      const invitation = issuedInvitation(request, body);
+      const receipt = readDecisionReceipt(body, request, decision);
+      if (receipt === null) {
+        lost();
+        return;
+      }
+      const invitation =
+        invitationApproval ?
+          issuedInvitation(
+            body,
+            `${kindLabel(request.kind)} in ${request.project_id}`,
+            typeof request.change.email === "string" ||
+              request.change.email_bound === true,
+          )
+        : null;
       // An approved invitation without a usable code is as lost as a lost answer.
       if (invitationApproval && invitation === null) {
         lost();
@@ -294,28 +224,53 @@ const RequestSection = ({
       // shows the outcome and an issued invitation's code.
       setReviewing(null);
       onReviewing(null);
-      onDecided(decision, invitation);
+      onDecided(
+        (
+          receipt.revoked === false &&
+            decision === "approve" &&
+            request.kind === "member.remove"
+        ) ?
+          pendingRevocationNotice
+        : outcomes[decision],
+        invitation === null ? null : (
+          { ...invitation, request: request.request }
+        ),
+      );
     } catch {
       lost();
     } finally {
-      sendingRef.current = false;
+      if (!attempt.uncertain) {
+        sendingRef.current = false;
+        setSubmittedRequest(null);
+        onRetaining(null);
+      }
       setBusy(false);
     }
   };
   // A decision the current list no longer offers cannot be confirmed.
-  const offered = reviewing !== null && request.decisions.includes(reviewing);
+  const reviewed = submittedRequest ?? request;
+  const offered = reviewing !== null && reviewed.decisions.includes(reviewing);
+  const effects = reviewing === "approve" ? reviewed.effects : denyEffects;
+  const reviewKey = JSON.stringify([
+    reviewed.request,
+    reviewing,
+    reviewed.change,
+    effects,
+  ]);
   return (
     <li className="console-request">
       <section aria-labelledby={headingId} ref={sectionRef}>
         <h3 id={headingId} ref={headingRef} tabIndex={-1}>
           {kindLabel(request.kind)} in {request.project_id}
         </h3>
-        <HeartwoodView
-          disabled={busy || reviewing !== null || blocked}
-          systemChanges
-          view={view}
-          onPress={onPress}
-        />
+        {listed && (
+          <HeartwoodView
+            disabled={busy || reviewing !== null || blocked}
+            systemChanges
+            view={view}
+            onPress={onPress}
+          />
+        )}
         {reviewing === null ?
           null
         : !offered ?
@@ -326,11 +281,13 @@ const RequestSection = ({
           </WithdrawnReview>
         : <ChangeReview
             busy={busy}
-            effects={reviewing === "approve" ? request.effects : denyEffects}
+            confirmable={!frozen}
+            effects={effects}
             error={error}
-            reviewKey={`${String(request.request)}:${reviewing}`}
+            key={reviewKey}
+            reviewKey={reviewKey}
             reviewed={[
-              { label: "Requested change", value: request.change },
+              { label: "Requested change", value: reviewed.change },
               {
                 label: `Decision sent for request ${String(request.request)}`,
                 value: { decision: reviewing },
@@ -355,9 +312,11 @@ const requestsDelay = () => steadyRefreshMilliseconds;
  * list with the next answer.
  */
 export const ConsoleRequests = ({
+  children,
   csrfToken,
   onSignedOut,
 }: {
+  children?: React.ReactNode;
   csrfToken: string;
   onSignedOut: () => void;
 }) => {
@@ -371,49 +330,45 @@ export const ConsoleRequests = ({
   const headingRef = useRef<HTMLHeadingElement>(null);
   const [outcome, setOutcome] = useState<string | null>(null);
   // Issued codes and lost invitation approvals stay until the person closes them.
-  const [issued, setIssued] = useState<IssuedInvitation[]>([]);
+  const [issued, setIssued] = useState<RequestInvitation[]>([]);
   const [lost, setLost] = useState<Array<{ request: number; label: string }>>(
     [],
   );
   // The request whose review is open, so a refresh that removes it says so.
   const [reviewed, setReviewed] = useState<WaitingRequest | null>(null);
-  const shown = useMemo(
+  const [retained, setRetained] = useState<WaitingRequest | null>(null);
+  const listed = useMemo(
     () => (state.kind === "loaded" ? state.data : []),
     [state],
   );
+  const retainedIsMissing =
+    retained !== null &&
+    !listed.some((item) => item.request === retained.request);
+  const shown = retainedIsMissing ? [...listed, retained] : listed;
   // A reviewed request that left the list and came back has a new section without a
   // review, so it no longer holds the other sections' controls.
   const goneRef = useRef(false);
   useEffect(() => {
-    if (reviewed === null) {
+    if (reviewed === null || retained !== null) {
       goneRef.current = false;
       return;
     }
-    const listed = shown.some((item) => item.request === reviewed.request);
-    if (!listed) goneRef.current = true;
+    const present = listed.some((item) => item.request === reviewed.request);
+    if (!present) goneRef.current = true;
     else if (goneRef.current) {
       goneRef.current = false;
       setReviewed(null);
     }
-  }, [reviewed, shown]);
-  // Install the navigation guard before an issued code is painted.
-  const showsCode = issued.length > 0;
-  useLayoutEffect(() => {
-    if (!showsCode) return undefined;
-    const ask = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-    };
-    window.addEventListener("beforeunload", ask);
-    return () => window.removeEventListener("beforeunload", ask);
-  }, [showsCode]);
+  }, [listed, retained, reviewed]);
+  useInvitationUnloadWarning(issued.length > 0);
   const label = (request: WaitingRequest) =>
     `${kindLabel(request.kind)} in ${request.project_id}`;
   const decided = (
     request: WaitingRequest,
-    decision: Decision,
-    invitation: IssuedInvitation | null,
+    message: string,
+    invitation: RequestInvitation | null,
   ) => {
-    setOutcome(`${label(request)}: ${outcomes[decision]}`);
+    setOutcome(`${label(request)}: ${message}`);
     // A later decision that arrived settles an earlier lost answer for the request.
     setLost((current) =>
       current.filter((item) => item.request !== request.request),
@@ -507,8 +462,11 @@ export const ConsoleRequests = ({
                 }
                 key={request.request}
                 request={request}
-                onDecided={(decision, invitation) =>
-                  decided(request, decision, invitation)
+                listed={
+                  !retainedIsMissing || request.request !== retained.request
+                }
+                onDecided={(message, invitation) =>
+                  decided(request, message, invitation)
                 }
                 onLost={(invitation) => {
                   // The outcome of an earlier decision no longer describes the list.
@@ -523,11 +481,13 @@ export const ConsoleRequests = ({
                   refresh();
                 }}
                 onRefused={refresh}
+                onRetaining={setRetained}
                 onReviewing={setReviewed}
                 onSignedOut={onSignedOut}
               />
             ))}
           </ul>)}
+      {children}
     </section>
   );
 };
