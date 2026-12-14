@@ -452,6 +452,55 @@ for (const [name, colorScheme, width, height] of [
     await keep(page, `invitation-code-${name}`);
   });
 
+test("keeps the default light hover tint on inert and pending confirmations", async ({
+  page,
+}) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  const release = Promise.withResolvers<undefined>();
+  await page.route("**/api/requests/12/decision", async (route) => {
+    await release.promise;
+    await route.fulfill({ json: decisionReceipt(12, "applied") });
+  });
+  await openConsole(page, true, emptyProjection, requestsFixture());
+  const allocation = request(page, "Allocation in demo");
+  await allocation
+    .getByRole("button", { name: "Approve", exact: true })
+    .click();
+  const review = allocation.getByRole("region", { name: "Approve Request" });
+  const confirm = review.getByRole("button", { name: "Approve Request" });
+  await expect(confirm).toHaveAttribute("aria-disabled", "true");
+
+  // Force hover without moving the pointer, which would arm the review.
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("DOM.enable");
+  await cdp.send("CSS.enable");
+  const { root } = await cdp.send("DOM.getDocument");
+  const { nodeId } = await cdp.send("DOM.querySelector", {
+    nodeId: root.nodeId,
+    selector: ".console-review-actions > button[aria-disabled='true']",
+  });
+  const groveHoverTint = / \/ 0\.8\)$/;
+  await cdp.send("CSS.forcePseudoState", {
+    nodeId,
+    forcedPseudoClasses: ["hover"],
+  });
+  await expect.soft(confirm).toHaveCSS("background-color", groveHoverTint);
+  await expect(confirm).toHaveCSS("opacity", "0.5");
+  await cdp.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: [] });
+  await cdp.detach();
+
+  await armByPointer(page);
+  await confirm.click();
+  try {
+    await expect(review).toHaveAttribute("aria-busy", "true");
+    const pending = review.getByRole("button", { name: "Loading" });
+    await pending.hover();
+    await expect.soft(pending).toHaveCSS("background-color", groveHoverTint);
+  } finally {
+    release.resolve(undefined);
+  }
+});
+
 test("denies a request from the keyboard after the review settles", async ({
   page,
 }) => {
