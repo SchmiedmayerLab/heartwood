@@ -25,6 +25,7 @@ It is kept apart from the Heartwood application packages under `packages/`.
 | `infrastructure/gke/` | OpenTofu configuration of the GKE cluster; see its [README](infrastructure/gke/README.md) |
 | `services/` | Python project `heartwood-reference-platform` with its own `pyproject.toml` and `uv.lock`; package `heartwood_platform` in `src/`, service and chart template tests in `tests/`, and the `Dockerfile` of the platform services image |
 | `tests/cluster/` | Tests that run against a cluster with the chart installed |
+| `tests/gateway/` | Tests that run a Heartwood gateway against the platform services in one process, in the application workspace |
 | `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, and `publish_images.py`, which publishes the platform images and pins them in chart values |
 
 ## Separation Rules
@@ -33,6 +34,7 @@ It is kept apart from the Heartwood application packages under `packages/`.
   No application package can depend on it, and its dependencies stay out of the application lock.
 - The platform services may depend on `heartwood-schemas`, by path, and on no other application package.
 - Nothing in `packages/` may import `heartwood_platform`.
+  Only the tests in `tests/gateway/` import both, from the source tree.
 - Application packages contain no cloud-specific code.
 
 ## Cloud Boundary Check
@@ -196,11 +198,14 @@ A change that would leave the registry as it is, such as a `role.set` to the mem
 Each registry change advances the registry revision; only a change to the `basis` makes a proposal or a request stale.
 The `operation_id` is the requester's own: the same identifier with the same change returns the existing request, with another change it answers HTTP 409, and after `GET /v1/requests/operations/{operation_id}` reported it as never received, a submission under it answers HTTP 409.
 The service records such an identifier only for a member or a requester with an earlier request, and at most 100 for each requester over the registry's lifetime, because each stays refused; further ones answer HTTP 429.
+A refused submission is recorded under its identifier with its reason, so reading it again reports the refusal and records no such identifier; a repeated submission with the same change is refused again as it was, with the note that the identifier is spent and a new attempt needs a new identifier.
+At the limit, a gateway whose submission was lost before the service received it gets a tool error from the observation tool and keeps that outcome unknown, so it holds that session's further calls to the request tools; the requester continues in another Heartwood session.
 At most `registry.requests.waitingPerRequester` requests of one requester and `registry.requests.waitingPerSession` requests of one session wait at once; another submission answers HTTP 429.
 A request that nobody decides within `registry.requests.lifetimeHours` expires.
 
 The endpoints also accept the project token of a session, for the session's project only and only while the token's subject is a member of it.
-A Heartwood gateway reaches platform services through the MCP tools of an operation profile and adds the Heartwood operation binding, `project_id` and `operation_id`, to each call; these endpoints apply the same rule, so a body with a project token carries `project_id` with the session's project and `operation_id`, and without them the service refuses the request with HTTP 403.
+A body with a project token carries the Heartwood operation binding, `project_id` with the session's project and `operation_id`; without it the service refuses the request with HTTP 403.
+Sessions send requests through the [request tools](#request-tools) on the MCP endpoint, which take the same token and binding.
 A request with a project token is recorded with the channel `agent`, the session and the operation identifier.
 Project tokens send requests only: administrator kinds, session operations and administrator role changes are not request kinds, and a project token decides no request.
 
@@ -238,6 +243,26 @@ Redemption requires a token whose `email` claim matches the named address, compa
 A token with a missing, mismatched or unverified address receives HTTP 403.
 Each subject may fail 5 redemptions within 15 minutes; further attempts answer HTTP 429 before the code is looked at and are not journaled.
 The values mode refuses invitations and redemptions.
+
+#### Request Tools
+
+The MCP endpoint `/mcp` also serves platform requests to a session's gateway as an operation service, with the researcher's token exchanged for `heartwood-control`:
+
+| Tool | Role | Takes | Answers |
+|---|---|---|---|
+| `describe_platform_operations` | Capabilities, read-only | `project_id` | `heartwood.platform-operation-capabilities.v1` with the tools and the `request_kinds` the session's researcher may send, each with its deciding role |
+| `propose_platform_change` | Proposal, read-only | `project_id`, `tool`, `arguments` | `heartwood.platform-operation-proposal.v1` with the effects as description and the `platform_change`; it records the proposal as `POST /v1/requests/proposals` does |
+| `submit_platform_change` | Submission | `project_id`, `operation_id`, `change` | `heartwood.platform-operation-observation.v1`: `queued` for a waiting request, `denied` with the reason for a refused one, which stays recorded under the identifier |
+| `get_platform_change` | Observation, read-only | `project_id`, `operation_id` | The observation of the request, the refused submission or the withdrawal, or `failed` for an identifier never received |
+| `withdraw_platform_change` | Cancellation | `project_id`, `operation_id`, `target_operation_id` | `completed`, with a limitation that says whether the request was withdrawn or had been decided before |
+
+The `change` of a submission is one of the request kinds of [Platform Requests](#platform-requests); administrator operations and session operations are not part of its schema.
+An operation identifier used for another change, or observed before its submission, is a tool error.
+Each observation names the session's launch context as `project_context_id`, the request as `backend_operation_ref` and its waiting journal entry as `platform_record_ref`.
+
+The control service writes the request tools into each hosted gateway's deployment manifest as an `[[mcp_destinations]]` entry with the service identifier `heartwood-control`, the selectable tools `submit_platform_change` and `withdraw_platform_change`, `get_platform_change` as observation tool, the operation profile of `describe_platform_operations`, `propose_platform_change` and `withdraw_platform_change`, the platform CA and the token exchange of the planning service.
+A researcher adds it as a research service at `https://heartwood-control.<release namespace>.svc.cluster.local:8443/mcp` and enables its tools; the gateway then shows each request of a worker as a proposal with its platform change, submits it after the researcher approves it, observes it as `queued` until a person decides it in the console, and releases the decision to the worker after a further review.
+The journal entries of such a request carry the gateway's operation identifier and the session, by which they are found.
 
 #### Operation Journal
 
@@ -299,7 +324,7 @@ A Heartwood gateway reaches its MCP endpoint as the planning service of its `[pl
 | `POST /v1/projects/{project}/job-quotes` | Job service | Price of a runtime profile and run time limit in seconds |
 | `PUT /v1/projects/{project}/job-reservations/{operation}` | Job service | Hold the full price of the limit or refuse admission |
 | `POST /v1/projects/{project}/job-reservations/{operation}/settlement` | Job service | Charge observed seconds and release the hold. Zero seconds releases an unused reservation. |
-| `/mcp`, MCP over streamable HTTP | Heartwood gateway | The read-only tools `get_budgets` and `estimate_workload` |
+| `/mcp`, MCP over streamable HTTP | Heartwood gateway | The read-only tools `get_budgets` and `estimate_workload`, and the [request tools](#request-tools) |
 
 A platform component sends a projected service account token with the audience `heartwood-control`.
 The service verifies it with a TokenReview and accepts the service accounts in `control.serviceCallers`.
@@ -960,6 +985,14 @@ uv run ruff check ..
 uv run mypy
 uv run pytest
 uv run python ../tools/render_openshell.py --check
+```
+
+The tests in `tests/gateway/` run a Heartwood gateway against the control service in one process.
+They run in the application workspace, which has the gateway, and import the services from the source tree; the [Python workflow](../.github/workflows/python.yml) runs them:
+
+```bash
+uv run pytest --no-cov reference-platform/tests/gateway
+MYPYPATH=reference-platform/services/src:reference-platform/services/tests:. uv run mypy reference-platform/tests/gateway
 ```
 
 ## Local Cluster

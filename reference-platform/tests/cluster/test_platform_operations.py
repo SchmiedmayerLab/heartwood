@@ -158,18 +158,18 @@ def _redeem(cluster: Cluster, pod: str, console: str, code: str) -> tuple[int, A
     )
 
 
-def _readd_third(cluster: Cluster, pod: str, console: str) -> None:
-    """Make the third researcher a member of demo again, for a rerun on a kept cluster.
+def _ensure_member(cluster: Cluster, pod: str, console: str, subject: str, username: str) -> None:
+    """Make a seeded researcher a member of demo again, for a rerun on a kept cluster.
 
     The launch answers 403 only to a subject who is not a member, so a fresh cluster,
-    which seeds the third researcher into demo, records no redemption.
+    which seeds the researchers into demo, records no redemption.
     """
-    status, _ = request(cluster, pod, "PUT", launch_url(THIRD, "demo"), spawner_token(cluster))
+    status, _ = request(cluster, pod, "PUT", launch_url(subject, "demo"), spawner_token(cluster))
     if status != 403:
         assert status == 200
         return
-    code = _invite(cluster, pod, console, "researcher-three")
-    status, answer = _redeem(cluster, pod, _console_token(cluster, pod, "researcher-three"), code)
+    code = _invite(cluster, pod, console, username)
+    status, answer = _redeem(cluster, pod, _console_token(cluster, pod, username), code)
     assert status == 200, answer
 
 
@@ -177,7 +177,7 @@ def _readd_third(cluster: Cluster, pod: str, console: str) -> None:
 def platform(cluster: Cluster, probe_image: str) -> Iterator[Platform]:
     with probe(cluster, "hw-operations-probe", probe_image) as pod:
         console = _console_token(cluster, pod)
-        _readd_third(cluster, pod, console)
+        _ensure_member(cluster, pod, console, THIRD, "researcher-three")
         try:
             yield Platform(
                 cluster,
@@ -187,11 +187,19 @@ def platform(cluster: Cluster, probe_image: str) -> Iterator[Platform]:
                 console,
             )
         finally:
-            for subject in (FIRST, THIRD):
+            # The second researcher's session is launched by a test; a failing test leaves it.
+            for subject in (FIRST, SECOND, THIRD):
                 request(cluster, pod, "DELETE", launch_url(subject, "demo"), spawner_token(cluster))
 
 
-def _mcp(platform: Platform, url: str, token: str, tool: str, **arguments: Any) -> tuple[int, Any]:  # noqa: ANN401
+def _mcp(
+    platform: Platform,
+    url: str,
+    token: str,
+    tool: str,
+    /,
+    **arguments: Any,  # noqa: ANN401
+) -> tuple[int, Any]:
     body = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -304,8 +312,8 @@ def test_a_member_rejoins_by_an_invitation_bound_to_their_verified_email(
     # other cluster tests rely on, as it was.
     assert claims(second)["email"] == _email("researcher-two")
     assert claims(second)["email_verified"] is True
-    # The second researcher, whom no other test in this module uses, leaves demo; an
-    # earlier run may have left them out already.
+    # The second researcher, whose membership the other tests of this module set up
+    # themselves, leaves demo; an earlier run may have left them out already.
     status, removed = request(
         platform.cluster,
         platform.pod,
@@ -330,6 +338,81 @@ def test_a_member_rejoins_by_an_invitation_bound_to_their_verified_email(
     assert (entry["actor"], entry["outcome"]) == (researcher(SECOND), "applied")
     assert code not in str(journal)
     assert _email("researcher-two") not in str(journal)
+
+
+def test_a_session_requests_an_allocation_that_an_administrator_denies(
+    platform: Platform,
+) -> None:
+    _ensure_member(platform.cluster, platform.pod, platform.console, SECOND, "researcher-two")
+    second = _tokens(platform.cluster, platform.pod, SECOND, "researcher-two")
+    change = {
+        "kind": "allocation.request",
+        "project": "demo",
+        "category": "compute",
+        "amount": "61",
+    }
+    status, proposed = _mcp(
+        platform,
+        CONTROL,
+        second.control,
+        "propose_platform_change",
+        project_id="demo",
+        tool="submit_platform_change",
+        arguments={"change": change},
+    )
+    assert status == 200, proposed
+    assert proposed["result"]["isError"] is False, proposed
+    assert proposed["result"]["structuredContent"]["platform_change"]["deciding_role"] == (
+        "administrator"
+    )
+    operation = str(uuid.uuid4())
+    # The operation binding, which a Heartwood gateway adds, names the session's project.
+    status, submitted = _mcp(
+        platform,
+        CONTROL,
+        second.control,
+        "submit_platform_change",
+        project_id="demo",
+        operation_id=operation,
+        change=change,
+    )
+    assert status == 200, submitted
+    queued = submitted["result"]["structuredContent"]
+    assert (queued["status"], queued["project_context_id"]) == ("queued", second.session)
+    request_id = int(queued["backend_operation_ref"].removeprefix("request-"))
+
+    status, denied = request(
+        platform.cluster,
+        platform.pod,
+        "POST",
+        f"{CONTROL}/v1/requests/{request_id}/decision",
+        platform.console,
+        {"decision": "deny"},
+    )
+
+    assert status == 200, denied
+    status, observed = _mcp(
+        platform,
+        CONTROL,
+        second.control,
+        "get_platform_change",
+        project_id="demo",
+        operation_id=operation,
+    )
+    assert status == 200, observed
+    assert observed["result"]["structuredContent"]["status"] == "denied"
+    status, journal = request(
+        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", platform.console
+    )
+    assert status == 200, journal
+    # The journal entries are found by the gateway's operation identifier and session.
+    (waiting,) = [entry for entry in journal["entries"] if entry["operation_id"] == operation]
+    assert (waiting["outcome"], waiting["channel"], waiting["session"]) == (
+        "waiting",
+        "agent",
+        second.session,
+    )
+    assert journal["entries"][-1]["request"] == waiting["sequence"]
 
 
 def test_a_project_token_makes_no_direct_change_and_reads_no_journal(platform: Platform) -> None:

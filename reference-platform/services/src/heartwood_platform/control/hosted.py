@@ -174,6 +174,28 @@ def _jobs_destination(origin: str) -> str:
     )
 
 
+def _control_destination(origin: str) -> str:
+    """The control service's request tools, an operation service decided by other people.
+
+    The planning tools share its origin and its token; the researcher enables the request
+    tools as a research service like any other destination.
+    """
+    return _destination(
+        {
+            "service_id": "heartwood-control",
+            "origin": origin,
+            "tools": ["submit_platform_change", "withdraw_platform_change"],
+            "observation_tool": "get_platform_change",
+        },
+        {"scope": "svc-control", "audience": "heartwood-control"},
+        operations={
+            "capabilities_tool": "describe_platform_operations",
+            "proposal_tool": "propose_platform_change",
+            "cancel_tool": "withdraw_platform_change",
+        },
+    )
+
+
 class HostedGateway:
     """Render the files of the hosted gateway of one session."""
 
@@ -370,6 +392,7 @@ class HostedGateway:
                     "planning.token_exchange",
                     {"scope": "svc-control", "audience": "heartwood-control"},
                 ),
+                _control_destination(settings.control_url),
                 "" if settings.data_url is None else _catalog_destination(settings.data_url),
                 "" if settings.jobs_url is None else _jobs_destination(settings.jobs_url),
             ]

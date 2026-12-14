@@ -135,12 +135,24 @@ def _refusal(result: dict[str, Any]) -> str:
     return str(result["content"][0]["text"])
 
 
-def test_tools_are_listed_read_only(researcher: Researcher) -> None:
+def test_tools_are_listed_with_their_annotations(researcher: Researcher) -> None:
     status, answer = researcher.call(researcher.tokens["demo"]["control"], "tools/list", {})
     assert status == 200, answer
-    tools = answer["result"]["tools"]
-    assert sorted(tool["name"] for tool in tools) == ["estimate_workload", "get_budgets"]
-    assert all(tool["annotations"]["readOnlyHint"] is True for tool in tools)
+    # Each tool's read-only and destructive hints; a submission and a withdrawal change
+    # state, and a withdrawal ends a waiting request.
+    hints = {
+        tool["name"]: (tool["annotations"]["readOnlyHint"], tool["annotations"]["destructiveHint"])
+        for tool in answer["result"]["tools"]
+    }
+    assert hints == {
+        "describe_platform_operations": (True, False),
+        "estimate_workload": (True, False),
+        "get_budgets": (True, False),
+        "get_platform_change": (True, False),
+        "propose_platform_change": (True, False),
+        "submit_platform_change": (False, False),
+        "withdraw_platform_change": (False, True),
+    }
 
 
 def test_plan_is_priced_from_the_chart_price_sheet(researcher: Researcher) -> None:

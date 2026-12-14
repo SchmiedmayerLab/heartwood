@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS request_proposal (
 CREATE TABLE IF NOT EXISTS platform_request (
     requester TEXT NOT NULL,
     operation_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('request', 'withdrawal', 'absent')),
+    kind TEXT NOT NULL CHECK (kind IN ('request', 'withdrawal', 'absent', 'refused')),
     sequence INTEGER UNIQUE,
     project_id TEXT,
     channel TEXT,
@@ -122,9 +122,25 @@ CREATE TABLE IF NOT EXISTS platform_request (
     submitted_at TEXT,
     expires_at TEXT,
     target TEXT,
+    -- The HTTP status of a refused submission, whose reason the reason column holds.
+    refusal_status INTEGER,
     PRIMARY KEY (requester, operation_id)
 ) STRICT
 """
+
+
+class IdentifierError(OperationRefusedError):
+    """An operation identifier that names other content, or one reported as never received."""
+
+    def __init__(self, problem: Literal["conflict", "not-received"]) -> None:
+        """Refuse an identifier for a reason that only another identifier resolves."""
+        super().__init__(
+            409,
+            "operation identifier conflict"
+            if problem == "conflict"
+            else "the operation identifier was reported as not received",
+        )
+        self.problem = problem
 
 
 class _Change(BaseModel):
@@ -437,19 +453,26 @@ class Requests:
         recorded = _dump(change)
         named = self._named(change)
         now = self._clock()
+        digest = self._change_digest(recorded)
         refusal: OperationRefusedError | None = None
         with self._registry.change() as state:
             self._expire(state, now)
+            identified: str | None = None
             try:
                 found.bind_session(state)
-                operation_id = self._operation_id(found, body.operation_id)
+                operation_id = identified = self._operation_id(found, body.operation_id)
                 existing = self._load(state, found.subject, operation_id)
+                if existing == "refused":
+                    # The same submission is refused again, as it was, without a new entry.
+                    raise self._earlier_refusal(state, found.subject, operation_id, digest)
                 if existing is not None:
-                    return self._repeated(existing, self._change_digest(recorded))
+                    return self._repeated(existing, digest)
                 self._scope(found, change)
                 assessment = self._assess(change, found.subject, named, state)
                 proposal = self._proposal(state, found.subject, recorded, assessment, now)
                 self._limit(state, found)
+            except _EarlierRefusalError as earlier:
+                raise earlier.refusal from None
             except OperationRefusedError as refused:
                 refusal = refused
                 self._append(
@@ -460,6 +483,14 @@ class Requests:
                     reason=refused.reason,
                     operation_id=body.operation_id,
                 )
+                if identified is not None and not isinstance(refused, IdentifierError):
+                    # The refusal stays observable under its identifier, so reading the
+                    # operation again reports it and records no never-received identifier.
+                    state.connection.execute(
+                        "INSERT INTO platform_request (requester, operation_id, kind,"
+                        " change_sha256, reason, refusal_status) VALUES (?, ?, 'refused', ?, ?, ?)",
+                        (found.subject, identified, digest, refused.reason, refused.status),
+                    )
             if refusal is None:
                 sequence = self._append(
                     state,
@@ -482,7 +513,7 @@ class Requests:
                         found.channel,
                         found.session,
                         canonical_json(recorded),
-                        self._change_digest(recorded),
+                        digest,
                         named,
                         assessment.deciding_role,
                         canonical_json(assessment.basis),
@@ -559,11 +590,9 @@ class Requests:
                     (found.subject, operation_id),
                 ).fetchone()[0]
                 if existing == "absent":
-                    raise OperationRefusedError(
-                        409, "the operation identifier was reported as not received"
-                    )
+                    raise IdentifierError("not-received")
                 if existing != "withdrawal" or target != body.target_operation_id:
-                    raise OperationRefusedError(409, "operation identifier conflict")
+                    raise IdentifierError("conflict")
                 return self._observed(state, found.subject, operation_id, existing)
             request = self._load(state, found.subject, body.target_operation_id)
             if not isinstance(request, PlatformRequest):
@@ -944,26 +973,53 @@ class Requests:
 
     def _repeated(
         self,
-        existing: PlatformRequest | Literal["withdrawal", "absent"],
+        existing: PlatformRequest | Literal["withdrawal", "absent", "refused"],
         change_sha256: str,
     ) -> PlatformRequest:
         if existing == "absent":
-            raise OperationRefusedError(
-                409, "the operation identifier was reported as not received"
-            )
-        if existing == "withdrawal" or existing.change_sha256 != change_sha256:
-            raise OperationRefusedError(409, "operation identifier conflict")
+            raise IdentifierError("not-received")
+        if existing in ("withdrawal", "refused") or (
+            isinstance(existing, PlatformRequest) and existing.change_sha256 != change_sha256
+        ):
+            raise IdentifierError("conflict")
+        assert isinstance(existing, PlatformRequest)
         return existing
+
+    @staticmethod
+    def _earlier_refusal(
+        state: RegistryState, requester: str, operation_id: str, change_sha256: str
+    ) -> Exception:
+        """Return the refusal of an earlier submission under the identifier, or a conflict."""
+        row = state.connection.execute(
+            "SELECT change_sha256, refusal_status, reason FROM platform_request"
+            " WHERE requester = ? AND operation_id = ?",
+            (requester, operation_id),
+        ).fetchone()
+        if row[0] != change_sha256:
+            return IdentifierError("conflict")
+        # The identifier stays spent on the refused submission, so a new attempt needs another.
+        return _EarlierRefusalError(
+            OperationRefusedError(
+                int(row[1]),
+                f"{row[2]}; the operation identifier is spent, so submit again under a new one",
+            )
+        )
 
     def _observed(
         self,
         state: RegistryState,
         requester: str,
         operation_id: str,
-        existing: PlatformRequest | Literal["withdrawal", "absent"],
+        existing: PlatformRequest | Literal["withdrawal", "absent", "refused"],
     ) -> Observed:
         if existing == "absent":
             return Observed(operation_id, "failed", "The service never received this operation.")
+        if existing == "refused":
+            reason = state.connection.execute(
+                "SELECT reason FROM platform_request WHERE requester = ? AND operation_id = ?",
+                (requester, operation_id),
+            ).fetchone()[0]
+            return Observed(operation_id, "denied", str(reason))
         if existing == "withdrawal":
             target = state.connection.execute(
                 "SELECT target FROM platform_request WHERE requester = ? AND operation_id = ?",
@@ -971,9 +1027,14 @@ class Requests:
             ).fetchone()[0]
             request = self._load(state, requester, target)
             assert isinstance(request, PlatformRequest)
-            return Observed(
-                operation_id, "completed", f"The request {target} is {request.state}.", request
+            # The withdrawal completed either way; its reason says whether it withdrew the
+            # request, which a request decided before it arrived keeps.
+            reason = (
+                f"The request {target} is withdrawn."
+                if request.state == "withdrawn"
+                else f"The request {target} was already {request.state}; nothing was withdrawn."
             )
+            return Observed(operation_id, "completed", reason, request)
         reason = {
             "waiting": f"The request waits for the decision of an {existing.deciding_role}.",
             "applied": "A decider approved the request, and it was applied.",
@@ -985,7 +1046,7 @@ class Requests:
 
     def _load(
         self, state: RegistryState, requester: str, operation_id: str
-    ) -> PlatformRequest | Literal["withdrawal", "absent"] | None:
+    ) -> PlatformRequest | Literal["withdrawal", "absent", "refused"] | None:
         row = state.connection.execute(
             f"SELECT kind, {_COLUMNS} FROM platform_request"
             " WHERE requester = ? AND operation_id = ?",
@@ -1116,3 +1177,11 @@ def _digest(value: object) -> str:
 
 def _article(role: str) -> str:
     return "an owner" if role == "owner" else "a researcher"
+
+
+class _EarlierRefusalError(Exception):
+    """Carries the recorded refusal of a repeated submission past the journaling handler."""
+
+    def __init__(self, refusal: OperationRefusedError) -> None:
+        super().__init__(refusal.reason)
+        self.refusal = refusal

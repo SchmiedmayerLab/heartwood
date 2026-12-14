@@ -566,7 +566,9 @@ def test_a_withdrawal_repeats_its_outcome_and_leaves_a_decided_request(
     _decide(platform, _OWNER, request["request"], "deny")
     body = {"operation_id": "withdrawal-1", "target_operation_id": "operation-1"}
     first = platform.client.post("/v1/requests/withdrawals", json=body, headers=console)
-    assert first.json()["reason"] == "The request operation-1 is denied."
+    assert first.json()["reason"] == (
+        "The request operation-1 was already denied; nothing was withdrawn."
+    )
     assert platform.client.post("/v1/requests/withdrawals", json=body, headers=console).json() == (
         first.json()
     )

@@ -667,6 +667,7 @@ Resource limits state the run time limit as the metric `duration` in seconds, an
 A `platform_change`, `heartwood.platform-change.v1`, describes a registry change that a person other than the requester decides: its `kind`, the project, the exact `change`, its `effects`, the `deciding_role`, the `registry_revision` and the `basis` it was proposed against, and its validity.
 The platform refuses a submission whose `basis` changed since the proposal, because the gateway sends the reviewed call without the proposal.
 Such a request is observed as `queued` while it waits, `completed` when it was approved and applied, `denied`, `cancelled` when it was withdrawn, and `failed` when it expired.
+A submission that the platform refuses is reported as `denied` with the reason, and the observation tool reports the same for its identifier, because the gateway reads the operation again for the result release; a tool error leaves the outcome unknown, and the gateway then reconciles it through the observation tool.
 
 ```mermaid
 sequenceDiagram
