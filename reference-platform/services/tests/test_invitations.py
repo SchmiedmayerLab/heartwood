@@ -429,7 +429,14 @@ def test_replacement_and_redemption_compete_in_the_registry(
         )
     else:
         assert other.status_code == 409
-        assert "stale" in other.json()["error"]
+        assert other.json() == {"error": "the invitation was already redeemed"}
+        with platform.registry.change() as state:
+            row = state.connection.execute(
+                "SELECT code_sha256, state FROM invitation WHERE id = ?", (original["id"],)
+            ).fetchone()
+            assert row == (hashlib.sha256(original["code"].encode()).hexdigest(), "redeemed")
+        assert platform.journal.entries()[-1]["reason"] == "no open invitation"
+        assert original["code"] not in _journal_text(platform)
     with platform.registry.change() as state:
         assert state.role(_OUTSIDER, "demo") == "researcher"
         assert state.member_since(_OUTSIDER, "demo") == state.revision()
@@ -440,6 +447,132 @@ def test_replacement_and_redemption_compete_in_the_registry(
         )
         == 1
     )
+
+
+def test_redeemed_outcome_requires_the_issuers_exact_unused_replacement_review(
+    platform: Platform,
+) -> None:
+    original = _invite(platform, _OWNER).json()["invitation"]
+    second = _invite(platform, _OWNER).json()["invitation"]
+    operation = {"kind": "invitation.replace", "project": "demo", "invitation": original["id"]}
+    headers = platform.console(_OWNER)
+    review = platform.client.post("/v1/operations/proposals", headers=headers, json=operation)
+    confirmation = {"operation": operation, "proposal_sha256": review.json()["proposal_sha256"]}
+    for item, subject in ((original, _OUTSIDER), (second, "another-subject")):
+        assert (
+            _redeem(platform, subject, item["code"], email=_EMAIL, email_verified=True).status_code
+            == 200
+        )
+
+    for caller, body in (
+        (platform.console(_ADMIN), confirmation),
+        ({**headers, "x-heartwood-interface": "cli"}, confirmation),
+        (headers, {**confirmation, "operation": {**operation, "invitation": second["id"]}}),
+        (headers, {**confirmation, "proposal_sha256": "0" * 64}),
+    ):
+        refused = platform.client.post("/v1/operations", headers=caller, json=body)
+        assert refused.status_code == 409
+        assert "stale" in refused.json()["error"]
+    conflict = platform.client.post("/v1/operations", headers=headers, json=confirmation)
+    assert conflict.json() == {"error": "the invitation was already redeemed"}
+    replay = platform.client.post("/v1/operations", headers=headers, json=confirmation)
+    assert replay.status_code == 409
+    assert "stale" in replay.json()["error"]
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["first-launch", "previous-session"])
+def test_removal_finishes_old_cleanup_before_the_rejoined_members_launch(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    previous = platform.launch(_BOB, "demo")["session"] if existing else None
+    invitation = _invite(platform, _OWNER).json()["invitation"]
+    operation = {"kind": "member.remove", "project": "demo", "researcher": _id(_BOB)}
+    headers = platform.console(_OWNER)
+    review = platform.client.post("/v1/operations/proposals", headers=headers, json=operation)
+    confirmation = {"operation": operation, "proposal_sha256": review.json()["proposal_sha256"]}
+    accepted, resume = Event(), Event()
+    revoke = platform.operations._revoke
+
+    def paused(subject: str, project: str) -> bool:
+        accepted.set()
+        assert resume.wait(10)
+        return revoke(subject, project)
+
+    monkeypatch.setattr(platform.operations, "_revoke", paused)
+    # Retain the actual per-session lock so the competing launch can detect contention.
+    with platform.launches.serialized(_BOB, "demo"):
+        lock = platform.launches._locks[(_BOB, "demo")]
+    with ThreadPoolExecutor(1) as pool:
+        removal = pool.submit(
+            platform.client.post, "/v1/operations", headers=headers, json=confirmation
+        )
+        try:
+            assert accepted.wait(5)
+            assert (
+                _redeem(
+                    platform, _BOB, invitation["code"], email=_EMAIL, email_verified=True
+                ).status_code
+                == 200
+            )
+
+            # If cleanup does not hold the lock, finish the new launch before letting
+            # cleanup run. Otherwise release cleanup first so the waiting launch can proceed.
+            if lock.acquire(blocking=False):
+                lock.release()
+            else:
+                resume.set()
+            current = platform.launch(_BOB, "demo")["session"]
+        finally:
+            resume.set()
+        receipt = removal.result(10).json()
+
+    assert current != previous
+    session = platform.registry.session(_BOB, "demo")
+    assert session is not None
+    assert session.id == current
+    assert f"/api/v1/namespaces/hw-s-{current}" in platform.kubernetes.objects
+    assert current not in platform.inference.settlements
+    if previous is not None:
+        assert previous in platform.inference.settlements
+    assert receipt["outcome"] == "applied"
+    assert receipt["revoked"] is True
+    applied = platform.journal.entries()[receipt["sequence"]]
+    decision = platform.journal.entries()[applied["decision"]]
+    assert (
+        decision["proposal_sha256"] == receipt["proposal_sha256"] == confirmation["proposal_sha256"]
+    )
+    assert decision["outcome"] == "accepted"
+    replay = platform.client.post("/v1/operations", headers=headers, json=confirmation)
+    assert replay.status_code == 409
+    assert platform.registry.is_member(_BOB, "demo")
+
+
+def test_rejoining_after_failed_removal_cannot_relaunch_the_retiring_session(
+    platform: Platform,
+) -> None:
+    previous = platform.launch(_BOB, "demo")["session"]
+    invitation = _invite(platform, _OWNER).json()["invitation"]
+    failure = ("DELETE", f"/api/v1/namespaces/hw-s-{previous}")
+    platform.kubernetes.failing.add(failure)
+    removed = platform.confirm(
+        {"kind": "member.remove", "project": "demo", "researcher": _id(_BOB)},
+        headers=platform.console(_OWNER),
+    ).json()
+    assert removed["outcome"] == "failed"
+    assert removed["revoked"] is False
+    assert (
+        _redeem(platform, _BOB, invitation["code"], email=_EMAIL, email_verified=True).status_code
+        == 200
+    )
+    change = {"kind": "session.launch", "project": "demo"}
+    refused = platform.confirm(change, headers=platform.console(_BOB))
+    assert refused.status_code == 503
+    assert refused.json() == {"error": "the session is being deleted"}
+    platform.kubernetes.failing.remove(failure)
+    platform.launches.reconcile_grants()
+    launched = platform.confirm(change, headers=platform.console(_BOB))
+    assert launched.status_code == 200
+    assert launched.json()["session"] != previous
 
 
 @pytest.mark.parametrize("changed", ["expired", "rotated"])

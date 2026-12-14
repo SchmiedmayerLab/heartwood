@@ -62,6 +62,13 @@ def direct_basis(
     )
 
 
+def replacement_slot(
+    caller: ConsoleUser, project: str, invitation: str, version: str | None
+) -> str:
+    """Identify the reviewed replacement even if redemption changes the registry revision."""
+    return "direct:" + digest([caller.interface, project, invitation, version])
+
+
 def issue_direct(
     state: RegistryState,
     caller: ConsoleUser,
@@ -69,13 +76,15 @@ def issue_direct(
     now: datetime,
     *,
     session_operation: dict[str, object] | None = None,
+    slot: str = "direct",
 ) -> tuple[str, str]:
     """Keep the same review across projection polls until it expires or is consumed.
 
     Each session control has one slot. Explicit administrative proposals share a
     bounded set so reviews in different tabs do not overwrite each other.
     """
-    slot = "" if session_operation is None else digest([caller.interface, session_operation])
+    if session_operation is not None:
+        slot = digest([caller.interface, session_operation])
     db = state.connection
     row = db.execute(
         "SELECT proposal_sha256, valid_until FROM direct_proposal"
@@ -91,10 +100,17 @@ def issue_direct(
         "INSERT INTO direct_proposal VALUES (?, ?, ?, ?, ?)",
         (caller.subject, slot, basis, quote, until),
     )
+    scope = "direct*" if session_operation is None else slot
     db.execute(
-        "DELETE FROM direct_proposal WHERE requester = ? AND slot = ? AND rowid NOT IN"
-        " (SELECT rowid FROM direct_proposal WHERE requester = ? AND slot = ?"
+        "DELETE FROM direct_proposal WHERE requester = ? AND slot GLOB ? AND rowid NOT IN"
+        " (SELECT rowid FROM direct_proposal WHERE requester = ? AND slot GLOB ?"
         " ORDER BY valid_until DESC, rowid DESC LIMIT ?)",
-        (caller.subject, slot, caller.subject, slot, 1 if slot else PROPOSALS_PER_REQUESTER),
+        (
+            caller.subject,
+            scope,
+            caller.subject,
+            scope,
+            PROPOSALS_PER_REQUESTER if session_operation is None else 1,
+        ),
     )
     return quote, until

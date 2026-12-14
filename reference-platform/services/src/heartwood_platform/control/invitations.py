@@ -184,6 +184,17 @@ class Invitations:
         ).fetchone()
         return None if row is None else str(row[0])
 
+    def redeemed_version(
+        self, state: RegistryState, project: str, invitation: str, issuer: str
+    ) -> str | None:
+        """Identify the redeemed code only for its issuer in this project."""
+        row = state.connection.execute(
+            "SELECT code_sha256 FROM invitation WHERE id = ? AND project_id = ?"
+            " AND inviter = ? AND state = 'redeemed'",
+            (invitation, project, issuer),
+        ).fetchone()
+        return None if row is None else str(row[0])
+
     def replace(self, state: RegistryState, project: str, invitation: str, issuer: str) -> Issued:
         """Rotate the digest in place, preserving the recipient, role and original expiry."""
         self.expire(state, self._clock())
@@ -194,12 +205,7 @@ class Invitations:
             (_digest(code), invitation, project, issuer),
         ).fetchone()
         if row is None:
-            redeemed = state.connection.execute(
-                "SELECT 1 FROM invitation WHERE id = ? AND project_id = ?"
-                " AND inviter = ? AND state = 'redeemed'",
-                (invitation, project, issuer),
-            ).fetchone()
-            if redeemed is not None:
+            if self.redeemed_version(state, project, invitation, issuer) is not None:
                 raise InvitationRedeemedError(invitation)
             raise LookupError(invitation)
         return Issued(invitation, code, datetime.fromisoformat(row[0]))

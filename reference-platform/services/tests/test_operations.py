@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -811,39 +813,34 @@ def test_only_administrators_read_the_journal(platform_demo: Platform) -> None:
 
 
 def test_launch_that_passed_the_membership_check_is_revoked_by_the_removal(
-    platform_demo: Platform,
+    platform_demo: Platform, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A removal that commits after a launch saw the membership revokes that launch."""
+    """The removal reviews and revokes a launch that already holds the session lock."""
     platform = platform_demo
-    registry = platform.launches._registry
-    original = registry.project
-    pool = ThreadPoolExecutor(max_workers=1)
-    removals: list[Future[Any]] = []
+    admitted, reviewing = Event(), Event()
+    project = platform.registry.project
+    serialized = platform.launches.serialized
 
-    def project(subject: str, project_id: str) -> Project:
-        found = original(subject, project_id)
-        if subject == _BOB and not removals:
-            removals.append(
-                pool.submit(
-                    _run,
-                    platform,
-                    _OWNER,
-                    kind="member.remove",
-                    project="demo",
-                    researcher=_id(_BOB),
-                )
-            )
-            # The removal commits while this launch continues with the membership it saw.
-            deadline = time.monotonic() + 10
-            while platform.registry.is_member(_BOB, "demo"):
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
+    def pause_admitted_launch(subject: str, project_id: str) -> Project:
+        found = project(subject, project_id)
+        admitted.set()
+        assert reviewing.wait(5)
         return found
 
-    registry.project = project  # type: ignore[method-assign, assignment]
-    launched = platform.launch(_BOB, "demo")
-    removed = removals[0].result(10)
-    pool.shutdown()
+    @contextmanager
+    def observed_lock(subject: str, project_id: str) -> Iterator[None]:
+        if admitted.is_set():
+            reviewing.set()
+        with serialized(subject, project_id):
+            yield
+
+    monkeypatch.setattr(platform.registry, "project", pause_admitted_launch)
+    monkeypatch.setattr(platform.launches, "serialized", observed_lock)
+    with ThreadPoolExecutor(1) as pool:
+        launch = pool.submit(platform.launch, _BOB, "demo")
+        assert admitted.wait(5)
+        removed = _run(platform, _OWNER, kind="member.remove", project="demo", researcher=_id(_BOB))
+        launched = launch.result(10)
 
     assert removed.json()["revoked"] is True
     assert not platform.registry.is_member(_BOB, "demo")

@@ -179,7 +179,8 @@ It applies the same authorization, recent sign-in and registry checks as the ope
 `session.delete` also removes the volume claim.
 `member.remove` deletes the membership and marks the member's session in the project for revocation in one transaction, then revokes the session: it removes the namespace with the OpenShell gateway and the sandboxes, which deletes the member's session workspace in that project, settles and deletes the LiteLLM keys, deletes the gateway Secret and ServiceAccount, removes the redirect URI and deletes the session record.
 The removal, and the revocation at start, delete the gateway's pod, route, Service and volume claim `hw-home-<session>` with it.
-A launch checks the membership under the session's lock, so a launch that saw the membership before the removal is revoked after it.
+Removal holds the session lock from confirmation through cleanup, so it revokes a launch already admitted under the old membership.
+A member who rejoins can start a new session once the old session has been revoked.
 Keycloak still issues and accepts the former member's exchanged tokens until they expire, because it does not consult the registry; the control, data and job services check membership with the registry on every call and refuse them.
 
 #### Hosted Gateways
@@ -330,8 +331,10 @@ Decision, withdrawal and expiry remove the address from the stored request and i
 Removed values are overwritten in the database file.
 The issuer can submit `invitation.replace` with the project and invitation identifier while they retain owner or administrator access.
 For an open invitation, the operation invalidates the previous code and returns the replacement once, with the same identifier, recipient, role and expiry.
-In the response to `invitation.replace`, only the issuer with current authority receives HTTP 409 if the invitation was already redeemed.
-Other callers with permission to manage members receive the same HTTP 404 as for a missing, expired or revoked invitation.
+In the response to `invitation.replace`, only the issuer with current authority receives HTTP 409 with the already-redeemed reason.
+This includes confirmation of an unexpired replacement review when the reviewed code was redeemed in the meantime.
+When reviewing a replacement, other callers with permission to manage members receive the same HTTP 404 as for a missing, expired or revoked invitation.
+Confirmation with a mismatched or expired review returns the ordinary stale-proposal response.
 An invitation is valid for `control.invitations.lifetimeHours`, 72 by default.
 `invitation.revoke` with the `invitation` identifier revokes an open invitation of the project, for its owners and administrators, and `GET /v1/projects/{project}/invitations` lists the open ones to them with their identifier, role, `email_bound`, inviter and expiry, without codes or addresses.
 

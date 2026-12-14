@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -47,7 +48,12 @@ from heartwood_platform.control.journal import Channel, Journal, Outcome
 from heartwood_platform.control.launch import LaunchService, NoSessionError
 from heartwood_platform.control.litellm import InferenceGatewayError
 from heartwood_platform.control.openshell import ProviderError
-from heartwood_platform.control.proposals import ProposalDigest, direct_basis, issue_direct
+from heartwood_platform.control.proposals import (
+    ProposalDigest,
+    direct_basis,
+    issue_direct,
+    replacement_slot,
+)
 from heartwood_platform.control.registry import (
     NotAMemberError,
     Project,
@@ -454,11 +460,11 @@ class Operations:
         actor = self._researcher_id(caller.subject)
         target = self._target(operation, caller, actor)
         if (
-            isinstance(operation, _SessionOperation)
+            isinstance(operation, (_SessionOperation, RemoveMember))
             and target is not None
             and isinstance(caller, ConsoleUser)
         ):
-            # A delete or launch must not replace the reviewed session after acceptance.
+            # Keep the reviewed session stable through acceptance and external cleanup.
             with self._launches.serialized(target, operation.project):
                 gateway = self._observed_gateway(operation, caller, actor, target)
                 return self._apply(
@@ -576,7 +582,7 @@ class Operations:
         target: str,
         state: RegistryState,
         gateway: ReviewedGateway,
-    ) -> tuple[tuple[str, ...], str]:
+    ) -> tuple[tuple[str, ...], str, str | None]:
         change = operation.model_dump(mode="json", exclude_none=True)
         session_id = None
         invitation_version = None
@@ -606,7 +612,7 @@ class Operations:
             invitation_version = self.invitations.open_version(
                 state, operation.project, operation.invitation
             )
-        return effects, direct_basis(
+        basis = direct_basis(
             state,
             caller,
             change,
@@ -615,13 +621,22 @@ class Operations:
             invitation_version=invitation_version,
             gateway=gateway if isinstance(operation, _SessionOperation) else None,
         )
+        return effects, basis, invitation_version
 
     def propose(self, operation: Operation, caller: Researcher | ConsoleUser) -> dict[str, object]:
         """Check the operation under a savepoint and retain only its review."""
         actor = self._researcher_id(caller.subject)
         target = self._target(operation, caller, actor)
         gateway = self._observed_gateway(operation, caller, actor, target)
-        with self._registry.change() as state:
+        # If a launch already holds the lock, review the session it actually creates.
+        with (
+            self._launches.serialized(target, operation.project)
+            if isinstance(operation, RemoveMember)
+            and target is not None
+            and isinstance(caller, ConsoleUser)
+            else nullcontext(),
+            self._registry.change() as state,
+        ):
             state.connection.execute("SAVEPOINT preview")
             refusal = self._refusal(operation, caller, actor, target, state, None, {}, preview=True)
             state.connection.execute("ROLLBACK TO preview")
@@ -630,9 +645,12 @@ class Operations:
                 raise refusal
             assert isinstance(caller, ConsoleUser)
             assert target is not None
-            effects, basis = self._review(operation, caller, target, state, gateway)
+            effects, basis, version = self._review(operation, caller, target, state, gateway)
             change = operation.model_dump(mode="json", exclude_none=True)
-            quote, until = issue_direct(state, caller, basis, self._clock())
+            slot = "direct"
+            if isinstance(operation, ReplaceInvitation):
+                slot = replacement_slot(caller, operation.project, operation.invitation, version)
+            quote, until = issue_direct(state, caller, basis, self._clock(), slot=slot)
         return {
             "operation": change,
             "effects": effects,
@@ -713,16 +731,34 @@ class Operations:
                 raise OperationRefusedError(404, "no such researcher")
             if approval is None and not preview:
                 assert isinstance(caller, ConsoleUser)
-                _, basis = self._review(operation, caller, target, state, gateway)
+                _, basis, _ = self._review(operation, caller, target, state, gateway)
+                redeemed_slot = None
+                if isinstance(operation, ReplaceInvitation) and self.invitations is not None:
+                    version = self.invitations.redeemed_version(
+                        state, operation.project, operation.invitation, caller.subject
+                    )
+                    if version is not None:
+                        redeemed_slot = replacement_slot(
+                            caller, operation.project, operation.invitation, version
+                        )
                 used = state.connection.execute(
-                    "DELETE FROM direct_proposal WHERE requester = ? AND basis = ?"
-                    " AND proposal_sha256 = ? AND valid_until > ?",
-                    (caller.subject, basis, proposal_sha256, self._clock().isoformat()),
-                )
-                if used.rowcount != 1:
+                    "DELETE FROM direct_proposal WHERE requester = ? AND (basis = ? OR slot = ?)"
+                    " AND proposal_sha256 = ? AND valid_until > ? RETURNING basis",
+                    (
+                        caller.subject,
+                        basis,
+                        redeemed_slot,
+                        proposal_sha256,
+                        self._clock().isoformat(),
+                    ),
+                ).fetchone()
+                if used is None:
                     raise OperationRefusedError(
                         409, "the proposal is missing or stale; review the operation again"
                     )
+                if used[0] != basis:
+                    # This review identifies the redeemed code. Only the current basis can mutate.
+                    raise OperationRefusedError(409, "the invitation was already redeemed")
             if operation.kind in REGISTRY_KINDS:
                 details.update(self._change(operation, target, state))
         except OperationRefusedError as refused:

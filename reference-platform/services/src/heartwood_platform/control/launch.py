@@ -321,7 +321,10 @@ class LaunchService:
     def _prepare(
         self, found: Project, subject: str, project: str, *, rotate_model_key: bool = False
     ) -> Launch:
-        existed = self._registry.session(subject, project) is not None
+        with self._registry.change() as state:
+            existed = state.session_id(subject, project) is not None
+            if existed and state.is_retiring(subject, project):
+                raise SessionError("the session is being deleted")
         session = self._registry.session(
             subject, project, create=True, selection=self._dataset_selection(project)
         )
