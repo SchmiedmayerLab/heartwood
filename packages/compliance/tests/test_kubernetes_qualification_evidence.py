@@ -284,6 +284,22 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
         assert steps[name]["if"] == "matrix.stage == 'worker'"
 
 
+def test_the_gateways_stage_on_main_runs_the_real_durations() -> None:
+    job = _workflow("kubernetes-qualification.yml")["jobs"]["cluster"]
+    chart = {step["name"]: step for step in job["steps"]}["Test the installed chart"]
+    # Published images mean a run on main, where #391 requires 30 minutes of open
+    # event streams and a two-hour agent turn; a pull request runs the short form.
+    assert chart["env"]["HEARTWOOD_CONNECTION_SECONDS"] == (
+        "${{ inputs.published-images && 1800 || 360 }}"
+    )
+    assert chart["env"]["HEARTWOOD_TURN_SECONDS"] == (
+        "${{ inputs.published-images && 7200 || 840 }}"
+    )
+    assert job["timeout-minutes"] == (
+        "${{ matrix.stage == 'gateways' && (inputs.published-images && 210 || 75) || 60 }}"
+    )
+
+
 @pytest.mark.parametrize(
     ("required", "results", "passes"),
     [

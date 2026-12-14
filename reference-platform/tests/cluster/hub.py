@@ -33,6 +33,9 @@ SESSION_LABEL = "heartwood.platform/session"
 
 
 def project_url(path: str) -> str:
+    """Return the URL of a Hub path at its project host; a URL stays as it is."""
+    if path.startswith("https://"):
+        return path
     _, _, researcher_id, project, *_ = path.split("/")
     return f"https://{researcher_id}.{project}.projects.heartwood.test{path}"
 

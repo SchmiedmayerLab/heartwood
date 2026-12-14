@@ -334,6 +334,10 @@ class GatewayPods:
                                 "port": WEB_PORT,
                             }
                         ],
+                        # A command can wait minutes for the session's worker, and event
+                        # streams stay open for the whole session, so no request
+                        # timeout of the data plane ends them.
+                        "timeouts": {"request": "0s"},
                     }
                 ],
             },
