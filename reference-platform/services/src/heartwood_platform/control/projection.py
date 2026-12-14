@@ -37,9 +37,10 @@ from heartwood.schemas.platform_projection import (
     SessionStartup,
     SessionState,
 )
-from heartwood_platform.control.effects import SESSION_DELETE_EFFECTS, SESSION_STOP_EFFECTS
-from heartwood_platform.control.gateways import GatewayPods
+from heartwood_platform.common.tokens import ConsoleUser
+from heartwood_platform.control.gateways import GatewayPods, ReviewedGateway
 from heartwood_platform.control.idle import SessionLimits
+from heartwood_platform.control.operations import session_offer
 from heartwood_platform.control.registry import Registry, Session
 
 _FINISHED = frozenset({"Succeeded", "Failed"})
@@ -59,37 +60,17 @@ _STEPS = (
     ("Initialized", "Preparing the gateway"),
     ("Ready", "Starting the gateway"),
 )
-_LAUNCH_FIRST = (
-    "Creates your session in this project and reserves part of the project's inference "
-    "budget for it until the session is deleted.",
-    "Starts the session's gateway. The session opens when the gateway is ready.",
-)
-_LAUNCH = (
-    "Starts the session's gateway with the session's files and settings.",
-    "The session opens when the gateway is ready.",
-)
 
 
-def _offer(kind: str, project: str, effects: tuple[str, ...]) -> OfferedOperation:
-    return OfferedOperation.model_validate(
-        {"operation": {"kind": kind, "project": project}, "effects": effects}
-    )
-
-
-def offered(project: str, state: SessionState | None) -> tuple[OfferedOperation, ...]:
-    """Return the session operations offered in a project for a session in ``state``.
-
-    A project without a session offers its launch; a stopped session its launch and
-    deletion; a stopping one only its deletion; any other its stop and deletion.
-    """
+def offered_kinds(state: SessionState | None) -> tuple[str, ...]:
+    """Return the actions available in the observed gateway state."""
     if state is None:
-        return (_offer("session.launch", project, _LAUNCH_FIRST),)
-    delete = _offer("session.delete", project, SESSION_DELETE_EFFECTS)
+        return ("session.launch",)
     if state == "stopped":
-        return (_offer("session.launch", project, _LAUNCH), delete)
+        return ("session.launch", "session.delete")
     if state == "stopping":
-        return (delete,)
-    return (_offer("session.stop", project, SESSION_STOP_EFFECTS), delete)
+        return ("session.delete",)
+    return ("session.stop", "session.delete")
 
 
 def _time(value: str) -> datetime:
@@ -169,30 +150,59 @@ class Projections:
         self._researcher_id = researcher_id
         self._clock = clock
 
-    def of(self, subject: str) -> PlatformProjection:
+    def of(self, caller: ConsoleUser) -> PlatformProjection:
         """Return the projection of the person with ``subject``."""
+        subject = caller.subject
         now = self._clock()
-        projects = []
+        observations = []
         for project, role, session in self._registry.memberships(subject):
+            pod = None if session is None else self._gateways.pod_object(session.id)
+            gateway = ReviewedGateway.from_pod(pod)
             current = (
                 None
                 if session is None
                 else session_view(
                     session,
-                    self._gateways.pod_object(session.id),
+                    pod,
                     self._limits(project),
                     now,
                     self._gateways.origin(session.id),
                 )
             )
-            projects.append(
-                PlatformProject(
-                    project_id=project,
-                    role=role,
-                    session=current,
-                    operations=offered(project, None if current is None else current.state),
-                )
+            observations.append(
+                (project, role, None if session is None else session.id, current, gateway)
             )
+        projects = []
+        with self._registry.change() as state:
+            for project, role, session_id, current, gateway in observations:
+                if (
+                    state.session_id(subject, project) != session_id
+                    or state.role(subject, project) != role
+                ):
+                    continue
+                offers = tuple(
+                    OfferedOperation.model_validate(
+                        session_offer(
+                            state,
+                            caller,
+                            kind,
+                            project,
+                            None,
+                            session_id,
+                            now,
+                            gateway,
+                        )
+                    )
+                    for kind in offered_kinds(None if current is None else current.state)
+                )
+                projects.append(
+                    PlatformProject(
+                        project_id=project,
+                        role=role,
+                        session=current,
+                        operations=offers,
+                    )
+                )
         return PlatformProjection(
             observed_at=now, researcher=self._researcher_id(subject), projects=tuple(projects)
         )

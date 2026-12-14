@@ -73,6 +73,7 @@ from heartwood_platform.control.launch import (
 from heartwood_platform.control.litellm import InferenceGatewayError
 from heartwood_platform.control.openshell import ProviderError
 from heartwood_platform.control.operations import (
+    ConfirmOperation,
     Operation,
     OperationRefusedError,
     Operations,
@@ -319,9 +320,17 @@ def create_app(
         if operations is None:
             raise AuthenticationError("no platform operations are offered")
         caller = _caller(researchers, request)
-        result = operations.run(_PLATFORM_OPERATION.validate_json(body), caller)
+        confirmed = ConfirmOperation.model_validate_json(body)
+        result = operations.run(
+            confirmed.operation, caller, proposal_sha256=confirmed.proposal_sha256
+        )
         return JSONResponse(
-            {"sequence": result.sequence, "outcome": result.outcome, **result.details}
+            {
+                "sequence": result.sequence,
+                "outcome": result.outcome,
+                "proposal_sha256": confirmed.proposal_sha256,
+                **result.details,
+            }
         )
 
     def propose_operation(request: Request, body: bytes) -> Response:
@@ -329,8 +338,7 @@ def create_app(
             raise AuthenticationError("no platform operations are offered")
         caller = _caller(researchers, request)
         operation = _PLATFORM_OPERATION.validate_json(body)
-        effects = operations.propose(operation, caller)
-        return JSONResponse({"operation": operation.model_dump(mode="json"), "effects": effects})
+        return JSONResponse(operations.propose(operation, caller))
 
     def administered(request: Request) -> Response:
         if administration is None:
@@ -351,7 +359,7 @@ def create_app(
         if not isinstance(caller, ConsoleUser):
             return _error(403, "the projects of a person need a console token")
         try:
-            projection = projections.of(caller.subject)
+            projection = projections.of(caller)
         except ValidationError as error:
             # The registry or the gateway settings hold what the projection cannot carry,
             # such as more memberships than it lists or an origin that is not https.

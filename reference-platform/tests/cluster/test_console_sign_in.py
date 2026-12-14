@@ -152,12 +152,17 @@ def test_a_non_member_is_refused_at_the_control_service(cluster: Cluster, pod: s
     # The second researcher is no member of brief; the console forwards, and the control
     # service refuses.
     status, answer = console.change(
-        browser, "/api/operations", {"kind": "session.launch", "project": "brief"}, csrf=token
+        browser,
+        "/api/operations",
+        {"operation": {"kind": "session.launch", "project": "brief"}, "proposal_sha256": "0" * 64},
+        csrf=token,
     )
     assert (status, answer) == (403, {"error": "not a member of the project"})
     # A forged console request that names another researcher's session.
     forged = {"kind": "session.stop", "project": "demo", "researcher": researcher(FIRST)}
-    status, answer = console.change(browser, "/api/operations", forged, csrf=token)
+    status, answer = console.change(
+        browser, "/api/operations", {"operation": forged, "proposal_sha256": "0" * 64}, csrf=token
+    )
     assert (status, answer) == (403, {"error": "the session belongs to another researcher"})
     # The same forged request with a console token sent to the control service directly.
     status, answer = request(
@@ -166,7 +171,7 @@ def test_a_non_member_is_refused_at_the_control_service(cluster: Cluster, pod: s
         "POST",
         f"{CONTROL}/v1/operations",
         console_token(cluster, pod, "researcher-two"),
-        forged,
+        {"operation": forged, "proposal_sha256": "0" * 64},
     )
     assert (status, answer) == (403, {"error": "the session belongs to another researcher"})
 
@@ -199,16 +204,17 @@ def test_an_old_sign_in_is_refused_until_a_fresh_one(cluster: Cluster, pod: str)
     _served(browser)
     console.sign_in(browser)
     status, answer = console.change(
-        browser, "/api/operations", _ALLOCATION, csrf=console.csrf(browser)
+        browser, "/api/operations", console.review(browser, _ALLOCATION), csrf=console.csrf(browser)
     )
     assert status == 200, answer
     waiting = _waiting_request(cluster, pod)
     decision = f"/api/requests/{waiting}/decision"
     # A command line token of the administrator, taken before the bound passes.
     device = device_sign_in(cluster, pod, username="researcher-one", scope="openid svc-console")
+    confirmation = console.review(browser, _ALLOCATION)
     time.sleep(bound + 2)
     status, answer = console.change(
-        browser, "/api/operations", _ALLOCATION, csrf=console.csrf(browser)
+        browser, "/api/operations", confirmation, csrf=console.csrf(browser)
     )
     assert status == 403, answer
     assert answer["code"] == "sign-in-not-recent"
@@ -233,7 +239,7 @@ def test_an_old_sign_in_is_refused_until_a_fresh_one(cluster: Cluster, pod: str)
     assert 'id="kc-form-login"' in page
     console.sign_in(browser, fresh=True)
     status, answer = console.change(
-        browser, "/api/operations", _ALLOCATION, csrf=console.csrf(browser)
+        browser, "/api/operations", console.review(browser, _ALLOCATION), csrf=console.csrf(browser)
     )
     assert status == 200, answer
     status, answer = console.change(

@@ -648,6 +648,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             lambda subject: researcher_id(issuer, subject, researcher_key),
             requests,
             operations.invitations,
+            gateways,
         ),
         requests=requests,
     )

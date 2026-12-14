@@ -30,7 +30,12 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from heartwood_platform.common.tokens import SIGN_IN_NOT_RECENT, ConsoleUser, Researcher
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
-from heartwood_platform.control.effects import operation_effects
+from heartwood_platform.control.effects import operation_effects, session_effects
+from heartwood_platform.control.gateways import (
+    ABSENT_GATEWAY,
+    GatewayReplacedError,
+    ReviewedGateway,
+)
 from heartwood_platform.control.idle import StopReason
 from heartwood_platform.control.invitations import (
     InvitationRedeemedError,
@@ -42,6 +47,7 @@ from heartwood_platform.control.journal import Channel, Journal, Outcome
 from heartwood_platform.control.launch import LaunchService, NoSessionError
 from heartwood_platform.control.litellm import InferenceGatewayError
 from heartwood_platform.control.openshell import ProviderError
+from heartwood_platform.control.proposals import ProposalDigest, direct_basis, issue_direct
 from heartwood_platform.control.registry import (
     NotAMemberError,
     Project,
@@ -205,18 +211,34 @@ _OWNER_KINDS = frozenset(
     {"member.invite", "invitation.revoke", "invitation.replace", "member.remove", "role.set"}
 )
 _NO_OPEN_INVITATION = "no open invitation"
-# Kinds whose effects a proposal states before the console sends them.
-PROPOSED_KINDS = frozenset(
-    {
-        "project.create",
-        "allocation.set",
-        "member.invite",
-        "member.remove",
-        "role.set",
-        "invitation.revoke",
-        "invitation.replace",
-    }
-)
+
+
+class ConfirmOperation(BaseModel):
+    """The exact operation and the control-issued review confirmed by the caller."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    operation: Operation
+    proposal_sha256: ProposalDigest
+
+
+def session_offer(
+    state: RegistryState,
+    caller: ConsoleUser,
+    kind: str,
+    project: str,
+    researcher: str | None,
+    session_id: str | None,
+    now: datetime,
+    gateway: ReviewedGateway,
+) -> dict[str, object]:
+    """Issue the session review alongside the effects that the interfaces display."""
+    operation = {"kind": kind, "project": project}
+    if researcher is not None:
+        operation["researcher"] = researcher
+    effects = session_effects(kind, project, researcher, exists=session_id is not None)
+    basis = direct_basis(state, caller, dict(operation), effects, session_id, gateway=gateway)
+    quote, _ = issue_direct(state, caller, basis, now, session_operation=dict(operation))
+    return {"operation": operation, "effects": effects, "proposal_sha256": quote}
 
 
 def journaled(operation: Mapping[str, object]) -> dict[str, object]:
@@ -278,10 +300,6 @@ def _member_decision(
     if operation.researcher not in (None, actor):
         return Decision(False, "the session belongs to another researcher")
     return _ALLOWED
-
-
-class _ProposalEndedError(Exception):
-    """Ends the transaction of a proposal, which applies nothing."""
 
 
 class OperationRefusedError(Exception):
@@ -426,6 +444,7 @@ class Operations:
         caller: Researcher | ConsoleUser,
         *,
         approval: Approval | None = None,
+        proposal_sha256: str | None = None,
     ) -> Result:
         """Decide and apply an operation, journal it, and return its newest journal entry.
 
@@ -433,11 +452,48 @@ class Operations:
         it requested, and every entry names the request.
         """
         actor = self._researcher_id(caller.subject)
+        target = self._target(operation, caller, actor)
+        if (
+            isinstance(operation, _SessionOperation)
+            and target is not None
+            and isinstance(caller, ConsoleUser)
+        ):
+            # A delete or launch must not replace the reviewed session after acceptance.
+            with self._launches.serialized(target, operation.project):
+                gateway = self._observed_gateway(operation, caller, actor, target)
+                return self._apply(
+                    operation, caller, actor, target, approval, proposal_sha256, gateway
+                )
+        return self._apply(operation, caller, actor, target, approval, proposal_sha256)
+
+    def _observed_gateway(
+        self, operation: Operation, caller: Researcher | ConsoleUser, actor: str, target: str | None
+    ) -> ReviewedGateway:
+        """Read the pod outside the registry transaction, only for an authorized session action."""
+        if not isinstance(operation, _SessionOperation) or target is None:
+            return ABSENT_GATEWAY
+        with self._registry.change() as state:
+            if not authorize(operation, caller, actor, state).allowed:
+                return ABSENT_GATEWAY
+            session_id = state.session_id(target, operation.project)
+        return (
+            self._launches.observed_gateway(session_id)
+            if session_id is not None
+            else ABSENT_GATEWAY
+        )
+
+    def _apply(
+        self,
+        operation: Operation,
+        caller: Researcher | ConsoleUser,
+        actor: str,
+        target: str | None,
+        approval: Approval | None,
+        proposal_sha256: str | None,
+        gateway: ReviewedGateway = ABSENT_GATEWAY,
+    ) -> Result:
         channel: Channel = "agent" if isinstance(caller, Researcher) else caller.interface
         recorded = journaled(operation.model_dump(mode="json"))
-        # The researcher an operation names is resolved before the transaction, which
-        # holds the database's write lock.
-        target = self._target(operation, caller, actor)
         acting = operation.kind in _ACTING_KINDS
 
         def append(
@@ -456,6 +512,9 @@ class Operations:
                 reason=reason,
                 decision=decision,
                 request=None if approval is None else approval.request,
+                proposal_sha256=proposal_sha256
+                if decision is None and outcome in {"applied", "accepted"}
+                else None,
             )
             sequence = entry["sequence"]
             assert isinstance(sequence, int)
@@ -465,7 +524,17 @@ class Operations:
         # this answer carries.
         details: dict[str, object] = {}
         with self._registry.change() as state:
-            refusal = self._refusal(operation, caller, actor, target, state, approval, details)
+            refusal = self._refusal(
+                operation,
+                caller,
+                actor,
+                target,
+                state,
+                approval,
+                details,
+                proposal_sha256=proposal_sha256,
+                gateway=gateway,
+            )
             issued = details.get("invitation")
             if isinstance(issued, dict):
                 recorded["invitation"] = issued["id"]
@@ -498,37 +567,78 @@ class Operations:
             failed = complete("failed", "the revocation failed; the next start retries it")
             return Result(failed, "failed", {"revoked": False})
         assert isinstance(operation, _SessionOperation)
-        return self._session(operation, target, complete)
+        return self._session(operation, target, complete, gateway)
 
-    def propose(self, operation: Operation, caller: Researcher | ConsoleUser) -> tuple[str, ...]:
-        """Decide an operation as ``run`` would and return its effects; nothing is applied.
+    def _review(
+        self,
+        operation: Operation,
+        caller: ConsoleUser,
+        target: str,
+        state: RegistryState,
+        gateway: ReviewedGateway,
+    ) -> tuple[tuple[str, ...], str]:
+        change = operation.model_dump(mode="json", exclude_none=True)
+        session_id = None
+        invitation_version = None
+        if isinstance(operation, (_SessionOperation, RemoveMember)):
+            session_id = state.session_id(target, operation.project)
+        if isinstance(operation, _SessionOperation):
+            effects = session_effects(
+                operation.kind,
+                operation.project,
+                operation.researcher,
+                exists=session_id is not None,
+            )
+        else:
+            allocated = None
+            if isinstance(operation, SetAllocation):
+                allocated = format(
+                    Ledger.allocated(state.connection, operation.project, operation.category), "f"
+                )
+            effects = operation_effects(change, allocated, self._ledger.denomination.unit)
+        if isinstance(operation, InviteMember):
+            if self.invitations is None:
+                raise OperationRefusedError(403, "invitations are not offered")
+            change["email"] = self.invitations.email_digest(operation.email)
+        elif isinstance(operation, (ReplaceInvitation, RevokeInvitation)):
+            if self.invitations is None:
+                raise OperationRefusedError(403, "invitations are not offered")
+            invitation_version = self.invitations.open_version(
+                state, operation.project, operation.invitation
+            )
+        return effects, direct_basis(
+            state,
+            caller,
+            change,
+            effects,
+            session_id,
+            invitation_version=invitation_version,
+            gateway=gateway if isinstance(operation, _SessionOperation) else None,
+        )
 
-        The decision runs in a registry transaction that is always rolled back, so a
-        proposal changes nothing and journals nothing. A refusal is raised as ``run`` would
-        raise it, also for a sign-in older than the bound.
-        """
-        if operation.kind not in PROPOSED_KINDS:
-            raise OperationRefusedError(422, f"the platform proposes no {operation.kind}")
+    def propose(self, operation: Operation, caller: Researcher | ConsoleUser) -> dict[str, object]:
+        """Check the operation under a savepoint and retain only its review."""
         actor = self._researcher_id(caller.subject)
         target = self._target(operation, caller, actor)
-        allocated: str | None = None
-        refusal: OperationRefusedError | None = None
-        try:
-            with self._registry.change() as state:
-                if isinstance(operation, SetAllocation):
-                    allocated = format(
-                        Ledger.allocated(state.connection, operation.project, operation.category),
-                        "f",
-                    )
-                refusal = self._refusal(operation, caller, actor, target, state, None, {})
-                raise _ProposalEndedError
-        except _ProposalEndedError:
-            pass
-        if refusal is not None:
-            raise refusal
-        return operation_effects(
-            operation.model_dump(mode="json"), allocated, self._ledger.denomination.unit
-        )
+        gateway = self._observed_gateway(operation, caller, actor, target)
+        with self._registry.change() as state:
+            state.connection.execute("SAVEPOINT preview")
+            refusal = self._refusal(operation, caller, actor, target, state, None, {}, preview=True)
+            state.connection.execute("ROLLBACK TO preview")
+            state.connection.execute("RELEASE preview")
+            if refusal is not None:
+                raise refusal
+            assert isinstance(caller, ConsoleUser)
+            assert target is not None
+            effects, basis = self._review(operation, caller, target, state, gateway)
+            change = operation.model_dump(mode="json", exclude_none=True)
+            quote, until = issue_direct(state, caller, basis, self._clock())
+        return {
+            "operation": change,
+            "effects": effects,
+            "proposal_sha256": quote,
+            "valid_until": until,
+        }
 
     def platform_stop(self, subject: str, project: str, reason: StopReason, pod: str) -> bool:
         """Stop a session's gateway with the platform as actor, journaled like a person's stop.
@@ -584,6 +694,10 @@ class Operations:
         state: RegistryState,
         approval: Approval | None,
         details: dict[str, object],
+        *,
+        proposal_sha256: str | None = None,
+        preview: bool = False,
+        gateway: ReviewedGateway = ABSENT_GATEWAY,
     ) -> OperationRefusedError | None:
         """Decide an operation and apply a registry change; return why it was refused."""
         try:
@@ -597,6 +711,18 @@ class Operations:
                 self.require_recent_sign_in(caller)
             if target is None:
                 raise OperationRefusedError(404, "no such researcher")
+            if approval is None and not preview:
+                assert isinstance(caller, ConsoleUser)
+                _, basis = self._review(operation, caller, target, state, gateway)
+                used = state.connection.execute(
+                    "DELETE FROM direct_proposal WHERE requester = ? AND basis = ?"
+                    " AND proposal_sha256 = ? AND valid_until > ?",
+                    (caller.subject, basis, proposal_sha256, self._clock().isoformat()),
+                )
+                if used.rowcount != 1:
+                    raise OperationRefusedError(
+                        409, "the proposal is missing or stale; review the operation again"
+                    )
             if operation.kind in REGISTRY_KINDS:
                 details.update(self._change(operation, target, state))
         except OperationRefusedError as refused:
@@ -704,6 +830,7 @@ class Operations:
         operation: _SessionOperation,
         subject: str,
         complete: Callable[..., int],
+        gateway: ReviewedGateway,
     ) -> Result:
         details: dict[str, object] = {}
         try:
@@ -712,9 +839,13 @@ class Operations:
                 details["session"] = session
                 details["origin"] = self._launches.origin(session)
             elif isinstance(operation, StopSession):
-                self._launches.stop(subject, operation.project)
+                self._launches.stop(subject, operation.project, reviewed=gateway)
             else:
-                self._launches.delete(subject, operation.project)
+                self._launches.delete(subject, operation.project, reviewed=gateway)
+        except GatewayReplacedError:
+            reason = "the gateway was stopped or replaced; review the operation again"
+            complete("refused", reason)
+            raise OperationRefusedError(409, reason) from None
         except NoSessionError:
             complete("refused", "no session")
             raise OperationRefusedError(404, "no session") from None

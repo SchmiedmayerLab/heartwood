@@ -570,12 +570,25 @@ def _operate(api: _Console, kind: str, project_id: str) -> None:
         raise PlatformCommandError(
             f"the platform offers no {kind} in {project_id} now; the project {state}"
         )
-    body = _compact(offer.operation.model_dump(mode="json"))
+    body = _compact(
+        {
+            "operation": offer.operation.model_dump(mode="json"),
+            "proposal_sha256": offer.proposal_sha256,
+        }
+    )
     print(api.redact(format_proposal(offer)), file=sys.stderr)
     if not _confirm(f"{_TITLES[kind]} in {project_id}?"):
         print("Nothing was changed.")
         return
-    api.send("/api/operations", body)
+    receipt = api.send("/api/operations", body)
+    sequence = receipt.get("sequence")
+    if (
+        receipt.get("proposal_sha256") != offer.proposal_sha256
+        or receipt.get("outcome") != "applied"
+        or type(sequence) is not int
+        or sequence < 0
+    ):
+        raise PlatformCommandError(f"the console returned an unusable receipt; {_MAY_COMPLETE}")
     print(_OUTCOMES[kind])
     if kind == "session.launch":
         print("Run `heartwood platform sessions` to follow its start.")

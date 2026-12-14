@@ -230,7 +230,9 @@ class _Platform:
                 return httpx.Response(200, json={"requests": self.own_requests})
             return httpx.Response(200, json={"requests": self.requests})
         if request.url.path == "/api/operations":
-            return httpx.Response(200, json={"sequence": 4, "outcome": "accepted"})
+            return httpx.Response(
+                200, json={"sequence": 4, "outcome": "applied", "proposal_sha256": "a" * 64}
+            )
         if request.url.path == "/api/requests/7/decision":
             decision = json.loads(request.content)["decision"]
             state = "applied" if decision == "approve" else "denied"
@@ -762,7 +764,15 @@ def test_a_change_prints_the_offered_proposal_and_sends_it_unchanged_after_confi
     for effect in offer["effects"]:
         assert f"  - {effect}\n" in shown
     assert f"Operation sent to the platform: {operation}\n" in shown
-    assert platform.posts() == [("/api/operations", operation.encode())]
+    assert platform.posts() == [
+        (
+            "/api/operations",
+            json.dumps(
+                {"operation": offer["operation"], "proposal_sha256": offer["proposal_sha256"]},
+                separators=(",", ":"),
+            ).encode(),
+        )
+    ]
 
 
 def test_a_declined_change_sends_nothing(
@@ -922,6 +932,18 @@ def test_a_stale_request_is_not_approved(
 @pytest.mark.parametrize(
     ("answer", "message"),
     [
+        (
+            httpx.Response(
+                200, json={"outcome": "applied", "sequence": 4, "proposal_sha256": "b" * 64}
+            ),
+            "unusable receipt",
+        ),
+        (
+            httpx.Response(
+                200, json={"outcome": "applied", "sequence": True, "proposal_sha256": "a" * 64}
+            ),
+            "unusable receipt",
+        ),
         (httpx.ReadTimeout("slow"), "did not arrive; the change may still complete"),
         (httpx.ReadError("reset"), "did not arrive; the change may still complete"),
         (httpx.RemoteProtocolError("closed"), "did not arrive; the change may still complete"),

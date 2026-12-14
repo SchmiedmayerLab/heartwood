@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Protocol
+from weakref import WeakValueDictionary
 
 import httpx
 from pydantic import BaseModel, ConfigDict
@@ -24,7 +25,7 @@ from pydantic import BaseModel, ConfigDict
 from heartwood.schemas import PlatformLaunchContext
 from heartwood_platform.control.budgets import InsufficientBudgetError, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
-from heartwood_platform.control.gateways import GatewayPods
+from heartwood_platform.control.gateways import GatewayPods, ReviewedGateway
 from heartwood_platform.control.hosted import HostedGateway, SessionEnd
 from heartwood_platform.control.idle import SessionLimits
 from heartwood_platform.control.inference import SessionRoute
@@ -204,13 +205,14 @@ class LaunchService:
         # A launch waits for the session's namespace. A deletion that ran meanwhile
         # would leave what the launch writes afterwards, so both hold one lock for
         # each researcher and project.
-        self._locks: dict[tuple[str, str], threading.Lock] = {}
+        self._locks: WeakValueDictionary[tuple[str, str], threading.RLock] = WeakValueDictionary()
         self._locks_guard = threading.Lock()
 
     @contextmanager
-    def _serialized(self, subject: str, project: str) -> Iterator[None]:
+    def serialized(self, subject: str, project: str) -> Iterator[None]:
+        """Hold the session lock across its review decision and the action it accepts."""
         with self._locks_guard:
-            lock = self._locks.setdefault((subject, project), threading.Lock())
+            lock = self._locks.setdefault((subject, project), threading.RLock())
         with lock:
             yield
 
@@ -256,11 +258,15 @@ class LaunchService:
         Membership is checked under the session's lock, so the revocation of a member
         removed meanwhile runs after any launch that saw the membership.
         """
-        with self._serialized(subject, project):
+        with self.serialized(subject, project):
             launch = self._prepare(self._registry.project(subject, project), subject, project)
             self._gateways.start(launch.session)
             self._launched[launch.session] = self._clock()
             return launch
+
+    def observed_gateway(self, session: str) -> ReviewedGateway:
+        """Return the observed gateway incarnation for a session review."""
+        return ReviewedGateway.from_pod(self._gateways.pod_object(session))
 
     def launched_at(self, session: str) -> datetime | None:
         """Return when this process last launched a session's gateway."""
@@ -415,7 +421,14 @@ class LaunchService:
             started + timedelta(seconds=limits.maximum_seconds), limits.notice_seconds
         )
 
-    def stop(self, subject: str, project: str, *, pod: str | None = None) -> None:
+    def stop(
+        self,
+        subject: str,
+        project: str,
+        *,
+        pod: str | None = None,
+        reviewed: ReviewedGateway | None = None,
+    ) -> None:
         """Stop a session until its next launch, keeping its namespace, keys and reservation.
 
         The gateway's route, Service and pod are deleted, and its volume claim stays.
@@ -424,13 +437,13 @@ class LaunchService:
         ``pod``, only that gateway pod is stopped: a session whose gateway was stopped or
         replaced meanwhile answers ``NoSessionError``.
         """
-        with self._serialized(subject, project):
+        with self.serialized(subject, project):
             session = self._registry.session(subject, project)
             if session is None:
                 raise NoSessionError
             if pod is not None and self._gateways.pod_uid(session.id) != pod:
                 raise NoSessionError
-            self._gateways.stop(session.id)
+            self._gateways.stop(session.id, reviewed=reviewed)
             self._launched.pop(session.id, None)
             self._sessions.remove_gateway_secret(session.id)
             self._clients.remove_redirect_uri(project, self._redirect_uri(session))
@@ -464,7 +477,7 @@ class LaunchService:
             raise NoClientError from None
         rotation = Rotation()
         for listed in self._registry.sessions_of(project):
-            with self._serialized(listed.subject, project):
+            with self.serialized(listed.subject, project):
                 try:
                     found = self._registry.project(listed.subject, project)
                 except NotAMemberError:
@@ -489,7 +502,7 @@ class LaunchService:
         The session's running workers fail at their next model request, and the next
         worker uses the new key with the remaining budget.
         """
-        with self._serialized(subject, project):
+        with self.serialized(subject, project):
             found = self._registry.project(subject, project)
             session = self._registry.session(subject, project)
             if (
@@ -500,14 +513,21 @@ class LaunchService:
                 raise NoSessionError
             return self._prepare(found, subject, project, rotate_model_key=True)
 
-    def delete(self, subject: str, project: str, *, revoke: bool = False) -> None:
+    def delete(
+        self,
+        subject: str,
+        project: str,
+        *,
+        revoke: bool = False,
+        reviewed: ReviewedGateway | None = None,
+    ) -> None:
         """Remove the session of a researcher in a project, whether or not it exists."""
-        with self._serialized(subject, project):
+        with self.serialized(subject, project):
             session = self._registry.session(subject, project)
             if session is None:
                 return
             # The gateway stops first, so it serves nothing of a session being deleted.
-            self._gateways.remove(session.id)
+            self._gateways.remove(session.id, reviewed=reviewed)
             self._launched.pop(session.id, None)
             if revoke:
                 self._registry.mark_retiring(session.id)

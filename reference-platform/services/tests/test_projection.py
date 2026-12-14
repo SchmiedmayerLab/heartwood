@@ -9,22 +9,30 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
+from heartwood_platform.control import proposals
+from heartwood_platform.control.effects import session_effects
 from heartwood_platform.control.gateways import GatewayPods
-from heartwood_platform.control.projection import offered, session_view
-from heartwood_platform.control.registry import Project, Session
+from heartwood_platform.control.projection import offered_kinds, session_view
+from heartwood_platform.control.registry import Project, RegistryState, Session
 from test_control_app import _ALICE, _BOB, _NOW, Platform, _id
 from test_gateways import _LIMITS
 
 from heartwood.schemas.platform_projection import (
     SESSION_STATE_LABELS,
     SESSION_STATES,
+    OfferedOperation,
     PlatformProject,
     PlatformProjection,
+    SessionState,
 )
 
 _CAROL = "0b9f5d1e-7c64-4f0e-9d53-6f6f3f0f1a03"
@@ -87,9 +95,8 @@ def test_states_follow_the_shared_vocabulary() -> None:
 
 
 def test_a_person_sees_only_their_own_projects_and_their_own_session(platform: Platform) -> None:
-    assert platform.client.post(
-        "/v1/operations",
-        json={"kind": "session.launch", "project": "demo"},
+    assert platform.confirm(
+        {"kind": "session.launch", "project": "demo"},
         headers=platform.console(_ALICE),
     ).is_success
 
@@ -128,12 +135,92 @@ def test_a_person_sees_only_their_own_projects_and_their_own_session(platform: P
     assert _projection(platform, _CAROL)["projects"] == []
 
 
+def test_polling_reuses_the_same_session_review_without_writes(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _projection(platform, _ALICE)["projects"]
+    statements: list[str] = []
+    change = platform.registry.change
+
+    @contextmanager
+    def traced() -> Iterator[RegistryState]:
+        with change() as state:
+            state.connection.set_trace_callback(statements.append)
+            yield state
+
+    monkeypatch.setattr(platform.registry, "change", traced)
+    platform.now += timedelta(seconds=30)
+    assert _projection(platform, _ALICE)["projects"] == first
+    assert any("direct_proposal" in sql for sql in statements)
+    assert not any(sql.startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements)
+    (offer,) = first[0]["operations"]
+    confirmed = {key: offer[key] for key in ("operation", "proposal_sha256")}
+    headers = platform.console(_ALICE)
+    receipt = platform.client.post("/v1/operations", headers=headers, json=confirmed).json()
+    accepted, applied = platform.journal.entries()
+    assert receipt["proposal_sha256"] == accepted["proposal_sha256"] == offer["proposal_sha256"]
+    assert accepted["sequence"] == applied["decision"]
+    assert receipt["sequence"] == applied["sequence"]
+
+
+def test_explicit_reviews_cannot_evict_a_project_offer(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proposals, "PROPOSALS_PER_REQUESTER", 1)
+    headers = platform.console(_ALICE)
+    projects = _projection(platform, _ALICE)["projects"]
+    (offer,) = projects[0]["operations"]
+    for project in projects:
+        operation = project["operations"][0]["operation"]
+        assert (
+            platform.client.post(
+                "/v1/operations/proposals", headers=headers, json=operation
+            ).status_code
+            == 200
+        )
+    assert _projection(platform, _ALICE)["projects"] == projects
+    confirmation = {key: offer[key] for key in ("operation", "proposal_sha256")}
+    receipt = platform.client.post("/v1/operations", headers=headers, json=confirmation).json()
+    assert receipt["proposal_sha256"] == offer["proposal_sha256"]
+
+
+def test_a_stop_waiting_on_a_replaced_session_refuses_its_old_offer(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = platform.console(_ALICE)
+    first = platform.launch(_ALICE, "demo")["session"]
+    offers = _projection(platform, _ALICE)["projects"][0]["operations"]
+    stop = next(offer for offer in offers if offer["operation"]["kind"] == "session.stop")
+    confirmed = {key: stop[key] for key in ("operation", "proposal_sha256")}
+    waiting = Event()
+    serialized = platform.launches.serialized
+
+    @contextmanager
+    def observed(subject: str, project: str) -> Iterator[None]:
+        waiting.set()
+        with serialized(subject, project):
+            yield
+
+    monkeypatch.setattr(platform.launches, "serialized", observed)
+    with ThreadPoolExecutor(1) as pool:
+        with serialized(_ALICE, "demo"):
+            future = pool.submit(
+                platform.client.post, "/v1/operations", headers=headers, json=confirmed
+            )
+            assert waiting.wait(5)
+            # The earlier action can finish replacing the session before the stop is decided.
+            assert platform.journal.entries() == []
+            platform.launches.delete(_ALICE, "demo")
+            assert platform.launch(_ALICE, "demo")["session"] != first
+        refused = future.result(timeout=5)
+    assert refused.status_code == 409
+    assert [entry["outcome"] for entry in platform.journal.entries()] == ["refused"]
+
+
 def test_the_projection_follows_stop_and_delete(platform: Platform) -> None:
     headers = platform.console(_ALICE)
     for kind in ("session.launch", "session.stop"):
-        response = platform.client.post(
-            "/v1/operations", json={"kind": kind, "project": "demo"}, headers=headers
-        )
+        response = platform.confirm({"kind": kind, "project": "demo"}, headers=headers)
         assert response.status_code == 200, response.text
     demo = _projection(platform, _ALICE)["projects"][0]
     assert demo["session"]["state"] == "stopped"
@@ -141,9 +228,7 @@ def test_the_projection_follows_stop_and_delete(platform: Platform) -> None:
         "session.launch",
         "session.delete",
     ]
-    response = platform.client.post(
-        "/v1/operations", json={"kind": "session.delete", "project": "demo"}, headers=headers
-    )
+    response = platform.confirm({"kind": "session.delete", "project": "demo"}, headers=headers)
     assert response.status_code == 200, response.text
     assert _projection(platform, _ALICE)["projects"][0]["session"] is None
 
@@ -225,6 +310,20 @@ def test_a_ready_pod_whose_probe_fails_waits_for_its_readiness() -> None:
     assert state["startup"] == {"step": 3, "steps": 3, "description": "Starting the gateway"}
 
 
+def offered(project: str, state: SessionState | None) -> tuple[OfferedOperation, ...]:
+    """Represent a reviewed session offer in the shared synthetic fixture."""
+    return tuple(
+        OfferedOperation.model_validate(
+            {
+                "operation": {"project": project, "kind": kind},
+                "effects": session_effects(kind, project, None, exists=state is not None),
+                "proposal_sha256": "a" * 64,
+            }
+        )
+        for kind in offered_kinds(state)
+    )
+
+
 def test_each_state_offers_its_operations() -> None:
     kinds = {
         state: [item.operation.kind for item in offered("demo", state)]
@@ -254,9 +353,8 @@ def test_only_a_console_token_reads_the_projection(platform: Platform) -> None:
 def test_a_projection_outside_its_schema_is_refused_without_its_content(
     platform: Platform, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert platform.client.post(
-        "/v1/operations",
-        json={"kind": "session.launch", "project": "demo"},
+    assert platform.confirm(
+        {"kind": "session.launch", "project": "demo"},
         headers=platform.console(_ALICE),
     ).is_success
     # An origin template without https gives origins the projection does not carry.

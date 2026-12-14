@@ -12,6 +12,7 @@ import json
 import sqlite3
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -147,9 +148,7 @@ def test_every_role_and_token_kind_is_decided_for_every_kind(
                 state, "demo", "researcher", "recipient@example.invalid", subject
             ).invitation
 
-    response = platform.client.post(
-        "/v1/operations", json=body, headers=_headers(platform, subject, token)
-    )
+    response = platform.confirm(body, headers=_headers(platform, subject, token))
 
     entries = platform.journal.entries()
     decided = entries[0]
@@ -164,6 +163,8 @@ def test_every_role_and_token_kind_is_decided_for_every_kind(
         assert response.json() == {"error": decided["reason"]}
         return
     assert response.status_code == 200, response.text
+    assert decided["proposal_sha256"] == response.json()["proposal_sha256"]
+    assert len(response.json()["proposal_sha256"]) == 64
     if kind in {
         "project.create",
         "member.invite",
@@ -177,6 +178,7 @@ def test_every_role_and_token_kind_is_decided_for_every_kind(
     else:
         # The decision is journaled before the action, and the outcome after it.
         assert [entry["outcome"] for entry in entries] == ["accepted", "applied"]
+        assert entries[1]["proposal_sha256"] is None
         assert entries[1]["decision"] == 0
         assert response.json()["sequence"] == 1
 
@@ -185,9 +187,8 @@ def test_a_member_cannot_act_on_another_members_session(platform_demo: Platform)
     platform = platform_demo
     platform.launch(_BOB, "demo")
     for kind in ("session.launch", "session.stop", "session.delete"):
-        response = platform.client.post(
-            "/v1/operations",
-            json=_operation(kind, _BOB),
+        response = platform.confirm(
+            _operation(kind, _BOB),
             headers=platform.console(_OWNER),
         )
         assert response.status_code == 403
@@ -201,7 +202,126 @@ def platform_demo(tmp_path: Path) -> Platform:
 
 
 def _run(platform: Platform, subject: str, **body: Any) -> Any:  # noqa: ANN401
-    return platform.client.post("/v1/operations", json=body, headers=platform.console(subject))
+    return platform.confirm(body, headers=platform.console(subject))
+
+
+def test_confirmation_checks_caller_channel_and_exact_operation(platform_demo: Platform) -> None:
+    platform = platform_demo
+    headers = platform.console(_OWNER)
+    operation = _operation("member.invite", _OWNER)
+    proposed = platform.client.post(
+        "/v1/operations/proposals", json=operation, headers=headers
+    ).json()
+    assert proposed["operation"] == operation
+    quote = proposed["proposal_sha256"]
+    assert (
+        platform.client.post("/v1/operations", headers=headers, json=operation).status_code == 422
+    )
+    for sender, change, digest in (
+        (platform.console(_ADMIN), operation, quote),
+        ({**headers, "x-heartwood-interface": "cli"}, operation, quote),
+        (headers, {**operation, "email": "different@example.invalid"}, quote),
+        (headers, {**operation, "role": "owner"}, quote),
+        (headers, operation, "0" * 64),
+    ):
+        rejected = platform.client.post(
+            "/v1/operations", headers=sender, json={"operation": change, "proposal_sha256": digest}
+        )
+        assert rejected.status_code == 409
+    assert platform.invitations.open("demo") == []
+    confirmation = {"operation": operation, "proposal_sha256": quote}
+    receipt = platform.client.post("/v1/operations", headers=headers, json=confirmation).json()
+    assert receipt["proposal_sha256"] == quote
+    entries = platform.journal.entries()
+    assert entries[receipt["sequence"]]["proposal_sha256"] == quote
+    assert all(
+        entry["outcome"] == "refused" and entry["proposal_sha256"] is None for entry in entries[:-1]
+    )
+    assert (
+        platform.client.post("/v1/operations", headers=headers, json=confirmation).status_code
+        == 409
+    )
+    stored = platform.registry._path.read_bytes()
+    assert operation["email"].encode() not in stored
+    assert receipt["invitation"]["code"].encode() not in stored
+
+
+def test_confirmation_expires_at_the_review_deadline(
+    platform_demo: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    platform = platform_demo
+    operation = {"kind": "session.launch", "project": "demo"}
+    headers = platform.console(_ALICE)
+    review = platform.client.post(
+        "/v1/operations/proposals", headers=headers, json=operation
+    ).json()
+    monkeypatch.setattr(
+        platform.operations, "_clock", lambda: datetime.fromisoformat(review["valid_until"])
+    )
+    stale = platform.client.post(
+        "/v1/operations",
+        headers=headers,
+        json={"operation": operation, "proposal_sha256": review["proposal_sha256"]},
+    )
+    assert stale.status_code == 409
+    assert platform.registry.session(_ALICE, "demo") is None
+    fresh = platform.client.post("/v1/operations/proposals", headers=headers, json=operation).json()
+    assert fresh["proposal_sha256"] != review["proposal_sha256"]
+
+
+def test_competing_project_creations_record_only_the_applied_review(
+    platform_demo: Platform,
+) -> None:
+    platform = platform_demo
+    operation = _operation("project.create", _ADMIN)
+    headers = platform.console(_ADMIN)
+    first, second = [
+        platform.client.post(
+            "/v1/operations/proposals", headers=headers, json={**operation, "policy_ref": policy}
+        ).json()
+        for policy in ("policy-a", "policy-b")
+    ]
+    for proposal, status in ((second, 200), (first, 409)):
+        confirmation = {key: proposal[key] for key in ("operation", "proposal_sha256")}
+        assert (
+            platform.client.post("/v1/operations", headers=headers, json=confirmation).status_code
+            == status
+        )
+    applied, refused = platform.journal.entries()
+    assert applied["operation"] == second["operation"]
+    assert applied["proposal_sha256"] == second["proposal_sha256"]
+    assert refused["outcome"] == "refused"
+    assert refused["proposal_sha256"] is None
+
+
+def test_a_changed_allocation_requires_review_of_the_new_effects(platform_demo: Platform) -> None:
+    platform = platform_demo
+    headers = platform.console(_ADMIN)
+    operation = _operation("allocation.set", _ADMIN)
+    old = platform.client.post("/v1/operations/proposals", headers=headers, json=operation).json()
+    # A ledger update need not advance the registry revision.
+    with platform.registry.change() as state:
+        platform.ledger.set_allocation(
+            state.connection, Allocation("demo", "inference", Decimal("45"))
+        )
+    response = platform.client.post(
+        "/v1/operations",
+        headers=headers,
+        json={"operation": operation, "proposal_sha256": old["proposal_sha256"]},
+    )
+    assert response.status_code == 409
+    assert _allocated(platform, "inference") == Decimal("45")
+    fresh = platform.client.post("/v1/operations/proposals", headers=headers, json=operation).json()
+    assert fresh["proposal_sha256"] != old["proposal_sha256"]
+    assert "from 45 to 7" in fresh["effects"][0]
+    receipt = platform.client.post(
+        "/v1/operations",
+        headers=headers,
+        json={"operation": operation, "proposal_sha256": fresh["proposal_sha256"]},
+    ).json()
+    assert _allocated(platform, "inference") == Decimal("7")
+    decision = platform.journal.entries()[receipt["sequence"]]
+    assert decision["proposal_sha256"] == receipt["proposal_sha256"] == fresh["proposal_sha256"]
 
 
 def test_the_applied_changes_reach_the_registry_and_the_ledger(platform_demo: Platform) -> None:
@@ -263,12 +383,9 @@ def test_the_applied_changes_reach_the_registry_and_the_ledger(platform_demo: Pl
     ).json() == {"error": "no such researcher"}
     assert [entry["outcome"] for entry in platform.journal.entries()] == [
         "applied",
-        "refused",
         "applied",
         "applied",
         "applied",
-        "refused",
-        "refused",
     ]
 
 
@@ -281,11 +398,9 @@ def test_invalid_operations_are_refused_before_authorization(platform_demo: Plat
         {"kind": "session.stop", "project": "demo", "subject": _BOB},
         {"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "-1"},
     ):
-        response = platform.client.post(
-            "/v1/operations", json=body, headers=platform.console(_ADMIN)
-        )
+        response = platform.confirm(body, headers=platform.console(_ADMIN))
         assert response.status_code == 422
-    assert platform.client.post("/v1/operations", json={}).status_code == 401
+    assert platform.confirm({}).status_code == 401
     assert platform.journal.entries() == []
 
 
@@ -312,7 +427,11 @@ def test_a_malformed_project_is_refused_before_authorization(
     platform = platform_demo
     body = {**_operation(kind, _ADMIN), "project": project}
 
-    response = _run(platform, _ADMIN, **body)
+    response = platform.client.post(
+        "/v1/operations",
+        headers=platform.console(_ADMIN),
+        json={"operation": body, "proposal_sha256": "0" * 64},
+    )
 
     assert response.status_code == 422, response.text
     assert platform.journal.entries() == []
@@ -346,7 +465,12 @@ def test_a_removed_member_is_revoked_and_refused_while_a_remaining_member_is_not
     removed = _run(platform, _OWNER, kind="member.remove", project="demo", researcher=_id(_BOB))
 
     assert removed.status_code == 200
-    assert removed.json() == {"sequence": 1, "outcome": "applied", "revoked": True}
+    assert removed.json() == {
+        "proposal_sha256": platform.journal.entries()[0]["proposal_sha256"],
+        "sequence": 1,
+        "outcome": "applied",
+        "revoked": True,
+    }
     # The session is stopped and its keys, gateway Secret and redirect URI are gone.
     assert platform.registry.session(_BOB, "demo") is None
     assert bob in platform.inference.settlements
@@ -398,7 +522,12 @@ def test_a_repeated_removal_retries_a_failed_revocation(platform_demo: Platform)
 
     failed = _run(platform, _OWNER, **body)
 
-    assert failed.json() == {"sequence": 1, "outcome": "failed", "revoked": False}
+    assert failed.json() == {
+        "proposal_sha256": platform.journal.entries()[0]["proposal_sha256"],
+        "sequence": 1,
+        "outcome": "failed",
+        "revoked": False,
+    }
     # A researcher may not retry it, and an owner's retry while it still fails fails again.
     assert _run(platform, _ALICE, **body).status_code == 403
     assert _run(platform, _OWNER, **body).json()["revoked"] is False
@@ -421,7 +550,6 @@ def test_a_repeated_removal_retries_a_failed_revocation(platform_demo: Platform)
         ("failed", retry, 3),
         ("accepted", None, None),
         ("applied", None, 5),
-        ("refused", "no such researcher", None),
     ]
 
 
@@ -455,6 +583,7 @@ def test_a_session_stops_until_its_next_launch(platform_demo: Platform) -> None:
     assert platform.ledger.held(f"session:{session}") is not None
     launched = _run(platform, _ALICE, kind="session.launch", project="demo")
     assert launched.json() == {
+        "proposal_sha256": platform.journal.entries()[2]["proposal_sha256"],
         "sequence": 3,
         "outcome": "applied",
         "session": session,
@@ -493,9 +622,7 @@ def test_the_values_mode_refuses_registry_changes_and_keeps_sessions_available(
 ) -> None:
     platform = _platform(tmp_path, managed=False)
     for kind in ("project.create", "member.remove", "role.set", "allocation.set"):
-        response = platform.client.post(
-            "/v1/operations", json=_operation(kind, _ADMIN), headers=platform.console(_ADMIN)
-        )
+        response = platform.confirm(_operation(kind, _ADMIN), headers=platform.console(_ADMIN))
         assert response.status_code == 403
         assert response.json() == {"error": "the registry follows the chart values"}
     for kind in ("session.launch", "session.stop", "session.delete"):
@@ -755,9 +882,7 @@ def test_a_change_that_only_the_administrator_role_allows_needs_a_recent_sign_in
                 state, "demo", "researcher", "recipient@example.invalid", subject
             ).invitation
 
-    response = platform.client.post(
-        "/v1/operations", json=body, headers=platform.console(subject, auth_time=_STALE)
-    )
+    response = platform.confirm(body, headers=platform.console(subject, auth_time=_STALE))
 
     if role != "administrator":
         # A member's own change keeps its role's answer, whatever the sign-in's age.
@@ -775,7 +900,7 @@ def test_a_change_that_only_the_administrator_role_allows_needs_a_recent_sign_in
     ]
     # A sign-in within the bound makes the same change.
     recent = platform.console(subject, auth_time=_STALE + 2)
-    assert platform.client.post("/v1/operations", json=body, headers=recent).status_code == 200
+    assert platform.confirm(body, headers=recent).status_code == 200
 
 
 def test_an_administrator_acting_as_a_member_needs_no_recent_sign_in(
@@ -784,9 +909,8 @@ def test_an_administrator_acting_as_a_member_needs_no_recent_sign_in(
     platform = platform_demo
     with platform.registry.change() as state:
         state.add_member(_ADMIN, "demo", "researcher")
-    response = platform.client.post(
-        "/v1/operations",
-        json={"kind": "session.launch", "project": "demo"},
+    response = platform.confirm(
+        {"kind": "session.launch", "project": "demo"},
         headers=platform.console(_ADMIN, auth_time=_STALE),
     )
     assert response.status_code == 200, response.text
@@ -795,9 +919,8 @@ def test_an_administrator_acting_as_a_member_needs_no_recent_sign_in(
 def test_a_console_token_without_a_sign_in_time_makes_no_administrator_change(
     platform_demo: Platform,
 ) -> None:
-    response = platform_demo.client.post(
-        "/v1/operations",
-        json={"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "7"},
+    response = platform_demo.confirm(
+        {"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "7"},
         headers=platform_demo.console(_ADMIN, auth_time=None),
     )
     assert response.status_code == 403
@@ -810,7 +933,7 @@ def test_the_console_names_the_command_line_interface_for_the_journal(
     platform = platform_demo
     headers = {**platform.console(_ALICE), "x-heartwood-interface": "cli"}
     launch = {"kind": "session.launch", "project": "demo"}
-    assert platform.client.post("/v1/operations", json=launch, headers=headers).status_code == 200
+    assert platform.confirm(launch, headers=headers).status_code == 200
     stale = {**platform.console(_ADMIN, auth_time=_STALE), "x-heartwood-interface": "cli"}
     allocation = {
         "kind": "allocation.set",
@@ -818,7 +941,7 @@ def test_the_console_names_the_command_line_interface_for_the_journal(
         "category": "inference",
         "amount": "7",
     }
-    assert platform.client.post("/v1/operations", json=allocation, headers=stale).status_code == 403
+    assert platform.confirm(allocation, headers=stale).status_code == 403
     entries = platform.journal.entries()
     assert [(entry["outcome"], entry["channel"]) for entry in entries] == [
         ("accepted", "cli"),
@@ -842,8 +965,6 @@ def test_only_a_console_token_names_the_command_line_interface(
     platform = platform_demo
     headers = list(_headers(platform, _ALICE, token).items())
     headers += [("x-heartwood-interface", interface) for interface in interfaces]
-    response = platform.client.post(
-        "/v1/operations", json={"kind": "session.launch", "project": "demo"}, headers=headers
-    )
+    response = platform.confirm({"kind": "session.launch", "project": "demo"}, headers=headers)
     assert response.status_code == 400
     assert platform.journal.entries() == []

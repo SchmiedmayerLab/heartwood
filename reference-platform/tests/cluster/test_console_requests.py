@@ -299,7 +299,15 @@ def test_an_approved_request_applies_its_change(cluster: Cluster, pod: str, agen
         status, answer = console.change(
             restorer,
             "/api/operations",
-            {"kind": "allocation.set", "project": "demo", "category": "compute", "amount": before},
+            console.review(
+                restorer,
+                {
+                    "kind": "allocation.set",
+                    "project": "demo",
+                    "category": "compute",
+                    "amount": before,
+                },
+            ),
             csrf=console.csrf(restorer),
         )
         assert status == 200, answer

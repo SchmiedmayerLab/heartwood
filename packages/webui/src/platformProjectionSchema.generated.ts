@@ -27,8 +27,9 @@ export const platformProjectionJsonSchema = {
           type: "array",
         },
         operation: { $ref: "#/$defs/SessionOperation" },
+        proposal_sha256: { pattern: "^[0-9a-f]{64}$", type: "string" },
       },
-      required: ["operation", "effects"],
+      required: ["proposal_sha256", "operation", "effects"],
       type: "object",
     },
     PlatformProject: {

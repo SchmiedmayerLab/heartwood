@@ -44,6 +44,7 @@ from identity import (
     probe,
     request,
     researcher,
+    reviewed_operation,
     secret,
     sign_in,
 )
@@ -119,13 +120,16 @@ def _invite(cluster: Cluster, pod: str, username: str) -> str:
 
     The administrator signs in again, since an invitation is an administrator change.
     """
-    status, invited = request(
+    status, invited = reviewed_operation(
         cluster,
         pod,
-        "POST",
-        f"{CONTROL}/v1/operations",
         console_token(cluster, pod),
-        {"kind": "member.invite", "project": "demo", "email": _email(username)},
+        {
+            "kind": "member.invite",
+            "role": "researcher",
+            "project": "demo",
+            "email": _email(username),
+        },
     )
     assert status == 200, invited
     code = invited["invitation"]["code"]
@@ -286,11 +290,9 @@ def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
     assert _calls(platform, platform.third) == _ACCEPTED
     assert _calls(platform, platform.first) == _ACCEPTED
 
-    status, removed = request(
+    status, removed = reviewed_operation(
         platform.cluster,
         platform.pod,
-        "POST",
-        f"{CONTROL}/v1/operations",
         platform.console(),
         {"kind": "member.remove", "project": "demo", "researcher": researcher(THIRD)},
     )
@@ -345,11 +347,9 @@ def test_a_member_rejoins_by_an_invitation_bound_to_their_verified_email(
     assert claims(second)["email_verified"] is True
     # The second researcher, whose membership the other tests of this module set up
     # themselves, leaves demo; an earlier run may have left them out already.
-    status, removed = request(
+    status, removed = reviewed_operation(
         platform.cluster,
         platform.pod,
-        "POST",
-        f"{CONTROL}/v1/operations",
         platform.console(),
         {"kind": "member.remove", "project": "demo", "researcher": researcher(SECOND)},
     )
@@ -454,7 +454,7 @@ def test_a_project_token_makes_no_direct_change_and_reads_no_journal(platform: P
         "POST",
         f"{CONTROL}/v1/operations",
         platform.first.control,
-        body,
+        {"operation": body, "proposal_sha256": "0" * 64},
     )
     assert status == 403
     assert answer == {"error": "a project token makes no direct change"}

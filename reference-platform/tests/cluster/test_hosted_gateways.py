@@ -38,6 +38,7 @@ from identity import (
     operation,
     private_file,
     probe,
+    request,
 )
 from kube import CONTROL as CONTROL_ACCOUNT
 from kube import Cluster
@@ -1168,10 +1169,22 @@ def test_a_restart_restores_the_route_without_restarting_the_gateway(gateway: Se
 def test_a_launch_interrupted_by_a_restart_yields_one_gateway(gateway: Server) -> None:
     session = gateway.session
     gateway.stop()
+    token = console_token(gateway.browser.cluster, gateway.browser.pod)
+    launch = {"kind": "session.launch", "project": "demo"}
+    status, review = request(
+        gateway.browser.cluster,
+        gateway.browser.pod,
+        "POST",
+        f"{CONTROL}/v1/operations/proposals",
+        token,
+        launch,
+    )
+    assert status == 200
+    assert review["operation"] == launch
     with private_file(
         gateway.browser.cluster,
         gateway.browser.pod,
-        f"Authorization: Bearer {console_token(gateway.browser.cluster, gateway.browser.pod)}",
+        f"Authorization: Bearer {token}",
     ) as headers:
         launching = subprocess.Popen(
             [
@@ -1193,7 +1206,7 @@ def test_a_launch_interrupted_by_a_restart_yields_one_gateway(gateway: Server) -
                 "--header",
                 "Content-Type: application/json",
                 "--data-binary",
-                json.dumps({"kind": "session.launch", "project": "demo"}),
+                json.dumps({"operation": launch, "proposal_sha256": review["proposal_sha256"]}),
                 f"{CONTROL}/v1/operations",
             ],
             stdout=subprocess.DEVNULL,

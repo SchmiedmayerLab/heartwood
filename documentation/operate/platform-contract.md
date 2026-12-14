@@ -142,8 +142,9 @@ A platform that serves Heartwood's console page answers its `GET /api/projects` 
 Each project names the person's role and the person's own session in it, if any, with the session's state, and lists the session operations that the platform offers now with their effects.
 A session is `starting` until its gateway is ready, with the step it waits for, `running` while the gateway serves, `draining` while the platform waits for its work to end before it stops it, `stopping` while the gateway is removed, `stopped` without a gateway, and `failed` when the gateway stopped with an error or cannot start.
 `heartwood.schemas.platform_projection` holds these states and the word that every interface shows for each.
-The console shows an offered operation with its effects and sends it unchanged to `POST /api/operations` once the person confirms it; the platform decides it again when it arrives.
-[`heartwood platform`](../reference/cli.md#platform-sessions-and-requests) sends the same requests with a bearer token whose audience is only the console, prints the same effects and operation, and sends the operation unchanged after the person confirms it at a terminal.
+The console shows the offered operation and its effects. On confirmation it sends `{"operation": ..., "proposal_sha256": ...}` to `POST /api/operations`, with the exact operation and digest from that offer.
+The platform checks the review before accepting the operation. Its receipt carries the same `proposal_sha256` and the `sequence` and `outcome` of the resulting journal entry.
+[`heartwood platform`](../reference/cli.md#platform-sessions-and-requests) displays the same review and sends the same confirmation with a bearer token whose audience is only the console. Both clients require a matching digest and an applied receipt before reporting session success.
 `fixtures/synthetic/platform-contract/platform-projection.json` shows every state.
 
 ### Deployment Policy

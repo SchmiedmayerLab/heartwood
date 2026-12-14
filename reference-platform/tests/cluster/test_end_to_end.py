@@ -114,10 +114,9 @@ def _launch(server: Server) -> None:
     recorded on the server and printed as one JSON line.
     """
     browser = server.browser
+    confirmation = console.review(browser, {"kind": "session.launch", "project": server.project})
     started = time.monotonic()
-    status, answer = console.submit_launch(
-        browser, {"kind": "session.launch", "project": server.project}
-    )
+    status, answer = console.submit_launch(browser, confirmation)
     if answer is not None:
         server.session = answer["session"]
         assert answer["origin"] == f"https://{server.session}.{DOMAIN}", answer

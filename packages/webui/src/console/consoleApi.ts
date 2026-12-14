@@ -14,6 +14,7 @@ import { z } from "zod";
 export const changeTimeoutMilliseconds = 75000;
 
 export const operationReceiptSchema = z.object({
+  proposal_sha256: z.string().regex(/^[a-f0-9]{64}$/),
   sequence: z.number().int().nonnegative(),
   outcome: z.literal("applied"),
 });
@@ -50,28 +51,33 @@ export const errorText = (body: unknown): string | null =>
     body.error
   : null;
 
-/**
- * The console's own fresh sign-in, which a refusal for an old sign-in names. Only a path
- * that the browser resolves on the console's own origin is taken, so neither a second
- * slash, a backslash nor characters that URL parsing drops can name another host.
- */
+/** Return the console sign-in path from a relative or absolute same-origin response. */
 export const signInUrl = (body: unknown): string | undefined => {
   if (
     typeof body !== "object" ||
     body === null ||
     !("sign_in_url" in body) ||
-    typeof body.sign_in_url !== "string" ||
-    !body.sign_in_url.startsWith("/")
+    typeof body.sign_in_url !== "string"
   )
     return undefined;
   try {
-    const resolved = new URL(body.sign_in_url, window.location.origin);
-    return resolved.origin === window.location.origin ?
-        resolved.pathname + resolved.search
-      : undefined;
+    const raw = body.sign_in_url;
+    const url =
+      raw.startsWith("/") ? new URL(raw, window.location.origin) : new URL(raw);
+    if (
+      url.origin === window.location.origin &&
+      !url.username &&
+      !url.password &&
+      url.pathname === "/oauth/sign-in" &&
+      !url.hash &&
+      (url.search === "" || url.search === "?fresh=1")
+    ) {
+      return url.pathname + url.search;
+    }
   } catch {
     return undefined;
   }
+  return undefined;
 };
 
 /** The notice of a change the platform refused. */

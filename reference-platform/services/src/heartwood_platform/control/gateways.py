@@ -114,6 +114,7 @@ class RunningGateway:
     created_at: datetime
     # The pod failed or exited and serves nothing until the next launch replaces it.
     finished: bool = False
+    terminating: bool = False
 
 
 def claim_name(session: str) -> str:
@@ -131,6 +132,29 @@ def _mounts(items: tuple[tuple[str, str, str, bool], ...]) -> list[dict[str, Any
         }
         for name, path, sub_path, read_only in items
     ]
+
+
+@dataclass(frozen=True)
+class ReviewedGateway:
+    """The pod observed at confirmation, or its observed absence."""
+
+    uid: str | None
+    terminating: bool = False
+
+    @classmethod
+    def from_pod(cls, pod: dict[str, Any] | None) -> ReviewedGateway:
+        """Keep a terminating pod distinct from both an active pod and an absent one."""
+        if pod is None:
+            return cls(None)
+        metadata = pod["metadata"]
+        return cls(metadata["uid"], metadata.get("deletionTimestamp") is not None)
+
+
+ABSENT_GATEWAY = ReviewedGateway(None)
+
+
+class GatewayReplacedError(Exception):
+    """The gateway identified by a review has disappeared or been replaced."""
 
 
 class GatewayPods:
@@ -397,11 +421,9 @@ class GatewayPods:
         return self._kubernetes.get("Pod", gateway_account(session), self._settings.namespace)
 
     def pod_uid(self, session: str) -> str | None:
-        """Return the UID of a session's gateway pod, or None without one or while it stops."""
-        pod = self._kubernetes.get("Pod", gateway_account(session), self._settings.namespace)
-        if pod is None or pod["metadata"].get("deletionTimestamp") is not None:
-            return None
-        return str(pod["metadata"]["uid"])
+        """Return the UID of the active gateway pod, if present."""
+        pod = ReviewedGateway.from_pod(self.pod_object(session))
+        return None if pod.terminating else pod.uid
 
     def started_at(self, session: str) -> datetime | None:
         """Return when the cluster created a session's pod, if a launch would keep it."""
@@ -414,19 +436,27 @@ class GatewayPods:
             return None
         return datetime.fromisoformat(pod["metadata"]["creationTimestamp"])
 
-    def stop(self, session: str) -> None:
+    def stop(self, session: str, *, reviewed: ReviewedGateway | None = None) -> None:
         """Delete the route, backend TLS, Service and pod of a session; the claim stays."""
         namespace = self._settings.namespace
         name = gateway_account(session)
-        # The route goes first, so no new connection reaches the stopping pod.
+        # Claim the reviewed pod before touching resources shared with its replacement.
+        if reviewed is not None:
+            if reviewed.uid is None:
+                if self.pod_object(session) is not None:
+                    raise GatewayReplacedError
+            elif not self._kubernetes.delete_pod_if_uid(name, namespace, reviewed.uid):
+                raise GatewayReplacedError
+
         self._kubernetes.delete("HTTPRoute", name, namespace)
         self._kubernetes.delete("BackendTLSPolicy", name, namespace)
         self._kubernetes.delete("Service", name, namespace)
-        self._kubernetes.delete("Pod", name, namespace)
+        if reviewed is None:
+            self._kubernetes.delete("Pod", name, namespace)
 
-    def remove(self, session: str) -> None:
+    def remove(self, session: str, *, reviewed: ReviewedGateway | None = None) -> None:
         """Delete everything of a session's gateway, including its volume claim."""
-        self.stop(session)
+        self.stop(session, reviewed=reviewed)
         self._kubernetes.delete(
             "PersistentVolumeClaim", claim_name(session), self._settings.namespace
         )
@@ -435,17 +465,18 @@ class GatewayPods:
         """Return the gateway pods of the namespace that run or wait to run."""
         return [gateway for gateway in self.gateways() if not gateway.finished]
 
-    def gateways(self) -> list[RunningGateway]:
-        """Return the gateway pods of the namespace that are not being deleted."""
+    def gateways(self, *, include_terminating: bool = False) -> list[RunningGateway]:
+        """List the gateway pods, skipping terminating pods unless requested."""
         pods = self._kubernetes.list("Pod", self._settings.namespace, f"{ROLE_LABEL}={ROLE}")
         running = []
         for pod in pods:
             metadata = pod["metadata"]
             session = metadata.get("labels", {}).get(SESSION_LABEL)
+            terminating = metadata.get("deletionTimestamp") is not None
             if (
                 not isinstance(session, str)
                 or metadata.get("name") != gateway_account(session)
-                or metadata.get("deletionTimestamp") is not None
+                or (terminating and not include_terminating)
             ):
                 continue
             running.append(
@@ -454,6 +485,7 @@ class GatewayPods:
                     metadata["uid"],
                     datetime.fromisoformat(metadata["creationTimestamp"]),
                     finished=pod.get("status", {}).get("phase") in _FINISHED,
+                    terminating=terminating,
                 )
             )
         return running

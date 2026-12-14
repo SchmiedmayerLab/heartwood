@@ -21,6 +21,8 @@ import {
   steadyRefreshMilliseconds,
 } from "./ConsoleProjects";
 
+const proposal_sha256 = "a".repeat(64);
+
 const projectionFixture = readFixture();
 
 const answer = (status: number, body: unknown): Response =>
@@ -104,7 +106,9 @@ describe("ConsoleProjects", () => {
   it("shows the exact operation and sends it only after the review settles", async () => {
     const fetchMock = mockFetch({
       "/api/projects": [answer(200, steady), answer(200, steady)],
-      "/api/operations": [answer(200, { sequence: 9, outcome: "applied" })],
+      "/api/operations": [
+        answer(200, { proposal_sha256, sequence: 9, outcome: "applied" }),
+      ],
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
     const demo = await screen.findByRole("region", { name: "demo" });
@@ -146,7 +150,10 @@ describe("ConsoleProjects", () => {
       ) ?? [];
     expect(init).toMatchObject({
       method: "POST",
-      body: '{"kind":"session.launch","project":"demo"}',
+      body: JSON.stringify({
+        operation: { kind: "session.launch", project: "demo" },
+        proposal_sha256,
+      }),
       headers: { "X-Heartwood-CSRF": "csrf-1" },
     });
     expect(within(demo).getByRole("heading", { name: "demo" })).toHaveFocus();
@@ -203,14 +210,24 @@ describe("ConsoleProjects", () => {
         ...project,
         operations: project.operations.map((offer) =>
           offer.operation.kind === "session.launch" ?
-            { ...offer, effects: ["The reservation for this launch changed."] }
+            {
+              ...offer,
+              proposal_sha256: "b".repeat(64),
+              effects: ["The reservation for this launch changed."],
+            }
           : offer,
         ),
       })),
     };
     const fetchMock = mockFetch({
       "/api/projects": [answer(200, steady), answer(200, updated)],
-      "/api/operations": [answer(200, { sequence: 18, outcome: "applied" })],
+      "/api/operations": [
+        answer(200, {
+          proposal_sha256: "b".repeat(64),
+          sequence: 18,
+          outcome: "applied",
+        }),
+      ],
     });
     render(<ConsoleProjects csrfToken="csrf-1" onSignedOut={vi.fn()} />);
     const demo = await screen.findByRole("region", { name: "demo" });
@@ -561,7 +578,9 @@ describe("ConsoleProjects", () => {
     fireEvent.keyDown(confirm, { key: "Enter" });
     fireEvent.click(confirm);
     for (const resolve of pending)
-      resolve(answer(200, { sequence: 9, outcome: "applied" }));
+      resolve(
+        answer(200, { proposal_sha256, sequence: 9, outcome: "applied" }),
+      );
     await within(demo).findByText(/The launch was accepted/);
     expect(
       fetchMock.mock.calls.filter(

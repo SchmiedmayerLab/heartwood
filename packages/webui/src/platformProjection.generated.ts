@@ -49,6 +49,7 @@ export interface OfferedOperation {
    */
   effects: string[];
   operation: SessionOperation;
+  proposal_sha256: string;
 }
 /**
  * A session operation, exactly as the console sends it to the platform.

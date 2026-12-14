@@ -24,6 +24,16 @@ from pathlib import Path
 from typing import Literal
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS direct_proposal (
+    requester TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    basis TEXT NOT NULL,
+    proposal_sha256 TEXT NOT NULL,
+    valid_until TEXT NOT NULL,
+    PRIMARY KEY (basis, slot)
+) STRICT;
+CREATE INDEX IF NOT EXISTS direct_proposal_expiry ON direct_proposal(valid_until);
+CREATE INDEX IF NOT EXISTS direct_proposal_slot ON direct_proposal(requester, slot, valid_until);
 CREATE TABLE IF NOT EXISTS project (
     id TEXT PRIMARY KEY,
     billing_attribution_ref TEXT NOT NULL,

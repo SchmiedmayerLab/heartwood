@@ -159,7 +159,7 @@ const ProjectSection = ({
       const response = await sendChange(
         "/api/operations",
         csrfToken,
-        offer.operation,
+        { operation: offer.operation, proposal_sha256: offer.proposal_sha256 },
         AbortSignal.timeout(changeTimeoutMilliseconds),
       );
       const body = await readJson(response);
@@ -176,7 +176,11 @@ const ProjectSection = ({
         onChanged();
         return;
       }
-      if (!operationReceiptSchema.safeParse(body).success) {
+      const receipt = operationReceiptSchema.safeParse(body);
+      if (
+        !receipt.success ||
+        receipt.data.proposal_sha256 !== offer.proposal_sha256
+      ) {
         lost();
         return;
       }

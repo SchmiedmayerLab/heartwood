@@ -107,7 +107,8 @@ class Journal:
         sequence of the accepted entry whose outcome this entry records, and ``request``
         the sequence of the waiting entry of the request it decides, withdraws or expires.
         ``operation_id``, ``session`` and ``proposal_sha256`` bind an entry of a request
-        to the operation that sent it.
+        to the operation that sent it. The initial decision on a confirmed direct
+        operation also records its review in ``proposal_sha256``.
         """
         row = connection.execute(
             "SELECT sequence, entry FROM operation_journal ORDER BY sequence DESC LIMIT 1"

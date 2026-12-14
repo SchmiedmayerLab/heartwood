@@ -175,6 +175,15 @@ class Invitations:
         """Return the keyed digest of an email address."""
         return email_digest(email, self._email_key)
 
+    def open_version(self, state: RegistryState, project: str, invitation: str) -> str | None:
+        """Identify the current code of an open invitation without exposing it."""
+        row = state.connection.execute(
+            "SELECT code_sha256 FROM invitation WHERE id = ? AND project_id = ?"
+            " AND state = 'open' AND expires_at > ?",
+            (invitation, project, self._clock().isoformat()),
+        ).fetchone()
+        return None if row is None else str(row[0])
+
     def replace(self, state: RegistryState, project: str, invitation: str, issuer: str) -> Issued:
         """Rotate the digest in place, preserving the recipient, role and original expiry."""
         self.expire(state, self._clock())

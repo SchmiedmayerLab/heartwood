@@ -22,7 +22,6 @@ from heartwood.schemas import PlatformRequestKind
 from heartwood.schemas.platform_administration import (
     AdministeredProject,
     MemberSessionOffer,
-    MemberSessionOperation,
     PlatformAdministration,
     ProjectBudget,
     ProjectChange,
@@ -31,13 +30,14 @@ from heartwood.schemas.platform_administration import (
 )
 from heartwood_platform.common.tokens import ConsoleUser
 from heartwood_platform.control.budgets import Ledger
-from heartwood_platform.control.effects import SESSION_DELETE_EFFECTS, SESSION_STOP_EFFECTS
+from heartwood_platform.control.gateways import ABSENT_GATEWAY, GatewayPods, ReviewedGateway
 from heartwood_platform.control.invitations import Invitations
 from heartwood_platform.control.operations import (
     CreateProject,
     RemoveMember,
     SetAllocation,
     authorize,
+    session_offer,
 )
 from heartwood_platform.control.registry import Registry, RegistryState, Role
 from heartwood_platform.control.requests import Requests
@@ -57,6 +57,7 @@ class Administration:
         researcher_id: Callable[[str], str],
         requests: Requests,
         invitations: Invitations | None,
+        gateways: GatewayPods,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         """Read projects and members from ``registry`` and budgets from ``ledger``."""
@@ -66,10 +67,22 @@ class Administration:
         self._requests = requests
         self._invitations = invitations
         self._clock = clock
+        self._gateways = gateways
 
     def of(self, caller: ConsoleUser) -> PlatformAdministration:
         """Return the document of the person a console token names, read in one transaction."""
         actor = self._researcher_id(caller.subject)
+        with self._registry.change() as state:
+            observe_gateways = state.is_administrator(caller.subject)
+        # Read pods once outside the write transaction. Confirmation checks the current pod.
+        gateways = (
+            {
+                pod.session: ReviewedGateway(pod.uid, pod.terminating)
+                for pod in self._gateways.gateways(include_terminating=True)
+            }
+            if observe_gateways
+            else {}
+        )
         with self._registry.change() as state:
             administrator = state.is_administrator(caller.subject)
             connection = state.connection
@@ -80,7 +93,7 @@ class Administration:
                 (caller.subject, administrator),
             ).fetchall()
             projects = tuple(
-                self._project(caller, actor, project, role, administrator, state)
+                self._project(caller, actor, project, role, administrator, state, gateways)
                 for project, role in rows
             )
             creation = authorize(
@@ -117,6 +130,7 @@ class Administration:
         role: Role | None,
         administrator: bool,
         state: RegistryState,
+        gateways: dict[str, ReviewedGateway],
     ) -> AdministeredProject:
         changes: list[ProjectChange] = []
         allocation = SetAllocation(
@@ -146,9 +160,18 @@ class Administration:
                     changes.append("invitation.replace")
 
         members = (
-            self._member(project, self._researcher_id(subject), member, exists, administrator)
-            for subject, member, exists in state.connection.execute(
-                "SELECT member.subject, member.role, session.id IS NOT NULL FROM member"
+            self._member(
+                state,
+                caller,
+                project,
+                self._researcher_id(subject),
+                member,
+                session_id,
+                gateways.get(session_id, ABSENT_GATEWAY),
+                administrator,
+            )
+            for subject, member, session_id in state.connection.execute(
+                "SELECT member.subject, member.role, session.id FROM member"
                 " LEFT JOIN session ON ? AND session.project_id = member.project_id"
                 " AND session.subject = member.subject WHERE member.project_id = ?",
                 (administrator, project),
@@ -179,34 +202,38 @@ class Administration:
             ),
         )
 
-    @staticmethod
     def _member(
-        project: str, researcher: str, role: Role, exists: int, administrator: bool
+        self,
+        state: RegistryState,
+        caller: ConsoleUser,
+        project: str,
+        researcher: str,
+        role: Role,
+        session_id: str | None,
+        gateway: ReviewedGateway,
+        administrator: bool,
     ) -> ProjectMember:
         if not administrator:
             return ProjectMember(researcher=researcher, role=role)
         offers = (
-            (
-                MemberSessionOffer(
-                    operation=MemberSessionOperation(
-                        kind="session.stop", project=project, researcher=researcher
-                    ),
-                    effects=(
-                        f"Session of researcher {researcher} in {project}.",
-                        *SESSION_STOP_EFFECTS,
-                    ),
-                ),
-                MemberSessionOffer(
-                    operation=MemberSessionOperation(
-                        kind="session.delete", project=project, researcher=researcher
-                    ),
-                    effects=(
-                        f"Session of researcher {researcher} in {project}.",
-                        *SESSION_DELETE_EFFECTS,
-                    ),
-                ),
+            tuple(
+                MemberSessionOffer.model_validate(
+                    session_offer(
+                        state,
+                        caller,
+                        kind,
+                        project,
+                        researcher,
+                        session_id,
+                        self._clock(),
+                        gateway,
+                    )
+                )
+                for kind in ("session.stop", "session.delete")
             )
-            if exists
+            if session_id
             else ()
         )
-        return ProjectMember(researcher=researcher, role=role, session=bool(exists), offers=offers)
+        return ProjectMember(
+            researcher=researcher, role=role, session=session_id is not None, offers=offers
+        )

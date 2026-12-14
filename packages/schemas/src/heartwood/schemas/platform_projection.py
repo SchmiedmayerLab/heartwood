@@ -115,6 +115,7 @@ class SessionOperation(_ProjectionRecord):
 class OfferedOperation(_ProjectionRecord):
     """An operation the platform offers now, with what it does."""
 
+    proposal_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     operation: SessionOperation
     effects: Annotated[tuple[_Text, ...], Field(min_length=1, max_length=8)]
 

@@ -447,7 +447,12 @@ export const ConsoleAdministration = ({
             ];
         setReview({
           ...next,
-          result: { effects, proposalSha256: null, validUntil: null },
+          result: {
+            effects,
+            proposalSha256:
+              draft.mode === "session" ? draft.offer.proposal_sha256 : null,
+            validUntil: null,
+          },
         });
         return;
       }
@@ -603,6 +608,7 @@ export const ConsoleAdministration = ({
         operationId,
         body,
         document?.unit ?? "",
+        result.proposalSha256,
       );
       const code =
         returnsCode(draft) ?

@@ -80,6 +80,7 @@ export const memberAdministrationFixture = (): PlatformAdministration => {
                 session: true,
                 offers: [
                   {
+                    proposal_sha256: "a".repeat(64),
                     operation: {
                       kind: "session.stop",
                       project: "demo",

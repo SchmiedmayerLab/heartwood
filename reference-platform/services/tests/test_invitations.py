@@ -50,9 +50,8 @@ def platform(tmp_path: Path) -> Platform:
 
 
 def _invite(platform: Platform, inviter: str, **fields: Any) -> Response:  # noqa: ANN401
-    return platform.client.post(
-        "/v1/operations",
-        json={"kind": "member.invite", "project": "demo", "email": _EMAIL, **fields},
+    return platform.confirm(
+        {"kind": "member.invite", "project": "demo", "email": _EMAIL, **fields},
         headers=platform.console(inviter),
     )
 
@@ -68,9 +67,8 @@ def _redeem(platform: Platform, subject: str, code: str, **claims: Any) -> Respo
 def _replace(
     platform: Platform, issuer: str, invitation: str, *, project: str = "demo"
 ) -> Response:
-    return platform.client.post(
-        "/v1/operations",
-        json={"kind": "invitation.replace", "project": project, "invitation": invitation},
+    return platform.confirm(
+        {"kind": "invitation.replace", "project": project, "invitation": invitation},
         headers=platform.console(issuer),
     )
 
@@ -256,7 +254,7 @@ def test_direct_and_requested_invitations_require_a_named_recipient(
     platform: Platform, fields: dict[str, object]
 ) -> None:
     change = {"kind": "member.invite", "project": "demo", **fields}
-    direct = platform.client.post("/v1/operations", json=change, headers=platform.console(_OWNER))
+    direct = platform.confirm(change, headers=platform.console(_OWNER))
     assert direct.status_code == 422
     assert _propose(platform, platform.console(_ALICE), change).status_code == 422
 
@@ -300,7 +298,7 @@ def test_the_replacement_endpoint_reports_redemption_only_to_the_authorized_issu
     conflict = _replace(platform, _OWNER, original["id"])
     assert conflict.status_code == 409
     assert conflict.json() == {"error": "the invitation was already redeemed"}
-    assert platform.journal.entries()[-1]["reason"] == "no open invitation"
+    # A refused review makes no change and writes no decision.
     for nonissuer in (_ADMIN, _OUTSIDER):
         refused = _replace(platform, nonissuer, original["id"])
         assert refused.status_code == 404
@@ -329,7 +327,7 @@ def test_the_replacement_endpoint_reports_redemption_only_to_the_authorized_issu
         (entry["outcome"], entry["reason"])
         for entry in entries
         if entry["operation"]["kind"] == "invitation.replace"
-    ] == [("refused", "no open invitation")] * 3
+    ] == []
     assert original["code"] not in audit.text
     assert _EMAIL.lower() not in audit.text.lower()
 
@@ -349,9 +347,8 @@ def test_other_unavailable_invitations_have_the_same_replacement_response(
 ) -> None:
     revoked = _invite(platform, _ADMIN).json()["invitation"]["id"]
     expired = _invite(platform, _ADMIN).json()["invitation"]["id"]
-    revocation = platform.client.post(
-        "/v1/operations",
-        json={"kind": "invitation.revoke", "project": "demo", "invitation": revoked},
+    revocation = platform.confirm(
+        {"kind": "invitation.revoke", "project": "demo", "invitation": revoked},
         headers=platform.console(_ADMIN),
     )
     assert revocation.status_code == 200
@@ -384,6 +381,12 @@ def test_replacement_and_redemption_compete_in_the_registry(
     platform: Platform, monkeypatch: pytest.MonkeyPatch, replace_first: bool
 ) -> None:
     original = _invite(platform, _OWNER).json()["invitation"]
+    operation = {"kind": "invitation.replace", "project": "demo", "invitation": original["id"]}
+    headers = platform.console(_OWNER)
+    proposed = platform.client.post(
+        "/v1/operations/proposals", json=operation, headers=headers
+    ).json()
+    confirmation = {"operation": operation, "proposal_sha256": proposed["proposal_sha256"]}
     change = platform.registry.change
     locked = Event()
     competing = Event()
@@ -404,7 +407,7 @@ def test_replacement_and_redemption_compete_in_the_registry(
         return _redeem(platform, _OUTSIDER, original["code"], email=_EMAIL, email_verified=True)
 
     def replace() -> Response:
-        return _replace(platform, _OWNER, original["id"])
+        return platform.client.post("/v1/operations", json=confirmation, headers=headers)
 
     first, second = (replace, redeem) if replace_first else (redeem, replace)
     with monkeypatch.context() as patch, ThreadPoolExecutor(2) as pool:
@@ -426,7 +429,7 @@ def test_replacement_and_redemption_compete_in_the_registry(
         )
     else:
         assert other.status_code == 409
-        assert other.json() == {"error": "the invitation was already redeemed"}
+        assert "stale" in other.json()["error"]
     with platform.registry.change() as state:
         assert state.role(_OUTSIDER, "demo") == "researcher"
         assert state.member_since(_OUTSIDER, "demo") == state.revision()
@@ -439,35 +442,63 @@ def test_replacement_and_redemption_compete_in_the_registry(
     )
 
 
+@pytest.mark.parametrize("changed", ["expired", "rotated"])
+def test_confirmation_checks_the_open_invitation_version(platform: Platform, changed: str) -> None:
+    original = _invite(platform, _OWNER).json()["invitation"]
+    headers = platform.console(_OWNER)
+    operation = {"kind": "invitation.revoke", "project": "demo", "invitation": original["id"]}
+    review = platform.client.post(
+        "/v1/operations/proposals", headers=headers, json=operation
+    ).json()
+    if changed == "expired":
+        platform.now += timedelta(hours=72)
+    else:
+        with platform.registry.change() as state:
+            rotated = platform.invitations.replace(state, "demo", original["id"], _OWNER)
+    refusal = platform.client.post(
+        "/v1/operations",
+        headers=headers,
+        json={"operation": operation, "proposal_sha256": review["proposal_sha256"]},
+    )
+    assert refusal.status_code == 409
+    if changed == "rotated":
+        assert (
+            _redeem(
+                platform, _OUTSIDER, rotated.code, email=_EMAIL, email_verified=True
+            ).status_code
+            == 200
+        )
+
+
 def test_concurrent_issuer_rotations_leave_one_redeemable_code(platform: Platform) -> None:
     original = _invite(platform, _OWNER).json()["invitation"]
+    operation = {"kind": "invitation.replace", "project": "demo", "invitation": original["id"]}
+    headers = platform.console(_OWNER)
+    review = platform.client.post("/v1/operations/proposals", headers=headers, json=operation)
+    digest = review.json()["proposal_sha256"]
     start = Barrier(2, timeout=5)
 
-    def replace() -> dict[str, str]:
+    def replace() -> Response:
         start.wait()
-        response = _replace(platform, _OWNER, original["id"])
-        assert response.status_code == 200, response.text
-        invitation: dict[str, str] = response.json()["invitation"]
-        return invitation
+        return platform.client.post(
+            "/v1/operations",
+            headers=headers,
+            json={"operation": operation, "proposal_sha256": digest},
+        )
 
     with ThreadPoolExecutor(2) as pool:
-        futures = [pool.submit(replace) for _ in range(2)]
-        replacements = [future.result(timeout=10) for future in futures]
-    for item in replacements:
-        assert item["id"] == original["id"]
-        assert item["expires_at"] == original["expires_at"]
-    assert len({original["code"], *(item["code"] for item in replacements)}) == 3
-    assert (
-        _redeem(
-            platform, _OUTSIDER, original["code"], email=_EMAIL, email_verified=True
-        ).status_code
-        == 404
-    )
-    statuses = sorted(
-        _redeem(platform, _OUTSIDER, item["code"], email=_EMAIL, email_verified=True).status_code
-        for item in replacements
-    )
-    assert statuses == [200, 404]
+        results = list(pool.map(lambda _: replace(), range(2)))
+    applied, stale = sorted(results, key=lambda response: response.status_code)
+    assert (applied.status_code, stale.status_code) == (200, 409)
+    replacement = applied.json()["invitation"]
+    assert replacement["id"] == original["id"]
+    for item, expected in ((original, 404), (replacement, 200)):
+        assert (
+            _redeem(
+                platform, _OUTSIDER, item["code"], email=_EMAIL, email_verified=True
+            ).status_code
+            == expected
+        )
 
 
 def test_the_invitation_table_requires_a_recipient_digest(platform: Platform) -> None:
@@ -573,7 +604,7 @@ def test_a_member_who_left_and_joined_again_makes_an_earlier_request_stale(
     before = _since(platform, _BOB)
     assert _decide(platform, _OWNER, request["request"], "deny").status_code == 200
     waiting = _request(platform, platform.console(_ALICE), _REMOVE)
-    removed = platform.client.post("/v1/operations", json=_REMOVE, headers=platform.console(_OWNER))
+    removed = platform.confirm(_REMOVE, headers=platform.console(_OWNER))
     assert removed.status_code == 200
     code = _invite(platform, _OWNER).json()["invitation"]["code"]
     assert _redeem(platform, _BOB, code, email=_EMAIL, email_verified=True).status_code == 200
@@ -679,9 +710,8 @@ def test_an_owner_lists_and_revokes_open_invitations(platform: Platform) -> None
     for secret in (bound["code"], second["code"], _EMAIL):
         assert secret not in listed.text
 
-    revoked = platform.client.post(
-        "/v1/operations",
-        json={"kind": "invitation.revoke", "project": "demo", "invitation": bound["id"]},
+    revoked = platform.confirm(
+        {"kind": "invitation.revoke", "project": "demo", "invitation": bound["id"]},
         headers=platform.console(_OWNER),
     )
 
@@ -702,9 +732,8 @@ def test_an_owner_lists_and_revokes_open_invitations(platform: Platform) -> None
     assert [item["invitation"] for item in remaining] == [second["id"]]
     # A revoked, redeemed or unknown invitation is not revoked again.
     for invitation in (bound["id"], redeemed["id"], "0" * 16):
-        again = platform.client.post(
-            "/v1/operations",
-            json={"kind": "invitation.revoke", "project": "demo", "invitation": invitation},
+        again = platform.confirm(
+            {"kind": "invitation.revoke", "project": "demo", "invitation": invitation},
             headers=platform.console(_OWNER),
         )
         assert again.status_code == 404
