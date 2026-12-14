@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -514,6 +515,326 @@ def test_release_gate_is_fail_fast_and_uses_readiness_check() -> None:
     assert "release-required-checks.txt" not in workflow
 
 
+@pytest.mark.parametrize(
+    ("state", "expected_calls"),
+    [
+        ("missing", ["create 42", "upload 42"]),
+        ("matching draft", ["delete 42", "create 42", "upload 42"]),
+        ("replacement visible by tag", ["create 42", "upload 42"]),
+        ("upload redirected", ["create 42", "upload 42"]),
+        ("wrong commit", []),
+        ("published", []),
+        ("duplicate", []),
+        ("malformed", []),
+        ("forbidden", []),
+        ("network error", []),
+    ],
+)
+def test_draft_recovery_writes_only_after_a_successful_lookup(
+    tmp_path: Path, state: str, expected_calls: list[str]
+) -> None:
+    jobs = _workflow(".github/workflows/create-release.yml")["jobs"]
+    prepare_steps = jobs["prepare"]["steps"]
+    attestation = next(
+        i
+        for i, step in enumerate(prepare_steps)
+        if step.get("name") == "Attest native release assets"
+    )
+    tag_check = "python3 deploy/verify_release_tag.py --allow-missing"
+    assert any(tag_check in step.get("run", "") for step in prepare_steps[:attestation])
+    create = prepare_steps[-1]["run"]
+    assert tag_check in create
+
+    sha = "1" * 40
+    release = {
+        "id": 42,
+        "draft": state != "published",
+        "target_commitish": "2" * 40 if state == "wrong commit" else sha,
+        "tag_name": "0.7.0",
+    }
+    unrelated = {"id": 41, "tag_name": "0.7.0-beta.1"}
+    pages = [[unrelated], [release]]
+    if state in {
+        "missing",
+        "forbidden",
+        "network error",
+        "replacement visible by tag",
+        "upload redirected",
+    }:
+        pages[1].clear()
+    if state == "duplicate":
+        pages[1].append(release | {"id": 43})
+    draft_snapshot = release | {"draft": True, "prerelease": False, "assets": []}
+    (tmp_path / "deploy").symlink_to(Path("deploy").resolve(), target_is_directory=True)
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist" / "candidate.tar.gz").write_bytes(b"candidate")
+
+    completed = subprocess.run(
+        [
+            "bash",
+            "-e",
+            "-c",
+            """
+python3() { return 0; }
+gh() {
+  case "$*" in
+    'api --paginate --slurp repos/local/heartwood/releases?per_page=100')
+      if [[ -e "$RUNNER_TEMP/created" ]]; then
+        jq -n --argjson draft "$CREATED_DRAFT" '[[$draft | .id = 43]]'
+        return
+      fi
+      printf '%s\n' "$RESPONSE"
+      case "$STATE" in
+        forbidden) echo 'HTTP 403' >&2; return 1 ;;
+        'network error') echo 'connection timed out' >&2; return 1 ;;
+      esac ;;
+    'api --method DELETE repos/local/heartwood/releases/42') echo 'delete 42' >> "$RUNNER_TEMP/writes" ;;
+    'api --method POST repos/local/heartwood/releases '*)
+      touch "$RUNNER_TEMP/created"
+      echo 'create 42' >> "$RUNNER_TEMP/writes"
+      echo 42 ;;
+    'api repos/local/heartwood/releases/42') echo "$CREATED_DRAFT" ;;
+    *) return 99 ;;
+  esac
+}
+curl() {
+  cat >/dev/null
+  [[ "${@: -1}" == https://uploads.github.com/repos/local/heartwood/releases/42/assets ]] || return 99
+  echo 'upload 42' >> "$RUNNER_TEMP/writes"
+  if [[ "$STATE" == 'upload redirected' ]]; then echo 302; else echo 201; fi
+}
+export -f gh
+"""
+            + create,
+        ],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "GITHUB_REPOSITORY": "local/heartwood",
+            "GITHUB_SHA": sha,
+            "PRERELEASE": "false",
+            "RELEASE_VERSION": "0.7.0",
+            "RESPONSE": "{}" if state == "malformed" else json.dumps(pages),
+            "STATE": state,
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(tmp_path / "output"),
+            "CREATED_DRAFT": json.dumps(draft_snapshot),
+            "GH_TOKEN": "test-token",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    success = bool(expected_calls) and state != "upload redirected"
+    assert (completed.returncode == 0) is success, completed.stderr
+    writes = tmp_path / "writes"
+    assert (writes.read_text().splitlines() if writes.exists() else []) == expected_calls
+    if success:
+        prepared = (tmp_path / "prepared-draft.json").read_bytes()
+        assert (tmp_path / "output").read_text() == (
+            f"id=42\nsha256={hashlib.sha256(prepared).hexdigest()}\n"
+        )
+    else:
+        assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "unchanged",
+        "prerelease",
+        "draft replaced before approval",
+        "wrong recorded digest",
+        "hash failure",
+        "draft replaced",
+        "asset replaced",
+        "asset digest",
+        "changed label",
+        "changed notes",
+        "tag moved",
+        "tag missing",
+        "wrong bytes",
+    ],
+)
+def test_publish_revalidates_the_approved_draft(tmp_path: Path, change: str) -> None:
+    jobs = _workflow(".github/workflows/create-release.yml")["jobs"]
+    steps = jobs["publish"]["steps"]
+    verify = next(
+        step for step in steps if step["name"] == "Verify candidate, editable draft, and assets"
+    )
+    publish = steps[-1]
+    promotion = next(
+        step for step in steps if step["name"] == "Publish immutable release image tags"
+    )
+    assert steps.index(verify) < steps.index(promotion) < steps.index(publish)
+    assert jobs["prepare"]["outputs"] == {
+        "draft_id": "${{ steps.draft.outputs.id }}",
+        "draft_sha256": "${{ steps.draft.outputs.sha256 }}",
+    }
+    assert (
+        verify["env"]["DRAFT_ID"]
+        == publish["env"]["DRAFT_ID"]
+        == "${{ needs.prepare.outputs.draft_id }}"
+    )
+    assert verify["env"]["PREPARED_DRAFT_SHA256"] == "${{ needs.prepare.outputs.draft_sha256 }}"
+    assert publish["env"]["VERIFIED_TAG_SHA"] == "${{ steps.tag.outputs.sha }}"
+
+    sha = "1" * 40
+    tag = "2" * 40
+    prerelease = change == "prerelease"
+    version = "0.7.0-beta.1" if prerelease else "0.7.0"
+    for directory in ("deploy", "images"):
+        (tmp_path / directory).symlink_to(Path(directory).resolve(), target_is_directory=True)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    wheel = tomllib.loads(Path("images/gpu/compatibility.toml").read_text())["runtime"][
+        "vllm_wheel_filename"
+    ]
+    names = [
+        "SHA256SUMS",
+        "heartwood-installer",
+        "heartwood-native.tar.gz",
+        wheel,
+        "native-qualification-evidence.tar.gz",
+        "native-qualification-evidence.sigstore.jsonl",
+        "agent-safety-drills.json",
+        "published-image-evidence.tar.gz",
+        "gateway-lifetime-evidence.tar.gz",
+    ]
+    assets = []
+    for asset_id, name in enumerate(names, start=1):
+        data = name.encode()
+        (dist / name).write_bytes(data)
+        (tmp_path / f"asset-{asset_id}").write_bytes(data)
+        assets.append(
+            {
+                "id": asset_id,
+                "name": name,
+                "state": "uploaded",
+                "size": len(data),
+                "digest": f"sha256:{hashlib.sha256(data).hexdigest()}",
+            }
+        )
+    draft = {
+        "id": 42,
+        "draft": True,
+        "tag_name": version,
+        "target_commitish": sha,
+        "prerelease": prerelease,
+        "body": "Reviewed notes",
+        "assets": assets,
+    }
+    if change == "wrong recorded digest":
+        assets[0]["digest"] = "sha256:" + "0" * 64
+    record = tmp_path / "release.json"
+    record.write_text(json.dumps(draft))
+    if change == "wrong bytes":
+        (tmp_path / "asset-1").write_bytes(b"other bytes")
+
+    # Serve the release and its assets by numeric ID. A replacement with the same
+    # version remains discoverable by name while the old ID returns a missing response.
+    commands = r"""
+gh() {
+  case "$*" in
+    'api repos/local/heartwood/git/ref/heads/main --jq .object.sha') echo "$GITHUB_SHA" ;;
+    'api --paginate --slurp repos/local/heartwood/releases?per_page=100') jq '[[.]]' release.json ;;
+    'api repos/local/heartwood/releases/'*)
+      jq -e --argjson id "${2##*/}" 'select(.id == $id)' release.json ;;
+    'api -H Accept: application/octet-stream repos/local/heartwood/releases/assets/'*)
+      cat "asset-${4##*/}" ;;
+    'api --method PATCH '*) echo "$*" >> writes ;;
+    *) return 99 ;;
+  esac
+}
+export -f gh
+python3() {
+  if [[ "$1" == deploy/verify_release_tag.py ]]; then
+    [[ -n "$TAG_SHA" ]] && echo "$TAG_SHA"
+  else
+    command python3 "$@"
+  fi
+}
+sha256sum() {
+  if [[ "${HASH_FAILURE:-}" == yes ]]; then
+    return 1
+  fi
+  command sha256sum "$@"
+}
+"""
+    env = {
+        **os.environ,
+        "GITHUB_REPOSITORY": "local/heartwood",
+        "GITHUB_SHA": sha,
+        "PRERELEASE": str(prerelease).lower(),
+        "RELEASE_VERSION": version,
+        "DRAFT_ID": "42",
+        "TAG_SHA": tag,
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+    }
+
+    def run(step: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", commands + step["run"]],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    prepared = run({"run": 'bash deploy/release_draft_snapshot.sh "${DRAFT_ID}"'})
+    assert prepared.returncode == 0, prepared.stderr
+    env["PREPARED_DRAFT_SHA256"] = hashlib.sha256(prepared.stdout.encode()).hexdigest()
+    if change == "draft replaced before approval":
+        draft["id"] = 43
+        record.write_text(json.dumps(draft))
+    if change == "hash failure":
+        env.update(HASH_FAILURE="yes", PREPARED_DRAFT_SHA256="")
+    verified = run(verify)
+    if change in {
+        "wrong bytes",
+        "wrong recorded digest",
+        "draft replaced before approval",
+        "hash failure",
+    }:
+        assert verified.returncode != 0
+        assert not (tmp_path / "writes").exists()
+        return
+    assert verified.returncode == 0, verified.stderr
+    env["VERIFIED_TAG_SHA"] = tag
+    if change == "draft replaced":
+        draft["id"] = 43
+    elif change == "asset replaced":
+        assets[0]["id"] = 99  # Identical name and digest, different upload.
+    elif change == "asset digest":
+        assets[0]["digest"] = "sha256:" + "0" * 64
+    elif change == "changed label":
+        assets[0]["label"] = "different label"
+    elif change == "changed notes":
+        draft["body"] = "different notes"
+    elif change == "tag moved":
+        env["TAG_SHA"] = "3" * 40
+    elif change == "tag missing":
+        env["TAG_SHA"] = ""
+    # Download counters and the API's array order do not change the approved assets.
+    assets[0]["download_count"] = 1
+    assets.reverse()
+    record.write_text(json.dumps(draft))
+
+    result = run(publish)
+    writes = tmp_path / "writes"
+    if change in {"unchanged", "prerelease"}:
+        assert result.returncode == 0, result.stderr
+        assert writes.read_text().splitlines() == [
+            "api --method PATCH repos/local/heartwood/releases/42 -F draft=false "
+            f"-F prerelease={str(prerelease).lower()} -f make_latest={str(not prerelease).lower()} --silent"
+        ]
+    else:
+        assert result.returncode != 0
+        assert not writes.exists()
+
+
 @pytest.mark.parametrize("state", ["success", "failure", "in_progress", "skipped", "main advanced"])
 def test_draft_and_image_promotion_recheck_current_commit_readiness(
     tmp_path: Path, state: str
@@ -525,6 +846,7 @@ def test_draft_and_image_promotion_recheck_current_commit_readiness(
     for job, write in (
         ("prepare", "Create draft GitHub Release with assets"),
         ("publish", "Publish immutable release image tags"),
+        ("publish", "Publish immutable GitHub Release"),
     ):
         assert jobs[job]["permissions"]["checks"] == "read"
         steps = jobs[job]["steps"]
@@ -649,9 +971,8 @@ def test_documentation_is_validated_continuously_and_published_from_releases() -
     assert "DOCUMENTATION_COMMIT: ${{ steps.version_store.outputs.commit }}" in publication
     assert "prerelease: ${{ steps.release.outputs.prerelease }}" in release
     assert "--print-prerelease" in release
-    assert "release_flags=(--draft --latest=false)" in release
-    assert "release_flags+=(--prerelease --latest=false)" in release
-    assert "release_flags+=(--prerelease=false --latest)" in release
+    assert "-F draft=true" in release
+    assert "-f make_latest=false" in release
     assert "needs: [verify, publish]" in release
     assert "if: needs.verify.outputs.prerelease == 'false'" not in release
     documentation_job = release.split("  documentation:\n", maxsplit=1)[1]
@@ -735,15 +1056,31 @@ if [[ "$*" == *" imagetools create "* ]]; then
   for argument in "$@"; do
     if [[ "${previous}" == "--tag" ]]; then
       printf '%s\\n' "${argument}" >> "${FAKE_DOCKER_STATE}"
+      if [[ "${argument}" == "registry.example/heartwood:1.2.3_build.4" && -n "${FAKE_DOCKER_AMBIGUOUS_RESULT:-}" ]]; then
+        echo "ERROR: connection lost after upload" >&2
+        exit 1
+      fi
       break
     fi
     previous="${argument}"
   done
   exit 0
 fi
-if [[ "${ref}" != *":sha-"* && "${ref}" != *"@sha256:"* ]] \\
-  && ! grep --fixed-strings --line-regexp "${ref}" "${FAKE_DOCKER_STATE}" >/dev/null 2>&1; then
-  exit 1
+if [[ "${ref}" != *":sha-"* && "${ref}" != *"@sha256:"* ]]; then
+  if [[ -n "${FAKE_DOCKER_TARGET_ERROR:-}" ]]; then
+    printf '%s\\n' "${FAKE_DOCKER_TARGET_ERROR}" >&2
+    exit 1
+  fi
+  if ! grep --fixed-strings --line-regexp "${ref}" "${FAKE_DOCKER_STATE}" >/dev/null 2>&1; then
+    printf 'ERROR: %s: not found\\n' "${ref}" >&2
+    exit 1
+  fi
+fi
+if [[ "${ref}" == "registry.example/heartwood:1.2.3_build.4" ]]; then
+  case "${FAKE_DOCKER_AMBIGUOUS_RESULT:-}" in
+    conflicting) printf 'Digest: sha256:%064d\\n' 9; exit 0 ;;
+    unavailable) echo "ERROR: unexpected status code: 503 Service Unavailable" >&2; exit 1 ;;
+  esac
 fi
 printf '%s\\n' 'Name: fake' "Digest: $(digest_for "${ref}")"
 """,
@@ -793,6 +1130,75 @@ def test_release_image_promotion_is_complete_and_idempotent(tmp_path: Path) -> N
     assert len(creates) == 4
     assert sum("--prefer-index=false" in line for line in creates) == 2
     assert all("registry.example/heartwood@sha256:" in line for line in creates)
+
+
+@pytest.mark.parametrize(
+    "error", ["ERROR: unexpected status code: 503 Service Unavailable", "docker not found"]
+)
+def test_release_image_promotion_never_writes_when_target_lookup_is_inconclusive(
+    tmp_path: Path, error: str
+) -> None:
+    env, state, log = _fake_registry(tmp_path)
+    existing = "registry.example/heartwood:1.2.3_build.4\n"
+    state.write_text(existing, encoding="utf-8")
+    verified = ",".join(f"sha256:{index:064d}" for index in (1, 2, 3, 4))
+
+    result = subprocess.run(
+        _promotion("promote"),
+        check=False,
+        capture_output=True,
+        text=True,
+        env={**env, "RELEASE_IMAGE_DIGESTS": verified, "FAKE_DOCKER_TARGET_ERROR": error},
+    )
+
+    assert result.returncode == 1
+    assert "cannot determine whether the release image tag exists" in result.stderr
+    assert state.read_text(encoding="utf-8") == existing
+    assert "imagetools create" not in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("target_state", "expected_exit"),
+    [("matching", 0), ("conflicting", 1), ("unavailable", 1)],
+)
+def test_release_image_promotion_rechecks_target_after_ambiguous_create(
+    tmp_path: Path, target_state: str, expected_exit: int
+) -> None:
+    env, _, log = _fake_registry(tmp_path)
+    sleep = tmp_path / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sleep.chmod(0o755)
+    verified = ",".join(f"sha256:{index:064d}" for index in (1, 2, 3, 4))
+
+    result = subprocess.run(
+        _promotion("promote"),
+        check=False,
+        capture_output=True,
+        text=True,
+        env={
+            **env,
+            "RELEASE_IMAGE_DIGESTS": verified,
+            "FAKE_DOCKER_AMBIGUOUS_RESULT": target_state,
+        },
+    )
+
+    assert result.returncode == expected_exit, result.stderr
+    commands = [line.split() for line in log.read_text(encoding="utf-8").splitlines()]
+    target = "registry.example/heartwood:1.2.3_build.4"
+    assert [
+        command
+        for command in commands
+        if command[:3] == ["buildx", "imagetools", "create"] and target in command
+    ] == [
+        [
+            "buildx",
+            "imagetools",
+            "create",
+            "--tag",
+            target,
+            f"registry.example/heartwood@sha256:{1:064d}",
+        ]
+    ]
 
 
 @pytest.mark.parametrize("verified", ["", "sha256:" + "9" * 64])

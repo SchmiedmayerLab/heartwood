@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { createHash } from "node:crypto";
 import AccessibilityScanner from "@axe-core/playwright";
 import {
   expect,
@@ -28,10 +29,17 @@ import { acceptedViewRecords, projectedView } from "../test/viewFixtures";
 import type {
   ExperimentCollection,
   PlatformCapabilities,
+  ReasoningEffortState,
   SessionSummary,
   StartupPlan,
   WorkflowCatalog,
 } from "../types";
+import {
+  captureDocumentationScreenshot,
+  documentationScreenshotDirectory,
+  documentationThemes,
+  prepareDocumentationScreenshot,
+} from "./documentation-screenshots";
 import { settle } from "./settle";
 
 test.beforeEach(async ({ page }) => installGatewayRoutes(page));
@@ -913,10 +921,27 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
     pendingApproval: null,
     views,
   });
-  const projectedViews = () =>
-    new URL(page.url()).searchParams.has("press-edge") ?
-      { ...viewsProjection, views: [...viewsProjection.views, edgeView] }
-    : viewsProjection;
+  const projectedViews = () => {
+    const params = new URL(page.url()).searchParams;
+    if (params.has("press-edge"))
+      return {
+        ...viewsProjection,
+        views: [...viewsProjection.views, edgeView],
+      };
+    if (
+      params.has("capture-control") &&
+      viewsProjection.pendingApproval === null
+    ) {
+      const idle = emptyProjection();
+      return {
+        ...viewsProjection,
+        lifecycle: idle.lifecycle,
+        researcherStatus: idle.researcherStatus,
+        availableCommands: idle.availableCommands,
+      };
+    }
+    return viewsProjection;
+  };
   let sessions: SessionSummary[] = [
     summary("session-test", "Synthetic cohort analysis", 7),
   ];
@@ -1031,10 +1056,25 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
     ],
   };
 
-  const capabilities: PlatformCapabilities = genericCapabilities({
-    persistent_storage: "Current project directory",
-    credential_backends: ["process", "keyring"],
-  });
+  const currentCapabilities = (): PlatformCapabilities => {
+    const hosted = new URL(page.url()).searchParams.has("hosted-capture");
+    return genericCapabilities(
+      hosted ?
+        {
+          platform_id: "heartwood-reference-platform",
+          display_name: "Kubernetes reference platform",
+          browser_route: "direct",
+          ingress_modes: ["trusted-proxy"],
+          default_ingress_mode: "trusted-proxy",
+          persistent_storage: "Project workspace volume",
+          credential_backends: ["process"],
+        }
+      : {
+          persistent_storage: "Current project directory",
+          credential_backends: ["process", "keyring"],
+        },
+    );
+  };
   const ensureConfiguredModelFromPage = (): void => {
     if (
       modelSettings.active_profile !== null ||
@@ -1081,7 +1121,7 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
     return {
       phase,
       interface: "web",
-      platform_id: "generic",
+      platform_id: currentCapabilities().platform_id,
       project_root: "/workspace/synthetic-analysis",
       state_root: "/workspace/synthetic-analysis/.heartwood",
       summary:
@@ -1100,7 +1140,7 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
       interface_supported: true,
       readiness: {
         state: ready ? "ready" : "setup-required",
-        platform_id: "generic",
+        platform_id: currentCapabilities().platform_id,
         project_root: "/workspace/synthetic-analysis",
         state_root: "/workspace/synthetic-analysis/.heartwood",
         evidence: [],
@@ -1123,8 +1163,8 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
           source: "platform",
           manifest: null,
           manifest_sha256: null,
-          policy_id: "generic-default",
-          platform_id: "generic",
+          policy_id: currentCapabilities().platform_id + "-default",
+          platform_id: currentCapabilities().platform_id,
           deny_egress_by_default: true,
           action_review_modes: ["review-all", "review-changes"],
           model_endpoints: [],
@@ -1140,12 +1180,12 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
           change_refused: null,
         },
       },
-      capabilities,
+      capabilities: currentCapabilities(),
     };
   };
 
   await page.route("**/project/capabilities", (route) =>
-    json(route, capabilities),
+    json(route, currentCapabilities()),
   );
   await page.route("**/project/startup**", (route) =>
     json(route, startupPlan()),
@@ -1207,6 +1247,14 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
           : new URL(page.url()).searchParams.has("platform-job") ?
             platformJobProjection
           : new URL(page.url()).searchParams.has("views") ? projectedViews()
+          : new URL(page.url()).searchParams.has("effort-preview") ?
+            syntheticProjection({
+              pendingApproval: null,
+              actions: [],
+              lifecycle: emptyProjection().lifecycle,
+              researcherStatus: emptyProjection().researcherStatus,
+              availableCommands: emptyProjection().availableCommands,
+            })
           : new URL(page.url()).searchParams.has("session-end") ?
             { ...sessionProjection, sessionEnd: syntheticSessionEnd }
           : sessionProjection,
@@ -1293,13 +1341,40 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
       const payload = request.postDataJSON() as {
         command_id?: string;
         kind?: string;
-        payload?: { prompt?: string };
+        payload?: { prompt?: string; values?: Record<string, unknown> };
       };
       if (payload.kind === "chat") {
         await new Promise((resolve) => setTimeout(resolve, 1_500));
       }
       if (payload.kind === "control.press") {
         // The gateway opens one outside operation review of the pressed request.
+        if (
+          new URL(page.url()).searchParams.has("capture-control") &&
+          pressedOperation.details.kind === "outside-operation"
+        ) {
+          const values = payload.payload?.values ?? {};
+          const change = {
+            hours: Number(values["/request/hours"]),
+            kind: "allocation.increase",
+            notify: values["/request/notify"] === true,
+            partitions: ["gpu"],
+            unit: "gpu-hours",
+          };
+          const canonical = JSON.stringify({ change });
+          pressedOperation.summary = `Request ${change.hours} GPU hours`;
+          pressedOperation.toolName = "submit_request";
+          pressedOperation.arguments = { change };
+          pressedOperation.details.serviceId = "control-service";
+          pressedOperation.details.destination = "Project allocation requests";
+          pressedOperation.details.inputs = [];
+          pressedOperation.details.expiresAt = "2026-12-14T12:05:00Z";
+          pressedOperation.details.request = {
+            preview: JSON.stringify({ change }, null, 2),
+            truncated: false,
+            sizeBytes: Buffer.byteLength(canonical),
+            sha256: createHash("sha256").update(canonical).digest("hex"),
+          };
+        }
         viewsProjection = {
           ...viewsProjection,
           eventCount: viewsProjection.eventCount + 1,
@@ -1615,10 +1690,42 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
       ],
     }),
   );
+  const effortState = (sessionLevel: "high" | null): ReasoningEffortState => ({
+    selected: sessionLevel ?? "low",
+    source: sessionLevel ? "session" : "profile",
+    profile_level: "low",
+    session_level: sessionLevel,
+    supported: ["low", "high"],
+    openhands_default: "high",
+    openhands_default_known: true,
+    label: sessionLevel ? "high (this session)" : "low (model profile)",
+    summary:
+      sessionLevel ?
+        "Sends high, from this session. Supported: low, high."
+      : "Sends low, from the model profile. Supported: low, high.",
+  });
   await page.route("**/settings/models", (route) => {
     ensureConfiguredModelFromPage();
-    return json(route, modelSettings);
+    return json(
+      route,
+      new URL(page.url()).searchParams.has("effort-preview") ?
+        {
+          ...modelSettings,
+          reasoning_effort: effortState(null),
+          profiles: modelSettings.profiles.map((profile) => ({
+            ...profile,
+            reasoning_effort: "low",
+            reasoning_efforts: ["low", "high"],
+          })),
+        }
+      : modelSettings,
+    );
   });
+  await page.route("**/sessions/*/reasoning-effort", (route) =>
+    new URL(page.url()).searchParams.has("effort-preview") ?
+      json(route, effortState("high"))
+    : route.fallback(),
+  );
   await page.route("**/settings/skills", (route) =>
     json(route, {
       skills: [
@@ -1822,3 +1929,134 @@ const summary = (
   updated_at: "2026-01-01T00:00:00Z",
   event_count: eventCount,
 });
+
+if (documentationScreenshotDirectory) {
+  test.describe("browser documentation @documentation-screenshot", () => {
+    test.use({ locale: "en-US", timezoneId: "UTC" });
+
+    for (const theme of documentationThemes) {
+      test(`agent view and control review ${theme}`, async ({ page }) => {
+        await prepareDocumentationScreenshot(page, theme);
+        await connectLiveStream(page);
+        await page.goto(
+          "/?configured-model=1&views=1&capture-control=1&hosted-capture=1",
+        );
+        await page.keyboard.press("Escape");
+        await expect(
+          page.getByText("Kubernetes reference platform", { exact: true }),
+        ).toBeVisible();
+        const views = page.getByRole("region", { name: "Views" });
+        const request = views.getByRole("article", {
+          name: /Request more GPU hours/,
+        });
+        await expect(request).toBeVisible();
+        await expect(page.getByText("Live Updates Unavailable")).toHaveCount(0);
+        await request.getByLabel("Additional hours").fill("20");
+        const notify = request.getByRole("checkbox", {
+          name: "Notify me when decided",
+        });
+        await notify.check();
+        await notify.blur();
+        await request.evaluate((element) =>
+          element.scrollIntoView({ block: "center" }),
+        );
+        const press = request.getByRole("button", { name: "Review request" });
+        await expect(page.getByText("Ready", { exact: true })).toBeVisible();
+        await expect(press).toBeInViewport();
+        await expectNoAccessibilityViolations(page);
+        await captureDocumentationScreenshot(page, "browser-agent-view", theme);
+
+        const posted = page.waitForRequest(
+          (sent) =>
+            sent.url().endsWith("/commands") &&
+            (sent.postDataJSON() as { kind?: string }).kind === "control.press",
+        );
+        await press.click();
+        const command = (await posted).postDataJSON() as { payload: unknown };
+        expect(command.payload).toEqual({
+          view_event_id: "event-view-agent-request-form",
+          control_id: "submit",
+          scope: "",
+          values: {
+            "/request/hours": "20",
+            "/request/partitions": ["gpu"],
+            "/request/notify": true,
+          },
+        });
+        const review = page.getByRole("region", {
+          name: "Review outside operation",
+        });
+        await expect(
+          review.getByText("Control submit in an agent view"),
+        ).toBeVisible();
+        const allow = review.getByRole("button", { name: /^Allow Once/u });
+        await expect(allow).toBeInViewport();
+        await expect(allow).toBeDisabled();
+        await page.mouse.move(10, 10);
+        await expect(allow).toBeEnabled();
+        await expectNoAccessibilityViolations(page);
+        await captureDocumentationScreenshot(
+          page,
+          "browser-view-control-review",
+          theme,
+        );
+      });
+
+      test(`session end ${theme}`, async ({ page }) => {
+        await prepareDocumentationScreenshot(page, theme);
+        await page.clock.install({ time: new Date("2026-11-19T23:47:30Z") });
+        await connectLiveStream(page);
+        await page.goto("/?configured-model=1&session-end=1&hosted-capture=1");
+        await page.keyboard.press("Escape");
+        await expect(
+          page.getByText("Kubernetes reference platform", { exact: true }),
+        ).toBeVisible();
+        const notice = page
+          .getByRole("status")
+          .filter({ hasText: /Session Ends at 12:00\sAM/u });
+        await expect(notice).toBeInViewport();
+        await expect(notice.locator("..")).toContainText("13 minutes left");
+        await expectNoAccessibilityViolations(page);
+        await captureDocumentationScreenshot(
+          page,
+          "browser-session-end-warning",
+          theme,
+        );
+      });
+
+      test(`reasoning effort ${theme}`, async ({ page }) => {
+        await prepareDocumentationScreenshot(page, theme);
+        await connectLiveStream(page);
+        await page.goto("/?configured-model=1&effort-preview=1");
+        const context = page.getByLabel("Session context");
+        const effective = context.locator('[title="high (this session)"]');
+        await expect(effective).toBeInViewport();
+        await expectNoAccessibilityViolations(page);
+
+        await page
+          .getByRole("button", { name: "Settings", exact: true })
+          .click();
+        const profile = page.getByRole("combobox", {
+          name: "Reasoning effort for the model profile",
+        });
+        const session = page.getByRole("combobox", {
+          name: "Reasoning effort for this session",
+        });
+        await expect(profile).toHaveText("low");
+        await expect(session).toHaveText("high");
+        await expect(session).toBeEnabled();
+        await session.evaluate((element) =>
+          element.scrollIntoView({ block: "center" }),
+        );
+        await expect(profile).toBeInViewport();
+        await expect(session).toBeInViewport();
+        await expectNoAccessibilityViolations(page);
+        await captureDocumentationScreenshot(
+          page,
+          "browser-reasoning-effort-settings",
+          theme,
+        );
+      });
+    }
+  });
+}

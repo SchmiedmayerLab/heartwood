@@ -63,6 +63,8 @@ The Heartwood gateway decides which proposals wait for the researcher, records e
 
 ## Operator Deployment
 
+On the Kubernetes reference platform, researchers [sign in to the platform console and open a project session](documentation/use/browser.md#manage-projects-in-the-platform-console).
+
 ```mermaid
 flowchart TB
     subgraph Interfaces
@@ -116,7 +118,7 @@ docker run --rm -it \
   --env HOME=/tmp \
   -p 127.0.0.1:8767:8767 \
   -v "$PWD:/workspace" \
-  ghcr.io/schmiedmayerlab/heartwood:0.6.0 \
+  ghcr.io/schmiedmayerlab/heartwood:0.7.0 \
   heartwood --interface web --host 0.0.0.0 --host-loopback-publication
 ```
 

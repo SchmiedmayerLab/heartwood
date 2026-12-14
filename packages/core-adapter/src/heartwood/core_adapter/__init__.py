@@ -103,4 +103,4 @@ __all__ = [
     "session_writer_admission",
 ]
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"

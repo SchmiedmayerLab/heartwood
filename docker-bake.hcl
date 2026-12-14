@@ -17,7 +17,7 @@ variable "GIT_SHA" {
 }
 
 variable "HEARTWOOD_VERSION" {
-  default = "0.6.0"
+  default = "0.7.0"
 }
 
 variable "TERRA_BASE_IMAGE" {

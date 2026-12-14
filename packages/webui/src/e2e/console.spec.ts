@@ -17,6 +17,12 @@ import {
   projectionFixture,
 } from "../test/projectionFixture";
 import { decisionReceipt, requestsFixture } from "../test/requestsFixture";
+import {
+  captureDocumentationScreenshot,
+  documentationScreenshotDirectory,
+  documentationThemes,
+  prepareDocumentationScreenshot,
+} from "./documentation-screenshots";
 import { settle } from "./settle";
 
 const proposal_sha256 = "a".repeat(64);
@@ -1061,3 +1067,56 @@ test("keeps a pending decision review attached when a refresh removes its reques
   ).toBeVisible();
   expect(posts).toBe(2);
 });
+
+if (documentationScreenshotDirectory) {
+  test.describe("console documentation @documentation-screenshot", () => {
+    for (const theme of documentationThemes) {
+      test(`projects in ${theme}`, async ({ page }) => {
+        await prepareDocumentationScreenshot(page, theme);
+        const state = projectionFixture();
+        const projects = ["cohort", "analysis"].flatMap((id) =>
+          state.projects.filter((item) => item.project_id === id),
+        );
+        await openConsole(page, true, { ...state, projects });
+        const running = project(page, "cohort").getByRole("link", {
+          name: "Open session",
+        });
+        await expect(running).toBeInViewport();
+        await expect(
+          project(page, "analysis").getByRole("progressbar"),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("heading", { name: "Projects", exact: true }),
+        ).toBeInViewport();
+        await scan(page, 1440);
+        await captureDocumentationScreenshot(page, "console-projects", theme);
+      });
+
+      test(`project administration in ${theme}`, async ({ page }) => {
+        await prepareDocumentationScreenshot(page, theme);
+        await openConsole(
+          page,
+          true,
+          emptyProjection,
+          requestsFixture(),
+          administration,
+        );
+        const demo = administeredProject(page, "demo");
+        await expect(demo.getByText("Your role: Owner")).toBeVisible();
+        const heading = page.getByRole("heading", {
+          name: "Project Administration",
+        });
+        await heading.evaluate((element) =>
+          element.scrollIntoView({ block: "start" }),
+        );
+        await expect(heading).toBeInViewport();
+        await scan(page, 1440);
+        await captureDocumentationScreenshot(
+          page,
+          "console-project-administration",
+          theme,
+        );
+      });
+    }
+  });
+}

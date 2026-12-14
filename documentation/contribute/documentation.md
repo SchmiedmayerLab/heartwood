@@ -57,6 +57,8 @@ Generate the canonical browser images through the deterministic web smoke script
 npm run --prefix packages/webui screenshots:docs
 ```
 
+Pass `-- --synthetic-screenshots-only` to regenerate the hosted browser and console scenes from Playwright fixtures.
+
 Commit the image and its `.license` sidecar.
 Use screenshots only when they clarify a visual workflow that prose and accessible labels cannot convey as efficiently.
 
