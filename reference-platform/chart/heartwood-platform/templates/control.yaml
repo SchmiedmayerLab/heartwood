@@ -13,7 +13,11 @@ SPDX-License-Identifier: MIT
 {{- if .interactiveDataset -}}
 {{- $_ := set $mounted .id (omit .interactiveDataset "reader") -}}
 {{- end -}}
-{{- $projects = append $projects (dict "id" .id "billing_attribution_ref" .billingAttributionRef "policy_ref" .policyRef "members" (.members | default list) "owners" (.owners | default list) "budgets" (.budgets | default dict)) -}}
+{{- $project := dict "id" .id "billing_attribution_ref" .billingAttributionRef "policy_ref" .policyRef "members" (.members | default list) "owners" (.owners | default list) "budgets" (.budgets | default dict) -}}
+{{- if .sessionLimits -}}
+{{- $_ := set $project "session_limits" (include "heartwood.sessionLimits" .sessionLimits | fromJson) -}}
+{{- end -}}
+{{- $projects = append $projects $project -}}
 {{- end -}}
 {{- $keycloak := dict "url" "https://keycloak:8443" "ca_file" "/etc/heartwood-control/platform-ca/ca.crt" "issuer" (include "heartwood.issuer" .) "realm" "heartwood" "client_id" "heartwood-control" "client_secret_file" "/etc/heartwood-control/keycloak/client-secret" -}}
 {{- $apiServer := include "heartwood.apiServer" . | fromJsonArray -}}
@@ -67,7 +71,30 @@ SPDX-License-Identifier: MIT
 {{- $gatewayTls := dict "issuer_directory" "/var/run/heartwood-control/gateway-issuer" "service" (include "heartwood.gatewayService" .) -}}
 {{- /* Only the job service reserves and settles the compute budgets of batch tasks. */ -}}
 {{- $jobCallers := list (printf "system:serviceaccount:%s:heartwood-jobs" .Release.Namespace) -}}
-{{- dict "gateway_tls" $gatewayTls "project_data" $projectData "tls" $tls "hosted" $hosted "synthetic_prices" $syntheticPrices "sessions" $sessions "platform_id" .Values.control.platformId "database" "/var/lib/heartwood-control/control.sqlite3" "audience" "heartwood-control" "service_callers" .Values.control.serviceCallers "operator_callers" .Values.control.operatorCallers "context_callers" $contextCallers "job_callers" $jobCallers "redirect_uri_template" $redirect "researcher_id_key_file" "/etc/heartwood-control/researcher-ids/key" "inference" $inference "keycloak" $keycloak "projects" $projects "registry_mode" .Values.registry.mode "administrators" .Values.registry.administrators "console_client" "heartwood-console" "requests" (dict "waiting_per_session" .Values.registry.requests.waitingPerSession "waiting_per_requester" .Values.registry.requests.waitingPerRequester "lifetime_hours" .Values.registry.requests.lifetimeHours) "invitations" (dict "lifetime_hours" .Values.registry.invitations.lifetimeHours) | toPrettyJson -}}
+{{- $configuration := dict "gateway_tls" $gatewayTls "project_data" $projectData "tls" $tls "hosted" $hosted "synthetic_prices" $syntheticPrices "sessions" $sessions "platform_id" .Values.control.platformId "database" "/var/lib/heartwood-control/control.sqlite3" "audience" "heartwood-control" "service_callers" .Values.control.serviceCallers "operator_callers" .Values.control.operatorCallers "context_callers" $contextCallers "job_callers" $jobCallers "redirect_uri_template" $redirect "researcher_id_key_file" "/etc/heartwood-control/researcher-ids/key" "inference" $inference "keycloak" $keycloak "projects" $projects "registry_mode" .Values.control.registryMode "administrators" .Values.control.administrators "console_client" "heartwood-console" "requests" (dict "waiting_per_session" .Values.control.requests.waitingPerSession "waiting_per_requester" .Values.control.requests.waitingPerRequester "lifetime_hours" .Values.control.requests.lifetimeHours) "invitations" (dict "lifetime_hours" .Values.control.invitations.lifetimeHours) -}}
+{{- $gateways := .Values.control.gateways -}}
+{{- if $gateways.enabled -}}
+{{- $parent := $gateways.gateway -}}
+{{- $activity := dict "certificate_file" "/etc/heartwood-control/activity/tls.crt" "key_file" "/etc/heartwood-control/activity/tls.key" "ca_file" "/etc/heartwood-control/activity/ca.crt" -}}
+{{- $init := dict "requests" (dict "cpu" "50m" "memory" "64Mi") "limits" (dict "cpu" "500m" "memory" "256Mi") -}}
+{{- $hostedGateways := dict "image" (required "images.hostedGateway must name the hosted gateway image by digest" .Values.images.hostedGateway) "origin_template" (printf "https://{session}.%s" (required "control.gateways.sessionDomain must name the DNS domain of the session hosts" $gateways.sessionDomain)) "parent" (dict "name" $parent.name "namespace" ($parent.namespace | default .Release.Namespace) "section" $parent.listener) "trusted_proxy_sources" (include "heartwood.trustedProxySources" $gateways | fromJsonArray) "resources" $gateways.resources "init_resources" $init "storage_capacity" $gateways.storage.capacity "activity" $activity "limits" (include "heartwood.sessionLimits" $gateways.limits | fromJson) "sweep_seconds" $gateways.sweepSeconds -}}
+{{- if $gateways.storage.storageClassName -}}
+{{- $_ := set $hostedGateways "storage_class" $gateways.storage.storageClassName -}}
+{{- end -}}
+{{- $_ := set $configuration "gateways" $hostedGateways -}}
+{{- end -}}
+{{- $configuration | toPrettyJson -}}
+{{- end }}
+
+{{- /* Session limits in the form of the control service's configuration. */ -}}
+{{- define "heartwood.sessionLimits" -}}
+{{- $limits := dict -}}
+{{- range $name, $key := dict "idleSeconds" "idle_seconds" "reviewSeconds" "review_seconds" "maximumSeconds" "maximum_seconds" "drainGraceSeconds" "drain_grace_seconds" -}}
+{{- if hasKey $ $name -}}
+{{- $_ := set $limits $key (index $ $name) -}}
+{{- end -}}
+{{- end -}}
+{{- $limits | toJson -}}
 {{- end }}
 # The key under which hosted gateways derive the actor that records name for a
 # researcher. Losing it breaks the link between earlier and later records of the same
@@ -259,6 +286,11 @@ spec:
             - name: gateway-issuer
               mountPath: /var/run/heartwood-control/gateway-issuer
               readOnly: true
+            {{- if .Values.control.gateways.enabled }}
+            - name: activity
+              mountPath: /etc/heartwood-control/activity
+              readOnly: true
+            {{- end }}
       volumes:
         - name: configuration
           configMap:
@@ -310,6 +342,13 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+        {{- if .Values.control.gateways.enabled }}
+        # The client certificate with which the service calls the gateways' activity
+        # listeners, and its authority, which each gateway receives.
+        - name: activity
+          secret:
+            secretName: heartwood-activity-client
+        {{- end }}
         # The control service's token for the data service, which plans project data volumes.
         - name: data-token
           projected:

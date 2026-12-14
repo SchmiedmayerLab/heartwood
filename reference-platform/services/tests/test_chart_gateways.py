@@ -1,0 +1,237 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""The chart's hosted gateways behind the Gateway API, with the kind overlay that enables them."""
+
+from __future__ import annotations
+
+import base64
+import json
+import subprocess
+from typing import Any
+
+import pytest
+import yaml
+from cryptography import x509
+from heartwood_platform.control.__main__ import Settings as ControlSettings
+from test_chart import _CHART, _TEMPLATE, _named
+
+_GATEWAY_OBJECTS = {
+    ("Gateway", "heartwood-sessions"),
+    ("Secret", "heartwood-sessions-tls"),
+    ("Secret", "heartwood-activity-client"),
+    ("ValidatingAdmissionPolicy", "heartwood-control-gateways"),
+    ("ValidatingAdmissionPolicy", "heartwood-session-routes"),
+}
+
+
+def _render(*values: str, extra: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    arguments = [argument for name in values for argument in ("--values", str(_CHART / name))]
+    output = subprocess.run(
+        [*_TEMPLATE, *arguments, *extra], check=True, capture_output=True, text=True
+    ).stdout
+    return [item for item in yaml.safe_load_all(output) if item is not None]
+
+
+@pytest.fixture(scope="module")
+def objects() -> list[dict[str, Any]]:
+    return _render("values-kind.yaml", "values-kind-gateways.yaml")
+
+
+def _names(objects: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    return {(item["kind"], item["metadata"]["name"]) for item in objects}
+
+
+@pytest.mark.parametrize("values", ["values-kind.yaml", "values-gke.yaml"])
+def test_the_hub_path_renders_no_gateway_object(values: str) -> None:
+    objects = _render(values)
+    assert not _names(objects) & _GATEWAY_OBJECTS
+    configuration = json.loads(
+        _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    )
+    assert "gateways" not in configuration
+
+
+def test_the_overlay_configures_the_control_service_to_run_the_gateways(
+    objects: list[dict[str, Any]],
+) -> None:
+    assert _names(objects) >= _GATEWAY_OBJECTS
+    text = _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    settings = ControlSettings.model_validate_json(text)
+    gateways = settings.gateways
+    assert gateways is not None
+    assert gateways.origin_template == "https://{session}.sessions.heartwood.test"
+    assert (gateways.parent.name, gateways.parent.namespace, gateways.parent.section) == (
+        "heartwood-sessions",
+        "heartwood-platform",
+        "https",
+    )
+    assert gateways.trusted_proxy_sources == ("10.244.0.0/16",)
+    assert gateways.limits.idle_seconds == 300
+    assert str(gateways.activity.certificate_file).startswith("/etc/heartwood-control/activity/")
+    spec = _named(objects, "StatefulSet", "heartwood-control")["spec"]["template"]["spec"]
+    mounts = {mount["name"]: mount for mount in spec["containers"][0]["volumeMounts"]}
+    assert mounts["activity"]["mountPath"] == "/etc/heartwood-control/activity"
+    assert {"name": "activity", "secret": {"secretName": "heartwood-activity-client"}} in spec[
+        "volumes"
+    ]
+
+
+def test_the_activity_client_certificate_names_the_control_service(
+    objects: list[dict[str, Any]],
+) -> None:
+    data = _named(objects, "Secret", "heartwood-activity-client")["data"]
+    certificate = x509.load_pem_x509_certificate(base64.b64decode(data["tls.crt"]))
+    authority = x509.load_pem_x509_certificate(base64.b64decode(data["ca.crt"]))
+    assert certificate.subject.rfc4514_string() == "CN=heartwood-control"
+    assert certificate.issuer == authority.subject
+    platform = x509.load_pem_x509_certificate(
+        _named(objects, "ConfigMap", "platform-ca", "heartwood-platform")["data"]["ca.crt"].encode()
+    )
+    # The activity authority is its own and not the platform CA.
+    assert authority.subject != platform.subject
+
+
+def test_the_gateway_presents_a_wildcard_certificate_and_takes_session_routes(
+    objects: list[dict[str, Any]],
+) -> None:
+    gateway = _named(objects, "Gateway", "heartwood-sessions")
+    (listener,) = gateway["spec"]["listeners"]
+    assert listener["hostname"] == "*.sessions.heartwood.test"
+    assert listener["tls"]["certificateRefs"] == [
+        {"group": "", "kind": "Secret", "name": "heartwood-sessions-tls"}
+    ]
+    assert listener["allowedRoutes"]["namespaces"]["selector"]["matchLabels"] == {
+        "kubernetes.io/metadata.name": "heartwood-sessions"
+    }
+    data = _named(objects, "Secret", "heartwood-sessions-tls")["data"]
+    certificate = x509.load_pem_x509_certificate(base64.b64decode(data["tls.crt"]))
+    names = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    assert names.value.get_values_for_type(x509.DNSName) == ["*.sessions.heartwood.test"]
+    # The data plane verifies the gateways against the platform CA in their namespace.
+    sessions_ca = _named(objects, "ConfigMap", "platform-ca", "heartwood-sessions")
+    platform_ca = _named(objects, "ConfigMap", "platform-ca", "heartwood-platform")
+    assert sessions_ca["data"] == platform_ca["data"]
+
+
+def test_the_control_service_may_write_the_gateway_objects_in_the_sessions_namespace(
+    objects: list[dict[str, Any]],
+) -> None:
+    rules = _named(objects, "Role", "heartwood-control", "heartwood-sessions")["rules"]
+    granted = {
+        (group, resource): set(rule["verbs"])
+        for rule in rules
+        for group in rule["apiGroups"]
+        for resource in rule["resources"]
+    }
+    assert granted[("", "pods")] == {"create", "get", "list", "delete"}
+    assert granted[("", "persistentvolumeclaims")] == {"create", "delete"}
+    assert granted[("", "services")] == {"create", "patch", "delete"}
+    for resource in ("httproutes", "backendtlspolicies"):
+        assert granted[("gateway.networking.k8s.io", resource)] == {"create", "patch", "delete"}
+    assert ("", "secrets") in granted
+    # Nothing reads Secrets there.
+    assert "get" not in granted[("", "secrets")]
+
+
+def test_the_gateway_ports_admit_only_the_data_plane_and_the_control_service(
+    objects: list[dict[str, Any]],
+) -> None:
+    policy = _named(objects, "NetworkPolicy", "hosted-gateways", "heartwood-sessions")
+    by_port: dict[int, list[dict[str, Any]]] = {}
+    for rule in policy["spec"]["ingress"]:
+        for port in rule["ports"]:
+            by_port.setdefault(port["port"], []).extend(rule["from"])
+    # The data plane alone, and neither the Hub nor its proxy.
+    assert by_port[8888] == [
+        {
+            "namespaceSelector": {
+                "matchLabels": {"kubernetes.io/metadata.name": "envoy-gateway-system"}
+            },
+            "podSelector": {
+                "matchLabels": {
+                    "app.kubernetes.io/name": "envoy",
+                    "gateway.envoyproxy.io/owning-gateway-name": "heartwood-sessions",
+                    "gateway.envoyproxy.io/owning-gateway-namespace": "heartwood-platform",
+                }
+            },
+        }
+    ]
+    (control,) = by_port[8444]
+    assert control["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "control"
+    assert control["namespaceSelector"]["matchLabels"] == {
+        "kubernetes.io/metadata.name": "heartwood-platform"
+    }
+
+
+def test_the_admission_policies_pin_the_session_routes(objects: list[dict[str, Any]]) -> None:
+    routes = _named(objects, "ValidatingAdmissionPolicy", "heartwood-session-routes")
+    text = json.dumps(routes["spec"]["validations"])
+    assert "sessions.heartwood.test" in text
+    assert "hw-gateways.heartwood-sessions.svc" in text
+    rules = routes["spec"]["matchConstraints"]["resourceRules"]
+    # Every Gateway API resource, so other route kinds and ReferenceGrants are refused.
+    assert {"apiGroups": ["gateway.networking.k8s.io"], "apiVersions": ["*"]} | {
+        "operations": ["CREATE", "UPDATE"],
+        "resources": ["*"],
+    } in rules
+    # The control service creates its objects without annotations and leaves those that
+    # another party set on an update.
+    (annotations,) = [
+        validation["expression"]
+        for validation in routes["spec"]["validations"]
+        if "annotations" in validation["expression"]
+    ]
+    assert "request.operation == 'CREATE'" in annotations
+    assert "object.metadata.?annotations == oldObject.metadata.?annotations" in annotations
+    pods = _named(objects, "ValidatingAdmissionPolicy", "heartwood-control-gateways")
+    (condition,) = pods["spec"]["matchConditions"]
+    assert condition["expression"].endswith(":heartwood-control'")
+    pod_text = json.dumps(pods["spec"]["validations"])
+    assert "JUPYTERHUB" not in pod_text
+    assert "hub.jupyter.org" not in pod_text
+    hub = _named(objects, "ValidatingAdmissionPolicy", "heartwood-hub-pods")
+    assert "hub.jupyter.org" in json.dumps(hub["spec"]["validations"])
+    scope = _named(objects, "ValidatingAdmissionPolicy", "heartwood-control-scope")
+    assert "'httproutes'" in json.dumps(scope["spec"]["validations"])
+
+
+def test_a_project_carries_its_session_limits() -> None:
+    objects = _render(
+        "values-kind.yaml",
+        "values-kind-gateways.yaml",
+        extra=("--set", "projects[0].sessionLimits.idleSeconds=300"),
+    )
+    text = _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    assert json.loads(text)["projects"][0]["session_limits"] == {"idle_seconds": 300}
+
+
+@pytest.mark.parametrize(
+    ("setting", "message"),
+    [
+        ("control.gateways.sessionDomain=", "sessionDomain"),
+        ("control.gateways.gateway.className=", "className"),
+        ("control.gateways.gateway.namespace=elsewhere", "another namespace"),
+        ("control.gateways.dataPlane.podLabels={}", "podLabels must select"),
+        ("control.gateways.trustedProxySources=[]", "trustedProxySources must name"),
+    ],
+)
+def test_incomplete_gateway_values_fail_the_rendering(setting: str, message: str) -> None:
+    result = subprocess.run(
+        [
+            *_TEMPLATE,
+            "--values",
+            str(_CHART / "values-kind.yaml"),
+            "--values",
+            str(_CHART / "values-kind-gateways.yaml"),
+            "--set-json" if setting.endswith(("{}", "[]")) else "--set",
+            setting,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert message in result.stderr

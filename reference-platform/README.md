@@ -108,7 +108,7 @@ A `keycloak.url` with another host name needs a certificate for that name, which
 
 The realm import creates the client scopes `svc-control`, `svc-data` and `svc-jobs`, each with one audience, and one scope `project-<id>` for each project.
 It creates the client `heartwood-control` with the role `manage-clients` and the optional scope `kc-admin-api`, the audience clients `heartwood-data` and `heartwood-jobs`, and the public client `heartwood-cli`.
-It creates the confidential client `heartwood-console` of the platform console, with the authorization code flow, the redirect URI `<console.publicOrigin>/oauth/callback`, standard token exchange and the optional scope `svc-control`; Helm generates its secret in the Secret `heartwood-console-keycloak`.
+It creates the confidential client `heartwood-console` of the platform console, with the authorization code flow, the redirect URI `<control.consoleOrigin>/oauth/callback`, standard token exchange and the optional scope `svc-control`; Helm generates its secret in the Secret `heartwood-console-keycloak`.
 It creates one account for each entry in `researchers`, with the entry's `subject` as the identifier of the account and the subject of its tokens.
 The accounts are synthetic, and `projects[].members` names them by subject.
 Helm generates the password of each account at the first installation and stores it in the Secret `keycloak-researchers` under the user name.
@@ -122,9 +122,9 @@ An account added to `researchers` after the first installation gets a password i
 The control service keeps the project registry in a SQLite database on its volume: projects with their billing binding and policy, their members with the role `researcher` or `owner`, the administrators, and one session for each researcher and project.
 A member is an OpenID Connect subject in the form the provider issues it: 1 to 255 characters without control or format characters and without leading or trailing whitespace.
 `projects[].members` names a project's researchers and `projects[].owners` its owners; a subject in both is an owner.
-`registry.administrators` names the subjects that hold the administrator role, and the service replaces the administrators with it at each start.
+`control.administrators` names the subjects that hold the administrator role, and the service replaces the administrators with it at each start.
 
-`registry.mode` selects the source of projects, members, owners and budgets:
+`control.registryMode` selects the source of projects, members, owners and budgets:
 
 | Mode | At start | Platform operations |
 |---|---|---|
@@ -173,16 +173,35 @@ Keycloak still issues and accepts the former member's exchanged tokens until the
 #### Hosted Gateways
 
 With the `gateways` table in its configuration, the control service runs each session's Heartwood gateway itself, and the Hub's launch call answers HTTP 409.
-`session.launch` prepares the session as before and then creates four objects in `heartwood-sessions`, each named after the session:
+The chart renders that table with `control.gateways.enabled`, which is off by default, from these values:
+
+| Value | Content |
+|---|---|
+| `control.gateways.sessionDomain` | The DNS domain of the session hosts |
+| `control.gateways.gateway.create` | Whether the chart renders the Gateway; otherwise the operator provides it |
+| `control.gateways.gateway.name`, `gateway.namespace` | The Gateway to which the routes attach; with `create`, in the release namespace |
+| `control.gateways.gateway.className` | The GatewayClass of the chart's Gateway |
+| `control.gateways.gateway.listener` | The listener of the Gateway that every route names |
+| `control.gateways.dataPlane.namespace`, `dataPlane.podLabels` | The pods of the Gateway data plane, which alone reach a gateway's web port |
+| `control.gateways.trustedProxySources` | The addresses of the data plane, from which a gateway accepts proxy headers |
+| `control.gateways.resources`, `storage` | The resources of a gateway container and the size and StorageClass of its volume claim |
+| `control.gateways.limits`, `sweepSeconds` | The idle shutdown below |
+
+With `gateway.create`, the chart's Gateway serves HTTPS on port 443 for `*.<sessionDomain>` with a certificate of the platform CA in the Secret `heartwood-sessions-tls` and accepts routes from `heartwood-sessions` only.
+The certificate is valid for 825 days and kept on upgrades while the CA and the domain stay; deleting the Secret and upgrading the chart issues a new one.
+
+`session.launch` prepares the session as before and then creates five objects in `heartwood-sessions`, each named after the session:
 
 | Object | Name | Content |
 |---|---|---|
 | Volume claim | `hw-home-<session>` | The research and state directories of the gateway |
 | Pod | `hw-gw-<session>` | The hosted gateway image with the ServiceAccount and Secret `hw-gw-<session>`, the host name `hw-gw-<session>` under the Service `hw-gateways`, the web port 8888 and the activity port 8444 |
 | Service | `hw-gw-<session>` | Port 8888 of the session's gateway pod, selected by its session and role labels |
+| `BackendTLSPolicy` | `hw-gw-<session>` | The data plane's verification of the gateway's serving certificate for `hw-gw-<session>.hw-gateways.heartwood-sessions.svc` against the platform CA in the ConfigMap `platform-ca` of `heartwood-sessions` |
 | `HTTPRoute` | `hw-gw-<session>` | The session's host to that Service, attached to the installation's Gateway, with one path match of `/` |
 
-Each session has its own host from `origin_template`, such as `https://<session>.sessions.example.org`, so pages of different sessions are different browser origins.
+Each session has its own host `<session>.<control.gateways.sessionDomain>`, so pages of different sessions are different browser origins.
+The data plane needs the policy, because the gateway serves only HTTPS.
 The gateway serves at the root of that origin, accepts proxy headers only from `trusted_proxy_sources`, and its redirect URI is `<origin>/oauth_callback`.
 Because every name derives from the session, a launch that stops at any step and runs again finds what it created and adds only what is missing; a running pod stays as it is, and a pod that finished or is being deleted is replaced.
 A launch returns once the pod exists, before the gateway is ready.
@@ -190,9 +209,12 @@ A running gateway keeps the files of its Secret from its start, so a rotated cli
 At each start the service applies the Service and route of every running gateway of a session again without touching its pod, and stops the gateway pods of sessions that its registry does not hold, for example after its database was restored; their claims stay, because they hold research data, and the service logs a warning that names each session.
 
 The service reads each running gateway's activity report every `sweep_seconds` from its [activity listener](../documentation/operate/platform-contract.md#activity-and-drain), at `hw-gw-<session>.hw-gateways.heartwood-sessions.svc:8444`.
-It verifies the gateway's serving certificate against the platform CA and presents the client certificate of `activity`; each gateway's manifest names that certificate's authority and the subject the service reads from it.
+It verifies the gateway's serving certificate against the platform CA and presents its client certificate from the Secret `heartwood-activity-client`; each gateway's manifest names that certificate's authority and the subject the service reads from it.
+Helm creates the certificate and an authority of its own at the first installation and keeps the Secret on upgrades; the authority's key is not kept, so nothing can issue another client certificate that the gateways accept.
+The certificate is valid for 825 days.
+Deleting the Secret and upgrading the chart creates a new certificate and authority; the control service uses them after its next restart, and running gateways accept them only after their next stop and launch.
 The service reads the certificate, its key and the authority once at start.
-Each field of a project's `session_limits` replaces the same field of `gateways.limits`, and `session_limits` needs the `gateways` table:
+Each field of a project's `projects[].sessionLimits` replaces the same field of `control.gateways.limits`, and `sessionLimits` needs `control.gateways.enabled`:
 
 | Limit | Default | Rule |
 |---|---|---|
@@ -244,8 +266,8 @@ The `operation_id` is the requester's own: the same identifier with the same cha
 The service records such an identifier only for a member or a requester with an earlier request, and at most 100 for each requester over the registry's lifetime, because each stays refused; further ones answer HTTP 429.
 A refused submission is recorded under its identifier with its reason, so reading it again reports the refusal and records no such identifier; a repeated submission with the same change is refused again as it was, with the note that the identifier is spent and a new attempt needs a new identifier.
 At the limit, a gateway whose submission was lost before the service received it gets a tool error from the observation tool and keeps that outcome unknown, so it holds that session's further calls to the request tools; the requester continues in another Heartwood session.
-At most `registry.requests.waitingPerRequester` requests of one requester and `registry.requests.waitingPerSession` requests of one session wait at once; another submission answers HTTP 429.
-A request that nobody decides within `registry.requests.lifetimeHours` expires.
+At most `control.requests.waitingPerRequester` requests of one requester and `control.requests.waitingPerSession` requests of one session wait at once; another submission answers HTTP 429.
+A request that nobody decides within `control.requests.lifetimeHours` expires.
 
 The endpoints also accept the project token of a session, for the session's project only and only while the token's subject is a member of it.
 A body with a project token carries the Heartwood operation binding, `project_id` with the session's project and `operation_id`; without it the service refuses the request with HTTP 403.
@@ -274,7 +296,7 @@ The issuer can submit `invitation.replace` with the project and invitation ident
 For an open invitation, the operation invalidates the previous code and returns the replacement once, with the same identifier, recipient, role and expiry.
 In the response to `invitation.replace`, only the issuer with current authority receives HTTP 409 if the invitation was already redeemed.
 Other callers with permission to manage members receive the same HTTP 404 as for a missing, expired or revoked invitation.
-An invitation is valid for `registry.invitations.lifetimeHours`, 72 by default.
+An invitation is valid for `control.invitations.lifetimeHours`, 72 by default.
 `invitation.revoke` with the `invitation` identifier revokes an open invitation of the project, for its owners and administrators, and `GET /v1/projects/{project}/invitations` lists the open ones to them with their identifier, role, `email_bound`, inviter and expiry, without codes or addresses.
 
 Keycloak imports the chart's `keycloak.verifyEmail` realm setting at first installation.
@@ -899,6 +921,7 @@ The data service accepts connections from `heartwood-sessions` and from the cont
 The policy `heartwood-jobs` lets the job service accept connections on port 8443 from `heartwood-sessions` only.
 The proxy accepts researchers' HTTPS connections on port 8443 from anywhere and configuration from the Hub on port 8001, and the Hub accepts TLS connections from the proxy.
 A gateway pod accepts connections on port 8888 from the proxy and the Hub, so gateways reach each other only through the proxy, where each gateway verifies its researcher.
+With `control.gateways.enabled`, a gateway pod accepts connections on port 8888 only from the pods of the Gateway data plane that `control.gateways.dataPlane` selects, and on its activity port 8444 only from the control service.
 
 ### Session Roles and Admission Policies
 
@@ -908,7 +931,7 @@ RBAC cannot name namespaces that are created at run time, so ValidatingAdmission
 
 `heartwood-control-scope` applies to the ServiceAccount `heartwood-control`:
 
-- It writes only in session namespaces, ServiceAccounts and Secrets named `hw-gw-<session>` in `heartwood-sessions`, the subjects of the ClusterRoleBinding `heartwood-openshell-node-reader`, and token reviews.
+- It writes only in session namespaces, ServiceAccounts and Secrets named `hw-gw-<session>` in `heartwood-sessions`, with `control.gateways.enabled` also pods, Services, routes and BackendTLSPolicies named `hw-gw-<session>` and volume claims named `hw-home-<session>` there, the subjects of the ClusterRoleBinding `heartwood-openshell-node-reader`, and token reviews.
 - It creates and deletes only namespaces named `hw-s-<session>`, and a new one carries the label `heartwood.platform/session` and `pod-security.kubernetes.io/enforce=restricted`, at the latest version of that standard.
 - It writes only Secrets of the type `Opaque`.
 - A RoleBinding pairs a fixed ClusterRole with its only allowed subject:
@@ -942,6 +965,17 @@ The policy expects the Job controller to act as the ServiceAccount `kube-system:
 
 `heartwood-session-services` applies to every Service in a namespace that carries the label `heartwood.platform/session`:
 the Service has the type `ClusterIP` and no external address.
+
+With `control.gateways.enabled`, two further policies apply in `heartwood-sessions`.
+`heartwood-control-gateways` applies to the pods and volume claims of the ServiceAccount `heartwood-control` with every check that `heartwood-hub-pods` makes of the Hub's gateway pods, apart from those that concern JupyterHub: the pod is named `hw-gw-<session>`, carries only its session labels and no annotation, sets only the environment variable `HOME`, uses no host port, and serves its manifest at the root of `https://<session>.<control.gateways.sessionDomain>` with the fixed arguments.
+`heartwood-session-routes` applies to every principal:
+
+- A route is named `hw-gw-<session>`, carries the one host `<session>.<control.gateways.sessionDomain>`, attaches to the listener `control.gateways.gateway.listener` of the installation's Gateway and to no default Gateway, has one rule with the path match `/` and no header, query or method match, no filter, and one backend, the Service `hw-gw-<session>` of the same namespace at port 8888.
+- A BackendTLSPolicy is named `hw-gw-<session>`, targets the Service `hw-gw-<session>`, and verifies the host name `hw-gw-<session>.hw-gateways.heartwood-sessions.svc` against the ConfigMap `platform-ca` alone.
+- A Service of the control service is named `hw-gw-<session>` and selects only that session's gateway pod at port 8888.
+- The control service creates its Services, routes and BackendTLSPolicies without annotations and changes none of those that another party set later, and its Services name no application protocol.
+  A mutating webhook that adds annotations to these objects at their creation makes the rule refuse them.
+- No Gateway API object other than an HTTPRoute or a BackendTLSPolicy is admitted, so neither another route kind nor a ReferenceGrant, which would let routes of other namespaces reach these Services.
 
 ### OpenShell Objects
 
@@ -1082,6 +1116,9 @@ It has no GPU, so an executor container runs there as on any other node.
 The control plane node then carries no taint, so every other workload runs there.
 The local volumes of the cluster are bound to one node, so a worker and an executor of one task on different nodes cannot both start.
 The platform stage of the Kubernetes qualification creates its cluster with this option.
+With `--gateway-api`, `create-cluster.sh` also installs Envoy Gateway v1.10.0 from its pinned release manifest, with the controller and data plane images pinned by digest and the Gateway API resources, and the GatewayClass `heartwood`, whose data plane Service `heartwood-sessions-gateway` in `envoy-gateway-system` receives the session hosts `<session>.sessions.heartwood.test` through the cluster's DNS.
+On such a cluster, `install-chart.sh heartwood --values reference-platform/chart/heartwood-platform/values-kind-gateways.yaml` lets the control service run the session gateways behind the chart's Gateway, with an idle limit of 300 seconds, and `test_hosted_gateways.py` checks them; the module is skipped on other installations.
+It launches a session with a console token and checks its five objects, the sign-in at the session host through the route, the refusal of a second researcher there, the activity report over mutual TLS from the control service, the network policies of both ports after their positive controls, the admission of the gateway pods, routes, Services and BackendTLSPolicies with one refusal for each condition, the restore of a deleted route after a restart of the control service without a restart of the gateway, a launch interrupted by a restart right after it wrote the gateway Secret, and the idle stop with its journal entries and the kept volume.
 `network-policy-controls.sh` runs a reachable-connection control and two blocked-connection controls, one denied by an ingress policy and one by an egress policy.
 A blocked control passes only after three consecutive connection timeouts.
 The reachable control then runs again, and after the policies are deleted both blocked pods must connect.

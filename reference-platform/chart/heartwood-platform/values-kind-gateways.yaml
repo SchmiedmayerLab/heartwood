@@ -1,0 +1,32 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+# Applied after values-kind.yaml on a cluster that create-cluster.sh created with
+# --gateway-api: the control service runs the session gateways behind the chart's
+# Gateway, served by Envoy Gateway, with idle limits that let the cluster tests finish
+# their checks of a running gateway before its idle stop.
+control:
+  gateways:
+    enabled: true
+    sessionDomain: sessions.heartwood.test
+    gateway:
+      create: true
+      className: heartwood
+    dataPlane:
+      namespace: envoy-gateway-system
+      podLabels:
+        app.kubernetes.io/name: envoy
+        gateway.envoyproxy.io/owning-gateway-name: heartwood-sessions
+        gateway.envoyproxy.io/owning-gateway-namespace: heartwood-platform
+    # The pod network of the kind cluster, from which the data plane connects.
+    trustedProxySources:
+      - 10.244.0.0/16
+    limits:
+      idleSeconds: 300
+      reviewSeconds: 600
+      maximumSeconds: 1800
+      drainGraceSeconds: 60
+    sweepSeconds: 10

@@ -230,7 +230,8 @@ spec:
           port: 8081
 ---
 # A Heartwood gateway receives requests from the proxy, and the Hub checks that it
-# answers. Gateways do not reach each other.
+# answers. With control.gateways, only the Gateway data plane forwards requests, and only
+# the control service reaches the activity port. Gateways do not reach each other.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -244,6 +245,8 @@ spec:
       heartwood.platform/role: hosted-gateway
   policyTypes: [Ingress]
   ingress:
+    {{- $gateways := .Values.control.gateways }}
+    {{- if not $gateways.enabled }}
     - from:
         - namespaceSelector:
             matchLabels:
@@ -262,3 +265,30 @@ spec:
       ports:
         - protocol: TCP
           port: 8888
+    {{- else }}
+    {{- if not $gateways.dataPlane.podLabels }}
+    {{- fail "control.gateways.dataPlane.podLabels must select the pods of the Gateway data plane" }}
+    {{- end }}
+    # The Gateway data plane alone forwards the browser's requests to the web port.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "control.gateways.dataPlane.namespace must name the namespace of the Gateway data plane" $gateways.dataPlane.namespace }}
+          podSelector:
+            matchLabels:
+              {{- $gateways.dataPlane.podLabels | toYaml | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8888
+    # The control service reads the activity report and drains the gateway.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "heartwood.selector" (dict "context" . "component" "control") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8444
+    {{- end }}

@@ -496,7 +496,7 @@ def test_the_values_mode_and_project_owners_reach_the_control_service() -> None:
             "--values",
             str(_CHART / "values-kind.yaml"),
             "--set",
-            "registry.mode=values",
+            "control.registryMode=values",
             "--set-json",
             'projects=[{"id":"demo","billingAttributionRef":"grant","policyRef":"policy",'
             '"members":["alice"],"owners":["bob"]}]',

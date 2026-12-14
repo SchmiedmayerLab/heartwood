@@ -160,3 +160,24 @@ Arguments: context, apiServer (a list of {cidr, port}).
       name: versitygw-root
       key: secret-key
 {{- end }}
+
+{{- /*
+The resources that the control service writes in the sessions namespace: the
+ServiceAccount and Secret of each gateway, and with control.gateways the gateway's pod,
+claim, Service, route and BackendTLSPolicy.
+*/ -}}
+{{- define "heartwood.controlSessionResources" -}}
+{{- $resources := list "serviceaccounts" "secrets" -}}
+{{- if .Values.control.gateways.enabled -}}
+{{- $resources = concat $resources (list "pods" "persistentvolumeclaims" "services" "httproutes" "backendtlspolicies") -}}
+{{- end -}}
+{{- range $index, $resource := $resources }}{{ if $index }}, {{ end }}'{{ $resource }}'{{ end -}}
+{{- end }}
+
+{{- /* The data plane addresses of control.gateways, which may not be empty. */ -}}
+{{- define "heartwood.trustedProxySources" -}}
+{{- if not .trustedProxySources -}}
+{{- fail "control.gateways.trustedProxySources must name the addresses of the Gateway data plane" -}}
+{{- end -}}
+{{- .trustedProxySources | toJson -}}
+{{- end }}

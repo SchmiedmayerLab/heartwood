@@ -66,30 +66,6 @@ projects: []
 #    # Whether the project may request GPUs for its jobs.
 #    gpu: false
 
-# The registry of the control service.
-registry:
-  # managed: projects seeds projects, members, owners and budgets at the first start,
-  # platform operations and invitations change them afterwards, and later changes to
-  # projects have no effect. values: projects replaces them at every start, and platform
-  # operations change sessions only.
-  mode: managed
-  # Keycloak subject identifiers that hold the administrator role, in both modes.
-  administrators: []
-  # Requests that another person decides: how many may wait for each session and each
-  # requester, and how many hours one waits before it expires.
-  requests:
-    waitingPerSession: 5
-    waitingPerRequester: 10
-    lifetimeHours: 168
-  # Invitations of new members: how many hours a code may be redeemed.
-  invitations:
-    lifetimeHours: 72
-
-# The platform console's Keycloak client heartwood-console.
-console:
-  # HTTPS origin to which Keycloak returns the console's sign-in, at /oauth/callback.
-  publicOrigin: "https://console.heartwood-platform.svc.cluster.local"
-
 # Synthetic researcher accounts of the Keycloak realm. subject is the identifier of the
 # account and the subject of its tokens. Each account gets a generated password in the
 # Secret keycloak-researchers, under its user name.
@@ -115,6 +91,65 @@ control:
   # Further service accounts that may read the launch context of a member's session; the
   # data service and the job service always may.
   contextCallers: []
+  # managed: projects seeds projects, members, owners and budgets at the first start,
+  # platform operations and invitations change them afterwards, and later changes to
+  # projects have no effect. values: projects replaces them at every start, and platform
+  # operations change sessions only.
+  registryMode: managed
+  # Keycloak subject identifiers that hold the administrator role, in both modes.
+  administrators: []
+  # Requests that another person decides: how many may wait for each session and each
+  # requester, and how many hours one waits before it expires.
+  requests:
+    waitingPerSession: 5
+    waitingPerRequester: 10
+    lifetimeHours: 168
+  # Invitations of new members: how many hours a code may be redeemed.
+  invitations:
+    lifetimeHours: 72
+  # The platform console's Keycloak client heartwood-console: the HTTPS origin to which
+  # Keycloak returns the console's sign-in, at /oauth/callback.
+  consoleOrigin: "https://console.heartwood-platform.svc.cluster.local"
+  # The control service runs each session's Heartwood gateway itself, behind the
+  # Kubernetes Gateway API, and the Hub's launch call answers 409. Each session has the
+  # host <session>.<sessionDomain>. The cluster needs a Gateway API implementation that
+  # supports BackendTLSPolicy.
+  gateways:
+    enabled: false
+    sessionDomain: ""
+    # The Gateway to which every session route attaches. With create, the chart renders
+    # it in the release namespace with a wildcard certificate of the platform CA for the
+    # session hosts on its listener https; otherwise the operator provides it.
+    gateway:
+      create: false
+      name: heartwood-sessions
+      namespace: ""
+      className: ""
+      listener: https
+    # The pods of the Gateway data plane, which alone reach a gateway's web port.
+    dataPlane:
+      namespace: ""
+      podLabels: {}
+    # The addresses from which the data plane connects, whose proxy headers the gateways
+    # accept.
+    trustedProxySources: []
+    resources:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        cpu: "2"
+        memory: 2Gi
+    storage:
+      capacity: 1Gi
+      storageClassName: ""
+    # Idle shutdown: the default limits of every project, in seconds.
+    limits:
+      idleSeconds: 3600
+      reviewSeconds: 21600
+      maximumSeconds: 43200
+      drainGraceSeconds: 300
+    sweepSeconds: 60
 
 # Synthetic prices of the control service's estimates, for development and tests.
 # They are not the prices of any provider.

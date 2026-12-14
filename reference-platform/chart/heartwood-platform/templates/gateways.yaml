@@ -1,0 +1,48 @@
+{{- /*
+This source file is part of the Heartwood open-source project
+
+SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+
+SPDX-License-Identifier: MIT
+*/ -}}
+
+{{- /*
+The Gateway of the session hosts, when the chart provides it. It terminates TLS with the
+wildcard certificate of the session hosts and accepts routes from the sessions namespace
+only; the control service creates one route there for each running session.
+*/ -}}
+{{- $gateways := .Values.control.gateways -}}
+{{- if and $gateways.enabled $gateways.gateway.create }}
+{{- if and $gateways.gateway.namespace (ne $gateways.gateway.namespace .Release.Namespace) }}
+{{- fail "control.gateways.gateway.namespace names another namespace than the release, where the chart creates its Gateway" }}
+{{- end }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $gateways.gateway.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  gatewayClassName: {{ required "control.gateways.gateway.className must name the GatewayClass of the chart's Gateway" $gateways.gateway.className }}
+  listeners:
+    - name: {{ $gateways.gateway.listener }}
+      protocol: HTTPS
+      port: 443
+      hostname: {{ printf "*.%s" $gateways.sessionDomain | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: heartwood-sessions-tls
+      allowedRoutes:
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.sessions.namespace }}
+{{- end }}

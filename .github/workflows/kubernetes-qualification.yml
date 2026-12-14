@@ -135,7 +135,9 @@ jobs:
   # platform stage, whose cluster adds a simulated GPU node for the job service
   # tests. The end-to-end story runs a session worker and a batch task at once,
   # whose CPU requests exceed a four-CPU node, so it runs on the larger runner. Its
-  # servers wait idle between its tests, so the stage does not cull them.
+  # servers wait idle between its tests, so the stage does not cull them. The gateways
+  # stage installs the chart with the overlay that lets the control service run the
+  # session gateways behind the Gateway API.
   cluster:
     name: Kubernetes qualification of the ${{ matrix.stage }} stage
     needs: [scope, images]
@@ -159,6 +161,7 @@ jobs:
               --ignore=../tests/cluster/test_hosted_recovery.py
               --ignore=../tests/cluster/test_hosted_worker.py
               --ignore=../tests/cluster/test_end_to_end.py
+              --ignore=../tests/cluster/test_hosted_gateways.py
           - stage: hosted
             runner: ubuntu-24.04
             tests: >-
@@ -170,6 +173,14 @@ jobs:
             chart: --set jupyterhub.cull.timeout=3600
             tests: >-
               ../tests/cluster/test_end_to_end.py
+          # The control service runs the session gateways behind Envoy Gateway instead of
+          # the Hub, with the short idle limits of the overlay.
+          - stage: gateways
+            runner: ubuntu-24.04
+            cluster: --gateway-api
+            chart: --values reference-platform/chart/heartwood-platform/values-kind-gateways.yaml
+            tests: >-
+              ../tests/cluster/test_hosted_gateways.py
           - stage: worker
             runner: ubuntu-24.04
             tests: ""
@@ -401,7 +412,7 @@ jobs:
             ../tests/cluster/test_hosted_worker.py::test_the_gateway_discovers_the_route_models_with_its_discovery_key \
             ../tests/cluster/test_hosted_worker.py::test_an_approved_tool_call_runs_in_the_worker_through_the_model_route
       - name: Retain observed published image identities
-        if: inputs.published-images && matrix.stage != 'end-to-end'
+        if: inputs.published-images && matrix.stage != 'end-to-end' && matrix.stage != 'gateways'
         id: observed
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -411,7 +422,7 @@ jobs:
           retention-days: 90
       - name: Record the uploaded observation ID
         id: receipt
-        if: inputs.published-images && matrix.stage != 'end-to-end'
+        if: inputs.published-images && matrix.stage != 'end-to-end' && matrix.stage != 'gateways'
         env:
           ARTIFACT_ID: ${{ steps.observed.outputs.artifact-id }}
         run: |

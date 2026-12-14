@@ -636,7 +636,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         gateways,
         ActivityClient(
             _activity_client(configured.activity, namespaces.platform_ca_file),
-            gateways.activity_host,
+            gateways.pod_host,
         ),
         registry.sessions,
         project_limits(configured, settings.projects),
