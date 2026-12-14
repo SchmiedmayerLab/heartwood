@@ -140,7 +140,7 @@ Unprintable characters in the refusal text and path are escaped.
 
 `a2ui-core` accepts parts of A2UI that the profile refuses, among them accessibility attributes, extensions, `sendDataModel`, per-component catalogs, `@`-prefixed data model keys and other message types.
 The shared fixtures record, for every refused document, whether `a2ui-core` alone refuses it, so an `a2ui-core` update is adopted only when these expectations still hold.
-The `a2ui` extra of `heartwood-schemas` installs `a2ui-core`, pinned to one exact version, and only the gateway depends on it.
+The `a2ui` extra of `heartwood-schemas` installs `a2ui-core`, pinned to one exact version, and only the gateway and its core adapter depend on it.
 Without the extra, validation at write fails closed.
 The terminal and notebook renderers parse recorded views with the same models and do not use `a2ui-core`.
 
@@ -150,6 +150,87 @@ Pydantic's generic adapters and validation of decoded objects apply the profile 
 The exported profile schema and the catalog's `#/$defs/ViewDataModel` schema constrain object keys, array lengths, string lengths, and numeric magnitudes throughout the data model.
 The standard A2UI message schema leaves the initial data model open.
 
+## Agent Views
+
+The agent presents a view by calling the fixed client tool `present_view`, which every session's agent receives on the same OpenHands client-tool path as the research service tools.
+Its argument `view` is one `createSurface` message, and its description carries the catalog's instructions and a concise summary of each component schema generated from the profile models.
+A call is a local action of the session: it never creates an outside operation and reaches no service.
+
+The session checks every `present_view` call in a pending action set before any decision applies to the set.
+It validates the message, serialized as compact UTF-8 JSON, with `validate_view` for origin `agent` and then checks the view limits:
+
+| Limit | Value |
+|---|---|
+| Current views per origin | 8; a view that replaces one of them does not count again |
+| Views the agent presents between two researcher messages | 4 |
+
+A refused call never runs, in every review mode.
+The gateway rejects its complete action set under the actor `gateway`, and every action in the set returns the refusal to the agent in place of a result, for example:
+
+```text
+Heartwood refused the present_view call: VALIDATION_FAILED at /createSurface/components/1/text: Agent and service views may not contain URLs, links or markup. No action in this set ran. Correct the view and call present_view again.
+```
+
+The `approval.recorded` event of that decision carries `refusal` with the tool call, the A2UI error code, the JSON Pointer of the failing field where one exists, the message, and the [repair](#view-repair) fields `format_error` and `repair`.
+No view is recorded, and the conversation shows the set as refused with the same text.
+A set that also holds an outside operation, a result release or a tool bound to an outside service waits for the researcher, and a researcher who approves a set with a refused call rejects it the same way.
+
+### View Repair
+
+A view that the profile refuses is a format error, which the agent can correct, and so is a new view beyond the current-view limit, which the agent can turn into a replacement by reusing a `surfaceId`.
+When the gateway itself refuses a set for a format error, it continues the agent's run, so the model receives the refusal as the call's result and can call `present_view` again with a corrected view.
+The refusal text then ends with `Correct the view and call present_view again.`
+
+| Refusal | Code | Format error |
+|---|---|---|
+| The call does not pass exactly one `view` argument, or the view is not JSON | `VALIDATION_FAILED` | Yes, unless the turn already presented its 4 views |
+| `validate_view` refuses the view, including its document limits | `VALIDATION_FAILED`, `INTEGRITY_ERROR` or the `a2ui-core` code | Yes, unless the turn already presented its 4 views |
+| A new view beyond the 8 current views | `VALIDATION_FAILED` | Yes, unless the turn already presented its 4 views |
+| The 4 views between two researcher messages are already presented | `VALIDATION_FAILED` | No; no call can succeed before the researcher writes |
+| Validation fails unexpectedly | `VALIDATION_FAILED` | No |
+
+The gateway continues at most two runs between two researcher messages; a later refusal ends the turn, and the agent reads it when the researcher next writes.
+A refusal in a decision of the researcher, for a set that waited because it holds outside work, ends the turn, and so does a researcher's rejection of a valid view.
+The decision's `refusal` records `format_error` and `repair`, the number of the repair the decision started within the turn, or `null` when the refusal asks for no repair.
+`repair` is recorded with the decision before the refusal is delivered, so a repair counts toward the bound even when no continuation follows, such as after a restart that interrupted the delivery or a continuation that failed.
+
+The continuation is authorized like a resumed turn, before the refusal is sent.
+The gateway records a model route decision for the refusal's command, the workflow's run and stage limits apply, and a refused authorization ends the turn with a refusal that asks for no repair.
+A continuation that fails after the refusal reached the agent is recorded as an error of the refusal's command that does not change the session's state, unless the failure is fatal to the session, which is recorded as such; the refusal stays delivered, and the turn ends.
+The continued run calls the model through the session's model route, its usage counts toward the session's model usage, and a repaired view counts toward the views between two researcher messages.
+Like the run after an approval, it has OpenHands' step limit for one run.
+A refusal whose delivery a restart interrupted reaches the agent after the restart without a continuation and without the request to call again.
+
+A call that the profile and limits accept waits for review like every other action, except under rule `present.view`:
+
+| Mode | A valid `present_view` call |
+|---|---|
+| `review-all` | Waits for the researcher |
+| `review-changes` | Allowed automatically when it is the only action in its set |
+| `review-outside-effects` | Allowed automatically when it is the only action in its set |
+
+A set with two views or with any other action waits for the researcher in every mode, and an analyzer rating other than low or medium sends the call to the researcher as well.
+OpenHands answers an approved call with its client-tool acknowledgement.
+
+### Presented and Current Views
+
+A call that ran is recorded as one `view.presented` event after its execution:
+
+```text
+tool_call_id  call-1
+view_sha256   SHA-256 digest of the record's canonical JSON
+record        {"schema_version": "heartwood.view.v1", "origin": {"kind": "agent"}, "message": {"version": "1.0", "createSurface": {...}}}
+```
+
+The record holds the validated message with the profile's defaults filled in.
+The session projection lists the current views in `views`, the most recently presented last, each with the identifier and sequence of its event, the tool call, the digest and the record.
+A later view of the same origin with the same `surfaceId` replaces the earlier one; a view of another origin never replaces it.
+Current views follow from the journal alone, so a replayed session shows the same views.
+A recorded view that the current profile no longer accepts is left out of the current views.
+
+The content-minimized audit record of `view.presented` keeps the tool call, the digest and the origin, and authenticates the complete event by hash like every audit record.
+The audit record of a refusal keeps its tool call, error code, `format_error` and `repair`; the path and message can contain text the agent wrote and stay in the session journal.
+
 ## Rendering
 
 Each interface renders a view from the recorded document with trusted code, and the profile defines the rendering of every component in the catalog table.
@@ -158,6 +239,7 @@ Terminal table cells use scientific notation when the positional form exceeds th
 The terminal renderer produces plain text lines and the notebook renderer `ipywidgets`, both through `display_safe_text`, so markup, control characters and ANSI sequences render as inert, visible text.
 The notebook builds HTML only from escaped strings and shows input labels as escaped HTML, because `ipywidgets` typesets input descriptions as math.
 Agent and service views render in a marked frame with a header that names their origin; in the terminal, every line of the view carries the frame and is wrapped inside it to the width the caller passes.
+The terminal shows the session's current views under **Views** with the session state, and the notebook shows them after its sections and through `render_views`.
 
 ## Compatibility
 

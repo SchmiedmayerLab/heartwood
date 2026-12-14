@@ -72,6 +72,7 @@ class EventKind(StrEnum):
     that dispatch changed since the session's previous one.
     ``ACTION_DISPATCH_STARTED`` is journaled before an approved action set is handed
     to the backend; without its resolution, the set's outcome is unknown.
+    ``VIEW_PRESENTED`` records a validated interface view that a session shows.
     """
 
     COMMAND_RECEIVED = "command.received"
@@ -100,6 +101,7 @@ class EventKind(StrEnum):
     EXTERNAL_RESULT_RECORDED = "external_result.recorded"
     WORKFLOW_UPDATED = "workflow.updated"
     WORKFLOW_EXECUTION_RECORDED = "workflow.execution.recorded"
+    VIEW_PRESENTED = "view.presented"
 
 
 class _SessionRecord(BaseModel):

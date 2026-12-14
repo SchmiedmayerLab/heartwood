@@ -16,10 +16,11 @@ from enum import StrEnum
 from typing import Annotated, ClassVar, Literal, cast
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, computed_field
 
 from heartwood.core_adapter import BackendErrorCode, backend_error_is_fatal, backend_error_message
 from heartwood.core_adapter.action_review import AUTOMATIC_REVIEW_ACTOR
+from heartwood.core_adapter.agent_views import current_views
 from heartwood.core_adapter.external_actions import ExternalActionRecord
 from heartwood.core_adapter.external_results import (
     ExternalResultProposal,
@@ -38,6 +39,7 @@ from heartwood.schemas.execution import ExecutionBudget, ExecutionUsage, NativeT
 from heartwood.schemas.experiments import ExperimentRun, reduce_experiment_events
 from heartwood.schemas.project_paths import ProjectPathError, project_relative_path
 from heartwood.schemas.review import ReviewProposals
+from heartwood.schemas.views import ViewRecord
 from heartwood.schemas.workflows import WorkflowControl, WorkflowRun
 from heartwood.session import CommandKind, EventKind, JsonValue, SessionEvent
 
@@ -479,6 +481,27 @@ def _review_execution(run: WorkflowRun | None) -> ProjectionReviewExecution | No
     )
 
 
+class ProjectionView(_ProjectionRecord):
+    """One current view of the session, named by the event that recorded it."""
+
+    event_id: str = Field(serialization_alias="eventId")
+    sequence: int = Field(ge=0)
+    tool_call_id: str = Field(serialization_alias="toolCallId")
+    view_sha256: str = Field(serialization_alias="viewSha256")
+    # Interfaces validate the record with the view profile; the browser schema of the
+    # profile is its own contract, so the projection schema describes only an object.
+    record: Annotated[
+        ViewRecord,
+        WithJsonSchema(
+            {
+                "type": "object",
+                "additionalProperties": True,
+                "description": "A heartwood.view.v1 view record: its origin and A2UI message.",
+            }
+        ),
+    ]
+
+
 class SessionProjection(_ProjectionRecord):
     """Complete session projection owned by the gateway."""
 
@@ -534,6 +557,8 @@ class SessionProjection(_ProjectionRecord):
         serialization_alias="usageByPurpose",
     )
     subagents: tuple[ProjectionSubagent, ...] = ()
+    views: tuple[ProjectionView, ...] = ()
+    """The session's current views, the most recently presented last."""
     suggestions: tuple[ProjectionSuggestion, ...] = ()
     streaming_text: str = Field(default="", serialization_alias="streamingText")
     available_commands: tuple[Literal["chat", "pause", "resume", "approve", "deny"], ...] = Field(
@@ -718,6 +743,16 @@ def project_session(
         usage=reduction.usage,
         usage_by_purpose=tuple(reduction.usage_by_purpose.values()),
         subagents=projected_subagents,
+        views=tuple(
+            ProjectionView(
+                event_id=view.event_id,
+                sequence=view.sequence,
+                tool_call_id=view.tool_call_id,
+                view_sha256=view.view_sha256,
+                record=view.record,
+            )
+            for view in current_views(events)
+        ),
         suggestions=_suggestions(
             lifecycle=lifecycle_status,
             conversation=tuple(reduction.conversation),
@@ -1053,6 +1088,18 @@ def _reduce_approval_recorded(reduction: _SessionReduction, event: SessionEvent)
         action_count=len(tool_call_ids),
         reported_resolutions=reduction.reported_resolutions,
         automatic_rule=automatic_rule,
+        refusal=_view_refusal_text(event.payload.get("refusal")),
+    )
+
+
+def _view_refusal_text(value: JsonValue | None) -> str | None:
+    refusal = _mapping(value)
+    if not refusal:
+        return None
+    path = _string(refusal.get("path"))
+    return (
+        f"{_string(refusal.get('code'))}{f' at {path}' if path else ''}: "
+        f"{_string(refusal.get('message'))}"
     )
 
 
@@ -1728,6 +1775,7 @@ def _append_approval_message(
     action_count: int,
     reported_resolutions: set[str],
     automatic_rule: str | None = None,
+    refusal: str | None = None,
 ) -> None:
     if group_id in reported_resolutions:
         return
@@ -1739,14 +1787,19 @@ def _append_approval_message(
         role="trace",
         label="Approval",
         content=(
-            f"Action set allowed automatically ({action_count} {action_label})"
+            f"Action set refused because of a view outside the profile or limits "
+            f"({action_count} {action_label})"
+            if refusal is not None
+            else f"Action set allowed automatically ({action_count} {action_label})"
             if automatic_rule is not None
             else f"Action set approved ({action_count} {action_label})"
             if decision == "approved"
             else f"Action set rejected ({action_count} {action_label})"
         ),
         detail=(
-            f"Heartwood applied review rule {automatic_rule} to every action in the set."
+            f"No action in the set ran, and the agent received the refusal: {refusal}"
+            if refusal is not None
+            else f"Heartwood applied review rule {automatic_rule} to every action in the set."
             if automatic_rule is not None
             else "The decision applied to every action in the set."
         ),
@@ -1887,7 +1940,10 @@ def _activity_detail(event: SessionEvent) -> str:
             for value in (
                 _string(event.payload.get("decision")),
                 (
-                    "automatic rule " + _string(_mapping(event.payload.get("review")).get("rule"))
+                    "refused view " + _string(_mapping(event.payload.get("refusal")).get("code"))
+                    if "refusal" in event.payload
+                    else "automatic rule "
+                    + _string(_mapping(event.payload.get("review")).get("rule"))
                     if event.payload.get("actor_id") == AUTOMATIC_REVIEW_ACTOR
                     else ""
                 ),
@@ -1897,6 +1953,8 @@ def _activity_detail(event: SessionEvent) -> str:
         )
     if kind == EventKind.TOOL_CALL_PROPOSED.value:
         return _string(event.payload.get("tool_name"))
+    if kind == EventKind.VIEW_PRESENTED.value:
+        return _string(event.payload.get("view_sha256"))
     if kind == EventKind.TOOL_EXECUTION_RECORDED.value:
         tool_name = _string(event.payload.get("tool_name"))
         exit_code = _string(event.payload.get("exit_code"))
@@ -2398,6 +2456,7 @@ _ACTIVITY_LABELS = {
     EventKind.TOOL_EXECUTION_RECORDED.value: "Tool execution",
     EventKind.TOOL_CALL_PROPOSED.value: "Tool proposed",
     EventKind.USER_MESSAGE_RECORDED.value: "Researcher message",
+    EventKind.VIEW_PRESENTED.value: "View presented",
     EventKind.WORKER_ATTEMPT_RECORDED.value: "Worker attempt",
 }
 

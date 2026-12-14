@@ -58,6 +58,7 @@ export const sessionProjectionJsonSchema = {
         "external_result.recorded",
         "workflow.updated",
         "workflow.execution.recorded",
+        "view.presented",
       ],
       type: "string",
     },
@@ -1001,6 +1002,18 @@ export const sessionProjectionJsonSchema = {
       ],
       type: "object",
     },
+    ProjectionView: {
+      additionalProperties: false,
+      properties: {
+        eventId: { type: "string" },
+        record: { additionalProperties: true, type: "object" },
+        sequence: { minimum: 0, type: "integer" },
+        toolCallId: { type: "string" },
+        viewSha256: { type: "string" },
+      },
+      required: ["eventId", "sequence", "toolCallId", "viewSha256", "record"],
+      type: "object",
+    },
     PythonExecutable: {
       maxLength: 4096,
       minLength: 1,
@@ -1785,6 +1798,7 @@ export const sessionProjectionJsonSchema = {
       items: { $ref: "#/$defs/ProjectionUsage" },
       type: "array",
     },
+    views: { items: { $ref: "#/$defs/ProjectionView" }, type: "array" },
     workflow: { anyOf: [{ $ref: "#/$defs/WorkflowRun" }, { type: "null" }] },
     workflowControls: {
       items: { $ref: "#/$defs/WorkflowControl" },
@@ -1817,6 +1831,7 @@ export const sessionProjectionJsonSchema = {
     "usage",
     "usageByPurpose",
     "subagents",
+    "views",
     "suggestions",
     "streamingText",
     "availableCommands",

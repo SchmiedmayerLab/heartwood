@@ -95,6 +95,18 @@ def project_audit_payload(kind: EventKind, payload: dict[str, JsonValue]) -> dic
             "research_review_fingerprint",
             "research_correction_fingerprint",
         )
+    if kind == EventKind.VIEW_PRESENTED:
+        # The view's digest binds its content; the document stays in the session journal.
+        view = payload.get("record")
+        origin = view.get("origin") if isinstance(view, dict) else None
+        return {
+            **_selected_audit_fields(payload, "tool_call_id", "view_sha256"),
+            "origin": (
+                _selected_audit_fields(origin, "kind", "service_id")
+                if isinstance(origin, dict)
+                else None
+            ),
+        }
     if kind == EventKind.COMMAND_RECEIVED:
         return _selected_audit_fields(
             payload,
@@ -157,6 +169,7 @@ def project_audit_payload(kind: EventKind, payload: dict[str, JsonValue]) -> dic
                 "review",
                 "evidence_mode",
             ),
+            **_view_refusal_audit_fields(payload.get("refusal")),
             "action_count": len(tool_call_ids) if isinstance(tool_call_ids, list) else 0,
         }
     if kind == EventKind.USER_MESSAGE_RECORDED:
@@ -300,6 +313,15 @@ def _selected_audit_fields(
     *names: str,
 ) -> dict[str, JsonValue]:
     return {name: payload[name] for name in names if name in payload}
+
+
+def _view_refusal_audit_fields(refusal: JsonValue | None) -> dict[str, JsonValue]:
+    """Keep a refused view's code and repair; its path and message can hold agent text."""
+    if not isinstance(refusal, dict):
+        return {}
+    return {
+        "refusal": _selected_audit_fields(refusal, "tool_call_id", "code", "format_error", "repair")
+    }
 
 
 def _data_handling_audit_fields(model_profile: Mapping[str, JsonValue]) -> dict[str, JsonValue]:

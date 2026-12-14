@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Final, get_args
 
 from heartwood.core_adapter._facade import PendingActionGroup, ReviewClass
+from heartwood.core_adapter.agent_views import PRESENT_VIEW_RULE
 from heartwood.schemas import ActionReviewMode
 
 AUTOMATIC_REVIEW_ACTOR: Final = "gateway"
@@ -82,9 +83,18 @@ def automatic_review(
     mode: ActionReviewMode,
     sandboxed: bool,
 ) -> AutomaticReview | None:
-    """Return the rule that allows the whole group, or None to ask the researcher."""
+    """Return the rule that allows the whole group, or None to ask the researcher.
+
+    The session service applies these rules only to a set whose ``present_view`` calls
+    the view profile and limits accept; a view is allowed only when it is the set's one
+    action.
+    """
     classes = {action.review_class for action in group.actions}
     if not classes or any(action.risk not in {"low", "medium"} for action in group.actions):
+        return None
+    if "view" in classes:
+        if len(group.actions) == 1 and mode in {"review-changes", "review-outside-effects"}:
+            return AutomaticReview(mode=mode, rule=PRESENT_VIEW_RULE)
         return None
     if mode == "review-changes" and len(classes) == 1:
         rule = _PROJECT_RULES.get(next(iter(classes)))

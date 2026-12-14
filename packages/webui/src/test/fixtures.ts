@@ -267,6 +267,7 @@ export const emptyProjection = (
   taskPlan: [],
   usage: null,
   usageByPurpose: [],
+  views: [],
   subagents: [],
   suggestions: [
     {

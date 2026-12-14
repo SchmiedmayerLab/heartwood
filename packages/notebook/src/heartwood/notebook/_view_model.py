@@ -30,6 +30,7 @@ from heartwood.gateway import (
     ProjectionSuggestion,
     ProjectionTask,
     ProjectionUsage,
+    ProjectionView,
     SessionGateway,
     SessionProjection,
     approval_retry_unavailable_reason,
@@ -170,6 +171,11 @@ class NotebookViewModel:
     def subagents(self) -> tuple[ProjectionSubagent, ...]:
         """Return projected parent and specialist-agent lineage."""
         return self.projection.subagents
+
+    @property
+    def views(self) -> tuple[ProjectionView, ...]:
+        """Return the session's current views, the most recently presented last."""
+        return self.projection.views
 
     @property
     def suggestions(self) -> tuple[ProjectionSuggestion, ...]:

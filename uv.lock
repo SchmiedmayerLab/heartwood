@@ -43,7 +43,7 @@ docs = [
     { name = "mike", git = "https://github.com/squidfunk/mike.git?rev=0f62791256ebeba60d20d2f1d8fe6ec3b7d1e2b3" },
     { name = "zensical", specifier = "==0.1.3" },
 ]
-worker = [{ name = "openhands-agent-server", path = "vendor/runtime-wheels/openhands_agent_server-1.62.0+heartwood.6-py3-none-any.whl" }]
+worker = [{ name = "openhands-agent-server", path = "vendor/runtime-wheels/openhands_agent_server-1.62.0+heartwood.9-py3-none-any.whl" }]
 
 [[package]]
 name = "a2ui-core"
@@ -1999,7 +1999,7 @@ dependencies = [
     { name = "heartwood-audit" },
     { name = "heartwood-model-policy" },
     { name = "heartwood-persistence" },
-    { name = "heartwood-schemas" },
+    { name = "heartwood-schemas", extra = ["a2ui"] },
     { name = "heartwood-session" },
 ]
 
@@ -2010,7 +2010,7 @@ requires-dist = [
     { name = "heartwood-audit", editable = "packages/audit" },
     { name = "heartwood-model-policy", editable = "packages/model-policy" },
     { name = "heartwood-persistence", editable = "packages/persistence" },
-    { name = "heartwood-schemas", editable = "packages/schemas" },
+    { name = "heartwood-schemas", extras = ["a2ui"], editable = "packages/schemas" },
     { name = "heartwood-session", editable = "packages/session" },
 ]
 
@@ -2088,8 +2088,8 @@ requires-dist = [
     { name = "keyring", specifier = "==25.7.0" },
     { name = "mcp", specifier = "==2.3.0" },
     { name = "openai", specifier = "==2.54.0" },
-    { name = "openhands-sdk", path = "vendor/runtime-wheels/openhands_sdk-1.62.0+heartwood.6-py3-none-any.whl" },
-    { name = "openhands-tools", path = "vendor/runtime-wheels/openhands_tools-1.62.0+heartwood.6-py3-none-any.whl" },
+    { name = "openhands-sdk", path = "vendor/runtime-wheels/openhands_sdk-1.62.0+heartwood.9-py3-none-any.whl" },
+    { name = "openhands-tools", path = "vendor/runtime-wheels/openhands_tools-1.62.0+heartwood.9-py3-none-any.whl" },
     { name = "openshell", path = "vendor/runtime-wheels/openshell-0.1.9+heartwood.2-py3-none-any.whl" },
     { name = "packaging", specifier = "==26.4" },
     { name = "pydantic", specifier = ">=2.12" },
@@ -2206,7 +2206,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "openhands-sdk", path = "vendor/runtime-wheels/openhands_sdk-1.62.0+heartwood.6-py3-none-any.whl" },
+    { name = "openhands-sdk", path = "vendor/runtime-wheels/openhands_sdk-1.62.0+heartwood.9-py3-none-any.whl" },
     { name = "pydantic", specifier = ">=2.12" },
     { name = "pyyaml", specifier = ">=6.0.3" },
 ]
@@ -4066,8 +4066,8 @@ wheels = [
 
 [[package]]
 name = "openhands-agent-server"
-version = "1.62.0+heartwood.6"
-source = { path = "vendor/runtime-wheels/openhands_agent_server-1.62.0+heartwood.6-py3-none-any.whl" }
+version = "1.62.0+heartwood.9"
+source = { path = "vendor/runtime-wheels/openhands_agent_server-1.62.0+heartwood.9-py3-none-any.whl" }
 dependencies = [
     { name = "aiosqlite" },
     { name = "alembic" },
@@ -4084,7 +4084,7 @@ dependencies = [
     { name = "wsproto" },
 ]
 wheels = [
-    { filename = "openhands_agent_server-1.62.0+heartwood.6-py3-none-any.whl", hash = "sha256:161648af1d3df20d55c326f5892aa565428180daa008ecc35294ed682910c9f6" },
+    { filename = "openhands_agent_server-1.62.0+heartwood.9-py3-none-any.whl", hash = "sha256:7c5fdf1830dabcafa6d174bdbc204a009473e0326cf336e23f036a85d2b7c3b2" },
 ]
 
 [package.metadata]
@@ -4108,8 +4108,8 @@ provides-extras = ["posthog"]
 
 [[package]]
 name = "openhands-sdk"
-version = "1.62.0+heartwood.6"
-source = { path = "vendor/runtime-wheels/openhands_sdk-1.62.0+heartwood.6-py3-none-any.whl" }
+version = "1.62.0+heartwood.9"
+source = { path = "vendor/runtime-wheels/openhands_sdk-1.62.0+heartwood.9-py3-none-any.whl" }
 dependencies = [
     { name = "agent-client-protocol" },
     { name = "certifi" },
@@ -4132,7 +4132,7 @@ dependencies = [
     { name = "websockets" },
 ]
 wheels = [
-    { filename = "openhands_sdk-1.62.0+heartwood.6-py3-none-any.whl", hash = "sha256:944f88d35d5198a30a1533810d513969aa79c1c23303c5eaa14607e5605cf932" },
+    { filename = "openhands_sdk-1.62.0+heartwood.9-py3-none-any.whl", hash = "sha256:ece0fa602e6db172ede42e1afab68f87e487e9e7f7bebadf900364f780d012ba" },
 ]
 
 [package.metadata]
@@ -4164,8 +4164,8 @@ provides-extras = ["boto3", "toolshield", "vertex"]
 
 [[package]]
 name = "openhands-tools"
-version = "1.62.0+heartwood.6"
-source = { path = "vendor/runtime-wheels/openhands_tools-1.62.0+heartwood.6-py3-none-any.whl" }
+version = "1.62.0+heartwood.9"
+source = { path = "vendor/runtime-wheels/openhands_tools-1.62.0+heartwood.9-py3-none-any.whl" }
 dependencies = [
     { name = "binaryornot" },
     { name = "browser-use" },
@@ -4182,7 +4182,7 @@ dependencies = [
     { name = "tree-sitter-bash" },
 ]
 wheels = [
-    { filename = "openhands_tools-1.62.0+heartwood.6-py3-none-any.whl", hash = "sha256:eb280558f6d646e7d99bccb988a1006c8cfefaf0b78135057c31eba64d1e3db9" },
+    { filename = "openhands_tools-1.62.0+heartwood.9-py3-none-any.whl", hash = "sha256:6e7a510cfa2d5298e0a50bfccdd118d49572d7fe051ff1ec82f342a05a2ed61e" },
 ]
 
 [package.metadata]

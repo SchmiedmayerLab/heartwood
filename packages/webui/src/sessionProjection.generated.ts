@@ -38,6 +38,7 @@ export type ProjectionActionDetails =
  * that dispatch changed since the session's previous one.
  * ``ACTION_DISPATCH_STARTED`` is journaled before an approved action set is handed
  * to the backend; without its resolution, the set's outcome is unknown.
+ * ``VIEW_PRESENTED`` records a validated interface view that a session shows.
  */
 export type EventKind =
   | "command.received"
@@ -65,7 +66,8 @@ export type EventKind =
   | "external_action.recorded"
   | "external_result.recorded"
   | "workflow.updated"
-  | "workflow.execution.recorded";
+  | "workflow.execution.recorded"
+  | "view.presented";
 export type Reference = string;
 export type ExperimentPath = string;
 export type Digest = string;
@@ -128,6 +130,7 @@ export interface SessionProjection {
   taskPlan: ProjectionTask[];
   usage: ProjectionUsage | null;
   usageByPurpose: ProjectionUsage[];
+  views: ProjectionView[];
   workflow: WorkflowRun | null;
   workflowControls: WorkflowControl[];
   workspaceRevision: number;
@@ -595,6 +598,21 @@ export interface ProjectionUsage {
   purposeLabel: string;
   reasoningTokens: number;
   usageId: string;
+}
+/**
+ * One current view of the session, named by the event that recorded it.
+ */
+export interface ProjectionView {
+  eventId: string;
+  /**
+   * A heartwood.view.v1 view record: its origin and A2UI message.
+   */
+  record: {
+    [k: string]: any;
+  };
+  sequence: number;
+  toolCallId: string;
+  viewSha256: string;
 }
 /**
  * Authoritative stage snapshot stored in the paired session and audit journal.

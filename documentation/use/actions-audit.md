@@ -45,8 +45,8 @@ Model-written summaries and risk ratings never cause an action to run without yo
 | Mode | Heartwood allows without asking | Heartwood asks you about |
 |---|---|---|
 | **Review Every Action** (`review-all`) | Nothing | Every action set |
-| **Review Changes** (`review-changes`) | Viewing a file inside the project, and plan updates in the task tracker | Every terminal command, every file change, specialist tasks, and anything else |
-| **Review Outside Effects** (`review-outside-effects`) | Terminal commands, file operations, and plan updates inside the isolated worker | Specialist tasks, anything bound to an outside service, and anything else |
+| **Review Changes** (`review-changes`) | Viewing a file inside the project, plan updates in the task tracker, and a view the agent presents as the only action in its set | Every terminal command, every file change, specialist tasks, and anything else |
+| **Review Outside Effects** (`review-outside-effects`) | Terminal commands, file operations, and plan updates inside the isolated worker, and a view the agent presents as the only action in its set | Specialist tasks, anything bound to an outside service, and anything else |
 
 A lone thinking note with no effect is the only proposal OpenHands runs without pausing.
 
@@ -136,6 +136,7 @@ The session journal holds a `command.received` event and an `approval.recorded` 
 | `read.file-view` | The file editor views a project file under **Review Changes** |
 | `plan.task-tracker` | The task tracker reads or updates the plan under **Review Changes** |
 | `sandbox.contained` | A terminal, file-editor, or task-tracker action runs in an admitted, active worker under **Review Outside Effects** |
+| `present.view` | The agent presents one [view](../architecture/views.md#agent-views), alone in its set, under **Review Changes** or **Review Outside Effects** |
 
 The audit export keeps the actor, mode, rule, action-set identifier, and action count.
 The decision binds the exact set: if the pending set differs when the decision is applied, nothing runs.

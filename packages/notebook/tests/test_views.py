@@ -137,3 +137,30 @@ def test_input_labels_never_reach_typeset_widget_descriptions() -> None:
             labels.append(widget.value)
     assert "Additional hours" in labels
     assert "Notify me when decided" in labels
+
+
+def test_session_views_render_after_the_sections(monkeypatch: pytest.MonkeyPatch) -> None:
+    from heartwood.core_adapter.agent_views import presented_view_payload
+    from heartwood.gateway import project_session
+    from heartwood.notebook import NotebookViewModel, build_view_specs, render_views, render_widgets
+    from heartwood.session import EventKind, SessionEvent
+
+    record = _record("agent-analysis-summary")
+    event = SessionEvent(
+        event_id="event-0",
+        session_id="session-1",
+        sequence=0,
+        kind=EventKind.VIEW_PRESENTED,
+        occurred_at="2026-12-01T00:00:00Z",
+        payload=presented_view_payload("call-1", record),
+    )
+    view_model = NotebookViewModel(project_session((event,), session_id="session-1"))
+
+    assert build_view_specs(view_model) == (build_view_spec(record),)
+    pytest.importorskip("ipywidgets")
+    (widget,) = render_views(view_model).children  # type: ignore[attr-defined]
+    assert type(widget).__name__ == "VBox"
+    sections = render_widgets(view_model).children  # type: ignore[attr-defined]
+    assert "Views" in sections[-2].value
+    monkeypatch.setattr("heartwood.notebook._widgets._load_widgets", lambda: None)
+    assert render_views(view_model) == (build_view_spec(record),)

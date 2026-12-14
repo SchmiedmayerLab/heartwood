@@ -48,7 +48,12 @@ class RecordingBackend(DeterministicAgentBackend):
         self.resolutions: list[bool] = []
 
     def resolve_confirmation(
-        self, *, session_id: str, action_group_id: str, approved: bool
+        self,
+        *,
+        session_id: str,
+        action_group_id: str,
+        approved: bool,
+        reason: str | None = None,  # noqa: ARG002
     ) -> tuple[BackendEvent, ...]:
         self.resolutions.append(approved)
         return super().resolve_confirmation(
