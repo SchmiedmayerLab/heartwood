@@ -187,7 +187,8 @@ jobs:
               ../tests/cluster/test_console_requests.py
               ../tests/cluster/test_gateway_lifetimes.py
           - stage: worker
-            runner: ubuntu-24.04
+            # The worker probe shares the kind node with the platform and its fixture.
+            runner: heartwood-ubuntu-large
             tests: ""
     env:
       QUALIFICATION_STAGE: ${{ matrix.stage }}
