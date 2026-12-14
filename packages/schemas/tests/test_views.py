@@ -690,6 +690,90 @@ def test_every_string_a_browser_reads_as_markup_is_refused() -> None:
     assert [text for text in _COMPARISONS if _refuses(text)] == []
 
 
+def _accepted(name: str) -> ViewRecord:
+    return ViewRecord.model_validate_json((_FIXTURES / "accepted" / f"{name}.json").read_text())
+
+
+def test_a_press_resolves_literals_bindings_and_typed_input_values() -> None:
+    form = _accepted("agent-request-form")
+    resolved = views.resolve_control(
+        form, "submit", "", {"/request/hours": "2.5", "/request/notify": True}
+    )
+    assert isinstance(resolved.request, views.PlatformRequest)
+    assert resolved.arguments == {
+        "hours": 2.5,
+        "partitions": ["gpu"],
+        "notify": True,
+        "unit": "gpu-hours",
+    }
+    members = _accepted("system-members")
+    invite = views.resolve_control(members, "invite", "", {"/invite/name": "Researcher C"})
+    # A mutually exclusive choice passes its one option value.
+    assert invite.arguments == {"display_name": "Researcher C", "role": "researcher"}
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        ({"/request/hours": "1e3"}, "decimal number"),
+        ({"/request/hours": "1" * 17}, "magnitude"),
+        ({"/request/hours": "3", "/request/notify": "yes"}, "true or false"),
+        ({"/request/hours": "3", "/request/partitions": ["gpu", "gpu"]}, "option twice"),
+        ({"/request/hours": "3", "/request": {}}, "binds no input"),
+    ],
+)
+def test_a_press_refuses_values_its_inputs_cannot_hold(
+    values: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(views.ControlRefusedError, match=message):
+        views.resolve_control(_accepted("agent-request-form"), "submit", "", values)
+
+
+def test_a_press_needs_one_option_of_an_exclusive_choice() -> None:
+    with pytest.raises(views.ControlRefusedError, match="Choose one option"):
+        views.resolve_control(
+            _accepted("system-members"), "invite", "", {"/invite/name": "C", "/invite/role": []}
+        )
+    with pytest.raises(views.ControlRefusedError, match="no such control"):
+        views.resolve_control(_accepted("system-members"), "invite", "/members/0", {})
+
+
+def test_a_press_in_a_template_resolves_against_its_item() -> None:
+    record = ViewRecord.model_validate(
+        {
+            "origin": {"kind": "agent"},
+            "message": {
+                "version": "1.0",
+                "createSurface": {
+                    "surfaceId": "rows",
+                    "catalogId": "heartwood.view-catalog.v1",
+                    "components": [
+                        {
+                            "id": "root",
+                            "component": "List",
+                            "children": {"componentId": "ask", "path": "/rows"},
+                        },
+                        {
+                            "id": "ask",
+                            "component": "Control",
+                            "label": "Ask",
+                            "request": {
+                                "kind": "platform-request",
+                                "operation": "allocation.increase",
+                                "arguments": {"hours": {"@path": "hours"}},
+                            },
+                        },
+                    ],
+                    "dataModel": {"rows": [{"hours": 2}, {"hours": 5}]},
+                },
+            },
+        }
+    )
+    assert views.resolve_control(record, "ask", "/rows/1", {}).arguments == {"hours": 5}
+    with pytest.raises(views.ControlRefusedError, match="no such control"):
+        views.resolve_control(record, "ask", "", {})
+
+
 def test_the_profile_schema_bounds_numbers_in_components() -> None:
     profile = Draft202012Validator(view_profile_schema())
     for value in (10**15 + 2, -(10**16), 1e300):

@@ -24,6 +24,8 @@ from threading import Condition, Lock, RLock, Thread, current_thread, get_ident
 from typing import assert_never, cast
 from uuid import UUID, uuid4
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from heartwood.adapters import PlatformAdapter
 from heartwood.adapters.platform import GenericPlatformAdapter, select_platform_adapter
 from heartwood.audit import AuditIntegrityError, AuditLog, prepare_audit_event
@@ -77,11 +79,13 @@ from heartwood.core_adapter.external_actions import (
 )
 from heartwood.core_adapter.external_decisions import (
     close_external,
+    close_stale_presses_locked,
     decide_external_action,
     decide_external_result,
     external_decision_boundary,
     external_now,
     observe_external_actions_locked,
+    propose_control_press_locked,
     propose_external_action_locked,
     propose_external_result_locked,
 )
@@ -148,6 +152,17 @@ class SessionResult:
 
     events: tuple[SessionEvent, ...]
     replayed: bool = False
+
+
+class _ControlPressPayload(BaseModel):
+    """The view, control and submitted input values of a control press command."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    view_event_id: str = Field(min_length=1, max_length=128)
+    control_id: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+    scope: str = Field(default="", max_length=1024)
+    values: dict[str, JsonValue] = Field(default_factory=dict, max_length=16)
 
 
 @dataclass(frozen=True, slots=True)
@@ -455,6 +470,8 @@ class SessionService:
                     *self._recover_approval_commands_locked(
                         command, dispatch_refusal=retained_dispatch_refusal
                     ),
+                    # A press review that can no longer be sent closes before any decision.
+                    *close_stale_presses_locked(self),
                 )
             elif command_kind == CommandKind.AUDIT_EXPORT.value:
                 reconciled = self._recover_approval_commands_locked(journal_only=True)
@@ -847,6 +864,8 @@ class SessionService:
                     events.extend(self._translate_backend_events(backend_events))
         elif command_kind == CommandKind.AUDIT_EXPORT.value:
             events.append(self._handle_audit_export(command))
+        elif command_kind == CommandKind.CONTROL_PRESS.value:
+            events.append(self._handle_control_press(command))
         else:
             events.append(
                 self._record_event(
@@ -855,6 +874,44 @@ class SessionService:
                 )
             )
         return SessionResult(events=tuple(events))
+
+    def _handle_control_press(self, command: SessionCommand) -> SessionEvent:
+        """Open review of a researcher's control press, or record why it was refused."""
+        try:
+            press = _ControlPressPayload.model_validate(command.payload)
+        except ValidationError:
+            return self._refuse_control_press(
+                "a control press names a view event, a control and input values"
+            )
+        try:
+            return propose_control_press_locked(
+                self,
+                view_event_id=press.view_event_id,
+                control_id=press.control_id,
+                scope=press.scope,
+                values=press.values,
+                actor_id=command.actor_id,
+            )
+        except ValidationError:
+            return self._refuse_control_press(
+                "the platform request service returned a request the gateway cannot review"
+            )
+        except ValueError as error:
+            # Only the gateway's and the profile's own refusal text is shown.
+            if isinstance(error, ExternalActionError):
+                return self._refuse_control_press(error.detail, code=error.code)
+            return self._refuse_control_press("the control press was refused")
+
+    def _refuse_control_press(self, reason: str, *, code: str | None = None) -> SessionEvent:
+        return self._record_event(
+            EventKind.ERROR_RECORDED,
+            {
+                "command": CommandKind.CONTROL_PRESS.value,
+                "reason": reason[:512],
+                **({} if code is None else {"code": code}),
+                "affects_lifecycle": False,
+            },
+        )
 
     def replay_events(self) -> tuple[SessionEvent, ...]:
         """Return events after verifying their one-to-one audit correspondence."""
@@ -1113,6 +1170,7 @@ class SessionService:
             with self._command_running():
                 emitted = (
                     *observe_external_actions_locked(self, adapter),
+                    *close_stale_presses_locked(self),
                     *self._recover_external_approvals_locked(),
                 )
         if emitted:
@@ -2755,6 +2813,9 @@ class SessionService:
                 raise SessionRecoveryError(f"missing command receipt for {command_id}")
             intent = _approval_intent(events, record)
             if intent is None:
+                if not journal_only and _interrupted_press(events, command_id):
+                    # A press sends nothing; its review was either recorded or not.
+                    self._complete_external_command(command_id)
                 continue
             if not _approval_intent_finished(events, intent):
                 fatal_code = next(
@@ -3559,6 +3620,15 @@ def _approval_failed(events: Sequence[SessionEvent], command_id: str, group_id: 
         )
         and event.payload.get("command_id") == command_id
         and event.payload.get("group_id") == group_id
+        for event in events
+    )
+
+
+def _interrupted_press(events: tuple[SessionEvent, ...], command_id: str) -> bool:
+    return any(
+        event.kind == EventKind.COMMAND_RECEIVED
+        and event.payload.get("command_id") == command_id
+        and event.payload.get("command_kind") == CommandKind.CONTROL_PRESS.value
         for event in events
     )
 

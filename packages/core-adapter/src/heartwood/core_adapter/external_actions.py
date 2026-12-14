@@ -28,6 +28,7 @@ from heartwood.schemas import (
     PlatformOperationProposal,
 )
 from heartwood.schemas.experiments import Digest, Reference
+from heartwood.schemas.views import ViewOrigin
 from heartwood.session import EventKind, SessionEvent
 
 _MAX_REQUEST_BYTES = 64 * 1024
@@ -209,8 +210,30 @@ class ExternalActionRequest(_Record):
         return self
 
 
+class ControlPress(_Record):
+    """A researcher's press of a control in a recorded view, as the gateway resolved it.
+
+    The proposal's ``source_event_id`` names the ``view.presented`` event. The origin is
+    the view record's, which the gateway recorded; the view's message cannot claim it.
+    ``values`` are the input values the researcher submitted, by data model path, and
+    ``arguments`` the request fields they resolved to.
+    """
+
+    view_sha256: Digest
+    control_id: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+    scope: str = Field(default="", max_length=1024)
+    origin: ViewOrigin
+    actor_id: Reference
+    operation: str = Field(min_length=1, max_length=128)
+    values: dict[str, JsonValue] = Field(default_factory=dict, max_length=16)
+    arguments: dict[str, JsonValue] = Field(default_factory=dict, max_length=16)
+
+
 class ExternalActionProposal(_Record):
-    """Gateway-issued review binding; a worker message cannot supply its authority."""
+    """Gateway-issued review binding; a worker message cannot supply its authority.
+
+    A proposal comes from a worker's tool call, or from a researcher's control ``press``.
+    """
 
     schema_version: Literal["heartwood.external-action.v1"] = "heartwood.external-action.v1"
     operation_id: UUID
@@ -220,6 +243,7 @@ class ExternalActionProposal(_Record):
     request: ExternalActionRequest
     created_at: AwareDatetime
     expires_at: AwareDatetime
+    press: ControlPress | None = Field(default=None, exclude_if=_absent)
 
     @model_validator(mode="after")
     def _validity(self) -> Self:
@@ -353,7 +377,20 @@ def external_action_records(events: Sequence[SessionEvent]) -> dict[UUID, Extern
         if current.proposal.worker.session_id != event.session_id:
             raise ExternalActionError("outside operation belongs to another session")
         previous = records.get(current.proposal.operation_id)
-        if previous is None:
+        if previous is None and current.proposal.press is not None:
+            source = sources.get(current.proposal.source_event_id)
+            # A view's controls can be pressed again; each press is its own operation.
+            if (
+                source is None
+                or source.sequence >= event.sequence
+                or source.kind != EventKind.VIEW_PRESENTED
+                or source.session_id != event.session_id
+                or source.payload.get("view_sha256") != current.proposal.press.view_sha256
+                or not isinstance(view := source.payload.get("record"), dict)
+                or view.get("origin") != current.proposal.press.origin.model_dump(exclude_none=True)
+            ):
+                raise ExternalActionError("control press has no earlier recorded view")
+        elif previous is None:
             source = sources.get(current.proposal.source_event_id)
             if (
                 source is None
@@ -473,6 +510,15 @@ class ExternalActionAdapter(Protocol):
 
     def prepare(self, tool_name: str, arguments: dict[str, JsonValue]) -> ExternalActionRequest:
         """Resolve a native request and immutable references without performing an effect."""
+        ...
+
+    def prepare_platform_request(
+        self, operation: str, arguments: dict[str, JsonValue]
+    ) -> ExternalActionRequest:
+        """Resolve a platform request from a view control without performing an effect.
+
+        Raise when no destination the session's researcher enabled takes platform requests.
+        """
         ...
 
     def check_policy(self, proposal: ExternalActionProposal, actor_id: str, now: datetime) -> None:

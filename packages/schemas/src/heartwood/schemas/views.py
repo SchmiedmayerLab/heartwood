@@ -65,6 +65,7 @@ __all__ = [
     "ColumnComponent",
     "CommandRequest",
     "ControlComponent",
+    "ControlRefusedError",
     "ControlRequest",
     "CreateSurface",
     "DataBinding",
@@ -78,6 +79,7 @@ __all__ = [
     "ProgressComponent",
     "ReferenceComponent",
     "ReferenceTarget",
+    "ResolvedControl",
     "RowComponent",
     "StatusComponent",
     "Tab",
@@ -99,6 +101,7 @@ __all__ = [
     "format_number",
     "literal",
     "origin_label",
+    "resolve_control",
     "validate_view",
     "view_catalog_document",
     "view_profile_schema",
@@ -1159,6 +1162,113 @@ def _check_profile(message: ViewMessage, origin: ViewOrigin) -> ViewNode:
             _check_untrusted_string(value, path)
         _check_untrusted_string(surface.surface_id, _pointer("createSurface", "surfaceId"))
     return root
+
+
+# Control presses ----------------------------------------------------------------------------
+
+_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?")
+
+
+class ControlRefusedError(ValueError):
+    """A press that names no control of the view or submits values the control cannot take."""
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedControl:
+    """The request a pressed control sends, with every argument resolved to its value."""
+
+    control: ControlComponent
+    request: ControlRequest
+    arguments: Mapping[str, JsonValue]
+
+
+def resolve_control(
+    record: ViewRecord, control_id: str, scope: str, values: Mapping[str, JsonValue]
+) -> ResolvedControl:
+    """Resolve a press of the control ``control_id`` in the template item ``scope``.
+
+    ``values`` maps the data model path of each input the control binds to the value a
+    person entered, in the form the input writes to the data model; an input without an
+    entry keeps its recorded value. A literal argument passes as written, a binding to an
+    input passes the input's typed value, and a binding to any other data model value
+    passes that value. Raise ``ControlRefusedError`` for anything else.
+    """
+    nodes = [
+        node
+        for node in record.root.walk()
+        if isinstance(node.component, ControlComponent)
+        and node.component.identifier == control_id
+        and node.scope == scope
+    ]
+    if len(nodes) != 1:
+        raise ControlRefusedError("The view has no such control")
+    node = nodes[0]
+    assert isinstance(node.component, ControlComponent)
+    request = node.component.request
+    inputs = {item.input_path: item for item in record.root.walk() if item.input_path is not None}
+    bound = {
+        name: _absolute(argument.path, scope)
+        for name, argument in request.arguments.items()
+        if isinstance(argument, DataBinding)
+    }
+    for path in values:
+        if path not in inputs or path not in bound.values():
+            raise ControlRefusedError(f"The control binds no input at {_printable(path)}")
+    data = record.message.create_surface.data_model
+    arguments: dict[str, JsonValue] = {}
+    for name, argument in request.arguments.items():
+        if not isinstance(argument, DataBinding):
+            arguments[name] = argument
+            continue
+        path = bound[name]
+        target = inputs.get(path)
+        if target is None:
+            # The profile bounds a data model value that a control binds.
+            arguments[name] = _lookup(data, path)  # type: ignore[assignment]
+            continue
+        value = values.get(path, target.input_value)
+        arguments[name] = _input_argument(target.component, name, value)
+    return ResolvedControl(control=node.component, request=request, arguments=arguments)
+
+
+def _input_argument(component: ViewComponent, name: str, value: JsonValue) -> JsonValue:
+    """Type an input's value for the request field ``name``, or refuse it."""
+    if isinstance(component, CheckBoxComponent):
+        if value is None:
+            return False
+        if not isinstance(value, bool):
+            raise ControlRefusedError(f"Request field {name} takes true or false")
+        return value
+    if isinstance(component, ChoicePickerComponent):
+        allowed = {option.value for option in component.options}
+        chosen = [] if value is None else value
+        if not isinstance(chosen, list) or not all(
+            isinstance(item, str) and item in allowed for item in chosen
+        ):
+            raise ControlRefusedError(f"Request field {name} takes options of its choice")
+        if len(set(chosen)) != len(chosen):
+            raise ControlRefusedError(f"Request field {name} names an option twice")
+        if component.variant == "multipleSelection":
+            return list(chosen)
+        if len(chosen) != 1:
+            raise ControlRefusedError(f"Choose one option for request field {name}")
+        return chosen[0]
+    assert isinstance(component, TextFieldComponent)
+    if not isinstance(value, str):
+        raise ControlRefusedError(f"Request field {name} has no text")
+    if len(value) > MAX_INPUT_LENGTH:
+        raise ControlRefusedError(
+            f"Request field {name} takes at most {MAX_INPUT_LENGTH} characters"
+        )
+    if component.variant != "number":
+        return value
+    text = value.strip()
+    if _DECIMAL.fullmatch(text) is None:
+        raise ControlRefusedError(f"Request field {name} takes a decimal number")
+    number = float(text) if "." in text else int(text)
+    if abs(number) > MAX_NUMBER:
+        raise ControlRefusedError(f"Request field {name} exceeds {MAX_NUMBER} in magnitude")
+    return number
 
 
 # Validation at write ------------------------------------------------------------------------

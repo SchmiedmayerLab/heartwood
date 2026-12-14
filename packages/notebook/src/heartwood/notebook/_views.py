@@ -11,14 +11,15 @@ A view becomes a tree of ``ViewWidgetSpec`` entries, which ``render_view`` turns
 every string passes ``display_safe_text`` and ``html.escape``. Input labels are escaped
 HTML beside the input, because ipywidgets typesets input descriptions as math; options,
 tab titles and button text are plain text. Inputs keep their values in the widget;
-controls render as disabled buttons until the notebook bridge sends the control command.
+controls render as buttons that send the gateway's control press command with the values
+of the inputs they bind, and as disabled buttons where no session is given.
 Agent and service views sit in a dashed frame under a header naming their origin.
 """
 
 from __future__ import annotations
 
 import html
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Literal
@@ -34,6 +35,7 @@ from heartwood.schemas.views import (
     ChoicePickerComponent,
     ColumnComponent,
     ControlComponent,
+    DataBinding,
     DividerComponent,
     FactsComponent,
     ListComponent,
@@ -91,6 +93,14 @@ class ViewWidgetSpec:
     tooltip: str = ""
     frame: Literal["", "card", "origin"] = ""
     children: tuple[ViewWidgetSpec, ...] = ()
+    # An input's data model path; a control's identifier, template scope and bound paths.
+    path: str = ""
+    control: tuple[str, str] | None = None
+    binds: tuple[str, ...] = ()
+
+
+type Press = Callable[[str, str, dict[str, JsonValue]], object]
+"""Send a press of a control, named by its identifier and scope, with input values."""
 
 
 def build_view_spec(
@@ -106,12 +116,19 @@ def build_view_spec(
 
 
 def render_view(
-    record: ViewRecord, *, visible_references: Collection[tuple[str, str]] = ()
+    record: ViewRecord,
+    *,
+    visible_references: Collection[tuple[str, str]] = (),
+    press: Press | None = None,
 ) -> object:
-    """Render a view with ``ipywidgets`` if installed, otherwise return its specification."""
+    """Render a view with ``ipywidgets`` if installed, otherwise return its specification.
+
+    With ``press``, each control's button sends a press with the current values of the
+    inputs the control binds.
+    """
     spec = build_view_spec(record, visible_references=visible_references)
     widgets = _load_widgets()
-    return spec if widgets is None else _widget(spec, widgets)
+    return spec if widgets is None else _widget(spec, widgets, press, {})
 
 
 def _escape(value: object, *, preserve_newlines: bool = False) -> str:
@@ -194,10 +211,14 @@ def _spec(node: ViewNode, visible: Collection[tuple[str, str]]) -> ViewWidgetSpe
             description=_plain(component.label),
             placeholder="" if component.placeholder is None else _plain(component.placeholder),
             value=node.input_value if isinstance(node.input_value, str) else "",
+            path=node.input_path or "",
         )
     if isinstance(component, CheckBoxComponent):
         return ViewWidgetSpec(
-            "checkbox", description=_plain(component.label), value=node.input_value is True
+            "checkbox",
+            description=_plain(component.label),
+            value=node.input_value is True,
+            path=node.input_path or "",
         )
     if isinstance(component, ChoicePickerComponent):
         selected = node.input_value if isinstance(node.input_value, list) else []
@@ -206,12 +227,19 @@ def _spec(node: ViewNode, visible: Collection[tuple[str, str]]) -> ViewWidgetSpe
             description="" if component.label is None else _plain(component.label),
             options=tuple((_plain(option.label), option.value) for option in component.options),
             value=selected,
+            path=node.input_path or "",
         )
     assert isinstance(component, ControlComponent)
     return ViewWidgetSpec(
         "button",
         description=_plain(component.label),
         tooltip=display_safe_text(control_summary(component.request)),
+        control=(component.identifier, node.scope),
+        binds=tuple(
+            argument.path if argument.path.startswith("/") else f"{node.scope}/{argument.path}"
+            for argument in component.request.arguments.values()
+            if isinstance(argument, DataBinding)
+        ),
     )
 
 
@@ -258,8 +286,14 @@ def _table(component: TableComponent, rows: tuple[Mapping[str, JsonValue], ...])
     return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
 
 
-def _widget(spec: ViewWidgetSpec, module: ModuleType) -> object:
-    children = [_widget(child, module) for child in spec.children]
+def _widget(
+    spec: ViewWidgetSpec,
+    module: ModuleType,
+    press: Press | None,
+    inputs: dict[str, tuple[ViewWidgetSpec, object]],
+) -> object:
+    """Build the widget of ``spec``; ``inputs`` collects input widgets by data model path."""
+    children = [_widget(child, module, press, inputs) for child in spec.children]
 
     def make(name: str, **kwargs: object) -> object:
         return _factory(module, name)(**kwargs)
@@ -274,7 +308,37 @@ def _widget(spec: ViewWidgetSpec, module: ModuleType) -> object:
         return make("HTML", value=spec.html)
     if spec.kind == "button":
         # Button text is plain text; widget descriptions of inputs are typeset as math.
-        return make("Button", description=spec.description, tooltip=spec.tooltip, disabled=True)
+        button = make(
+            "Button",
+            description=spec.description,
+            tooltip=spec.tooltip,
+            disabled=press is None or spec.control is None,
+        )
+        if press is not None and spec.control is not None:
+            control_id, scope = spec.control
+
+            outcome = make("HTML", value="")
+
+            def send(_button: object) -> None:
+                values = {
+                    path: _input_value(*inputs[path]) for path in spec.binds if path in inputs
+                }
+                # One press at a time from this button.
+                button.disabled = True  # type: ignore[attr-defined]
+                try:
+                    press(control_id, scope, values)
+                except Exception as error:  # The outcome is shown beside the button.
+                    outcome.value = _escape(str(error))  # type: ignore[attr-defined]
+                else:
+                    outcome.value = _escape(  # type: ignore[attr-defined]
+                        "The gateway opened an outside operation review of the request."
+                    )
+                finally:
+                    button.disabled = False  # type: ignore[attr-defined]
+
+            button.on_click(send)  # type: ignore[attr-defined]
+            return make("HBox", children=[button, outcome])
+        return button
     if spec.kind in {"text", "textarea"}:
         widget = make(
             "Textarea" if spec.kind == "textarea" else "Text",
@@ -291,8 +355,22 @@ def _widget(spec: ViewWidgetSpec, module: ModuleType) -> object:
         widget = make("SelectMultiple", options=spec.options, value=choices)
     else:
         widget = make("FloatProgress", value=spec.value, min=spec.minimum, max=spec.maximum)
+    if spec.path:
+        inputs[spec.path] = (spec, widget)
     if not spec.description:
         return widget
     # Labels go into escaped HTML because ipywidgets typesets input descriptions as math.
     label = make("HTML", value=_escape(spec.description))
     return make("HBox", children=[label, widget])
+
+
+def _input_value(spec: ViewWidgetSpec, widget: object) -> JsonValue:
+    """Read an input widget's value in the form the input writes to the data model."""
+    value = getattr(widget, "value", None)
+    if spec.kind == "choice":
+        return [] if value is None else [str(value)]
+    if spec.kind == "choices":
+        return [str(item) for item in value or ()]
+    if spec.kind == "checkbox":
+        return value is True
+    return "" if value is None else str(value)

@@ -73,7 +73,7 @@ from heartwood.schemas.workflows import (
     WorkflowRequest,
     WorkflowRun,
 )
-from heartwood.session import CommandKind, JsonValue, SessionCommand, new_command_id
+from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand, new_command_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,6 +589,34 @@ class NotebookSession:
             CommandKind.DENY,
             {"target_type": "action-set", "target_id": group_id},
         )
+
+    def press(
+        self,
+        view_event_id: str,
+        control_id: str,
+        scope: str = "",
+        values: dict[str, JsonValue] | None = None,
+    ) -> NotebookViewModel:
+        """Press a control of a current view, as its button in ``render_views`` does.
+
+        ``values`` maps the data model path of each input the control binds to its value.
+        The gateway opens an outside operation review of the request, which nothing sends
+        before ``approve``. Raise ``RuntimeError`` with the reason when it refuses the press.
+        """
+        command = self._command(
+            CommandKind.CONTROL_PRESS,
+            {
+                "view_event_id": view_event_id,
+                "control_id": control_id,
+                "scope": scope,
+                "values": {} if values is None else values,
+            },
+        )
+        events = self.gateway.handle(command).events
+        refusal = next((event for event in events if event.kind == EventKind.ERROR_RECORDED), None)
+        if refusal is not None:
+            raise RuntimeError(f"The press was refused: {refusal.payload.get('reason', '')}")
+        return self._view_model()
 
     def pause(self) -> NotebookViewModel:
         """Pause the session."""

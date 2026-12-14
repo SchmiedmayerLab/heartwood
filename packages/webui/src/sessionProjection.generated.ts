@@ -84,7 +84,8 @@ export type CommandKind =
   | "resume"
   | "replay"
   | "audit.export"
-  | "workflow";
+  | "workflow"
+  | "control.press";
 export type WorkflowIdentifier = string;
 export type ReviewCategory = "coding" | "statistical" | "reproducibility";
 export type ReviewSeverity = "low" | "medium" | "high" | "critical";
@@ -208,6 +209,8 @@ export interface ProjectionTaskActionDetails {
 }
 /**
  * A gateway-issued operation that leaves the sandbox for a deployment service.
+ *
+ * ``press`` is set when a researcher's control press, not a worker call, proposed it.
  */
 export interface ProjectionOutsideOperationActionDetails {
   destination: string;
@@ -215,6 +218,7 @@ export interface ProjectionOutsideOperationActionDetails {
   inputs: ProjectionOutsideInput[];
   kind: "outside-operation";
   operation: ProjectionPlatformOperation | null;
+  press: ProjectionControlPress | null;
   request: ProjectionOutsideContent;
   serviceId: string;
 }
@@ -293,6 +297,16 @@ export interface ProjectionResourceLimit {
   unit: string;
 }
 /**
+ * The control a researcher pressed in a view, which opened an outside operation.
+ */
+export interface ProjectionControlPress {
+  actorId: string;
+  controlId: string;
+  operation: string;
+  origin: "system" | "agent" | "service";
+  viewEventId: string;
+}
+/**
  * Exact JSON that leaves the session: its identity and a bounded leading preview.
  *
  * The size and digest describe the canonical UTF-8 JSON bound by the review.
@@ -314,6 +328,7 @@ export interface ProjectionOutsideResultActionDetails {
   modelRoute: {
     [k: string]: JsonValue;
   };
+  press: ProjectionOutsideContent | null;
 }
 /**
  * Typed fallback for an OpenHands tool without a specialized renderer.

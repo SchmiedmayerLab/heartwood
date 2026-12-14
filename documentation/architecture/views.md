@@ -231,6 +231,38 @@ A recorded view that the current profile no longer accepts is left out of the cu
 The content-minimized audit record of `view.presented` keeps the tool call, the digest and the origin, and authenticates the complete event by hash like every audit record.
 The audit record of a refusal keeps its tool call, error code, `format_error` and `repair`; the path and message can contain text the agent wrote and stay in the session journal.
 
+### Control Presses
+
+A researcher presses a `Control` of a current view with the gateway command `control.press`, which every interface sends.
+It names the view by the identifier of its `view.presented` event, the control by its component identifier and, inside a template, the data model path of the template item, and carries the values the researcher entered for the inputs the control binds, by data model path.
+The gateway refuses a press on a view that is no longer current, a value for an input the control does not bind, and a session whose worker is not admitted.
+
+The gateway resolves the request from the recorded view and the submitted values:
+
+| Argument | Value passed |
+|---|---|
+| Literal | As written in the view |
+| Binding to a `shortText` text field | The entered text, at most 256 characters for each value |
+| Binding to a `number` text field | The entered text as a decimal number, such as `20` or `2.5`, at most 10<sup>15</sup> in magnitude |
+| Binding to a checkbox | `true` or `false` |
+| Binding to a mutually exclusive choice picker | The value of the one chosen option |
+| Binding to a multiple-selection choice picker | The list of chosen option values, at most 50, each of at most 256 characters |
+| Binding to another data model value | That value |
+
+Only `platform-request` controls of agent and service views are pressed; system views send no press.
+The gateway sends the request to the request tool of a [platform operation destination](../operate/platform-contract.md#platform-job-operations) that the researcher enabled for the session, with `change` holding the request kind from `operation` as `kind` beside the resolved arguments, so a control may not name an argument `kind`.
+The press is refused without such a tool, with more than one, when the researcher disabled its research service during the session, and when the platform's proposal describes no `platform_change` of the requested kind.
+It calls only the platform's read-only proposal tool and opens one [outside operation](../use/actions-audit.md#outside-operations-and-result-releases) review in the session.
+The review's proposal records the press: the view event and digest, the control, the view's origin as the gateway recorded it, the researcher as actor, the submitted values and the resolved arguments.
+Nothing is submitted before the researcher approves the review; the gateway then dispatches the request through the destination's operation profile, observes it and reconciles it after a restart like any outside operation.
+Before the review opens and again before dispatch, the gateway applies the current view rules to the press: the view must still be current under the current profile, with the same origin and digest, and the control must resolve to the same request, so an approval of a press whose view was replaced meanwhile is refused.
+A press is not proposed again: its review closes as expired once it outlives its validity of five minutes, its view is replaced, or the session's worker changes, for example after a gateway restart, and a new press opens a new review.
+An approval of such a review closes it and says why, so the researcher presses the control again.
+
+The platform's observation goes to the researcher's review and the action record.
+The agent receives a press's values and result only through the [result release](../use/actions-audit.md#outside-operations-and-result-releases) the gateway proposes once the operation is terminal: its content is the observation, and it carries the control, the request kind and the resolved arguments as `press`.
+The content-minimized audit record of the operation keeps the view event, the origin and the actor of the press, without its values.
+
 ## Rendering
 
 Each interface renders a view from the recorded document with trusted code, and the profile defines the rendering of every component in the catalog table.
@@ -239,7 +271,9 @@ Terminal table cells use scientific notation when the positional form exceeds th
 The terminal renderer produces plain text lines and the notebook renderer `ipywidgets`, both through `display_safe_text`, so markup, control characters and ANSI sequences render as inert, visible text.
 The notebook builds HTML only from escaped strings and shows input labels as escaped HTML, because `ipywidgets` typesets input descriptions as math.
 Agent and service views render in a marked frame with a header that names their origin; in the terminal, every line of the view carries the frame and is wrapped inside it to the width the caller passes.
-The terminal shows the session's current views under **Views** with the session state, and the notebook shows them after its sections and through `render_views`.
+The terminal shows the session's current views under **Views** with the session state, numbered, with each control numbered and each input followed by its component identifier; `/press VIEW CONTROL [INPUT=VALUE ...]` presses a control, with an input inside a template shown and named by its data model path.
+The view number names the view the terminal last showed, and a press is refused when that view has changed since.
+The notebook shows them after its sections and through `render_views`; given `press=session.press`, each control is a button that sends the press with the current values of the input widgets it binds and shows the outcome beside it, and without it the buttons are disabled.
 
 ## Compatibility
 

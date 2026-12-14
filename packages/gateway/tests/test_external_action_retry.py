@@ -29,7 +29,7 @@ from heartwood.gateway import (
     retained_approval,
 )
 from heartwood.gateway._mcp_servers import McpOutsideAdapter, _propose_calls
-from heartwood.session import CommandKind, EventKind, SessionCommand
+from heartwood.session import CommandKind, EventKind, JsonValue, SessionCommand
 from packages.gateway.tests.outside_retry_fixtures import (
     NOW,
     SESSION,
@@ -193,6 +193,49 @@ def test_rejection_after_a_fatal_error_and_a_service_release_starts_no_worker(
         "The approval is no longer waiting to be sent: Approval withdrawn before dispatch."
     )
     assert review.outside.submissions == 0
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload"),
+    [
+        (
+            CommandKind.CONTROL_PRESS,
+            {"view_event_id": "event-view", "control_id": "submit", "values": {}},
+        ),
+        (CommandKind.WORKFLOW, {"action": "check"}),
+    ],
+)
+def test_a_press_or_workflow_command_after_a_fatal_error_starts_no_worker(
+    review: OutsideReview,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: CommandKind,
+    payload: dict[str, JsonValue],
+) -> None:
+    monkeypatch.setattr("heartwood.core_adapter._service._utc_now", lambda: NOW.isoformat())
+    gateway = _released_after_a_fatal_error(review)
+    opened: list[str] = []
+    factory = gateway._service_factory
+    assert factory is not None
+
+    def counting(root: Path, session_id: str) -> SessionService:
+        opened.append(session_id)
+        return factory(root, session_id)
+
+    gateway._service_factory = counting
+    result = gateway.handle(
+        SessionCommand(
+            command_id=str(uuid4()),
+            session_id=SESSION,
+            kind=kind,
+            actor_id="researcher",
+            created_at=NOW.isoformat(),
+            payload=payload,
+        )
+    )
+
+    assert opened == []
+    (refusal,) = [event for event in result.events if event.kind == EventKind.ERROR_RECORDED]
+    assert refusal.payload["reason"] == f"{kind.value} is unavailable while the agent is error"
 
 
 def test_an_approval_expiring_after_a_fatal_error_is_recorded_once_by_a_read(

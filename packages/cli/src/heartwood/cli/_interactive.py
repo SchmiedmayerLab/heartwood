@@ -18,7 +18,7 @@ from typing import cast
 
 from pydantic import ValidationError
 
-from heartwood.cli._views import view_lines
+from heartwood.cli._views import PressError, control_press, view_lines
 from heartwood.cli._workspace_presentation import (
     format_workspace_changes,
     format_workspace_diff,
@@ -80,6 +80,7 @@ from heartwood.schemas.workflows import (
 )
 from heartwood.session import (
     CommandKind,
+    EventKind,
     JsonValue,
     SessionCommand,
     SessionEvent,
@@ -143,6 +144,11 @@ _COMMAND_ACTIVITIES = {
         label="Rejecting the action set",
         waiting_label="Still rejecting the action set",
         guidance="Heartwood is waiting for the session to settle.",
+    ),
+    "/press": InteractionActivity(
+        label="Opening a review of the control's request",
+        waiting_label="Still opening the review",
+        guidance="The platform describes the request; nothing is sent before you approve it.",
     ),
     "/pause": InteractionActivity(
         label="Pausing the session",
@@ -216,10 +222,18 @@ class InteractiveSession:
         self._displayed_workflow_controls: tuple[WorkflowControl, ...] = ()
         # The last approval the gateway retains unsent; only this exact command may send it.
         self._approval_retry: SessionCommand | None = None
+        # The view events of the last projection this terminal read and shows, in the order
+        # of their numbers under Views; /press names a view by that number.
+        self._numbered_views: tuple[str, ...] = ()
 
     def replay(self) -> SessionProjection:
         """Return the gateway-owned session projection."""
         return self.gateway.session_projection(session_id=self.session_id)
+
+    def shown(self, projection: SessionProjection) -> SessionProjection:
+        """Record that this terminal shows ``projection``; ``/press`` takes its view numbers."""
+        self._numbered_views = tuple(view.event_id for view in projection.views)
+        return projection
 
     def pending_approval(self) -> ProjectionApprovalGroup | None:
         """Return the complete unresolved OpenHands action group."""
@@ -333,6 +347,8 @@ class InteractiveSession:
                 self._approval_retry = None
                 return InteractionResult(message=reason, error=True)
             return self._approve(self._approval_retry)
+        if directive == "/press" and len(parts) >= 3:
+            return self._press(parts[1], parts[2], parts[3:])
         if directive == "/pause" and len(parts) == 1:
             events = self._handle(CommandKind.PAUSE)
             return InteractionResult(events=events, projection=self.replay())
@@ -519,6 +535,62 @@ class InteractiveSession:
             message="\n".join(("Research planning", *planning_lines(projection)))
         )
 
+    def _press(self, view: str, control: str, assignments: list[str]) -> InteractionResult:
+        """Press a control of a current view; the gateway opens its review or says why not."""
+        numbered = self._numbered_views
+        usage = InteractionResult(
+            message="Use /press VIEW CONTROL [INPUT=VALUE ...] with the numbers shown under Views.",
+            error=True,
+        )
+        if not all(item.isdecimal() and len(item) <= 4 for item in (view, control)):
+            return usage
+        if not 1 <= int(view) <= len(numbered):
+            return usage
+        # The number names the view this terminal showed, even if another interface or the
+        # agent changed the views since.
+        current = next(
+            (item for item in self.replay().views if item.event_id == numbered[int(view) - 1]),
+            None,
+        )
+        if current is None:
+            return InteractionResult(
+                projection=self.replay(),
+                message=f"View {view} changed since it was shown; check the views and press again.",
+                error=True,
+            )
+        try:
+            control_id, scope, values = control_press(current.record, int(control), assignments)
+        except PressError as error:
+            return InteractionResult(message=terminal_safe_text(str(error)), error=True)
+        events = self._handle(
+            CommandKind.CONTROL_PRESS,
+            {
+                "view_event_id": current.event_id,
+                "control_id": control_id,
+                "scope": scope,
+                "values": values,
+            },
+        )
+        refusal = next(
+            (event for event in events if event.kind == EventKind.ERROR_RECORDED),
+            None,
+        )
+        if refusal is not None:
+            return InteractionResult(
+                events=events,
+                projection=self.replay(),
+                message=terminal_safe_text(
+                    f"The press was refused: {refusal.payload.get('reason', '')}"
+                ),
+                error=True,
+            )
+        return InteractionResult(
+            events=events,
+            projection=self.replay(),
+            message="The gateway opened an outside operation review of the request. "
+            "Nothing is sent until you approve it with /allow; /reject declines it.",
+        )
+
     def _decision_target(self, requested_id: str | None) -> str | None:
         approval = self.pending_approval()
         if approval is None:
@@ -571,7 +643,7 @@ class InteractiveSession:
 def command_help(*, planning: bool = False) -> str:
     """Return the commands common to terminal clients; /plan only where planning is offered."""
     return (
-        "/allow  /reject  /retry  /permissions  /pause  /resume  /status  "
+        "/allow  /reject  /retry  /press  /permissions  /pause  /resume  /status  "
         "/specialists  /workflows  /workflow  /experiments  "
         + ("/plan  " if planning else "")
         + "/files  /show  /changes  /replay  /audit-export  /help  /exit"
@@ -825,7 +897,9 @@ def format_runtime_lines(projection: SessionProjection) -> tuple[str, ...]:
                 )
     if projection.views:
         lines.append("Views:")
-        lines.extend(line for view in projection.views for line in view_lines(view.record))
+        for number, view in enumerate(projection.views, start=1):
+            lines.append(f"View {number}")
+            lines.extend(view_lines(view.record))
     if projection.suggestions:
         lines.append("Suggested next steps:")
         lines.extend(

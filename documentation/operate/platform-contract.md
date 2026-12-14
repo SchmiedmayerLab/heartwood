@@ -659,8 +659,9 @@ Each selectable tool at that origin submits work, except the cancellation tool.
 Besides its observation tool, the service provides:
 
 - a read-only capability tool that takes `project_id` and returns `heartwood.platform-operation-capabilities.v1`, with each operation it offers, the permission the platform requires for it, the optional capabilities `gpu-resources`, `dataset-attachment` and `application-discovery` it offers the project, and the `request_kinds` the caller may send, each with its `deciding_role`;
-- a read-only proposal tool that takes `project_id`, the submission's `tool` and its `arguments`, and returns `heartwood.platform-operation-proposal.v1` with what the platform would run, its runtime profile, resource limits, data scope and results destination, and for a request that another person decides a `platform_change`; and
-- optionally a cancellation tool that requires `target_operation_id` besides `project_id` and `operation_id`.
+- a read-only proposal tool that takes `project_id`, the submission's `tool` and its `arguments`, and returns `heartwood.platform-operation-proposal.v1` with what the platform would run, its runtime profile, resource limits, data scope and results destination, and for a request that another person decides a `platform_change`;
+- optionally a cancellation tool that requires `target_operation_id` besides `project_id` and `operation_id`; and
+- optionally a request tool, a selectable submission tool that takes a platform request as `change`, an object with the request kind as `kind` and the request's fields, which the gateway sends for a researcher's [control press](../architecture/views.md#control-presses).
 
 Resource limits state the run time limit as the metric `duration` in seconds, and GPUs as the metric `gpu` with the GPU type as unit and the count as maximum.
 

@@ -22,6 +22,7 @@ export const sessionProjectionJsonSchema = {
         "replay",
         "audit.export",
         "workflow",
+        "control.press",
       ],
       type: "string",
     },
@@ -516,6 +517,18 @@ export const sessionProjectionJsonSchema = {
       required: ["commandId", "commandKind", "status", "errorCode", "message"],
       type: "object",
     },
+    ProjectionControlPress: {
+      additionalProperties: false,
+      properties: {
+        actorId: { type: "string" },
+        controlId: { type: "string" },
+        operation: { type: "string" },
+        origin: { enum: ["system", "agent", "service"], type: "string" },
+        viewEventId: { type: "string" },
+      },
+      required: ["viewEventId", "controlId", "origin", "actorId", "operation"],
+      type: "object",
+    },
     ProjectionFileEditorActionDetails: {
       additionalProperties: false,
       properties: {
@@ -685,6 +698,9 @@ export const sessionProjectionJsonSchema = {
             { type: "null" },
           ],
         },
+        press: {
+          anyOf: [{ $ref: "#/$defs/ProjectionControlPress" }, { type: "null" }],
+        },
         request: { $ref: "#/$defs/ProjectionOutsideContent" },
         serviceId: { type: "string" },
       },
@@ -696,6 +712,7 @@ export const sessionProjectionJsonSchema = {
         "inputs",
         "expiresAt",
         "operation",
+        "press",
       ],
       type: "object",
     },
@@ -709,8 +726,14 @@ export const sessionProjectionJsonSchema = {
           additionalProperties: { $ref: "#/$defs/JsonValue" },
           type: "object",
         },
+        press: {
+          anyOf: [
+            { $ref: "#/$defs/ProjectionOutsideContent" },
+            { type: "null" },
+          ],
+        },
       },
-      required: ["kind", "modelRoute", "content", "expiresAt"],
+      required: ["kind", "modelRoute", "content", "expiresAt", "press"],
       type: "object",
     },
     ProjectionPlatformOperation: {

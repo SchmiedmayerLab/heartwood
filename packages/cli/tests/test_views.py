@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from heartwood.cli._views import view_lines
+from heartwood.cli._views import PressError, control_press, view_lines
 from heartwood.schemas.views import ViewRecord
 
 _FIXTURES = Path(__file__).parents[3] / "fixtures" / "synthetic" / "views" / "accepted"
@@ -44,9 +44,15 @@ def _text(name: str, **visible: Any) -> str:  # noqa: ANN401
         ("system-allocations", ["Compute:", "  GPU hours remaining: 152.5 h (of 200 h allocated)"]),
         ("system-allocations", ["Storage:", "  Storage used: 120 GB", "GPU hours used: 24%"]),
         ("system-audit", ["- 2026-01-15T09:12:30Z  Action set approved", "  Two file changes"]),
-        ("system-members", ["Display name: (empty)", "    (•) Researcher", "    ( ) Owner"]),
+        (
+            "system-members",
+            ["Display name [invite_name]: (empty)", "    (•) Researcher = researcher"],
+        ),
         ("system-members", ["Researcher A  owner       yes"]),
-        ("agent-request-form", ["Additional hours: (For example 20)", "[x] GPU", "[ ] Notify"]),
+        (
+            "agent-request-form",
+            ["Additional hours [hours]: (For example 20)", "[x] GPU = gpu", "[ ] Notify"],
+        ),
         ("service-allocation-status", ["Running: Under review", "Review steps: 33%"]),
     ],
 )
@@ -152,3 +158,85 @@ def test_numbers_at_the_limit_render() -> None:
     progress = document["message"]["createSurface"]["components"][3]
     progress.update(value=10**15, min=-(10**15), max=10**15)
     assert "│ Review steps: 100%" in view_lines(ViewRecord.model_validate(document))
+
+
+def _rows_view() -> ViewRecord:
+    """An agent view with one checkbox and one control per row of a template."""
+    return ViewRecord.model_validate(
+        {
+            "origin": {"kind": "agent"},
+            "message": {
+                "version": "1.0",
+                "createSurface": {
+                    "surfaceId": "rows",
+                    "catalogId": "heartwood.view-catalog.v1",
+                    "components": [
+                        {
+                            "id": "root",
+                            "component": "List",
+                            "children": {"componentId": "row", "path": "/rows"},
+                        },
+                        {"id": "row", "component": "Row", "children": ["keep", "ask"]},
+                        {
+                            "id": "keep",
+                            "component": "CheckBox",
+                            "label": "Keep",
+                            "value": {"@path": "keep"},
+                        },
+                        {
+                            "id": "ask",
+                            "component": "Control",
+                            "label": "Ask",
+                            "request": {
+                                "kind": "platform-request",
+                                "operation": "allocation.increase",
+                                "arguments": {"keep": {"@path": "keep"}},
+                            },
+                        },
+                    ],
+                    "dataModel": {"rows": [{"keep": False}, {"keep": False}]},
+                },
+            },
+        }
+    )
+
+
+def test_a_terminal_press_names_inputs_by_identifier_or_path() -> None:
+    form = _record("agent-request-form")
+    assert control_press(form, 1, ["hours=4", "notify=yes", "partition=gpu,large-memory"]) == (
+        "submit",
+        "",
+        {
+            "/request/hours": "4",
+            "/request/notify": True,
+            "/request/partitions": ["gpu", "large-memory"],
+        },
+    )
+    rows = _rows_view()
+    assert "[ ] Keep [/rows/1/keep]" in "\n".join(view_lines(rows))
+    assert control_press(rows, 2, ["/rows/1/keep=yes"]) == (
+        "ask",
+        "/rows/1",
+        {"/rows/1/keep": True},
+    )
+
+
+@pytest.mark.parametrize(
+    ("number", "assignments", "message"),
+    [
+        (2, [], "no control 2"),
+        (1, ["hours"], "INPUT=VALUE"),
+        (1, ["unknown=1"], "no input unknown"),
+        (1, ["notify=maybe"], "yes or no"),
+    ],
+)
+def test_a_terminal_press_refuses_what_the_view_does_not_have(
+    number: int, assignments: list[str], message: str
+) -> None:
+    with pytest.raises(PressError, match=message):
+        control_press(_record("agent-request-form"), number, assignments)
+
+
+def test_an_input_repeated_by_a_template_is_named_by_its_path() -> None:
+    with pytest.raises(PressError, match="data model path"):
+        control_press(_rows_view(), 1, ["keep=yes"])

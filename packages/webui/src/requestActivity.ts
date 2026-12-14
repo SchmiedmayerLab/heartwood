@@ -57,6 +57,12 @@ const activities: Record<CommandKind, RequestActivity> = {
     waitingLabel: "Still preparing the audit export",
     guidance: "Large session histories can take additional time to process.",
   },
+  "control.press": {
+    label: "Opening a review of the control's request",
+    waitingLabel: "Still opening the review",
+    guidance:
+      "The platform describes the request; nothing is sent before you approve it.",
+  },
 };
 
 export const requestActivityForCommand = (kind: CommandKind): RequestActivity =>

@@ -944,7 +944,7 @@ def _interactive_chat(gateway: SessionGateway, *, session_id: str, plain: bool =
                 projection = session.replay()
                 if (approval := projection.pending_approval) is not None:
                     displayed_group_id = approval.group_id
-                    print("\n".join(format_projection_lines(projection)))
+                    print("\n".join(format_projection_lines(session.shown(projection))))
                     print("Review the action set above, then repeat the decision.")
                     continue
             else:
@@ -969,7 +969,7 @@ def _interactive_chat(gateway: SessionGateway, *, session_id: str, plain: bool =
             print(
                 "\n".join(
                     format_projection_lines(
-                        result.projection,
+                        session.shown(result.projection),
                         after_sequence=after_sequence,
                     )
                 )
