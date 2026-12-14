@@ -18,6 +18,7 @@ import {
   syntheticPlatformJob,
   syntheticProjection,
 } from "../test/fixtures";
+import { acceptedViewRecords, projectedView } from "../test/viewFixtures";
 import type {
   ExperimentCollection,
   PlatformCapabilities,
@@ -507,10 +508,261 @@ test("confirms a new project before creating private state", async ({
   ).toBeVisible();
 });
 
+test("renders session views and opens the review of a press", async ({
+  page,
+}) => {
+  await page.goto("/?configured-model=1&views=1");
+  await page.keyboard.press("Escape");
+
+  const views = page.getByRole("region", { name: "Views" });
+  const request = views.getByRole("article", {
+    name: "Agent view: composed by the agent, not verified by Heartwood. Request more GPU hours",
+  });
+  await expect(request).toBeVisible();
+  await expect(
+    views.getByRole("article", {
+      name: "Service view from control-service: not verified by Heartwood. Allocation request status",
+    }),
+  ).toBeVisible();
+  await expect(views.getByText("Requests awaiting a decision")).toBeVisible();
+  await expect(views.locator("a, img")).toHaveCount(0);
+  // One tab is shown at a time.
+  const storage = views.getByText("Storage used", { exact: false });
+  await expect(storage).toBeHidden();
+  await views.getByRole("tab", { name: "Storage" }).click();
+  await expect(storage).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+
+  await request.getByLabel("Additional hours").fill("20");
+  await request
+    .getByRole("checkbox", { name: "Notify me when decided" })
+    .click();
+  const press = request.getByRole("button", { name: "Review request" });
+  await press.scrollIntoViewIfNeeded();
+  const box = await press.boundingBox();
+  if (box === null) throw new Error("The control has no position");
+  const pointer = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  const posted = page.waitForRequest(
+    (sent) =>
+      sent.url().endsWith("/commands") &&
+      (sent.postDataJSON() as { kind?: string }).kind === "control.press",
+  );
+  await page.mouse.click(pointer.x, pointer.y);
+  const command = (await posted).postDataJSON() as {
+    payload: Record<string, unknown>;
+  };
+  expect(command.payload).toEqual({
+    view_event_id: "event-view-agent-request-form",
+    control_id: "submit",
+    scope: "",
+    values: {
+      "/request/hours": "20",
+      "/request/partitions": ["gpu"],
+      "/request/notify": true,
+    },
+  });
+
+  const approval = page.getByRole("region", {
+    name: "Review outside operation",
+  });
+  await expect(
+    approval.getByRole("heading", { name: "Review outside operation" }),
+  ).toBeFocused();
+  await expect(
+    approval.getByText("Control submit in an agent view"),
+  ).toBeVisible();
+  const allow = approval.getByRole("button", { name: /^Allow Once/u });
+  await expect(allow).not.toBeFocused();
+  const allowBox = await allow.boundingBox();
+  if (allowBox === null) throw new Error("The review has no Allow control");
+  const underPointer =
+    pointer.x >= allowBox.x &&
+    pointer.x <= allowBox.x + allowBox.width &&
+    pointer.y >= allowBox.y &&
+    pointer.y <= allowBox.y + allowBox.height;
+  expect(underPointer).toBe(false);
+  await expect(press).toBeDisabled();
+  // Allow becomes usable once the pointer moves after the review appeared.
+  await expect(allow).toBeDisabled();
+  await page.mouse.move(pointer.x + 40, pointer.y - 40);
+  await expect(allow).toBeEnabled();
+});
+
+for (const [width, height] of [
+  [1440, 1000],
+  [1280, 800],
+  [390, 844],
+] as const)
+  test(`never approves a press by clicking again where it was pressed at ${width}x${height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height });
+    await page.goto("/?configured-model=1&views=1&press-edge=1");
+    await page.keyboard.press("Escape");
+    const press = page.getByRole("button", { name: "Probe press" });
+    // The control sits in the last column of a row near the lower edge of the transcript,
+    // where the review's Allow control appears after the press.
+    const edge = height - (width > 640 ? 112 : 104);
+    await page.getByRole("log", { name: "Conversation transcript" }).evaluate(
+      (list, [control, y]) => {
+        const target = list.querySelector(
+          `button[aria-describedby="${control}"]`,
+        );
+        const box = target?.getBoundingClientRect();
+        if (box !== undefined) list.scrollTop += box.top + box.height / 2 - y;
+      },
+      [(await press.getAttribute("aria-describedby")) ?? "", edge] as const,
+    );
+    const box = await press.boundingBox();
+    if (box === null) throw new Error("The control has no position");
+    const pointer = { x: box.x + box.width * 0.8, y: box.y + box.height / 2 };
+    const decisions: string[] = [];
+    page.on("request", (sent) => {
+      if (!sent.url().endsWith("/commands")) return;
+      const kind = (sent.postDataJSON() as { kind?: string }).kind ?? "";
+      if (kind === "approve" || kind === "deny") decisions.push(kind);
+    });
+    await page.mouse.click(pointer.x, pointer.y);
+    const allow = page.getByRole("button", { name: /^Allow Once/u });
+    await expect(allow).toBeVisible();
+    await expect(allow).toBeDisabled();
+    if (width === 1440) {
+      // At this size the review places Allow under the pointer that pressed.
+      const allowBox = await allow.boundingBox();
+      expect(
+        allowBox !== null &&
+          pointer.x >= allowBox.x &&
+          pointer.x <= allowBox.x + allowBox.width &&
+          pointer.y >= allowBox.y &&
+          pointer.y <= allowBox.y + allowBox.height,
+      ).toBe(true);
+    }
+    // A double click at the press point leaves focus off the inert Allow, so Space and
+    // Enter approve nothing.
+    await page.mouse.dblclick(pointer.x, pointer.y);
+    await expect(allow).not.toBeFocused();
+    await page.keyboard.press("Space");
+    await page.keyboard.press("Enter");
+    // eslint-disable-next-line sonarjs/no-fixed-wait-in-tests
+    await page.waitForTimeout(700);
+    await page.keyboard.press("Space");
+    await page.keyboard.press("Enter");
+    await expect(allow).not.toBeFocused();
+    expect(decisions).toEqual([]);
+    // Repeated clicks at the press point, with a pixel of jitter, approve nothing.
+    for (let click = 0; click < 10; click += 1) {
+      await page.mouse.click(pointer.x + (click % 2), pointer.y);
+      // Clicks arrive at a person's pace; the interval they restart is time itself.
+      // eslint-disable-next-line sonarjs/no-fixed-wait-in-tests
+      await page.waitForTimeout(200);
+    }
+    await expect(allow).toBeDisabled();
+    expect(decisions).toEqual([]);
+    await page.mouse.move(pointer.x + 30, pointer.y + 5);
+    await expect(allow).toBeEnabled();
+    // The deliberate keyboard path still approves: focus Allow, then press Enter.
+    await allow.focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => decisions).toEqual(["approve"]);
+  });
+
+test.describe("on a touch screen", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test("allows a press review with a later tap", async ({ page }) => {
+    // A connected live stream, so no reconnection notice takes the phone's height.
+    const replayed = page.waitForResponse(
+      (response) =>
+        response.url().includes("/sessions/session-test/events") &&
+        response.request().method() === "GET",
+    );
+    await page.routeWebSocket(/\/sessions\/[^/]+\/events/u, async (socket) => {
+      socket.send(await (await replayed).text());
+    });
+    await page.goto("/?configured-model=1&views=1&press-edge=1");
+    await page.keyboard.press("Escape");
+    const press = page.getByRole("button", { name: "Probe press" });
+    await press.scrollIntoViewIfNeeded();
+    const box = await press.boundingBox();
+    if (box === null) throw new Error("The control has no position");
+    const approvals: string[] = [];
+    page.on("request", (sent) => {
+      if (!sent.url().endsWith("/commands")) return;
+      const kind = (sent.postDataJSON() as { kind?: string }).kind ?? "";
+      if (kind === "approve") approvals.push(kind);
+    });
+    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    const allow = page.getByRole("button", { name: /^Allow Once/u });
+    await expect(allow).toBeDisabled();
+    // Repeated taps where the control was approve nothing.
+    for (let tap = 0; tap < 8; tap += 1) {
+      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+      // eslint-disable-next-line sonarjs/no-fixed-wait-in-tests
+      await page.waitForTimeout(250);
+    }
+    await expect(allow).toBeDisabled();
+    // The review arms only after its settle interval, so this test waits for time itself.
+    // eslint-disable-next-line sonarjs/no-fixed-wait-in-tests
+    await page.waitForTimeout(700);
+    expect(approvals).toEqual([]);
+    const target = await allow.boundingBox();
+    if (target === null) throw new Error("The review has no Allow control");
+    await page.touchscreen.tap(
+      target.x + target.width / 2,
+      target.y + target.height / 2,
+    );
+    await expect.poll(() => approvals.length).toBe(1);
+  });
+});
+
+for (const [name, colorScheme, width, height] of [
+  ["light mode", "light", 1440, 1000],
+  ["dark mode", "dark", 1440, 1000],
+  ["a phone in light mode", "light", 390, 844],
+  ["a phone in dark mode", "dark", 390, 844],
+] as const)
+  test(`renders every view component accessibly in ${name}`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width, height });
+    await page.goto("/?configured-model=1&views=1");
+    await page.keyboard.press("Escape");
+    const views = page.getByRole("region", { name: "Views" });
+    await expect(
+      views.getByText("Cohort summary", { exact: true }),
+    ).toBeVisible();
+    await expect(page.locator("body")).toHaveJSProperty("scrollWidth", width);
+    await expectNoAccessibilityViolations(page);
+  });
+
+/** Wait until finite animations and transitions have finished and a frame has painted. */
+const settle = async (page: Page): Promise<void> => {
+  await page.evaluate(async () => {
+    const finite = document
+      .getAnimations()
+      .filter(
+        (animation) =>
+          animation.effect?.getComputedTiming().endTime !== Infinity,
+      );
+    // A cancelled animation rejects its promise; it has stopped all the same.
+    await Promise.allSettled(finite.map((animation) => animation.finished));
+    await new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)),
+    );
+  });
+};
+
 const expectNoAccessibilityViolations = async (page: Page): Promise<void> => {
+  await settle(page);
   const results = await new AccessibilityScanner({ page }).analyze();
   expect(results.violations).toEqual([]);
 };
+
+const viewOrder = (name: string): number =>
+  name.startsWith("agent-") ? 0
+  : name.startsWith("service-") ? 1
+  : 2;
 
 const installGatewayRoutes = async (page: Page): Promise<void> => {
   let projectInitialized: boolean | null = null;
@@ -536,6 +788,70 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
       decisionScope: "all",
     },
   });
+  const views = Object.entries(acceptedViewRecords)
+    // Agent and service views first, as an agent presents them during a session.
+    .sort(([left], [right]) => viewOrder(left) - viewOrder(right))
+    .map(([name, record], index) => ({
+      ...projectedView(record, `event-view-${name}`),
+      sequence: 20 + index,
+    }));
+  const pressedOperation = syntheticOutsideOperation();
+  if (pressedOperation.details.kind === "outside-operation") {
+    pressedOperation.details.press = {
+      actorId: "Synthetic Researcher",
+      controlId: "submit",
+      operation: "allocation.increase",
+      origin: "agent",
+      viewEventId: "event-view-agent-request-form",
+    };
+  }
+  // A control in the last column of a row, placed last, so it sits at the lower edge.
+  const edgeView = {
+    ...projectedView(
+      {
+        schema_version: "heartwood.view.v1",
+        origin: { kind: "agent" },
+        message: {
+          version: "1.0",
+          createSurface: {
+            surfaceId: "edge",
+            catalogId: "heartwood.view-catalog.v1",
+            components: [
+              {
+                id: "root",
+                component: "Row",
+                children: ["first", "second", "third", "submit"],
+              },
+              { id: "first", component: "Text", text: "Column one" },
+              { id: "second", component: "Text", text: "Column two" },
+              { id: "third", component: "Text", text: "Column three" },
+              {
+                id: "submit",
+                component: "Control",
+                label: "Probe press",
+                request: {
+                  kind: "platform-request",
+                  operation: "allocation.increase",
+                },
+              },
+            ],
+            dataModel: {},
+          },
+        },
+      },
+      "event-view-edge",
+    ),
+    sequence: 99,
+  };
+  let viewsProjection = syntheticProjection({
+    actions: [],
+    pendingApproval: null,
+    views,
+  });
+  const projectedViews = () =>
+    new URL(page.url()).searchParams.has("press-edge") ?
+      { ...viewsProjection, views: [...viewsProjection.views, edgeView] }
+    : viewsProjection;
   let sessions: SessionSummary[] = [
     summary("session-test", "Synthetic cohort analysis", 7),
   ];
@@ -825,6 +1141,7 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
             outsideProjection
           : new URL(page.url()).searchParams.has("platform-job") ?
             platformJobProjection
+          : new URL(page.url()).searchParams.has("views") ? projectedViews()
           : sessionProjection,
       });
       return;
@@ -913,6 +1230,23 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
       };
       if (payload.kind === "chat") {
         await new Promise((resolve) => setTimeout(resolve, 1_500));
+      }
+      if (payload.kind === "control.press") {
+        // The gateway opens one outside operation review of the pressed request.
+        viewsProjection = {
+          ...viewsProjection,
+          eventCount: viewsProjection.eventCount + 1,
+          revision: viewsProjection.revision + 1,
+          actions: [pressedOperation],
+          pendingApproval: {
+            groupId: "action-set-press",
+            actions: [pressedOperation],
+            decision: null,
+            decisionScope: "all",
+          },
+        };
+        await json(route, { events: [], projection: projectedViews() });
+        return;
       }
       const resolvesApproval =
         sessionId === "session-test" &&

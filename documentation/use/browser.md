@@ -49,6 +49,16 @@ See [Review Modes](actions-audit.md#review-modes).
 
 Where a deployment provides [outside operations](actions-audit.md#outside-operations-and-result-releases), each review of an operation or result release has its own heading and a marked panel that shows what would be sent and where, without opening a disclosure.
 
+## Views
+
+The agent can present [interface views](../architecture/views.md) with tables, metrics, status, inputs and controls, which the conversation lists under **Views**.
+A view the agent or a service composed sits in a dashed frame under a header that names its origin and says that Heartwood did not verify it.
+Text in a view is plain: a link, address or image appears as text and opens nothing.
+Values you enter stay in the browser until you press a control.
+A control names what it does, such as "Opens a review of platform request allocation.increase"; pressing it opens an outside operation review in the session, and nothing is submitted until you allow it.
+The review of a press lets you allow it after a moment without clicks, once you move the mouse or tap again, or with Enter once Allow has focus, so repeated clicks, taps or keys where the control was never allow it; screen readers announce when it becomes available.
+A view that the browser cannot show displays its digest instead.
+
 ## Work With a Session
 
 - Send further guidance or pause while OpenHands is working.

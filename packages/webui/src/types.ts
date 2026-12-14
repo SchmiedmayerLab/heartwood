@@ -56,6 +56,7 @@ export type ActivityItem = Projection.ProjectionActivity;
 export type ConversationMessage = Projection.ProjectionMessage;
 export type ProjectionActionRecord = Projection.ProjectionActionRecord;
 export type ProjectionApprovalGroup = Projection.ProjectionApprovalGroup;
+export type ProjectionView = Projection.ProjectionView;
 export type ProjectionModelContext = Projection.ProjectionModelContext;
 export type ProjectionLifecycle = Projection.ProjectionLifecycleState;
 export type ProjectionLifecycleStatus = ProjectionLifecycle["status"];

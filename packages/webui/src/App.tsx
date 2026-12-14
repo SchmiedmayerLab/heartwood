@@ -1070,6 +1070,7 @@ export const App = ({ client, initialSessionId, onSignedOut }: AppProps) => {
                   : null
                 }
                 onOpenSettings={() => openPanel("settings")}
+                onPress={(press) => void send("control.press", { ...press })}
                 onPauseToggle={() => {
                   if (projection?.lifecycle.canResume) {
                     void send("resume");

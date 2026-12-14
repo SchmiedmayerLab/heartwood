@@ -186,6 +186,16 @@ def test_generated_documents_come_from_the_models_and_stay_in_the_bundle() -> No
     assert view_profile_schema()["properties"] == ViewMessage.model_json_schema()["properties"]
 
 
+def test_the_profile_schema_bounds_numbers_in_components() -> None:
+    profile = Draft202012Validator(view_profile_schema())
+    for value in (10**15 + 2, -(10**16), 1e300):
+        metric = {"id": "metric", "component": "Metric", "label": "Rows", "value": value}
+        assert not profile.is_valid(_with_component(metric))
+    assert profile.is_valid(
+        _with_component({"id": "metric", "component": "Metric", "label": "Rows", "value": 10**15})
+    )
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -772,16 +782,6 @@ def test_a_press_in_a_template_resolves_against_its_item() -> None:
     assert views.resolve_control(record, "ask", "/rows/1", {}).arguments == {"hours": 5}
     with pytest.raises(views.ControlRefusedError, match="no such control"):
         views.resolve_control(record, "ask", "", {})
-
-
-def test_the_profile_schema_bounds_numbers_in_components() -> None:
-    profile = Draft202012Validator(view_profile_schema())
-    for value in (10**15 + 2, -(10**16), 1e300):
-        metric = {"id": "metric", "component": "Metric", "label": "Rows", "value": value}
-        assert not profile.is_valid(_with_component(metric))
-    assert profile.is_valid(
-        _with_component({"id": "metric", "component": "Metric", "label": "Rows", "value": 10**15})
-    )
 
 
 @pytest.mark.parametrize(

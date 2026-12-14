@@ -38,9 +38,24 @@ const contracts = [
     ),
     rootName: "SessionProjection",
     sourceLabel: "gateway-owned Pydantic session projection",
+    runtimeSchemaName: "sessionProjectionJsonSchema",
     runtimeSchemaOutput: join(
       repositoryRoot,
       "packages/webui/src/sessionProjectionSchema.generated.ts",
+    ),
+  },
+  {
+    exporter: join(
+      repositoryRoot,
+      "packages/schemas/scripts/export_view_profile_schema.py",
+    ),
+    output: join(repositoryRoot, "packages/webui/src/viewProfile.generated.ts"),
+    rootName: "ViewMessage",
+    sourceLabel: "Pydantic interface view profile",
+    runtimeSchemaName: "viewProfileJsonSchema",
+    runtimeSchemaOutput: join(
+      repositoryRoot,
+      "packages/webui/src/viewProfileSchema.generated.ts",
     ),
   },
 ];
@@ -114,7 +129,7 @@ for (const contract of contracts) {
     contract.runtimeSchemaOutput === undefined ?
       null
     : await format(
-        `${bannerComment.replace("\n/* eslint-disable */", "")}export const sessionProjectionJsonSchema = ${JSON.stringify(minimizeRuntimeSchema(schema))} as const;\n`,
+        `${bannerComment.replace("\n/* eslint-disable */", "")}export const ${contract.runtimeSchemaName} = ${JSON.stringify(minimizeRuntimeSchema(schema))} as const;\n`,
         {
           ...prettierConfig,
           filepath: contract.runtimeSchemaOutput,
