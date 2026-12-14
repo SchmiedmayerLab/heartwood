@@ -326,9 +326,18 @@ def images(arguments: argparse.Namespace) -> None:
         # The registry names a repository after the image, so each image gets its own tag.
         tag = f"{repository}:qualification-{identifiers[name].removeprefix('sha256:')[:12]}"
         native.run(["docker", "tag", identifiers[name], tag])
+        # These fixtures are built in this job on top of an image loaded into Docker.
+        transport = (
+            ["--oci-layout"]
+            if name in {"controller", "symlink_workspace", "replacement_worker"}
+            else []
+        )
         references[name] = _output(
-            ["bash", str(ROOT / "reference-platform/cluster/push-image.sh"), arguments.cluster, tag]
-        ).strip()
+            [
+                "bash", str(ROOT / "reference-platform/cluster/push-image.sh"),
+                *transport, arguments.cluster, tag,
+            ]
+        ).strip()  # fmt: skip
     # The supervisor and sandbox runtime images of the OpenShell release, copied under their
     # digests, so the cluster pulls every image of a worker from its own registry.
     for name in ("supervisor", "sandbox"):
