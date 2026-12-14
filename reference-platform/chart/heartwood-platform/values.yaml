@@ -94,7 +94,7 @@ control:
   # managed: projects seeds projects, members, owners and budgets at the first start,
   # platform operations and invitations change them afterwards, and later changes to
   # projects have no effect. values: projects replaces them at every start, and platform
-  # operations change sessions only.
+  # operations change sessions only. Project administration and requests are disabled.
   registryMode: managed
   # Keycloak subject identifiers that hold the administrator role, in both modes.
   administrators: []

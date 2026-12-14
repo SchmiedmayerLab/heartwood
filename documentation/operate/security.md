@@ -417,6 +417,21 @@ A visible console tab asks for the projects every 30 seconds, and more often whi
 Each refresh renews the Keycloak session, so an open, visible console tab keeps the person signed in to the console and to the session gateways until the Keycloak session's maximum lifetime, also when nobody uses the workstation.
 A hidden tab asks nothing until it is shown again, so while it is hidden the Keycloak session's idle timeout applies as without the console.
 
+### Project Administration
+
+The administration document lists project members, roles and budget amounts for each project the caller belongs to, or for every project when the caller is a platform administrator.
+Only administrators with a recent sign-in may create a project or set an allocation.
+The proposal and the operation each check authorization and the sign-in time independently.
+The console requests a new proposal when the reviewed project changes in a refresh.
+A direct operation applies to the registry state at submission time, so a concurrent change after the last refresh can affect the result.
+The journal records each applied operation in order.
+
+In `control.registryMode: values`, the document offers no administration changes and the control service refuses project, member, invitation, role and allocation changes or requests.
+Launch, stop and deletion remain available to authorized callers.
+Hosted gateways retain the control destination in both modes.
+In managed mode, a project token can request a researcher invitation, member removal or an allocation for that session's own project.
+The service refuses role changes, owner invitations and new project requests from project tokens.
+
 ### Console Decisions
 
 The page lists only the waiting requests that the control service names for the person in `GET /v1/requests`, with the decisions that the control service offers; it sends a decision only after the person confirms its review, which shows the requested change and the exact decision.

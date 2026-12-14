@@ -75,6 +75,23 @@ const contracts = [
       "packages/webui/src/platformProjectionSchema.generated.ts",
     ),
   },
+  {
+    exporter: join(
+      repositoryRoot,
+      "packages/schemas/scripts/export_platform_administration_schema.py",
+    ),
+    output: join(
+      repositoryRoot,
+      "packages/webui/src/platformAdministration.generated.ts",
+    ),
+    rootName: "PlatformAdministration",
+    sourceLabel: "Pydantic platform administration document",
+    runtimeSchemaName: "platformAdministrationJsonSchema",
+    runtimeSchemaOutput: join(
+      repositoryRoot,
+      "packages/webui/src/platformAdministrationSchema.generated.ts",
+    ),
+  },
 ];
 
 const pythonCandidates = [

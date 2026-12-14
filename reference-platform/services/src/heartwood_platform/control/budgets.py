@@ -289,12 +289,17 @@ class Ledger:
     def balances(self, project: str) -> list[Balance]:
         """Return the budgets of a project with their amounts."""
         with self._transaction(write=False) as connection:
-            rows = connection.execute(
-                "SELECT id, project_id, category, allocated, revision FROM budget"
-                " WHERE project_id = ? ORDER BY category",
-                (project,),
-            ).fetchall()
-            return [self._balance(connection, row) for row in rows]
+            return self.project_balances(connection, project)
+
+    @classmethod
+    def project_balances(cls, connection: sqlite3.Connection, project: str) -> list[Balance]:
+        """Return the budgets of a project, read in the caller's transaction."""
+        rows = connection.execute(
+            "SELECT id, project_id, category, allocated, revision FROM budget"
+            " WHERE project_id = ? ORDER BY category",
+            (project,),
+        ).fetchall()
+        return [cls._balance(connection, row) for row in rows]
 
     def held(self, holder: str) -> Reservation | None:
         """Return the reservation that a holder holds, if any."""

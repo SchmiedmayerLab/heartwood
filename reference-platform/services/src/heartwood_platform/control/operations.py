@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from heartwood_platform.common.tokens import SIGN_IN_NOT_RECENT, ConsoleUser, Researcher
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
+from heartwood_platform.control.effects import operation_effects
 from heartwood_platform.control.idle import StopReason
 from heartwood_platform.control.invitations import InvitationRedeemedError, Invitations, Issued
 from heartwood_platform.control.journal import Channel, Journal, Outcome
@@ -37,7 +38,6 @@ from heartwood_platform.control.launch import LaunchService, NoSessionError
 from heartwood_platform.control.litellm import InferenceGatewayError
 from heartwood_platform.control.openshell import ProviderError
 from heartwood_platform.control.registry import (
-    ExistingProjectError,
     NotAMemberError,
     Project,
     Registry,
@@ -200,6 +200,8 @@ _OWNER_KINDS = frozenset(
     {"member.invite", "invitation.revoke", "invitation.replace", "member.remove", "role.set"}
 )
 _NO_OPEN_INVITATION = "no open invitation"
+# Kinds whose effects a proposal states before the console sends them.
+PROPOSED_KINDS = frozenset({"project.create", "allocation.set"})
 
 
 def journaled(operation: Mapping[str, object]) -> dict[str, object]:
@@ -263,6 +265,10 @@ def _member_decision(
     return _ALLOWED
 
 
+class _ProposalEndedError(Exception):
+    """Ends the transaction of a proposal, which applies nothing."""
+
+
 class OperationRefusedError(Exception):
     """The operation was refused; ``status`` is the HTTP status that reports it."""
 
@@ -323,12 +329,15 @@ class Operations:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         invitations: Invitations | None = None,
         recent_sign_in: timedelta = timedelta(minutes=15),
+        *,
+        configured_projects: frozenset[str],
     ) -> None:
         """Apply operations to the registry, the ledger and the sessions of ``launches``.
 
         ``invitations`` issues the codes of ``member.invite``; without it, none is offered.
         ``recent_sign_in`` bounds how long before a decision on a request or a change that
         only the administrator role allows the person last entered their password.
+        ``configured_projects`` reserves the chart's identifiers for projects it provisions.
         """
         self._registry = registry
         self._journal = journal
@@ -338,6 +347,7 @@ class Operations:
         self._clock = clock
         self.invitations = invitations
         self._recent_sign_in = recent_sign_in
+        self._configured_projects = configured_projects
 
     def require_recent_sign_in(self, caller: Researcher | ConsoleUser) -> None:
         """Refuse a console caller whose last password entry is older than the bound.
@@ -362,6 +372,13 @@ class Operations:
     def journal_entries(self) -> list[dict[str, object]]:
         """Return the verified journal."""
         return self._journal.entries()
+
+    def require_available_project_id(self, project: str, state: RegistryState) -> None:
+        """Refuse a new project identifier in use by the registry or chart."""
+        if state.has_project(project):
+            raise OperationRefusedError(409, "the project exists")
+        if project in self._configured_projects:
+            raise OperationRefusedError(409, "the project is configured in the chart")
 
     def may_manage_members(self, subject: str, project: str) -> bool:
         """Return whether a subject owns a project or holds the administrator role."""
@@ -456,6 +473,35 @@ class Operations:
             return Result(failed, "failed", {"revoked": False})
         assert isinstance(operation, _SessionOperation)
         return self._session(operation, target, complete)
+
+    def propose(self, operation: Operation, caller: Researcher | ConsoleUser) -> tuple[str, ...]:
+        """Decide an operation as ``run`` would and return its effects; nothing is applied.
+
+        The decision runs in a registry transaction that is always rolled back, so a
+        proposal changes nothing and journals nothing. A refusal is raised as ``run`` would
+        raise it, also for a sign-in older than the bound.
+        """
+        if operation.kind not in PROPOSED_KINDS:
+            raise OperationRefusedError(422, f"the platform proposes no {operation.kind}")
+        actor = self._researcher_id(caller.subject)
+        allocated: str | None = None
+        refusal: OperationRefusedError | None = None
+        try:
+            with self._registry.change() as state:
+                if isinstance(operation, SetAllocation):
+                    allocated = format(
+                        Ledger.allocated(state.connection, operation.project, operation.category),
+                        "f",
+                    )
+                refusal = self._refusal(operation, caller, actor, caller.subject, state, None, {})
+                raise _ProposalEndedError
+        except _ProposalEndedError:
+            pass
+        if refusal is not None:
+            raise refusal
+        return operation_effects(
+            operation.model_dump(mode="json"), allocated, self._ledger.denomination.unit
+        )
 
     def platform_stop(self, subject: str, project: str, reason: StopReason, pod: str) -> bool:
         """Stop a session's gateway with the platform as actor, journaled like a person's stop.
@@ -559,6 +605,7 @@ class Operations:
                 except LookupError:
                     raise OperationRefusedError(404, _NO_OPEN_INVITATION) from None
             if isinstance(operation, CreateProject):
+                self.require_available_project_id(operation.project, state)
                 state.create_project(
                     Project(
                         operation.project, operation.billing_attribution_ref, operation.policy_ref
@@ -580,8 +627,6 @@ class Operations:
                         raise
             elif isinstance(operation, SetRole):
                 state.set_role(subject, operation.project, operation.role)
-        except ExistingProjectError:
-            raise OperationRefusedError(409, "the project exists") from None
         except NotAMemberError:
             raise OperationRefusedError(404, "not a member of the project") from None
         return {}

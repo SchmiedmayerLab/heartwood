@@ -308,6 +308,11 @@ The review appears where the person pressed, so its confirm control follows the 
 The console also builds one system view for each platform request that waits for the person's decision, with the request's effects and facts as text and one `platform-change` control for each decision the platform offers; a request that a session's agent sent is shown as data, never as a view of the agent.
 The same review shows the requested change and the exact decision before the console sends it.
 
+Project Administration displays the caller's role, members and budgets from the [administration document](reference-platform.md#project-administration).
+The console builds these tables and forms from platform data.
+It shows creation or allocation controls only when the document offers those changes.
+Each control opens the shared review with the effects from the proposal and the exact operation sent on confirmation.
+
 ## Compatibility
 
 The catalog document records `protocolVersion` `"1.0"`.

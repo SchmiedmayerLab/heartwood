@@ -31,6 +31,7 @@ from heartwood_platform.common.kubernetes import Kubernetes, in_cluster_client
 from heartwood_platform.common.serving import TlsSettings, serve
 from heartwood_platform.common.subjects import Subject
 from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
+from heartwood_platform.control.administration import Administration
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
@@ -428,15 +429,17 @@ def load_registry(
     ledger: Ledger,
     projects: tuple[ProjectSettings, ...],
     administrators: frozenset[str],
-) -> None:
+) -> frozenset[str]:
     """Apply the chart values at start: administrators always, projects as the mode says.
 
     In the values mode the projects, members, owners and budgets replace the registry's at
-    every start; in the managed mode they seed it once.
+    every start; in the managed mode they seed it once. The configured project identifiers
+    stay reserved for the chart in either mode.
     """
+    configured_projects = frozenset(project.id for project in projects)
     registry.set_administrators(administrators)
     if not registry.needs_seed():
-        return
+        return configured_projects
     registry.synchronize(
         Project(
             project.id,
@@ -454,6 +457,7 @@ def load_registry(
     )
     # Marked last, so a start that stops before this seeds again.
     registry.mark_seeded()
+    return configured_projects
 
 
 def _activity_client(settings: ActivityClientSettings, ca_file: Path) -> httpx.Client:
@@ -473,7 +477,9 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
     journal = Journal(settings.database)
     # A changed or removed journal entry stops the service before it serves.
     journal.verify()
-    load_registry(registry, ledger, settings.projects, settings.administrators)
+    configured_projects = load_registry(
+        registry, ledger, settings.projects, settings.administrators
+    )
     client = httpx.Client(
         base_url=settings.keycloak.url,
         timeout=30,
@@ -611,6 +617,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             ),
         ),
         recent_sign_in=timedelta(seconds=settings.recent_sign_in_seconds),
+        configured_projects=configured_projects,
     )
     application = create_app(
         launches,
@@ -642,6 +649,9 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             gateways,
             limits,
             lambda subject: researcher_id(issuer, subject, researcher_key),
+        ),
+        administration=Administration(
+            registry, ledger, lambda subject: researcher_id(issuer, subject, researcher_key)
         ),
         requests=Requests(
             registry,

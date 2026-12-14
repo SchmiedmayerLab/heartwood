@@ -9,6 +9,7 @@
 import { Button } from "@schmiedmayerlab/grove-design-system/components/Button";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HeartwoodMark } from "../components/HeartwoodMark";
+import { ConsoleAdministration } from "./ConsoleAdministration";
 import { ConsoleProjects } from "./ConsoleProjects";
 import { ConsoleRequests } from "./ConsoleRequests";
 
@@ -281,6 +282,12 @@ export const ConsoleEntry = () => {
       )}
       {state.kind === "signed-in" && (
         <ConsoleRequests
+          csrfToken={state.csrfToken}
+          onSignedOut={sessionEnded}
+        />
+      )}
+      {state.kind === "signed-in" && (
+        <ConsoleAdministration
           csrfToken={state.csrfToken}
           onSignedOut={sessionEnded}
         />
