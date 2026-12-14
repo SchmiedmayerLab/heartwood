@@ -710,9 +710,7 @@ class Operations:
             if isinstance(operation, LaunchSession):
                 session = self._launches.launch(subject, operation.project).session
                 details["session"] = session
-                origin = self._launches.origin(session)
-                if origin is not None:
-                    details["origin"] = origin
+                details["origin"] = self._launches.origin(session)
             elif isinstance(operation, StopSession):
                 self._launches.stop(subject, operation.project)
             else:

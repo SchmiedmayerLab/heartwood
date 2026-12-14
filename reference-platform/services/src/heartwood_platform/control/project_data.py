@@ -59,12 +59,8 @@ class MountedDataset(BaseModel):
 
     @property
     def selection(self) -> str:
-        """Return the exact version selector accepted by the launch API."""
+        """Return the exact version selector, which the registry records for each session."""
         return f"{self.id}@{self.version}"
-
-
-class DatasetDeniedError(Exception):
-    """The requested dataset version is outside the project grant."""
 
 
 class ProjectDataSettings(BaseModel):

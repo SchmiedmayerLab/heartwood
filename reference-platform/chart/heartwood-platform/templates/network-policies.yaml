@@ -67,19 +67,12 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "heartwood.selector" (dict "context" . "component" "jobs") | nindent 14 }}
-        {{- if .Values.console.enabled }}
         - podSelector:
             matchLabels:
               {{- include "heartwood.selector" (dict "context" . "component" "console") | nindent 14 }}
-        {{- end }}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Values.sessions.namespace }}
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: jupyterhub
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: hub
       ports:
         - protocol: TCP
           port: 8443
@@ -125,8 +118,8 @@ spec:
         - protocol: TCP
           port: 7070
 ---
-# The Hub, the Heartwood gateways, the job service and, when enabled, the console call
-# the control service, which verifies every caller.
+# The Heartwood gateways, the job service and the console call the control service,
+# which verifies every caller.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -146,17 +139,10 @@ spec:
               kubernetes.io/metadata.name: {{ .Values.sessions.namespace }}
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: jupyterhub
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: hub
-        - podSelector:
-            matchLabels:
               {{- include "heartwood.selector" (dict "context" . "component" "jobs") | nindent 14 }}
-        {{- if .Values.console.enabled }}
         - podSelector:
             matchLabels:
               {{- include "heartwood.selector" (dict "context" . "component" "console") | nindent 14 }}
-        {{- end }}
       ports:
         - protocol: TCP
           port: 8443
@@ -183,65 +169,8 @@ spec:
         - protocol: TCP
           port: 8443
 ---
-# The proxy receives researchers' HTTPS requests from anywhere, and only the Hub
-# configures it. Its HTTP port, which only redirects to HTTPS, admits no connection.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: hub-proxy
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "heartwood.labels" . | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: jupyterhub
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: proxy
-  policyTypes: [Ingress]
-  ingress:
-    - ports:
-        - protocol: TCP
-          port: 8443
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: jupyterhub
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: hub
-      ports:
-        - protocol: TCP
-          port: 8001
----
-# The proxy forwards to the Hub, and the culler runs inside the Hub's pod.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: hub
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "heartwood.labels" . | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: jupyterhub
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: hub
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: jupyterhub
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: proxy
-      ports:
-        - protocol: TCP
-          port: 8081
----
-# A Heartwood gateway receives requests from the proxy, and the Hub checks that it
-# answers. With control.gateways, only the Gateway data plane forwards requests, and only
-# the control service reaches the activity port. Gateways do not reach each other.
+# Only the Gateway data plane forwards requests to a Heartwood gateway, and only the
+# control service reaches its activity port. Gateways do not reach each other.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -256,26 +185,6 @@ spec:
   policyTypes: [Ingress]
   ingress:
     {{- $gateways := .Values.control.gateways }}
-    {{- if not $gateways.enabled }}
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ .Release.Namespace }}
-          podSelector:
-            matchExpressions:
-              - key: app.kubernetes.io/name
-                operator: In
-                values: [jupyterhub]
-              - key: app.kubernetes.io/instance
-                operator: In
-                values: [{{ .Release.Name | quote }}]
-              - key: app.kubernetes.io/component
-                operator: In
-                values: [hub, proxy]
-      ports:
-        - protocol: TCP
-          port: 8888
-    {{- else }}
     {{- if not $gateways.dataPlane.podLabels }}
     {{- fail "control.gateways.dataPlane.podLabels must select the pods of the Gateway data plane" }}
     {{- end }}
@@ -301,4 +210,3 @@ spec:
       ports:
         - protocol: TCP
           port: 8444
-    {{- end }}

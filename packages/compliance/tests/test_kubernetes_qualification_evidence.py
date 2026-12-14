@@ -10,7 +10,6 @@ import ast
 import base64
 import copy
 import hashlib
-import hmac
 import http.server
 import importlib
 import importlib.util
@@ -25,6 +24,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from cryptography import x509
@@ -37,8 +37,6 @@ _COMMIT = "1" * 40
 _KIND = "synthetic-kubernetes"
 _RUNNER = "deploy/qualify-kubernetes-worker.py"
 _DOCKERFILE = "images/worker/candidate/kubernetes-controller.Dockerfile"
-_ISSUER = "https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/heartwood"
-_RESEARCHER_KEY = b"synthetic-researcher-id-key-0123456789"
 
 
 @pytest.fixture
@@ -257,6 +255,15 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
     ]
 
     assert set(stages) == {"platform", "hosted", "end-to-end", "gateways", "worker"}
+    # Every stage installs the chart with the kind values alone, and only the platform
+    # stage's cluster adds a node.
+    entries = _workflow("kubernetes-qualification.yml")["jobs"]["cluster"]["strategy"]["matrix"][
+        "include"
+    ]
+    assert all("chart" not in entry for entry in entries)
+    assert {entry["stage"]: entry.get("cluster") for entry in entries if "cluster" in entry} == {
+        "platform": "--gpu-node"
+    }
     # The platform stage runs every module that another stage does not.
     assert platform[0] == "../tests/cluster"
     assert all(item.startswith("--ignore=" + prefix) for item in platform[1:])
@@ -328,7 +335,7 @@ def test_the_stage_check_passes_only_when_the_stage_passed_or_was_not_required(
     assert (completed.returncode == 0) is passes
 
 
-def test_the_launch_token_is_sent_again_when_it_reaches_the_pod_incomplete(
+def test_the_session_is_launched_with_a_console_token_of_its_researcher(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.syspath_prepend(str(_ROOT / "deploy"))
@@ -337,42 +344,108 @@ def test_the_launch_token_is_sent_again_when_it_reaches_the_pod_incomplete(
     assert spec.loader is not None
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
-    received: list[str] = []
-    paths: list[str] = []
+    redirect = "https://console.example.test/oauth/callback"
+    signed_in: dict[str, str] = {}
+    operations: list[tuple[str | None, Any]] = []
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_PUT(self) -> None:
-            received.append(self.headers["Authorization"])
-            paths.append(self.path)
-            self.send_response(200)
-            self.send_header("Content-Length", "2")
+    class Keycloak(http.server.BaseHTTPRequestHandler):
+        """Keycloak's sign-in, token and exchange endpoints, and the control service."""
+
+        def _answer(self, status: int, body: dict[str, Any], **headers: str) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(b"{}")
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            query = parse_qs(urlsplit(self.path).query)
+            assert self.path.startswith("/realm/auth?")
+            assert query["client_id"] == ["heartwood-console"]
+            assert query["redirect_uri"] == [redirect]
+            assert query["code_challenge_method"] == ["S256"]
+            signed_in.update(state=query["state"][0], challenge=query["code_challenge"][0])
+            page = (
+                f'<form id="kc-form-login" action="http://{self.headers["Host"]}'
+                '/realm/login?session=1&amp;tab=2">'
+            ).encode()
+            self.send_response(200)
+            self.send_header("Set-Cookie", "KC_RESTART=synthetic; Path=/realm")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            if self.path == "/v1/operations":
+                operations.append((self.headers["Authorization"], json.loads(body)))
+                self._answer(200, {"session": "0123456789abcdef", "origin": "https://example"})
+                return
+            form = {name: values[0] for name, values in parse_qs(body).items()}
+            if self.path == "/realm/login?session=1&tab=2":
+                # The form keeps the cookie of the sign-in page.
+                assert self.headers["Cookie"] == "KC_RESTART=synthetic"
+                assert form == {"username": "researcher-one", "password": "synthetic-password"}
+                location = f"{redirect}?state={signed_in['state']}&code=synthetic-code"
+                self._answer(302, {}, Location=location)
+                return
+            assert self.path == "/realm/token"
+            assert form["client_id"] == "heartwood-console"
+            assert form["client_secret"] == "synthetic-client-secret"
+            if form["grant_type"] == "authorization_code":
+                verifier = hashlib.sha256(form["code_verifier"].encode()).digest()
+                challenge = base64.urlsafe_b64encode(verifier).rstrip(b"=").decode()
+                assert challenge == signed_in["challenge"]
+                assert (form["code"], form["redirect_uri"]) == ("synthetic-code", redirect)
+                self._answer(200, {"access_token": "console-sign-in"})
+                return
+            assert form["grant_type"] == "urn:ietf:params:oauth:grant-type:token-exchange"
+            assert form["subject_token"] == "console-sign-in"
+            assert (form["audience"], form["scope"]) == ("heartwood-control", "svc-control")
+            self._answer(200, {"access_token": "control-token"})
 
         def log_message(self, *_arguments: object) -> None:
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Keycloak)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setattr(runner, "_CONTROL", f"http://127.0.0.1:{server.server_port}")
+    origin = f"http://127.0.0.1:{server.server_port}"
+    monkeypatch.setattr(runner, "_CONTROL", origin)
+    monkeypatch.setattr(runner, "_REALM", origin + "/realm")
+    launch = {"session": "0123456789abcdef", "namespace": "hw-s-0123456789abcdef"}
+    realm = {"clients": [{"clientId": "heartwood-console", "redirectUris": [redirect]}]}
     sent: list[str] = []
+    arguments_sent: list[str] = []
+
+    def encoded(value: str) -> str:
+        return base64.b64encode(value.encode()).decode()
 
     class Cluster:
         def json(self, *arguments: str) -> dict[str, Any]:
-            kind, name, *namespace = arguments
-            assert namespace == ["--namespace", "heartwood-platform"]
+            kind, name, _, namespace = arguments
             return {
-                ("configmap", "platform-ca"): {"data": {"ca.crt": _authority()}},
-                ("configmap", "heartwood-hub"): {
-                    "data": {"settings.json": json.dumps({"issuer": _ISSUER})}
+                ("configmap", "platform-ca", "heartwood-platform"): {
+                    "data": {"ca.crt": _authority()}
                 },
-                ("secret", "heartwood-researcher-ids"): {
-                    "data": {"key": base64.b64encode(_RESEARCHER_KEY + b"\n").decode()}
+                ("configmap", "keycloak-realm", "heartwood-platform"): {
+                    "data": {"heartwood-realm.json": json.dumps(realm)}
                 },
-            }[(kind, name)]
+                ("secret", "heartwood-console-keycloak", "heartwood-platform"): {
+                    "data": {"client-secret": encoded("synthetic-client-secret")}
+                },
+                ("secret", "keycloak-researchers", "heartwood-platform"): {
+                    "data": {"researcher-one": encoded("synthetic-password")}
+                },
+                ("secret", f"hw-gw-{launch['session']}", "heartwood-sessions"): {
+                    "data": {"launch.json": encoded(json.dumps(launch))}
+                },
+            }[(kind, name, namespace)]
 
         def kubectl(self, *arguments: str, stdin: str | None = None) -> str:
             assert stdin is not None
+            arguments_sent.extend(arguments)
             # The first attempt reaches the pod shortened, as kubectl exec can deliver it.
             delivered = stdin[:-3] if not sent else stdin
             sent.append(delivered)
@@ -386,18 +459,20 @@ def test_the_launch_token_is_sent_again_when_it_reaches_the_pod_incomplete(
             ).stdout
 
     try:
-        reply = runner._call(Cluster(), "PUT", "synthetic-token\n")
+        launched = runner._launch(Cluster(), "session.launch")
     finally:
         server.shutdown()
-    assert reply == {"status": 200, "body": "{}"}
+    # The launch fields come from the gateway Secret's launch.json.
+    assert launched == {**launch, "launch_requests": 1}
     assert len(sent) == 2
-    # Only the complete token reached the control service.
-    assert received == ["Bearer synthetic-token"]
-    # The path names the researcher by the identifier the platform derives, not the subject.
-    digest = hmac.new(
-        _RESEARCHER_KEY, f"{_ISSUER}\0{runner._SUBJECT}".encode(), hashlib.sha256
-    ).hexdigest()
-    assert paths == [f"/v1/researchers/r{digest[:32]}/projects/demo/launch"]
+    # Only the complete input reached the pod, and the operation carried the exchanged token.
+    assert operations == [("Bearer control-token", {"kind": "session.launch", "project": "demo"})]
+    # The password and the client secret reach the pod on standard input alone.
+    assert not any(
+        secret in argument
+        for argument in arguments_sent
+        for secret in ("synthetic-password", "synthetic-client-secret")
+    )
 
 
 def _authority() -> str:

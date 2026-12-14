@@ -12,8 +12,9 @@ the ConfigMap managed-route-build.
 It reuses a named cluster on which the chart is installed.
 
 `run` adds an OpenAI-compatible model to the route's LiteLLM proxy and runs one coding
-task as the first synthetic researcher, in project demo, through the Hub. Each action set
-that the worker proposes is approved, the task's output file is verified in the worker,
+task as the first synthetic researcher, in a session of project demo that the control
+service launches with ``session.launch`` and a console token. Each action set that the
+worker proposes is approved, the task's output file is verified in the worker,
 the session is replayed by a restarted gateway, and its audit export is verified. The
 route's price per token and two limits bound the spending: each session reserves at most
 the run limit, and the project's sessions together at most the project limit. The run
@@ -53,8 +54,16 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "reference-platform/tests/cluster"))
 
-from hub import Browser, Server, error_codes, events_of, pending_group  # noqa: E402
-from identity import FIRST, PLATFORM, SESSIONS, load_researcher_identifiers, probe  # noqa: E402
+from browser import Browser, Server, error_codes, events_of, pending_group  # noqa: E402
+from identity import (  # noqa: E402
+    CONTROL,
+    PLATFORM,
+    SESSIONS,
+    console_token,
+    load_researcher_identifiers,
+    probe,
+    request,
+)
 from kube import PROBE_CA, Cluster  # noqa: E402
 
 SCHEMA = "heartwood.managed-route-qualification.v1"
@@ -249,7 +258,7 @@ def route_values(
     ]
     result["syntheticPrices"] = priced
 
-    result.setdefault("hub", {}).setdefault("modelRoute", {})["model"] = route.name
+    result.setdefault("control", {}).setdefault("modelRoute", {})["model"] = route.name
     result.setdefault("control", {}).setdefault("inference", {})["sessionReservation"] = str(
         budget.run
     )
@@ -258,8 +267,6 @@ def route_values(
     if len(matching) != 1:
         raise ValueError(f"the installation has no project {PROJECT}")
     matching[0].setdefault("budgets", {})["inference"] = str(budget.project)
-    # A turn of a capable model can outlast the kind values' idle timeout.
-    result.setdefault("jupyterhub", {}).setdefault("cull", {})["timeout"] = 3600
     return result
 
 
@@ -331,10 +338,12 @@ def deployed_images(values: dict[str, Any]) -> dict[str, str]:
     The lists of staging images and of the worker programs that may send the route's key
     are written as JSON.
     """
-    hub = values.get("hub", {})
+    control = values.get("control", {})
     images = {f"images.{name}": str(value) for name, value in values.get("images", {}).items()}
-    images["hub.worker.image"] = str(hub.get("worker", {}).get("image", ""))
-    images["hub.modelRoute.binaries"] = json.dumps(hub.get("modelRoute", {}).get("binaries", []))
+    images["control.worker.image"] = str(control.get("worker", {}).get("image", ""))
+    images["control.modelRoute.binaries"] = json.dumps(
+        control.get("modelRoute", {}).get("binaries", [])
+    )
     images["sessions.stagingImages"] = json.dumps(
         values.get("sessions", {}).get("stagingImages", [])
     )
@@ -412,7 +421,7 @@ class Steps:
         "session_replayed",
         "audit_export_verified",
         "usage_reported",
-        "server_removed",
+        "session_removed",
         "spending_settled",
     )
 
@@ -660,9 +669,9 @@ def verify_audit(
             "exec",
             "--stdin",
             f"--namespace={SESSIONS}",
-            server.pod()["metadata"]["name"],
+            server.name,
             "-c",
-            "notebook",
+            "gateway",
             "--",
             "/opt/heartwood/.venv/bin/python",
             "-I",
@@ -854,18 +863,21 @@ def run(arguments: argparse.Namespace) -> None:
         with _probe_ca(cluster), probe(cluster, _PROBE, _PROBE_IMAGE) as pod:
             with steps.step("researcher_signed_in"):
                 load_researcher_identifiers(cluster)
-                browser = Browser(cluster, pod, "researcher-one")
-                browser.sign_in_to_hub()
-                server = Server(browser, FIRST, PROJECT)
-                status, user = browser.hub_api("GET", f"/users/{server.user}")
-                if status != 200 or PROJECT in user.get("servers", {}):
-                    raise RuntimeError(f"The server of project {PROJECT} must not exist")
+                token = console_token(cluster, pod, "researcher-one")
+                status, answer = request(cluster, pod, "GET", f"{CONTROL}/v1/projects", token)
+                if status != 200 or [
+                    project
+                    for project in answer["projects"]
+                    if project["project_id"] == PROJECT and project["session"] is not None
+                ]:
+                    raise RuntimeError(f"The session of project {PROJECT} must not exist")
+                server = Server(Browser(cluster, pod, "researcher-one"), PROJECT)
                 server.start()
             try:
                 _session(cluster, server, route, budget, task, steps, record, arguments)
             finally:
                 session = server.session
-                with steps.step("server_removed"):
+                with steps.step("session_removed"):
                     server.remove()
                 with steps.step("spending_settled"):
                     amount, incurred, estimated = _settle(cluster, session)
@@ -1072,7 +1084,6 @@ def platform(arguments: argparse.Namespace) -> None:
     images = json.loads((work / "worker/images.json").read_text())
     references = images["image_references"]
     settings = {
-        "jupyterhub.cull.timeout": "3600",
         "images.platformServices": push("heartwood-platform-services"),
         "images.funnel": push("heartwood-funnel"),
         "images.litellm": push("heartwood-litellm"),
@@ -1080,11 +1091,11 @@ def platform(arguments: argparse.Namespace) -> None:
         "images.modelRuntime": push("heartwood-runtime"),
         "images.openshellGateway": references["gateway"],
         "images.openshellRepository": images["openshell_repository"],
-        "hub.worker.image": references["worker"],
+        "control.worker.image": references["worker"],
     }
     lists = {
         "sessions.stagingImages": [references["worker"], references["replacement_worker"]],
-        "hub.modelRoute.binaries": [images["worker_interpreter"]],
+        "control.modelRoute.binaries": [images["worker_interpreter"]],
     }
     _run(
         [

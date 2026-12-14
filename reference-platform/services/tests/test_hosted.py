@@ -70,6 +70,8 @@ _LAUNCH = PlatformLaunchContext(
     policy_ref="policy",
     issued_at=datetime(2026, 11, 19, tzinfo=UTC),
 )
+_ACTIVITY = ActivityListener(8444, "CN=heartwood-control,O=Heartwood", "activity CA")
+_END = SessionEnd(datetime(2026, 11, 19, 23, 30, tzinfo=UTC), 900)
 
 
 def hosted_gateway() -> HostedGateway:
@@ -81,6 +83,7 @@ def hosted_gateway() -> HostedGateway:
         supervisor=supervisor,
         sandbox=sandbox,
         models=MODELS,
+        activity=_ACTIVITY,
     )
 
 
@@ -88,7 +91,7 @@ def _files(
     session: str = "abc123",
     subject: str = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001",
     project_data: ProjectDataVolume | None = None,
-    session_end: SessionEnd | None = None,
+    session_end: SessionEnd = _END,
 ) -> dict[str, str]:
     return hosted_gateway().files(
         session=session,
@@ -185,6 +188,7 @@ def test_the_files_are_the_ones_the_manifest_names() -> None:
         "kubeconfig",
         "worker-policy.json",
         "launch-context.json",
+        "activity-ca.crt",
     }
 
 
@@ -197,6 +201,7 @@ def test_a_worker_image_without_a_registry_path_keeps_its_name() -> None:
         supervisor=supervisor,
         sandbox=sandbox,
         models=MODELS,
+        activity=_ACTIVITY,
     )
     files = gateway.files(
         session="abc123",
@@ -204,6 +209,7 @@ def test_a_worker_image_without_a_registry_path_keeps_its_name() -> None:
         client_id="hw-proj-demo",
         namespace="hw-s-abc123",
         launch_context=_LAUNCH,
+        session_end=_END,
     )
     assert tomllib.loads(files["deployment.toml"])["worker"]["image_repository"] == "worker"
 
@@ -304,12 +310,14 @@ def test_the_manifest_offers_the_data_catalog_and_the_job_service_with_exchanged
         supervisor=supervisor,
         sandbox=sandbox,
         models=MODELS,
+        activity=_ACTIVITY,
     ).files(
         session="abc123",
         subject="6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001",
         client_id="hw-proj-demo",
         namespace="hw-s-abc123",
         launch_context=_LAUNCH,
+        session_end=_END,
     )
     # The control service's request tools are always offered.
     assert tomllib.loads(files["deployment.toml"])["mcp_destinations"] == [control]
@@ -340,7 +348,7 @@ def test_a_gateway_of_the_control_service_serves_the_activity_listener() -> None
         supervisor=supervisor,
         sandbox=sandbox,
         models=MODELS,
-        activity=ActivityListener(8444, "CN=heartwood-control,O=Heartwood", "activity CA"),
+        activity=_ACTIVITY,
     )
     files = gateway.files(
         session="abc123",
@@ -348,6 +356,7 @@ def test_a_gateway_of_the_control_service_serves_the_activity_listener() -> None
         client_id="hw-proj-demo",
         namespace="hw-s-abc123",
         launch_context=_LAUNCH,
+        session_end=_END,
     )
     # The listener presents the gateway's serving certificate, whose names the control
     # service verifies, and accepts the control service's client certificate alone.
@@ -360,12 +369,8 @@ def test_a_gateway_of_the_control_service_serves_the_activity_listener() -> None
         "client_subject": "CN=heartwood-control,O=Heartwood",
     }
     assert files["activity-ca.crt"] == "activity CA"
-    assert "activity_listener" not in tomllib.loads(_files()["deployment.toml"])
-    assert "activity-ca.crt" not in _files()
 
 
 def test_the_manifest_names_the_session_end_that_the_control_service_set() -> None:
-    end = SessionEnd(datetime(2026, 11, 19, 23, 30, tzinfo=UTC), 900)
-    manifest = tomllib.loads(_files(session_end=end)["deployment.toml"])
+    manifest = tomllib.loads(_files()["deployment.toml"])
     assert manifest["session_end"] == {"ends_at": "2026-11-19T23:30:00Z", "notice_seconds": 900}
-    assert "session_end" not in tomllib.loads(_files()["deployment.toml"])

@@ -34,16 +34,16 @@ SPDX-License-Identifier: MIT
 {{- /* The SKU prices keep their FOCUS column names. */ -}}
 {{- $syntheticPrices := dict "estimate_validity_seconds" $prices.estimateValiditySeconds "sku_prices" $prices.skuPrices "runtime_profiles" $profiles -}}
 {{- $tls := dict "certificate_file" "/etc/heartwood-control/tls/tls.crt" "key_file" "/etc/heartwood-control/tls/tls.key" -}}
-{{- $worker := .Values.hub.worker -}}
-{{- $route := .Values.hub.modelRoute -}}
+{{- $worker := .Values.control.worker -}}
+{{- $route := .Values.control.modelRoute -}}
 {{- if not $route.binaries -}}
-{{- fail "hub.modelRoute.binaries must name the programs of hub.worker.image that may send the model route's key, by the path that their links resolve to, such as the worker_interpreter that deploy/qualify-kubernetes-worker.py images reports" -}}
+{{- fail "control.modelRoute.binaries must name the programs of control.worker.image that may send the model route's key, by the path that their links resolve to, such as the worker_interpreter that deploy/qualify-kubernetes-worker.py images reports" -}}
 {{- end -}}
 {{- /* /agnhost is the program of the agnhost stand-in worker image of values-kind.yaml. */ -}}
 {{- if and (has "/agnhost" $route.binaries) (not (hasPrefix "registry.k8s.io/e2e-test-images/agnhost:" (toString $worker.image))) -}}
-{{- fail "hub.modelRoute.binaries names /agnhost, the program of the stand-in worker image, while hub.worker.image is another image; pass the worker image's interpreter in hub.modelRoute.binaries" -}}
+{{- fail "control.modelRoute.binaries names /agnhost, the program of the stand-in worker image, while control.worker.image is another image; pass the worker image's interpreter in control.modelRoute.binaries" -}}
 {{- end -}}
-{{- $hostedWorker := dict "image" (required "hub.worker.image must name the worker image by digest" $worker.image) "policy" $worker.policy "cpu" $worker.cpu "memory" $worker.memory -}}
+{{- $hostedWorker := dict "image" (required "control.worker.image must name the worker image by digest" $worker.image) "policy" $worker.policy "cpu" $worker.cpu "memory" $worker.memory -}}
 {{- if hasKey $worker "runtimeImages" -}}
 {{- $_ := set $hostedWorker "runtime_images" $worker.runtimeImages -}}
 {{- end -}}
@@ -61,7 +61,6 @@ SPDX-License-Identifier: MIT
 {{- if .Values.projects -}}
 {{- $_ := set $hosted "jobs_url" (printf "https://heartwood-jobs.%s.svc.cluster.local:8443" .Release.Namespace) -}}
 {{- end -}}
-{{- $redirect := printf "https://{researcher}.{project}.%s/user/{researcher}/{project}/oauth_callback" .Values.hub.projectDomain -}}
 {{- /* Project data volumes are attached to the sandboxes of the hosted gateways' workspace, research. */ -}}
 {{- $store := include "heartwood.selector" (dict "context" . "component" "versitygw") | fromYaml -}}
 {{- $projectData := dict "mounted_datasets" $mounted "data_url" (printf "https://heartwood-data.%s.svc.cluster.local:8443" .Release.Namespace) "token_file" "/var/run/secrets/heartwood/data/token" "copy_image" .Values.images.platformServices "storage_class" "heartwood-project-data" "workspace" "research" "mount_path" "/data" "object_store_namespace" .Release.Namespace "object_store_labels" $store "object_store_port" 7070 -}}
@@ -71,9 +70,8 @@ SPDX-License-Identifier: MIT
 {{- $gatewayTls := dict "issuer_directory" "/var/run/heartwood-control/gateway-issuer" "service" (include "heartwood.gatewayService" .) -}}
 {{- /* Only the job service reserves and settles the compute budgets of batch tasks. */ -}}
 {{- $jobCallers := list (printf "system:serviceaccount:%s:heartwood-jobs" .Release.Namespace) -}}
-{{- $configuration := dict "gateway_tls" $gatewayTls "project_data" $projectData "tls" $tls "hosted" $hosted "synthetic_prices" $syntheticPrices "sessions" $sessions "platform_id" .Values.control.platformId "database" "/var/lib/heartwood-control/control.sqlite3" "audience" "heartwood-control" "service_callers" .Values.control.serviceCallers "operator_callers" .Values.control.operatorCallers "context_callers" $contextCallers "job_callers" $jobCallers "redirect_uri_template" $redirect "researcher_id_key_file" "/etc/heartwood-control/researcher-ids/key" "inference" $inference "keycloak" $keycloak "projects" $projects "registry_mode" .Values.control.registryMode "administrators" .Values.control.administrators "console_client" "heartwood-console" "recent_sign_in_seconds" .Values.control.recentSignInSeconds "requests" (dict "waiting_per_session" .Values.control.requests.waitingPerSession "waiting_per_requester" .Values.control.requests.waitingPerRequester "lifetime_hours" .Values.control.requests.lifetimeHours) "invitations" (dict "lifetime_hours" .Values.control.invitations.lifetimeHours) -}}
+{{- $configuration := dict "gateway_tls" $gatewayTls "project_data" $projectData "tls" $tls "hosted" $hosted "synthetic_prices" $syntheticPrices "sessions" $sessions "platform_id" .Values.control.platformId "database" "/var/lib/heartwood-control/control.sqlite3" "audience" "heartwood-control" "operator_callers" .Values.control.operatorCallers "context_callers" $contextCallers "job_callers" $jobCallers "researcher_id_key_file" "/etc/heartwood-control/researcher-ids/key" "inference" $inference "keycloak" $keycloak "projects" $projects "registry_mode" .Values.control.registryMode "administrators" .Values.control.administrators "console_client" "heartwood-console" "recent_sign_in_seconds" .Values.control.recentSignInSeconds "requests" (dict "waiting_per_session" .Values.control.requests.waitingPerSession "waiting_per_requester" .Values.control.requests.waitingPerRequester "lifetime_hours" .Values.control.requests.lifetimeHours) "invitations" (dict "lifetime_hours" .Values.control.invitations.lifetimeHours) -}}
 {{- $gateways := .Values.control.gateways -}}
-{{- if $gateways.enabled -}}
 {{- $parent := $gateways.gateway -}}
 {{- $activity := dict "certificate_file" "/etc/heartwood-control/activity/tls.crt" "key_file" "/etc/heartwood-control/activity/tls.key" "ca_file" "/etc/heartwood-control/activity/ca.crt" -}}
 {{- $init := dict "requests" (dict "cpu" "50m" "memory" "64Mi") "limits" (dict "cpu" "500m" "memory" "256Mi") -}}
@@ -82,7 +80,6 @@ SPDX-License-Identifier: MIT
 {{- $_ := set $hostedGateways "storage_class" $gateways.storage.storageClassName -}}
 {{- end -}}
 {{- $_ := set $configuration "gateways" $hostedGateways -}}
-{{- end -}}
 {{- $configuration | toPrettyJson -}}
 {{- end }}
 
@@ -115,10 +112,10 @@ data:
   actor-key: {{ include "heartwood.credential" (dict "context" . "name" "heartwood-actor-key" "key" "actor-key") }}
 ---
 # The key of the researcher identifiers, which name researchers in the control
-# service's paths, the Hub's user names, the gateways' base paths and the redirect URIs
-# instead of their subjects. Replacing it renames every researcher, so their existing
-# servers and sessions are no longer reached under the new names. An existing Secret
-# keeps its value on upgrade, and uninstalling the chart leaves it in place.
+# service's operations, projections and launch contexts instead of their subjects.
+# Replacing it renames every researcher, so records and sessions under the earlier
+# names do not match them. An existing Secret keeps its value on upgrade, and
+# uninstalling the chart leaves it in place.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -286,11 +283,9 @@ spec:
             - name: gateway-issuer
               mountPath: /var/run/heartwood-control/gateway-issuer
               readOnly: true
-            {{- if .Values.control.gateways.enabled }}
             - name: activity
               mountPath: /etc/heartwood-control/activity
               readOnly: true
-            {{- end }}
       volumes:
         - name: configuration
           configMap:
@@ -342,13 +337,11 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
-        {{- if .Values.control.gateways.enabled }}
         # The client certificate with which the service calls the gateways' activity
         # listeners, and its authority, which each gateway receives.
         - name: activity
           secret:
             secretName: heartwood-activity-client
-        {{- end }}
         # The control service's token for the data service, which plans project data volumes.
         - name: data-token
           projected:

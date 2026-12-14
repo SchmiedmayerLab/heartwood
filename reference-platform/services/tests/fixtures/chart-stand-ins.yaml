@@ -1,0 +1,26 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+# Stand-ins for the Gateway and console values that have no default, so the chart tests
+# render the chart without the kind values. The tests pass this file before any other
+# values file, which then replaces these values. The data plane labels have the keys of
+# values-kind.yaml, so its labels replace them all.
+control:
+  gateways:
+    sessionDomain: sessions.example.test
+    gateway:
+      className: example
+    dataPlane:
+      namespace: gateway-system
+      podLabels:
+        app.kubernetes.io/name: data-plane
+        gateway.envoyproxy.io/owning-gateway-name: example
+        gateway.envoyproxy.io/owning-gateway-namespace: example
+    trustedProxySources:
+      - 10.0.0.0/8
+
+console:
+  host: console.sessions.example.test

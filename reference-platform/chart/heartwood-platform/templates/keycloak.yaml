@@ -161,11 +161,6 @@ spec:
                 secretKeyRef:
                   name: heartwood-control-keycloak
                   key: client-secret
-            - name: HEARTWOOD_HUB_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: heartwood-hub-keycloak
-                  key: client-secret
             - name: HEARTWOOD_CONSOLE_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:

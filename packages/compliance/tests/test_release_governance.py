@@ -472,7 +472,7 @@ def test_large_runner_scope_for_capable_model_and_kubernetes_qualification() -> 
         "hosted": "ubuntu-24.04",
         "end-to-end": "heartwood-ubuntu-large",
         "gateways": "heartwood-ubuntu-large",
-        "worker": "ubuntu-24.04",
+        "worker": "heartwood-ubuntu-large",
     }
     capable = workflows["capable-model.yml"]
     assert capable.count("runs-on: heartwood-ubuntu-large") == 1

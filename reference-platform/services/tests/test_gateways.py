@@ -13,9 +13,8 @@ import json
 import threading
 import tomllib
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import httpx
 import pytest
@@ -24,7 +23,6 @@ from heartwood_platform.control.__main__ import GatewaySettings, SessionLimitSet
 from heartwood_platform.control.gateways import (
     GatewayPods,
     GatewayPodSettings,
-    ParentGateway,
 )
 from heartwood_platform.control.idle import (
     RETRY_AFTER,
@@ -33,11 +31,10 @@ from heartwood_platform.control.idle import (
     GatewayCuller,
     SessionLimits,
 )
-from heartwood_platform.control.launch import LaunchService
 from heartwood_platform.control.sessions import SessionError
 from httpx2 import Response
 from pydantic import ValidationError
-from test_control_app import _ALICE, _BOB, _HUB, _NOW, Platform, _id
+from test_control_app import _ALICE, _BOB, _NOW, GATEWAY_VALUES, SETTINGS, Platform, _id
 from test_hosted import hosted_gateway
 
 from heartwood.schemas.gateway_activity import (
@@ -52,17 +49,6 @@ _CLAIMS = f"/api/v1/namespaces/{_NAMESPACE}/persistentvolumeclaims"
 _SERVICES = f"/api/v1/namespaces/{_NAMESPACE}/services"
 _ROUTES = f"/apis/gateway.networking.k8s.io/v1/namespaces/{_NAMESPACE}/httproutes"
 _POLICIES = f"/apis/gateway.networking.k8s.io/v1/namespaces/{_NAMESPACE}/backendtlspolicies"
-SETTINGS = GatewayPodSettings(
-    namespace=_NAMESPACE,
-    service="hw-gateways",
-    image="registry.example.test/hosted@sha256:" + "2" * 64,
-    origin_template="https://{session}.sessions.example.test",
-    parent=ParentGateway("heartwood", "heartwood-platform", "https"),
-    trusted_proxy_sources=("10.244.0.0/16",),
-    resources={"limits": {"cpu": "2", "memory": "4Gi"}, "requests": {"cpu": "250m"}},
-    init_resources={"limits": {"cpu": "500m", "memory": "256Mi"}},
-    storage_capacity="10Gi",
-)
 _LIMITS = SessionLimits(
     idle_seconds=60,
     review_seconds=600,
@@ -74,7 +60,7 @@ _LIMITS = SessionLimits(
 
 @pytest.fixture
 def platform(tmp_path: Path) -> Platform:
-    return Platform(tmp_path, gateways=SETTINGS)
+    return Platform(tmp_path)
 
 
 def _run(platform: Platform, kind: str, subject: str = _ALICE, **fields: object) -> Response:
@@ -166,17 +152,6 @@ def test_a_launch_runs_the_pod_claim_service_and_route_of_the_session(platform: 
     assert f"/api/v1/namespaces/{_NAMESPACE}/secrets/{name}" in platform.kubernetes.objects
 
 
-def test_the_spawner_prepares_no_session_while_the_service_runs_the_gateways(
-    platform: Platform,
-) -> None:
-    response = platform.client.put(
-        f"/v1/researchers/{_id(_ALICE)}/projects/demo/launch", headers=_HUB
-    )
-    assert response.status_code == 409
-    assert response.json() == {"error": "the control service runs the session gateways"}
-    assert platform.registry.session(_ALICE, "demo") is None
-
-
 @pytest.mark.parametrize(
     "step",
     [
@@ -230,7 +205,6 @@ def test_the_manifest_ends_the_session_at_the_maximum_duration_from_the_pod_star
     project = SessionLimitSettings(maximum_seconds=7200, notice_seconds=600).limits()
     platform = Platform(
         tmp_path,
-        gateways=SETTINGS,
         hosted=hosted_gateway(),
         limits=lambda name: project if name == "demo" else SessionLimitSettings().limits(),
     )
@@ -262,33 +236,6 @@ def test_the_manifest_ends_the_session_at_the_maximum_duration_from_the_pod_star
         "ends_at": "2026-11-20T00:00:00Z",
         "notice_seconds": 900,
     }
-
-
-def test_a_spawned_gateway_has_no_session_end(tmp_path: Path) -> None:
-    platform = Platform(tmp_path, hosted=hosted_gateway())
-    response = platform.client.put(
-        f"/v1/researchers/{_id(_ALICE)}/projects/demo/launch", headers=_HUB
-    )
-    assert response.status_code == 200, response.text
-    session = platform.registry.session(_ALICE, "demo")
-    assert session is not None
-    assert _session_end(platform, session.id) is None
-
-
-def test_running_the_gateways_needs_the_session_limits(tmp_path: Path) -> None:
-    platform = Platform(tmp_path, gateways=SETTINGS)
-    with pytest.raises(ValueError, match="needs the session limits"):
-        LaunchService(
-            platform.registry,
-            cast(Any, None),
-            cast(Any, None),
-            "reference-platform",
-            "",
-            _id,
-            ledger=platform.ledger,
-            session_reservation=Decimal(1),
-            gateways=cast(Any, object()),
-        )
 
 
 def test_stop_deletes_the_route_service_and_pod_and_keeps_the_volume(platform: Platform) -> None:
@@ -581,20 +528,7 @@ def test_an_unusable_activity_answer_is_unavailable(response: httpx.Response) ->
 
 
 def test_gateway_settings_name_the_session_in_the_origin_host() -> None:
-    values: dict[str, Any] = {
-        "image": SETTINGS.image,
-        "origin_template": "https://{session}.sessions.example.test",
-        "parent": {"name": "heartwood", "namespace": "heartwood-platform"},
-        "trusted_proxy_sources": ["10.244.0.0/16"],
-        "resources": {},
-        "init_resources": {},
-        "storage_capacity": "10Gi",
-        "activity": {
-            "certificate_file": "/run/activity/tls.crt",
-            "key_file": "/run/activity/tls.key",
-            "ca_file": "/run/activity/ca.crt",
-        },
-    }
+    values = dict(GATEWAY_VALUES)
     assert GatewaySettings.model_validate(values).limits.idle_seconds == 3600
     GatewaySettings.model_validate(
         values | {"origin_template": "https://{session}.sessions.example.test:8443"}

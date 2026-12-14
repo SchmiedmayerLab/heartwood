@@ -22,7 +22,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 ISSUER = "https://keycloak.example.test/realms/heartwood"
 AUDIENCE = "heartwood-control"
-HUB = "system:serviceaccount:heartwood-sessions:hub"
+# An authenticated service account that the control service accepts for no call.
+UNLISTED = "system:serviceaccount:heartwood-sessions:unlisted"
 OPERATOR = "system:serviceaccount:heartwood-platform:heartwood-operator"
 JOBS = "system:serviceaccount:heartwood-platform:heartwood-jobs"
 
@@ -151,10 +152,10 @@ class TokenReviews:
 
     def __init__(self) -> None:
         self.tokens: dict[str, dict[str, Any]] = {
-            "hub-token": {
+            "unlisted-token": {
                 "authenticated": True,
                 "audiences": [AUDIENCE],
-                "user": {"username": HUB},
+                "user": {"username": UNLISTED},
             },
             "operator-token": {
                 "authenticated": True,

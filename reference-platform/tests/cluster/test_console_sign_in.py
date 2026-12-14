@@ -7,7 +7,7 @@
 """The platform console behind the Gateway: sign-in, CSRF, authorization, the sign-in bound.
 
 The browser is curl in a probe pod of the sessions namespace, whose DNS sends the
-console's host to the Gateway's data plane. The gateways overlay sets the recent sign-in
+console's host to the Gateway's data plane. values-kind.yaml sets the recent sign-in
 bound to 60 seconds. The test of the gateways' re-check after a console sign-out is in
 ``test_hosted_gateways.py``, which launches a session.
 """
@@ -24,14 +24,15 @@ from typing import Any
 
 import console
 import pytest
+from browser import Browser
 from console import CONSOLE
-from hub import Browser
 from identity import (
     CONTROL,
     FIRST,
     KEYCLOAK,
     PLATFORM,
     claims,
+    console_token,
     device_sign_in,
     load_researcher_identifiers,
     probe,
@@ -40,7 +41,6 @@ from identity import (
     token_request,
 )
 from kube import Cluster
-from test_platform_operations import _console_token
 
 _ACCOUNT = f"system:serviceaccount:{PLATFORM}:heartwood-console"
 # An administrator change; no test of the stage depends on demo's compute budget.
@@ -60,9 +60,6 @@ def _bound(cluster: Cluster) -> int:
 
 @pytest.fixture(scope="module")
 def pod(cluster: Cluster, probe_image: str) -> Iterator[str]:
-    result = cluster.kubectl("get", f"--namespace={PLATFORM}", "deployment", "heartwood-console")
-    if result.returncode:
-        pytest.skip("the chart was installed without the console")
     ready = cluster.kubectl(
         "rollout", "status", f"--namespace={PLATFORM}", "deployment/heartwood-console"
     )
@@ -168,7 +165,7 @@ def test_a_non_member_is_refused_at_the_control_service(cluster: Cluster, pod: s
         pod,
         "POST",
         f"{CONTROL}/v1/operations",
-        _console_token(cluster, pod, "researcher-two"),
+        console_token(cluster, pod, "researcher-two"),
         forged,
     )
     assert (status, answer) == (403, {"error": "the session belongs to another researcher"})
@@ -176,7 +173,7 @@ def test_a_non_member_is_refused_at_the_control_service(cluster: Cluster, pod: s
 
 def _waiting_request(cluster: Cluster, pod: str) -> int:
     """Submit an allocation request of the second researcher, which an administrator decides."""
-    token = _console_token(cluster, pod, "researcher-two")
+    token = console_token(cluster, pod, "researcher-two")
     change = {"kind": "allocation.request", "project": "demo", "category": "compute"}
     change["amount"] = f"{secrets.randbelow(1000) + 60}"
     status, answer = request(

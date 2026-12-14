@@ -40,7 +40,7 @@ def workloads(session: str) -> dict[str, tuple[str, str, str]]:
         "hosted-gateway": (
             "heartwood-sessions",
             f"heartwood.platform/session={session}",
-            "notebook",
+            "gateway",
         ),
         "sandbox-gateway": (namespace, "app.kubernetes.io/name=openshell", "openshell-gateway"),
         "worker": (namespace, "heartwood.role=worker", "agent"),

@@ -630,10 +630,10 @@ _CONTROL_CASES: list[tuple[str, str, dict[str, Any], str | None]] = [
     (
         "other-account",
         "create",
-        _named("ServiceAccount", "hub", "heartwood-sessions"),
+        _named("ServiceAccount", "foreign", "heartwood-sessions"),
         _GATEWAY_OBJECTS,
     ),
-    ("other-secret", "create", _named("Secret", "hub", "heartwood-sessions"), _GATEWAY_OBJECTS),
+    ("other-secret", "create", _named("Secret", "foreign", "heartwood-sessions"), _GATEWAY_OBJECTS),
     (
         "gateway-token-secret",
         "create",

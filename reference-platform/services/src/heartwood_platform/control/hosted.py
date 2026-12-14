@@ -234,12 +234,12 @@ class HostedGateway:
         supervisor: str,
         sandbox: str,
         models: tuple[RouteModel, ...],
-        activity: ActivityListener | None = None,
+        activity: ActivityListener,
     ) -> None:
         """Configure gateways for ``issuer`` and the OpenShell images of the sessions.
 
-        ``models`` are the models of the route, which the manifest declares. With
-        ``activity``, each gateway serves the activity listener.
+        ``models`` are the models of the route, which the manifest declares. Each gateway
+        serves the activity listener that ``activity`` describes.
         """
         self._settings = settings
         self._activity = activity
@@ -307,12 +307,12 @@ class HostedGateway:
         client_id: str,
         namespace: str,
         launch_context: PlatformLaunchContext,
+        session_end: SessionEnd,
         project_data: ProjectDataVolume | None = None,
-        session_end: SessionEnd | None = None,
     ) -> dict[str, str]:
         """Return the deployment manifest and the files it names, by Secret key.
 
-        With ``session_end``, the gateway shows the researcher when the platform stops it.
+        The gateway shows the researcher ``session_end``, when the platform stops it.
         """
         settings = self._settings
         worker, route = settings.worker, settings.model_route
@@ -430,9 +430,7 @@ class HostedGateway:
                 _control_destination(settings.control_url),
                 "" if settings.data_url is None else _catalog_destination(settings.data_url),
                 "" if settings.jobs_url is None else _jobs_destination(settings.jobs_url),
-                ""
-                if self._activity is None
-                else _table(
+                _table(
                     "activity_listener",
                     {
                         "host": "0.0.0.0",
@@ -443,9 +441,7 @@ class HostedGateway:
                         "client_subject": self._activity.client_subject,
                     },
                 ),
-                ""
-                if session_end is None
-                else _table(
+                _table(
                     "session_end",
                     {
                         "ends_at": session_end.ends_at.astimezone(UTC)
@@ -485,5 +481,5 @@ class HostedGateway:
             "kubeconfig": json.dumps(kubeconfig, indent=2) + "\n",
             "worker-policy.json": policy,
             "launch-context.json": launch_context.model_dump_json(),
-            **({} if self._activity is None else {"activity-ca.crt": self._activity.client_ca}),
+            "activity-ca.crt": self._activity.client_ca,
         }

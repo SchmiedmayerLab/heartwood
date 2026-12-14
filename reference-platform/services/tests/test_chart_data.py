@@ -440,9 +440,6 @@ def test_project_session_limits_follow_the_deployment_limits_field_by_field(
         _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
     )
     configuration["projects"][0]["session_limits"] = {"idle_seconds": 120, "notice_seconds": 600}
-    with pytest.raises(ValueError, match="session_limits need the gateways setting"):
-        ControlSettings.model_validate_json(json.dumps(configuration))
-
     configuration["gateways"] = {
         "image": "registry.example.test/hosted@sha256:" + "2" * 64,
         "origin_template": "https://{session}.sessions.example.test",

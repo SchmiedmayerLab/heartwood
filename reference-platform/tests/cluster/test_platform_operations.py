@@ -7,8 +7,10 @@
 """Removal of a project member through the control service's platform operations.
 
 The first researcher holds the administrator role and signs in at the console client.
-The third researcher is a member of project demo only. Both launch a session in demo and
-obtain tokens for the control, data and job services. After the administrator removes the
+The third researcher is a member of project demo only. Both launch a session in demo with
+a console token and obtain tokens for the control, data and job services. The administrator
+signs in again before each operation and decision, which the recent sign-in bound of 60
+seconds requires. After the administrator removes the
 third researcher, the catalog, DRS and job services and the control service each refuse
 the third researcher's tokens, which were issued before the removal and have not expired,
 while the same calls succeed for the first researcher. The catalog answers the former
@@ -30,23 +32,23 @@ import pytest
 from identity import (
     CONTROL,
     FIRST,
-    PLATFORM,
     SECOND,
     SESSIONS,
+    THIRD,
     claims,
-    console_redirect,
+    console_token,
+    delete,
     exchange,
-    launch_url,
+    launch,
+    operation,
     probe,
     request,
     researcher,
     secret,
     sign_in,
-    spawner_token,
 )
 from kube import Cluster
 
-THIRD = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0003"
 _DATA = "https://heartwood-data.heartwood-platform.svc.cluster.local:8443"
 _JOBS = "https://heartwood-jobs.heartwood-platform.svc.cluster.local:8443"
 _OBJECT = "synthetic-cohort.participants.csv"
@@ -69,16 +71,19 @@ class Platform:
     pod: str
     first: Member
     third: Member
-    console: str
+
+    def console(self) -> str:
+        """A new console token of the administrator, for one operation or decision.
+
+        The recent sign-in bound of 60 seconds covers every administrator change.
+        """
+        return console_token(self.cluster, self.pod)
 
 
 def _tokens(cluster: Cluster, pod: str, subject: str, username: str) -> Member:
-    status, launch = request(
-        cluster, pod, "PUT", launch_url(subject, "demo"), spawner_token(cluster)
-    )
-    assert status == 200, launch
+    launched = launch(cluster, pod, username, "demo")
     client_secret = secret(
-        cluster, SESSIONS, f"hw-gw-{launch['session']}", "keycloak-client-secret"
+        cluster, SESSIONS, f"hw-gw-{launched['session']}", "keycloak-client-secret"
     )
     signed_in = sign_in(
         cluster,
@@ -86,7 +91,7 @@ def _tokens(cluster: Cluster, pod: str, subject: str, username: str) -> Member:
         username=username,
         client_id="hw-proj-demo",
         client_secret=client_secret,
-        redirect_uri=launch["redirect_uri"],
+        redirect_uri=launched["redirect_uri"],
     )
     exchanged = {}
     for service in ("control", "data", "jobs"):
@@ -101,36 +106,7 @@ def _tokens(cluster: Cluster, pod: str, subject: str, username: str) -> Member:
         )
         assert status == 200, answer.get("error_description")
         exchanged[service] = answer["access_token"]
-    return Member(subject, launch["session"], **exchanged)
-
-
-def _console_token(cluster: Cluster, pod: str, username: str = "researcher-one") -> str:
-    """Sign a researcher in at the console client and exchange for the control service."""
-    client_secret = secret(cluster, PLATFORM, "heartwood-console-keycloak", "client-secret")
-    signed_in = sign_in(
-        cluster,
-        pod,
-        username=username,
-        client_id="heartwood-console",
-        client_secret=client_secret,
-        redirect_uri=console_redirect(cluster),
-        # The console client requires PKCE.
-        pkce=True,
-    )
-    status, answer = exchange(
-        cluster,
-        pod,
-        client_id="heartwood-console",
-        client_secret=client_secret,
-        subject_token=signed_in["access_token"],
-        service="control",
-        audience="heartwood-control",
-    )
-    assert status == 200, answer.get("error_description")
-    token = answer["access_token"]
-    assert claims(token)["azp"] == "heartwood-console"
-    assert isinstance(token, str)
-    return token
+    return Member(subject, launched["session"], **exchanged)
 
 
 def _email(username: str) -> str:
@@ -138,14 +114,17 @@ def _email(username: str) -> str:
     return f"{username}@example.invalid"
 
 
-def _invite(cluster: Cluster, pod: str, console: str, username: str) -> str:
-    """Invite a researcher to demo by their verified email address and return the code."""
+def _invite(cluster: Cluster, pod: str, username: str) -> str:
+    """Invite a researcher to demo by their verified email address and return the code.
+
+    The administrator signs in again, since an invitation is an administrator change.
+    """
     status, invited = request(
         cluster,
         pod,
         "POST",
         f"{CONTROL}/v1/operations",
-        console,
+        console_token(cluster, pod),
         {"kind": "member.invite", "project": "demo", "email": _email(username)},
     )
     assert status == 200, invited
@@ -160,38 +139,38 @@ def _redeem(cluster: Cluster, pod: str, console: str, code: str) -> tuple[int, A
     )
 
 
-def _ensure_member(cluster: Cluster, pod: str, console: str, subject: str, username: str) -> None:
+def _ensure_member(cluster: Cluster, pod: str, username: str) -> None:
     """Make a seeded researcher a member of demo again, for a rerun on a kept cluster.
 
-    The launch answers 403 only to a subject who is not a member, so a fresh cluster,
-    which seeds the researchers into demo, records no redemption.
+    The launch answers 403 only to a researcher who is not a member, so a fresh cluster,
+    which seeds the researchers into demo, records no redemption. A member's launch
+    starts the session's gateway, whose session the module's tokens then use.
     """
-    status, _ = request(cluster, pod, "PUT", launch_url(subject, "demo"), spawner_token(cluster))
+    status, answer = operation(cluster, pod, username, "session.launch", "demo")
     if status != 403:
-        assert status == 200
+        assert status == 200, answer
         return
-    code = _invite(cluster, pod, console, username)
-    status, answer = _redeem(cluster, pod, _console_token(cluster, pod, username), code)
+    code = _invite(cluster, pod, username)
+    status, answer = _redeem(cluster, pod, console_token(cluster, pod, username), code)
     assert status == 200, answer
 
 
 @pytest.fixture(scope="module")
 def platform(cluster: Cluster, probe_image: str) -> Iterator[Platform]:
     with probe(cluster, "hw-operations-probe", probe_image) as pod:
-        console = _console_token(cluster, pod)
-        _ensure_member(cluster, pod, console, THIRD, "researcher-three")
+        _ensure_member(cluster, pod, "researcher-three")
         try:
             yield Platform(
                 cluster,
                 pod,
                 _tokens(cluster, pod, FIRST, "researcher-one"),
                 _tokens(cluster, pod, THIRD, "researcher-three"),
-                console,
             )
         finally:
             # The second researcher's session is launched by a test; a failing test leaves it.
-            for subject in (FIRST, SECOND, THIRD):
-                request(cluster, pod, "DELETE", launch_url(subject, "demo"), spawner_token(cluster))
+            # The removed third researcher's session is revoked, so its deletion answers 403.
+            for username in ("researcher-one", "researcher-two", "researcher-three"):
+                delete(cluster, pod, username, "demo")
 
 
 def _mcp(
@@ -312,7 +291,7 @@ def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
         platform.pod,
         "POST",
         f"{CONTROL}/v1/operations",
-        platform.console,
+        platform.console(),
         {"kind": "member.remove", "project": "demo", "researcher": researcher(THIRD)},
     )
 
@@ -339,7 +318,7 @@ def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
     assert gateway_secret.returncode != 0
 
     status, journal = request(
-        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", platform.console
+        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", platform.console()
     )
     assert status == 200, journal
     entry = journal["entries"][-1]
@@ -358,7 +337,7 @@ def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
 def test_a_member_rejoins_by_an_invitation_bound_to_their_verified_email(
     platform: Platform,
 ) -> None:
-    second = _console_token(platform.cluster, platform.pod, "researcher-two")
+    second = console_token(platform.cluster, platform.pod, "researcher-two")
     # Keycloak's console token carries the verified address that binds the invitation.
     # Checked before the removal, so the likeliest failure leaves the membership, which
     # other cluster tests rely on, as it was.
@@ -371,18 +350,18 @@ def test_a_member_rejoins_by_an_invitation_bound_to_their_verified_email(
         platform.pod,
         "POST",
         f"{CONTROL}/v1/operations",
-        platform.console,
+        platform.console(),
         {"kind": "member.remove", "project": "demo", "researcher": researcher(SECOND)},
     )
     assert status in (200, 404), removed
-    code = _invite(platform.cluster, platform.pod, platform.console, "researcher-two")
+    code = _invite(platform.cluster, platform.pod, "researcher-two")
 
     status, redeemed = _redeem(platform.cluster, platform.pod, second, code)
 
     assert status == 200, redeemed
     assert (redeemed["project"], redeemed["role"]) == ("demo", "researcher")
     status, journal = request(
-        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", platform.console
+        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", platform.console()
     )
     assert status == 200, journal
     entry = journal["entries"][-1]
@@ -395,7 +374,7 @@ def test_a_member_rejoins_by_an_invitation_bound_to_their_verified_email(
 def test_a_session_requests_an_allocation_that_an_administrator_denies(
     platform: Platform,
 ) -> None:
-    _ensure_member(platform.cluster, platform.pod, platform.console, SECOND, "researcher-two")
+    _ensure_member(platform.cluster, platform.pod, "researcher-two")
     second = _tokens(platform.cluster, platform.pod, SECOND, "researcher-two")
     change = {
         "kind": "allocation.request",
@@ -438,7 +417,7 @@ def test_a_session_requests_an_allocation_that_an_administrator_denies(
         platform.pod,
         "POST",
         f"{CONTROL}/v1/requests/{request_id}/decision",
-        platform.console,
+        platform.console(),
         {"decision": "deny"},
     )
 
@@ -454,7 +433,7 @@ def test_a_session_requests_an_allocation_that_an_administrator_denies(
     assert status == 200, observed
     assert observed["result"]["structuredContent"]["status"] == "denied"
     status, journal = request(
-        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", platform.console
+        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", platform.console()
     )
     assert status == 200, journal
     # The journal entries are found by the gateway's operation identifier and session.

@@ -33,7 +33,7 @@ upgrade does not rotate it. Arguments: context, name, key.
 {{- end -}}
 {{- end }}
 
-{{- /* The issuer of the realm's tokens, from which the Hub and the control service derive researcher identifiers. */ -}}
+{{- /* The issuer of the realm's tokens, from which the control service derives researcher identifiers. */ -}}
 {{- define "heartwood.issuer" -}}
 {{- printf "%s/realms/heartwood" (include "heartwood.keycloakUrl" .) -}}
 {{- end }}
@@ -163,15 +163,16 @@ Arguments: context, apiServer (a list of {cidr, port}).
 
 {{- /*
 The resources that the control service writes in the sessions namespace: the
-ServiceAccount and Secret of each gateway, and with control.gateways the gateway's pod,
-claim, Service, route and BackendTLSPolicy.
+ServiceAccount, Secret, pod, claim, Service, route and BackendTLSPolicy of each gateway.
 */ -}}
 {{- define "heartwood.controlSessionResources" -}}
-{{- $resources := list "serviceaccounts" "secrets" -}}
-{{- if .Values.control.gateways.enabled -}}
-{{- $resources = concat $resources (list "pods" "persistentvolumeclaims" "services" "httproutes" "backendtlspolicies") -}}
-{{- end -}}
+{{- $resources := list "serviceaccounts" "secrets" "pods" "persistentvolumeclaims" "services" "httproutes" "backendtlspolicies" -}}
 {{- range $index, $resource := $resources }}{{ if $index }}, {{ end }}'{{ $resource }}'{{ end -}}
+{{- end }}
+
+{{- /* The host of the platform console, which may not be empty. */ -}}
+{{- define "heartwood.consoleHost" -}}
+{{- required "console.host must name the console's host, which the Gateway of control.gateways serves" .Values.console.host -}}
 {{- end }}
 
 {{- /* The data plane addresses of control.gateways, which may not be empty. */ -}}

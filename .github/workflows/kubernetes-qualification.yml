@@ -131,14 +131,11 @@ jobs:
           # Fast compression keeps the upload of the image archive short.
           compression-level: 1
 
-  # Each stage runs on its own kind cluster with the same images and chart, so the
-  # stages run in parallel. A cluster test module that is not named here runs in the
-  # platform stage, whose cluster adds a simulated GPU node for the job service
-  # tests. The end-to-end story runs a session worker and a batch task at once,
-  # whose CPU requests exceed a four-CPU node, so it runs on the larger runner. Its
-  # servers wait idle between its tests, so the stage does not cull them. The gateways
-  # stage installs the chart with the overlay that lets the control service run the
-  # session gateways behind the Gateway API.
+  # Each stage runs on its own kind cluster with Envoy Gateway, the same images and
+  # the kind values, so the stages run in parallel. A cluster test module that is not
+  # named here runs in the platform stage, whose cluster adds a simulated GPU node for
+  # the job service tests. The end-to-end story runs a session worker and a batch task
+  # at once, whose CPU requests exceed a four-CPU node, so it runs on the larger runner.
   cluster:
     name: Kubernetes qualification of the ${{ matrix.stage }} stage
     needs: [scope, images]
@@ -159,7 +156,6 @@ jobs:
             cluster: --gpu-node
             tests: >-
               ../tests/cluster
-              --ignore=../tests/cluster/test_hub_spawning.py
               --ignore=../tests/cluster/test_hosted_recovery.py
               --ignore=../tests/cluster/test_hosted_worker.py
               --ignore=../tests/cluster/test_end_to_end.py
@@ -172,31 +168,27 @@ jobs:
           - stage: hosted
             runner: ubuntu-24.04
             tests: >-
-              ../tests/cluster/test_hub_spawning.py
               ../tests/cluster/test_hosted_recovery.py
               ../tests/cluster/test_hosted_worker.py
+              ../tests/cluster/test_hosted_gateways.py
           - stage: end-to-end
             runner: heartwood-ubuntu-large
-            chart: --set jupyterhub.cull.timeout=3600
             tests: >-
               ../tests/cluster/test_end_to_end.py
-          # The control service runs the session gateways behind Envoy Gateway instead of
-          # the Hub, with the session limits of the overlay's projects, and the console
-          # behind the same Gateway.
+          # The console, the platform commands and the session lifetimes of the kind
+          # projects.
           - stage: gateways
             # The synthetic budget drill needs room for two workers and a staging pod.
             runner: heartwood-ubuntu-large
-            cluster: --gateway-api
-            chart: --values reference-platform/chart/heartwood-platform/values-kind-gateways.yaml
             tests: >-
-              ../tests/cluster/test_hosted_gateways.py
               ../tests/cluster/test_console_sign_in.py
               ../tests/cluster/test_console_sessions.py
               ../tests/cluster/test_platform_commands.py
               ../tests/cluster/test_console_requests.py
               ../tests/cluster/test_gateway_lifetimes.py
           - stage: worker
-            runner: ubuntu-24.04
+            # The worker probe shares the kind node with the platform and its fixture.
+            runner: heartwood-ubuntu-large
             tests: ""
     env:
       QUALIFICATION_STAGE: ${{ matrix.stage }}
@@ -253,7 +245,7 @@ jobs:
         run: |
           docker load --input "${RUNNER_TEMP}/cluster-images/images.tar"
           rm -rf "${RUNNER_TEMP}/cluster-images"
-      - name: Create the kind cluster with Calico and Agent Sandbox
+      - name: Create the kind cluster with Calico, Agent Sandbox and Envoy Gateway
         env:
           CLUSTER_OPTION: ${{ matrix.cluster }}
         run: bash reference-platform/cluster/create-cluster.sh heartwood ${CLUSTER_OPTION:+"${CLUSTER_OPTION}"}
@@ -344,15 +336,15 @@ jobs:
           output=test-results/kubernetes-qualification/worker
           python3 reference-platform/tools/oci_identity.py --context kind-heartwood \
             --images "${output}/images.json" --output "${output}/runtime-manifests.json"
-          jq '{hub:{worker:{runtimeImages:.}}}' "${output}/runtime-manifests.json" > "${output}/admission-values.json"
-          bash reference-platform/cluster/install-chart.sh heartwood ${{ matrix.chart }} \
+          jq '{control:{worker:{runtimeImages:.}}}' "${output}/runtime-manifests.json" > "${output}/admission-values.json"
+          bash reference-platform/cluster/install-chart.sh heartwood \
             --values test-results/kubernetes-qualification/published-values.yaml --values "${output}/admission-values.json" \
             --set "images.openshellRepository=${OPENSHELL_REPOSITORY}" \
             --set-json "sessions.stagingImages=${STAGING_IMAGES}"
       - name: Install the platform chart
         if: ${{ !inputs.published-images }}
         run: >-
-          bash reference-platform/cluster/install-chart.sh heartwood ${{ matrix.chart }}
+          bash reference-platform/cluster/install-chart.sh heartwood
           --set "images.platformServices=${PLATFORM_SERVICES_IMAGE}"
           --set "images.openshellGateway=${GATEWAY_IMAGE}"
           --set "images.openshellRepository=${OPENSHELL_REPOSITORY}"
@@ -360,9 +352,9 @@ jobs:
           --set "images.modelRuntime=${MODEL_RUNTIME_IMAGE}"
           --set "images.funnel=${FUNNEL_IMAGE}"
           --set "images.litellm=${LITELLM_IMAGE}"
-          --set "hub.worker.image=${WORKER_IMAGE}"
+          --set "control.worker.image=${WORKER_IMAGE}"
           --set-json "sessions.stagingImages=${STAGING_IMAGES}"
-          --set-json "hub.modelRoute.binaries=${WORKER_INTERPRETER}"
+          --set-json "control.modelRoute.binaries=${WORKER_INTERPRETER}"
       - name: Test the installed chart
         if: matrix.stage != 'worker'
         working-directory: reference-platform/services
@@ -398,7 +390,7 @@ jobs:
           # Allow CPU prompt prefill more time after the synthetic tests have run at 45 seconds.
           helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
             heartwood-platform ../chart/heartwood-platform --reuse-values \
-            --set-string hub.modelRoute.model=local-model \
+            --set-string control.modelRoute.model=local-model \
             --set inference.requestTimeoutSeconds=120 --wait --timeout 8m
           uv run pytest -c pyproject.toml "${LOCAL_ROUTE_TEST}" --cluster-context kind-heartwood \
             --staging-image "${WORKER_IMAGE}" \

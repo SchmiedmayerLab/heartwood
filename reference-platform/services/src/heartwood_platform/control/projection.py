@@ -101,7 +101,7 @@ def session_view(
     pod: dict[str, Any] | None,
     limits: SessionLimits,
     now: datetime,
-    origin: str | None,
+    origin: str,
 ) -> PlatformSession:
     """Return the state of a session from its gateway pod."""
 

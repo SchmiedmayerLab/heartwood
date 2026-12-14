@@ -4,11 +4,13 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""A researcher's browser at the Hub and at a Heartwood gateway behind the Hub's proxy.
+"""A researcher's browser at the console and at the Heartwood gateways of their sessions.
 
-The browser is curl with one cookie jar in a probe pod of heartwood-sessions. Passwords
+The browser is curl with one cookie jar in a probe pod of heartwood-sessions, whose DNS
+sends the console's host and every session host to the Gateway's data plane. Passwords
 and capabilities travel on standard input or in files that only the probe reads, never
-on a command line.
+on a command line. A ``Server`` is one researcher's session in a project, which the
+control service launches with ``session.launch`` and serves at the session's own host.
 """
 
 from __future__ import annotations
@@ -25,19 +27,23 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 
-from identity import PLATFORM, SESSIONS, curl, private_file, researcher, secret
+from identity import PLATFORM, SESSIONS, curl, operation, private_file, secret
 from kube import Cluster
 
-ORIGIN = "https://proxy-public.heartwood-platform.svc.cluster.local"
 SESSION_LABEL = "heartwood.platform/session"
+DOMAIN = "sessions.heartwood.test"
 
 
-def project_url(path: str) -> str:
-    """Return the URL of a Hub path at its project host; a URL stays as it is."""
-    if path.startswith("https://"):
-        return path
-    _, _, researcher_id, project, *_ = path.split("/")
-    return f"https://{researcher_id}.{project}.projects.heartwood.test{path}"
+def poll[T](describe: str, check: Callable[[], T | None], timeout: float = 240) -> T:
+    """Call ``check`` every three seconds until it returns a true value."""
+    deadline = time.monotonic() + timeout
+    while True:
+        found = check()
+        if found:
+            return found
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{describe} did not happen within {timeout:g} s")
+        time.sleep(3)
 
 
 @dataclass
@@ -53,8 +59,6 @@ class Browser:
 
     def get(self, url: str, *extra: str) -> tuple[int, str, str]:
         """Request a page without following redirects; return status, Location and body."""
-        if url.startswith("/user/"):
-            url = project_url(url)
         output = curl(
             self.cluster,
             self.pod,
@@ -69,7 +73,7 @@ class Browser:
             *extra,
             "--write-out",
             "\n%{http_code} %{redirect_url}",
-            url if url.startswith("http") else ORIGIN + url,
+            url,
         )
         body, _, last = output.rpartition("\n")
         status, _, location = last.partition(" ")
@@ -118,82 +122,13 @@ class Browser:
         assert status_text == "302", status_text
         return callback
 
-    def sign_in_to_hub(self) -> None:
-        """Sign in at the Hub through Keycloak."""
-        status, location, _ = self.get("/hub/oauth_login")
-        assert status == 302, status
-        callback = self.keycloak(location)
-        status, _, _ = self.get(callback)
-        assert status == 302, status
-
-    def spawn(self, researcher: str, project: str) -> tuple[int, str]:
-        """Start the named server of a project with the spawn form; return the answer.
-
-        The status is the one of the form's submission, or 0 when no form was shown.
-        """
-        status, location, page = self.get(f"/hub/spawn/{researcher}/{project}")
-        if status != 200:
-            # The Hub showed no form and started nothing, for example while it still stops
-            # the server: the answer is 0 with the location or page.
-            return 0, location or page
-        xsrf = self.cookie("_xsrf")
-        output = curl(
-            self.cluster,
-            self.pod,
-            "--cookie",
-            self.jar,
-            "--cookie-jar",
-            self.jar,
-            "--data",
-            "@-",
-            "--write-out",
-            "\n%{http_code} %{redirect_url}",
-            f"{ORIGIN}/hub/spawn/{researcher}/{project}",
-            text_input=urlencode({"_xsrf": xsrf, "profile": project}),
-        )
-        body, _, last = output.rpartition("\n")
-        return int(last.partition(" ")[0]), body
-
-    def hub_api(
-        self, method: str, path: str, body: dict[str, Any] | None = None
-    ) -> tuple[int, Any]:
-        """Call the Hub's REST API with the browser's session."""
-        xsrf = self.cookie("_xsrf")
-        # The Hub refuses a cookie-authenticated POST whose body is not labelled JSON.
-        data = (
-            ["--header", "Content-Type: application/json", "--data-binary", "@-"]
-            if body is not None
-            else []
-        )
-        with private_file(self.cluster, self.pod, f"X-XSRFToken: {xsrf}") as headers:
-            output = curl(
-                self.cluster,
-                self.pod,
-                "--cookie",
-                self.jar,
-                "--request",
-                method,
-                "--header",
-                f"@{headers}",
-                *data,
-                "--write-out",
-                "\n%{http_code}",
-                f"{ORIGIN}/hub/api{path}",
-                text_input=json.dumps(body) if body is not None else "",
-            )
-        answer, _, status = output.rpartition("\n")
-        try:
-            return int(status), json.loads(answer)
-        except ValueError:
-            return int(status), answer
-
     def sign_in_to_gateway(self, base: str) -> tuple[int, str, str]:
-        """Sign in at a gateway behind the proxy; return the gateway's callback answer."""
+        """Sign in at the gateway at origin ``base``; return the gateway's callback answer."""
         status, location, _ = self.get(f"{base}/")
         assert status in {302, 303, 307}, status
         status, location, _ = self.get(location)
         assert status in {302, 303, 307}, status
-        expected = project_url(base) + "/oauth_callback"
+        expected = f"{base}/oauth_callback"
         assert parse_qs(urlsplit(location).query).get("redirect_uri") == [expected]
         callback = self.keycloak(location)
         assert callback.partition("?")[0] == expected
@@ -219,14 +154,19 @@ class Browser:
         capability: str | None,
         body: dict[str, Any] | None = None,
         max_time: int = 60,
+        headers: tuple[str, ...] = (),
+        extra: tuple[str, ...] = (),
     ) -> tuple[int, Any]:
-        """Call the gateway's API through the proxy, waiting at most ``max_time`` seconds."""
-        lines = ["Accept: application/json"]
+        """Call the API of the gateway at origin ``base``, waiting at most ``max_time`` s.
+
+        ``extra`` are further curl arguments, such as ``--path-as-is``.
+        """
+        lines = ["Accept: application/json", *headers]
         if capability is not None:
             lines.append(f"X-Heartwood-Capability: {capability}")
         if body is not None:
             lines.append("Content-Type: application/json")
-        with private_file(self.cluster, self.pod, "\n".join(lines)) as headers:
+        with private_file(self.cluster, self.pod, "\n".join(lines)) as written:
             arguments = [
                 "--cookie",
                 self.jar,
@@ -235,9 +175,10 @@ class Browser:
                 "--request",
                 method,
                 "--header",
-                f"@{headers}",
+                f"@{written}",
                 "--write-out",
                 "\n%{http_code}",
+                *extra,
             ]
             if body is not None:
                 arguments += ["--data-binary", "@-"]
@@ -245,7 +186,7 @@ class Browser:
                 self.cluster,
                 self.pod,
                 *arguments,
-                project_url(base + path),
+                base + path,
                 text_input=json.dumps(body) if body is not None else "",
                 max_time=max_time,
             )
@@ -264,21 +205,6 @@ def gateway_pods(cluster: Cluster, session: str | None = None) -> list[dict[str,
     assert result.returncode == 0, result.stderr
     items: list[dict[str, Any]] = json.loads(result.stdout)["items"]
     return items
-
-
-def wait_for_gateway(browser: Browser, base: str, timeout: float = 420) -> None:
-    """Wait until the proxy routes to the gateway and the gateway answers."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            status, location, _ = browser.get(f"{base}/")
-        except AssertionError:
-            status, location = 0, ""
-        # The gateway redirects a browser without a sign-in; the Hub answers otherwise.
-        if status in {302, 303, 307} and "identity/login" in location:
-            return
-        time.sleep(3)
-    raise AssertionError(f"the gateway at {base} did not answer")
 
 
 def enable_mcp_service(
@@ -315,79 +241,91 @@ def enable_mcp_service(
 
 @dataclass
 class Server:
-    """One named server of a researcher, opened through the Hub's proxy."""
+    """A researcher's session in a project, with the gateway that the control service runs."""
 
     browser: Browser
-    subject: str
     project: str
     session: str = ""
+    origin: str = ""
     capability: str = field(default="", repr=False)
     conversation: str = ""
-
-    @property
-    def user(self) -> str:
-        return researcher(self.subject)
+    # The seconds from the launch operation until the route served the session host.
+    startup_seconds: float = 0.0
 
     @property
     def base(self) -> str:
-        return f"/user/{self.user}/{self.project}"
+        return self.origin
 
-    def pod(self) -> dict[str, Any]:
-        (pod,) = gateway_pods(self.browser.cluster, self.session)
-        return pod
+    @property
+    def name(self) -> str:
+        return f"hw-gw-{self.session}"
+
+    def operation(self, kind: str) -> tuple[int, Any]:
+        """Send a session operation of the browser's researcher with a new console token."""
+        return operation(
+            self.browser.cluster, self.browser.pod, self.browser.username, kind, self.project
+        )
 
     def start(self) -> None:
-        status, _ = self.browser.spawn(self.user, self.project)
-        assert status == 302, status
-        self.wait_started()
+        """Launch the gateway, wait until it serves, and sign in."""
+        started = time.monotonic()
+        status, answer = self.operation("session.launch")
+        assert status == 200, answer
+        self.session = answer["session"]
+        self.origin = answer["origin"]
+        assert self.origin == f"https://{self.session}.{DOMAIN}"
+        self.wait_served()
+        self.startup_seconds = time.monotonic() - started
+        self.capability = self.browser.launch(self.origin)
 
-    def wait_started(self) -> None:
-        """Finish connecting after the Hub accepts a spawn."""
-        wait_for_gateway(self.browser, self.base)
-        (pod,) = [
-            pod
-            for pod in gateway_pods(self.browser.cluster)
-            if pod["metadata"]["labels"].get("hub.jupyter.org/username") == self.user
-            and pod["metadata"]["labels"].get("hub.jupyter.org/servername") == self.project
-        ]
-        self.session = pod["metadata"]["labels"][SESSION_LABEL]
-        self.capability = self.browser.launch(self.base)
+    def wait_served(self) -> None:
+        """Wait until the gateway pod is ready and the route serves the session host."""
+        cluster = self.browser.cluster
+        poll(
+            "the gateway pod becoming ready",
+            lambda: (
+                cluster.kubectl(
+                    "wait",
+                    f"--namespace={SESSIONS}",
+                    "--for=condition=Ready",
+                    f"pod/{self.name}",
+                    "--timeout=10s",
+                ).returncode
+                == 0
+            ),
+            timeout=600,
+        )
+
+        def served() -> bool:
+            try:
+                status, _, _ = self.browser.get(f"{self.origin}/")
+            except AssertionError:
+                return False
+            return status in {302, 303, 307}
+
+        # The data plane applies a new route after a few seconds.
+        poll("the route serving the session host", served)
 
     def stop(self) -> None:
-        self.browser.hub_api("DELETE", f"/users/{self.user}/servers/{self.project}")
-        deadline = time.monotonic() + 180
-        while time.monotonic() < deadline:
-            status, user = self.browser.hub_api("GET", f"/users/{self.user}")
-            stopped = status == 200 and self.project not in user.get("servers", {})
-            if stopped and not gateway_pods(self.browser.cluster, self.session):
-                return
-            time.sleep(3)
-        raise AssertionError("the Hub did not stop the server")
+        """Stop the gateway and wait until its pod is gone."""
+        status, answer = self.operation("session.stop")
+        assert status == 200, answer
+        poll("the stopped pod's removal", lambda: self.pod_object() is None, timeout=180)
 
     def remove(self) -> None:
-        """Delete the named server, which deletes its session, and wait until it is gone.
+        """Delete the session and wait until its pod, Secret, claim and namespace are gone.
 
-        The Hub stops the server and deletes the session after it answers, so the next
-        start of a server of the same name would otherwise race the deletion. The Hub
-        deletes the server's claim last.
+        A missing session is answered with 404, which counts as removed.
         """
-        self.browser.hub_api(
-            "DELETE", f"/users/{self.user}/servers/{self.project}", {"remove": True}
-        )
-        deadline = time.monotonic() + 300
-        while time.monotonic() < deadline:
-            status, user = self.browser.hub_api(
-                "GET", f"/users/{self.user}?include_stopped_servers=1"
-            )
-            gone = status == 200 and self.project not in user.get("servers", {})
-            if gone and not (self.session and self._session_objects()):
-                return
-            time.sleep(3)
-        raise AssertionError("the Hub did not delete the server")
+        status, answer = self.operation("session.delete")
+        assert status == 200 or (status, answer) == (404, {"error": "no session"}), answer
+        if self.session:
+            poll("the session's removal", lambda: not self._session_objects(), timeout=300)
 
     def _session_objects(self) -> list[str]:
-        """The gateway pods, Secret and claim of the server's session that still exist."""
-        result = self.browser.cluster.kubectl(
+        """The gateway pods, Secret and claim of the session that still exist."""
+        cluster = self.browser.cluster
+        result = cluster.kubectl(
             "get",
             f"--namespace={SESSIONS}",
             "pods",
@@ -395,7 +333,7 @@ class Server:
             "--output=name",
         )
         assert result.returncode == 0, result.stderr
-        named = self.browser.cluster.kubectl(
+        named = cluster.kubectl(
             "get",
             f"--namespace={SESSIONS}",
             f"secret/hw-gw-{self.session}",
@@ -404,12 +342,34 @@ class Server:
             "--ignore-not-found",
         )
         assert named.returncode == 0, named.stderr
-        namespace = self.browser.cluster.kubectl(
+        namespace = cluster.kubectl(
             "get", f"namespace/hw-s-{self.session}", "--output=name", "--ignore-not-found"
         )
         if namespace.returncode:
             raise AssertionError("Could not verify worker namespace removal")
         return [*result.stdout.split(), *named.stdout.split(), *namespace.stdout.split()]
+
+    def pod_object(self) -> dict[str, Any] | None:
+        """The gateway pod, or None when it does not exist.
+
+        Another failure of kubectl is tried once more before it fails the test.
+        """
+        for attempt in range(2):
+            result = self.browser.cluster.kubectl(
+                "get", f"--namespace={SESSIONS}", "pod", self.name, "--output=json"
+            )
+            if result.returncode == 0:
+                found: dict[str, Any] = json.loads(result.stdout)
+                return found
+            if "NotFound" in result.stderr:
+                return None
+            assert attempt == 0, result.stderr
+            time.sleep(3)
+        raise AssertionError("unreachable")
+
+    def uid(self) -> str | None:
+        found = self.pod_object()
+        return None if found is None else str(found["metadata"]["uid"])
 
     def api(
         self, method: str, path: str, body: dict[str, Any] | None = None, max_time: int = 60

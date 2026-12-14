@@ -7,9 +7,10 @@
 """The HTTP interface of the control service.
 
 Every call is authorized here, independently of what Heartwood approved. Platform
-components call with a service account token and name the researcher by identifier
-and the project in the path. The job service reserves and settles the compute budget
-of each batch task by its project and operation identifier.
+operators call with a service account token to rotate a project's client secret, or a
+session's model key, which names the researcher by identifier and the project in the
+path. The job service reserves and settles the compute budget of each batch task by its
+project and operation identifier.
 A Heartwood gateway calls with a researcher's exchanged token, which names both, and
 reaches the planning tools over MCP with the same token. The platform console calls with
 a console token, which names the person, for platform operations and the journal.
@@ -64,7 +65,6 @@ from heartwood_platform.control.inference import InferenceSetupError
 from heartwood_platform.control.invitations import RedemptionBody, RedemptionRefusedError
 from heartwood_platform.control.journal import JournalIntegrityError
 from heartwood_platform.control.launch import (
-    GatewaysOwnedError,
     LaunchService,
     NoClientError,
     NoSessionError,
@@ -81,7 +81,6 @@ from heartwood_platform.control.operations import (
 )
 from heartwood_platform.control.planning import MCP_PATH, UNAVAILABLE, create_planning_app
 from heartwood_platform.control.prices import PriceSheet, UnpricedError, task_rate
-from heartwood_platform.control.project_data import DatasetDeniedError
 from heartwood_platform.control.projection import Projections
 from heartwood_platform.control.registry import NotAMemberError
 from heartwood_platform.control.requests import (
@@ -96,7 +95,6 @@ from heartwood_platform.control.requests import OperationId as RequestOperationI
 from heartwood_platform.control.sessions import SessionError
 
 _LOGGER = logging.getLogger(__name__)
-_RESEARCHER = TypeAdapter(ResearcherId)
 _PROJECT_ID = TypeAdapter(ProjectId)
 # A launch context request names one subject of at most 255 characters, and a job
 # reservation request a runtime profile and a duration.
@@ -140,8 +138,8 @@ def job_holder(project: str, operation_id: str) -> str:
     return f"job/{project}/{operation_id}"
 
 
-class LaunchRequest(BaseModel):
-    """The researcher and project of one launch."""
+class SessionPath(BaseModel):
+    """The researcher and project that name a session in a path."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -178,19 +176,20 @@ def _error(status: int, message: str) -> JSONResponse:
 def create_app(
     launches: LaunchService,
     researchers: ResearcherTokens,
-    services: ServiceTokens,
     prices: PriceSheet,
     ledger: Ledger,
+    projections: Projections,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     operators: ServiceTokens | None = None,
     contexts: ServiceTokens | None = None,
     jobs: ServiceTokens | None = None,
     operations: Operations | None = None,
     requests: Requests | None = None,
-    projections: Projections | None = None,
     administration: Administration | None = None,
 ) -> Starlette:
     """Build the application around the launch service, the prices and the verifiers.
+
+    ``projections`` answers a console token with the person's own projects and sessions.
 
     ``operators`` accepts the platform operators' service accounts, which may rotate
     project client secrets; without it nobody may. ``contexts`` accepts the platform
@@ -199,10 +198,8 @@ def create_app(
     job service, which reserves and settles the compute budgets of batch tasks.
     ``operations`` applies the platform operations of console tokens and serves the
     journal to administrators; without it, neither is offered. ``requests`` proposes,
-    accepts and decides platform requests; without it, none are offered. ``projections``
-    answers a console token with the person's own projects and sessions; without it, which
-    is the case when the control service does not run the session gateways, it is not
-    offered. ``administration`` answers a console token with the projects, members and
+    accepts and decides platform requests; without it, none are offered.
+    ``administration`` answers a console token with the projects, members and
     budgets the person may see and the changes offered to them; operation proposals come
     with ``operations``.
     """
@@ -226,14 +223,10 @@ def create_app(
                 return _error(500, "the operation journal does not verify")
             except NotAMemberError:
                 return _error(403, "not a member of the project")
-            except DatasetDeniedError:
-                return _error(403, "dataset version is not granted to this project")
             except NoSessionError:
                 return _error(404, "no session")
             except UnknownProjectError:
                 return _error(404, "unknown project")
-            except GatewaysOwnedError:
-                return _error(409, "the control service runs the session gateways")
             except NoClientError:
                 return _error(409, "the project has no client yet")
             except InsufficientBudgetError:
@@ -264,8 +257,8 @@ def create_app(
 
         return wrapper
 
-    def launch_request(request: Request) -> LaunchRequest:
-        return LaunchRequest.model_validate(
+    def session_path(request: Request) -> SessionPath:
+        return SessionPath.model_validate(
             {
                 "researcher": request.path_params["researcher"],
                 "project": request.path_params["project"],
@@ -274,39 +267,6 @@ def create_app(
 
     def health(_: Request) -> Response:
         return JSONResponse({"status": "ok"})
-
-    def projects(request: Request) -> Response:
-        services.verify(_bearer(request))
-        researcher = _RESEARCHER.validate_python(request.path_params["researcher"])
-        try:
-            subject = launches.subject_of(researcher)
-        except NotAMemberError:
-            return JSONResponse({"projects": []})
-        return JSONResponse({"projects": launches.projects(subject)})
-
-    def prepare(request: Request) -> Response:
-        services.verify(_bearer(request))
-        launch = launch_request(request)
-        requested = request.query_params.getlist("dataset")
-        if len(requested) > 1:
-            raise DatasetDeniedError
-        prepared = launches.prepare(
-            launches.subject_of(launch.researcher),
-            launch.project,
-            requested[0] if requested else None,
-        )
-        return JSONResponse(prepared.model_dump(mode="json"))
-
-    def delete(request: Request) -> Response:
-        services.verify(_bearer(request))
-        launch = launch_request(request)
-        try:
-            subject = launches.subject_of(launch.researcher)
-        except NotAMemberError:
-            # An identifier that names nobody has no session, so there is nothing to remove.
-            return Response(status_code=204)
-        launches.delete(subject, launch.project)
-        return Response(status_code=204)
 
     def rotate(request: Request) -> Response:
         if operators is None:
@@ -327,8 +287,8 @@ def create_app(
         if operators is None:
             raise AuthenticationError("no operator is configured")
         operator = operators.verify(_bearer(request))
-        launch = launch_request(request)
-        rotated = launches.rotate_model_key(launches.subject_of(launch.researcher), launch.project)
+        path = session_path(request)
+        rotated = launches.rotate_model_key(launches.subject_of(path.researcher), path.project)
         _LOGGER.info("%s rotated the model key of session %s", operator, rotated.session)
         return JSONResponse({"session": rotated.session})
 
@@ -387,8 +347,6 @@ def create_app(
         return JSONResponse(document.model_dump(mode="json"))
 
     def own_projects(request: Request) -> Response:
-        if projections is None:
-            return _error(404, "the control service does not run the session gateways")
         caller = _caller(researchers, request)
         if not isinstance(caller, ConsoleUser):
             return _error(403, "the projects of a person need a console token")
@@ -621,13 +579,9 @@ def create_app(
         return read
 
     planning = create_planning_app(launches, researchers, prices, ledger, clock, requests)
-    launch_path = "/v1/researchers/{researcher}/projects/{project}/launch"
     return Starlette(
         routes=[
             Route("/healthz", health),
-            Route("/v1/researchers/{researcher}/projects", handled(projects)),
-            Route(launch_path, handled(prepare), methods=["PUT"]),
-            Route(launch_path, handled(delete), methods=["DELETE"]),
             Route("/v1/projects/{project}/client-secret", handled(rotate), methods=["POST"]),
             Route(
                 "/v1/researchers/{researcher}/projects/{project}/model-key",

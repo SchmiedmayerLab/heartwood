@@ -100,7 +100,6 @@ rules:
   - apiGroups: [""]
     resources: [serviceaccounts, secrets]
     verbs: [create, delete]
-  {{- if .Values.control.gateways.enabled }}
   # The gateway of each session: its pod and claim, which the service creates, and its
   # Service, route and BackendTLSPolicy, which it applies. The admission policies
   # heartwood-control-gateways and heartwood-session-routes confine them.
@@ -116,7 +115,6 @@ rules:
   - apiGroups: [gateway.networking.k8s.io]
     resources: [httproutes, backendtlspolicies]
     verbs: [create, patch, delete]
-  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

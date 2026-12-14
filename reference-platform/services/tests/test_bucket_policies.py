@@ -164,7 +164,7 @@ def test_the_chart_grants_the_data_and_job_accounts_on_every_project_bucket() ->
     objects = _render("values-kind.yaml")
     config = _named(objects, "ConfigMap", "heartwood-bucket-policies")
     settings = PolicySettings.model_validate_json(config["data"]["bucket-policies.json"])
-    projects = ("demo", "other", "small")
+    projects = ("brief", "demo", "idle", "other", "small")
     assert sorted(settings.buckets) == [f"hw-project-{project}" for project in projects]
     for project in projects:
         assert settings.buckets[f"hw-project-{project}"] == (

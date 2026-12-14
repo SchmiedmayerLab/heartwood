@@ -253,7 +253,7 @@ class ActivityClientSettings(_Settings):
 
 
 class GatewaySettings(_Settings):
-    """How the control service runs each session's hosted gateway itself."""
+    """How the control service runs each session's hosted gateway."""
 
     image: str = Field(pattern=r"^[^@\s]+@sha256:[0-9a-f]{64}$")
     # The origin of a session, with ``{session}`` in its host, such as
@@ -280,7 +280,6 @@ class Settings(_Settings):
     platform_id: Reference
     database: Path
     audience: str
-    service_callers: frozenset[str]
     # Service accounts of platform operators, which may rotate project client secrets.
     operator_callers: frozenset[str] = frozenset()
     # Service accounts of platform services that read researchers' launch contexts.
@@ -288,9 +287,7 @@ class Settings(_Settings):
     # Service accounts that reserve and settle the compute budgets of batch tasks: the
     # job service.
     job_callers: frozenset[str] = frozenset()
-    # Contains ``{researcher}`` and ``{project}``; the researcher is a researcher identifier.
-    redirect_uri_template: str
-    # The key of the researcher identifiers in paths, Hub user names and redirect URIs.
+    # The key of the researcher identifiers in operations, paths and launches.
     researcher_id_key_file: Path
     keycloak: KeycloakSettings
     # The serving certificate from the platform CA; the service serves only HTTPS.
@@ -307,7 +304,7 @@ class Settings(_Settings):
     # Subjects that the operator grants the administrator role, in both modes.
     administrators: frozenset[Subject] = frozenset()
     # The client of the platform console, whose tokens name the person and no project.
-    console_client: str | None = None
+    console_client: str
     # How long before a decision on a request, or a change that only the administrator
     # role allows, the person may have last entered their password.
     recent_sign_in_seconds: int = Field(default=900, ge=1, le=86_400)
@@ -317,8 +314,8 @@ class Settings(_Settings):
     inference: InferenceSettings
     # How project data volumes are filled; without it, sessions get none.
     project_data: ProjectDataSettings | None = None
-    # How the control service runs the sessions' gateways; without it, a spawner does.
-    gateways: GatewaySettings | None = None
+    # How the control service runs the sessions' gateways.
+    gateways: GatewaySettings
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
@@ -343,15 +340,8 @@ class Settings(_Settings):
                 "session_reservation must exceed the largest cost of one request, "
                 f"{headroom} for the route's models"
             )
-        if self.gateways is None and any(p.session_limits is not None for p in self.projects):
-            raise ValueError("session_limits need the gateways setting")
-        if self.gateways is not None:
-            for project in self.projects:
-                merged_limits(self.gateways.limits, project.session_limits)
-        try:
-            self.redirect_uri_template.format(researcher="researcher", project="project")
-        except (IndexError, KeyError) as error:
-            raise ValueError("redirect_uri_template has an unknown field") from error
+        for project in self.projects:
+            merged_limits(self.gateways.limits, project.session_limits)
         return self
 
 
@@ -470,7 +460,7 @@ def _activity_client(settings: ActivityClientSettings, ca_file: Path) -> httpx.C
     return httpx.Client(verify=context, timeout=5)
 
 
-def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, GatewayCuller | None]:
+def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, GatewayCuller]:
     """Assemble the application, and the culler of the gateways it runs, from its configuration."""
     ledger = Ledger(settings.database, settings.synthetic_prices.denomination)
     registry = Registry(settings.database, managed=settings.registry_mode == "managed")
@@ -525,26 +515,22 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
     )
     supervisor, sandbox = sandbox_digests(openshell_objects)
     configured = settings.gateways
-    gateways = (
-        None
-        if configured is None
-        else GatewayPods(
-            kubernetes,
-            GatewayPodSettings(
-                namespace=namespaces.gateway_namespace,
-                service=settings.gateway_tls.service,
-                image=configured.image,
-                origin_template=configured.origin_template,
-                parent=ParentGateway(
-                    configured.parent.name, configured.parent.namespace, configured.parent.section
-                ),
-                trusted_proxy_sources=configured.trusted_proxy_sources,
-                resources=configured.resources,
-                init_resources=configured.init_resources,
-                storage_capacity=configured.storage_capacity,
-                storage_class=configured.storage_class,
+    gateways = GatewayPods(
+        kubernetes,
+        GatewayPodSettings(
+            namespace=namespaces.gateway_namespace,
+            service=settings.gateway_tls.service,
+            image=configured.image,
+            origin_template=configured.origin_template,
+            parent=ParentGateway(
+                configured.parent.name, configured.parent.namespace, configured.parent.section
             ),
-        )
+            trusted_proxy_sources=configured.trusted_proxy_sources,
+            resources=configured.resources,
+            init_resources=configured.init_resources,
+            storage_capacity=configured.storage_capacity,
+            storage_class=configured.storage_class,
+        ),
     )
     hosted = HostedGateway(
         settings.hosted,
@@ -552,9 +538,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         supervisor=supervisor,
         sandbox=sandbox,
         models=route_models(settings),
-        activity=None
-        if configured is None
-        else ActivityListener(
+        activity=ActivityListener(
             ACTIVITY_PORT,
             configured.activity.subject(),
             configured.activity.ca_file.read_text(encoding="utf-8"),
@@ -576,13 +560,12 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
     researcher_key = read_key(settings.researcher_id_key_file).encode()
     issuer = settings.keycloak.issuer
     # The launch writes the end that the culler enforces, from the same limits.
-    limits = None if configured is None else project_limits(configured, settings.projects)
+    limits = project_limits(configured, settings.projects)
     launches = LaunchService(
         registry,
         keycloak,
         sessions,
         settings.platform_id,
-        settings.redirect_uri_template,
         lambda subject: researcher_id(issuer, subject, researcher_key),
         hosted=hosted,
         ledger=ledger,
@@ -639,9 +622,14 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             keys,
             console_client=settings.console_client,
         ),
-        ServiceTokens(kubernetes.review_token, settings.audience, settings.service_callers),
         settings.synthetic_prices,
         ledger,
+        Projections(
+            registry,
+            gateways,
+            limits,
+            lambda subject: researcher_id(issuer, subject, researcher_key),
+        ),
         operators=ServiceTokens(
             kubernetes.review_token, settings.audience, settings.operator_callers
         )
@@ -654,14 +642,6 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         if settings.job_callers
         else None,
         operations=operations,
-        projections=None
-        if gateways is None or limits is None
-        else Projections(
-            registry,
-            gateways,
-            limits,
-            lambda subject: researcher_id(issuer, subject, researcher_key),
-        ),
         administration=Administration(
             registry,
             ledger,
@@ -671,8 +651,6 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         ),
         requests=requests,
     )
-    if configured is None or gateways is None or limits is None:
-        return application, None
     culler = GatewayCuller(
         gateways,
         ActivityClient(
@@ -693,13 +671,12 @@ def main() -> None:
     logging.getLogger("uvicorn.access").addFilter(access_without_query)
     settings = Settings.model_validate_json(Path(sys.argv[1]).read_text(encoding="utf-8"))
     application, culler = build(settings, Kubernetes(in_cluster_client()))
-    if culler is not None and settings.gateways is not None:
-        threading.Thread(
-            target=culler.run,
-            args=(settings.gateways.sweep_seconds, threading.Event()),
-            name="gateway-culler",
-            daemon=True,
-        ).start()
+    threading.Thread(
+        target=culler.run,
+        args=(settings.gateways.sweep_seconds, threading.Event()),
+        name="gateway-culler",
+        daemon=True,
+    ).start()
     serve(application, settings.tls)
 
 

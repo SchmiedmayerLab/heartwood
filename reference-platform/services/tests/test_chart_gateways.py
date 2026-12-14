@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""The chart's hosted gateways behind the Gateway API, with the kind overlay that enables them."""
+"""The chart's hosted gateways behind the Gateway API."""
 
 from __future__ import annotations
 
@@ -46,24 +46,27 @@ def _render(*values: str, extra: tuple[str, ...] = ()) -> list[dict[str, Any]]:
 
 @pytest.fixture(scope="module")
 def objects() -> list[dict[str, Any]]:
-    return _render("values-kind.yaml", "values-kind-gateways.yaml")
+    return _render("values-kind.yaml")
 
 
 def _names(objects: list[dict[str, Any]]) -> set[tuple[str, str]]:
     return {(item["kind"], item["metadata"]["name"]) for item in objects}
 
 
-@pytest.mark.parametrize("values", ["values-kind.yaml", "values-gke.yaml"])
-def test_the_hub_path_renders_no_gateway_object(values: str) -> None:
-    objects = _render(values)
-    assert not _names(objects) & _GATEWAY_OBJECTS
+def test_an_operator_gateway_renders_every_gateway_object_but_the_gateway() -> None:
+    # values-gke.yaml leaves the Gateway to the operator.
+    objects = _render("values-gke.yaml")
+    assert _GATEWAY_OBJECTS - _names(objects) == {
+        ("Gateway", "heartwood-sessions"),
+        ("Secret", "heartwood-sessions-tls"),
+    }
     configuration = json.loads(
         _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
     )
-    assert "gateways" not in configuration
+    assert configuration["gateways"]["origin_template"] == "https://{session}.sessions.example.test"
 
 
-def test_the_overlay_configures_the_control_service_to_run_the_gateways(
+def test_the_kind_values_configure_the_control_service_to_run_the_gateways(
     objects: list[dict[str, Any]],
 ) -> None:
     assert _names(objects) >= _GATEWAY_OBJECTS
@@ -79,11 +82,11 @@ def test_the_overlay_configures_the_control_service_to_run_the_gateways(
     )
     assert gateways.trusted_proxy_sources == ("10.244.0.0/16",)
     assert (gateways.limits.idle_seconds, gateways.limits.notice_seconds) == (3600, 300)
-    # Each project of the overlay carries the limits of its tests.
+    # The projects idle and brief carry the limits of their tests.
     merged = {project.id: project.session_limits for project in settings.projects}
-    assert merged["demo"] is None
-    assert merged["other"] is not None
-    assert (merged["other"].idle_seconds, merged["other"].review_seconds) == (120, 120)
+    assert (merged["demo"], merged["other"], merged["small"]) == (None, None, None)
+    assert merged["idle"] is not None
+    assert (merged["idle"].idle_seconds, merged["idle"].review_seconds) == (120, 120)
     assert merged["brief"] is not None
     assert (merged["brief"].maximum_seconds, merged["brief"].notice_seconds) == (420, 300)
     assert str(gateways.activity.certificate_file).startswith("/etc/heartwood-control/activity/")
@@ -168,7 +171,7 @@ def test_the_gateway_ports_admit_only_the_data_plane_and_the_control_service(
     for rule in policy["spec"]["ingress"]:
         for port in rule["ports"]:
             by_port.setdefault(port["port"], []).extend(rule["from"])
-    # The data plane alone, and neither the Hub nor its proxy.
+    # The data plane alone.
     assert by_port[8888] == [
         {
             "namespaceSelector": {
@@ -214,19 +217,14 @@ def test_the_admission_policies_pin_the_session_routes(objects: list[dict[str, A
     (condition,) = pods["spec"]["matchConditions"]
     assert condition["expression"].endswith(":heartwood-control'")
     pod_text = json.dumps(pods["spec"]["validations"])
-    assert "JUPYTERHUB" not in pod_text
-    assert "hub.jupyter.org" not in pod_text
-    hub = _named(objects, "ValidatingAdmissionPolicy", "heartwood-hub-pods")
-    assert "hub.jupyter.org" in json.dumps(hub["spec"]["validations"])
+    assert "'HOME'" in pod_text
     scope = _named(objects, "ValidatingAdmissionPolicy", "heartwood-control-scope")
     assert "'httproutes'" in json.dumps(scope["spec"]["validations"])
 
 
 def test_a_project_carries_its_session_limits() -> None:
     objects = _render(
-        "values-kind.yaml",
-        "values-kind-gateways.yaml",
-        extra=("--set", "projects[0].sessionLimits.idleSeconds=300"),
+        "values-kind.yaml", extra=("--set", "projects[0].sessionLimits.idleSeconds=300")
     )
     text = _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
     assert json.loads(text)["projects"][0]["session_limits"] == {"idle_seconds": 300}
@@ -248,8 +246,6 @@ def test_incomplete_gateway_values_fail_the_rendering(setting: str, message: str
             *_TEMPLATE,
             "--values",
             str(_CHART / "values-kind.yaml"),
-            "--values",
-            str(_CHART / "values-kind-gateways.yaml"),
             "--set-json" if setting.endswith(("{}", "[]")) else "--set",
             setting,
         ],
@@ -310,4 +306,4 @@ def test_the_launch_and_the_culler_use_the_same_session_limits(
     limits = cast(Callable[[str], SessionLimits], calls["LaunchService"][1]["limits"])
     assert calls["GatewayCuller"][0][3] is limits
     assert limits("demo").notice_seconds == 300
-    assert limits("other").idle_seconds == 120
+    assert limits("idle").idle_seconds == 120

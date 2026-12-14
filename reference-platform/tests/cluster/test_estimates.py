@@ -21,15 +21,14 @@ from typing import Any
 import pytest
 from identity import (
     CONTROL,
-    FIRST,
     SESSIONS,
+    delete,
     exchange,
-    launch_url,
+    launch,
     probe,
     request,
     secret,
     sign_in,
-    spawner_token,
 )
 from kube import Cluster
 
@@ -49,27 +48,27 @@ class Researcher:
         self.cluster = cluster
         self.pod = pod
         self.sessions: dict[str, str] = {}
+        self.redirect_uris: dict[str, str] = {}
         self.tokens: dict[str, dict[str, str]] = {}
 
     def launch(self, project: str) -> None:
-        status, launch = request(
-            self.cluster, self.pod, "PUT", launch_url(FIRST, project), spawner_token(self.cluster)
-        )
-        assert status == 200, launch
+        """Launch the session with a console token and sign in at its project client."""
+        launched = launch(self.cluster, self.pod, "researcher-one", project)
         client = {
-            "client_id": launch["client_id"],
+            "client_id": launched["client_id"],
             "client_secret": secret(
-                self.cluster, SESSIONS, f"hw-gw-{launch['session']}", "keycloak-client-secret"
+                self.cluster, SESSIONS, f"hw-gw-{launched['session']}", "keycloak-client-secret"
             ),
         }
         signed_in = sign_in(
             self.cluster,
             self.pod,
             username="researcher-one",
-            redirect_uri=launch["redirect_uri"],
+            redirect_uri=launched["redirect_uri"],
             **client,
         )
-        self.sessions[project] = launch["session"]
+        self.sessions[project] = launched["session"]
+        self.redirect_uris[project] = launched["redirect_uri"]
         self.tokens[project] = {}
         for service in ("control", "data"):
             status, exchanged = exchange(
@@ -126,7 +125,7 @@ def researcher(cluster: Cluster, probe_image: str) -> Iterator[Researcher]:
             yield found
         finally:
             for project in ("demo", "other"):
-                request(cluster, pod, "DELETE", launch_url(FIRST, project), spawner_token(cluster))
+                delete(cluster, pod, "researcher-one", project)
 
 
 def _refusal(result: dict[str, Any]) -> str:

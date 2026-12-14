@@ -18,7 +18,7 @@ from heartwood_platform.control.gateways import GatewayPods
 from heartwood_platform.control.projection import offered, session_view
 from heartwood_platform.control.registry import Project, Session
 from test_control_app import _ALICE, _BOB, _NOW, Platform, _id
-from test_gateways import _LIMITS, SETTINGS
+from test_gateways import _LIMITS
 
 from heartwood.schemas.platform_projection import (
     SESSION_STATE_LABELS,
@@ -42,7 +42,7 @@ _STARTED = "2026-11-19T11:30:00Z"
 
 @pytest.fixture
 def platform(tmp_path: Path) -> Platform:
-    return Platform(tmp_path, gateways=SETTINGS)
+    return Platform(tmp_path)
 
 
 def _projection(platform: Platform, subject: str) -> dict[str, Any]:
@@ -249,13 +249,6 @@ def test_only_a_console_token_reads_the_projection(platform: Platform) -> None:
     response = platform.client.get("/v1/projects", headers=platform.researcher(_ALICE, "demo"))
     assert response.status_code == 403
     assert response.json() == {"error": "the projects of a person need a console token"}
-
-
-def test_without_the_gateways_the_projection_is_not_offered(tmp_path: Path) -> None:
-    platform = Platform(tmp_path)
-    response = platform.client.get("/v1/projects", headers=platform.console(_ALICE))
-    assert response.status_code == 404
-    assert response.json() == {"error": "the control service does not run the session gateways"}
 
 
 def test_a_projection_outside_its_schema_is_refused_without_its_content(

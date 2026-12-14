@@ -9,9 +9,9 @@
 The commands run in a pod of the hosted gateway image, which holds the Heartwood command
 line, in heartwood-sessions, under a pseudo-terminal that Python's ``pty`` module opens,
 as a person's terminal would. Routine commands use the in-memory mode in the pod.
-Curl in a probe pod uses the cookie jar of a ``hub.Browser`` to confirm each device grant.
+Curl in a probe pod uses the cookie jar of a ``browser.Browser`` to confirm each device grant.
 A browser with a live Keycloak session confirms the grant without the password.
-The gateways overlay sets the recent sign-in bound to 60 seconds.
+values-kind.yaml sets the recent sign-in bound to 60 seconds.
 """
 
 from __future__ import annotations
@@ -26,8 +26,8 @@ from typing import Any
 
 import console
 import pytest
+from browser import Browser
 from console import CONSOLE
-from hub import Browser
 from identity import (
     CONTROL,
     FIRST,
@@ -35,6 +35,7 @@ from identity import (
     PLATFORM,
     SESSIONS,
     approve_device_code,
+    console_token,
     device_sign_in,
     load_researcher_identifiers,
     probe,
@@ -43,7 +44,6 @@ from identity import (
 )
 from kube import PROBE_CA, Cluster
 from test_console_sign_in import _bound, _served, _waiting_request
-from test_platform_operations import _console_token
 
 _ISSUER = f"{KEYCLOAK}/realms/heartwood"
 _POD = "hw-platform-commands"
@@ -58,9 +58,6 @@ _PROMPT = "Type yes to confirm: "
 
 @pytest.fixture(scope="module")
 def pod(cluster: Cluster, probe_image: str) -> Iterator[str]:
-    result = cluster.kubectl("get", f"--namespace={PLATFORM}", "deployment", "heartwood-console")
-    if result.returncode:
-        pytest.skip("the chart was installed without the console")
     load_researcher_identifiers(cluster)
     with probe(cluster, "hw-platform-commands-probe", probe_image) as name:
         yield name
@@ -74,8 +71,6 @@ def terminal(cluster: Cluster) -> Iterator[str]:
     )
     assert result.returncode == 0, result.stderr
     configuration = json.loads(json.loads(result.stdout)["data"]["configuration.json"])
-    if "gateways" not in configuration:
-        pytest.skip("the control service does not run the session gateways")
     image = configuration["gateways"]["image"]
     pod = {
         "apiVersion": "v1",
@@ -211,7 +206,7 @@ def _until(description: str, check: Callable[[], bool], timeout: float) -> None:
 
 def _journal(cluster: Cluster, pod: str) -> list[dict[str, Any]]:
     status, answer = request(
-        cluster, pod, "GET", f"{CONTROL}/v1/journal", _console_token(cluster, pod)
+        cluster, pod, "GET", f"{CONTROL}/v1/journal", console_token(cluster, pod)
     )
     assert status == 200, answer
     entries = answer["entries"]

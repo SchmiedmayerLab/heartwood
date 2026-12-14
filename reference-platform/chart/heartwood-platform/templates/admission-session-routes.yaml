@@ -17,7 +17,6 @@ pod. ReferenceGrants, which would let routes of other namespaces reach these Ser
 other route kinds and Gateways are refused there.
 */ -}}
 {{- $gateways := .Values.control.gateways -}}
-{{- if $gateways.enabled }}
 {{- $parent := $gateways.gateway -}}
 {{- $sessions := .Values.sessions.namespace -}}
 {{- $service := include "heartwood.gatewayService" . -}}
@@ -129,4 +128,3 @@ metadata:
 spec:
   policyName: heartwood-session-routes
   validationActions: [Deny]
-{{- end }}
