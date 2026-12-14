@@ -46,6 +46,22 @@ docs = [
 worker = [{ name = "openhands-agent-server", path = "vendor/runtime-wheels/openhands_agent_server-1.62.0+heartwood.6-py3-none-any.whl" }]
 
 [[package]]
+name = "a2ui-core"
+version = "0.7.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "babel" },
+    { name = "jsonschema" },
+    { name = "pydantic" },
+    { name = "referencing" },
+    { name = "regex" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/1c/f1/8faa8e814c6990616dd8b0706434fc95246ac07215951f7cc9ee07546715/a2ui_core-0.7.1.tar.gz", hash = "sha256:796b65007cb2ae7e45823503003216afca397beeb0a21aac5c5c82fe4f674a71", size = 423792, upload-time = "2026-11-23T18:52:56.1Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2d/75/cd3ab128cdaeda54ab973a72126d93ad9756e287a31a19d35d5e5ea4f525/a2ui_core-0.7.1-py3-none-any.whl", hash = "sha256:ac7dab01d40f4a172ce8bec3b8695d06515fd4ea56511b38f83eb7291a30671e", size = 324967, upload-time = "2026-11-23T18:52:53.535Z" },
+]
+
+[[package]]
 name = "agent-client-protocol"
 version = "0.12.1"
 source = { registry = "https://pypi.org/simple" }
@@ -2030,7 +2046,7 @@ dependencies = [
     { name = "heartwood-core-adapter" },
     { name = "heartwood-model-policy" },
     { name = "heartwood-persistence" },
-    { name = "heartwood-schemas" },
+    { name = "heartwood-schemas", extra = ["a2ui"] },
     { name = "heartwood-session" },
     { name = "heartwood-skills" },
     { name = "httpx" },
@@ -2064,7 +2080,7 @@ requires-dist = [
     { name = "heartwood-core-adapter", editable = "packages/core-adapter" },
     { name = "heartwood-model-policy", editable = "packages/model-policy" },
     { name = "heartwood-persistence", editable = "packages/persistence" },
-    { name = "heartwood-schemas", editable = "packages/schemas" },
+    { name = "heartwood-schemas", extras = ["a2ui"], editable = "packages/schemas" },
     { name = "heartwood-session", editable = "packages/session" },
     { name = "heartwood-skills", editable = "packages/skills" },
     { name = "httpx", specifier = "==0.29.0" },
@@ -2142,11 +2158,18 @@ dependencies = [
     { name = "pydantic" },
 ]
 
+[package.optional-dependencies]
+a2ui = [
+    { name = "a2ui-core" },
+]
+
 [package.metadata]
 requires-dist = [
+    { name = "a2ui-core", marker = "extra == 'a2ui'", specifier = "==0.7.1" },
     { name = "packaging", specifier = "==26.4" },
     { name = "pydantic", specifier = ">=2.12" },
 ]
+provides-extras = ["a2ui"]
 
 [[package]]
 name = "heartwood-session"

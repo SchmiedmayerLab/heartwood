@@ -553,9 +553,11 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "a2ui-core", marker = "extra == 'a2ui'", specifier = "==0.7.1" },
     { name = "packaging", specifier = "==26.4" },
     { name = "pydantic", specifier = ">=2.12" },
 ]
+provides-extras = ["a2ui"]
 
 [[package]]
 name = "httpcore"

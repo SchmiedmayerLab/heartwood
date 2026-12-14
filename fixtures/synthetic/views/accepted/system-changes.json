@@ -1,0 +1,74 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "system"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "changes",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "heading",
+            "table",
+            "change"
+          ]
+        },
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": "Platform changes"
+        },
+        {
+          "id": "table",
+          "component": "Table",
+          "columns": [
+            {
+              "key": "operation",
+              "label": "Change"
+            },
+            {
+              "key": "state",
+              "label": "State"
+            },
+            {
+              "key": "decided",
+              "label": "Decided",
+              "type": "boolean"
+            }
+          ],
+          "rows": {
+            "@path": "/changes"
+          }
+        },
+        {
+          "id": "change",
+          "component": "Reference",
+          "target": {
+            "kind": "operation",
+            "id": "operation-0001"
+          },
+          "title": "Allocation increase"
+        }
+      ],
+      "dataModel": {
+        "changes": [
+          {
+            "operation": "allocation.increase",
+            "state": "approved",
+            "decided": true
+          },
+          {
+            "operation": "membership.invite",
+            "state": "pending",
+            "decided": false
+          }
+        ]
+      }
+    }
+  }
+}

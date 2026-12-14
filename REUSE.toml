@@ -50,6 +50,15 @@ SPDX-License-Identifier = "MIT"
 # Preserve the imported upstream files byte-for-byte.
 [[annotations]]
 path = [
+    "packages/schemas/tests/fixtures/a2ui-v1.0/*.json",
+    "packages/schemas/tests/fixtures/a2ui-v1.0/LICENSE.txt",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2024 Google LLC"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = [
     "packages/schemas/src/heartwood/schemas/upstream/mcp-tasks.schema.json",
     "packages/schemas/src/heartwood/schemas/upstream/mcp-tasks.LICENSE.txt",
 ]

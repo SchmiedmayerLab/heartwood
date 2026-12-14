@@ -1,0 +1,141 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "system"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "members",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "heading",
+            "table",
+            "invite_card"
+          ]
+        },
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": "Members"
+        },
+        {
+          "id": "table",
+          "component": "Table",
+          "columns": [
+            {
+              "key": "name",
+              "label": "Name"
+            },
+            {
+              "key": "role",
+              "label": "Role"
+            },
+            {
+              "key": "active",
+              "label": "Active",
+              "type": "boolean"
+            }
+          ],
+          "rows": {
+            "@path": "/members"
+          }
+        },
+        {
+          "id": "invite_card",
+          "component": "Card",
+          "child": "invite_form",
+          "title": "Invite a member"
+        },
+        {
+          "id": "invite_form",
+          "component": "Column",
+          "children": [
+            "invite_name",
+            "invite_role",
+            "invite_reason",
+            "invite"
+          ]
+        },
+        {
+          "id": "invite_name",
+          "component": "TextField",
+          "label": "Display name",
+          "value": {
+            "@path": "/invite/name"
+          }
+        },
+        {
+          "id": "invite_role",
+          "component": "ChoicePicker",
+          "label": "Role",
+          "options": [
+            {
+              "label": "Researcher",
+              "value": "researcher"
+            },
+            {
+              "label": "Owner",
+              "value": "owner"
+            }
+          ],
+          "value": {
+            "@path": "/invite/role"
+          }
+        },
+        {
+          "id": "invite_reason",
+          "component": "TextField",
+          "label": "Reason",
+          "value": {
+            "@path": "/invite/reason"
+          },
+          "variant": "longText"
+        },
+        {
+          "id": "invite",
+          "component": "Control",
+          "label": "Review invitation",
+          "request": {
+            "kind": "platform-change",
+            "operation": "membership.invite",
+            "arguments": {
+              "display_name": {
+                "@path": "/invite/name"
+              },
+              "role": {
+                "@path": "/invite/role"
+              }
+            },
+            "reason": {
+              "@path": "/invite/reason"
+            }
+          }
+        }
+      ],
+      "dataModel": {
+        "members": [
+          {
+            "name": "Researcher A",
+            "role": "owner",
+            "active": true
+          },
+          {
+            "name": "Researcher B",
+            "role": "researcher",
+            "active": false
+          }
+        ],
+        "invite": {
+          "role": [
+            "researcher"
+          ]
+        }
+      }
+    }
+  }
+}

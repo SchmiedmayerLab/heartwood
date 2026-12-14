@@ -6,6 +6,9 @@ SPDX-License-Identifier: MIT
 
 # Glossary
 
+**A2UI**
+: A declarative user-interface format in which an agent or service sends JSON messages that name components from a catalog; Heartwood accepts only its restricted [view profile](../architecture/views.md).
+
 **Action set**
 : One or more tool calls from a single OpenHands confirmation callback, decided together; an approval binds the complete ordered set and its arguments.
 
@@ -123,11 +126,17 @@ SPDX-License-Identifier: MIT
 **Ingress**
 : The validated network route through which a browser or API client reaches the Heartwood gateway, such as direct loopback, a Jupyter proxy, or an explicitly trusted platform proxy.
 
+**Interface view**
+: A declarative A2UI document of the profile `heartwood.view.v1` that the terminal, browser, and notebook render with trusted code; its record names whether Heartwood, the agent, or a platform service produced it.
+
 **Isolated worker**
 : The researcher-facing name for a managed worker; sessions that run in one can use `review-outside-effects`.
 
 **JSON Lines**
 : A text format that stores one JSON value on each line so records can be appended and processed incrementally.
+
+**JSON Pointer**
+: A string such as `/rows/0/name` that names one value inside a JSON document; view bindings and refusal locations use it.
 
 **JSON Web Token (JWT)**
 : A signed token that carries claims such as issuer, audience, subject and expiry; platform services verify it before acting on a request.

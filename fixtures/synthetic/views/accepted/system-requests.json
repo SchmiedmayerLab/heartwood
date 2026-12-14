@@ -1,0 +1,123 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "system"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "requests",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "heading",
+            "queue"
+          ]
+        },
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": "Requests awaiting a decision"
+        },
+        {
+          "id": "queue",
+          "component": "List",
+          "children": {
+            "componentId": "request_card",
+            "path": "/requests"
+          }
+        },
+        {
+          "id": "request_card",
+          "component": "Card",
+          "child": "request_body",
+          "title": {
+            "@path": "title"
+          }
+        },
+        {
+          "id": "request_body",
+          "component": "Column",
+          "children": [
+            "request_facts",
+            "request_status",
+            "decision_row"
+          ]
+        },
+        {
+          "id": "request_facts",
+          "component": "Facts",
+          "items": [
+            {
+              "label": "Requester",
+              "value": {
+                "@path": "requester"
+              }
+            },
+            {
+              "label": "Reason",
+              "value": {
+                "@path": "reason"
+              }
+            }
+          ]
+        },
+        {
+          "id": "request_status",
+          "component": "Status",
+          "state": "pending",
+          "label": "Awaiting owner decision"
+        },
+        {
+          "id": "decision_row",
+          "component": "Row",
+          "children": [
+            "approve",
+            "deny"
+          ]
+        },
+        {
+          "id": "approve",
+          "component": "Control",
+          "label": "Review approval",
+          "request": {
+            "kind": "platform-change",
+            "operation": "request.approve",
+            "arguments": {
+              "request_id": {
+                "@path": "id"
+              }
+            }
+          }
+        },
+        {
+          "id": "deny",
+          "component": "Control",
+          "label": "Review denial",
+          "request": {
+            "kind": "platform-change",
+            "operation": "request.deny",
+            "arguments": {
+              "request_id": {
+                "@path": "id"
+              }
+            }
+          }
+        }
+      ],
+      "dataModel": {
+        "requests": [
+          {
+            "id": "request-0001",
+            "title": "Extend GPU allocation",
+            "requester": "Researcher B",
+            "reason": "Second training run for the synthetic model."
+          }
+        ]
+      }
+    }
+  }
+}
