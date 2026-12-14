@@ -85,35 +85,38 @@ def test_openhands_capability_failures_are_safe(
     assert "sensitive" not in str(captured.value)
 
 
-def test_openhands_subscription_registry_is_the_model_source(
+def test_subscription_models_come_from_the_installed_openhands_registry() -> None:
+    from openhands.sdk.llm import OPENAI_CODEX_MODELS
+
+    models = openai_subscription_models()
+
+    assert models
+    assert set(models) == set(OPENAI_CODEX_MODELS)
+    assert len(models) == len(OPENAI_CODEX_MODELS)
+
+
+def test_subscription_models_have_a_stable_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    provider = SimpleNamespace(
-        available_models=(
-            SimpleNamespace(id="gpt-current"),
-            SimpleNamespace(id="gpt-compact"),
-        )
-    )
     monkeypatch.setattr(
         "heartwood.gateway._openhands_models.import_module",
         lambda _name: SimpleNamespace(
-            get_acp_provider=lambda provider_id: provider if provider_id == "codex" else None
+            OPENAI_CODEX_MODELS=frozenset({"gpt-current", "gpt-compact", "gpt-10", "gpt-9"})
         ),
     )
 
-    assert openai_subscription_models() == ("gpt-current", "gpt-compact")
+    assert openai_subscription_models() == ("gpt-10", "gpt-9", "gpt-compact", "gpt-current")
 
 
-@pytest.mark.parametrize("failure", ["missing-provider", "import-error"])
+@pytest.mark.parametrize("failure", ["missing-registry", "import-error"])
 def test_openhands_subscription_registry_fails_closed(
     failure: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if failure == "missing-provider":
-        module = SimpleNamespace(get_acp_provider=lambda _provider_id: None)
+    if failure == "missing-registry":
         monkeypatch.setattr(
             "heartwood.gateway._openhands_models.import_module",
-            lambda _name: module,
+            lambda _name: SimpleNamespace(),
         )
     else:
 

@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Collection
 from importlib import import_module
 from typing import Literal, Protocol, cast
 
@@ -27,20 +27,8 @@ class _ModelFeatureModule(Protocol):
         """Return OpenHands' capabilities for one model."""
 
 
-class _ProviderModel(Protocol):
-    id: str
-
-
-class _AcpProvider(Protocol):
-    available_models: Sequence[_ProviderModel]
-
-
-class _AcpProviderModule(Protocol):
-    def get_acp_provider(
-        self,
-        provider_id: str,
-    ) -> _AcpProvider | None:
-        """Return one OpenHands ACP provider."""
+class _SubscriptionModelModule(Protocol):
+    OPENAI_CODEX_MODELS: Collection[str]
 
 
 def model_uses_responses_api(model: str) -> bool:
@@ -78,19 +66,14 @@ def request_endpoint_for_model(
 
 
 def openai_subscription_models() -> tuple[str, ...]:
-    """Return the ordered Codex model registry supplied by OpenHands."""
+    """Return the Codex models OpenHands accepts for a ChatGPT subscription, by identifier."""
     prepare_openhands_import()
     try:
-        module = cast(
-            _AcpProviderModule,
-            import_module("openhands.sdk.settings.acp_providers"),
-        )
-        provider = module.get_acp_provider("codex")
-        if provider is None:
-            raise OpenHandsModelError("OpenHands does not provide the ChatGPT model registry")
-        return tuple(str(model.id) for model in provider.available_models)
-    except OpenHandsModelError:
-        raise
+        module = cast(_SubscriptionModelModule, import_module("openhands.sdk.llm"))
+        # OpenHands publishes the registry as a set, whose iteration order differs between
+        # processes. The identifiers are sorted so that every interface and restart lists
+        # the same sequence; the set carries no preference that an order could express.
+        return tuple(sorted(str(model) for model in module.OPENAI_CODEX_MODELS))
     except Exception as error:
         raise OpenHandsModelError(
             "OpenHands does not provide the ChatGPT model registry"
