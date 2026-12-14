@@ -59,6 +59,7 @@ from heartwood_platform.control.inference import InferenceSetupError
 from heartwood_platform.control.invitations import RedemptionBody, RedemptionRefusedError
 from heartwood_platform.control.journal import JournalIntegrityError
 from heartwood_platform.control.launch import (
+    GatewaysOwnedError,
     LaunchService,
     NoClientError,
     NoSessionError,
@@ -203,6 +204,8 @@ def create_app(
                 return _error(404, "no session")
             except UnknownProjectError:
                 return _error(404, "unknown project")
+            except GatewaysOwnedError:
+                return _error(409, "the control service runs the session gateways")
             except NoClientError:
                 return _error(409, "the project has no client yet")
             except InsufficientBudgetError:

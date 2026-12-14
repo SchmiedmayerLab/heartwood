@@ -39,6 +39,7 @@ from heartwood_platform.control.__main__ import Settings
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
+from heartwood_platform.control.gateways import GatewayPods, GatewayPodSettings
 from heartwood_platform.control.inference import ManagedInference, RouteModel, SessionRoute
 from heartwood_platform.control.invitations import InvitationPolicy, Invitations
 from heartwood_platform.control.journal import Journal
@@ -125,6 +126,7 @@ class Platform:
         prices: PriceSheet | None = None,
         *,
         grants: dict[str, MountedDataset] | None = None,
+        gateways: GatewayPodSettings | None = None,
     ) -> None:
         self.key = SigningKey()
         self.keycloak = FakeKeycloak()
@@ -213,6 +215,12 @@ class Platform:
                 "hw-gateways",
                 "heartwood-sessions",
                 clock=lambda: _NOW,
+            ),
+            gateways=None
+            if gateways is None
+            # A launch that waits for a stopping pod does not sleep in tests.
+            else GatewayPods(
+                Kubernetes(self.kubernetes.client()), gateways, sleep=lambda _seconds: None
             ),
         )
         self.journal = Journal(directory / "control.sqlite3")
@@ -688,6 +696,9 @@ def test_deletion_during_a_launch_waits_and_then_removes_everything(tmp_path: Pa
         def write_gateway_secret(self, session: str, files: dict[str, str]) -> None:
             del session, files
             events.append("secret written")
+
+        def remove_gateway_secret(self, session: str) -> None:
+            del session
 
         def remove(self, session: str) -> None:
             del session

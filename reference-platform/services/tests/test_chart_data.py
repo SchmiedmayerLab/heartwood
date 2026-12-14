@@ -20,6 +20,8 @@ import pytest
 import yaml
 from heartwood_platform.common.bucket_policies import PolicySettings, bucket_policy
 from heartwood_platform.control.__main__ import Settings as ControlSettings
+from heartwood_platform.control.__main__ import project_limits
+from heartwood_platform.control.idle import SessionLimits
 from heartwood_platform.data.__main__ import Settings
 from heartwood_platform.data.seed import SeedSettings
 from test_chart import _CHART, _TEMPLATE, _named, _render
@@ -429,3 +431,49 @@ def test_without_a_mounted_dataset_no_pod_is_mutated(objects: list[dict[str, Any
     kinds = {item["kind"] for item in objects}
     assert not kinds & {"MutatingAdmissionPolicy", "MutatingAdmissionPolicyBinding"}
     assert not [item for item in objects if item["metadata"].get("namespace") == "mount-s3"]
+
+
+def test_project_session_limits_follow_the_deployment_limits_field_by_field(
+    objects: list[dict[str, Any]],
+) -> None:
+    configuration = json.loads(
+        _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    )
+    configuration["projects"][0]["session_limits"] = {"idle_seconds": 120}
+    with pytest.raises(ValueError, match="session_limits need the gateways setting"):
+        ControlSettings.model_validate_json(json.dumps(configuration))
+
+    configuration["gateways"] = {
+        "image": "registry.example.test/hosted@sha256:" + "2" * 64,
+        "origin_template": "https://{session}.sessions.example.test",
+        "parent": {"name": "heartwood", "namespace": "heartwood-platform"},
+        "trusted_proxy_sources": ["10.244.0.0/16"],
+        "resources": {},
+        "init_resources": {},
+        "storage_capacity": "10Gi",
+        "activity": {
+            "certificate_file": "/run/activity/tls.crt",
+            "key_file": "/run/activity/tls.key",
+            "ca_file": "/run/activity/ca.crt",
+        },
+        "limits": {"maximum_seconds": 7200, "review_seconds": None},
+    }
+    settings = ControlSettings.model_validate_json(json.dumps(configuration))
+    assert settings.gateways is not None
+    limits = project_limits(settings.gateways, settings.projects)
+    project = settings.projects[0].id
+    assert limits(project) == SessionLimits(
+        idle_seconds=120, review_seconds=None, maximum_seconds=7200, drain_grace_seconds=300
+    )
+    assert limits("created-at-runtime") == SessionLimits(
+        idle_seconds=3600, review_seconds=None, maximum_seconds=7200, drain_grace_seconds=300
+    )
+    # A project's fields are checked only together with the deployment's.
+    configuration["gateways"]["limits"] = {"drain_grace_seconds": 0}
+    configuration["projects"][0]["session_limits"] = {"maximum_seconds": 27 * 86_400}
+    ControlSettings.model_validate_json(json.dumps(configuration))
+    # A project's fields that break the bound together with the deployment's are refused.
+    configuration["gateways"]["limits"] = {"drain_grace_seconds": 86_400}
+    configuration["projects"][0]["session_limits"] = {"maximum_seconds": 26 * 86_400 + 1}
+    with pytest.raises(ValueError, match="exceed 27 days"):
+        ControlSettings.model_validate_json(json.dumps(configuration))

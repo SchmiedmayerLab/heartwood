@@ -76,6 +76,7 @@ def _operation(kind: str, actor: str) -> dict[str, Any]:
         "role.set": {"kind": kind, "project": "demo", "researcher": _id(_TARGET), "role": "owner"},
         "allocation.set": {"kind": kind, "project": "demo", "category": "inference", "amount": "7"},
         "session.launch": {"kind": kind, "project": "demo", "researcher": _id(actor)},
+        "session.stop": {"kind": kind, "project": "demo", "researcher": _id(actor)},
         "session.delete": {"kind": kind, "project": "demo", "researcher": _id(actor)},
     }
     return operations[kind]
@@ -183,7 +184,7 @@ def test_every_role_and_token_kind_is_decided_for_every_kind(
 def test_a_member_cannot_act_on_another_members_session(platform_demo: Platform) -> None:
     platform = platform_demo
     platform.launch(_BOB, "demo")
-    for kind in ("session.launch", "session.delete"):
+    for kind in ("session.launch", "session.stop", "session.delete"):
         response = platform.client.post(
             "/v1/operations",
             json=_operation(kind, _BOB),
@@ -277,9 +278,7 @@ def test_invalid_operations_are_refused_before_authorization(platform_demo: Plat
         {"kind": "member.invite", "project": "demo", "email": "no address"},
         {"kind": "member.invite", "project": "demo", "role": "administrator"},
         {"kind": "role.set", "project": "demo", "researcher": _id(_BOB), "role": "administrator"},
-        {"kind": "session.delete", "project": "demo", "subject": _BOB},
-        # Stopping a session is not a direct operation.
-        {"kind": "session.stop", "project": "demo"},
+        {"kind": "session.stop", "project": "demo", "subject": _BOB},
         {"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "-1"},
     ):
         response = platform.client.post(
@@ -397,22 +396,35 @@ def test_membership_is_read_only_by_services_that_read_launch_contexts(
         )
 
 
-def test_a_relaunch_keeps_the_session_and_a_deletion_removes_it(platform_demo: Platform) -> None:
+def test_a_session_stops_until_its_next_launch(platform_demo: Platform) -> None:
     platform = platform_demo
     session = platform.launch(_ALICE, "demo")["session"]
 
-    launched = _run(platform, _ALICE, kind="session.launch", project="demo")
+    stopped = _run(platform, _ALICE, kind="session.stop", project="demo")
 
-    assert launched.json() == {"sequence": 1, "outcome": "applied", "session": session}
+    assert stopped.status_code == 200
+    assert f"hw-gw-{session}" not in platform.kubernetes.kind("Secret", "heartwood-sessions")
+    assert platform.keycloak.by_client_id("hw-proj-demo")["redirectUris"] == []
+    assert platform.registry.session(_ALICE, "demo") is not None
+    assert session not in platform.inference.settlements
+    assert platform.ledger.held(f"session:{session}") is not None
+    launched = _run(platform, _ALICE, kind="session.launch", project="demo")
+    assert launched.json() == {"sequence": 3, "outcome": "applied", "session": session}
     assert f"hw-gw-{session}" in platform.kubernetes.kind("Secret", "heartwood-sessions")
     deleted = _run(platform, _ALICE, kind="session.delete", project="demo")
     assert deleted.status_code == 200
     assert platform.registry.session(_ALICE, "demo") is None
+    missing = _run(platform, _ALICE, kind="session.stop", project="demo")
+    assert missing.status_code == 404
     assert [entry["outcome"] for entry in platform.journal.entries()] == [
         "accepted",
         "applied",
         "accepted",
         "applied",
+        "accepted",
+        "applied",
+        "accepted",
+        "refused",
     ]
 
 
@@ -436,7 +448,7 @@ def test_the_values_mode_refuses_registry_changes_and_keeps_sessions_available(
         )
         assert response.status_code == 403
         assert response.json() == {"error": "the registry follows the chart values"}
-    for kind in ("session.launch", "session.delete"):
+    for kind in ("session.launch", "session.stop", "session.delete"):
         response = _run(platform, _ALICE, kind=kind, project="demo")
         assert response.status_code == 200, response.text
     assert platform.registry.is_member(_BOB, "demo")

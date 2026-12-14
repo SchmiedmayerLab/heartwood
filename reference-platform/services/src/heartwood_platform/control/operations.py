@@ -30,9 +30,10 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from heartwood_platform.common.tokens import ConsoleUser, Researcher
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
+from heartwood_platform.control.idle import StopReason
 from heartwood_platform.control.invitations import InvitationRedeemedError, Invitations, Issued
 from heartwood_platform.control.journal import Channel, Journal, Outcome
-from heartwood_platform.control.launch import LaunchService
+from heartwood_platform.control.launch import LaunchService, NoSessionError
 from heartwood_platform.control.litellm import InferenceGatewayError
 from heartwood_platform.control.openshell import ProviderError
 from heartwood_platform.control.registry import (
@@ -130,6 +131,12 @@ class LaunchSession(_SessionOperation):
     kind: Literal["session.launch"]
 
 
+class StopSession(_SessionOperation):
+    """Stop a session's gateway until its next launch, keeping its volumes and namespace."""
+
+    kind: Literal["session.stop"]
+
+
 class DeleteSession(_SessionOperation):
     """Remove a session with its namespace, keys and reservation."""
 
@@ -145,6 +152,7 @@ Operation = Annotated[
     | SetRole
     | SetAllocation
     | LaunchSession
+    | StopSession
     | DeleteSession,
     Field(discriminator="kind"),
 ]
@@ -157,6 +165,7 @@ Kind = Literal[
     "role.set",
     "allocation.set",
     "session.launch",
+    "session.stop",
     "session.delete",
 ]
 KINDS: tuple[Kind, ...] = (
@@ -168,6 +177,7 @@ KINDS: tuple[Kind, ...] = (
     "role.set",
     "allocation.set",
     "session.launch",
+    "session.stop",
     "session.delete",
 )
 # Kinds that change projects, members, roles or allocations, which follow the chart
@@ -184,7 +194,7 @@ REGISTRY_KINDS: frozenset[str] = frozenset(
     }
 )
 # Kinds that act outside the database after they are decided.
-_ACTING_KINDS = frozenset({"member.remove", "session.launch", "session.delete"})
+_ACTING_KINDS = frozenset({"member.remove", "session.launch", "session.stop", "session.delete"})
 _ADMINISTRATOR_KINDS = frozenset({"project.create", "allocation.set"})
 _OWNER_KINDS = frozenset(
     {"member.invite", "invitation.revoke", "invitation.replace", "member.remove", "role.set"}
@@ -403,6 +413,51 @@ class Operations:
         assert isinstance(operation, _SessionOperation)
         return self._session(operation, target, complete)
 
+    def platform_stop(self, subject: str, project: str, reason: StopReason, pod: str) -> bool:
+        """Stop a session's gateway with the platform as actor, journaled like a person's stop.
+
+        The accepted entry and the outcome entry carry the actor ``platform``, the channel
+        ``platform`` and the rule that stopped the gateway as their reason. Only the pod
+        with the UID ``pod``, which the rule judged, is stopped; a stop of a gateway that
+        was replaced meanwhile is refused. Return whether the gateway was stopped. The
+        entries name the session.
+        """
+        found = self._registry.session(subject, project)
+        recorded = {
+            "kind": "session.stop",
+            "project": project,
+            "researcher": self._researcher_id(subject),
+        }
+
+        def append(outcome: Outcome, decision: int | None = None, why: str = reason) -> int:
+            with self._registry.change() as state:
+                entry = self._journal.append(
+                    state.connection,
+                    recorded_at=self._clock(),
+                    actor="platform",
+                    channel="platform",
+                    operation=recorded,
+                    outcome=outcome,
+                    reason=why,
+                    decision=decision,
+                    session=None if found is None else found.id,
+                )
+            sequence = entry["sequence"]
+            assert isinstance(sequence, int)
+            return sequence
+
+        accepted = append("accepted")
+        try:
+            self._launches.stop(subject, project, pod=pod)
+        except NoSessionError:
+            append("refused", accepted, "the gateway was stopped or replaced")
+            return False
+        except BaseException:
+            append("failed", accepted)
+            raise
+        append("applied", accepted)
+        return True
+
     def _refusal(
         self,
         operation: Operation,
@@ -529,9 +584,18 @@ class Operations:
         details: dict[str, object] = {}
         try:
             if isinstance(operation, LaunchSession):
-                details["session"] = self._launches.prepare(subject, operation.project).session
+                session = self._launches.launch(subject, operation.project).session
+                details["session"] = session
+                origin = self._launches.origin(session)
+                if origin is not None:
+                    details["origin"] = origin
+            elif isinstance(operation, StopSession):
+                self._launches.stop(subject, operation.project)
             else:
                 self._launches.delete(subject, operation.project)
+        except NoSessionError:
+            complete("refused", "no session")
+            raise OperationRefusedError(404, "no session") from None
         except NotAMemberError:
             complete("refused", "not a member of the project")
             raise OperationRefusedError(403, "not a member of the project") from None

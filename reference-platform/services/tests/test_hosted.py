@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from heartwood_platform.control.hosted import (
+    ActivityListener,
     HostedGateway,
     HostedGatewaySettings,
     _table,
@@ -321,3 +322,35 @@ def test_hosted_manifest_carries_node_bound_image_evidence(monkeypatch: pytest.M
     }
     monkeypatch.setitem(HOSTED["worker"], "runtime_images", images)
     assert tomllib.loads(_files()["deployment.toml"])["worker"]["runtime_images"] == images
+
+
+def test_a_gateway_of_the_control_service_serves_the_activity_listener() -> None:
+    supervisor, sandbox = sandbox_digests(_OBJECTS.read_text(encoding="utf-8"))
+    gateway = HostedGateway(
+        HostedGatewaySettings.model_validate(HOSTED),
+        issuer="https://keycloak.example.test/realms/heartwood",
+        supervisor=supervisor,
+        sandbox=sandbox,
+        models=MODELS,
+        activity=ActivityListener(8444, "CN=heartwood-control,O=Heartwood", "activity CA"),
+    )
+    files = gateway.files(
+        session="abc123",
+        subject="6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001",
+        client_id="hw-proj-demo",
+        namespace="hw-s-abc123",
+        launch_context=_LAUNCH,
+    )
+    # The listener presents the gateway's serving certificate, whose names the control
+    # service verifies, and accepts the control service's client certificate alone.
+    assert tomllib.loads(files["deployment.toml"])["activity_listener"] == {
+        "host": "0.0.0.0",
+        "port": 8444,
+        "certificate_file": "/etc/heartwood/deployment/gateway-tls.crt",
+        "key_file": "/etc/heartwood/deployment/gateway-tls.key",
+        "client_ca_file": "/etc/heartwood/deployment/activity-ca.crt",
+        "client_subject": "CN=heartwood-control,O=Heartwood",
+    }
+    assert files["activity-ca.crt"] == "activity CA"
+    assert "activity_listener" not in tomllib.loads(_files()["deployment.toml"])
+    assert "activity-ca.crt" not in _files()

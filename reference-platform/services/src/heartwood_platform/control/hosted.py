@@ -22,6 +22,7 @@ import hashlib
 import json
 import re
 import uuid
+from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -197,6 +198,20 @@ def _control_destination(origin: str) -> str:
     )
 
 
+@dataclass(frozen=True)
+class ActivityListener:
+    """The activity listener that a gateway serves for the control service.
+
+    The listener presents the gateway's serving certificate and accepts only a client
+    certificate from ``client_ca`` with exactly ``client_subject``.
+    """
+
+    port: int
+    client_subject: str
+    # The authority of the control service's client certificate, in PEM form.
+    client_ca: str = field(repr=False)
+
+
 class HostedGateway:
     """Render the files of the hosted gateway of one session."""
 
@@ -208,12 +223,15 @@ class HostedGateway:
         supervisor: str,
         sandbox: str,
         models: tuple[RouteModel, ...],
+        activity: ActivityListener | None = None,
     ) -> None:
         """Configure gateways for ``issuer`` and the OpenShell images of the sessions.
 
-        ``models`` are the models of the route, which the manifest declares.
+        ``models`` are the models of the route, which the manifest declares. With
+        ``activity``, each gateway serves the activity listener.
         """
         self._settings = settings
+        self._activity = activity
         self._models = models
         self._issuer = issuer
         self._supervisor = supervisor
@@ -396,6 +414,19 @@ class HostedGateway:
                 _control_destination(settings.control_url),
                 "" if settings.data_url is None else _catalog_destination(settings.data_url),
                 "" if settings.jobs_url is None else _jobs_destination(settings.jobs_url),
+                ""
+                if self._activity is None
+                else _table(
+                    "activity_listener",
+                    {
+                        "host": "0.0.0.0",
+                        "port": self._activity.port,
+                        "certificate_file": f"{_DEPLOYMENT}/gateway-tls.crt",
+                        "key_file": f"{_DEPLOYMENT}/gateway-tls.key",
+                        "client_ca_file": f"{_DEPLOYMENT}/activity-ca.crt",
+                        "client_subject": self._activity.client_subject,
+                    },
+                ),
             ]
         )
         # The token file and the cluster CA come from the pod's projected ServiceAccount
@@ -427,4 +458,5 @@ class HostedGateway:
             "kubeconfig": json.dumps(kubeconfig, indent=2) + "\n",
             "worker-policy.json": policy,
             "launch-context.json": launch_context.model_dump_json(),
+            **({} if self._activity is None else {"activity-ca.crt": self._activity.client_ca}),
         }

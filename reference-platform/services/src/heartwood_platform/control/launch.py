@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ from pydantic import BaseModel, ConfigDict
 from heartwood.schemas import PlatformLaunchContext
 from heartwood_platform.control.budgets import InsufficientBudgetError, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
+from heartwood_platform.control.gateways import GatewayPods
 from heartwood_platform.control.hosted import HostedGateway
 from heartwood_platform.control.inference import SessionRoute
 from heartwood_platform.control.keycloak import project_client
@@ -35,6 +37,8 @@ from heartwood_platform.control.project_data import (
 )
 from heartwood_platform.control.registry import NotAMemberError, Project, Registry, Session
 from heartwood_platform.control.sessions import ProvisionedSession, SessionError
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class ProjectClients(Protocol):
@@ -64,6 +68,9 @@ class SessionNamespaces(Protocol):
 
     def write_gateway_secret(self, session: str, files: dict[str, str]) -> None:
         """Replace the configuration Secret of a session's Heartwood gateway."""
+
+    def remove_gateway_secret(self, session: str) -> None:
+        """Delete the configuration Secret of a session's Heartwood gateway."""
 
     def remove(self, session: str) -> None:
         """Delete everything of a session."""
@@ -136,6 +143,10 @@ class NoClientError(Exception):
     """The project has no Keycloak client yet, because nobody has launched in it."""
 
 
+class GatewaysOwnedError(Exception):
+    """The control service runs the session gateways, so no spawner prepares one."""
+
+
 @dataclass
 class Rotation:
     """The sessions whose gateway Secrets a rotation rewrote, and those it could not."""
@@ -163,6 +174,7 @@ class LaunchService:
         inference: SessionInference | None = None,
         project_data: ProjectData | None = None,
         certificates: GatewayCertificates | None = None,
+        gateways: GatewayPods | None = None,
     ) -> None:
         """Launch sessions of one platform; ``hosted`` renders their gateways' files.
 
@@ -175,7 +187,9 @@ class LaunchService:
         inference route a session incurs nothing.
 
         ``project_data`` fills their project data volumes, and ``certificates`` signs a new
-        serving certificate of the gateway at each launch.
+        serving certificate of the gateway at each launch. With ``gateways``, a launch
+        also runs the session's gateway pod, Service and route, and a stop deletes them;
+        without it, a spawner prepares each session and runs its gateway.
         """
         self._registry = registry
         self._clients = clients
@@ -190,7 +204,10 @@ class LaunchService:
         self._inference = inference
         self._project_data = project_data
         self._certificates = certificates
-        # A launch waits for the session's gateway. A deletion that ran meanwhile
+        self._gateways = gateways
+        # When each session was last launched, which the culler counts as activity.
+        self._launched: dict[str, datetime] = {}
+        # A launch waits for the session's namespace. A deletion that ran meanwhile
         # would leave what the launch writes afterwards, so both hold one lock for
         # each researcher and project.
         self._locks: dict[tuple[str, str], threading.Lock] = {}
@@ -226,6 +243,8 @@ class LaunchService:
         return [project.id for project in self._registry.projects_of(subject)]
 
     def _redirect_uri(self, session: Session) -> str:
+        if self._gateways is not None:
+            return self._gateways.redirect_uri(session.id)
         return self._redirect_uri_template.format(
             researcher=self._researcher_id(session.subject), project=session.project
         )
@@ -247,13 +266,59 @@ class LaunchService:
 
         Every step can be repeated, so a launch that failed midway is completed by the
         next one. Membership is checked under the session's lock, so the revocation of a
-        member removed meanwhile runs after any launch that saw the membership.
+        member removed meanwhile runs after any launch that saw the membership. A spawner
+        prepares sessions only while the control service does not run the gateways.
         """
+        if self._gateways is not None:
+            raise GatewaysOwnedError
         with self._serialized(subject, project):
             found = self._registry.project(subject, project)
             if dataset is not None and dataset != self._dataset_selection(project):
                 raise DatasetDeniedError
             return self._prepare(found, subject, project)
+
+    def launch(self, subject: str, project: str) -> Launch:
+        """Prepare a member's session and run its gateway when the service runs gateways.
+
+        The pod, claim, Service and route have names derived from the session, so a
+        launch interrupted at any step and repeated yields one of each, and a running
+        gateway keeps running.
+        """
+        with self._serialized(subject, project):
+            launch = self._prepare(self._registry.project(subject, project), subject, project)
+            if self._gateways is not None:
+                self._gateways.start(launch.session)
+                self._launched[launch.session] = self._clock()
+            return launch
+
+    def launched_at(self, session: str) -> datetime | None:
+        """Return when this process last launched a session's gateway."""
+        return self._launched.get(session)
+
+    def origin(self, session: str) -> str | None:
+        """Return the browser-visible origin of a session's gateway, if the service runs it."""
+        return None if self._gateways is None else self._gateways.origin(session)
+
+    def reconcile_gateways(self) -> None:
+        """Keep the running gateways of current sessions and stop those of no session.
+
+        The Service and route of a running gateway are applied again, and its pod stays
+        as it is, so a restart of the control service restarts no gateway.
+        """
+        if self._gateways is None:
+            return
+        sessions = set(self._registry.session_ids())
+        for running in self._gateways.running():
+            if running.session in sessions:
+                self._gateways.restore(running.session)
+            else:
+                # The registry has no such session, for example after its database was
+                # restored, so the claim, which holds research data, stays.
+                _LOGGER.warning(
+                    "the gateway of session %s has no session and stops; its claim stays",
+                    running.session,
+                )
+                self._gateways.stop(running.session)
 
     def _dataset_selection(self, project: str) -> str | None:
         return self._project_data.selection(project) if self._project_data else None
@@ -368,6 +433,31 @@ class LaunchService:
         )
         return launch
 
+    def stop(self, subject: str, project: str, *, pod: str | None = None) -> None:
+        """Stop a session until its next launch, keeping its namespace, keys and reservation.
+
+        The gateway's route, Service and pod are deleted when the service runs them, and
+        its volume claim stays. The gateway Secret and the redirect URI are removed, so
+        the gateway can neither start again nor sign a researcher in; the next launch
+        writes both again. With ``pod``, only that gateway pod is stopped: a session whose
+        gateway was stopped or replaced meanwhile answers ``NoSessionError``.
+        """
+        with self._serialized(subject, project):
+            session = self._registry.session(subject, project)
+            if session is None:
+                raise NoSessionError
+            if (
+                pod is not None
+                and self._gateways is not None
+                and self._gateways.pod_uid(session.id) != pod
+            ):
+                raise NoSessionError
+            if self._gateways is not None:
+                self._gateways.stop(session.id)
+                self._launched.pop(session.id, None)
+            self._sessions.remove_gateway_secret(session.id)
+            self._clients.remove_redirect_uri(project, self._redirect_uri(session))
+
     def is_member(self, subject: str, project: str) -> bool:
         """Return whether a subject is a member of a project."""
         return self._registry.is_member(subject, project)
@@ -385,7 +475,8 @@ class LaunchService:
 
         Each session of a current member is prepared again under its lock, which writes
         the new secret into its gateway Secret. A running gateway keeps the previous
-        secret, which Keycloak no longer accepts, until its server starts again. A
+        secret, which Keycloak no longer accepts, until its server starts again; a gateway
+        that the control service runs starts again at its next stop and launch. A
         session that cannot be prepared is reported, and the others are still rewritten.
         """
         if not self._registry.has_project(project):
@@ -438,6 +529,10 @@ class LaunchService:
             session = self._registry.session(subject, project)
             if session is None:
                 return
+            if self._gateways is not None:
+                # The gateway stops first, so it serves nothing of a session being deleted.
+                self._gateways.remove(session.id)
+                self._launched.pop(session.id, None)
             if revoke:
                 self._registry.mark_retiring(session.id)
                 # Expired access must end even if later accounting or identity cleanup fails.
