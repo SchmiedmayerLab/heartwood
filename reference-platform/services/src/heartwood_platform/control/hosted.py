@@ -23,6 +23,7 @@ import json
 import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -212,6 +213,14 @@ class ActivityListener:
     client_ca: str = field(repr=False)
 
 
+@dataclass(frozen=True)
+class SessionEnd:
+    """When the platform stops a session's gateway, and how long before it the notice shows."""
+
+    ends_at: datetime
+    notice_seconds: int
+
+
 class HostedGateway:
     """Render the files of the hosted gateway of one session."""
 
@@ -297,8 +306,12 @@ class HostedGateway:
         namespace: str,
         launch_context: PlatformLaunchContext,
         project_data: ProjectDataVolume | None = None,
+        session_end: SessionEnd | None = None,
     ) -> dict[str, str]:
-        """Return the deployment manifest and the files it names, by Secret key."""
+        """Return the deployment manifest and the files it names, by Secret key.
+
+        With ``session_end``, the gateway shows the researcher when the platform stops it.
+        """
         settings = self._settings
         worker, route = settings.worker, settings.model_route
         project_id = str(uuid.uuid5(_PROJECT_NAMESPACE, session))
@@ -425,6 +438,17 @@ class HostedGateway:
                         "key_file": f"{_DEPLOYMENT}/gateway-tls.key",
                         "client_ca_file": f"{_DEPLOYMENT}/activity-ca.crt",
                         "client_subject": self._activity.client_subject,
+                    },
+                ),
+                ""
+                if session_end is None
+                else _table(
+                    "session_end",
+                    {
+                        "ends_at": session_end.ends_at.astimezone(UTC)
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "notice_seconds": session_end.notice_seconds,
                     },
                 ),
             ]

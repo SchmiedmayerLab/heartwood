@@ -10,13 +10,21 @@ from __future__ import annotations
 
 import base64
 import json
+import ssl
 import subprocess
-from typing import Any
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import MagicMock
 
+import httpx
 import pytest
 import yaml
 from cryptography import x509
+from heartwood_platform.control import __main__ as control_main
+from heartwood_platform.control.__main__ import ActivityClientSettings
 from heartwood_platform.control.__main__ import Settings as ControlSettings
+from heartwood_platform.control.idle import SessionLimits
 from test_chart import _CHART, _TEMPLATE, _named
 
 _GATEWAY_OBJECTS = {
@@ -70,7 +78,7 @@ def test_the_overlay_configures_the_control_service_to_run_the_gateways(
         "https",
     )
     assert gateways.trusted_proxy_sources == ("10.244.0.0/16",)
-    assert gateways.limits.idle_seconds == 300
+    assert (gateways.limits.idle_seconds, gateways.limits.notice_seconds) == (300, 300)
     assert str(gateways.activity.certificate_file).startswith("/etc/heartwood-control/activity/")
     spec = _named(objects, "StatefulSet", "heartwood-control")["spec"]["template"]["spec"]
     mounts = {mount["name"]: mount for mount in spec["containers"][0]["volumeMounts"]}
@@ -235,3 +243,55 @@ def test_incomplete_gateway_values_fail_the_rendering(setting: str, message: str
     )
     assert result.returncode != 0
     assert message in result.stderr
+
+
+def test_the_launch_and_the_culler_use_the_same_session_limits(
+    objects: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    settings = ControlSettings.model_validate_json(text)
+    calls: dict[str, tuple[tuple[object, ...], dict[str, object]]] = {}
+
+    def recorder(name: str) -> Callable[..., MagicMock]:
+        def record(*args: object, **kwargs: object) -> MagicMock:
+            calls[name] = (args, kwargs)
+            return MagicMock()
+
+        return record
+
+    # Everything that reads files, keys or the network is replaced; only the wiring runs.
+    for name in (
+        "Ledger",
+        "Registry",
+        "Journal",
+        "load_registry",
+        "Keycloak",
+        "Sessions",
+        "HostedGateway",
+        "ActivityListener",
+        "_inference",
+        "GatewayCertificates",
+        "LaunchService",
+        "Operations",
+        "Invitations",
+        "create_app",
+        "ResearcherTokens",
+        "ServiceTokens",
+        "Requests",
+        "ActivityClient",
+        "_activity_client",
+        "GatewayCuller",
+    ):
+        monkeypatch.setattr(control_main, name, recorder(name))
+    monkeypatch.setattr(control_main, "sandbox_digests", lambda _objects: ("a", "b"))
+    monkeypatch.setattr(control_main, "read_key", lambda _path: "synthetic-key")
+    monkeypatch.setattr(httpx, "Client", recorder("Client"))
+    monkeypatch.setattr(ssl, "create_default_context", recorder("context"))
+    monkeypatch.setattr(Path, "read_text", lambda _path, **_kwargs: "")
+    monkeypatch.setattr(ActivityClientSettings, "subject", lambda _self: "CN=heartwood-control")
+
+    control_main.build(settings, MagicMock())
+
+    limits = cast(Callable[[str], SessionLimits], calls["LaunchService"][1]["limits"])
+    assert calls["GatewayCuller"][0][3] is limits
+    assert limits("demo").notice_seconds == 300

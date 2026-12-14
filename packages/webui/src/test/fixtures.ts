@@ -265,6 +265,7 @@ export const emptyProjection = (
   },
   researcherNotice: null,
   lastCommandOutcome: null,
+  sessionEnd: null,
   taskPlan: [],
   usage: null,
   usageByPurpose: [],

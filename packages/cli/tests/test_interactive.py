@@ -10,6 +10,7 @@ import asyncio
 import subprocess
 import threading
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, cast
 from unittest.mock import patch
@@ -66,6 +67,7 @@ from heartwood.gateway import (
     action_risk_label,
     action_tool_label,
 )
+from heartwood.gateway._session_projection import projection_session_end
 from heartwood.schemas import (
     ActionModeOptionResponse,
     ActionSettingsResponse,
@@ -1838,3 +1840,88 @@ def test_textual_terminal_reports_delayed_activity_without_claiming_agent_progre
             assert "managed models can take several minutes" not in status
 
     asyncio.run(exercise())
+
+
+_SESSION_END = projection_session_end(datetime(2026, 11, 20, tzinfo=UTC), 900)
+
+
+def test_plain_output_shows_the_session_end_from_its_notice_time() -> None:
+    projection = SessionProjection(
+        session_id="ending", event_count=0, revision=-1, session_end=_SESSION_END
+    )
+
+    def rendered(minutes: int) -> str:
+        return "\n".join(
+            format_projection_lines(
+                projection, now=_SESSION_END.ends_at - timedelta(minutes=minutes)
+            )
+        )
+
+    assert "Session Ends" not in rendered(20)
+    assert "Notice: Session Ends at 00:00 UTC: 12 minutes left. The platform stops" in rendered(12)
+    assert "Notice: Session Ends at 00:00 UTC: 3 minutes left. " in rendered(3)
+
+
+class _EndingSession(InteractiveSession):
+    """A session whose platform set an end."""
+
+    def replay(self) -> SessionProjection:
+        return super().replay().model_copy(update={"session_end": _SESSION_END})
+
+
+def test_the_terminal_announces_the_session_end_and_keeps_the_review_as_it_counts_down(
+    tmp_path: Path,
+) -> None:
+    gateway = SessionGateway(project=ProjectContext(tmp_path), env={}, backend_id="deterministic")
+    gateway.start()
+    now = [_SESSION_END.ends_at - timedelta(minutes=20)]
+
+    async def exercise() -> None:
+        app = HeartwoodTerminalApp(_EndingSession(gateway, session_id="ending"), lambda: now[0])
+        async with app.run_test(size=(100, 30)) as pilot:
+            composer = app.query_one("#composer", Input)
+            await _wait_for_tui(pilot, lambda: composer.has_focus, description="the composer")
+            composer.value = "inspect the synthetic workspace"
+            await pilot.press("enter")
+            options = app.query_one("#approval-options", OptionList)
+            await _wait_for_tui(
+                pilot,
+                lambda: app.query_one("#approval", Vertical).display and options.has_focus,
+                description="the action review",
+            )
+            # The researcher moves to Allow Once and has not decided yet.
+            await pilot.press("down")
+            assert options.highlighted == 1
+
+            def details() -> str:
+                log = app.query_one("#projection-details", RichLog)
+                return "\n".join(line.text for line in log.lines)
+
+            def titles() -> list[str]:
+                return [notification.title for notification in app._notifications]
+
+            def shows(text: str) -> Callable[[], bool]:
+                return lambda: text in details()
+
+            assert "Session Ends" not in details()
+            assert titles() == []
+            for minutes in (12, 11):
+                now[0] = _SESSION_END.ends_at - timedelta(minutes=minutes)
+                left = f"{minutes} minutes left"
+                await _wait_for_tui(pilot, shows(left), description=f"the notice with {left}")
+                # The countdown leaves the review, its selection and the focus as they are.
+                assert options.highlighted == 1
+                assert options.has_focus
+            assert titles() == ["Session Ends at 00:00 UTC"]
+            now[0] = _SESSION_END.ends_at - timedelta(minutes=4)
+            await _wait_for_tui(
+                pilot, lambda: "4 minutes left" in details(), description="the final notice"
+            )
+            assert titles() == ["Session Ends at 00:00 UTC", "Session Ends at 00:00 UTC"]
+            assert [n.severity for n in app._notifications] == ["warning", "error"]
+            assert options.highlighted == 1
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        gateway.stop()

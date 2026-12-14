@@ -880,6 +880,16 @@ export const sessionProjectionJsonSchema = {
       ],
       type: "object",
     },
+    ProjectionSessionEnd: {
+      additionalProperties: false,
+      properties: {
+        endsAt: { format: "date-time", type: "string" },
+        finalNoticeAt: { format: "date-time", type: "string" },
+        noticeAt: { format: "date-time", type: "string" },
+      },
+      required: ["endsAt", "noticeAt", "finalNoticeAt"],
+      type: "object",
+    },
     ProjectionSubagent: {
       additionalProperties: false,
       properties: {
@@ -1806,6 +1816,9 @@ export const sessionProjectionJsonSchema = {
       const: "heartwood.session-projection.v1",
       type: "string",
     },
+    sessionEnd: {
+      anyOf: [{ $ref: "#/$defs/ProjectionSessionEnd" }, { type: "null" }],
+    },
     sessionId: { type: "string" },
     streamEpoch: { type: "string" },
     streamRevision: { minimum: 0, type: "integer" },
@@ -1850,6 +1863,7 @@ export const sessionProjectionJsonSchema = {
     "researcherStatus",
     "researcherNotice",
     "lastCommandOutcome",
+    "sessionEnd",
     "taskPlan",
     "usage",
     "usageByPurpose",

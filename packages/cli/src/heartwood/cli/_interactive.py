@@ -54,6 +54,7 @@ from heartwood.gateway import (
     retained_approval,
     retained_approval_notice,
     retained_approval_sendable,
+    session_end_notice,
     specialist_review_lines,
 )
 from heartwood.gateway import (
@@ -673,11 +674,13 @@ def format_projection_lines(
     *,
     include_pending_review: bool = True,
     after_sequence: int | None = None,
+    now: datetime | None = None,
 ) -> tuple[str, ...]:
     """Render the shared projection without reconstructing session state.
 
     ``after_sequence`` filters only persisted conversation messages. Transient
-    streaming text and current runtime state are always rendered in full.
+    streaming text and current runtime state are always rendered in full; ``now``
+    decides whether the session end notice shows.
     """
     lines = list(
         format_conversation_lines(
@@ -689,7 +692,7 @@ def format_projection_lines(
         lines.append(
             f"[...] Agent: {terminal_safe_text(projection.streaming_text, preserve_newlines=True)}"
         )
-    lines.extend(format_runtime_lines(projection))
+    lines.extend(format_runtime_lines(projection, now=now))
     approval = projection.pending_approval
     if approval is not None and include_pending_review:
         label = "action" if len(approval.actions) == 1 else "actions"
@@ -842,10 +845,18 @@ def format_research_review_lines(review: ResearchReviewRun | None) -> tuple[str,
     )
 
 
-def format_runtime_lines(projection: SessionProjection) -> tuple[str, ...]:
-    """Render current task, usage, and specialist state from the projection."""
+def format_runtime_lines(
+    projection: SessionProjection, *, now: datetime | None = None
+) -> tuple[str, ...]:
+    """Render current task, usage, and specialist state from the projection.
+
+    The session end notice shows from its notice time, judged at ``now``.
+    """
     lines: list[str] = []
     lines.extend(format_workflow_lines(projection))
+    end = session_end_notice(projection.session_end, now or datetime.now(UTC))
+    if end is not None:
+        lines.append(f"Notice: {end.text()}")
     if projection.researcher_notice is not None:
         lines.append(
             f"Notice: {terminal_safe_text(projection.researcher_notice.label)}: "

@@ -8,11 +8,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
+import tomllib
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -30,10 +33,12 @@ from heartwood_platform.control.idle import (
     GatewayCuller,
     SessionLimits,
 )
+from heartwood_platform.control.launch import LaunchService
 from heartwood_platform.control.sessions import SessionError
 from httpx2 import Response
 from pydantic import ValidationError
 from test_control_app import _ALICE, _BOB, _HUB, _NOW, Platform, _id
+from test_hosted import hosted_gateway
 
 from heartwood.schemas.gateway_activity import (
     GatewayActivity,
@@ -59,7 +64,11 @@ SETTINGS = GatewayPodSettings(
     storage_capacity="10Gi",
 )
 _LIMITS = SessionLimits(
-    idle_seconds=60, review_seconds=600, maximum_seconds=3600, drain_grace_seconds=120
+    idle_seconds=60,
+    review_seconds=600,
+    maximum_seconds=3600,
+    drain_grace_seconds=120,
+    notice_seconds=900,
 )
 
 
@@ -205,6 +214,80 @@ def test_a_launch_keeps_a_running_pod_and_replaces_a_finished_one(platform: Plat
     platform.kubernetes.objects[pod_path]["status"] = {"phase": "Failed"}
     _launch(platform)
     assert platform.kubernetes.objects[pod_path]["metadata"]["uid"] != first
+
+
+def _session_end(platform: Platform, session: str) -> object:
+    secret = platform.kubernetes.objects[f"/api/v1/namespaces/{_NAMESPACE}/secrets/hw-gw-{session}"]
+    manifest = tomllib.loads(base64.b64decode(secret["data"]["deployment.toml"]).decode())
+    return manifest.get("session_end")
+
+
+def test_the_manifest_ends_the_session_at_the_maximum_duration_from_the_pod_start(
+    tmp_path: Path,
+) -> None:
+    # The project's own limits name the end; other projects keep the deployment's.
+    project = SessionLimitSettings(maximum_seconds=7200, notice_seconds=600).limits()
+    platform = Platform(
+        tmp_path,
+        gateways=SETTINGS,
+        hosted=hosted_gateway(),
+        limits=lambda name: project if name == "demo" else SessionLimitSettings().limits(),
+    )
+    # A new pod starts with the launch.
+    session = _launch(platform)
+    from_launch = {"ends_at": "2026-11-19T14:00:00Z", "notice_seconds": 600}
+    assert _session_end(platform, session) == from_launch
+    pod = platform.kubernetes.objects[f"{_PODS}/hw-gw-{session}"]
+    # A relaunch keeps the running pod, and with it the end from the pod's creation.
+    pod["metadata"]["creationTimestamp"] = "2026-11-19T10:00:00Z"
+    _launch(platform)
+    assert _session_end(platform, session) == {
+        "ends_at": "2026-11-19T12:00:00Z",
+        "notice_seconds": 600,
+    }
+    # A finished pod and a stopping one are replaced, so the end counts from the launch.
+    pod["status"] = {"phase": "Failed"}
+    _launch(platform)
+    assert _session_end(platform, session) == from_launch
+    pod = platform.kubernetes.objects[f"{_PODS}/hw-gw-{session}"]
+    pod["metadata"]["creationTimestamp"] = "2026-11-19T10:00:00Z"
+    pod["metadata"]["deletionTimestamp"] = "2026-11-19T11:59:00Z"
+    _launch(platform)
+    assert _session_end(platform, session) == from_launch
+    # Another project's session ends after the deployment's maximum duration.
+    other = _run(platform, "session.launch", project="other")
+    assert other.status_code == 200, other.text
+    assert _session_end(platform, other.json()["session"]) == {
+        "ends_at": "2026-11-20T00:00:00Z",
+        "notice_seconds": 900,
+    }
+
+
+def test_a_spawned_gateway_has_no_session_end(tmp_path: Path) -> None:
+    platform = Platform(tmp_path, hosted=hosted_gateway())
+    response = platform.client.put(
+        f"/v1/researchers/{_id(_ALICE)}/projects/demo/launch", headers=_HUB
+    )
+    assert response.status_code == 200, response.text
+    session = platform.registry.session(_ALICE, "demo")
+    assert session is not None
+    assert _session_end(platform, session.id) is None
+
+
+def test_running_the_gateways_needs_the_session_limits(tmp_path: Path) -> None:
+    platform = Platform(tmp_path, gateways=SETTINGS)
+    with pytest.raises(ValueError, match="needs the session limits"):
+        LaunchService(
+            platform.registry,
+            cast(Any, None),
+            cast(Any, None),
+            "reference-platform",
+            "",
+            _id,
+            ledger=platform.ledger,
+            session_reservation=Decimal(1),
+            gateways=cast(Any, object()),
+        )
 
 
 def test_stop_deletes_the_route_service_and_pod_and_keeps_the_volume(platform: Platform) -> None:
@@ -589,6 +672,12 @@ def test_session_limits_stop_gateways_before_their_certificates_expire() -> None
     SessionLimitSettings(maximum_seconds=27 * 86_400, drain_grace_seconds=0)
     with pytest.raises(ValidationError):
         SessionLimitSettings(maximum_seconds=27 * 86_400, drain_grace_seconds=1)
+
+
+def test_the_end_notice_is_shorter_than_the_maximum_duration() -> None:
+    SessionLimitSettings(maximum_seconds=901, notice_seconds=900)
+    with pytest.raises(ValidationError, match="notice time"):
+        SessionLimitSettings(maximum_seconds=600)
 
 
 @pytest.mark.parametrize(

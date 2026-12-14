@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, ClassVar, Literal, cast
 from uuid import UUID
 
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -383,6 +386,73 @@ class ProjectionResearcherNotice(_ProjectionRecord):
     tone: Literal["attention", "danger"]
 
 
+# The notice of the session end turns urgent this long before the end.
+_FINAL_SESSION_END_NOTICE = timedelta(minutes=5)
+_LONG_NOTICE = timedelta(hours=12)
+
+
+class ProjectionSessionEnd(_ProjectionRecord):
+    """When the platform stops this gateway, and from when interfaces show a notice."""
+
+    ends_at: AwareDatetime = Field(serialization_alias="endsAt")
+    notice_at: AwareDatetime = Field(serialization_alias="noticeAt")
+    # From then on, the notice says that the end is near.
+    final_notice_at: AwareDatetime = Field(serialization_alias="finalNoticeAt")
+
+
+def projection_session_end(ends_at: datetime, notice_seconds: int) -> ProjectionSessionEnd:
+    """Return the session end of a gateway that stops at ``ends_at``."""
+    notice_at = ends_at - timedelta(seconds=notice_seconds)
+    return ProjectionSessionEnd(
+        ends_at=ends_at,
+        notice_at=notice_at,
+        final_notice_at=max(notice_at, ends_at - _FINAL_SESSION_END_NOTICE),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SessionEndNotice:
+    """The session end notice that the terminal and the notebook show."""
+
+    label: str
+    detail: str
+    # The time left, which changes every minute; None once the end is reached.
+    remaining: str | None
+    final: bool
+
+    @property
+    def message(self) -> str:
+        """Return the time left and the detail."""
+        return self.detail if self.remaining is None else f"{self.remaining}. {self.detail}"
+
+    def text(self) -> str:
+        """Return the notice as one line."""
+        return f"{self.label}: {self.message}"
+
+
+def session_end_notice(end: ProjectionSessionEnd | None, now: datetime) -> SessionEndNotice | None:
+    """Return the notice of the session end at ``now``, or None outside its notice time."""
+    if end is None or now < end.notice_at:
+        return None
+    if now >= end.ends_at:
+        return SessionEndNotice(
+            "Session Ending",
+            "The maximum session duration was reached, and the platform stops this session.",
+            remaining=None,
+            final=True,
+        )
+    minutes = math.ceil((end.ends_at - now).total_seconds() / 60)
+    # A notice that can start more than 12 hours ahead names the day too.
+    time_format = "%d %b %H:%M UTC" if end.ends_at - end.notice_at > _LONG_NOTICE else "%H:%M UTC"
+    return SessionEndNotice(
+        f"Session Ends at {end.ends_at.astimezone(UTC).strftime(time_format)}",
+        "The platform stops this session at its maximum duration, also while the agent "
+        "works. Files and the session history stay for the next launch.",
+        remaining=f"{minutes} minute{'' if minutes == 1 else 's'} left",
+        final=now >= end.final_notice_at,
+    )
+
+
 class ProjectionCommandOutcome(_ProjectionRecord):
     """Gateway-owned outcome of the most recently accepted command."""
 
@@ -578,6 +648,10 @@ class SessionProjection(_ProjectionRecord):
         default=None,
         serialization_alias="lastCommandOutcome",
     )
+    session_end: ProjectionSessionEnd | None = Field(
+        default=None,
+        serialization_alias="sessionEnd",
+    )
     task_plan: tuple[ProjectionTask, ...] = Field(default=(), serialization_alias="taskPlan")
     usage: ProjectionUsage | None = None
     usage_by_purpose: tuple[ProjectionUsage, ...] = Field(
@@ -655,8 +729,12 @@ def project_session(
     stream_epoch: str = "standalone",
     stream_revision: int = 0,
     parallel_reviews_available: bool = False,
+    session_end: ProjectionSessionEnd | None = None,
 ) -> SessionProjection:
-    """Reduce durable session events once at the gateway boundary."""
+    """Reduce durable session events once at the gateway boundary.
+
+    ``session_end`` is when the platform stops the gateway, if it set an end.
+    """
     reduction = _SessionReduction()
     # Malformed outside-result records must fail the projection before any event is reduced.
     external_result_records(events)
@@ -767,6 +845,7 @@ def project_session(
             ),
         ),
         last_command_outcome=reduction.command_outcome,
+        session_end=session_end,
         task_plan=reduction.tasks,
         usage=reduction.usage,
         usage_by_purpose=tuple(reduction.usage_by_purpose.values()),

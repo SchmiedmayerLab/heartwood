@@ -12,6 +12,7 @@ import secrets
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -35,11 +36,13 @@ from fakes import (
 )
 from heartwood_platform.common.kubernetes import Kubernetes
 from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
-from heartwood_platform.control.__main__ import Settings
+from heartwood_platform.control.__main__ import SessionLimitSettings, Settings
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
 from heartwood_platform.control.gateways import GatewayPods, GatewayPodSettings
+from heartwood_platform.control.hosted import HostedGateway
+from heartwood_platform.control.idle import SessionLimits
 from heartwood_platform.control.inference import ManagedInference, RouteModel, SessionRoute
 from heartwood_platform.control.invitations import InvitationPolicy, Invitations
 from heartwood_platform.control.journal import Journal
@@ -127,6 +130,8 @@ class Platform:
         *,
         grants: dict[str, MountedDataset] | None = None,
         gateways: GatewayPodSettings | None = None,
+        hosted: HostedGateway | None = None,
+        limits: Callable[[str], SessionLimits] | None = None,
     ) -> None:
         self.key = SigningKey()
         self.keycloak = FakeKeycloak()
@@ -206,6 +211,7 @@ class Platform:
             _TEMPLATE,
             _id,
             clock=lambda: _NOW,
+            hosted=hosted,
             ledger=self.ledger,
             session_reservation=Decimal(1),
             inference=self.inference,
@@ -222,6 +228,7 @@ class Platform:
             else GatewayPods(
                 Kubernetes(self.kubernetes.client()), gateways, sleep=lambda _seconds: None
             ),
+            limits=limits or (lambda _project: SessionLimitSettings().limits()),
         )
         self.journal = Journal(directory / "control.sqlite3")
         # The time of platform requests and invitations, which tests move forward.

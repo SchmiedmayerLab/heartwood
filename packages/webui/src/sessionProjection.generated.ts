@@ -122,6 +122,7 @@ export interface SessionProjection {
   reviewExecution: ProjectionReviewExecution | null;
   revision: number;
   schema_version: "heartwood.session-projection.v1";
+  sessionEnd: ProjectionSessionEnd | null;
   sessionId: string;
   streamEpoch: string;
   streamRevision: number;
@@ -533,6 +534,14 @@ export interface ExecutionBudget {
   maximum_reported_cost_usd: number;
   maximum_seconds: number;
   maximum_tokens: number;
+}
+/**
+ * When the platform stops this gateway, and from when interfaces show a notice.
+ */
+export interface ProjectionSessionEnd {
+  endsAt: string;
+  finalNoticeAt: string;
+  noticeAt: string;
 }
 export interface ProjectionSubagent {
   agentName: string;

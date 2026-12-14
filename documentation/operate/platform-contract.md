@@ -525,6 +525,8 @@ A later `busy` answer, or the reopening time, reopens admission.
 Each new drain checks again, and a `drained` answer sets a new reopening time.
 Stopping a drained gateway follows the ordinary [shutdown](../architecture/system.md#process-ownership).
 
+A platform that stops gateways at a maximum session duration names that end in the manifest's [`[session_end]`](../reference/configuration.md#session-end) table, and the gateway's interfaces show the researcher a notice before it.
+
 ### Outside Operation Admission
 
 A trusted Python embedding can connect platform services to the research session.

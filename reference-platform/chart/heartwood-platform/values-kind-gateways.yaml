@@ -29,4 +29,5 @@ control:
       reviewSeconds: 600
       maximumSeconds: 1800
       drainGraceSeconds: 60
+      noticeSeconds: 300
     sweepSeconds: 10

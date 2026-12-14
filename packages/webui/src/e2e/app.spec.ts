@@ -7,7 +7,13 @@
  */
 
 import AccessibilityScanner from "@axe-core/playwright";
-import { expect, test, type Page, type Route } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type Route,
+} from "@playwright/test";
 import {
   credentialIsolation,
   emptyProjection,
@@ -671,14 +677,7 @@ test.describe("on a touch screen", () => {
 
   test("allows a press review with a later tap", async ({ page }) => {
     // A connected live stream, so no reconnection notice takes the phone's height.
-    const replayed = page.waitForResponse(
-      (response) =>
-        response.url().includes("/sessions/session-test/events") &&
-        response.request().method() === "GET",
-    );
-    await page.routeWebSocket(/\/sessions\/[^/]+\/events/u, async (socket) => {
-      socket.send(await (await replayed).text());
-    });
+    await connectLiveStream(page);
     await page.goto("/?configured-model=1&views=1&press-edge=1");
     await page.keyboard.press("Escape");
     const press = page.getByRole("button", { name: "Probe press" });
@@ -713,6 +712,88 @@ test.describe("on a touch screen", () => {
     );
     await expect.poll(() => approvals.length).toBe(1);
   });
+});
+
+const syntheticSessionEnd = {
+  endsAt: "2026-11-20T00:00:00Z",
+  noticeAt: "2026-11-19T23:45:00Z",
+  finalNoticeAt: "2026-11-19T23:55:00Z",
+};
+
+/** Answer the live session stream with the replayed projection, so it counts as connected. */
+const connectLiveStream = async (page: Page): Promise<void> => {
+  const replayed = page.waitForResponse(
+    (response) =>
+      response.url().includes("/sessions/session-test/events") &&
+      response.request().method() === "GET",
+  );
+  await page.routeWebSocket(/\/sessions\/[^/]+\/events/u, async (socket) => {
+    socket.send(await (await replayed).text());
+  });
+};
+
+test.describe("with a session end set by the platform", () => {
+  test.use({ locale: "en-US", timezoneId: "UTC" });
+
+  for (const [name, colorScheme, width, height] of [
+    ["light mode", "light", 1440, 1000],
+    ["a phone in dark mode", "dark", 390, 844],
+  ] as const)
+    test(`shows the session end and again near it in ${name}`, async ({
+      page,
+    }) => {
+      await page.clock.install({ time: new Date("2026-11-19T23:47:30Z") });
+      await page.emulateMedia({ colorScheme });
+      await page.setViewportSize({ width, height });
+      await connectLiveStream(page);
+      await page.goto("/?configured-model=1&session-end=1");
+      await page.keyboard.press("Escape");
+      const notice = page
+        .getByRole("status")
+        .filter({ hasText: /Session Ends at 12:00\sAM/u });
+      // The minutes left change outside the live region, so it is not read again each minute.
+      await expect(notice).not.toContainText("minutes left");
+      await expect(notice.locator("..")).toContainText("13 minutes left");
+      await expect(page.getByText("Live Updates Unavailable")).toHaveCount(0);
+      await expect(page.locator("body")).toHaveJSProperty("scrollWidth", width);
+      await expectNoAccessibilityViolations(page);
+
+      const background = (locator: Locator): Promise<string> =>
+        locator.evaluate(
+          (element) => getComputedStyle(element).backgroundColor,
+        );
+      const token = (name: string): Promise<string> =>
+        page.evaluate((property) => {
+          const probe = document.createElement("div");
+          probe.style.background = `var(${property})`;
+          document.body.append(probe);
+          const color = getComputedStyle(probe).backgroundColor;
+          probe.remove();
+          return color;
+        }, name);
+      expect(await background(notice.locator(".."))).toBe(
+        await token("--color-warning-surface"),
+      );
+      // The notice stays above every workspace tab.
+      await page.getByRole("tab", { name: "Files" }).click();
+      await expect(page.getByRole("tab", { name: "Files" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      await expect(notice).toBeVisible();
+
+      await page.clock.fastForward("08:00");
+      const final = page
+        .getByRole("alert")
+        .filter({ hasText: /Session Ends at 12:00\sAM/u });
+      await expect(final).toBeVisible();
+      await expect(notice).toHaveCount(0);
+      await expect(final.locator("..")).toContainText("5 minutes left");
+      expect(await background(final.locator(".."))).toBe(
+        await token("--color-destructive-surface"),
+      );
+      await expectNoAccessibilityViolations(page);
+    });
 });
 
 for (const [name, colorScheme, width, height] of [
@@ -1142,6 +1223,8 @@ const installGatewayRoutes = async (page: Page): Promise<void> => {
           : new URL(page.url()).searchParams.has("platform-job") ?
             platformJobProjection
           : new URL(page.url()).searchParams.has("views") ? projectedViews()
+          : new URL(page.url()).searchParams.has("session-end") ?
+            { ...sessionProjection, sessionEnd: syntheticSessionEnd }
           : sessionProjection,
       });
       return;

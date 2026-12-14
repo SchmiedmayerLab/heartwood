@@ -752,10 +752,17 @@ summary:focus-visible {
 }
 
 .connection-notice.reconnecting,
-.connection-notice.degraded {
+.connection-notice.degraded,
+.connection-notice.session-end {
   border-bottom-color: var(--color-warning-border);
   background: var(--color-warning-surface);
   color: var(--color-warning-foreground);
+}
+
+.connection-notice.session-end.final {
+  border-bottom-color: var(--color-destructive-border);
+  background: var(--color-destructive-surface);
+  color: var(--color-destructive-foreground);
 }
 
 .connection-notice-copy {
@@ -763,6 +770,16 @@ summary:focus-visible {
   min-width: 0;
   align-items: baseline;
   gap: 8px;
+}
+
+/* The status region stays mounted; it is empty and hidden while the final alert shows. */
+.connection-notice > .session-end-status:empty {
+  display: none;
+}
+
+.session-end-remaining {
+  flex: 0 0 auto;
+  font-weight: 600;
 }
 
 .connection-notice-copy strong {
@@ -3029,6 +3046,17 @@ summary:focus-visible {
 }
 
 @media (max-width: 600px) {
+  .connection-notice.session-end {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+
+  .connection-notice.session-end .connection-notice-copy {
+    flex-direction: column;
+    gap: 2px;
+  }
+
   .workspace-title-row {
     gap: 7px;
     padding-block: 8px 0;
