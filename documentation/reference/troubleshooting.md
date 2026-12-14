@@ -619,11 +619,12 @@ Do not share the link or the secret with other users or processes.
 
 The gateway runs with `identity-proxy` ingress and the request carried neither a live sign-in nor an accepted access token, or a sign-in was refused.
 Open the gateway's URL in the browser and sign in as the researcher the gateway was started for.
-A sign-in ends with its tokens and at every gateway restart; reload the page to sign in again.
+A sign-in ends with its tokens, when the provider's session ends, for example at a sign-out in another application of the same provider, and at every gateway restart; reload the page to sign in again.
 
 A sign-in is refused when the account is another person's, when the sign-in attempt is older than ten minutes or was already completed, or when the provider rejects the gateway's client secret or redirect URI.
 It is also refused when the callback arrives in another browser than the one that started the sign-in, when the browser blocks the gateway's cookies, or when the gateway restarted in between.
-An access token is refused unless the configured issuer signed it, it is unexpired, its `aud` contains the gateway's client and its `sub` is the bound researcher.
+An access token is refused unless the configured issuer signed it, it is unexpired, its `aud` is exactly the gateway's client and its `sub` is the bound researcher.
+A token requested for several projects, or that also names `account` or another service, is refused; request a token for this project alone.
 An access token signed with an algorithm other than RS256 or ES256, or without a key identifier, and an identity token are refused as well.
 Operators compare the manifest's [`[identity]` table](configuration.md#identity) with the provider's client: issuer, client identifier, secret, subject and the redirect URI `<public origin><base path>/oauth_callback`.
 
@@ -642,6 +643,7 @@ Operators compare the destination's `token_exchange` scope and audience with the
 
 The gateway could not reach the identity provider, or the provider answered with a document the gateway cannot use.
 Status `503` means the request to the provider failed or timed out; status `502` means the provider answered with an error or an unusable document.
+A request also receives status `503` when it waited five seconds for another [sign-in check](../operate/security.md#sign-in-checks) in progress, which shows a slow provider.
 Retry when the provider is reachable.
 A research service that takes an exchanged token reports this code when the gateway cannot obtain its token, and an approval of one of its operations is refused with it in the terminal, browser and notebook.
 The review stays open; approve it again once the provider is reachable.

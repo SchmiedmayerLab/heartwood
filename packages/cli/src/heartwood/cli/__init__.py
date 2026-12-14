@@ -1201,6 +1201,8 @@ def _handle_serve(
             host=host,
             port=port,
             log_level="info",
+            # A failed startup stops the server; the identity checks start in the lifespan.
+            lifespan="on",
             proxy_headers=False,
             access_log=False,
             ws_max_size=8192,
@@ -1224,6 +1226,7 @@ def _handle_serve(
                     f"  {ingress.external_origin}{ingress.browser_base_path}/\n",
                     flush=True,
                 )
+            # With the lifespan required, a failed startup exits with uvicorn's status 3.
             uvicorn.Server(config).run(sockets=[listener])
     return 0
 

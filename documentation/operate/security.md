@@ -276,7 +276,8 @@ The subject may take any form the provider issues, such as a UUID, `auth0|...`, 
 It replaces the launch link: every API request, server-sent event stream and WebSocket needs a sign-in capability or an access token, and a request with neither receives `HW-INGRESS-004`.
 
 A browser that opens the gateway's URL is redirected to `identity/login` and from there to the provider's authorization endpoint with a `state`, a `nonce` and a PKCE challenge.
-The gateway seals these values into the `heartwood-sign-in` cookie with a key that exists only in its process, and keeps no record of a sign-in in progress.
+The gateway seals these values into the sign-in cookie with a key that exists only in its process, and keeps no record of a sign-in in progress.
+A gateway at the root of an `https` public origin names its sign-in and login cookies `__Host-heartwood-sign-in` and `__Host-heartwood-login`, so the browser accepts them only from that origin; a gateway under a base path or on an `http` origin names them `heartwood-sign-in` and `heartwood-login`.
 The provider returns the browser to `oauth_callback`, which accepts the request only with that cookie, unaltered, at most ten minutes old, with a `state` equal to the sealed one and not used before.
 The gateway then redeems the code with its client secret, verifies the ID token and removes the cookie.
 The gateway accepts RS256 and ES256 signatures made with the provider's published keys, and requires the configured issuer, an audience that names its client, an unexpired lifetime, the `nonce` of this sign-in and the bound subject.
@@ -284,7 +285,10 @@ An access token that is a JSON Web Token must carry the same issuer and subject 
 The browser then receives a one-time launch token in the URL fragment and exchanges it at `POST /launch` for a capability of that sign-in, which it sends as in the [launch capability](#launch-capability) flow.
 A sign-in ends when its refresh token expires, when the provider reports that time, and otherwise when its access token expires.
 
-Other clients send `Authorization: Bearer` with an access token of the same issuer whose `aud` contains the gateway's client and whose `sub` is the bound subject.
+Other clients send `Authorization: Bearer` with an access token of the same issuer whose `aud` is exactly the gateway's client, as a string or a one-element list, and whose `sub` is the bound subject.
+A token that also names another audience, such as another project's client, the platform console or `account`, is refused, so the gateway never holds a token that another service accepts.
+An event stream or WebSocket that a bearer token opened closes when the token expires, and the client opens it again with a new token.
+The gateway accepts a request with a token up to 30 seconds past its expiry, for clock differences, but opens no stream with such a token.
 A token that carries a `nonce`, `at_hash` or `c_hash` claim, or a `typ` claim of `ID`, is an identity token and is refused as a bearer token.
 The gateway compares the token's `iss` and `sub` claims with the bound issuer and subject exactly, character for character, for the browser sign-in and for bearer tokens.
 
@@ -309,6 +313,30 @@ A request with a bearer token has no identity token, so it has no display value.
 Records that name the same researcher by another actor, such as the subject itself, remain readable and are not rewritten.
 An outside approval that was authorized under another actor and not dispatched is not dispatched for the current actor: a retry of that approval is refused with a message that it was recorded for another actor, and the researcher denies it to withdraw it.
 
+### Sign-In Checks
+
+The gateway asks the provider whether each browser sign-in in use still holds, with a refresh grant, every `session_check_seconds` of the [`[identity]` table](../reference/configuration.md#identity), 30 seconds by default.
+A sign-in counts as in use while a request presents its capability or one of its event streams or WebSockets is open.
+In the background, the gateway refreshes each sign-in that was in use since the previous check.
+A sign-in that was not in use is not refreshed in the background; the next request that presents its capability, including the opening of an event stream, waits for a refresh first when the sign-in's last check is older than the interval.
+Such a request waits at most five seconds for a check of another request or of the background that is in progress; after that it receives `HW-INGRESS-005` and is not served.
+When the provider refuses the refresh, because the researcher signed out, an administrator ended the session or the session expired, the gateway ends the sign-in.
+Its event streams and WebSockets then close within about one second, later requests with its capability receive `HW-INGRESS-004`, and the service tokens exchanged for it are discarded.
+An agent turn that runs at that moment keeps running, and its calls to platform services that need a service token are refused with `HW-INGRESS-004` while no other sign-in is live.
+After a sign-out at the provider, a gateway therefore stops serving that sign-in within one interval and about one second.
+A sign-in that nothing uses is not checked, so an agent turn that runs without an open tab keeps the service tokens exchanged for it after a sign-out until they expire, at most five minutes on the reference platform, and its next exchange is refused.
+
+A refresh extends the provider's session.
+While a tab keeps an event stream open, the gateway refreshes its sign-in at every check, so the provider's idle timeout does not end the session of an unattended workstation with an open tab; the session lasts until a sign-out, until an administrator ends it, or until the provider's maximum session lifetime.
+Shorten that maximum at the provider where unattended workstations are a concern.
+
+While the provider cannot be reached, the gateway keeps every sign-in until its own expiry and serves its requests, because it cannot tell an outage from a sign-out.
+A request whose own check finds the provider unreachable is served, and for the next five seconds requests of every sign-in are served without asking the provider.
+A request that needs a check therefore waits at most about 15 seconds: up to five seconds for another check in progress and the provider timeout of about ten seconds.
+The background check asks again at the next interval, and ends its round at an unreachable or slow answer, so the other sign-ins in use wait for the next interval.
+For these checks, a timeout or rate limit answer, a server error or redirect from the token endpoint, and an answer the gateway cannot use count as unreachable.
+A sign-out at the provider during an outage therefore takes effect at the first check after the provider answers again.
+
 ### Service Tokens
 
 A platform service whose [destination](../reference/configuration.md#mcp-destinations) or [planning table](../reference/configuration.md#planning-service) declares a `token_exchange` receives a token that the gateway obtains by OAuth token exchange.
@@ -332,12 +360,12 @@ A deployment with `[identity]` should therefore also configure a worker.
 - A restart of the gateway ends every sign-in, and the researcher signs in again.
 - The gateway holds at most eight sign-ins and drops the oldest beyond that.
 - A sign-in completes only in the browser that started it; a second sign-in started in the same browser replaces the first.
-- The `heartwood-login` cookie that the callback sets for one minute authorizes nothing; it lets the page load once so that it can exchange the launch token.
+- The login cookie that the callback sets for one minute authorizes nothing; it lets the page load once so that it can exchange the launch token.
 - The launch token in the URL fragment and the capability in the browser's session storage are readable by every script on the gateway's origin.
 - Gateways of several researchers that share one origin under different paths are therefore separated only while nothing else on that origin serves pages a researcher controls.
 - Static responses forbid framing, so another page cannot embed the gateway; a script on the same origin can still open the gateway in another window and read its launch token.
 - With an `http` public origin, the authorization code, the launch token, the capability, bearer tokens that clients present and the cookies cross the network between the client and the proxy unencrypted, and the cookies carry no `Secure` attribute.
-- An event stream or WebSocket that was opened with a sign-in's capability keeps delivering events after that sign-in ends, until the connection closes.
+- An event stream or WebSocket closes about one second after the sign-in that opened it ends, or after the bearer token that opened it expires.
 - An unsigned token, a token signed with a shared secret, and a token signed with a key the provider does not publish are refused.
 - When the provider cannot be reached or answers with an unusable document, the request receives `HW-INGRESS-005` without the provider's text, and the gateway asks the provider for its discovery document or keys again after five seconds at the earliest.
 

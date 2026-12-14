@@ -107,6 +107,10 @@ control:
   # Invitations of new members: how many hours a code may be redeemed.
   invitations:
     lifetimeHours: 72
+  # How often, in seconds, each session's gateway asks Keycloak whether the browser
+  # sign-ins in use still hold. A sign-out ends a gateway's streams and requests within
+  # this interval.
+  sessionCheckSeconds: 30
   # The platform console's Keycloak client heartwood-console: the HTTPS origin to which
   # Keycloak returns the console's sign-in, at /oauth/callback.
   consoleOrigin: "https://console.heartwood-platform.svc.cluster.local"

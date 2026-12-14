@@ -2677,6 +2677,30 @@ def test_serve_requires_built_assets(tmp_path: Path, monkeypatch: pytest.MonkeyP
         )
 
 
+def test_serve_fails_when_the_gateway_startup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web_root = tmp_path / "web"
+    web_root.mkdir()
+    (web_root / "index.html").write_text("<main>Heartwood</main>\n", encoding="utf-8")
+
+    def failing_start(_gateway: RealSessionGateway) -> None:
+        raise RuntimeError("synthetic startup failure")
+
+    monkeypatch.setattr(RealSessionGateway, "start", failing_start)
+    monkeypatch.setattr(
+        "heartwood.cli.uvicorn.Config.bind_socket",
+        lambda _config: socket.create_server(("127.0.0.1", 0)),
+    )
+
+    arguments = ["gateway", "serve", "--host", "127.0.0.1", "--web-root", str(web_root)]
+    # The real server runs the gateway's lifespan, whose startup fails; uvicorn then exits
+    # with its startup failure status.
+    with pytest.raises(SystemExit) as stopped:
+        _run(tmp_path / "analysis", monkeypatch, arguments)
+    assert stopped.value.code == 3
+
+
 def test_serve_starts_gateway_for_current_project(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

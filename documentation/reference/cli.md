@@ -223,7 +223,7 @@ heartwood identity token \
 |---|---|
 | `--issuer URL` | OpenID Connect issuer; its discovery document must name a device authorization endpoint and a token endpoint on the same origin |
 | `--client-id ID` | The public client registered for this command |
-| `--scope SCOPE` | Scope to request; repeat for several. The project's scope adds the gateway's client to the token's audience |
+| `--scope SCOPE` | Scope to request; repeat for several. The project's scope adds the gateway's client to the token's audience. A gateway accepts only a token whose audience is its own client, so request one project's scope per token |
 | `--ca-file PATH` | PEM certificate authorities, such as the platform CA, that replace the default certificate bundle |
 | `--timeout SECONDS` | Longest wait for the sign-in; default 600, and the provider's code lifetime also applies |
 

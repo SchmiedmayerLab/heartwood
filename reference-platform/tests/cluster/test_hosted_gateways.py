@@ -18,27 +18,32 @@ serves polls.
 from __future__ import annotations
 
 import json
+import secrets
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from hub import Browser
 from identity import (
     CONTROL,
     PLATFORM,
+    REALM,
     SESSIONS,
     curl,
     private_file,
     probe,
     request,
+    secret,
+    token_request,
 )
 from kube import CONTROL as CONTROL_ACCOUNT
 from kube import Cluster
-from test_platform_operations import _console_token
+from test_platform_operations import _CONSOLE_REDIRECT, _console_token
 
 _DOMAIN = "sessions.heartwood.test"
 _ROUTES = "httproutes.gateway.networking.k8s.io"
@@ -256,6 +261,147 @@ def test_a_second_researcher_is_refused_at_the_first_researchers_host(gateway: S
     status, _, body = _sign_in(gateway, second)
     assert status == 403
     assert "HW-INGRESS-004" in body
+
+
+def _console_sign_in(browser: Browser) -> dict[str, Any]:
+    """Sign in at the console client in the browser, which holds the Keycloak session.
+
+    Keycloak returns at once with the session of the gateway's sign-in, so the console's
+    tokens belong to the same session.
+    """
+    client_secret = secret(browser.cluster, PLATFORM, "heartwood-console-keycloak", "client-secret")
+    state = secrets.token_urlsafe(16)
+    query = urlencode(
+        {
+            "response_type": "code",
+            "client_id": "heartwood-console",
+            "redirect_uri": _CONSOLE_REDIRECT,
+            "scope": "openid",
+            "state": state,
+        }
+    )
+    status, callback, _ = browser.get(f"{REALM}/auth?{query}")
+    assert status == 302, status
+    returned = parse_qs(urlsplit(callback).query)
+    assert returned["state"] == [state]
+    status, tokens = token_request(
+        browser.cluster,
+        browser.pod,
+        {
+            "grant_type": "authorization_code",
+            "code": returned["code"][0],
+            "redirect_uri": _CONSOLE_REDIRECT,
+            "client_id": "heartwood-console",
+            "client_secret": client_secret,
+        },
+    )
+    assert status == 200, tokens.get("error")
+    return {**tokens, "client_secret": client_secret}
+
+
+def test_a_console_sign_out_closes_the_gateway_stream_within_the_check_interval(
+    gateway: Session,
+) -> None:
+    configuration = _json(
+        gateway.cluster, f"--namespace={PLATFORM}", "configmap", "heartwood-control"
+    )
+    interval = json.loads(configuration["data"]["configuration.json"])["hosted"][
+        "session_check_seconds"
+    ]
+    browser = Browser(gateway.cluster, gateway.pod, "researcher-one")
+    status, location, _ = _sign_in(gateway, browser)
+    assert status in {302, 303}, status
+    # The gateway at the root of its https origin sets only __Host- cookies.
+    assert browser.cookie("__Host-heartwood-login") == "1"
+    token = parse_qs(urlsplit(location).fragment)["launch"][0]
+    status, answer = _api(browser, f"{gateway.origin}/launch", "POST", None, {"token": token})
+    assert status == 200, answer
+    capability = answer["capability"]
+    status, created = _api(
+        browser, f"{gateway.origin}/sessions", "POST", capability, {"title": "Sign-out check"}
+    )
+    assert status == 201, created
+    conversation = created["session_id"]
+    console = _console_sign_in(browser)
+    with (
+        private_file(
+            gateway.cluster,
+            gateway.pod,
+            f"X-Heartwood-Capability: {capability}\nOrigin: {gateway.origin}",
+        ) as headers,
+        tempfile.TemporaryFile() as output,
+    ):
+        stream = subprocess.Popen(
+            [
+                "kubectl",
+                "--context",
+                gateway.cluster.context,
+                "exec",
+                f"--namespace={SESSIONS}",
+                gateway.pod,
+                "--",
+                "curl",
+                "--silent",
+                "--no-buffer",
+                "--max-time",
+                "300",
+                "--cacert",
+                "/etc/platform-ca/ca.crt",
+                "--header",
+                f"@{headers}",
+                "--header",
+                "Accept: text/event-stream",
+                f"{gateway.origin}/sessions/{conversation}/events/stream",
+            ],
+            stdout=output,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+
+            def received() -> bytes:
+                output.seek(0)
+                return output.read()
+
+            _poll("the first snapshot", lambda: b'"projection"' in received(), timeout=60)
+            # Two intervals in which the open stream keeps the sign-in through refreshes.
+            time.sleep(2 * interval + 1)
+            assert stream.poll() is None, received()[-300:]
+            # The console signs out with its refresh token, which ends the Keycloak session.
+            with private_file(
+                gateway.cluster,
+                gateway.pod,
+                urlencode(
+                    {
+                        "client_id": "heartwood-console",
+                        "client_secret": console["client_secret"],
+                        "refresh_token": console["refresh_token"],
+                    }
+                ),
+            ) as form:
+                signed_out = curl(
+                    gateway.cluster,
+                    gateway.pod,
+                    "--data",
+                    f"@{form}",
+                    "--write-out",
+                    "%{http_code}",
+                    f"{REALM}/logout",
+                )
+            started = time.monotonic()
+            assert signed_out == "204", signed_out
+            # The next check finds the session ended, and the stream closes one second
+            # later; kubectl exec adds its own delay to seeing curl end.
+            stream.wait(timeout=interval + 30)
+            elapsed = time.monotonic() - started
+            assert stream.returncode == 0, received()[-300:]
+            assert elapsed <= interval + 10, elapsed
+        finally:
+            if stream.poll() is None:
+                stream.kill()
+                stream.wait()
+    status, refused = _api(browser, f"{gateway.origin}/sessions", "GET", capability)
+    assert status == 401, refused
+    assert refused["code"] == "HW-INGRESS-004"
 
 
 def _connect(cluster: Cluster, pod: str, target: str) -> str:

@@ -440,6 +440,9 @@ def test_realm_import_holds_scopes_and_no_credential(objects: list[dict[str, Any
     }
     projects = {scope for scope in scopes if scope.startswith("project-")}
     assert set(clients["heartwood-cli"]["optionalClientScopes"]) == projects
+    # A command line token names only the audiences of its scopes, such as one project's
+    # client, and no client of the default roles, which every gateway would refuse.
+    assert clients["heartwood-cli"]["fullScopeAllowed"] is False
 
 
 def test_synthetic_researchers_keep_the_subjects_of_the_registry() -> None:
@@ -693,6 +696,13 @@ def test_sandbox_image_repository_is_passed_to_the_control_service(
     config = _named(objects, "ConfigMap", "heartwood-control")
     sessions = json.loads(config["data"]["configuration.json"])["sessions"]
     assert sessions["openshell_repository"] == repository
+
+
+@pytest.mark.parametrize(("values", "seconds"), [("values-gke.yaml", 30), ("values-kind.yaml", 5)])
+def test_hosted_gateways_check_sign_ins_at_the_chart_interval(values: str, seconds: int) -> None:
+    config = _named(_render(values), "ConfigMap", "heartwood-control")
+    configuration = json.loads(config["data"]["configuration.json"])
+    assert configuration["hosted"]["session_check_seconds"] == seconds
 
 
 def test_control_service_configuration_holds_the_registry(objects: list[dict[str, Any]]) -> None:

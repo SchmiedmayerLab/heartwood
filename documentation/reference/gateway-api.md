@@ -46,7 +46,7 @@ The capability arrives in one of two ways:
 
 With [`identity-proxy` ingress](../operate/security.md#researcher-identity) the gateway verifies the researcher itself and records an actor derived from the verified issuer and subject, `oidc-` followed by an HMAC-SHA-256 under the deployment's actor key.
 A browser signs in at `GET /identity/login`, returns through `GET /oauth_callback`, and exchanges the launch token of that sign-in at `POST /launch`.
-Other clients send `Authorization: Bearer` with an access token whose audience contains the gateway's client and whose issuer and subject are the bound researcher's.
+Other clients send `Authorization: Bearer` with an access token whose only audience is the gateway's client and whose issuer and subject are the bound researcher's.
 
 Capability cookies and environment delivery are rejected.
 Keep tokens and capabilities out of URLs, logs, shared browser storage, and worker access.
@@ -156,6 +156,7 @@ The WebSocket at `/sessions/{session_id}/events?after=N` requires the exact conf
 Without a proxy-supplied header, send `{"type":"authenticate","capability":"…"}` as the first frame, within five seconds and at most 8,192 bytes; nothing is sent before authorization.
 The socket only sends snapshots; submit commands over HTTP.
 It closes with `1008` on rejected authorization and `1012` on shutdown or a project admission conflict.
+With `identity-proxy` ingress, both streams close about one second after the [sign-in](../operate/security.md#sign-in-checks) that opened them ends or the bearer token that opened them expires, the WebSocket with `1008`; open them again with a new sign-in or token and the retained cursor.
 
 ## Errors, Limits and Recovery
 
