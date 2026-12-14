@@ -40,9 +40,10 @@ from heartwood.schemas.hash_chain import (
 Outcome = Literal[
     "accepted", "applied", "refused", "failed", "waiting", "denied", "withdrawn", "expired"
 ]
-# The channel of a console token, of a project token from a session's gateway, and of
-# the control service's own decisions, such as idle stops.
-Channel = Literal["console", "agent", "platform"]
+# The channel of a console token from the console's page or from the command line client
+# through the console, of a project token from a session's gateway, and of the control
+# service's own decisions, such as idle stops.
+Channel = Literal["console", "cli", "agent", "platform"]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS operation_journal (

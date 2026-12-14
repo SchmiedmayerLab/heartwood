@@ -389,7 +389,7 @@ class Operations:
         it requested, and every entry names the request.
         """
         actor = self._researcher_id(caller.subject)
-        channel: Channel = "agent" if isinstance(caller, Researcher) else "console"
+        channel: Channel = "agent" if isinstance(caller, Researcher) else caller.interface
         recorded = journaled(operation.model_dump(mode="json"))
         # The researcher an operation names is resolved before the transaction, which
         # holds the database's write lock.

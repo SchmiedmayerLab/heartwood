@@ -47,6 +47,7 @@ from heartwood.cli._interactive import (
 )
 from heartwood.cli._launch import LaunchOptions, run_launch
 from heartwood.cli._models import _handle_models, configure_models
+from heartwood.cli._platform import configure_platform, handle_platform
 from heartwood.cli._progress import _run_with_progress
 from heartwood.cli._services import configure_services, handle_services
 from heartwood.cli._setup import (
@@ -294,6 +295,11 @@ def _build_parser() -> argparse.ArgumentParser:
     configure_identity(
         subparsers.add_parser("identity", help="Sign in for a hosted gateway from a terminal.")
     )
+    configure_platform(
+        subparsers.add_parser(
+            "platform", help="Manage your platform sessions and decide requests from a terminal."
+        )
+    )
 
     configure_signer(
         subparsers.add_parser(
@@ -425,6 +431,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
     if args.command == "identity":
         # The sign-in reads and writes nothing in the current directory.
         return handle_identity(args)
+    if args.command == "platform":
+        # Like the identity command, platform commands read and write no project.
+        return handle_platform(args)
     project = ProjectContext.current()
     if args.command == "project":
         from heartwood.gateway._project_migration import (

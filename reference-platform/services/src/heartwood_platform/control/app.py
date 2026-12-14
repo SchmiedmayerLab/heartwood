@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -44,8 +45,10 @@ from starlette.routing import Route
 
 from heartwood_platform.common.subjects import Subject
 from heartwood_platform.common.tokens import (
+    INTERFACE_HEADER,
     AuthenticationError,
     ConsoleUser,
+    Researcher,
     ResearcherTokens,
     ServiceTokens,
 )
@@ -150,6 +153,21 @@ def _bearer(request: Request) -> str:
     if scheme.lower() != "bearer" or not token:
         raise AuthenticationError("no bearer token")
     return token
+
+
+def _caller(researchers: ResearcherTokens, request: Request) -> Researcher | ConsoleUser:
+    """Return the caller of a researcher or console token, with the console's interface.
+
+    The console names the command line client in ``X-Heartwood-Interface``, which only a
+    console token may carry; the journal records it, and it grants nothing.
+    """
+    caller = researchers.verify_caller(_bearer(request))
+    reported = request.headers.getlist(INTERFACE_HEADER)
+    if not reported:
+        return caller
+    if reported != ["cli"] or not isinstance(caller, ConsoleUser):
+        raise OperationRefusedError(400, "only the console names the command line interface")
+    return replace(caller, interface="cli")
 
 
 def _error(status: int, message: str) -> JSONResponse:
@@ -336,7 +354,7 @@ def create_app(
     def operation(request: Request, body: bytes) -> Response:
         if operations is None:
             raise AuthenticationError("no platform operations are offered")
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         result = operations.run(_PLATFORM_OPERATION.validate_json(body), caller)
         return JSONResponse(
             {"sequence": result.sequence, "outcome": result.outcome, **result.details}
@@ -345,7 +363,7 @@ def create_app(
     def own_projects(request: Request) -> Response:
         if projections is None:
             return _error(404, "the control service does not run the session gateways")
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         if not isinstance(caller, ConsoleUser):
             return _error(403, "the projects of a person need a console token")
         try:
@@ -360,7 +378,7 @@ def create_app(
     def journal(request: Request) -> Response:
         if operations is None:
             raise AuthenticationError("no platform operations are offered")
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         if not isinstance(caller, ConsoleUser) or not operations.is_administrator(caller.subject):
             return _error(403, "the journal needs the administrator role")
         entries = operations.journal_entries()
@@ -373,7 +391,7 @@ def create_app(
 
     def request_kinds(request: Request) -> Response:
         service = offered_requests()
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         project = _PROJECT_ID.validate_python(request.path_params["project"])
         return JSONResponse(
             {
@@ -386,13 +404,13 @@ def create_app(
 
     def propose_request(request: Request, body: bytes) -> Response:
         service = offered_requests()
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         proposed = service.propose(caller, ProposalBody.model_validate_json(body))
         return JSONResponse(proposed.model_dump(mode="json"))
 
     def submit_request(request: Request, body: bytes) -> Response:
         service = offered_requests()
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         submitted = service.submit(caller, SubmissionBody.model_validate_json(body))
         return JSONResponse(service.json(submitted, reveal=isinstance(caller, ConsoleUser)))
 
@@ -410,7 +428,7 @@ def create_app(
 
     def observe_request(request: Request) -> Response:
         service = offered_requests()
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         operation_id = _REQUEST_OPERATION_ID.validate_python(request.path_params["operation"])
         project = request.query_params.get("project_id")
         return observed_json(
@@ -425,7 +443,7 @@ def create_app(
 
     def withdraw_request(request: Request, body: bytes) -> Response:
         service = offered_requests()
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         return observed_json(
             service,
             service.withdraw(caller, WithdrawalBody.model_validate_json(body)),
@@ -434,12 +452,12 @@ def create_app(
 
     def pending_requests(request: Request) -> Response:
         service = offered_requests()
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         return JSONResponse({"requests": [service.json(item) for item in service.pending(caller)]})
 
     def decide_request(request: Request, body: bytes) -> Response:
         service = offered_requests()
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         sequence = _REQUEST.validate_python(request.path_params["request"])
         decided, reported = service.decide(caller, sequence, DecisionBody.model_validate_json(body))
         return JSONResponse({**service.json(decided), **reported})
@@ -447,7 +465,7 @@ def create_app(
     def open_invitations(request: Request) -> Response:
         if operations is None or operations.invitations is None:
             raise AuthenticationError("no invitations are offered")
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         project = _PROJECT_ID.validate_python(request.path_params["project"])
         if not isinstance(caller, ConsoleUser) or not operations.may_manage_members(
             caller.subject, project
@@ -472,7 +490,7 @@ def create_app(
     def redeem_invitation(request: Request, body: bytes) -> Response:
         if operations is None or operations.invitations is None:
             raise AuthenticationError("no invitations are offered")
-        caller = researchers.verify_caller(_bearer(request))
+        caller = _caller(researchers, request)
         redeemed = operations.invitations.redeem(caller, RedemptionBody.model_validate_json(body))
         return JSONResponse(redeemed)
 

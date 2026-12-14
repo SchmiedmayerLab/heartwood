@@ -143,6 +143,7 @@ Each project names the person's role and the person's own session in it, if any,
 A session is `starting` until its gateway is ready, with the step it waits for, `running` while the gateway serves, `draining` while the platform waits for its work to end before it stops it, `stopping` while the gateway is removed, `stopped` without a gateway, and `failed` when the gateway stopped with an error or cannot start.
 `heartwood.schemas.platform_projection` holds these states and the word that every interface shows for each.
 The console shows an offered operation with its effects and sends it unchanged to `POST /api/operations` once the person confirms it; the platform decides it again when it arrives.
+[`heartwood platform`](../reference/cli.md#platform-sessions-and-requests) sends the same requests with a bearer token whose audience is only the console, prints the same effects and operation, and sends the operation unchanged after the person confirms it at a terminal.
 `fixtures/synthetic/platform-contract/platform-projection.json` shows every state.
 
 ### Deployment Policy

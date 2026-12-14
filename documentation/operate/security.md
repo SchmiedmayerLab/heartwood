@@ -427,6 +427,24 @@ The bound limits how long after a password entry a decision can happen; it does 
 A device sign-in reuses a live browser session without asking for the password.
 A device sign-in that someone else started and the person confirmed after a recent password entry gives a token that passes the bound; the consent page, which names the console scope, is the only barrier.
 
+### Command Line Platform Commands
+
+[`heartwood platform`](../reference/cli.md#platform-sessions-and-requests) calls the console API with a bearer token of its own device sign-in for the scopes `openid` and `svc-console`, never together with a project's scope.
+Routine commands store only the refresh credential in macOS Keychain or Linux Secret Service, scoped to the console origin, issuer, client and console scopes.
+Access tokens stay in process memory, and a provider-issued replacement refresh credential replaces the saved one before a routine command calls the console.
+On Linux, a process running as the same user can access that user's unlocked Secret Service collection.
+Use `--ephemeral` to keep a routine command's sign-in in process memory.
+The CLI requires one of these operating system stores for persistence and has no plaintext fallback.
+CLI `sign-out` removes the local refresh credential for the connection.
+Console sign-out ends the identity provider's session.
+A launch, stop, deletion or decision is sent only after the person types `yes` at a terminal, and is refused when standard input is not a terminal; no option skips the confirmation.
+Every decision starts a new device grant and keeps its tokens in process memory.
+Before a decision, the command asks the person to confirm the code in a private window or a browser without a session, because a device sign-in in a browser with a live Keycloak session gives a token with that session's sign-in time; the control service's bound then refuses an old one, and the command prints the console's fresh sign-in.
+A process running as the person can type a terminal confirmation.
+A decision also requires the person to complete the new device grant in their browser.
+Device-code phishing is the limit stated under [Recent Sign-In](#recent-sign-in): whoever started a code that the person confirmed after a recent password entry holds a token with the person's decision rights until the bound passes.
+The console forwards a command line call with `X-Heartwood-Interface: cli`, and the control service records the channel `cli` in its journal; it accepts the header only with a console token, and the header grants nothing.
+
 ### Console Sign-Out
 
 A sign-out ends the console session first and then posts the session's refresh token with the client secret to Keycloak's logout endpoint, which ends the whole Keycloak session, with every gateway sign-in in it; Keycloak accepts an expired refresh token while the session lives.

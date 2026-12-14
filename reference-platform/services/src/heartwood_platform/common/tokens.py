@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import jwt
 
@@ -32,6 +32,9 @@ _KEY_REFRESH_SECONDS = 30.0
 # The diagnostic code with which the control service refuses a change whose sign-in is
 # older than its bound, and which the console turns into a fresh sign-in.
 SIGN_IN_NOT_RECENT = "sign-in-not-recent"
+# The header with which the console tells the control service that a call came from the
+# command line client; the exchanged token is the same for both of the console's callers.
+INTERFACE_HEADER = "x-heartwood-interface"
 
 
 class AuthenticationError(Exception):
@@ -54,12 +57,15 @@ class ConsoleUser:
     provider verified it; an invitation bound to an email address checks both.
     ``auth_time`` is when the person last entered their password in the identity
     provider session, in seconds since the epoch; refreshes and exchanges never move it.
+    ``interface`` is the interface through which the person reached the console, its page
+    or the command line client, as the console reports it.
     """
 
     subject: str
     email: str | None = None
     email_verified: bool = False
     auth_time: int | None = None
+    interface: Literal["console", "cli"] = "console"
 
 
 class ResearcherTokens:

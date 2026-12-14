@@ -1945,9 +1945,11 @@ version = "0.6.0"
 source = { editable = "packages/cli" }
 dependencies = [
     { name = "heartwood-gateway" },
+    { name = "heartwood-persistence" },
     { name = "heartwood-schemas" },
     { name = "heartwood-session" },
     { name = "httpx" },
+    { name = "keyring" },
     { name = "packaging" },
     { name = "rich" },
     { name = "textual" },
@@ -1957,9 +1959,11 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "heartwood-gateway", editable = "packages/gateway" },
+    { name = "heartwood-persistence", editable = "packages/persistence" },
     { name = "heartwood-schemas", editable = "packages/schemas" },
     { name = "heartwood-session", editable = "packages/session" },
     { name = "httpx", specifier = "==0.29.0" },
+    { name = "keyring", specifier = "==25.7.0" },
     { name = "packaging", specifier = "==26.4" },
     { name = "rich", specifier = "==15.0.0" },
     { name = "textual", specifier = "==8.2.8" },

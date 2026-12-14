@@ -188,6 +188,67 @@ If a session has an interrupted commit, it reports the history as incomplete, ag
 
 These commands never show private project state and exit nonzero for unavailable, binary, or unsupported content.
 
+## Platform Sessions and Requests
+
+On a platform with a [platform console](../operate/security.md#platform-console), such as the [Kubernetes reference platform](../architecture/reference-platform.md), `heartwood platform` manages your own platform sessions and decides requests through the console's API.
+
+| Command | Purpose |
+|---|---|
+| `heartwood platform sign-in OPTIONS` | Establish or renew the local CLI sign-in |
+| `heartwood platform sign-out --console URL --issuer URL --client-id ID` | Clear the saved CLI sign-in for this connection on this device |
+| `heartwood platform projects OPTIONS` | Your projects with your role, your session's state and the operations offered now |
+| `heartwood platform sessions OPTIONS` | Your session in each project with its state, startup step, address and end time |
+| `heartwood platform launch OPTIONS PROJECT` | Launch your session in a project |
+| `heartwood platform stop OPTIONS PROJECT` | Stop your session's gateway; its files and settings stay |
+| `heartwood platform delete OPTIONS PROJECT` | Delete your session with its files and settings |
+| `heartwood platform requests OPTIONS` | The requests that wait for your decision |
+| `heartwood platform decide OPTIONS REQUEST {approve,deny}` | Approve or deny a waiting request |
+
+```bash
+heartwood platform sessions \
+  --console https://console.example.org \
+  --issuer https://id.example.org/realms/research \
+  --client-id heartwood-cli
+```
+
+| Option | Meaning |
+|---|---|
+| `--console URL` | Origin of the platform console, `https` or loopback, without a path |
+| `--issuer URL` | OpenID Connect issuer, as for [`identity token`](#identity-token) |
+| `--client-id ID` | The public client registered for the command line |
+| `--ca-file PATH` | PEM certificate authorities for the identity provider and the console |
+| `--timeout SECONDS` | Longest wait for the sign-in; default 600 |
+| `--ephemeral` | Run a routine command with a device sign-in held in memory |
+
+Routine commands refresh the sign-in saved in macOS Keychain or Linux Secret Service for the console, issuer and client.
+The first command, or the first after the provider rejects an expired or revoked refresh credential, starts a device sign-in for `openid` and `svc-console`.
+The verification address and user code go to standard error.
+Use `--ephemeral` for a one-off command on a host where the credential store is unavailable or where you want the CLI to discard its credentials at exit.
+On Linux, saving a sign-in requires a Secret Service collection in the user's D-Bus session.
+Loopback HTTP goes directly to the local service. HTTPS supports environment proxy settings and `--ca-file`.
+To use another account, run `sign-out` with the same connection options, then run `sign-in` and confirm the code in a browser signed in as that account.
+CLI sign-out clears local storage for that connection only.
+If a failed Keychain update removes a saved sign-in, the next routine command starts a new device grant.
+Session states use the words of the console page: Starting, Running, Draining, Stopping, Stopped and Failed.
+
+`launch`, `stop` and `delete` print the operation that the console offers for the project, with its effects and the exact operation sent to the platform, and send it only after you type `yes`.
+A project whose session is in a state without that operation, such as `launch` for a running session, is refused without a prompt.
+`decide` prints the request, its change and the exact decision, and also asks for `yes`.
+Every change needs standard input to be a terminal and is refused otherwise; no option skips the confirmation.
+Input typed before the prompt appears is discarded.
+The proposal and the prompt go to standard error, lists and outcomes to standard output.
+A change waits up to two minutes for the console's answer; when the answer does not arrive, is unusable or reports a server error, the command says that the change may still complete, and `sessions` or `requests` shows the outcome.
+A stale request, whose registry state changed since it was submitted, can only be denied.
+Approving an invitation request prints the invitation's identifier, code and expiry; the platform shows the code only in this answer, so a lost code needs a replacement invitation.
+
+Every decision starts a new device grant in memory.
+The identity provider reuses a live browser session for the device grant without asking for the password.
+Confirm the code of `decide` in a private window or in a browser that is not signed in.
+When the platform refuses the decision because the sign-in is older than its bound, the command prints the console's fresh sign-in address; sign in there, then run `decide` again and confirm its code in the same browser.
+See [Recent Sign-In](../operate/security.md#recent-sign-in).
+
+A cancelled confirmation exits `0` and changes nothing; a refusal, a failed sign-in or an unusable answer exits `1`.
+
 ## Operator Commands
 
 | Command | Purpose |
