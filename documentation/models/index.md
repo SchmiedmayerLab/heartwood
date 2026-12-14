@@ -43,6 +43,37 @@ heartwood models list
 heartwood doctor
 ```
 
+## Reasoning Effort
+
+A model route can declare the reasoning-effort levels it accepts, such as `low`, `medium` and `high`.
+An operator declares them for a deployment connection in [`[model_metadata]`](../reference/configuration.md#model-connections); a profile added with `heartwood models add` declares them with `--reasoning-efforts`.
+The built-in OpenAI and Anthropic connections use model-specific level lists and flags from the bundled LiteLLM registry, with documented model levels as a fallback.
+For Anthropic, Heartwood shares the last explicit effort capabilities across gateways using the same project state and offers the native levels the installed SDK can encode.
+A catalog refresh can withdraw or restore levels.
+Catalog expiry and responses that omit effort capabilities leave the last explicit evidence in effect.
+Models with only a generic reasoning capability and no documented levels offer no selection.
+A level can be set at two places, and the gateway stores both:
+
+- The model profile's level applies to every session; set it with `heartwood models effort LEVEL`, in **Settings → Models** in the browser, or with `session.select_profile_reasoning_effort("low")` in a notebook.
+- A session's level replaces the profile's level for that session only; set it with `/effort LEVEL` in the terminal, in **Settings → Models** for the open session in the browser, or with `session.select_reasoning_effort("low")` in a notebook.
+
+`heartwood models effort default` and `select_profile_reasoning_effort(None)` remove the profile's level; `/effort profile` and `select_reasoning_effort(None)` make the session use the profile's level again.
+A change applies from the next agent turn, and every interface shows the session's level and whether it comes from the session or the model profile.
+A project refuses model profile changes, including model selection and changes to the managed context, while a session has a command in progress, is running, is paused, or is waiting for review.
+Session overrides depend on the activity of that session, so an idle session can change its override while another waits for review.
+This applies across terminals and other gateway processes using the same project state.
+
+Heartwood refuses a level the route does not declare, and any level on a route that declares none, with the same message in every interface; it never sends another level instead.
+A ChatGPT subscription route accepts no level, because OpenHands sends none on it.
+With a selected level, Heartwood does not request encrypted reasoning content from a Responses route, which some compatible services reject.
+Without a selection, Heartwood sends no level, and OpenHands sends its own default, `high`, where its model features report support.
+Every interface shows that derived default, computed from the OpenHands model table and the model metadata bundled with LiteLLM without contacting the endpoint.
+For a LiteLLM proxy route, or a provider such as Hugging Face or Ollama whose model metadata can come from the endpoint, the default is shown as not known in advance.
+Reconnecting the same route, model, and context keeps its configured level.
+Selecting another model starts the profile without a level; a session's own level stays and is refused at the next turn if the new route does not declare it, until it is changed or cleared.
+Each agent turn records the level Heartwood sends, or null when it sends none, in the session's model-route decision and in the audit export; the derived OpenHands default is shown but never recorded as sent.
+The agent has no tool that changes the level.
+
 The model route also limits the [review modes](../use/actions-audit.md#review-modes): with an API key, subscription or mounted secret in a local launch, every action set waits for you; a credential-free route such as a Heartwood-managed model allows **Review Changes**.
 
 ## Models in an Operator-Bound Deployment
@@ -71,6 +102,8 @@ Terminal setup, browser settings and the notebook bridge show it before a model 
 A descriptor states declared handling; it is not verified provider behavior, data eligibility or an agreement.
 It describes the complete inference route, including an institution's gateway and its ultimate provider; an outside transport proxy that substitutes credentials does not change the declared recipient.
 A service URL entered for **Other compatible service** carries no declaration, because its handling depends on its operator; a deployment that needs one supplies the service as a [platform connection](../reference/configuration.md#model-connections) with a descriptor.
+Listing a compatible service's models leaves the selected inference route in place.
+Connecting a model saves the new route and its policy together.
 A descriptor covers model inference requests; Heartwood has no transcription or embedding route, and a telemetry or trace exporter that a deployment enables is a separate destination for its own review.
 
 Every model-route decision in the session history records the descriptor of the route that the next model call uses, so a route change is recorded before its first request.

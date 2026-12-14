@@ -76,7 +76,12 @@ def migrate_project_state(*, deployment: Path, workspace: Path, backup: Path) ->
                     destination.mkdir(mode=0o700)
                 else:
                     _copy_tree(source.state_root / name, destination)
-            for name in ("config.toml", "experiments.jsonl", "usage-summary-id"):
+            for name in (
+                "config.toml",
+                "experiments.jsonl",
+                "model-effort.json",
+                "usage-summary-id",
+            ):
                 path = source.state_root / name
                 if path.exists():
                     _copy_file(path, stage / name)
@@ -320,13 +325,17 @@ def _coordination_lock(relative: Path) -> bool:
         ".state.lock",
         ".config.lock",
         ".experiments.jsonl.lock",
+        "model-effort.lock",
         "sessions/.writers.lock",
+        "runtime/model-activity.lock",
         "skills/.install.lock",
     }:
         return True
     if relative.parent == Path() and relative.name.startswith(".experiment-"):
         return relative.suffix == ".lock"
     if relative.parent == Path("runtime/gateway-leases"):
+        return relative.suffix == ".lock"
+    if relative.parent == Path("runtime") and relative.name.startswith("model-activity."):
         return relative.suffix == ".lock"
     return (
         len(relative.parts) == 3

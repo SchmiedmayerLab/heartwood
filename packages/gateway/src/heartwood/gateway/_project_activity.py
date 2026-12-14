@@ -6,6 +6,9 @@
 
 """Native gateway lifetime leases coordinated by the project initialization lock."""
 
+import fcntl
+import os
+import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -15,12 +18,85 @@ from uuid import UUID, uuid4
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
+from heartwood.core_adapter import FileSessionStore
+from heartwood.gateway._model_settings import ModelSettingsError
 from heartwood.gateway._project import ProjectContext, ProjectStateError
+from heartwood.gateway._session_projection import SessionLifecycle, project_session
 from heartwood.persistence import NativeLockUnavailableError, native_file_lock
+from heartwood.session import validate_session_id
 
 
 class ProjectOwnershipError(RuntimeError):
     """Raised when project maintenance and a live gateway would overlap."""
+
+
+@contextmanager
+def model_activity(
+    project: ProjectContext, *, change: str | None, session_id: str | None
+) -> Iterator[None]:
+    """Admit a command or model edit against the relevant project's session activity."""
+    session = validate_session_id(session_id) if session_id is not None else None
+    refusal = None
+    if change is not None:
+        scope = "this session's active work" if session is not None else "active session work"
+        refusal = f"finish or resolve {scope} before {change}"
+    runtime = project.runtime_dir
+    with ExitStack() as locks:
+        locks.enter_context(
+            _model_lock(
+                runtime / "model-activity.lock",
+                exclusive=change is not None and session is None,
+                refusal=refusal,
+            )
+        )
+        if session is not None:
+            locks.enter_context(
+                _model_lock(
+                    runtime / f"model-activity.{session}.lock",
+                    exclusive=change is not None,
+                    refusal=refusal,
+                )
+            )
+        if refusal is not None and _has_active_model_sessions(project.sessions_dir, session):
+            raise ModelSettingsError(refusal)
+        yield
+
+
+@contextmanager
+def _model_lock(path: Path, *, exclusive: bool, refusal: str | None) -> Iterator[None]:
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ModelSettingsError("model activity lock must be a regular file")
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        if refusal is not None:
+            mode |= fcntl.LOCK_NB
+        try:
+            fcntl.flock(fd, mode)
+        except BlockingIOError as error:
+            if refusal is None:
+                raise
+            raise ModelSettingsError(refusal) from error
+        yield
+    finally:
+        os.close(fd)
+
+
+def _has_active_model_sessions(sessions_dir: Path, session_id: str | None) -> bool:
+    directories = (sessions_dir / session_id,) if session_id else sessions_dir.iterdir()
+    return any(
+        project_session(
+            FileSessionStore(sessions_dir, directory.name).verified_events(),
+            session_id=directory.name,
+        ).lifecycle.status
+        in {
+            SessionLifecycle.RUNNING,
+            SessionLifecycle.PAUSED,
+            SessionLifecycle.WAITING_FOR_CONFIRMATION,
+        }
+        for directory in directories
+        if directory.is_dir()
+    )
 
 
 class ProjectActivity:

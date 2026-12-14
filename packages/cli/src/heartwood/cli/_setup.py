@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
-import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from typing import cast
 
@@ -343,7 +343,6 @@ def _configure_project(
     if not confirmed and not resume_existing:
         print("Setup cancelled.")
         return 1, None
-    snapshot = _snapshot_setup_file(project)
     selected_option = next(
         (option for option in MODEL_SOURCE_OPTIONS if option.source_id == source),
         None,
@@ -356,98 +355,107 @@ def _configure_project(
                 lambda: SessionGateway(project=project),
                 activity=_STARTUP_ACTIVITY,
             )
-        # Selecting a model on a declared connection makes it the project's model source.
-        if not resume_existing and selected_option is not None:
-            gateway.configure_model_source(source)
-        gateway.start()
-        connection_id = source if selected_option is None else selected_option.connection_id
-        for listed in gateway.model_settings()["connections"]:
-            if listed["connection_id"] == connection_id:
-                print(f"  Data handling: {listed['data_handling_summary']}")
-        if source == "heartwood":
-            if not resume_managed_local:
-                _configure_local_model(
-                    gateway,
-                    model_id=model_id,
-                    non_interactive=non_interactive,
-                    yes_download=bool(getattr(args, "yes_download", False)),
-                )
-            return 0, gateway
-        if source == "custom" and base_url is None and not non_interactive:
-            try:
-                base_url = input("Compatible service URL: ").strip()
-            except EOFError as error:
-                raise ModelCatalogError("service URL entry was cancelled") from error
-        if source == "custom" and not base_url:
-            raise ModelCatalogError("other compatible services require --base-url")
-        requires_token = source != "openai-subscription"
-        if source == "custom":
-            assert isinstance(base_url, str)
-            requires_token = custom_model_connection_requires_token(base_url)
-        token = (
-            _prompt_for_provider_token(
-                gateway,
-                connection_id=connection_id,
-                non_interactive=non_interactive,
-            )
-            if requires_token
-            else None
+        preparation = (
+            gateway.prepare_model_setup(selected_option.source_id)
+            if not resume_existing and selected_option is not None
+            else nullcontext()
         )
-        if token is not None and not non_interactive:
-            credential_store = gateway.credential_settings()["store"]
-            if credential_store["persistence_available"] and source != "custom":
-                try:
-                    remember_credential = (
-                        input("Remember this API key in the system credential store? [y/N]: ")
-                        .strip()
-                        .lower()
-                        == "y"
+        with preparation:
+            gateway.start()
+            connection_id = source if selected_option is None else selected_option.connection_id
+            for listed in gateway.model_settings()["connections"]:
+                if listed["connection_id"] == connection_id:
+                    print(f"  Data handling: {listed['data_handling_summary']}")
+            if source == "heartwood":
+                if not resume_managed_local:
+                    _configure_local_model(
+                        gateway,
+                        model_id=model_id,
+                        non_interactive=non_interactive,
+                        yes_download=bool(getattr(args, "yes_download", False)),
                     )
+                return 0, gateway
+            if source == "custom" and base_url is None and not non_interactive:
+                try:
+                    base_url = input("Compatible service URL: ").strip()
                 except EOFError as error:
-                    raise ModelCatalogError("credential storage choice was cancelled") from error
-            elif source != "custom":
-                print("The API key will be kept only until this Heartwood command exits.")
-        catalog = _run_with_progress(
-            lambda: gateway.discover_models(
-                connection_id,
-                token=token,
-                base_url=base_url,
-                refresh=True,
-                remember=remember_credential,
-            ),
-            activity=_MODEL_CATALOG_ACTIVITY,
-        )
-        available = [
-            item["model_id"] for item in catalog["models"] if item["availability"] != "unsupported"
-        ]
-        if model_id is None:
-            if not available:
-                raise ModelCatalogError("the selected model service reported no usable models")
-            print("\nAvailable models:")
-            for index, item in enumerate(available, start=1):
-                print(f"  {index}. {item}")
-            try:
-                selected = input("Select a model by number or identifier: ").strip()
-            except EOFError as error:
-                raise ModelCatalogError(
-                    "model selection was cancelled because input closed"
-                ) from error
-            if selected.isdigit() and 1 <= int(selected) <= len(available):
-                model_id = str(available[int(selected) - 1])
-            else:
-                model_id = selected
-        if source == "openai-subscription":
-            credential_status = catalog["connection"]["credential_status"]
-            if credential_status != "available":
-                print("\nSign in with ChatGPT")
-                print("OpenHands will show OpenAI's terms, then provide a URL and one-time code.")
-                gateway.login_subscription(
-                    connection_id,
-                    model_id=model_id,
-                    open_browser=False,
-                    auth_method="device_code",
+                    raise ModelCatalogError("service URL entry was cancelled") from error
+            if source == "custom" and not base_url:
+                raise ModelCatalogError("other compatible services require --base-url")
+            requires_token = source != "openai-subscription"
+            if source == "custom":
+                assert isinstance(base_url, str)
+                requires_token = custom_model_connection_requires_token(base_url)
+            token = (
+                _prompt_for_provider_token(
+                    gateway,
+                    connection_id=connection_id,
+                    non_interactive=non_interactive,
                 )
-        gateway.connect_model(connection_id, model_id, base_url=base_url)
+                if requires_token
+                else None
+            )
+            if token is not None and not non_interactive:
+                credential_store = gateway.credential_settings()["store"]
+                if credential_store["persistence_available"] and source != "custom":
+                    try:
+                        remember_credential = (
+                            input("Remember this API key in the system credential store? [y/N]: ")
+                            .strip()
+                            .lower()
+                            == "y"
+                        )
+                    except EOFError as error:
+                        raise ModelCatalogError(
+                            "credential storage choice was cancelled"
+                        ) from error
+                elif source != "custom":
+                    print("The API key will be kept only until this Heartwood command exits.")
+            catalog = _run_with_progress(
+                lambda: gateway.discover_models(
+                    connection_id,
+                    token=token,
+                    base_url=base_url,
+                    refresh=True,
+                    remember=remember_credential,
+                ),
+                activity=_MODEL_CATALOG_ACTIVITY,
+            )
+            available = [
+                item["model_id"]
+                for item in catalog["models"]
+                if item["availability"] != "unsupported"
+            ]
+            if model_id is None:
+                if not available:
+                    raise ModelCatalogError("the selected model service reported no usable models")
+                print("\nAvailable models:")
+                for index, item in enumerate(available, start=1):
+                    print(f"  {index}. {item}")
+                try:
+                    selected = input("Select a model by number or identifier: ").strip()
+                except EOFError as error:
+                    raise ModelCatalogError(
+                        "model selection was cancelled because input closed"
+                    ) from error
+                if selected.isdigit() and 1 <= int(selected) <= len(available):
+                    model_id = str(available[int(selected) - 1])
+                else:
+                    model_id = selected
+            if source == "openai-subscription":
+                credential_status = catalog["connection"]["credential_status"]
+                if credential_status != "available":
+                    print("\nSign in with ChatGPT")
+                    print(
+                        "OpenHands will show OpenAI's terms, then provide a URL and one-time code."
+                    )
+                    gateway.login_subscription(
+                        connection_id,
+                        model_id=model_id,
+                        open_browser=False,
+                        auth_method="device_code",
+                    )
+            gateway.connect_model(connection_id, model_id, base_url=base_url)
     except (
         ActionSettingsError,
         ModelArtifactError,
@@ -459,7 +467,6 @@ def _configure_project(
     ) as error:
         if owns_gateway and gateway is not None:
             gateway.stop()
-        _restore_setup_file(project, snapshot)
         if source == "heartwood":
             print("Setup did not prepare a usable Heartwood-managed model.")
             print(f"Details: {error}")
@@ -474,7 +481,6 @@ def _configure_project(
     except BaseException:
         if owns_gateway and gateway is not None:
             gateway.stop()
-        _restore_setup_file(project, snapshot)
         raise
     return 0, gateway
 
@@ -641,22 +647,3 @@ def _prompt_for_provider_token(
     if not token.strip():
         raise ModelCatalogError("provider API key must not be empty")
     return token
-
-
-def _snapshot_setup_file(project: ProjectContext) -> bytes | None:
-    return project.config_path.read_bytes() if project.config_path.is_file() else None
-
-
-def _restore_setup_file(project: ProjectContext, previous: bytes | None) -> None:
-    if previous is None:
-        project.config_path.unlink(missing_ok=True)
-        return
-    descriptor, temporary = tempfile.mkstemp(prefix=".config.toml.", dir=project.state_root)
-    temporary_path = Path(temporary)
-    try:
-        with os.fdopen(descriptor, "wb") as file:
-            file.write(previous)
-        temporary_path.chmod(0o600)
-        temporary_path.replace(project.config_path)
-    finally:
-        temporary_path.unlink(missing_ok=True)

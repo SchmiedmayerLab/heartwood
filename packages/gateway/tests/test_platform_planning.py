@@ -29,6 +29,7 @@ from pydantic import BaseModel
 
 from heartwood.cli._interactive import InteractiveSession
 from heartwood.gateway import (
+    GatewayClosedError,
     McpPlanningClient,
     PlanningDiscovery,
     PlanningRecordError,
@@ -811,6 +812,22 @@ def test_rest_routes_share_the_projection_and_hide_an_unoffered_service(
     finally:
         plain.stop()
     assert refused.status_code == 404
+
+
+def test_platform_planning_getter_rejects_access_after_shutdown(
+    tmp_path: Path, clock: _Clock
+) -> None:
+    gateway = _gateway(tmp_path, PlatformPlanningBinding(_LAUNCH, _ScriptedClient(), clock))
+    try:
+        planning = gateway.platform_planning
+        assert planning is not None
+        expected = gateway.planning()
+        assert planning.projection() == expected
+    finally:
+        gateway.stop()
+
+    with pytest.raises(GatewayClosedError, match="shutting down or stopped"):
+        _ = gateway.platform_planning
 
 
 def test_planning_requires_protected_state(tmp_path: Path, clock: _Clock) -> None:

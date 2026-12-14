@@ -100,6 +100,10 @@ def _fixture(tmp_path: Path) -> tuple[ProjectContext, Path, Path, Path]:
 
 def test_migration_preserves_canonical_records_models_and_original_backup(tmp_path: Path) -> None:
     source, manifest, target, backup = _fixture(tmp_path)
+    write_private_json_atomic(
+        source.state_root / "model-effort.json",
+        {"generation": 1, "routes": {"synthetic": {"model": {"generation": 1, "levels": []}}}},
+    )
     original = migration._snapshot(source.state_root)
     journal = migration.migrate_project_state(
         deployment=manifest, workspace=source.root, backup=backup
@@ -120,6 +124,9 @@ def test_migration_preserves_canonical_records_models_and_original_backup(tmp_pa
         backup / "experiments.jsonl"
     ).read_bytes()
     assert (target / "models/synthetic.gguf").read_bytes() == b"synthetic model bytes"
+    assert (target / "model-effort.json").read_bytes() == (
+        backup / "model-effort.json"
+    ).read_bytes()
     # Usage summaries from before and after migration share their project identifier.
     assert managed.usage_summary_id() == (backup / "usage-summary-id").read_text().strip()
     assert 'path = "models/synthetic.gguf"' in (target / "config.toml").read_text()

@@ -28,6 +28,7 @@ from heartwood.gateway import (
     CredentialStore,
     ModelCatalogService,
     ModelProfile,
+    ModelSettingsError,
     ProjectContext,
     ProjectionActionOutcome,
     ProjectionActionRecord,
@@ -248,6 +249,9 @@ class _CountingGateway:
     def handle(self, command: SessionCommand) -> SessionResult:
         self.commands.append(command)
         return SessionResult(events=())
+
+    def session_reasoning_effort(self, session_id: str) -> object:  # noqa: ARG002
+        raise ModelSettingsError("no active model profile is configured")
 
     def stop(self) -> None:
         self.stopped = True

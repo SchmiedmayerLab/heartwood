@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import cast
 
-from heartwood.cli._interactive import InteractionActivity
+from heartwood.cli._interactive import InteractionActivity, format_reasoning_effort
 from heartwood.cli._progress import _format_transfer_bytes, _run_with_progress
 from heartwood.gateway import (
     CredentialStoreError,
@@ -37,6 +37,7 @@ from heartwood.schemas import (
     ModelTransferPlanResponse,
     ModelTransferResponse,
     ModelValidationResponse,
+    ReasoningEffort,
 )
 
 _MODEL_PREPARATION_ACTIVITY = InteractionActivity(
@@ -103,10 +104,21 @@ def configure_models(models: argparse.ArgumentParser) -> None:
         choices=("autonomous", "supervised", "experimental"),
         default="supervised",
     )
+    add.add_argument(
+        "--reasoning-efforts",
+        help="Comma-separated reasoning-effort levels the route accepts, such as low,medium,high.",
+    )
+    add.add_argument("--reasoning-effort", help="Reasoning-effort level to send.")
     add.add_argument("--description")
     add.add_argument("--select", action="store_true", help="Select this profile after saving it.")
     select = model_subparsers.add_parser("select", help="Advanced: select a saved profile.")
     select.add_argument("profile_id")
+    effort = model_subparsers.add_parser(
+        "effort", help="Show or select the active profile's reasoning effort."
+    )
+    effort.add_argument(
+        "level", nargs="?", help="A level the route supports, or default for the model default."
+    )
     validate = model_subparsers.add_parser(
         "validate", help="Check credentials and platform route authorization."
     )
@@ -273,6 +285,15 @@ def _handle_models(
                 api_version=args.api_version,
                 aws_region_name=args.aws_region_name,
                 aws_profile_name=args.aws_profile_name,
+                reasoning_effort=args.reasoning_effort,
+                reasoning_efforts=cast(
+                    tuple[ReasoningEffort, ...],
+                    tuple(
+                        item.strip()
+                        for item in (args.reasoning_efforts or "").split(",")
+                        if item.strip()
+                    ),
+                ),
                 description=args.description,
             )
             settings = gateway.save_model_profile(profile)
@@ -282,6 +303,16 @@ def _handle_models(
             return 0
         if command == "select":
             print(_format_model_settings(gateway.select_model_profile(args.profile_id)))
+            return 0
+        if command == "effort":
+            settings = (
+                gateway.model_settings()
+                if args.level is None
+                else gateway.select_reasoning_effort(
+                    None if args.level == "default" else args.level
+                )
+            )
+            print(format_reasoning_effort(settings["reasoning_effort"]))
             return 0
         if command == "validate":
             print(_format_model_validation(gateway.validate_model_profile(args.profile_id)))
@@ -355,6 +386,8 @@ def _format_model_settings(settings: ModelSettingsResponse) -> str:
             lines.append(f"    policy endpoint: {profile['policy_endpoint']}")
     else:
         lines.append("No model profiles configured.")
+    if settings["reasoning_effort"] is not None:
+        lines.extend(("", format_reasoning_effort(settings["reasoning_effort"])))
     return "\n".join(lines)
 
 

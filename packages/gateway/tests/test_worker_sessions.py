@@ -43,13 +43,13 @@ from heartwood.core_adapter.worker_attempts import (
     current_worker_attempt,
 )
 from heartwood.gateway import ProjectContext, SessionGateway
-from heartwood.gateway._model_settings import ModelProfile, ModelSettings
+from heartwood.gateway._model_settings import ModelProfile, ModelSettings, ModelSettingsError
 from heartwood.gateway._openhands_sdk import (
     OpenHandsSdkBackend,
     OpenHandsSdkError,
     WorkerConversationContext,
 )
-from heartwood.gateway._session_projection import project_session
+from heartwood.gateway._session_projection import SessionProjection, project_session
 from heartwood.gateway._worker_events import AdmittedWorkerWorkspace
 from heartwood.gateway.worker_sessions import WorkerSessionPlan, WorkerSessionRequest
 from heartwood.schemas import PolicyProfile
@@ -1036,6 +1036,7 @@ def test_settings_change_during_a_stalled_launch_revokes_it_and_relaunches_with_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     monkeypatch.setattr("heartwood.gateway.worker_sessions._CLOSE_WAIT_SECONDS", 5.0)
+    _open_worker_only(monkeypatch)
     platform = Platform()
     gateway = configured_gateway(tmp_path, platform)
     launching, release = Event(), Event()
@@ -1063,16 +1064,23 @@ def test_settings_change_during_a_stalled_launch_revokes_it_and_relaunches_with_
 
     gateway._worker_plan_factory = slow_prepare
     source = _local_skill(gateway) if change == "skill" else None
+    if source is None:
+        # A new session with no service can serve its empty journal without a worker.
+        gateway._service("session-worker")
     outcomes: list[object] = []
 
-    def chat() -> None:
+    def launch_worker() -> None:
         try:
-            outcomes.append(gateway.handle(_chat_command("chat-during-launch")))
+            if source is None:
+                # A read can launch a worker without admitting an active command.
+                outcomes.append(gateway.session_projection(session_id="session-worker"))
+            else:
+                outcomes.append(gateway.handle(_chat_command("chat-during-launch")))
         except BaseException as error:
             outcomes.append(error)
 
-    command = Thread(target=chat, daemon=True)
-    command.start()
+    operation = Thread(target=launch_worker, daemon=True)
+    operation.start()
     try:
         assert launching.wait(timeout=10)
         began = monotonic()
@@ -1081,6 +1089,12 @@ def test_settings_change_during_a_stalled_launch_revokes_it_and_relaunches_with_
             gateway.save_model_profile(replace(profile, model="openai/synthetic-updated"))
             assert gateway.settings_store.load().profile().model == "openai/synthetic-updated"
         else:
+            # The stalled command owns model activity. The Skill edit can still revoke it.
+            profile = gateway.settings_store.load().profile()
+            with pytest.raises(ModelSettingsError, match="active session work"):
+                gateway.save_model_profile(replace(profile, model="openai/synthetic-updated"))
+            assert gateway.settings_store.load().profile() == profile
+            assert "session-worker" not in gateway._releasing
             inspected = gateway.inspect_local_skill(source)
             settings = gateway.install_local_skill(
                 source, expected_tree_sha256=inspected["tree_sha256"], approved=True
@@ -1096,8 +1110,8 @@ def test_settings_change_during_a_stalled_launch_revokes_it_and_relaunches_with_
         gateway.session_projection(session_id="session-worker")
         assert monotonic() - began < 2
         release.set()
-        command.join(timeout=10)
-        assert not command.is_alive()
+        operation.join(timeout=10)
+        assert not operation.is_alive()
         first = launched[0][0]
         # The launch that finished after the change connects nothing and is revoked.
         assert _settles(first, "revoked")
@@ -1105,11 +1119,13 @@ def test_settings_change_during_a_stalled_launch_revokes_it_and_relaunches_with_
         while first.store.owns_writer and monotonic() < deadline:
             sleep(0.01)
         assert not first.store.owns_writer
-        # The command that waited for the launch reached no worker. It was decided again
-        # with the new service, or it was refused and the next command relaunches.
-        refused = outcomes[0]
-        assert isinstance(refused, SessionResult)
-        assert refused.events[-1].kind == EventKind.ERROR_RECORDED
+        outcome = outcomes[0]
+        if source is None:
+            assert isinstance(outcome, SessionProjection)
+            assert outcome.session_id == "session-worker"
+        else:
+            assert isinstance(outcome, SessionResult)
+            assert outcome.events[-1].kind == EventKind.ERROR_RECORDED
         if len(launched) == 1:
             gateway.handle(_chat_command("chat-after-launch"))
         assert len(launched) == 2
@@ -1123,6 +1139,7 @@ def test_settings_change_during_a_stalled_launch_revokes_it_and_relaunches_with_
         assert platform.calls.count("connect") == 1
     finally:
         release.set()
+        operation.join(timeout=10)
         gateway.stop()
 
 

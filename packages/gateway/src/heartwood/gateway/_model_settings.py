@@ -22,6 +22,7 @@ from heartwood.gateway._openhands_models import (
 )
 from heartwood.gateway._subscriptions import OPENAI_SUBSCRIPTION_ENDPOINT
 from heartwood.model_policy import PolicyInputError, normalize_endpoint
+from heartwood.schemas import REASONING_EFFORTS, ReasoningEffort
 
 type CredentialKind = Literal["environment", "file", "managed-identity", "none"]
 type CapabilityTier = Literal["autonomous", "experimental", "supervised"]
@@ -51,6 +52,8 @@ _MODEL_PROFILE_FIELDS = {
     "model",
     "policy_endpoint",
     "profile_id",
+    "reasoning_effort",
+    "reasoning_efforts",
     "subscription_vendor",
 }
 
@@ -78,6 +81,10 @@ class ModelProfile:
     aws_profile_name: str | None = None
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
+    # The selected level, sent with every model call; None leaves the model default.
+    reasoning_effort: ReasoningEffort | None = None
+    # Levels a user-configured route accepts; a deployment declaration replaces them.
+    reasoning_efforts: tuple[ReasoningEffort, ...] = ()
     description: str | None = None
 
     def validate(self) -> None:
@@ -100,6 +107,14 @@ class ModelProfile:
                 not isinstance(value, int) or isinstance(value, bool) or value < 1
             ):
                 raise ModelSettingsError(f"{name} must be a positive integer")
+        for level in (*self.reasoning_efforts, self.reasoning_effort):
+            if level is not None and level not in REASONING_EFFORTS:
+                raise ModelSettingsError(
+                    f"unknown reasoning effort: {level}; "
+                    f"Heartwood recognizes {', '.join(REASONING_EFFORTS)}"
+                )
+        if len(set(self.reasoning_efforts)) != len(self.reasoning_efforts):
+            raise ModelSettingsError("reasoning_efforts must not repeat a level")
         if self.credential_kind not in _CREDENTIAL_KINDS:
             msg = f"unsupported credential kind: {self.credential_kind}"
             raise ModelSettingsError(msg)
@@ -469,6 +484,11 @@ def model_profile_from_mapping(value: object) -> ModelProfile:
         max_output_tokens=_optional_positive_int(
             value.get("max_output_tokens"), "max_output_tokens"
         ),
+        reasoning_effort=cast(
+            ReasoningEffort | None,
+            _optional_string(value.get("reasoning_effort"), "reasoning_effort"),
+        ),
+        reasoning_efforts=_reasoning_effort_levels(value.get("reasoning_efforts")),
         description=_optional_string(value.get("description"), "description"),
     )
     profile.validate()
@@ -506,6 +526,17 @@ def _optional_string(value: object, key: str) -> str | None:
         msg = f"{key} must be a non-empty string"
         raise ModelSettingsError(msg)
     return value
+
+
+def _reasoning_effort_levels(value: object) -> tuple[ReasoningEffort, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)) or not all(
+        isinstance(item, str) and item for item in value
+    ):
+        msg = "reasoning_efforts must be a list of non-empty strings"
+        raise ModelSettingsError(msg)
+    return cast(tuple[ReasoningEffort, ...], tuple(value))
 
 
 def _optional_positive_int(value: object, key: str) -> int | None:

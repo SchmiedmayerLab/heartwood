@@ -8,25 +8,29 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import ssl
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from importlib import import_module
 from pathlib import Path
+from threading import Lock
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from heartwood.core_adapter import BackendErrorCode, backend_error_message
 from heartwood.gateway._managed_inference import managed_inference_client, require_managed_base_url
-from heartwood.gateway._model_settings import CredentialKind, ModelProfile
+from heartwood.gateway._model_settings import CredentialKind, ModelProfile, ModelSettingsError
 from heartwood.gateway._openhands_models import (
     OpenHandsModelError,
+    openhands_default_reasoning_effort,
     prepare_openhands_import,
     request_endpoint_for_model,
 )
@@ -37,13 +41,22 @@ from heartwood.gateway._subscriptions import (
     OpenHandsOpenAISubscription,
 )
 from heartwood.model_policy import ModelPolicyEngine, PolicyInputError, normalize_endpoint
+from heartwood.persistence import (
+    DurableFileError,
+    native_file_lock,
+    read_private_text,
+    write_private_json_atomic,
+)
 from heartwood.schemas import (
+    REASONING_EFFORTS,
     ModelCallDecision,
     ModelConnectionManifest,
     ModelConnectionsManifest,
     ModelDataHandling,
     PlatformModelMetadata,
     PolicyProfile,
+    ReasoningEffort,
+    ReasoningEffortResponse,
 )
 
 type ConnectionProtocol = Literal[
@@ -397,6 +410,286 @@ def route_data_handling(
     return None if connection is None else connection.data_handling
 
 
+type _LevelTable = tuple[tuple[tuple[str, ...], tuple[ReasoningEffort, ...]], ...]
+
+# Levels the built-in provider connections accept, by provider model identifier.
+# Entries follow the per-model flags in LiteLLM 1.108.19's bundled model map
+# (litellm/model_prices_and_context_window_backup.json: supports_reasoning,
+# supports_{none,minimal,low,xhigh,max}_reasoning_effort, reasoning_effort_levels),
+# which OpenHands consults through LiteLLM. A dated snapshot of a listed model has
+# the same levels; any other model of these connections accepts no selection.
+_OPENAI_LEVELS: _LevelTable = (
+    # OpenAI o-series reasoning models accept low, medium and high
+    # (https://platform.openai.com/docs/guides/reasoning; o3 flags none and minimal false).
+    (("o3", "o3-mini", "o4-mini"), ("low", "medium", "high")),
+    # supports_minimal_reasoning_effort true, none and xhigh false.
+    (("gpt-5", "gpt-5-chat", "gpt-5-mini", "gpt-5-nano"), ("minimal", "low", "medium", "high")),
+    # reasoning_effort_levels ["medium"].
+    (("chat-latest",), ("medium",)),
+    # supports_none_reasoning_effort true, minimal and xhigh false.
+    (("gpt-5.1",), ("none", "low", "medium", "high")),
+    # none and xhigh true, minimal false.
+    (
+        (
+            "gpt-5.2",
+            "gpt-5.3-codex",
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-5.4-nano",
+            "gpt-5.5",
+            "gpt-5.6",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+        ),
+        ("none", "low", "medium", "high", "xhigh"),
+    ),
+    # reasoning_effort_levels ["high"].
+    (("gpt-5-pro",), ("high",)),
+    # xhigh true; none, minimal and low false.
+    (("gpt-5.2-pro", "gpt-5.4-pro", "gpt-5.5-pro"), ("medium", "high", "xhigh")),
+    # none, xhigh and max true, minimal false.
+    (("gpt-6-sol", "gpt-6-luna"), ("none", "low", "medium", "high", "xhigh", "max")),
+    # xhigh and max true; none and minimal false.
+    (("gpt-6-astra", "gpt-6.1-sol"), ("low", "medium", "high", "xhigh", "max")),
+    # https://developers.openai.com/api/docs/models/gpt-6.3-astra
+    (("gpt-6.3-astra",), ("low", "medium", "high", "xhigh", "max")),
+)
+_ANTHROPIC_LEVELS: _LevelTable = (
+    # LiteLLM maps low, medium and high to Anthropic thinking budgets and accepts
+    # xhigh and max only where the model's flag is set
+    # (litellm/llms/anthropic/chat/transformation.py, _map_reasoning_effort).
+    (("claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"), ("low", "medium", "high")),
+    # supports_max_reasoning_effort true.
+    (("claude-sonnet-4-6", "claude-opus-4-6"), ("low", "medium", "high", "max")),
+    # supports_xhigh_reasoning_effort and supports_max_reasoning_effort true.
+    (
+        (
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5",
+            "claude-fable-5-1",
+            "claude-mythos-5",
+            "claude-mythos-5-1",
+            "claude-mythos-preview",
+        ),
+        ("low", "medium", "high", "xhigh", "max"),
+    ),
+)
+_BUILT_IN_REASONING_EFFORTS: dict[str, _LevelTable] = {
+    "openai": _OPENAI_LEVELS,
+    "anthropic": _ANTHROPIC_LEVELS,
+}
+_SNAPSHOT_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+
+
+def _built_in_reasoning_efforts(
+    provider: str, table: _LevelTable, model_id: str
+) -> tuple[ReasoningEffort, ...]:
+    base = _SNAPSHOT_SUFFIX.sub("", model_id)
+    fallback = next((levels for models, levels in table if base in models), ())
+    prepare_openhands_import()
+    registry = import_module("litellm").model_cost
+    entry = registry.get(f"{provider}/{model_id}", registry.get(model_id))
+    if not isinstance(entry, dict) or entry.get("litellm_provider") != provider:
+        return fallback
+    explicit = entry.get("reasoning_effort_levels")
+    if isinstance(explicit, list):
+        return tuple(level for level in REASONING_EFFORTS if level in explicit)
+    return tuple(
+        level
+        for level in REASONING_EFFORTS
+        if entry.get(f"supports_{level}_reasoning_effort", level in fallback) is True
+    )
+
+
+def _encodable_anthropic_efforts(
+    profile: ModelProfile, model_id: str, reported: tuple[ReasoningEffort, ...]
+) -> tuple[ReasoningEffort, ...]:
+    """Keep discovered levels that the pinned SDK can send as native effort."""
+    if not reported or _openhands_default(profile)[1] is None:
+        return ()
+    config = import_module("litellm.llms.anthropic.chat.transformation").AnthropicConfig()
+    if "reasoning_effort" not in config.get_supported_openai_params(
+        model_id
+    ) or not config.model_supports_effort_param(model_id, "anthropic"):
+        return ()
+    # A thinking budget is valid for older models, but does not encode a fixed native level.
+    return tuple(
+        level
+        for level in reported
+        if config.validate_effort_for_model(model_id, level, "anthropic") is None
+        and config.map_openai_params({"reasoning_effort": level}, {}, model_id, False).get(
+            "output_config"
+        )
+        == {"effort": level}
+    )
+
+
+type NativeEffortLookup = Callable[[ModelConnection, str], tuple[ReasoningEffort, ...] | None]
+
+
+def route_reasoning_efforts(
+    profile: ModelProfile,
+    connections: Iterable[ModelConnection],
+    native_efforts: NativeEffortLookup | None = None,
+) -> tuple[ReasoningEffort, ...]:
+    """Return the reasoning-effort levels a profile's route declares.
+
+    Deployment declarations take precedence. Built-in routes consult provider
+    capabilities, registry metadata and the documented fallback for the model.
+    Other profiles declare their levels. Subscription routes send no level.
+    """
+    if profile.auth_type == "subscription":
+        return ()
+    connection = matching_model_connection(profile, connections)
+    if connection is None:
+        return profile.reasoning_efforts
+    if (declared := connection.declared_model(profile.model)) is not None:
+        return declared.reasoning_efforts
+    table = _BUILT_IN_REASONING_EFFORTS.get(connection.connection_id)
+    if connection.source == "built-in" and table is not None:
+        model_id = connection.provider_model_id(profile.model)
+        if native_efforts is not None:
+            reported = native_efforts(connection, profile.model)
+            if reported is not None:
+                return _encodable_anthropic_efforts(profile, model_id, reported)
+        return _built_in_reasoning_efforts(connection.connection_id, table, model_id)
+    return profile.reasoning_efforts
+
+
+def require_supported_reasoning_effort(
+    profile: ModelProfile,
+    connections: Iterable[ModelConnection],
+    native_efforts: NativeEffortLookup | None = None,
+) -> None:
+    """Refuse a selected level that the profile's route does not declare.
+
+    Saving, selecting and starting an agent turn share this check, so every interface
+    reports the same diagnostic and no other level is ever substituted.
+    """
+    level = profile.reasoning_effort
+    if level is None:
+        return
+    if level not in REASONING_EFFORTS:
+        # A level stored outside the gateway, such as an edited session file, is refused here.
+        known = ", ".join(REASONING_EFFORTS)
+        raise ModelSettingsError(f"unknown reasoning effort: {level}; Heartwood recognizes {known}")
+    supported = route_reasoning_efforts(profile, connections, native_efforts)
+    if not supported:
+        raise ModelSettingsError(
+            f"reasoning effort {level} is unavailable: "
+            "this model route does not support reasoning-effort selection"
+        )
+    if level not in supported:
+        raise ModelSettingsError(
+            f"reasoning effort {level} is unavailable: "
+            f"this model route supports {', '.join(supported)}"
+        )
+
+
+def _openhands_default(profile: ModelProfile) -> tuple[bool, str | None]:
+    """Return the level OpenHands sends when Heartwood sends none, and whether it is known."""
+    if profile.auth_type == "subscription":
+        return True, None
+    try:
+        return openhands_default_reasoning_effort(profile.model, profile.base_url)
+    except OpenHandsModelError:
+        return False, None
+
+
+_SOURCE_LABELS = {"session": "this session", "profile": "model profile"}
+
+
+def _default_summary(known: bool, default: str | None) -> str:
+    if not known:
+        return (
+            "Whether OpenHands sends its default level depends on model metadata "
+            "this provider supplies at request time, so it is not known in advance."
+        )
+    if default is None:
+        return "No level is sent, so the provider default applies."
+    return f"OpenHands sends its default, {default}, for this model."
+
+
+def reasoning_effort_projection(
+    profile: ModelProfile,
+    connections: Iterable[ModelConnection],
+    native_efforts: NativeEffortLookup | None = None,
+    *,
+    session_level: str | None = None,
+) -> ReasoningEffortResponse:
+    """Return the shared presentation of the level sent from the next agent turn.
+
+    ``selected`` is what Heartwood sends: the session's override, otherwise the
+    profile's level. Without either, ``openhands_default`` is derived from OpenHands'
+    offline model features and is never recorded as sent.
+    """
+    connections = tuple(connections)
+    effective = effective_reasoning_profile(profile, session_level)
+    supported = route_reasoning_efforts(effective, connections, native_efforts)
+    known, default = _openhands_default(effective)
+    source: Literal["session", "profile"] | None = (
+        "session"
+        if session_level is not None
+        else "profile"
+        if profile.reasoning_effort is not None
+        else None
+    )
+    refused = False
+    try:
+        require_supported_reasoning_effort(effective, connections, native_efforts)
+    except ModelSettingsError as error:
+        refused = True
+        message = str(error)
+        summary = f"{message[:1].upper()}{message[1:]}. Agent turns are refused until it changes."
+    else:
+        if source == "session":
+            summary = f"Sends {effective.reasoning_effort}, set for this session."
+        elif source == "profile":
+            summary = f"Sends {effective.reasoning_effort}, from the model profile."
+        else:
+            summary = f"Not selected. {_default_summary(known, default)}"
+        summary += (
+            f" Supported: {', '.join(supported)}."
+            if supported
+            else " This model route does not support reasoning-effort selection."
+        )
+    if source is not None:
+        label = f"{effective.reasoning_effort} ({_SOURCE_LABELS[source]}" + (
+            ", refused by this route)" if refused else ")"
+        )
+    elif not known:
+        label = "not selected (default set at request time)"
+    elif default is None:
+        label = "not selected (none sent)"
+    else:
+        label = f"not selected (OpenHands default {default})"
+    return {
+        "selected": effective.reasoning_effort,
+        "source": source,
+        "label": label,
+        "profile_level": profile.reasoning_effort,
+        "session_level": cast(ReasoningEffort | None, session_level),
+        "supported": list(supported),
+        "openhands_default": default,
+        "openhands_default_known": known,
+        "summary": summary,
+    }
+
+
+def effective_reasoning_profile(profile: ModelProfile, session_level: str | None) -> ModelProfile:
+    """Return the profile a session's turns use: its override replaces the profile level."""
+    if session_level is None:
+        return profile
+    return replace(profile, reasoning_effort=cast(ReasoningEffort, session_level))
+
+
 def route_policy_decision(
     profile: ModelProfile,
     policy: PolicyProfile,
@@ -473,6 +766,7 @@ class ProviderModel:
 
     model_id: str
     display_name: str | None = None
+    native_efforts: tuple[ReasoningEffort, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,10 +780,13 @@ class ModelCatalogEntry:
     reason: str
     context_window: int | None = None
     supports_tools: bool | None = None
+    native_efforts: tuple[ReasoningEffort, ...] | None = None
 
     def safe_dict(self) -> dict[str, object]:
         """Return serializable model metadata."""
-        return asdict(self)
+        payload = asdict(self)
+        del payload["native_efforts"]
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,6 +818,99 @@ class ModelLister(Protocol):
     ) -> Sequence[ProviderModel]: ...
 
 
+class _EffortReport(BaseModel):
+    generation: int = Field(ge=1)
+    levels: tuple[ReasoningEffort, ...]
+
+
+class _EffortRecord(BaseModel):
+    generation: int = Field(ge=0)
+    routes: dict[str, dict[str, _EffortReport]]
+
+
+class ProviderEffortEvidence:
+    """Share explicit Anthropic effort reports across gateways using one project."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock_path = path.with_suffix(".lock")
+
+    @staticmethod
+    def applies(connection: ModelConnection) -> bool:
+        """Limit retained evidence to the built-in Anthropic connection."""
+        return (
+            connection.source == "built-in"
+            and connection.connection_id == "anthropic"
+            and connection.protocol == "anthropic"
+        )
+
+    def _read(self) -> _EffortRecord:
+        try:
+            return _EffortRecord.model_validate_json(
+                read_private_text(self._path, max_bytes=2_000_000), strict=True
+            )
+        except FileNotFoundError:
+            return _EffortRecord(generation=0, routes={})
+
+    def _write(self, record: _EffortRecord) -> None:
+        write_private_json_atomic(self._path, record.model_dump(mode="json"))
+
+    def reserve(self) -> int:
+        """Allocate the request order before contacting the provider."""
+        with native_file_lock(self._lock_path):
+            current = self._read()
+            current.generation += 1
+            self._write(current)
+            return current.generation
+
+    @staticmethod
+    def _route(connection: ModelConnection) -> str:
+        route = (
+            connection.connection_id,
+            connection.model_prefix,
+            connection.base_url,
+            connection.catalog_endpoint,
+            connection.policy_endpoint,
+            connection.credential_reference,
+        )
+        return hashlib.sha256(json.dumps(route).encode()).hexdigest()
+
+    def publish(
+        self, connection: ModelConnection, generation: int, models: Sequence[ModelCatalogEntry]
+    ) -> None:
+        """Commit explicit reports only if no newer request reported that model's levels."""
+        explicit = [entry for entry in models if entry.native_efforts is not None]
+        if not explicit:
+            return
+        with native_file_lock(self._lock_path):
+            current = self._read()
+            reports = current.routes.setdefault(self._route(connection), {})
+            changed = False
+            for entry in explicit:
+                previous = reports.get(entry.execution_model)
+                if previous is not None and generation <= previous.generation:
+                    continue
+                assert entry.native_efforts is not None
+                reports[entry.execution_model] = _EffortReport(
+                    generation=generation, levels=entry.native_efforts
+                )
+                changed = True
+            if changed:
+                self._write(current)
+
+    def native_efforts(
+        self, connection: ModelConnection, model: str
+    ) -> tuple[ReasoningEffort, ...] | None:
+        """Read the atomic snapshot without acquiring a lock on the inference path."""
+        if not self.applies(connection):
+            return None
+        try:
+            report = self._read().routes.get(self._route(connection), {}).get(model)
+        except (DurableFileError, ValidationError, OSError):
+            return ()
+        return None if report is None else report.levels
+
+
 class ModelCatalogService:
     """Discover models with maintained SDKs and normalize OpenHands compatibility."""
 
@@ -546,6 +936,9 @@ class ModelCatalogService:
         self._subscription_lister = subscription_lister or _list_subscription_models
         self._compatibility = compatibility or _model_compatibility
         self._cache_ttl_seconds = cache_ttl_seconds
+        self._discovery_lock = Lock()
+        self._discovery_generation = 0
+        self._published_generations: dict[str, int] = {}
         self._cache: dict[str, tuple[float, ModelCatalog]] = {}
 
     def discover(
@@ -554,13 +947,28 @@ class ModelCatalogService:
         *,
         api_key: str | None,
         refresh: bool = False,
+        effort_evidence: ProviderEffortEvidence | None = None,
     ) -> ModelCatalog:
         """Return a cached or freshly discovered catalog."""
         cached = self._cache.get(connection.connection_id)
         now = time.monotonic()
-        if not refresh and cached is not None and now - cached[0] < self._cache_ttl_seconds:
+        if (
+            not refresh
+            and cached is not None
+            and cached[1].connection == connection
+            and now - cached[0] < self._cache_ttl_seconds
+        ):
             return cached[1]
+        with self._discovery_lock:
+            self._discovery_generation += 1
+            generation = self._discovery_generation
+        evidence = (
+            effort_evidence
+            if effort_evidence is not None and effort_evidence.applies(connection)
+            else None
+        )
         try:
+            evidence_generation = None if evidence is None else evidence.reserve()
             if connection.protocol == "static":
                 discovered = tuple(
                     ProviderModel(model_id=model) for model in connection.static_models
@@ -582,16 +990,27 @@ class ModelCatalogService:
             models=models,
             refreshed_at=int(time.time()),
         )
-        self._cache[connection.connection_id] = (now, catalog)
+        if evidence is not None and evidence_generation is not None:
+            try:
+                evidence.publish(connection, evidence_generation, models)
+            except (DurableFileError, ValidationError, OSError) as error:
+                raise ModelCatalogError("could not persist provider effort evidence") from error
+        with self._discovery_lock:
+            if generation < self._published_generations.get(connection.connection_id, 0):
+                latest = self._cache.get(connection.connection_id)
+                return (
+                    latest[1]
+                    if latest is not None and latest[1].connection == connection
+                    else catalog
+                )
+            self._published_generations[connection.connection_id] = generation
+            self._cache[connection.connection_id] = (now, catalog)
         return catalog
 
     def cached(self, connection_id: str) -> ModelCatalog | None:
         """Return the current cached catalog without triggering network access."""
         cached = self._cache.get(connection_id)
-        if cached is None:
-            return None
-        if time.monotonic() - cached[0] >= self._cache_ttl_seconds:
-            self._cache.pop(connection_id, None)
+        if cached is None or time.monotonic() - cached[0] >= self._cache_ttl_seconds:
             return None
         return cached[1]
 
@@ -643,6 +1062,7 @@ class ModelCatalogService:
                 ModelCatalogEntry(
                     model_id=model_id,
                     display_name=display_name,
+                    native_efforts=item.native_efforts,
                     execution_model=execution_model,
                     availability=availability,
                     reason=reason,
@@ -859,6 +1279,20 @@ def _list_openai_models(
         client.close()
 
 
+def _anthropic_efforts(model: object) -> tuple[ReasoningEffort, ...] | None:
+    effort = getattr(getattr(model, "capabilities", None), "effort", None)
+    supported = getattr(effort, "supported", None)
+    if supported is False:
+        return ()
+    if supported is not True:
+        return None
+    return tuple(
+        level
+        for level in REASONING_EFFORTS
+        if getattr(getattr(effort, level, None), "supported", None) is True
+    )
+
+
 def _list_anthropic_models(
     connection: ModelConnection,
     api_key: str | None,
@@ -879,6 +1313,7 @@ def _list_anthropic_models(
             ProviderModel(
                 model_id=cast(str, model.id),
                 display_name=cast(str | None, getattr(model, "display_name", None)),
+                native_efforts=_anthropic_efforts(model),
             )
             for model in client.models.list()
         )

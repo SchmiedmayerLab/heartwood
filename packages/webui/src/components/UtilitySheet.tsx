@@ -86,6 +86,7 @@ import type {
   ModelRepositoryRequest,
   ModelSource,
   ModelSettings,
+  ReasoningEffortState,
   ModelTransfer,
   ModelTransferExportRequest,
   ModelTransferImportRequest,
@@ -161,6 +162,9 @@ interface UtilitySheetProps {
   onSaveProfile: () => void;
   onSelectActionMode: (mode: ActionReviewMode) => Promise<void>;
   onSelectProfile: (profileId: string) => void;
+  onSelectReasoningEffort: (level: string | null) => void;
+  onSelectSessionReasoningEffort: (level: string | null) => void;
+  sessionEffort: ReasoningEffortState | null;
   onSetSkillApproved: (approved: boolean) => void;
   onSetSkillSource: (source: string) => void;
   onStartSubscriptionLogin: (
@@ -494,6 +498,67 @@ const SpecialistsContent = ({ specialistSettings }: UtilitySheetProps) => {
   );
 };
 
+const defaultEffort = "default";
+
+const defaultEffortLabel = (effort: ReasoningEffortState): string =>
+  !effort.openhands_default_known ? "Default, decided by the endpoint"
+  : effort.openhands_default === null ? "Default, none sent"
+  : `Default, OpenHands sends ${effort.openhands_default}`;
+
+const ReasoningEffortControl = ({
+  id,
+  label,
+  emptyLabel,
+  value,
+  effort,
+  lockedReason,
+  onSelect,
+}: {
+  id: string;
+  label: string;
+  emptyLabel: string;
+  value: string | null;
+  effort: ReasoningEffortState;
+  lockedReason: string | null;
+  onSelect: (level: string | null) => void;
+}) => (
+  <div className="reasoning-effort">
+    <span id={id}>{label}</span>
+    <Select
+      disabled={
+        (effort.supported.length === 0 && value === null) ||
+        lockedReason !== null
+      }
+      value={value ?? defaultEffort}
+      onValueChange={(selected) =>
+        onSelect(selected === defaultEffort ? null : selected)
+      }
+    >
+      <SelectTrigger aria-labelledby={id}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectGroup>
+          <SelectItem value={defaultEffort}>{emptyLabel}</SelectItem>
+          {(
+            value !== null && !effort.supported.some((level) => level === value)
+          ) ?
+            <SelectItem value={value}>
+              {value}, not supported by this route
+            </SelectItem>
+          : null}
+          {effort.supported.map((level) => (
+            <SelectItem key={level} value={level}>
+              {level}
+            </SelectItem>
+          ))}
+        </SelectGroup>
+      </SelectContent>
+    </Select>
+    <small>{lockedReason ?? effort.summary}</small>
+  </div>
+);
+
 const SettingsContent = (props: UtilitySheetProps) => {
   const {
     actions,
@@ -522,6 +587,7 @@ const SettingsContent = (props: UtilitySheetProps) => {
     onSaveProfile,
     onSelectActionMode,
     onSelectProfile,
+    onSelectReasoningEffort,
     onStartSubscriptionLogin,
     onValidateProfile,
   } = props;
@@ -539,6 +605,13 @@ const SettingsContent = (props: UtilitySheetProps) => {
     settings === null ? null : (
       credentialIsolationStatus(settings.credential_isolation)
     );
+  const activeProfile = settings?.profiles.find(
+    (profile) => profile.profile_id === settings.active_profile,
+  );
+  const activeProfileLabel =
+    settings && activeProfile ?
+      modelProfileLabel(activeProfile, settings)
+    : null;
   const applyPreset = (presetId: string) => {
     const preset = settings?.presets.find(
       (item) => item.preset_id === presetId,
@@ -602,7 +675,10 @@ const SettingsContent = (props: UtilitySheetProps) => {
                   value={settings.active_profile ?? undefined}
                   onValueChange={onSelectProfile}
                 >
-                  <SelectTrigger aria-label="Active model profile">
+                  <SelectTrigger
+                    aria-label="Active model profile"
+                    title={activeProfileLabel ?? undefined}
+                  >
                     <SelectValue placeholder="Not configured" />
                   </SelectTrigger>
                   <SelectContent>
@@ -632,6 +708,32 @@ const SettingsContent = (props: UtilitySheetProps) => {
                   </Button>
                 </Tooltip>
               </div>
+              {props.sessionEffort ?
+                <ReasoningEffortControl
+                  effort={props.sessionEffort}
+                  emptyLabel={
+                    props.sessionEffort.profile_level === null ?
+                      "Use the model profile"
+                    : `Use the model profile, ${props.sessionEffort.profile_level}`
+                  }
+                  id="session-reasoning-effort-label"
+                  label="Reasoning effort for this session"
+                  lockedReason={props.actionModeLockedReason}
+                  value={props.sessionEffort.session_level}
+                  onSelect={props.onSelectSessionReasoningEffort}
+                />
+              : null}
+              {settings.reasoning_effort ?
+                <ReasoningEffortControl
+                  effort={settings.reasoning_effort}
+                  emptyLabel={defaultEffortLabel(settings.reasoning_effort)}
+                  id="reasoning-effort-label"
+                  label="Reasoning effort for the model profile"
+                  lockedReason={props.actionModeLockedReason}
+                  value={settings.reasoning_effort.selected}
+                  onSelect={onSelectReasoningEffort}
+                />
+              : null}
               <div className="validation-status">
                 <Badge variant={isolationStatus?.variant ?? "outline"}>
                   {isolationStatus?.label ?? "Not configured"}

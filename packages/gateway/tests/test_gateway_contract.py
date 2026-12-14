@@ -62,6 +62,7 @@ from heartwood.gateway import (
     ModelProfile,
     ModelRepositoryError,
     ModelSettings,
+    ModelSettingsError,
     ModelSnapshot,
     ProjectContext,
     RestGateway,
@@ -1325,12 +1326,10 @@ def test_rest_ensures_one_shared_default_session(tmp_path: Path) -> None:
     assert gateway.sessions() == {"sessions": [first.body]}
 
 
-def test_download_completion_waits_for_an_active_session_turn(tmp_path: Path) -> None:
+def test_download_selection_refuses_an_active_session_turn(tmp_path: Path) -> None:
     entered = Event()
     release = Event()
     closed = Event()
-    selection_started = Event()
-    selection_finished = Event()
     service = _BlockingSessionService(entered=entered, release=release, closed=closed)
     gateway = SessionGateway(
         project=ProjectContext(tmp_path),
@@ -1352,38 +1351,35 @@ def test_download_completion_waits_for_an_active_session_turn(tmp_path: Path) ->
     )
 
     def select_download() -> None:
-        selection_started.set()
         gateway.local_models.select_downloaded_local_model(model_id, model_path, "llama-cpp-cpu")
-        selection_finished.set()
 
     with ThreadPoolExecutor(max_workers=3) as executor:
         command_future = executor.submit(gateway.handle, command)
-        selection_future = None
         try:
             assert entered.wait(timeout=1)
             status = executor.submit(gateway.model_artifacts).result(timeout=1)
             assert status["downloads"] == []
-            selection_future = executor.submit(select_download)
-            assert selection_started.wait(timeout=1)
-            assert not selection_finished.wait(timeout=0.1)
+            with pytest.raises(
+                ModelSettingsError, match="before selecting a Heartwood-managed model"
+            ):
+                executor.submit(select_download).result(timeout=2)
             assert not closed.is_set()
         finally:
             release.set()
         assert command_future.result(timeout=2).events == ()
-        assert selection_future is not None
-        selection_future.result(timeout=5)
 
+    assert gateway.config_store.load().local_model is None
+    select_download()
     selected = gateway.config_store.load().local_model
     assert selected is not None
     assert selected.artifact_id == model_id
     assert closed.is_set()
 
 
-def test_project_setting_change_waits_for_another_gateway_turn(tmp_path: Path) -> None:
+def test_model_source_change_refuses_another_gateway_turn(tmp_path: Path) -> None:
     entered = Event()
     release = Event()
     closed = Event()
-    selection_started = Event()
     service = _BlockingSessionService(entered=entered, release=release, closed=closed)
     project = ProjectContext(tmp_path)
     reader = SessionGateway(
@@ -1402,24 +1398,18 @@ def test_project_setting_change_waits_for_another_gateway_turn(tmp_path: Path) -
         payload={"prompt": "hold the synthetic turn"},
     )
 
-    def select_mode() -> None:
-        selection_started.set()
-        writer.configure_model_source("heartwood")
-
     with ThreadPoolExecutor(max_workers=2) as executor:
         command_future = executor.submit(reader.handle, command)
-        selection_future = None
         try:
             assert entered.wait(timeout=1)
-            selection_future = executor.submit(select_mode)
-            assert selection_started.wait(timeout=1)
-            assert not selection_future.done()
+            with pytest.raises(ModelSettingsError, match="before changing the model source"):
+                executor.submit(writer.configure_model_source, "heartwood").result(timeout=2)
         finally:
             release.set()
         assert command_future.result(timeout=2).events == ()
-        assert selection_future is not None
-        selection_future.result(timeout=2)
 
+    assert writer.model_settings()["model_source"] is None
+    writer.configure_model_source("heartwood")
     assert writer.model_settings()["model_source"] == "heartwood"
     reader.stop()
     writer.stop()

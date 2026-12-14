@@ -447,6 +447,10 @@ class AgentBackend(Protocol):
         """Return the configured model capability tier."""
 
     @property
+    def reasoning_effort(self) -> str | None:
+        """Return the reasoning-effort level sent with each model call, if one is selected."""
+
+    @property
     def credential_reference(self) -> str | None:
         """Return the non-secret credential reference evaluated by policy."""
 
@@ -547,6 +551,11 @@ class DeterministicAgentBackend:
     def model_profile_id(self) -> str:
         """Return the deterministic fixture profile identifier."""
         return "deterministic-local"
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        """Return no level; the deterministic backend calls no model."""
+        return None
 
     @property
     def capability_tier(self) -> str:

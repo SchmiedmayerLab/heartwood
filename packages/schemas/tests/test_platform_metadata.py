@@ -158,6 +158,8 @@ def test_model_limits_and_eligibility_do_not_accept_conflicting_declarations() -
         {"data_eligibility": [_ELIGIBILITY, {**_ELIGIBILITY, "allowed": True}]},
         {"context_window_tokens": 100, "max_output_tokens": 101},
         {"supports_tool_calls": "yes"},
+        {"reasoning_efforts": ["low", "low"]},
+        {"reasoning_efforts": ["turbo"]},
     ]
     for changes in cases:
         with pytest.raises(ValidationError):

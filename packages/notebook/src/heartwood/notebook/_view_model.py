@@ -17,6 +17,7 @@ from heartwood.gateway import (
     DEFAULT_SESSION_ID,
     RETAINED_APPROVAL_NOTICE,
     ModelProfile,
+    ModelSettingsError,
     ProjectContext,
     ProjectionActionRecord,
     ProjectionActivity,
@@ -31,6 +32,7 @@ from heartwood.gateway import (
     ProjectionTask,
     ProjectionUsage,
     ProjectionView,
+    SessionCatalogError,
     SessionEndNotice,
     SessionGateway,
     SessionProjection,
@@ -55,6 +57,7 @@ from heartwood.schemas import (
     ModelValidationResponse,
     PlatformCapabilitiesResponse,
     ProjectReadinessResponse,
+    ReasoningEffortResponse,
     SkillSettingsResponse,
     SkillSummaryResponse,
     SpecialistSettingsResponse,
@@ -85,6 +88,8 @@ class NotebookViewModel:
     projection: SessionProjection
     # When the presentation was made, which decides whether the session end notice shows.
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # The gateway's reasoning-effort projection for this session, when it is known.
+    reasoning_effort: ReasoningEffortResponse | None = None
 
     @property
     def session_end_notice(self) -> SessionEndNotice | None:
@@ -357,6 +362,18 @@ class NotebookSession:
     def select_model_profile(self, profile_id: str) -> ModelSettingsResponse:
         """Select the model profile used by subsequent turns."""
         return self.gateway.select_model_profile(profile_id)
+
+    def reasoning_effort(self) -> ReasoningEffortResponse:
+        """Return the level this session sends from its next agent turn, and its source."""
+        return self.gateway.session_reasoning_effort(self.session_id)
+
+    def select_reasoning_effort(self, level: str | None) -> ReasoningEffortResponse:
+        """Override the profile's level for this session, or None to use the profile again."""
+        return self.gateway.select_session_reasoning_effort(self.session_id, level, register=True)
+
+    def select_profile_reasoning_effort(self, level: str | None) -> ModelSettingsResponse:
+        """Select the active profile's level for every session, or None to remove it."""
+        return self.gateway.select_reasoning_effort(level)
 
     def validate_model_profile(
         self,
@@ -655,9 +672,14 @@ class NotebookSession:
         return self._view_model()
 
     def _view_model(self) -> NotebookViewModel:
-        return build_view_model(
-            self.gateway.persisted_session_projection(session_id=self.session_id)
-        )
+        projection = self.gateway.persisted_session_projection(session_id=self.session_id)
+        try:
+            effort: ReasoningEffortResponse | None = self.gateway.session_reasoning_effort(
+                self.session_id
+            )
+        except (ModelSettingsError, SessionCatalogError):
+            effort = None
+        return build_view_model(projection, reasoning_effort=effort)
 
     def _command(
         self,
@@ -680,10 +702,15 @@ _RETAINED_APPROVAL_CHOICES = (
 
 
 def build_view_model(
-    projection: SessionProjection, now: datetime | None = None
+    projection: SessionProjection,
+    now: datetime | None = None,
+    *,
+    reasoning_effort: ReasoningEffortResponse | None = None,
 ) -> NotebookViewModel:
-    """Wrap the gateway-owned projection without reducing session events."""
-    return NotebookViewModel(projection=projection, now=now or datetime.now(UTC))
+    """Wrap the gateway-owned projections without reducing session events."""
+    return NotebookViewModel(
+        projection=projection, now=now or datetime.now(UTC), reasoning_effort=reasoning_effort
+    )
 
 
 def _utc_now() -> str:

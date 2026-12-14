@@ -15,7 +15,7 @@ provide no credential resolution, network connection, or policy enforcement.
 from __future__ import annotations
 
 import re
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, get_args
 
 from pydantic import (
     AnyHttpUrl,
@@ -45,6 +45,9 @@ _Reference = Annotated[
         json_schema_extra={"pattern": r"^\S+(?![\s\S])"},
     ),
 ]
+type ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+# Provider-neutral levels the OpenHands model configuration accepts, from least to most effort.
+REASONING_EFFORTS: tuple[ReasoningEffort, ...] = get_args(ReasoningEffort.__value__)
 _Description = Annotated[str, Field(min_length=1, max_length=512, pattern=r"\S")]
 _PositiveTokens = Annotated[int, Field(gt=0)]
 _ENDPOINT_PATTERN = r"^[hH][tT][tT][pP][sS]?://[^/?#@\s\\]+(?:/[^?#\s\\]*)?(?![\s\S])"
@@ -143,12 +146,18 @@ class PlatformModelMetadata(_PlatformMetadata):
     max_input_tokens: _PositiveTokens | None = None
     max_output_tokens: _PositiveTokens | None = None
     supports_tool_calls: bool | None = None
+    reasoning_efforts: tuple[ReasoningEffort, ...] = Field(
+        default=(),
+        description="Reasoning-effort levels the route accepts; empty declares no selection.",
+    )
     data_eligibility: tuple[DataEligibilityObservation, ...] = ()
 
     @model_validator(mode="after")
     def _validate_metadata(self) -> Self:
         if len(set(self.protocols)) != len(self.protocols):
             raise ValueError("protocols must be unique")
+        if len(set(self.reasoning_efforts)) != len(self.reasoning_efforts):
+            raise ValueError("reasoning_efforts must be unique")
         classes = [observation.classification for observation in self.data_eligibility]
         if len(set(classes)) != len(classes):
             raise ValueError("data_eligibility must contain at most one observation per class")

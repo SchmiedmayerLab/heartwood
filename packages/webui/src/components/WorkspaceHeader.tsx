@@ -26,6 +26,7 @@ import { displaySafeText } from "./SafeMarkdown";
 interface WorkspaceHeaderProps {
   actionModeLabel: string;
   modelDetail: string | null;
+  reasoningEffortLabel: string | null;
   modelLabel: string;
   modelStatus: "checking" | "denied" | "ready" | "setup";
   platformLabel: string;
@@ -44,6 +45,7 @@ interface WorkspaceHeaderProps {
 export const WorkspaceHeader = ({
   actionModeLabel,
   modelDetail,
+  reasoningEffortLabel,
   modelLabel,
   modelStatus,
   platformLabel,
@@ -154,6 +156,13 @@ export const WorkspaceHeader = ({
           value={modelLabel}
           detail={modelDetail ?? undefined}
         />
+        {reasoningEffortLabel ?
+          <ContextFact
+            label="Reasoning effort"
+            labelShown
+            value={reasoningEffortLabel}
+          />
+        : null}
         <ContextFact
           label="Action review"
           value={actionModeLabel}
@@ -169,19 +178,27 @@ const ContextFact = ({
   detail,
   icon,
   label,
+  labelShown = false,
   onActivate,
   value,
 }: {
   detail?: string;
   icon?: React.ReactNode;
   label: string;
+  // Shows the label before the value; assistive technology reads it from the term once.
+  labelShown?: boolean;
   onActivate?: () => void;
   value: string;
 }) => {
   const content = (
     <>
       {icon}
-      <span title={value}>{value}</span>
+      <span title={value}>
+        {labelShown ?
+          <span aria-hidden="true">{label} </span>
+        : null}
+        {value}
+      </span>
     </>
   );
   return (

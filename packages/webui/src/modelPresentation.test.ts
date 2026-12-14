@@ -27,6 +27,8 @@ const profile = (profileId: string, model: string): ModelProfile => ({
   aws_profile_name: null,
   max_input_tokens: null,
   max_output_tokens: null,
+  reasoning_effort: null,
+  reasoning_efforts: [],
   description: null,
 });
 
@@ -114,6 +116,7 @@ const settings: ModelSettings = {
   credential_isolation: credentialIsolation(),
   data_handling: null,
   data_handling_summary: "Data handling is not declared for this route.",
+  reasoning_effort: null,
 };
 
 describe("modelProfileLabel", () => {
