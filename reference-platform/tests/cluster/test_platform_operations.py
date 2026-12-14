@@ -34,6 +34,7 @@ from identity import (
     SECOND,
     SESSIONS,
     claims,
+    console_redirect,
     exchange,
     launch_url,
     probe,
@@ -49,7 +50,6 @@ THIRD = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0003"
 _DATA = "https://heartwood-data.heartwood-platform.svc.cluster.local:8443"
 _JOBS = "https://heartwood-jobs.heartwood-platform.svc.cluster.local:8443"
 _OBJECT = "synthetic-cohort.participants.csv"
-_CONSOLE_REDIRECT = "https://console.heartwood-platform.svc.cluster.local/oauth/callback"
 
 
 @dataclass(frozen=True)
@@ -113,7 +113,9 @@ def _console_token(cluster: Cluster, pod: str, username: str = "researcher-one")
         username=username,
         client_id="heartwood-console",
         client_secret=client_secret,
-        redirect_uri=_CONSOLE_REDIRECT,
+        redirect_uri=console_redirect(cluster),
+        # The console client requires PKCE.
+        pkce=True,
     )
     status, answer = exchange(
         cluster,

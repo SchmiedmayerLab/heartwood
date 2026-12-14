@@ -649,6 +649,9 @@ class Requests:
     ) -> tuple[PlatformRequest, dict[str, object]]:
         """Approve or deny a waiting request, and return what the applied operation reported.
 
+        Every decision needs a recent sign-in of the decider, checked after the decider
+        and journaled as refused like an operation's refusal.
+
         An approval applies the requested operation as the decider's own, in the
         transaction that marks the request applied, and is refused for a stale request.
         Only this answer carries what the operation reported, such as an invitation's code.
@@ -670,8 +673,22 @@ class Requests:
             else:
                 if deny:
                     decider = _Caller(caller.subject, "console", None)
-                    self._close(state, request, "denied", "the decider denied it", decider)
-                    return self._reload(state, request), {}
+                    try:
+                        self._operations.require_recent_sign_in(caller)
+                    except OperationRefusedError as refused:
+                        # The refusal is journaled; the transaction commits it.
+                        self._append(
+                            state,
+                            decider,
+                            request.change,
+                            "refused",
+                            reason=refused.reason,
+                            request=request.sequence,
+                        )
+                        refusal = refused
+                    else:
+                        self._close(state, request, "denied", "the decider denied it", decider)
+                        return self._reload(state, request), {}
         if refusal is not None:
             raise refusal
         operation = self._operation(request)
@@ -680,6 +697,8 @@ class Requests:
             self._expire(state, self._clock())
             current = self._by_sequence(state, sequence)
             self._check_decider(current, caller.subject, state)
+            # Operations.run journals this refusal with the request.
+            self._operations.require_recent_sign_in(caller)
             fresh = self._current(current, state)
             if fresh.stale:
                 raise OperationRefusedError(

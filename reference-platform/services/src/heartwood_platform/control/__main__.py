@@ -306,6 +306,9 @@ class Settings(_Settings):
     administrators: frozenset[Subject] = frozenset()
     # The client of the platform console, whose tokens name the person and no project.
     console_client: str | None = None
+    # How long before a decision on a request, or a change that only the administrator
+    # role allows, the person may have last entered their password.
+    recent_sign_in_seconds: int = Field(default=900, ge=1, le=86_400)
     requests: RequestSettings = RequestSettings()
     invitations: InvitationSettings = InvitationSettings()
     synthetic_prices: PriceSheet
@@ -606,6 +609,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
                 lifetime=timedelta(hours=settings.invitations.lifetime_hours),
             ),
         ),
+        recent_sign_in=timedelta(seconds=settings.recent_sign_in_seconds),
     )
     application = create_app(
         launches,

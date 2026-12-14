@@ -114,7 +114,7 @@ def test_the_gateway_presents_a_wildcard_certificate_and_takes_session_routes(
     objects: list[dict[str, Any]],
 ) -> None:
     gateway = _named(objects, "Gateway", "heartwood-sessions")
-    (listener,) = gateway["spec"]["listeners"]
+    listener, console = gateway["spec"]["listeners"]
     assert listener["hostname"] == "*.sessions.heartwood.test"
     assert listener["tls"]["certificateRefs"] == [
         {"group": "", "kind": "Secret", "name": "heartwood-sessions-tls"}
@@ -125,7 +125,15 @@ def test_the_gateway_presents_a_wildcard_certificate_and_takes_session_routes(
     data = _named(objects, "Secret", "heartwood-sessions-tls")["data"]
     certificate = x509.load_pem_x509_certificate(base64.b64decode(data["tls.crt"]))
     names = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName)
-    assert names.value.get_values_for_type(x509.DNSName) == ["*.sessions.heartwood.test"]
+    assert names.value.get_values_for_type(x509.DNSName) == [
+        "*.sessions.heartwood.test",
+        "console.sessions.heartwood.test",
+    ]
+    # The console's listener takes only the chart's route in the release namespace.
+    assert console["name"] == "console"
+    assert console["hostname"] == "console.sessions.heartwood.test"
+    assert console["tls"] == listener["tls"]
+    assert console["allowedRoutes"]["namespaces"] == {"from": "Same"}
     # The data plane verifies the gateways against the platform CA in their namespace.
     sessions_ca = _named(objects, "ConfigMap", "platform-ca", "heartwood-sessions")
     platform_ca = _named(objects, "ConfigMap", "platform-ca", "heartwood-platform")

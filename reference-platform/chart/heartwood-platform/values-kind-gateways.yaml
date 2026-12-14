@@ -52,7 +52,15 @@ projects:
     budgets:
       inference: "0.020192"
 
+# The console on a host under the session domain, which the cluster's DNS sends to the
+# Gateway's data plane like the session hosts.
+console:
+  enabled: true
+  host: console.sessions.heartwood.test
+
 control:
+  # A short bound, so the cluster tests reach it.
+  recentSignInSeconds: 60
   gateways:
     enabled: true
     sessionDomain: sessions.heartwood.test

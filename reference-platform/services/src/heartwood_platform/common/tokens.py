@@ -29,6 +29,9 @@ _PROJECT_CLIENT = re.compile(r"hw-proj-([a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)")
 _REQUIRED_CLAIMS = ["exp", "iat", "iss", "aud", "sub", "azp"]
 # Lifetime of a fetched key set, including when a token names a key it contains.
 _KEY_REFRESH_SECONDS = 30.0
+# The diagnostic code with which the control service refuses a change whose sign-in is
+# older than its bound, and which the console turns into a fresh sign-in.
+SIGN_IN_NOT_RECENT = "sign-in-not-recent"
 
 
 class AuthenticationError(Exception):
@@ -49,11 +52,14 @@ class ConsoleUser:
 
     ``email`` is the token's email claim, and ``email_verified`` whether the identity
     provider verified it; an invitation bound to an email address checks both.
+    ``auth_time`` is when the person last entered their password in the identity
+    provider session, in seconds since the epoch; refreshes and exchanges never move it.
     """
 
     subject: str
     email: str | None = None
     email_verified: bool = False
+    auth_time: int | None = None
 
 
 class ResearcherTokens:
@@ -87,7 +93,8 @@ class ResearcherTokens:
         self._fetched_at: float | None = None
         self._lock = threading.Lock()
 
-    def _key(self, key_id: str) -> jwt.PyJWK:
+    def signing_key(self, key_id: str) -> jwt.PyJWK:
+        """Return the issuer's key with an identifier, from a key set at most 30 s old."""
         with self._lock:
             now = self._clock()
             stale = self._fetched_at is None or now - self._fetched_at >= _KEY_REFRESH_SECONDS
@@ -120,7 +127,7 @@ class ResearcherTokens:
                 raise AuthenticationError("token names no signing key")
             claims = jwt.decode(
                 token,
-                self._key(key_id),
+                self.signing_key(key_id),
                 algorithms=["RS256"],
                 audience=self._audience,
                 issuer=self._issuer,
@@ -139,10 +146,14 @@ class ResearcherTokens:
             raise AuthenticationError("token is not bound to a project")
         if self._console_client is not None and client == self._console_client:
             email = claims.get("email")
+            auth_time = claims.get("auth_time")
             return ConsoleUser(
                 subject=subject,
                 email=email if isinstance(email, str) and email else None,
                 email_verified=claims.get("email_verified") is True,
+                auth_time=auth_time
+                if isinstance(auth_time, int) and not isinstance(auth_time, bool)
+                else None,
             )
         match = _PROJECT_CLIENT.fullmatch(client)
         if match is None:

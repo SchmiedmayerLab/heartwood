@@ -290,7 +290,12 @@ class Platform:
         return {"Authorization": f"Bearer {self.key.token(sub=subject, azp=f'hw-proj-{project}')}"}
 
     def console(self, subject: str, **claims: object) -> dict[str, str]:
-        """Return the headers of a console token of a person, with further claims."""
+        """Return the headers of a console token of a person, with further claims.
+
+        The person entered the password at the operations' current time, unless the
+        claims give another ``auth_time``.
+        """
+        claims.setdefault("auth_time", int(_NOW.timestamp()))
         token = self.key.token(sub=subject, azp="heartwood-console", **claims)
         return {"Authorization": f"Bearer {token}"}
 

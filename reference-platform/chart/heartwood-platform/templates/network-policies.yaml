@@ -67,6 +67,11 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "heartwood.selector" (dict "context" . "component" "jobs") | nindent 14 }}
+        {{- if .Values.console.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "heartwood.selector" (dict "context" . "component" "console") | nindent 14 }}
+        {{- end }}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Values.sessions.namespace }}
@@ -120,8 +125,8 @@ spec:
         - protocol: TCP
           port: 7070
 ---
-# The Hub, the Heartwood gateways and the job service call the control service, which
-# verifies every caller.
+# The Hub, the Heartwood gateways, the job service and, when enabled, the console call
+# the control service, which verifies every caller.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -147,6 +152,11 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "heartwood.selector" (dict "context" . "component" "jobs") | nindent 14 }}
+        {{- if .Values.console.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "heartwood.selector" (dict "context" . "component" "console") | nindent 14 }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: 8443

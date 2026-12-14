@@ -252,6 +252,19 @@ def secret(cluster: Cluster, namespace: str, name: str, key: str) -> str:
     return base64.b64decode(json.loads(result.stdout)["data"][key]).decode()
 
 
+def console_redirect(cluster: Cluster) -> str:
+    """Return the redirect URI of the console client, from the installed realm."""
+    result = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "configmap", "keycloak-realm", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    realm = json.loads(json.loads(result.stdout)["data"]["heartwood-realm.json"])
+    (client,) = [item for item in realm["clients"] if item["clientId"] == "heartwood-console"]
+    (redirect,) = client["redirectUris"]
+    assert isinstance(redirect, str)
+    return redirect
+
+
 def claims(token: str) -> dict[str, Any]:
     """Return the claims of a token without verifying it."""
     payload = token.split(".")[1]
@@ -267,8 +280,9 @@ def token_request(
     *,
     endpoint: str = "token",
     basic: tuple[str, str] | None = None,
+    realm_endpoint: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Send a form to an endpoint of the realm.
+    """Send a form to an endpoint of the realm, or to ``realm_endpoint`` when given.
 
     With ``basic``, the client authenticates with HTTP Basic, as the gateway does, and
     the header reaches curl through a file that only the probe reads.
@@ -283,14 +297,17 @@ def token_request(
                 private_file(cluster, pod, f"Authorization: Basic {credentials}")
             )
             arguments += ["--header", f"@{path}"]
-        output = curl(cluster, pod, *arguments, f"{REALM}/{endpoint}", text_input=urlencode(form))
+        url = realm_endpoint or f"{REALM}/{endpoint}"
+        output = curl(cluster, pod, *arguments, url, text_input=urlencode(form))
     text, _, status = output.rpartition("\n")
     body = json.loads(text)
     assert isinstance(body, dict)
     return int(status), body
 
 
-def device_sign_in(cluster: Cluster, pod: str, *, username: str, scope: str) -> dict[str, Any]:
+def device_sign_in(
+    cluster: Cluster, pod: str, *, username: str, scope: str, password: str | None = None
+) -> dict[str, Any]:
     """Sign a researcher in with the device authorization grant of the command line client.
 
     The researcher approves the code in a browser, here curl with a cookie jar, and the
@@ -306,7 +323,8 @@ def device_sign_in(cluster: Cluster, pod: str, *, username: str, scope: str) -> 
         page = curl(cluster, pod, *cookies, grant["verification_uri_complete"])
         form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
         assert form is not None, page[:400]
-        password = secret(cluster, PLATFORM, "keycloak-researchers", username)
+        if password is None:
+            password = secret(cluster, PLATFORM, "keycloak-researchers", username)
         page = curl(
             cluster,
             pod,
@@ -354,23 +372,30 @@ def sign_in(
     client_secret: str,
     redirect_uri: str,
     password: str | None = None,
+    pkce: bool = False,
 ) -> dict[str, Any]:
     """Sign a researcher in with the authorization code flow, as a browser would.
 
-    Returns the token response of the client, or the page that Keycloak answered the
-    sign-in form with when it issued no code.
+    With ``pkce``, the sign-in sends an S256 code challenge and redeems the code with its
+    verifier, as a client that requires PKCE must. Returns the token response of the
+    client, or the page that Keycloak answered the sign-in form with when it issued no
+    code.
     """
     jar = f"/scratch/{secrets.token_hex(8)}.cookies"
     state = secrets.token_urlsafe(16)
-    query = urlencode(
-        {
-            "response_type": "code",
-            "client_id": client_id,
-            "redirect_uri": redirect_uri,
-            "scope": "openid",
-            "state": state,
-        }
-    )
+    verifier = secrets.token_urlsafe(48)
+    parameters = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": "openid",
+        "state": state,
+    }
+    if pkce:
+        digest = hashlib.sha256(verifier.encode()).digest()
+        parameters["code_challenge"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+        parameters["code_challenge_method"] = "S256"
+    query = urlencode(parameters)
     page = curl(cluster, pod, "--cookie-jar", jar, f"{REALM}/auth?{query}")
     form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
     assert form is not None, page[:400]
@@ -405,6 +430,7 @@ def sign_in(
             "redirect_uri": redirect_uri,
             "client_id": client_id,
             "client_secret": client_secret,
+            **({"code_verifier": verifier} if pkce else {}),
         },
     )
     assert status == 200, tokens.get("error")

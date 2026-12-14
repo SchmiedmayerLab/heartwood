@@ -110,7 +110,8 @@ The realm import creates the client scopes `svc-control`, `svc-data` and `svc-jo
 It creates the client `heartwood-control` with the role `manage-clients` and the optional scope `kc-admin-api`, the audience clients `heartwood-data` and `heartwood-jobs`, and the public client `heartwood-cli`.
 `heartwood-cli` has full scope turned off, so its tokens name only the audiences of the requested scopes, such as `hw-proj-<id>`; the default roles of an account created in Keycloak add no `account` audience to them, and a gateway refuses a token with any other audience.
 Keycloak imports the realm at its first start only, so an existing installation keeps full scope on `heartwood-cli` until it is turned off in Keycloak.
-It creates the confidential client `heartwood-console` of the platform console, with the authorization code flow, the redirect URI `<control.consoleOrigin>/oauth/callback`, standard token exchange and the optional scope `svc-control`; Helm generates its secret in the Secret `heartwood-console-keycloak`.
+It creates the confidential client `heartwood-console` of the [platform console](#platform-console), with the authorization code flow and required PKCE (S256), the redirect URI `https://<console.host>/oauth/callback`, the post-logout redirect URI `https://<console.host>/`, standard token exchange and the optional scope `svc-control`; Helm generates its secret in the Secret `heartwood-console-keycloak`.
+The client scope `svc-console` adds the audience `heartwood-console`, is an optional scope of `heartwood-cli` and shows the text "Act as you in the Heartwood console" on the consent page of a device sign-in.
 It creates one account for each entry in `researchers`, with the entry's `subject` as the identifier of the account and the subject of its tokens.
 The accounts are synthetic, and `projects[].members` names them by subject.
 Helm generates the password of each account at the first installation and stores it in the Secret `keycloak-researchers` under the user name.
@@ -160,6 +161,10 @@ The service decides each operation from the registry and the kind of token alone
 
 `researcher` names a researcher by researcher identifier; a session operation without it names the caller's own session.
 A token of a project client makes no direct change, and the values mode refuses project, member, invitation, role and allocation changes.
+A decision on a request, and an operation that only the administrator role allows, such as `allocation.set` or a member change in a project the administrator does not own, needs a recent sign-in: the token's `auth_time` must be at most `control.recentSignInSeconds` old, 900 by default.
+Otherwise the service answers HTTP 403 with the `code` `sign-in-not-recent` and the bound in `recent_sign_in_seconds`, and journals the refusal; each refused request writes one entry, and a decision's entry names its request.
+The console asks once more after a refresh when the new token carries a later sign-in time, so one browser attempt can write two entries.
+A decision is first checked for who may decide.
 A refused operation answers HTTP 403 with the reason, an operation on a researcher, project or session that does not exist HTTP 404, a `project.create` of an existing project HTTP 409, and an invalid operation HTTP 422.
 An operation that is carried out answers the `sequence` and the `outcome` of its newest journal entry; `session.launch` adds the `session` and, when the service runs the gateways, the session's `origin`, and `member.remove` adds `revoked`.
 When the revocation fails, `revoked` is `false` and the outcome `failed`; the next start completes it, and so does a repeated `member.remove` of the former member by an owner or an administrator.
@@ -404,7 +409,7 @@ A platform operator sends the same kind of token, and the service accepts it for
 A platform service sends the same kind of token for a membership or a launch context, and the service accepts it only from the ServiceAccounts of the data service and the job service and from the service accounts in `control.contextCallers`.
 A Heartwood gateway sends a Keycloak access token that the project client obtained by token exchange.
 The service verifies its signature, issuer, expiry and type, requires `heartwood-control` as its only audience, and takes the project from the authorized party `hw-proj-<project>` and the researcher from the subject.
-A platform console sends a token with the authorized party `heartwood-console`, verified the same way, which names the person and no project.
+A platform console sends a token with the authorized party `heartwood-console`, verified the same way, which names the person and no project and carries the Keycloak session's `auth_time`.
 Every request is checked against the registry, and the billing binding of a launch context comes from the registry only.
 
 The control service prices synthetic work from the price sheet in the chart value `syntheticPrices`.
@@ -428,6 +433,32 @@ Every MCP request carries an exchanged token, verified like the token of `GET /v
 A request without such a token receives HTTP 401, and a request during which the keys of Keycloak cannot be fetched receives HTTP 502.
 Both tools refuse a `project_id` other than the token's project and a researcher without a session in the project, and `estimate_workload` refuses a prediction whose `project_context_id` is not the launch context of that session.
 Every price applies to every project, because `SkuPriceEligibility` must be `{"IsGlobalScope": true}`.
+
+### Platform Console
+
+With `console.enabled`, the chart runs the platform console from the platform services image, on the host `console.host`, behind the Gateway of `control.gateways`, which it requires.
+Its HTTPRoute attaches to the Gateway's listener `console.listener`; when the chart creates the Gateway, it adds that listener for the host, with a certificate of the platform CA that also names the session hosts.
+The route allows a request 90 seconds, longer than the 60 seconds that the console waits for the control service, because a session launch or deletion takes longer than the data plane's default timeout.
+The data plane verifies the console's serving certificate against the platform CA, as for the session gateways.
+The console is one replica and keeps its sessions in memory, so a restart signs everyone out.
+Its ServiceAccount has no role and no token, and the pod mounts only the client secret of `heartwood-console` and its serving certificate: the console holds no Kubernetes, identity-administration or inference credential.
+
+The console signs people in as the confidential client `heartwood-console` with the authorization code flow and PKCE.
+`/oauth/sign-in` starts a sign-in, and `/oauth/sign-in?fresh=1` starts one that asks for the password within a live Keycloak session.
+The page at `/` loads without the session cookie and asks `GET /api/session` for the signed-in person and the session's CSRF token.
+`POST /api/sign-out` ends the console session and the Keycloak session.
+The console API forwards these requests to the control service with a token that the console exchanges for `heartwood-control`:
+
+| Console request | Control service request |
+|---|---|
+| `POST /api/operations` | `POST /v1/operations` |
+| `POST /api/requests/{request}/decision` | `POST /v1/requests/{request}/decision` |
+| `GET /api/requests` | `GET /v1/requests` |
+
+A browser sends the session cookie, and each `POST` also needs the console's `Origin`, a JSON body and the CSRF token in `X-Heartwood-CSRF`.
+The command line client sends `Authorization: Bearer` with a token of a device sign-in with the scope `svc-console`, whose `aud` is exactly `heartwood-console`.
+A refusal of the [recent sign-in bound](#platform-operations) reaches the caller with `sign_in_url`, the console's fresh sign-in; for a browser session the console first refreshes its tokens and asks the control service once more.
+[Platform Console](../documentation/operate/security.md#platform-console) on the security page describes the cookies, the checks and their limits.
 
 ### Budgets
 
@@ -920,15 +951,16 @@ When the runtime is not running, LiteLLM answers the model's requests with an er
 The namespaces `heartwood-platform` and `heartwood-sessions` deny ingress by default, and each namespace `hw-jobs-<project>` denies ingress and egress apart from the allowances in [Job Executors](#job-executors).
 PostgreSQL accepts connections from Keycloak and LiteLLM.
 Keycloak accepts connections from `heartwood-sessions`, from the Hub, from the control service, from the job service and from its bootstrap Job.
-The control service accepts connections from `heartwood-sessions`, from the Hub and from the job service.
+The control service accepts connections from `heartwood-sessions`, from the Hub, from the job service and, with `console.enabled`, from the console.
 LiteLLM accepts connections on port 4000 from the control service, from the supervisors of session sandboxes and from the gateway pods in `heartwood-sessions`, and the synthetic model and `llama-server` accept connections from LiteLLM.
 versitygw accepts connections from its bootstrap Job, from the hook Jobs `heartwood-jobs-store` and `heartwood-bucket-policies`, from the data bootstrap Job, from the job service, from Funnel workers in namespaces with the label `heartwood.platform/jobs` and from pods with the label `heartwood.platform/role=project-data-copy` in session namespaces.
-Keycloak also accepts connections from the data service.
+Keycloak also accepts connections from the data service and, with `console.enabled`, the console.
 The data service accepts connections from `heartwood-sessions` and from the control service, and the control service also accepts connections from the data service.
 The policy `heartwood-jobs` lets the job service accept connections on port 8443 from `heartwood-sessions` only.
 The proxy accepts researchers' HTTPS connections on port 8443 from anywhere and configuration from the Hub on port 8001, and the Hub accepts TLS connections from the proxy.
 A gateway pod accepts connections on port 8888 from the proxy and the Hub, so gateways reach each other only through the proxy, where each gateway verifies its researcher.
 With `control.gateways.enabled`, a gateway pod accepts connections on port 8888 only from the pods of the Gateway data plane that `control.gateways.dataPlane` selects, and on its activity port 8444 only from the control service.
+The console accepts connections on port 8443 only from the same data plane pods, and connects only to DNS, Keycloak and the control service.
 
 ### Session Roles and Admission Policies
 
@@ -1124,9 +1156,10 @@ The control plane node then carries no taint, so every other workload runs there
 The local volumes of the cluster are bound to one node, so a worker and an executor of one task on different nodes cannot both start.
 The platform stage of the Kubernetes qualification creates its cluster with this option.
 With `--gateway-api`, `create-cluster.sh` also installs Envoy Gateway v1.10.0 from its pinned release manifest, with the controller and data plane images pinned by digest and the Gateway API resources, and the GatewayClass `heartwood`, whose data plane Service `heartwood-sessions-gateway` in `envoy-gateway-system` receives the session hosts `<session>.sessions.heartwood.test` through the cluster's DNS.
-On such a cluster, `install-chart.sh heartwood --values reference-platform/chart/heartwood-platform/values-kind-gateways.yaml` lets the control service run the session gateways behind the chart's Gateway, and `test_hosted_gateways.py` and `test_gateway_lifetimes.py` check them; the modules are skipped on other installations.
-The [overlay](chart/heartwood-platform/values-kind-gateways.yaml) gives each project of these tests its own session limits.
-`test_hosted_gateways.py` launches a session of project `demo` with a console token and checks its five objects, the sign-in at the session host through the route with `__Host-` cookies, the refusal of a second researcher there, the end of an open event stream and of the sign-in within the check interval after a sign-out at the console client of the same Keycloak session, the activity report over mutual TLS from the control service, the network policies of both ports after their positive controls, the admission of the gateway pods, routes, Services and BackendTLSPolicies with one refusal for each condition, the restore of a deleted route after a restart of the control service without a restart of the gateway, and a launch interrupted by a restart right after it wrote the gateway Secret.
+On such a cluster, `install-chart.sh heartwood --values reference-platform/chart/heartwood-platform/values-kind-gateways.yaml` lets the control service run the session gateways behind the chart's Gateway, with the console at `console.sessions.heartwood.test`, and `test_hosted_gateways.py`, `test_console_sign_in.py` and `test_gateway_lifetimes.py` check them; the modules are skipped on other installations.
+The [overlay](chart/heartwood-platform/values-kind-gateways.yaml) gives each project of these tests its own session limits and sets `control.recentSignInSeconds` to 60.
+`test_hosted_gateways.py` launches a session of project `demo` with a console token and checks its five objects, the sign-in at the session host through the route with `__Host-` cookies, the refusal of a second researcher there, the end of an open event stream and of the sign-in within the check interval after a sign-out in the console in the same browser, the activity report over mutual TLS from the control service, the network policies of both ports after their positive controls, the admission of the gateway pods, routes, Services and BackendTLSPolicies with one refusal for each condition, the restore of a deleted route after a restart of the control service without a restart of the gateway, and a launch interrupted by a restart right after it wrote the gateway Secret.
+`test_console_sign_in.py` checks the console's cookies and response headers through the route, the refusal of a change without each CSRF protection, the refusal of a non-member at the control service, also for a forged request that names another researcher's session and for the same request with a console token sent to the control service directly, the refusal of an administrator change and of a decision on a waiting request after the bound, also with a command line token taken before it, and their acceptance after a fresh sign-in that shows the password form, a command line token for the console alone and the refusal of a project token, a console sign-in and a command line token of an account created through Keycloak's admin API with a temporary administrator client, a sign-out that ends the Keycloak session, and that the console's account has no rights and its pod mounts only its client secret and serving certificate.
 `test_gateway_lifetimes.py` keeps a server-sent event stream and a WebSocket open through the route, runs a synthetic agent turn without browser traffic over several idle limits, and checks the idle, review-limit and maximum-duration stops and a session key whose budget ends; `HEARTWOOD_CONNECTION_SECONDS` and `HEARTWOOD_TURN_SECONDS` set how long the streams stay open and the turn runs, and the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) sets both.
 `network-policy-controls.sh` runs a reachable-connection control and two blocked-connection controls, one denied by an ingress policy and one by an egress policy.
 A blocked control passes only after three consecutive connection timeouts.

@@ -11,7 +11,12 @@ import { getEslintReactConfig } from "@schmiedmayerlab/grove-configurations";
 export default [
   ...getEslintReactConfig({ tsconfigRootDir: import.meta.dirname }),
   {
-    ignores: ["dist/**/*", "coverage/**/*", "playwright-report/**/*"],
+    ignores: [
+      "dist/**/*",
+      "dist-console/**/*",
+      "coverage/**/*",
+      "playwright-report/**/*",
+    ],
   },
   {
     files: ["scripts/*.cjs", "tests/*.cjs"],

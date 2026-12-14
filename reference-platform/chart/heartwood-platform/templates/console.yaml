@@ -1,0 +1,250 @@
+{{- /*
+This source file is part of the Heartwood open-source project
+
+SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+
+SPDX-License-Identifier: MIT
+*/ -}}
+
+{{- /*
+The platform console on its own host, behind the Gateway of control.gateways. It holds
+the Keycloak client secret of heartwood-console and its serving certificate, and no
+Kubernetes, identity-administration or inference credential: its account has no token
+and no role.
+*/ -}}
+{{- define "heartwood.consoleConfiguration" -}}
+{{- $keycloak := dict "url" "https://keycloak:8443" "issuer" (include "heartwood.issuer" .) "realm" "heartwood" "client_id" "heartwood-console" "client_secret_file" "/etc/heartwood-console/keycloak/client-secret" "command_line_client" "heartwood-cli" -}}
+{{- $control := dict "url" "https://heartwood-control:8443" "audience" "heartwood-control" -}}
+{{- $tls := dict "certificate_file" "/etc/heartwood-console/tls/tls.crt" "key_file" "/etc/heartwood-console/tls/tls.key" -}}
+{{- dict "origin" (printf "https://%s" .Values.console.host) "keycloak" $keycloak "control" $control "ca_file" "/etc/heartwood-console/platform-ca/ca.crt" "tls" $tls "static_directory" "/opt/heartwood-platform/console" | toPrettyJson -}}
+{{- end }}
+{{- if .Values.console.enabled }}
+{{- $gateways := .Values.control.gateways -}}
+{{- if not $gateways.enabled }}
+{{- fail "console.enabled requires control.gateways, whose Gateway serves the console's host" }}
+{{- end }}
+{{- $parent := $gateways.gateway -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: heartwood-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+# The console's settings. It holds no credential.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: heartwood-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+data:
+  configuration.json: |
+    {{- include "heartwood.consoleConfiguration" . | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: heartwood-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "heartwood.selector" (dict "context" . "component" "console") | nindent 4 }}
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https
+---
+# One replica: sessions live in the process's memory, and a restart signs everyone out.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: heartwood-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "heartwood.selector" (dict "context" . "component" "console") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "heartwood.selector" (dict "context" . "component" "console") | nindent 8 }}
+      annotations:
+        checksum/configuration: {{ include "heartwood.consoleConfiguration" . | sha256sum }}
+    spec:
+      serviceAccountName: heartwood-console
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        {{- include "heartwood.podSecurityContext" 65532 | nindent 8 }}
+      containers:
+        - name: console
+          image: {{ required "images.platformServices must name the platform services image by digest" .Values.images.platformServices }}
+          args: [heartwood_platform.console, /etc/heartwood-console/configuration.json]
+          securityContext:
+            {{- include "heartwood.containerSecurityContext" . | nindent 12 }}
+            readOnlyRootFilesystem: true
+          # The console serves only HTTPS, with its certificate from the platform CA.
+          ports:
+            - name: https
+              containerPort: 8443
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: https
+              scheme: HTTPS
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.console.resources | nindent 12 }}
+          volumeMounts:
+            - name: configuration
+              mountPath: /etc/heartwood-console
+              readOnly: true
+            - name: keycloak
+              mountPath: /etc/heartwood-console/keycloak
+              readOnly: true
+            - name: tls
+              mountPath: /etc/heartwood-console/tls
+              readOnly: true
+            - name: platform-ca
+              mountPath: /etc/heartwood-console/platform-ca
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: configuration
+          configMap:
+            name: heartwood-console
+        # The client secret of heartwood-console, its only credential.
+        - name: keycloak
+          secret:
+            secretName: heartwood-console-keycloak
+            items:
+              - key: client-secret
+                path: client-secret
+        # The serving certificate, which the console reloads when the Secret changes.
+        - name: tls
+          secret:
+            secretName: heartwood-console-tls
+        - name: platform-ca
+          configMap:
+            name: platform-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+        # In memory: the console copies its serving key here when it reloads it.
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: heartwood-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ $parent.name }}
+      namespace: {{ $parent.namespace | default .Release.Namespace }}
+      sectionName: {{ .Values.console.listener }}
+  hostnames:
+    - {{ .Values.console.host | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: heartwood-console
+          port: 8443
+      # A session launch or deletion takes longer than the data plane's default request
+      # timeout; the console waits up to 60 seconds for the control service.
+      timeouts:
+        request: 90s
+---
+# The data plane verifies the console's serving certificate against the platform CA.
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: heartwood-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: heartwood-console
+  validation:
+    caCertificateRefs:
+      - group: ""
+        kind: ConfigMap
+        name: platform-ca
+    hostname: {{ printf "heartwood-console.%s.svc.cluster.local" .Release.Namespace }}
+---
+# The Gateway data plane alone reaches the console, and the console reaches only DNS,
+# Keycloak and the control service.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: heartwood-console
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "heartwood.selector" (dict "context" . "component" "console") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "control.gateways.dataPlane.namespace must name the namespace of the Gateway data plane" $gateways.dataPlane.namespace }}
+          podSelector:
+            matchLabels:
+              {{- $gateways.dataPlane.podLabels | toYaml | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8443
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "heartwood.selector" (dict "context" . "component" "keycloak") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "heartwood.selector" (dict "context" . "component" "control") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8443
+{{- end }}

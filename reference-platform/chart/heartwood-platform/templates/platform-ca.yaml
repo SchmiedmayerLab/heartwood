@@ -59,6 +59,9 @@ culler in the Hub's pod reaches it.
 {{- if .Values.inference.localModel.enabled -}}
 {{- $services = append $services "llama-server" -}}
 {{- end -}}
+{{- if .Values.console.enabled -}}
+{{- $services = append $services "heartwood-console" -}}
+{{- end -}}
 {{- range $service := $services }}
 {{- $secret := printf "%s-tls" $service -}}
 {{- $servingCertificate := "" -}}
@@ -251,10 +254,13 @@ data:
     {{- $certificate | nindent 4 }}
 {{- if $gateways.gateway.create }}
 {{- /*
-The wildcard certificate of the session hosts, which the chart's Gateway presents. An
-existing certificate is kept while the CA and the session domain are kept.
+The wildcard certificate of the session hosts and the console's host, which the chart's
+Gateway presents. An existing certificate is kept while the CA and the names are kept.
 */ -}}
 {{- $sessionNames := list (printf "*.%s" $gateways.sessionDomain) -}}
+{{- if .Values.console.enabled -}}
+{{- $sessionNames = append $sessionNames .Values.console.host | uniq -}}
+{{- end -}}
 {{- $sessionNamesText := join "," $sessionNames -}}
 {{- $sessionCertificate := "" -}}
 {{- $sessionKey := "" -}}

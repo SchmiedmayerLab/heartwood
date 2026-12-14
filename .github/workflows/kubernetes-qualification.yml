@@ -49,7 +49,8 @@ jobs:
             changed="$(git diff --name-only --no-renames HEAD^1 HEAD)"
             while IFS= read -r path; do
               case "${path}" in
-                packages/gateway/* | packages/schemas/* | images/* | deploy/* | reference-platform/* | \
+                packages/gateway/* | packages/schemas/* | packages/webui/* | images/* | deploy/* | \
+                  reference-platform/* | \
                   .github/workflows/pull-request-validation.yml | \
                   .github/workflows/worker-candidate.yml | \
                   .github/workflows/kubernetes-qualification.yml)
@@ -164,6 +165,7 @@ jobs:
               --ignore=../tests/cluster/test_end_to_end.py
               --ignore=../tests/cluster/test_hosted_gateways.py
               --ignore=../tests/cluster/test_gateway_lifetimes.py
+              --ignore=../tests/cluster/test_console_sign_in.py
           - stage: hosted
             runner: ubuntu-24.04
             tests: >-
@@ -176,7 +178,8 @@ jobs:
             tests: >-
               ../tests/cluster/test_end_to_end.py
           # The control service runs the session gateways behind Envoy Gateway instead of
-          # the Hub, with the session limits of the overlay's projects.
+          # the Hub, with the session limits of the overlay's projects, and the console
+          # behind the same Gateway.
           - stage: gateways
             # The synthetic budget drill needs room for two workers and a staging pod.
             runner: heartwood-ubuntu-large
@@ -184,6 +187,7 @@ jobs:
             chart: --values reference-platform/chart/heartwood-platform/values-kind-gateways.yaml
             tests: >-
               ../tests/cluster/test_hosted_gateways.py
+              ../tests/cluster/test_console_sign_in.py
               ../tests/cluster/test_gateway_lifetimes.py
           - stage: worker
             runner: ubuntu-24.04

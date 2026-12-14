@@ -790,7 +790,9 @@ def test_approval_rechecks_invitation_request_after_the_first_transaction(
             platform.now += timedelta(days=7)
         else:
             closed, _ = platform.requests.decide(
-                ConsoleUser(_OWNER), waiting.sequence, DecisionBody(decision="deny")
+                ConsoleUser(_OWNER, auth_time=int(platform.now.timestamp())),
+                waiting.sequence,
+                DecisionBody(decision="deny"),
             )
             assert closed.state == "denied"
         return operation(waiting)

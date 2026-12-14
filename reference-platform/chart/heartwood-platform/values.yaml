@@ -111,9 +111,10 @@ control:
   # sign-ins in use still hold. A sign-out ends a gateway's streams and requests within
   # this interval.
   sessionCheckSeconds: 30
-  # The platform console's Keycloak client heartwood-console: the HTTPS origin to which
-  # Keycloak returns the console's sign-in, at /oauth/callback.
-  consoleOrigin: "https://console.heartwood-platform.svc.cluster.local"
+  # How long before a decision on a request, or a change that only the administrator
+  # role allows, the person may have last entered their password, in seconds. The time is
+  # that of the Keycloak session, so a password entry in any client of the session counts.
+  recentSignInSeconds: 900
   # The control service runs each session's Heartwood gateway itself, behind the
   # Kubernetes Gateway API, and the Hub's launch call answers 409. Each session has the
   # host <session>.<sessionDomain>. The cluster needs a Gateway API implementation that
@@ -156,6 +157,23 @@ control:
       # How long before the maximum duration the researcher sees a notice of the end.
       noticeSeconds: 900
     sweepSeconds: 60
+
+# The platform console: sign-in, sign-out and the console API in front of the control
+# service, on its own host behind the Gateway of control.gateways, which it requires. It
+# is the Keycloak client heartwood-console, whose sign-ins Keycloak returns to
+# https://<host>/oauth/callback, also while the console is disabled.
+console:
+  enabled: false
+  host: console.heartwood-platform.svc.cluster.local
+  # The listener of the Gateway to which the console's route attaches. With
+  # control.gateways.gateway.create, the chart adds it to its Gateway for the host.
+  listener: console
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
 
 # Synthetic prices of the control service's estimates, for development and tests.
 # They are not the prices of any provider.
