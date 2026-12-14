@@ -195,6 +195,18 @@ body {
   gap: 12px;
 }
 
+@media (hover: hover) {
+  :root[data-theme="light"]
+    .console-review-actions
+    > .bg-primary:enabled:hover {
+    background-color: color-mix(
+      in oklab,
+      var(--color-primary) 90%,
+      transparent
+    );
+  }
+}
+
 .console-review-actions .console-confirm-inert {
   opacity: 0.5;
   cursor: default;

@@ -435,6 +435,8 @@ for (const [name, colorScheme, width, height] of [
     await armByPointer(page);
     await scan(page, width);
     await keep(page, `decision-review-${name}`);
+    await review.getByRole("button", { name: "Approve Request" }).hover();
+    await scan(page, width);
     await review.getByRole("button", { name: "Cancel" }).click();
 
     const invitation = request(page, "Invitation in cohort");
