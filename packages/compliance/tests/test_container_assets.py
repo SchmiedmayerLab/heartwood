@@ -880,11 +880,14 @@ def test_native_release_assets_are_verified_before_installation() -> None:
     assert "uses: ./.github/workflows/native-release.yml" in main_workflow
     assert "name: Release Candidate Ready" in main_workflow
     assert "actions/attest@" in release_workflow
-    assert "gh release create" in release_workflow
-    assert "--draft" in release_workflow
-    assert "--draft=false" in release_workflow
-    assert "gh release delete" in release_workflow
-    assert "existing draft targets a different commit" in release_workflow
+    assert 'gh api --method POST "repos/${GITHUB_REPOSITORY}/releases"' in release_workflow
+    assert "-F draft=true" in release_workflow
+    assert "-F draft=false" in release_workflow
+    assert (
+        'gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}"'
+        in release_workflow
+    )
+    assert "existing draft targets a different commit" in _read("deploy/verify_release_draft.sh")
     assert "Prepare Editable Release Draft" in release_workflow
     assert "release draft assets differ from the verified candidate" in release_workflow
     assert "--source-root ." in release_workflow

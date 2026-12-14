@@ -39,4 +39,4 @@ __all__ = [
     "validate_session_id",
 ]
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"

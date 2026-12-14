@@ -60,7 +60,8 @@ When selecting an already-running model over its private socket, Heartwood requi
 The effective input window needs room for the session's instructions, tool schemas, and the newest request.
 When these cannot fit with room to continue, see [`HW-AGENT-014`](../reference/troubleshooting.md#hw-agent-014-model-input-window-is-too-small).
 Larger tiers range from 65,536 up to the model limit and Heartwood's maximum of 1,048,576 tokens.
-Before history exceeds the input budget, OpenHands condenses it, keeping recent events and a summary.
+As a session approaches its input limit, OpenHands summarizes older events and keeps the instructions, tool schemas, newest request, and as much recent conversation as fits.
+The available space for retained history depends on the model's input limit and the tokens already needed for instructions and tools.
 A larger window helps with broad repositories and long analyses but increases key/value-cache memory and latency, so prefer the largest window that fits with headroom over the value on a model card.
 
 ## Advanced Runtime Control

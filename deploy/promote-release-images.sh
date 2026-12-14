@@ -44,8 +44,23 @@ imagetools_inspect() {
   return 1
 }
 
-imagetools_create() {
+promote_tag() {
+  local target_ref="$1" source_digest="$2" output target_digest
+  shift 2
   for attempt in 1 2 3 4 5; do
+    if output="$(docker buildx imagetools inspect "${target_ref}" 2>&1)"; then
+      target_digest="$(awk '$1 == "Digest:" {print $2; exit}' <<<"${output}")"
+      if [[ "${target_digest}" != "${source_digest}" ]]; then
+        echo "release image tag already exists with a different digest: ${target_ref}" >&2
+        return 1
+      fi
+      return 0
+    fi
+    # Only Buildx's explicit missing-manifest result permits creating a version tag.
+    if [[ "${output}" != "ERROR: ${target_ref}: not found" ]]; then
+      printf 'cannot determine whether the release image tag exists: %s\n%s\n' "${target_ref}" "${output}" >&2
+      return 1
+    fi
     if docker buildx imagetools create "$@"; then
       return 0
     fi
@@ -124,17 +139,10 @@ for index in "${!mappings[@]}"; do
   source_digest="${digests[index]}"
   candidate_ref="${image_name}@${source_digest}"
   target_ref="${image_name}:${target_tag}"
-  if target_digest="$(docker buildx imagetools inspect "${target_ref}" 2>/dev/null | awk '$1 == "Digest:" {print $2; exit}')"; then
-    if [[ "${target_digest}" != "${source_digest}" ]]; then
-      echo "release image tag already exists with a different digest: ${target_ref}" >&2
-      exit 1
-    fi
-    continue
-  fi
   if [[ "${media_shape}" == "single" ]]; then
-    imagetools_create --prefer-index=false --tag "${target_ref}" "${candidate_ref}"
+    promote_tag "${target_ref}" "${source_digest}" --prefer-index=false --tag "${target_ref}" "${candidate_ref}"
   else
-    imagetools_create --tag "${target_ref}" "${candidate_ref}"
+    promote_tag "${target_ref}" "${source_digest}" --tag "${target_ref}" "${candidate_ref}"
   fi
   target_digest="$(digest "${target_ref}")"
   if [[ "${target_digest}" != "${source_digest}" ]]; then

@@ -7,6 +7,7 @@ SPDX-License-Identifier: MIT
 # Use the Browser
 
 The browser interface is available on workstations and in the generic container.
+On the Kubernetes reference platform, [open a project session from the console](#manage-projects-in-the-platform-console).
 Terra and Stanford Carina do not expose a supported browser route; use the terminal or notebook on Terra and the terminal on Stanford Carina.
 
 ## Open the Interface
@@ -50,6 +51,9 @@ See [Review Modes](actions-audit.md#review-modes).
 The session header shows the [reasoning effort](../models/index.md#reasoning-effort) the open session sends and whether it comes from the session or the model profile.
 **Settings → Models** sets it under **Active model**: **Reasoning effort for this session** replaces the profile's level for the open session, and **Reasoning effort for the model profile** sets the level for every session.
 
+![Model settings with reasoning effort selections for the session and the model profile](../assets/screenshots/browser-reasoning-effort-settings-light.png#gh-light-mode-only){ .theme-screenshot-light }
+![Model settings with reasoning effort selections for the session and the model profile](../assets/screenshots/browser-reasoning-effort-settings-dark.png#gh-dark-mode-only){ .theme-screenshot-dark }
+
 Where a deployment provides [outside operations](actions-audit.md#outside-operations-and-result-releases), each review of an operation or result release has its own heading and a marked panel that shows what would be sent and where, without opening a disclosure.
 
 ## Views
@@ -58,9 +62,16 @@ The agent can present [interface views](../architecture/views.md) with tables, m
 A view the agent or a service composed sits in a dashed frame under a header that names its origin and says that Heartwood did not verify it.
 Text in a view is plain: a link, address or image appears as text and opens nothing.
 Values you enter stay in the browser until you press a control.
+
+![Agent view with an allocation request form and a service view with request status](../assets/screenshots/browser-agent-view-light.png#gh-light-mode-only){ .theme-screenshot-light }
+![Agent view with an allocation request form and a service view with request status](../assets/screenshots/browser-agent-view-dark.png#gh-dark-mode-only){ .theme-screenshot-dark }
+
 A control names what it does, such as "Opens a review of platform request allocation.increase"; pressing it opens an outside operation review in the session, and nothing is submitted until you allow it.
 The review of a press lets you allow it after a moment without clicks, once you move the mouse or tap again, or with Enter once Allow has focus, so repeated clicks, taps or keys where the control was never allow it; screen readers announce when it becomes available.
 A view that the browser cannot show displays its digest instead.
+
+![Review of an allocation request opened by a control in an agent view](../assets/screenshots/browser-view-control-review-light.png#gh-light-mode-only){ .theme-screenshot-light }
+![Review of an allocation request opened by a control in an agent view](../assets/screenshots/browser-view-control-review-dark.png#gh-dark-mode-only){ .theme-screenshot-dark }
 
 ## Work With a Session
 
@@ -81,6 +92,9 @@ When the platform ends sessions at a maximum duration, a notice below the sessio
 In the last five minutes it shows again more prominently.
 The terminal shows the same notice with the end in UTC, and the notebook shows it in its status.
 OpenHands identifiers stay under **Technical details**.
+
+![Session header showing when a hosted project session will end](../assets/screenshots/browser-session-end-warning-light.png#gh-light-mode-only){ .theme-screenshot-light }
+![Session header showing when a hosted project session will end](../assets/screenshots/browser-session-end-warning-dark.png#gh-dark-mode-only){ .theme-screenshot-dark }
 
 Responses support headings, lists, tables, quotations, links, and code.
 Heartwood treats every response as untrusted: raw HTML and unsafe links are removed, remote images are not loaded, invisible control characters are made visible, and very large responses are truncated for display.
@@ -130,9 +144,22 @@ See [Diagnostics and Troubleshooting](../reference/troubleshooting.md#browser-ac
 
 ## Manage Projects in the Platform Console
 
-In the reference platform's console, open **Project Administration** to see members, budgets and the changes the platform offers.
+Open the console address your operator provides and choose **Sign in** to use your platform account.
+Under **Projects**, choose **Open session** to continue in the project's browser interface if the session is running.
+To start or resume a session, choose **Launch**, review the effects, and select **Launch Session**.
+Choose **Open session** when it appears.
+In **Projects**, **Stop** keeps the session's files and settings for the next launch, while **Delete** also removes the session's storage.
+Review the effects before confirming either operation.
+
+![Platform console showing a running project session and a session being prepared](../assets/screenshots/console-projects-light.png#gh-light-mode-only){ .theme-screenshot-light }
+![Platform console showing a running project session and a session being prepared](../assets/screenshots/console-projects-dark.png#gh-dark-mode-only){ .theme-screenshot-dark }
+
+Open **Project Administration** to see members, budgets and the changes the platform offers.
 The console shows members by researcher identifier.
 Ask a member to share the identifier displayed in their console before changing their role or removing them.
+
+![Project Administration showing the member roles and available budgets for a synthetic project](../assets/screenshots/console-project-administration-light.png#gh-light-mode-only){ .theme-screenshot-light }
+![Project Administration showing the member roles and available budgets for a synthetic project](../assets/screenshots/console-project-administration-dark.png#gh-dark-mode-only){ .theme-screenshot-dark }
 
 Project owners and platform administrators can invite a member by verified email address and choose the member's role.
 Review the invitation, then copy the code and give it to the recipient.

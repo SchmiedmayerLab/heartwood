@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT
 # Release Guide
 
 A release is created by the **Create Release** workflow from the exact current `main` commit after that commit's required checks pass.
-Versions use strict Semantic Versioning without a `v` prefix, such as `0.6.0` or `0.6.0-beta.1`.
+Versions use strict Semantic Versioning without a `v` prefix, such as `0.7.0` or `0.7.0-beta.1`.
 
 ## Prepare a Release
 
@@ -17,13 +17,22 @@ Versions use strict Semantic Versioning without a `v` prefix, such as `0.6.0` or
 4. Start **Create Release** from `main` with the exact version.
    When `deploy/release-model-routes.toml` lists a host or a managed route, also give the repository artifact ID of the reviewed GKE and managed drill records and the SHA-256 of that artifact ZIP.
 5. Review the draft release: generated notes, assets, checksums, qualification evidence, and target commit.
-6. Approve the `release` environment to publish.
+6. Create and push a signed, annotated tag for the reviewed commit.
+   Set `VERSION` to the workflow's version and `CANDIDATE_SHA` to the full commit SHA shown in the draft.
+
+   ```bash
+   git tag -s -m "Heartwood ${VERSION}" "${VERSION}" "${CANDIDATE_SHA}"
+   git verify-tag "${VERSION}"
+   git push origin "refs/tags/${VERSION}"
+   ```
+
+7. Approve the `release` environment to publish once GitHub shows the tag signature as verified.
 
 ## Release Workflow Checks
 
 The workflow stops unless all of the following hold for the commit:
 
-- the version is valid, matches every version-owned source, and has no published release or tag;
+- the version is valid, matches every version-owned source, and has no published release;
 - the commit is still the tip of `main`, checked again before the draft and before publication;
 - every catalog model source verifies, and the curated Skill revision is published on `heartwood-skills` `main`;
 - the `Release Candidate Ready`, `Analyze (python)`, and `Analyze (javascript-typescript)` checks passed;
@@ -46,14 +55,18 @@ The release workflow also runs the full gateway stream and turn lifetime tests o
 
 The workflow builds the native assets from the commit and tests the installer layout and an installation from an empty Ubuntu container.
 After the lifetime tests and native asset checks pass, it attests every asset and creates a draft release with GitHub-generated notes.
-After approval it publishes the immutable image tags and the release, then the versioned documentation.
+An existing version tag must be annotated, have a GitHub-verified signature, and point directly to the verified commit.
+After approval the workflow requires the tag before promoting the immutable image tags and checks the same tag again before publishing the release.
+It then publishes the versioned documentation.
 
 ## Authority
 
 `CODEOWNERS` identifies the current release maintainer.
 The protected `release` environment is the release-authority boundary: it accepts deployments only from protected branches and requires the maintainer's approval.
 The **Semantic Version Releases** tag ruleset forbids updating, deleting, or force-moving any tag; organization administrators can bypass it.
-Administrators may recover an interrupted workflow, which replaces an unpublished draft for the same commit, but must never replace or retarget a published release.
+Administrators may recover an interrupted workflow by starting **Create Release** again for the same commit while it remains the tip of `main`.
+The workflow replaces the unpublished draft and accepts the existing signed tag for that commit.
+Review the replacement draft before approving publication.
 
 ## Release Contents
 
@@ -76,8 +89,8 @@ A prerelease is marked as a GitHub prerelease and never becomes `latest`.
 
 ## Stable and Preview Documentation
 
-A stable version such as `0.6.0` moves the `stable` alias and the documentation root to it.
-A prerelease such as `0.6.0-beta.1` moves the `preview` alias without changing the root.
+A stable version such as `0.7.0` moves the `stable` alias and the documentation root to it.
+A prerelease such as `0.7.0-beta.1` moves the `preview` alias without changing the root.
 Documentation is published only for the latest release of its channel, and republishing a version with different content is rejected.
 
 See [Support and Compatibility](../operate/support.md) for the maintained release line and pre-1.0 change policy.

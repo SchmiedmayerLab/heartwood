@@ -53,7 +53,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           submodules: true
-      - name: Verify version, ref, and release absence
+      - name: Verify version, candidate ref, release state, and any existing tag
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -67,21 +67,8 @@ jobs:
           printf 'prerelease=%s\n' "${prerelease}" >> "${GITHUB_OUTPUT}"
           main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
           test "${main_sha}" = "${GITHUB_SHA}"
-          if release_json="$(gh release view "${RELEASE_VERSION}" --repo "${GITHUB_REPOSITORY}" --json isDraft,targetCommitish 2>/dev/null)"; then
-            if [[ "$(jq -r .isDraft <<<"${release_json}")" != "true" ]]; then
-              echo "published release already exists: ${RELEASE_VERSION}" >&2
-              exit 1
-            fi
-            if [[ "$(jq -r .targetCommitish <<<"${release_json}")" != "${GITHUB_SHA}" ]]; then
-              echo "existing draft targets a different commit" >&2
-              exit 1
-            fi
-            echo "an interrupted draft exists and will be replaced after approval"
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_VERSION}" >/dev/null 2>&1; then
-            echo "tag already exists: ${RELEASE_VERSION}" >&2
-            exit 1
-          fi
+          bash deploy/verify_release_draft.sh >/dev/null
+          python3 deploy/verify_release_tag.py --allow-missing
       - name: Verify catalog model sources
         run: python3 deploy/verify_model_sources.py --source-root .
       - name: Verify curated Skill revision is published on main
@@ -309,6 +296,9 @@ jobs:
     name: Prepare Editable Release Draft
     needs: [verify, gateway-lifetimes]
     runs-on: ubuntu-24.04
+    outputs:
+      draft_id: ${{ steps.draft.outputs.id }}
+      draft_sha256: ${{ steps.draft.outputs.sha256 }}
     permissions:
       attestations: write
       checks: read
@@ -341,47 +331,47 @@ jobs:
             echo "main advanced before draft creation" >&2
             exit 1
           fi
-          if release_json="$(gh release view "${RELEASE_VERSION}" --repo "${GITHUB_REPOSITORY}" --json isDraft,targetCommitish 2>/dev/null)"; then
-            if [[ "$(jq -r .isDraft <<<"${release_json}")" != "true" ]]; then
-              echo "published release already exists: ${RELEASE_VERSION}" >&2
-              exit 1
-            fi
-            if [[ "$(jq -r .targetCommitish <<<"${release_json}")" != "${GITHUB_SHA}" ]]; then
-              echo "existing draft targets a different commit" >&2
-              exit 1
-            fi
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_VERSION}" >/dev/null 2>&1; then
-            echo "tag already exists: ${RELEASE_VERSION}" >&2
-            exit 1
-          fi
+          bash deploy/verify_release_draft.sh >/dev/null
+          python3 deploy/verify_release_tag.py --allow-missing
       - name: Attest native release assets
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: dist/*
       - *verify-release-readiness
       - name: Create draft GitHub Release with assets
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          draft="$(gh release view "${RELEASE_VERSION}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --json isDraft --jq .isDraft 2>/dev/null || true)"
-          if [[ "${draft}" == "true" ]]; then
-            gh release delete "${RELEASE_VERSION}" --repo "${GITHUB_REPOSITORY}" --yes
+          python3 deploy/verify_release_tag.py --allow-missing
+          draft_id="$(bash deploy/verify_release_draft.sh)"
+          if [[ -n "${draft_id}" ]]; then
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}"
           fi
-          release_flags=(--draft --latest=false)
-          if [[ "${PRERELEASE}" == "true" ]]; then
-            release_flags+=(--prerelease)
-          fi
-          gh release create "${RELEASE_VERSION}" dist/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --target "${GITHUB_SHA}" \
-            --title "${RELEASE_VERSION}" \
-            --generate-notes \
-            "${release_flags[@]}"
+          draft_id="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases" \
+            -f tag_name="${RELEASE_VERSION}" -f target_commitish="${GITHUB_SHA}" \
+            -f name="${RELEASE_VERSION}" -F draft=true -F prerelease="${PRERELEASE}" \
+            -F generate_release_notes=true -f make_latest=false --jq .id)"
+          [[ "${draft_id}" =~ ^[1-9][0-9]*$ ]]
+          set -o pipefail
+          for asset in dist/*; do
+            upload_status="$(printf 'header = "Authorization: Bearer %s"\n' "${GH_TOKEN}" |
+              curl --disable --config - --fail --silent --show-error --output /dev/null \
+                --write-out '%{http_code}' --request POST --header 'Content-Type: application/octet-stream' \
+                --upload-file "${asset}" --url-query "name=${asset##*/}" \
+                "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${draft_id}/assets")"
+            if [[ "${upload_status}" != 201 ]]; then
+              echo "release asset upload returned HTTP ${upload_status}: ${asset##*/}" >&2
+              exit 1
+            fi
+          done
+          prepared="${RUNNER_TEMP}/prepared-draft.json"
+          bash deploy/release_draft_snapshot.sh "${draft_id}" > "${prepared}"
+          prepared_sha256="$(sha256sum < "${prepared}" | cut -d ' ' -f1)"
+          [[ "${prepared_sha256}" =~ ^[0-9a-f]{64}$ ]]
+          printf 'id=%s\nsha256=%s\n' "${draft_id}" "${prepared_sha256}" >> "${GITHUB_OUTPUT}"
 
   publish:
     name: Approve And Publish Release
@@ -414,26 +404,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
           RELEASE_VERSION: ${{ inputs.version }}
+          DRAFT_ID: ${{ needs.prepare.outputs.draft_id }}
+          PREPARED_DRAFT_SHA256: ${{ needs.prepare.outputs.draft_sha256 }}
         run: |
           main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
           if [[ "${main_sha}" != "${GITHUB_SHA}" ]]; then
             echo "main advanced while the release waited for approval" >&2
             exit 1
           fi
-          release_json="$(gh release view "${RELEASE_VERSION}" --repo "${GITHUB_REPOSITORY}" --json assets,isDraft,isPrerelease,targetCommitish)"
-          if [[ "$(jq -r .isDraft <<<"${release_json}")" != "true" ]]; then
-            echo "editable release draft is unavailable" >&2
+          approved="${RUNNER_TEMP}/approved-draft.json"
+          bash deploy/release_draft_snapshot.sh "${DRAFT_ID}" > "${approved}"
+          set -o pipefail
+          approved_sha256="$(sha256sum < "${approved}" | cut -d ' ' -f1)"
+          if [[ ! "${approved_sha256}" =~ ^[0-9a-f]{64}$ || "${approved_sha256}" != "${PREPARED_DRAFT_SHA256}" ]]; then
+            echo "release draft changed while it waited for approval" >&2
             exit 1
           fi
-          if [[ "$(jq -r .targetCommitish <<<"${release_json}")" != "${GITHUB_SHA}" ]]; then
-            echo "release draft targets a different commit" >&2
-            exit 1
-          fi
-          if [[ "$(jq -r .isPrerelease <<<"${release_json}")" != "${PRERELEASE}" ]]; then
-            echo "release draft classification differs from the verified version" >&2
-            exit 1
-          fi
-          actual_assets="$(jq -r '.assets[].name' <<<"${release_json}" | sort)"
+          actual_assets="$(jq -r '.assets[].name' "${approved}" | sort)"
           gpu_runtime_asset="$(python3 -c 'import tomllib; print(tomllib.load(open("images/gpu/compatibility.toml", "rb"))["runtime"]["vllm_wheel_filename"])')"
           evidence_assets=(native-qualification-evidence.tar.gz native-qualification-evidence.sigstore.jsonl)
           evidence_assets+=(agent-safety-drills.json)
@@ -442,19 +429,21 @@ jobs:
           release_assets=(SHA256SUMS heartwood-installer heartwood-native.tar.gz "${gpu_runtime_asset}")
           release_assets+=("${evidence_assets[@]}")
           expected_assets="$(printf '%s\n' "${release_assets[@]}" | sort)"
-          if [[ "${actual_assets}" != "${expected_assets}" ]]; then
+          if [[ "${actual_assets}" != "${expected_assets}" || "$(jq '.assets | length' "${approved}")" != "${#release_assets[@]}" ]]; then
             echo "release draft assets differ from the verified candidate" >&2
             exit 1
           fi
-          mkdir -p /tmp/release-assets
-          gh release download "${RELEASE_VERSION}" --repo "${GITHUB_REPOSITORY}" --dir /tmp/release-assets
           for asset in "${release_assets[@]}"; do
-            cmp "dist/${asset}" "/tmp/release-assets/${asset}"
+            asset_record="$(jq -er --arg name "${asset}" '.assets[] | select(.name == $name) | [.id, .digest] | @tsv' "${approved}")"
+            IFS=$'\t' read -r asset_id declared_digest <<< "${asset_record}"
+            actual_digest="$(sha256sum < "dist/${asset}" | cut -d ' ' -f1)"
+            if [[ "${declared_digest}" != "sha256:${actual_digest}" ]]; then
+              echo "release asset digest differs from the verified candidate: ${asset}" >&2
+              exit 1
+            fi
+            gh api -H 'Accept: application/octet-stream' "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" |
+              cmp "dist/${asset}" -
           done
-          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_VERSION}" >/dev/null 2>&1; then
-            echo "tag already exists: ${RELEASE_VERSION}" >&2
-            exit 1
-          fi
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GitHub Container Registry
@@ -463,27 +452,42 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify signed release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          tag_sha="$(python3 deploy/verify_release_tag.py)"
+          printf 'sha=%s\n' "${tag_sha}" >> "${GITHUB_OUTPUT}"
       - *verify-release-readiness
       - name: Publish immutable release image tags
         env:
           RELEASE_IMAGE_DIGESTS: ${{ needs.verify.outputs.release_image_digests }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: deploy/promote-release-images.sh promote "${RELEASE_VERSION}" "${GITHUB_SHA}"
+      - *verify-release-readiness
       - name: Publish immutable GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
           RELEASE_VERSION: ${{ inputs.version }}
+          VERIFIED_TAG_SHA: ${{ steps.tag.outputs.sha }}
+          DRAFT_ID: ${{ needs.prepare.outputs.draft_id }}
         run: |
-          release_flags=(--draft=false)
-          if [[ "${PRERELEASE}" == "true" ]]; then
-            release_flags+=(--prerelease --latest=false)
-          else
-            release_flags+=(--prerelease=false --latest)
+          bash deploy/release_draft_snapshot.sh "${DRAFT_ID}" > "${RUNNER_TEMP}/current-draft.json"
+          cmp "${RUNNER_TEMP}/approved-draft.json" "${RUNNER_TEMP}/current-draft.json"
+          tag_sha="$(python3 deploy/verify_release_tag.py)"
+          if [[ "${tag_sha}" != "${VERIFIED_TAG_SHA}" ]]; then
+            echo "release tag changed during image promotion" >&2
+            exit 1
           fi
-          gh release edit "${RELEASE_VERSION}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            "${release_flags[@]}"
+          latest=true
+          if [[ "${PRERELEASE}" == true ]]; then
+            latest=false
+          fi
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" \
+            -F draft=false -F prerelease="${PRERELEASE}" -f make_latest="${latest}" --silent
 
   documentation:
     name: Publish Release Documentation
