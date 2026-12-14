@@ -246,6 +246,9 @@ SPDX-License-Identifier: MIT
 **Platform operation**
 : A typed change that the Kubernetes reference platform's control service authorizes, applies and journals, such as a member removal or a session launch.
 
+**Platform request**
+: A platform operation that a member asks for and another person decides in the Kubernetes reference platform, such as a project role or an allocation; it waits until an owner or administrator approves or denies it, its requester withdraws it, or it expires.
+
 **Pilot evaluation**
 : A bounded trial in which a small group of researchers uses one standard research environment so the deployment can record installation, workflow, reproducibility, and support evidence before a wider rollout.
 

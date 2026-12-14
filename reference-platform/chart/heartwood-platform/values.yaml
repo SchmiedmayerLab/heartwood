@@ -75,6 +75,12 @@ registry:
   mode: values
   # Keycloak subject identifiers that hold the administrator role, in both modes.
   administrators: []
+  # Requests that another person decides: how many may wait for each session and each
+  # requester, and how many hours one waits before it expires.
+  requests:
+    waitingPerSession: 5
+    waitingPerRequester: 10
+    lifetimeHours: 168
 
 # The platform console's Keycloak client heartwood-console.
 console:

@@ -129,7 +129,7 @@ A member is an OpenID Connect subject in the form the provider issues it: 1 to 2
 | `values` (default) | The chart value `projects` replaces the projects, members, owners and budgets at each start | Session launch and deletion; project, member, role and allocation changes are refused |
 | `managed` | The chart value `projects` seeds the registry and the budgets at the first start; later starts keep the registry's state | Every kind |
 
-The platform operations add no members, so in the managed mode the members are those of the first start, less those removed since, and a later change to `projects` has no effect.
+The platform operations add no members to an existing project, so in the managed mode its members are those of the first start, less those removed since, and a later change to `projects` has no effect; an approved `project.request` makes its requester the owner of the new project.
 
 A project that `project.create` adds has no bucket, datasets, client scope `project-<id>` or job policy, because the chart creates those from `projects`.
 At each start the service revokes the session of every subject who is no longer a member of its project, as a member removal does.
@@ -160,11 +160,53 @@ The volume claim `hw-home-<session>` of the gateway pod stays, because the Hub o
 A launch checks the membership under the session's lock, so a launch that saw the membership before the removal is revoked after it.
 Keycloak still issues and accepts the former member's exchanged tokens until they expire, because it does not consult the registry; the control, data and job services check membership with the registry on every call and refuse them.
 
+#### Platform Requests
+
+A member asks for a change that another person decides with a platform request.
+The requester never decides their own request, and the decider approves or denies it with a console token.
+
+| Kind | Fields | Decided by | Applied as |
+|---|---|---|---|
+| `project.request` | `project`, `billing_attribution_ref`, `policy_ref` | An administrator | `project.create`, with the requester as the project's owner |
+| `member.remove` | `project`, `researcher` | Another owner of the project, or an administrator when the requester is the only owner | `member.remove` |
+| `role.set` | `project`, `researcher`, `role` | Another owner of the project, or an administrator when the requester is the only owner | `role.set` |
+| `allocation.request` | `project`, `category`, `amount` | An administrator | `allocation.set` |
+
+The requester of `project.request` is a member of a project, and the requester of the other kinds is a member of the named project.
+A kind that has no decider other than the requester is not offered to that requester and is refused, so an administrator's own `project.request` needs a second administrator.
+The values mode offers no request kind and refuses every request.
+`GET /v1/projects/{project}/request-kinds` lists the kinds the caller may send for a project, each with its `deciding_role`.
+
+A request starts with a proposal: `POST /v1/requests/proposals` takes `{"change": ...}` and answers `heartwood.platform-change.v1` with the exact change, its effects, the deciding role, the registry revision, the `basis` and its validity of 15 minutes.
+The `basis` is the registry state the change depends on: the deciding role, the named member's role, whether the project exists, or the current allocation.
+The service records each proposal, at most 20 for each requester, because a submission carries only the change.
+`POST /v1/requests` takes `{"operation_id": ..., "change": ...}` and queues the request while its proposal is valid and the `basis` is unchanged, and each proposal is submitted once.
+Without a valid proposal it answers HTTP 409, and with a changed `basis` HTTP 409 with the `current` state; the requester then proposes again.
+A change that would leave the registry as it is, such as a `role.set` to the member's current role, is refused as a request with HTTP 409, while the direct `role.set` accepts it.
+Each registry change advances the registry revision; only a change to the `basis` makes a proposal or a request stale.
+The `operation_id` is the requester's own: the same identifier with the same change returns the existing request, with another change it answers HTTP 409, and after `GET /v1/requests/operations/{operation_id}` reported it as never received, a submission under it answers HTTP 409.
+The service records such an identifier only for a member or a requester with an earlier request, and at most 100 for each requester over the registry's lifetime, because each stays refused; further ones answer HTTP 429.
+At most `registry.requests.waitingPerRequester` requests of one requester and `registry.requests.waitingPerSession` requests of one session wait at once; another submission answers HTTP 429.
+A request that nobody decides within `registry.requests.lifetimeHours` expires.
+
+The endpoints also accept the project token of a session, for the session's project only and only while the token's subject is a member of it.
+A Heartwood gateway reaches platform services through the MCP tools of an operation profile and adds the Heartwood operation binding, `project_id` and `operation_id`, to each call; these endpoints apply the same rule, so a body with a project token carries `project_id` with the session's project and `operation_id`, and without them the service refuses the request with HTTP 403.
+A request with a project token is recorded with the channel `agent`, the session and the operation identifier.
+Project tokens send requests only: administrator kinds, session operations and administrator role changes are not request kinds, and a project token decides no request.
+
+`GET /v1/requests/operations/{operation_id}` reports the requester's operation with a `status` of the operation observation: `queued` while the request waits, `completed` when it was approved and applied, `denied`, `cancelled` when the requester withdrew it, and `failed` when it expired or the identifier was never received.
+`POST /v1/requests/withdrawals` takes its own `operation_id` and the `target_operation_id` of the request, withdraws the request while it waits and reports `completed` with the request's state; a repeated withdrawal reports the same, and one request has one withdrawal.
+`GET /v1/requests` lists the waiting requests that the console caller may decide, each marked `stale` with the `current` state when its `basis` changed.
+`POST /v1/requests/{request}/decision` takes `{"decision": "approve"}` or `{"decision": "deny"}`.
+An approval applies the requested operation as the decider's own, checked like a direct operation of the decider, in the transaction that marks the request applied; a stale request answers HTTP 409 with the current state, and its decider can deny it.
+An administrator may deny any waiting request, and an owner's request that no other owner can decide any more is listed to administrators, who can deny it.
+
 #### Operation Journal
 
 The service journals the decision on each operation that an authenticated caller sends, in the transaction that decides it, in the operation journal in its database.
-An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, the `channel` (`console` for a console token, `agent` for a project token), the `operation`, the `outcome`, the `reason` of a refusal or failure, the `decision` it completes, the `previous_hash` of the entry before it and its own `entry_hash`.
+An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, the `channel` (`console` for a console token, `agent` for a project token), the `operation`, the `outcome`, the `reason` of a refusal or failure, the `decision` it completes, the `request` it decides, withdraws or expires, the `operation_id`, `session` and `proposal_sha256` of a request, the `previous_hash` of the entry before it and its own `entry_hash`.
 A refused operation has one entry with the outcome `refused`.
+A submitted request has an entry with the outcome `waiting`, whose sequence is the request's identifier in `POST /v1/requests/{request}/decision`; its decision, withdrawal or expiry appends an entry with the outcome of the applied operation, `denied`, `withdrawn` or `expired`, whose `request` names it.
 Project, role and allocation changes commit with one entry with the outcome `applied`.
 A member removal and a session operation commit an entry with the outcome `accepted` before they act, with the membership removal in the same transaction, and then append a second entry whose `decision` is the sequence of the first and whose outcome is `applied`, `refused` or `failed`.
 An accepted entry without a second entry shows an operation whose outcome was not recorded, for example because the service stopped while it acted.
@@ -202,6 +244,8 @@ A Heartwood gateway reaches its MCP endpoint as the planning service of its `[pl
 | `GET /v1/launch-context` | Heartwood gateway | The launch context of the researcher and project that the token names |
 | `POST /v1/operations` | Platform console | Apply one platform operation, see [Platform Operations](#platform-operations) |
 | `GET /v1/journal` | Platform console | The operation journal, to administrators |
+| `GET /v1/projects/{project}/request-kinds`, `POST /v1/requests/proposals`, `POST /v1/requests`, `GET /v1/requests/operations/{operation_id}`, `POST /v1/requests/withdrawals` | Platform console or Heartwood gateway | Propose, submit, observe and withdraw a request, see [Platform Requests](#platform-requests) |
+| `GET /v1/requests`, `POST /v1/requests/{request}/decision` | Platform console | List and decide waiting requests |
 | `POST /v1/projects/{project}/membership` | Platform service | `{"member": true}` or `{"member": false}` for the subject that the JSON body names, `{"subject": ...}`, for the data service |
 | `POST /v1/projects/{project}/launch-context` | Platform service | The launch context identifier of the session of the researcher whose subject the JSON body names, `{"subject": ...}`, for the data service and the job service; HTTP 403 for a non-member and 404 without a session |
 | `POST /v1/projects/{project}/job-quotes` | Job service | Price of a runtime profile and run time limit in seconds |

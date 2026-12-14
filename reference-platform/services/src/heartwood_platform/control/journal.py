@@ -9,18 +9,22 @@
 An entry records who asked for which operation through which channel, and its outcome:
 applied, refused with the reason, or failed. An operation that acts outside the database
 gets an accepted entry when it is decided and a second entry, naming the first as its
-decision, with the outcome of the action. Each entry names the hash of the entry before
-it, so a changed, removed or reordered entry breaks the chain; removing the newest
-entries is not detected, because nothing records the expected newest entry. The control
-service verifies the chain at start and refuses to start on a broken one. Entries name
-researchers by their researcher identifiers and hold no subject.
+decision, with the outcome of the action. A request that another person decides gets a
+waiting entry when it is submitted, with its operation identifier, the digest of the
+proposal it was submitted on and, from a session, the session; each later entry about
+it, a decision, a withdrawal or its expiry, names the waiting entry as its request.
+Each entry names the hash of the entry before it, so a changed, removed or reordered
+entry breaks the chain; removing the newest entries is not detected, because nothing
+records the expected newest entry. The control service verifies the chain at start and
+refuses to start on a broken one. Entries name researchers by their researcher
+identifiers and hold no subject.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -33,7 +37,9 @@ from heartwood.schemas.hash_chain import (
     verify_hash_chain,
 )
 
-Outcome = Literal["accepted", "applied", "refused", "failed"]
+Outcome = Literal[
+    "accepted", "applied", "refused", "failed", "waiting", "denied", "withdrawn", "expired"
+]
 # The channel of a console token, and of a project token from a session's gateway.
 Channel = Literal["console", "agent"]
 
@@ -84,15 +90,22 @@ class Journal:
         recorded_at: datetime,
         actor: str,
         channel: Channel,
-        operation: dict[str, object],
+        operation: Mapping[str, object],
         outcome: Outcome,
         reason: str | None = None,
         decision: int | None = None,
+        request: int | None = None,
+        operation_id: str | None = None,
+        session: str | None = None,
+        proposal_sha256: str | None = None,
     ) -> dict[str, object]:
         """Append an entry in the caller's write transaction and return it.
 
         The entry commits with the change it records, or not at all. ``decision`` is the
-        sequence of the accepted entry whose outcome this entry records.
+        sequence of the accepted entry whose outcome this entry records, and ``request``
+        the sequence of the waiting entry of the request it decides, withdraws or expires.
+        ``operation_id``, ``session`` and ``proposal_sha256`` bind an entry of a request
+        to the operation that sent it.
         """
         row = connection.execute(
             "SELECT sequence, entry FROM operation_journal ORDER BY sequence DESC LIMIT 1"
@@ -113,10 +126,14 @@ class Journal:
             "recorded_at": recorded_at.isoformat(),
             "actor": actor,
             "channel": channel,
-            "operation": operation,
+            "operation": dict(operation),
             "outcome": outcome,
             "reason": reason,
             "decision": decision,
+            "request": request,
+            "operation_id": operation_id,
+            "session": session,
+            "proposal_sha256": proposal_sha256,
             "previous_hash": previous,
             "entry_hash": None,
         }

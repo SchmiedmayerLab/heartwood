@@ -1,0 +1,1040 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Platform requests: registry changes that a person other than the requester decides.
+
+A member asks for a change, such as another member's role or more allocation, and an
+owner of the project or an administrator decides it in the console. The requester never
+decides their own request; a request for a member change that owners decide goes to an
+administrator when the requester is the only owner, and a kind without another person
+who could decide it is neither offered nor accepted.
+
+Every request starts with a proposal: the exact change, its effects, who decides it and
+the registry state it depends on. The control service records the proposals it gives,
+because a submission carries only the requested change, and accepts a submission only
+while its proposal is valid and that state is unchanged. A waiting request whose state
+changed is shown as stale with the current state and can only be denied.
+
+A request names an operation identifier that its requester chose. A repeated identifier
+with the same change returns the existing request, another change under it is a
+conflict, and an identifier first asked about before it was submitted is reported as
+failed and refused afterwards. A request from a session, made with a project token, also
+names the session's project; it is journaled with channel ``agent``, the session and
+the operation identifier.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
+
+from heartwood.schemas import JsonValue, PlatformChange, PlatformOperationObservation
+from heartwood.schemas.hash_chain import canonical_json
+from heartwood_platform.common.tokens import ConsoleUser, Researcher
+from heartwood_platform.control.budgets import Category, Ledger
+from heartwood_platform.control.journal import Channel, Journal, Outcome
+from heartwood_platform.control.operations import (
+    Amount,
+    Approval,
+    CreateProject,
+    Operation,
+    OperationRefusedError,
+    Operations,
+    ProjectId,
+    Reference,
+    RemoveMember,
+    SetAllocation,
+    SetRole,
+)
+from heartwood_platform.control.registry import Registry, RegistryState
+
+# The operation identifiers that requesters and Heartwood gateways choose.
+OperationId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")]
+DecidingRole = Literal["owner", "administrator"]
+State = Literal["waiting", "applied", "denied", "withdrawn", "expired"]
+RequestKind = Literal["project.request", "member.remove", "role.set", "allocation.request"]
+REQUEST_KINDS: tuple[RequestKind, ...] = (
+    "project.request",
+    "member.remove",
+    "role.set",
+    "allocation.request",
+)
+# Member changes that owners decide; the other kinds are decided by administrators.
+_OWNER_DECIDED = frozenset({"member.remove", "role.set"})
+# How a request's state maps onto the statuses of the operation observation.
+STATUSES: dict[State, Literal["queued", "completed", "denied", "cancelled", "failed"]] = {
+    "waiting": "queued",
+    "applied": "completed",
+    "denied": "denied",
+    "withdrawn": "cancelled",
+    "expired": "failed",
+}
+# How long a proposal can be submitted; a gateway's review lasts five minutes and asks
+# again when it is replaced.
+PROPOSAL_SECONDS = 15 * 60
+# Proposals kept for one requester; the oldest are removed first.
+_PROPOSALS_PER_REQUESTER = 20
+# Identifiers one requester may have observed before submitting them. Each stays refused,
+# so further ones are refused instead of replacing them.
+_ABSENT_PER_REQUESTER = 100
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS request_proposal (
+    requester TEXT NOT NULL,
+    change_sha256 TEXT NOT NULL,
+    proposal_sha256 TEXT NOT NULL,
+    basis TEXT NOT NULL,
+    valid_until TEXT NOT NULL,
+    PRIMARY KEY (requester, change_sha256)
+) STRICT;
+CREATE TABLE IF NOT EXISTS platform_request (
+    requester TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('request', 'withdrawal', 'absent')),
+    sequence INTEGER UNIQUE,
+    project_id TEXT,
+    channel TEXT,
+    session_id TEXT,
+    change TEXT,
+    change_sha256 TEXT,
+    named_subject TEXT,
+    deciding_role TEXT,
+    basis TEXT,
+    registry_revision INTEGER,
+    state TEXT CHECK (state IN ('waiting', 'applied', 'denied', 'withdrawn', 'expired')),
+    reason TEXT,
+    submitted_at TEXT,
+    expires_at TEXT,
+    target TEXT,
+    PRIMARY KEY (requester, operation_id)
+) STRICT
+"""
+
+
+class _Change(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    project: ProjectId
+
+
+class RequestProject(_Change):
+    """Ask an administrator for a new project with the requester as its owner."""
+
+    kind: Literal["project.request"]
+    billing_attribution_ref: Reference
+    policy_ref: Reference
+
+
+class RequestAllocation(_Change):
+    """Ask an administrator to set the amount allocated to a project's budget."""
+
+    kind: Literal["allocation.request"]
+    category: Category
+    amount: Amount
+
+
+Change = Annotated[
+    RequestProject | RemoveMember | SetRole | RequestAllocation, Field(discriminator="kind")
+]
+
+
+_CHANGE: TypeAdapter[Change] = TypeAdapter(Change)
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    # The project of the session that sends a request with a project token.
+    project_id: ProjectId | None = None
+
+
+class ProposalBody(_Body):
+    """A change to propose as a request."""
+
+    change: Change
+
+
+class SubmissionBody(_Body):
+    """A proposed change to submit under an operation identifier."""
+
+    operation_id: OperationId | None = None
+    change: Change
+
+
+class WithdrawalBody(_Body):
+    """The withdrawal of a waiting request, an operation of its own."""
+
+    operation_id: OperationId | None = None
+    target_operation_id: OperationId
+
+
+class DecisionBody(BaseModel):
+    """A person's decision on a waiting request."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    decision: Literal["approve", "deny"]
+
+
+@dataclass(frozen=True)
+class RequestLimits:
+    """How many requests may wait at once, and how long one waits before it expires."""
+
+    per_session: int = 5
+    per_requester: int = 10
+    lifetime: timedelta = timedelta(days=7)
+
+
+@dataclass(frozen=True)
+class PlatformRequest:
+    """A submitted request as its requester and its deciders see it."""
+
+    sequence: int
+    requester: str
+    operation_id: str
+    project_id: str
+    channel: Channel
+    session: str | None
+    change: dict[str, JsonValue]
+    deciding_role: DecidingRole
+    basis: dict[str, JsonValue]
+    registry_revision: int
+    state: State
+    reason: str | None
+    submitted_at: datetime
+    expires_at: datetime
+    # Set when a list shows a waiting request whose state changed, with the current one.
+    stale: bool = False
+    current: dict[str, JsonValue] | None = None
+
+    def to_json(self, researcher_id: Callable[[str], str]) -> dict[str, JsonValue]:
+        """Return the request for the console, naming the requester by identifier."""
+        return {
+            "request": self.sequence,
+            "requester": researcher_id(self.requester),
+            "operation_id": self.operation_id,
+            "project_id": self.project_id,
+            "channel": self.channel,
+            "session": self.session,
+            "kind": self.change["kind"],
+            "change": self.change,
+            "deciding_role": self.deciding_role,
+            "basis": self.basis,
+            "registry_revision": self.registry_revision,
+            "state": self.state,
+            "status": STATUSES[self.state],
+            "reason": self.reason,
+            "submitted_at": self.submitted_at.isoformat(),
+            "expires_at": self.expires_at.isoformat(),
+            "stale": self.stale,
+            "current": self.current,
+        }
+
+
+@dataclass(frozen=True)
+class Observed:
+    """What an operation identifier names: a request, a withdrawal or nothing received."""
+
+    operation_id: str
+    status: Literal["queued", "completed", "denied", "cancelled", "failed"]
+    reason: str
+    request: PlatformRequest | None = None
+
+
+def observation(
+    observed: Observed, *, service_id: str, project_context_id: str, observed_at: datetime
+) -> PlatformOperationObservation:
+    """Report an operation in the observation contract that Heartwood gateways read."""
+    return PlatformOperationObservation(
+        project_context_id=project_context_id,
+        operation_id=observed.operation_id,
+        service_id=service_id,
+        backend_operation_ref=(
+            observed.operation_id
+            if observed.request is None
+            else f"request-{observed.request.sequence}"
+        ),
+        observed_at=observed_at,
+        status=observed.status,
+        platform_record_ref=(
+            "journal" if observed.request is None else f"journal-entry-{observed.request.sequence}"
+        ),
+        limitations=(observed.reason,),
+    )
+
+
+@dataclass(frozen=True)
+class _Assessment:
+    """Who decides a change and the registry state it depends on."""
+
+    deciding_role: DecidingRole
+    basis: dict[str, JsonValue]
+    effects: tuple[str, ...]
+
+
+@dataclass
+class _Caller:
+    """The requester or decider of one call, and the session a project token acts in."""
+
+    subject: str
+    channel: Channel
+    # The project of a project token's client; None for a console token.
+    project: str | None
+    session: str | None = None
+    # The project a project token's call named, as the operation binding does.
+    named_project: str | None = None
+
+    def bind_session(self, state: RegistryState) -> None:
+        """Find the session of a project token's subject and check the project it names.
+
+        A project token of somebody who is no longer a member of its project is refused,
+        as the launch context refuses it.
+        """
+        if self.project is None:
+            return
+        self.session = state.session_id(self.subject, self.project)
+        if self.named_project not in (None, self.project):
+            raise OperationRefusedError(403, "project_id is not the project of the token")
+        if state.role(self.subject, self.project) is None:
+            raise OperationRefusedError(403, "not a member of the project")
+
+
+class Requests:
+    """Proposes, records and decides platform requests, journaling each step."""
+
+    def __init__(
+        self,
+        registry: Registry,
+        journal: Journal,
+        operations: Operations,
+        ledger: Ledger,
+        researcher_id: Callable[[str], str],
+        limits: RequestLimits = RequestLimits(),
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        """Keep requests in the registry's database and apply them through ``operations``."""
+        self._registry = registry
+        self._journal = journal
+        self._operations = operations
+        self._ledger = ledger
+        self._researcher_id = researcher_id
+        self._limits = limits
+        self._clock = clock
+        with registry.change() as state:
+            for statement in _SCHEMA.split(";"):
+                state.connection.execute(statement)
+
+    def json(self, request: PlatformRequest) -> dict[str, JsonValue]:
+        """Return a request for the console, naming the requester by researcher identifier."""
+        return request.to_json(self._researcher_id)
+
+    # Discovery and proposals.
+
+    def offered(
+        self, caller: Researcher | ConsoleUser, project: str
+    ) -> list[tuple[RequestKind, DecidingRole]]:
+        """Return the request kinds the caller may send for a project, with their deciders.
+
+        A project token offers only kinds for the project of its session.
+        """
+        if isinstance(caller, Researcher) and project != caller.project:
+            return []
+        offered: list[tuple[RequestKind, DecidingRole]] = []
+        with self._registry.change() as state:
+            for kind in REQUEST_KINDS:
+                with suppress(OperationRefusedError):
+                    offered.append((kind, self._decider(kind, caller.subject, project, state)))
+        return offered
+
+    def propose(self, caller: Researcher | ConsoleUser, body: ProposalBody) -> PlatformChange:
+        """Describe a request and record the proposal; nothing is submitted."""
+        found = self._caller(caller, body.project_id)
+        change = body.change
+        named = self._named(change)
+        now = self._clock()
+        with self._registry.change() as state:
+            found.bind_session(state)
+            self._scope(found, change)
+            assessment = self._assess(change, found.subject, named, state)
+            proposed = PlatformChange(
+                kind=change.kind,
+                project_id=change.project,
+                change=_dump(change),
+                effects=assessment.effects,
+                deciding_role=assessment.deciding_role,
+                registry_revision=state.revision(),
+                basis=assessment.basis,
+                proposed_at=now,
+                valid_until=now + timedelta(seconds=PROPOSAL_SECONDS),
+            )
+            connection = state.connection
+            connection.execute(
+                "DELETE FROM request_proposal WHERE valid_until <= ?", (now.isoformat(),)
+            )
+            connection.execute(
+                "INSERT OR REPLACE INTO request_proposal VALUES (?, ?, ?, ?, ?)",
+                (
+                    found.subject,
+                    _digest(_dump(change)),
+                    _digest(proposed.model_dump(mode="json")),
+                    canonical_json(assessment.basis),
+                    proposed.valid_until.isoformat(),
+                ),
+            )
+            connection.execute(
+                "DELETE FROM request_proposal WHERE requester = ? AND rowid NOT IN"
+                " (SELECT rowid FROM request_proposal WHERE requester = ?"
+                " ORDER BY valid_until DESC LIMIT ?)",
+                (found.subject, found.subject, _PROPOSALS_PER_REQUESTER),
+            )
+        return proposed
+
+    # Submission, observation and withdrawal by the requester.
+
+    def submit(self, caller: Researcher | ConsoleUser, body: SubmissionBody) -> PlatformRequest:
+        """Queue a proposed request for its decider, once per operation identifier."""
+        found = self._caller(caller, body.project_id)
+        change = body.change
+        recorded = _dump(change)
+        named = self._named(change)
+        now = self._clock()
+        refusal: OperationRefusedError | None = None
+        with self._registry.change() as state:
+            self._expire(state, now)
+            try:
+                found.bind_session(state)
+                operation_id = self._operation_id(found, body.operation_id)
+                existing = self._load(state, found.subject, operation_id)
+                if existing is not None:
+                    return self._repeated(existing, recorded)
+                self._scope(found, change)
+                assessment = self._assess(change, found.subject, named, state)
+                proposal = self._proposal(state, found.subject, recorded, assessment, now)
+                self._limit(state, found)
+            except OperationRefusedError as refused:
+                refusal = refused
+                self._append(
+                    state,
+                    found,
+                    recorded,
+                    "refused",
+                    reason=refused.reason,
+                    operation_id=body.operation_id,
+                )
+            if refusal is None:
+                sequence = self._append(
+                    state,
+                    found,
+                    recorded,
+                    "waiting",
+                    operation_id=operation_id,
+                    proposal_sha256=proposal,
+                )
+                state.connection.execute(
+                    "INSERT INTO platform_request (requester, operation_id, kind, sequence,"
+                    " project_id, channel, session_id, change, change_sha256, named_subject,"
+                    " deciding_role, basis, registry_revision, state, submitted_at, expires_at)"
+                    " VALUES (?, ?, 'request', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?)",
+                    (
+                        found.subject,
+                        operation_id,
+                        sequence,
+                        change.project,
+                        found.channel,
+                        found.session,
+                        canonical_json(recorded),
+                        _digest(recorded),
+                        named,
+                        assessment.deciding_role,
+                        canonical_json(assessment.basis),
+                        state.revision(),
+                        now.isoformat(),
+                        (now + self._limits.lifetime).isoformat(),
+                    ),
+                )
+                # A proposal is submitted once; a retry under the same identifier returns
+                # the request before it looks for a proposal.
+                state.connection.execute(
+                    "DELETE FROM request_proposal WHERE requester = ? AND change_sha256 = ?",
+                    (found.subject, _digest(recorded)),
+                )
+                created = self._load(state, found.subject, operation_id)
+        if refusal is not None:
+            raise refusal
+        assert isinstance(created, PlatformRequest)
+        return created
+
+    def observe(
+        self, caller: Researcher | ConsoleUser, operation_id: str, project_id: str | None = None
+    ) -> Observed:
+        """Report what the caller's operation identifier names.
+
+        An identifier never received is recorded, reported as failed and refused afterwards.
+        """
+        found = self._caller(caller, project_id)
+        now = self._clock()
+        with self._registry.change() as state:
+            found.bind_session(state)
+            self._expire(state, now)
+            existing = self._load(state, found.subject, operation_id)
+            if existing is None:
+                self._mark_absent(state, found.subject, operation_id)
+                existing = "absent"
+            return self._observed(state, found.subject, operation_id, existing)
+
+    def _mark_absent(self, state: RegistryState, requester: str, operation_id: str) -> None:
+        """Record an identifier observed before it was submitted, so it stays refused.
+
+        Only a member, or a requester who sent a request before, records one, and at
+        most ``_ABSENT_PER_REQUESTER`` of them.
+        """
+        counts = dict(
+            state.connection.execute(
+                "SELECT kind, count(*) FROM platform_request WHERE requester = ? GROUP BY kind",
+                (requester,),
+            ).fetchall()
+        )
+        if not state.has_membership(requester) and not counts.get("request"):
+            raise OperationRefusedError(403, "not a member of a project")
+        if counts.get("absent", 0) >= _ABSENT_PER_REQUESTER:
+            raise OperationRefusedError(
+                429, "the requester observed too many operation identifiers it never submitted"
+            )
+        state.connection.execute(
+            "INSERT INTO platform_request (requester, operation_id, kind) VALUES (?, ?, 'absent')",
+            (requester, operation_id),
+        )
+
+    def withdraw(self, caller: Researcher | ConsoleUser, body: WithdrawalBody) -> Observed:
+        """Withdraw the caller's waiting request; a decided request stays as it is."""
+        found = self._caller(caller, body.project_id)
+        now = self._clock()
+        with self._registry.change() as state:
+            found.bind_session(state)
+            self._expire(state, now)
+            operation_id = self._operation_id(found, body.operation_id)
+            existing = self._load(state, found.subject, operation_id)
+            if existing is not None:
+                target = state.connection.execute(
+                    "SELECT target FROM platform_request WHERE requester = ? AND operation_id = ?",
+                    (found.subject, operation_id),
+                ).fetchone()[0]
+                if existing == "absent":
+                    raise OperationRefusedError(
+                        409, "the operation identifier was reported as not received"
+                    )
+                if existing != "withdrawal" or target != body.target_operation_id:
+                    raise OperationRefusedError(409, "operation identifier conflict")
+                return self._observed(state, found.subject, operation_id, existing)
+            request = self._load(state, found.subject, body.target_operation_id)
+            if not isinstance(request, PlatformRequest):
+                raise OperationRefusedError(404, "no such request")
+            # One withdrawal names a request, so withdrawals grow only with requests.
+            earlier = state.connection.execute(
+                "SELECT operation_id FROM platform_request"
+                " WHERE requester = ? AND kind = 'withdrawal' AND target = ?",
+                (found.subject, body.target_operation_id),
+            ).fetchone()
+            if earlier is not None:
+                raise OperationRefusedError(
+                    409, f"the withdrawal {earlier[0]} already names this request"
+                )
+            if request.state == "waiting":
+                self._close(
+                    state,
+                    request,
+                    "withdrawn",
+                    "the requester withdrew it",
+                    found,
+                    operation_id=operation_id,
+                )
+            state.connection.execute(
+                "INSERT INTO platform_request (requester, operation_id, kind, target)"
+                " VALUES (?, ?, 'withdrawal', ?)",
+                (found.subject, operation_id, body.target_operation_id),
+            )
+            return self._observed(state, found.subject, operation_id, "withdrawal")
+
+    # Decisions by another person.
+
+    def pending(self, caller: Researcher | ConsoleUser) -> list[PlatformRequest]:
+        """Return the waiting requests a console caller may decide, marking stale ones."""
+        if not isinstance(caller, ConsoleUser):
+            raise OperationRefusedError(403, "a project token decides no request")
+        now = self._clock()
+        pending: list[PlatformRequest] = []
+        with self._registry.change() as state:
+            self._expire(state, now)
+            rows = state.connection.execute(
+                "SELECT requester, operation_id FROM platform_request"
+                " WHERE kind = 'request' AND state = 'waiting' ORDER BY sequence"
+            ).fetchall()
+            for requester, operation_id in rows:
+                request = self._load(state, requester, operation_id)
+                assert isinstance(request, PlatformRequest)
+                if self._may_decide(request, caller.subject, state) is None:
+                    pending.append(self._current(request, state))
+        return pending
+
+    def decide(
+        self, caller: Researcher | ConsoleUser, sequence: int, body: DecisionBody
+    ) -> PlatformRequest:
+        """Approve or deny a waiting request.
+
+        An approval applies the requested operation as the decider's own, in the
+        transaction that marks the request applied, and is refused for a stale request.
+        """
+        if not isinstance(caller, ConsoleUser):
+            raise OperationRefusedError(403, "a project token decides no request")
+        now = self._clock()
+        with self._registry.change() as state:
+            self._expire(state, now)
+            request = self._by_sequence(state, sequence)
+            if body.decision == "deny":
+                self._check_decider(request, caller.subject, state, deny=True)
+                decider = _Caller(caller.subject, "console", None)
+                self._close(state, request, "denied", "the decider denied it", decider)
+                return self._reload(state, request)
+        operation = self._operation(request)
+
+        def check(state: RegistryState) -> None:
+            current = self._by_sequence(state, sequence)
+            self._check_decider(current, caller.subject, state)
+            fresh = self._current(current, state)
+            if fresh.stale:
+                raise OperationRefusedError(
+                    409,
+                    "the request is stale: the registry changed since it was submitted",
+                    {"current": fresh.current},
+                )
+
+        def applied(state: RegistryState) -> None:
+            if request.change["kind"] == "project.request":
+                state.add_member(request.requester, request.project_id, "owner")
+            state.connection.execute(
+                "UPDATE platform_request SET state = 'applied', reason = ? WHERE sequence = ?",
+                ("the decider approved it", sequence),
+            )
+
+        self._operations.run(operation, caller, approval=Approval(sequence, check, applied))
+        with self._registry.change() as state:
+            return self._reload(state, request)
+
+    # Deciders and the state a request depends on.
+
+    def _decider(
+        self, kind: RequestKind, requester: str, project: str, state: RegistryState
+    ) -> DecidingRole:
+        """Return who decides a kind for a requester, or refuse a kind nobody else decides."""
+        if not state.managed:
+            raise OperationRefusedError(403, "the registry follows the chart values")
+        if kind == "project.request":
+            if not state.has_membership(requester):
+                raise OperationRefusedError(403, "not a member of a project")
+        elif state.role(requester, project) is None:
+            raise OperationRefusedError(403, "not a member of the project")
+        if kind in _OWNER_DECIDED and any(owner != requester for owner in state.owners(project)):
+            return "owner"
+        if any(subject != requester for subject in state.administrators()):
+            return "administrator"
+        raise OperationRefusedError(403, "nobody other than the requester can decide this request")
+
+    def _assess(
+        self, change: Change, requester: str, named: str | None, state: RegistryState
+    ) -> _Assessment:
+        """Decide whether a change can be requested now, by whom it is decided and on what."""
+        role = self._decider(change.kind, requester, change.project, state)
+        basis: dict[str, JsonValue] = {"deciding_role": role}
+        if isinstance(change, RequestProject):
+            if state.has_project(change.project):
+                raise OperationRefusedError(409, "the project exists")
+            basis["project_exists"] = False
+            effects = (f"Project {change.project} is created with the requester as its owner.",)
+        elif isinstance(change, RequestAllocation):
+            allocated = Ledger.allocated(state.connection, change.project, change.category)
+            if allocated == Decimal(change.amount):
+                raise OperationRefusedError(409, "the budget already has this allocation")
+            basis["allocated"] = format(allocated, "f")
+            unit = self._ledger.denomination.unit
+            effects = (
+                f"The {change.category} allocation of {change.project} changes from"
+                f" {format(allocated, 'f')} to {change.amount} {unit}.",
+            )
+        else:
+            member_role = None if named is None else state.role(named, change.project)
+            if member_role is None:
+                raise OperationRefusedError(404, "not a member of the project")
+            basis["member_role"] = member_role
+            if isinstance(change, SetRole):
+                if member_role == change.role:
+                    raise OperationRefusedError(409, "the member already has this role")
+                effects = (
+                    f"Researcher {change.researcher} becomes {_article(change.role)} of"
+                    f" {change.project}.",
+                )
+            else:
+                effects = (
+                    f"Researcher {change.researcher} is removed from {change.project}, and"
+                    " their session in it is revoked.",
+                )
+        return _Assessment(role, basis, effects)
+
+    def _current(self, request: PlatformRequest, state: RegistryState) -> PlatformRequest:
+        """Return a waiting request with whether its registry state changed since submission."""
+        change = _CHANGE.validate_python(request.change)
+        named = self._named_subject(state, request)
+        try:
+            current = self._assess(change, request.requester, named, state).basis
+        except OperationRefusedError as refused:
+            current = {"refused": refused.reason}
+        if current == request.basis:
+            return request
+        return replace(request, stale=True, current=current)
+
+    def _may_decide(
+        self, request: PlatformRequest, subject: str, state: RegistryState, *, deny: bool = False
+    ) -> str | None:
+        """Return why a subject may not decide a request, or None when it may.
+
+        An administrator may deny any waiting request, and an owner's request that no
+        other owner can decide any more is listed to administrators, who can deny it, so
+        it does not stay waiting until it expires. Approving stays with the request's
+        decider; such a request is stale, so its approval is refused.
+        """
+        if subject == request.requester:
+            return "a requester cannot decide their own request"
+        if state.is_administrator(subject) and (deny or self._orphaned(request, state)):
+            return None
+        if request.deciding_role == "owner":
+            if state.role(subject, request.project_id) != "owner":
+                return "an owner of the project decides this request"
+        elif not state.is_administrator(subject):
+            return "an administrator decides this request"
+        return None
+
+    @staticmethod
+    def _orphaned(request: PlatformRequest, state: RegistryState) -> bool:
+        """Return whether no owner other than the requester can decide an owner's request."""
+        return request.deciding_role == "owner" and not any(
+            owner != request.requester for owner in state.owners(request.project_id)
+        )
+
+    def _check_decider(
+        self, request: PlatformRequest, subject: str, state: RegistryState, *, deny: bool = False
+    ) -> None:
+        if request.state != "waiting":
+            raise OperationRefusedError(409, f"the request is {request.state}")
+        reason = self._may_decide(request, subject, state, deny=deny)
+        if reason is not None:
+            raise OperationRefusedError(403, reason)
+
+    # The caller, its binding and the limits.
+
+    def _caller(self, caller: Researcher | ConsoleUser, project_id: str | None) -> _Caller:
+        if isinstance(caller, ConsoleUser):
+            return _Caller(caller.subject, "console", None)
+        # A project token names the project of its client; a request from it must name
+        # the same project, as a Heartwood gateway's operation binding does.
+        return _Caller(caller.subject, "agent", caller.project, named_project=project_id)
+
+    def _operation_id(self, caller: _Caller, operation_id: str | None) -> str:
+        if caller.channel == "agent" and (operation_id is None or caller.named_project is None):
+            raise OperationRefusedError(
+                403, "a request from a session needs the Heartwood operation binding"
+            )
+        if operation_id is None:
+            raise OperationRefusedError(422, "a request needs an operation identifier")
+        return operation_id
+
+    def _scope(self, caller: _Caller, change: Change) -> None:
+        """Bind a project token's request to its session and the session's project."""
+        if caller.project is None:
+            return
+        if change.kind != "project.request" and change.project != caller.project:
+            raise OperationRefusedError(403, "a session requests changes to its own project")
+        if caller.session is None:
+            raise OperationRefusedError(403, "no session in the project")
+
+    def _proposal(
+        self,
+        state: RegistryState,
+        requester: str,
+        recorded: dict[str, JsonValue],
+        assessment: _Assessment,
+        now: datetime,
+    ) -> str:
+        """Return the digest of the valid proposal of a change, or refuse a missing or stale one."""
+        row = state.connection.execute(
+            "SELECT proposal_sha256, basis, valid_until FROM request_proposal"
+            " WHERE requester = ? AND change_sha256 = ?",
+            (requester, _digest(recorded)),
+        ).fetchone()
+        if row is None or datetime.fromisoformat(row[2]) <= now:
+            raise OperationRefusedError(409, "the change has no valid proposal; propose it again")
+        if json.loads(row[1]) != assessment.basis:
+            raise OperationRefusedError(
+                409,
+                "the proposal is stale: the registry changed since it was proposed",
+                {"current": assessment.basis},
+            )
+        return str(row[0])
+
+    def _limit(self, state: RegistryState, caller: _Caller) -> None:
+        waiting = state.connection.execute(
+            "SELECT count(*) FROM platform_request"
+            " WHERE requester = ? AND kind = 'request' AND state = 'waiting'",
+            (caller.subject,),
+        ).fetchone()[0]
+        if waiting >= self._limits.per_requester:
+            raise OperationRefusedError(
+                429, f"the requester already has {self._limits.per_requester} waiting requests"
+            )
+        if caller.session is not None:
+            in_session = state.connection.execute(
+                "SELECT count(*) FROM platform_request"
+                " WHERE session_id = ? AND kind = 'request' AND state = 'waiting'",
+                (caller.session,),
+            ).fetchone()[0]
+            if in_session >= self._limits.per_session:
+                raise OperationRefusedError(
+                    429, f"the session already has {self._limits.per_session} waiting requests"
+                )
+
+    # Records and journal entries.
+
+    def _append(
+        self,
+        state: RegistryState,
+        caller: _Caller,
+        operation: dict[str, JsonValue],
+        outcome: Outcome,
+        *,
+        reason: str | None = None,
+        request: int | None = None,
+        operation_id: str | None = None,
+        proposal_sha256: str | None = None,
+    ) -> int:
+        entry = self._journal.append(
+            state.connection,
+            recorded_at=self._clock(),
+            actor=self._researcher_id(caller.subject),
+            channel=caller.channel,
+            operation=operation,
+            outcome=outcome,
+            reason=reason,
+            request=request,
+            operation_id=operation_id,
+            session=caller.session,
+            proposal_sha256=proposal_sha256,
+        )
+        sequence = entry["sequence"]
+        assert isinstance(sequence, int)
+        return sequence
+
+    def _close(
+        self,
+        state: RegistryState,
+        request: PlatformRequest,
+        outcome: Literal["denied", "withdrawn", "expired"],
+        reason: str,
+        actor: _Caller,
+        *,
+        operation_id: str | None = None,
+    ) -> None:
+        self._append(
+            state,
+            actor,
+            request.change,
+            outcome,
+            reason=reason,
+            request=request.sequence,
+            operation_id=operation_id,
+        )
+        state.connection.execute(
+            "UPDATE platform_request SET state = ?, reason = ? WHERE sequence = ?",
+            (outcome, reason, request.sequence),
+        )
+
+    def _expire(self, state: RegistryState, now: datetime) -> None:
+        """Expire every waiting request whose lifetime ended, journaling each."""
+        rows = state.connection.execute(
+            "SELECT requester, operation_id FROM platform_request"
+            " WHERE kind = 'request' AND state = 'waiting' AND expires_at <= ?",
+            (now.isoformat(),),
+        ).fetchall()
+        for requester, operation_id in rows:
+            request = self._load(state, requester, operation_id)
+            assert isinstance(request, PlatformRequest)
+            owner = _Caller(request.requester, request.channel, None, request.session)
+            self._close(state, request, "expired", "nobody decided it before it expired", owner)
+
+    def _repeated(
+        self,
+        existing: PlatformRequest | Literal["withdrawal", "absent"],
+        change: dict[str, JsonValue],
+    ) -> PlatformRequest:
+        if existing == "absent":
+            raise OperationRefusedError(
+                409, "the operation identifier was reported as not received"
+            )
+        if existing == "withdrawal" or existing.change != change:
+            raise OperationRefusedError(409, "operation identifier conflict")
+        return existing
+
+    def _observed(
+        self,
+        state: RegistryState,
+        requester: str,
+        operation_id: str,
+        existing: PlatformRequest | Literal["withdrawal", "absent"],
+    ) -> Observed:
+        if existing == "absent":
+            return Observed(operation_id, "failed", "The service never received this operation.")
+        if existing == "withdrawal":
+            target = state.connection.execute(
+                "SELECT target FROM platform_request WHERE requester = ? AND operation_id = ?",
+                (requester, operation_id),
+            ).fetchone()[0]
+            request = self._load(state, requester, target)
+            assert isinstance(request, PlatformRequest)
+            return Observed(
+                operation_id, "completed", f"The request {target} is {request.state}.", request
+            )
+        reason = {
+            "waiting": f"The request waits for the decision of an {existing.deciding_role}.",
+            "applied": "A decider approved the request, and it was applied.",
+            "denied": "A decider denied the request.",
+            "withdrawn": "The requester withdrew the request.",
+            "expired": "The request expired before anybody decided it.",
+        }[existing.state]
+        return Observed(operation_id, STATUSES[existing.state], reason, existing)
+
+    def _load(
+        self, state: RegistryState, requester: str, operation_id: str
+    ) -> PlatformRequest | Literal["withdrawal", "absent"] | None:
+        row = state.connection.execute(
+            f"SELECT kind, {_COLUMNS} FROM platform_request"
+            " WHERE requester = ? AND operation_id = ?",
+            (requester, operation_id),
+        ).fetchone()
+        if row is None:
+            return None
+        if row[0] != "request":
+            return row[0]  # type: ignore[no-any-return]
+        return _request(row[1:])
+
+    def _by_sequence(self, state: RegistryState, sequence: int) -> PlatformRequest:
+        row = state.connection.execute(
+            f"SELECT {_COLUMNS} FROM platform_request WHERE sequence = ?",
+            (sequence,),
+        ).fetchone()
+        if row is None:
+            raise OperationRefusedError(404, "no such request")
+        return _request(row)
+
+    def _reload(self, state: RegistryState, request: PlatformRequest) -> PlatformRequest:
+        return self._by_sequence(state, request.sequence)
+
+    def _named(self, change: Change) -> str | None:
+        """Resolve the member a change names before the write transaction starts."""
+        if isinstance(change, RemoveMember | SetRole):
+            return self._operations.subject_of(change.researcher)
+        return None
+
+    @staticmethod
+    def _named_subject(state: RegistryState, request: PlatformRequest) -> str | None:
+        row = state.connection.execute(
+            "SELECT named_subject FROM platform_request WHERE sequence = ?", (request.sequence,)
+        ).fetchone()
+        return None if row is None else row[0]
+
+    @staticmethod
+    def _operation(request: PlatformRequest) -> Operation:
+        """Return the operation that applies an approved request."""
+        change = _CHANGE.validate_python(request.change)
+        if isinstance(change, RequestProject):
+            return CreateProject(
+                kind="project.create",
+                project=change.project,
+                billing_attribution_ref=change.billing_attribution_ref,
+                policy_ref=change.policy_ref,
+            )
+        if isinstance(change, RequestAllocation):
+            return SetAllocation(
+                kind="allocation.set",
+                project=change.project,
+                category=change.category,
+                amount=change.amount,
+            )
+        return change
+
+
+_COLUMNS = (
+    "sequence, requester, operation_id, project_id, channel, session_id, change,"
+    " deciding_role, basis, registry_revision, state, reason, submitted_at, expires_at"
+)
+
+
+def _request(row: tuple[object, ...]) -> PlatformRequest:
+    (
+        sequence,
+        requester,
+        operation_id,
+        project_id,
+        channel,
+        session,
+        change,
+        deciding_role,
+        basis,
+        revision,
+        state,
+        reason,
+        submitted_at,
+        expires_at,
+    ) = row
+    assert isinstance(change, str)
+    assert isinstance(basis, str)
+    assert isinstance(submitted_at, str)
+    assert isinstance(expires_at, str)
+    return PlatformRequest(
+        sequence=int(str(sequence)),
+        requester=str(requester),
+        operation_id=str(operation_id),
+        project_id=str(project_id),
+        channel="agent" if channel == "agent" else "console",
+        session=None if session is None else str(session),
+        change=json.loads(change),
+        deciding_role="owner" if deciding_role == "owner" else "administrator",
+        basis=json.loads(basis),
+        registry_revision=int(str(revision)),
+        state=_STATES[str(state)],
+        reason=None if reason is None else str(reason),
+        submitted_at=datetime.fromisoformat(submitted_at),
+        expires_at=datetime.fromisoformat(expires_at),
+    )
+
+
+_STATES: dict[str, State] = {state: state for state in STATUSES}
+
+
+def _dump(change: Change) -> dict[str, JsonValue]:
+    return change.model_dump(mode="json")
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(canonical_json(value).encode()).hexdigest()
+
+
+def _article(role: str) -> str:
+    return "an owner" if role == "owner" else "a researcher"
