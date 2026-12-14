@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 
 # Contribute Research Skills
 
-Heartwood Skills are complete [Agent Skills](https://agentskills.io/specification) packages loaded through the public OpenHands Skill interface.
+Heartwood Skills are complete [Agent Skills](https://github.com/agentskills/agentskills/blob/main/docs/specification.mdx) packages loaded through the public OpenHands Skill interface.
 The [`heartwood-skills`](https://github.com/SchmiedmayerLab/heartwood-skills) repository owns curated Skill content, synthetic qualification, deterministic packaging, and catalog candidates.
 Heartwood owns installation, project policy, OpenHands activation, interfaces, and audit records.
 
