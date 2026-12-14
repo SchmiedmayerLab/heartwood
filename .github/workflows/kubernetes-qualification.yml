@@ -158,9 +158,9 @@ jobs:
       hosted: ${{ steps.receipt.outputs.hosted }}
       worker: ${{ steps.receipt.outputs.worker }}
     if: needs.scope.outputs.required == 'true'
-    # The synthetic budget drill needs room for two workers and a staging pod.
+    # The worker and routine gateways drills need room for sandbox pods alongside the platform.
     runs-on: >-
-      ${{ (matrix.stage == 'end-to-end' || (matrix.stage == 'gateways' && !inputs.release-lifetimes))
+      ${{ (matrix.stage == 'end-to-end' || matrix.stage == 'worker' || (matrix.stage == 'gateways' && !inputs.release-lifetimes))
       && 'heartwood-ubuntu-large' || 'ubuntu-24.04' }}
     timeout-minutes: ${{ matrix.stage == 'gateways' && (inputs.release-lifetimes && 210 || 75) || 60 }}
     strategy:

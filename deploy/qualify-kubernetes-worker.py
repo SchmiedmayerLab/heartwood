@@ -25,6 +25,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -165,9 +166,9 @@ def _native() -> Any:  # noqa: ANN401
     return module
 
 
-def _output(arguments: list[str], *, stdin: str | None = None) -> str:
+def _output(arguments: list[str], *, stdin: str | None = None, timeout: int = 600) -> str:
     return subprocess.run(
-        arguments, input=stdin, capture_output=True, text=True, check=True, timeout=600
+        arguments, input=stdin, capture_output=True, text=True, check=True, timeout=timeout
     ).stdout
 
 
@@ -838,6 +839,51 @@ def _cluster_record(cluster: Cluster, launched: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _retain_scheduling_failures(cluster: Cluster, namespace: str, output: Path) -> None:
+    """Record fixed scheduling causes before deleting the session namespace."""
+    raw = _output(
+        [
+            "kubectl", "--context", "kind-" + cluster.name, "get", "events",
+            "--namespace", namespace, "--request-timeout=5s",
+            "--field-selector=reason=FailedScheduling", "--output=json",
+        ],
+        timeout=10,
+    )  # fmt: skip
+    records = []
+    for event in json.loads(raw)["items"]:
+        pod = event["involvedObject"]
+        if (
+            event["reason"] != "FailedScheduling"
+            or event["type"] != "Warning"
+            or pod["kind"] != "Pod"
+            or pod["namespace"] != namespace
+            or not re.fullmatch(
+                r"research--(?:probe-[0-9a-f]{12}|hw-[0-9a-f]{16})|hw-staging-[0-9a-f]{32}",
+                pod["name"],
+            )
+        ):
+            continue
+        causes = re.findall(
+            r"insufficient (?:cpu|memory)|unbound immediate persistentvolumeclaims"
+            r"|node affinity/selector|untolerated taint|too many pods"
+            r"|no available persistent volumes",
+            event.get("message", "").lower(),
+        )
+        records.append(
+            {
+                "namespace": namespace,
+                "name": pod["name"],
+                "type": "Warning",
+                "message": ", ".join(sorted(set(causes))) or "unclassified scheduling failure",
+            }
+        )
+        if len(records) == 50:
+            break
+    (output / "worker-scheduling-events.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+
+
 def _remove(cluster: Cluster, namespace: str | None, *, launch_attempted: bool) -> bool:
     """Remove the fixture's objects and the session; report whether the namespace is gone."""
     removed = False
@@ -921,6 +967,12 @@ def run(arguments: argparse.Namespace) -> None:
         launch_attempted = True
         launched = _launch(cluster, "session.launch")
         namespace = launched["namespace"]
+        # The gateway Pod shares its ServiceAccount's name. Its init container waits
+        # for the startup policy probe to be removed before the gateway becomes Ready.
+        cluster.kubectl(
+            "wait", "--namespace", _SESSIONS, "--for=condition=Ready", "--timeout=300s",
+            f"pod/{launched['gateway_service_account']}",
+        )  # fmt: skip
         _fixture_objects(cluster, launched, built)
         with (output / "qualification.log").open("w") as log:
             returncode = subprocess.run(
@@ -982,6 +1034,12 @@ def run(arguments: argparse.Namespace) -> None:
         )
         completed = True
     finally:
+        if namespace is not None and (not completed or returncode != 0):
+            try:
+                _retain_scheduling_failures(cluster, namespace, output)
+            except BaseException:
+                # Diagnostic interruptions must leave the failure and cleanup intact.
+                sys.stderr.write("Worker scheduling diagnostics unavailable\n")
         try:
             removed = _remove(cluster, namespace, launch_attempted=launch_attempted)
         except subprocess.CalledProcessError as error:

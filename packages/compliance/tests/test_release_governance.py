@@ -466,7 +466,7 @@ def test_large_runner_scope_for_capable_model_and_kubernetes_qualification() -> 
     assert large == {"capable-model.yml", "kubernetes-qualification.yml"}
     cluster = _workflow(".github/workflows/kubernetes-qualification.yml")["jobs"]["cluster"]
     assert cluster["runs-on"] == (
-        "${{ (matrix.stage == 'end-to-end' || (matrix.stage == 'gateways' && !inputs.release-lifetimes)) "
+        "${{ (matrix.stage == 'end-to-end' || matrix.stage == 'worker' || (matrix.stage == 'gateways' && !inputs.release-lifetimes)) "
         "&& 'heartwood-ubuntu-large' || 'ubuntu-24.04' }}"
     )
     # Full release qualification selects only gateways and keeps the standard runner.
