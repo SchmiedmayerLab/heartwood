@@ -57,7 +57,7 @@ spec:
         ['namespaces', 'persistentvolumes', 'clusterrolebindings', 'tokenreviews', 'selfsubjectaccessreviews', 'selfsubjectrulesreviews'])
         || (variables.resource == 'namespaces' && variables.requestNamespace == variables.requestName)
         || variables.sessionNamespace
-        || (variables.requestNamespace == '{{ .Values.sessions.namespace }}' && variables.resource in ['serviceaccounts', 'secrets'])
+        || (variables.requestNamespace == '{{ .Values.sessions.namespace }}' && variables.resource in [{{ include "heartwood.controlSessionResources" . }}])
       message: the control service writes only in session namespaces and the listed platform objects
     - expression: >-
         variables.resource != 'persistentvolumes' || (request.operation == 'CREATE'
@@ -137,9 +137,12 @@ spec:
       message: the control service adds and removes only the OpenShell ServiceAccounts of session namespaces in heartwood-openshell-node-reader
     - expression: >-
         variables.requestNamespace != '{{ .Values.sessions.namespace }}'
-        || variables.requestName.startsWith('hw-gw-')
-        || (request.operation == 'CREATE' && object.metadata.name.startsWith('hw-gw-'))
-      message: the control service writes only objects named hw-gw-<session> in {{ .Values.sessions.namespace }}
+        || (variables.resource == 'persistentvolumeclaims'
+        ? (variables.requestName.startsWith('hw-home-')
+        || (request.operation == 'CREATE' && object.metadata.name.startsWith('hw-home-')))
+        : (variables.requestName.startsWith('hw-gw-')
+        || (request.operation == 'CREATE' && object.metadata.name.startsWith('hw-gw-'))))
+      message: the control service writes only objects named hw-gw-<session>, and volume claims named hw-home-<session>, in {{ .Values.sessions.namespace }}
     # The token controller fills a Secret of the service account token type with a token.
     - expression: >-
         variables.resource != 'secrets' || request.operation == 'DELETE'

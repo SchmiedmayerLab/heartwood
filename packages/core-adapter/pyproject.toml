@@ -18,7 +18,7 @@ dependencies = [
     "heartwood-audit",
     "heartwood-model-policy",
     "heartwood-persistence",
-    "heartwood-schemas",
+    "heartwood-schemas[a2ui]",
     "heartwood-session",
 ]
 

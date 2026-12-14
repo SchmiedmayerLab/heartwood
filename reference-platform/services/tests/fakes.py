@@ -22,7 +22,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 ISSUER = "https://keycloak.example.test/realms/heartwood"
 AUDIENCE = "heartwood-control"
-HUB = "system:serviceaccount:heartwood-sessions:hub"
+# An authenticated service account that the control service accepts for no call.
+UNLISTED = "system:serviceaccount:heartwood-sessions:unlisted"
 OPERATOR = "system:serviceaccount:heartwood-platform:heartwood-operator"
 JOBS = "system:serviceaccount:heartwood-platform:heartwood-jobs"
 
@@ -151,10 +152,10 @@ class TokenReviews:
 
     def __init__(self) -> None:
         self.tokens: dict[str, dict[str, Any]] = {
-            "hub-token": {
+            "unlisted-token": {
                 "authenticated": True,
                 "audiences": [AUDIENCE],
-                "user": {"username": HUB},
+                "user": {"username": UNLISTED},
             },
             "operator-token": {
                 "authenticated": True,
@@ -297,6 +298,10 @@ class FakeKubernetes:
         self.deletions: list[tuple[str, str | None]] = []
         # Every created object as the request carried it.
         self.posted: list[dict[str, Any]] = []
+        # Objects by path that stay, being deleted, for the given number of deletions.
+        self.terminating: dict[str, int] = {}
+        # The creation time that the API server records for each new object.
+        self.created_at = "2026-11-19T12:00:00Z"
 
     def client(self) -> httpx.Client:
         transport = httpx.MockTransport(self._handle)
@@ -331,6 +336,7 @@ class FakeKubernetes:
                 return httpx.Response(409)
             self._created += 1
             body["metadata"]["uid"] = f"uid-{self._created}"
+            body["metadata"].setdefault("creationTimestamp", self.created_at)
             if body.get("kind") == "Job" and self.job_outcomes:
                 outcome = self.job_outcomes.pop(0)
                 body["status"] = {"conditions": [{"type": outcome, "status": "True"}]}
@@ -361,6 +367,11 @@ class FakeKubernetes:
             self.deletions.append((path, request.url.params.get("propagationPolicy")))
             if path not in self.objects:
                 return httpx.Response(404)
+            if self.terminating.get(path, 0) > 0:
+                # The object stays for a number of further reads, as a pod that stops.
+                self.terminating[path] -= 1
+                self.objects[path]["metadata"]["deletionTimestamp"] = self.created_at
+                return httpx.Response(200)
             # Deleting a namespace deletes the objects in it.
             name = path.removeprefix("/api/v1/namespaces/")
             inside = None if name == path or "/" in name else f"/namespaces/{name}/"

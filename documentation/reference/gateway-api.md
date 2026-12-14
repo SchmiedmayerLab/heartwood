@@ -46,7 +46,7 @@ The capability arrives in one of two ways:
 
 With [`identity-proxy` ingress](../operate/security.md#researcher-identity) the gateway verifies the researcher itself and records an actor derived from the verified issuer and subject, `oidc-` followed by an HMAC-SHA-256 under the deployment's actor key.
 A browser signs in at `GET /identity/login`, returns through `GET /oauth_callback`, and exchanges the launch token of that sign-in at `POST /launch`.
-Other clients send `Authorization: Bearer` with an access token whose audience contains the gateway's client and whose issuer and subject are the bound researcher's.
+Other clients send `Authorization: Bearer` with an access token whose only audience is the gateway's client and whose issuer and subject are the bound researcher's.
 
 Capability cookies and environment delivery are rejected.
 Keep tokens and capabilities out of URLs, logs, shared browser storage, and worker access.
@@ -94,7 +94,8 @@ See [Action Review Settings](configuration.md#action-review-settings).
 ## Session Commands and Decisions
 
 A command uses `heartwood.session-command.v1` and names the same session as its route.
-The envelope has `command_id`, `session_id`, `kind`, `created_at`, and a JSON-object `payload`; `kind` is one of `chat`, `approve`, `deny`, `pause`, `resume`, `replay`, `audit.export`, or `workflow`.
+The envelope has `command_id`, `session_id`, `kind`, `created_at`, and a JSON-object `payload`; `kind` is one of `chat`, `approve`, `deny`, `pause`, `resume`, `replay`, `audit.export`, `workflow`, or `control.press`.
+A `control.press` payload names `view_event_id`, `control_id`, the template item `scope` inside a template, and the input `values` by data model path; see [Control Presses](../architecture/views.md#control-presses).
 Handlers validate the payload and current state, so a schema-valid command is not necessarily executable.
 
 ```json
@@ -155,6 +156,7 @@ The WebSocket at `/sessions/{session_id}/events?after=N` requires the exact conf
 Without a proxy-supplied header, send `{"type":"authenticate","capability":"…"}` as the first frame, within five seconds and at most 8,192 bytes; nothing is sent before authorization.
 The socket only sends snapshots; submit commands over HTTP.
 It closes with `1008` on rejected authorization and `1012` on shutdown or a project admission conflict.
+With `identity-proxy` ingress, both streams close about one second after the [sign-in](../operate/security.md#sign-in-checks) that opened them ends or the bearer token that opened them expires, the WebSocket with `1008`; open them again with a new sign-in or token and the retained cursor.
 
 ## Errors, Limits and Recovery
 
@@ -171,7 +173,7 @@ OpenAPI lists the statuses each operation can return.
 | `409` | Command, ownership, or lock conflict; integrity recovery; unresolved required evidence | Read current state and resolve it; never force another writer |
 | `413` | Body exceeds the limit | Reduce the request |
 | `422` | Validation failure or unmet readiness condition | Correct the fields or resolve the condition |
-| `503` | Gateway stopping or verification environment unavailable | Reconnect to a running gateway; reconcile mutations before retrying |
+| `503` | Gateway stopping, session commands and model transfer starts closed by a platform [drain](../operate/platform-contract.md#activity-and-drain) (`HW-INGRESS-006`), or verification environment unavailable | Reconnect to a running gateway; reconcile mutations before retrying |
 
 Shutdown ends open streams and rejects new requests; reconnect to the replacement gateway with the retained cursor.
 Gateway capabilities and streams do not authorize platform operations, whose submission, reconciliation, cancellation, and billing follow their own contracts.

@@ -394,6 +394,7 @@ class _FailingResolutionBackend(DeterministicAgentBackend):
         session_id: str,  # noqa: ARG002
         action_group_id: str,  # noqa: ARG002
         approved: bool,  # noqa: ARG002
+        reason: str | None = None,  # noqa: ARG002
     ) -> tuple[BackendErrorEvent, ...]:
         return (
             BackendErrorEvent(
@@ -937,6 +938,7 @@ def test_fresh_gateway_reconciles_an_interrupted_approval_before_idle_replay(
             session_id: str,
             action_group_id: str,
             approved: bool,
+            reason: str | None = None,  # noqa: ARG002
         ) -> tuple[BackendEvent, ...]:
             nonlocal interruption_pending, resolution_calls
             resolution_calls += 1

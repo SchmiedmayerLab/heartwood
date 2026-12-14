@@ -3395,6 +3395,7 @@ class _RecordingBackend:
         session_id: str,  # noqa: ARG002
         action_group_id: str,
         approved: bool,
+        reason: str | None = None,  # noqa: ARG002
     ) -> tuple[BackendEvent, ...]:
         group = pending_action_group(self._pending_actions)
         self.resolutions.append((action_group_id, approved))
@@ -3435,6 +3436,7 @@ class _InterruptBeforeResolutionBackend(_RecordingBackend):
         session_id: str,
         action_group_id: str,
         approved: bool,
+        reason: str | None = None,  # noqa: ARG002
     ) -> tuple[BackendEvent, ...]:
         if self.interrupt:
             self.interrupt = False
@@ -3455,6 +3457,7 @@ class _InterruptAfterResolutionBackend(_RecordingBackend):
         session_id: str,
         action_group_id: str,
         approved: bool,
+        reason: str | None = None,  # noqa: ARG002
     ) -> tuple[BackendEvent, ...]:
         events = super().resolve_confirmation(
             session_id=session_id,

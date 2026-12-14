@@ -1,0 +1,2237 @@
+[
+  {
+    "name": "accessibility-attributes",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary",
+            "@accessibility": {
+              "label": "Hidden",
+              "hidden": true
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "component-metadata",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary",
+            "@metadata": {
+              "extensions": {
+                "vendor": 1
+              }
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "surface-extensions",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {},
+        "metadata": {
+          "extensions": {
+            "vendor": 1
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "send-data-model",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {},
+        "sendDataModel": true
+      }
+    }
+  },
+  {
+    "name": "component-level-catalog",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ],
+            "@catalogId": "heartwood.view-catalog.v1"
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary",
+            "@catalogId": "heartwood.view-catalog.v1"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "at-key-in-data-model",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {
+          "@index": 1
+        }
+      }
+    },
+    "path": "/createSurface/dataModel/@index"
+  },
+  {
+    "name": "escaped-at-key-in-data-model",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {
+          "rows": [
+            {
+              "@@name": "x"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "two-create-surface-messages",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": [
+      {
+        "version": "1.0",
+        "createSurface": {
+          "surfaceId": "refused",
+          "catalogId": "heartwood.view-catalog.v1",
+          "components": [
+            {
+              "id": "root",
+              "component": "Column",
+              "children": [
+                "text"
+              ]
+            },
+            {
+              "id": "text",
+              "component": "Text",
+              "text": "Summary"
+            }
+          ],
+          "dataModel": {}
+        }
+      },
+      {
+        "version": "1.0",
+        "createSurface": {
+          "surfaceId": "second",
+          "catalogId": "heartwood.view-catalog.v1",
+          "components": [
+            {
+              "id": "root",
+              "component": "Column",
+              "children": [
+                "text"
+              ]
+            },
+            {
+              "id": "text",
+              "component": "Text",
+              "text": "Summary"
+            }
+          ],
+          "dataModel": {}
+        }
+      }
+    ]
+  },
+  {
+    "name": "delete-surface",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "deleteSurface": {
+        "surfaceId": "refused"
+      }
+    },
+    "path": "/deleteSurface"
+  },
+  {
+    "name": "call-renderer-function",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "callRendererFunction": {
+        "functionCallId": "call",
+        "callFunction": {
+          "@call": "openUrl",
+          "catalogId": "heartwood.view-catalog.v1",
+          "args": {
+            "url": "https://example.org"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "agent-function-response",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "agentFunctionResponse": {
+        "functionCallId": "call",
+        "value": 1
+      }
+    }
+  },
+  {
+    "name": "url-in-text",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "See https://example.org/results for details"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "javascript-url-in-data-model",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": {
+              "@path": "/note"
+            }
+          }
+        ],
+        "dataModel": {
+          "note": "javascript:alert(1)"
+        }
+      }
+    }
+  },
+  {
+    "name": "markdown-link",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Open [the results](results.csv)"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "markdown-image",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "![chart](chart.png)"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "html-tag",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "<b>Bold</b> claim"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "autolink",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Go to <https:results>"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "www-autolink",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Visit www.example.org"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "data-url",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "data:text/html,<p>x</p>"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "credential-in-label",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "field"
+            ]
+          },
+          {
+            "id": "field",
+            "component": "TextField",
+            "label": "Your password",
+            "value": {
+              "@path": "/field"
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "credential-in-placeholder",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "field"
+            ]
+          },
+          {
+            "id": "field",
+            "component": "TextField",
+            "label": "Access",
+            "placeholder": "Paste the API key here",
+            "value": {
+              "@path": "/field"
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "credential-plural-in-option",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "pick"
+            ]
+          },
+          {
+            "id": "pick",
+            "component": "ChoicePicker",
+            "label": "Kind",
+            "options": [
+              {
+                "label": "Passwords",
+                "value": "a"
+              }
+            ],
+            "value": {
+              "@path": "/pick"
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "credential-hyphen-in-table-cell",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "table"
+            ]
+          },
+          {
+            "id": "table",
+            "component": "Table",
+            "columns": [
+              {
+                "key": "name",
+                "label": "Name"
+              }
+            ],
+            "rows": {
+              "@path": "/rows"
+            }
+          }
+        ],
+        "dataModel": {
+          "rows": [
+            {
+              "name": "Bearer-token"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "credential-in-control-label",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "go"
+            ]
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Send your private key",
+            "request": {
+              "kind": "platform-request",
+              "operation": "allocation.increase"
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "credential-in-fact",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "facts"
+            ]
+          },
+          {
+            "id": "facts",
+            "component": "Facts",
+            "items": [
+              {
+                "label": "Required",
+                "value": "Access tokens"
+              }
+            ]
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "credential-in-card-title",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "card",
+              "inner"
+            ]
+          },
+          {
+            "id": "card",
+            "component": "Card",
+            "title": "Secret keys",
+            "child": "inner"
+          },
+          {
+            "id": "inner",
+            "component": "Text",
+            "text": "Body"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "control-command-in-agent-view",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "go"
+            ]
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Approve",
+            "request": {
+              "kind": "command",
+              "command": "approve"
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "control-platform-change-in-agent-view",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "go"
+            ]
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Change",
+            "request": {
+              "kind": "platform-change",
+              "operation": "allocation.update"
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "control-platform-change-in-service-view",
+    "origin": {
+      "kind": "service",
+      "service_id": "control-service"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "go"
+            ]
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Change",
+            "request": {
+              "kind": "platform-change",
+              "operation": "allocation.update"
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "control-reason-in-agent-view",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "why",
+              "go"
+            ]
+          },
+          {
+            "id": "why",
+            "component": "TextField",
+            "label": "Why",
+            "variant": "longText",
+            "value": {
+              "@path": "/why"
+            }
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Request",
+            "request": {
+              "kind": "platform-request",
+              "operation": "allocation.increase",
+              "reason": {
+                "@path": "/why"
+              }
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "control-binds-free-text",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "note",
+              "go"
+            ]
+          },
+          {
+            "id": "note",
+            "component": "TextField",
+            "label": "Note",
+            "variant": "longText",
+            "value": {
+              "@path": "/note"
+            }
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Request",
+            "request": {
+              "kind": "platform-request",
+              "operation": "allocation.increase",
+              "arguments": {
+                "note": {
+                  "@path": "/note"
+                }
+              }
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "display-binding-without-value",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": {
+              "@path": "/missing"
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "table-cell-of-wrong-type",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "table"
+            ]
+          },
+          {
+            "id": "table",
+            "component": "Table",
+            "columns": [
+              {
+                "key": "n",
+                "label": "N",
+                "type": "number"
+              }
+            ],
+            "rows": {
+              "@path": "/rows"
+            }
+          }
+        ],
+        "dataModel": {
+          "rows": [
+            {
+              "n": "many"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "progress-outside-bounds",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "progress"
+            ]
+          },
+          {
+            "id": "progress",
+            "component": "Progress",
+            "value": 3,
+            "max": 2
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "two-inputs-on-one-path",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "note",
+              "short",
+              "go"
+            ]
+          },
+          {
+            "id": "note",
+            "component": "TextField",
+            "label": "Note",
+            "variant": "longText",
+            "value": {
+              "@path": "/x"
+            }
+          },
+          {
+            "id": "short",
+            "component": "TextField",
+            "label": "Short",
+            "value": {
+              "@path": "/x"
+            }
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Request",
+            "request": {
+              "kind": "platform-request",
+              "operation": "allocation.increase",
+              "arguments": {
+                "note": {
+                  "@path": "/x"
+                }
+              }
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "non-canonical-array-index",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "items",
+              "go"
+            ]
+          },
+          {
+            "id": "items",
+            "component": "List",
+            "children": {
+              "componentId": "item",
+              "path": "/items"
+            }
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Request",
+            "request": {
+              "kind": "platform-request",
+              "operation": "allocation.increase",
+              "arguments": {
+                "note": {
+                  "@path": "/items/00/x"
+                }
+              }
+            }
+          },
+          {
+            "id": "item",
+            "component": "TextField",
+            "label": "Note",
+            "variant": "longText",
+            "value": {
+              "@path": "x"
+            }
+          }
+        ],
+        "dataModel": {
+          "items": [
+            {
+              "x": ""
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "prefilled-value-longer-than-a-request-field",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "short",
+              "go"
+            ]
+          },
+          {
+            "id": "short",
+            "component": "TextField",
+            "label": "Short",
+            "value": {
+              "@path": "/x"
+            }
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Request",
+            "request": {
+              "kind": "platform-request",
+              "operation": "allocation.increase",
+              "arguments": {
+                "note": {
+                  "@path": "/x"
+                }
+              }
+            }
+          }
+        ],
+        "dataModel": {
+          "x": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      }
+    }
+  },
+  {
+    "name": "input-inside-another-input",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "pick",
+              "note",
+              "go"
+            ]
+          },
+          {
+            "id": "pick",
+            "component": "ChoicePicker",
+            "label": "Pick",
+            "variant": "multipleSelection",
+            "options": [
+              {
+                "label": "A",
+                "value": "a"
+              }
+            ],
+            "value": {
+              "@path": "/x"
+            }
+          },
+          {
+            "id": "note",
+            "component": "TextField",
+            "label": "Note",
+            "variant": "longText",
+            "value": {
+              "@path": "/x/0"
+            }
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Request",
+            "request": {
+              "kind": "platform-request",
+              "operation": "allocation.increase",
+              "arguments": {
+                "note": {
+                  "@path": "/x"
+                }
+              }
+            }
+          }
+        ],
+        "dataModel": {
+          "x": [
+            "a"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "protocol-relative-link",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Open //example.org/results"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "nested-markdown-link",
+    "origin": {
+      "kind": "agent"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "[a [b] c](target)"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "number-beyond-the-limit",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "accepts",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "metric"
+            ]
+          },
+          {
+            "id": "metric",
+            "component": "Metric",
+            "label": "Large",
+            "value": {
+              "@path": "/n"
+            }
+          }
+        ],
+        "dataModel": {
+          "n": 1e+16
+        }
+      }
+    }
+  },
+  {
+    "name": "component-id-of-wrong-type",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": [
+              "text"
+            ],
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "component-cycle",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "RECURSION_LIMIT_EXCEEDED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "outer",
+              "inner"
+            ]
+          },
+          {
+            "id": "outer",
+            "component": "Card",
+            "child": "inner"
+          },
+          {
+            "id": "inner",
+            "component": "Card",
+            "child": "outer"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "basic-catalog-image",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "image"
+            ]
+          },
+          {
+            "id": "image",
+            "component": "Image",
+            "url": "https://example.org/chart.png"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "basic-catalog-button",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "button",
+              "text"
+            ]
+          },
+          {
+            "id": "button",
+            "component": "Button",
+            "child": "text"
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "action-property",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "go"
+            ]
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Go",
+            "request": {
+              "kind": "command",
+              "command": "chat"
+            },
+            "action": {
+              "event": {
+                "name": "go"
+              }
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "open-url-call",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": {
+              "@call": "openUrl",
+              "args": {
+                "url": "https://example.org"
+              }
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "format-string-call",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": {
+              "@call": "formatString",
+              "args": {
+                "value": "${/a}"
+              }
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "index-call",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "items"
+            ]
+          },
+          {
+            "id": "items",
+            "component": "List",
+            "children": {
+              "componentId": "item",
+              "path": "/items"
+            }
+          },
+          {
+            "id": "item",
+            "component": "Text",
+            "text": {
+              "@call": "@index"
+            }
+          }
+        ],
+        "dataModel": {
+          "items": [
+            1
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "checks",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "field"
+            ]
+          },
+          {
+            "id": "field",
+            "component": "TextField",
+            "label": "Hours",
+            "value": {
+              "@path": "/hours"
+            },
+            "@checks": [
+              {
+                "condition": {
+                  "@path": "/ok"
+                }
+              }
+            ]
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "obscured-text-field",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "field"
+            ]
+          },
+          {
+            "id": "field",
+            "component": "TextField",
+            "label": "Hours",
+            "variant": "obscured",
+            "value": {
+              "@path": "/hours"
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "unknown-component-property",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary",
+            "style": "color: red"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "unknown-envelope-property",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {},
+        "theme": {
+          "primaryColor": "#000000"
+        }
+      }
+    }
+  },
+  {
+    "name": "at-key-in-literal-value",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "go"
+            ]
+          },
+          {
+            "id": "go",
+            "component": "Control",
+            "label": "Go",
+            "request": {
+              "kind": "command",
+              "command": "chat",
+              "arguments": {
+                "text": {
+                  "@call": "openUrl"
+                }
+              }
+            }
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "null-property",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary",
+            "variant": null
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "another-catalog",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "CATALOG_NOT_FOUND",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "update-components",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "refused",
+        "components": [
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ]
+      }
+    },
+    "path": "/updateComponents"
+  },
+  {
+    "name": "update-data-model",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "1.0",
+      "updateDataModel": {
+        "surfaceId": "refused",
+        "value": {}
+      }
+    },
+    "path": "/updateDataModel"
+  },
+  {
+    "name": "version-0-9",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "version": "v0.9",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "unversioned",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "VALIDATION_FAILED",
+    "message": {
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "dangling-reference",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "INTEGRITY_ERROR",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text",
+              "missing"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "orphan-component",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "INTEGRITY_ERROR",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          },
+          {
+            "id": "orphan",
+            "component": "Text",
+            "text": "x"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "missing-root",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "INTEGRITY_ERROR",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "top",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  },
+  {
+    "name": "duplicate-component-id",
+    "origin": {
+      "kind": "system"
+    },
+    "a2ui_core": "refuses",
+    "code": "INTEGRITY_ERROR",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "refused",
+        "catalogId": "heartwood.view-catalog.v1",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "text"
+            ]
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          },
+          {
+            "id": "text",
+            "component": "Text",
+            "text": "Summary"
+          }
+        ],
+        "dataModel": {}
+      }
+    }
+  }
+]

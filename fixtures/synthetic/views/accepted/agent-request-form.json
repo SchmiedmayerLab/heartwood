@@ -1,0 +1,98 @@
+{
+  "schema_version": "heartwood.view.v1",
+  "origin": {
+    "kind": "agent"
+  },
+  "message": {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "allocation-request",
+      "catalogId": "heartwood.view-catalog.v1",
+      "components": [
+        {
+          "id": "root",
+          "component": "Column",
+          "children": [
+            "heading",
+            "hours",
+            "partition",
+            "notify",
+            "submit"
+          ]
+        },
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": "Request more GPU hours"
+        },
+        {
+          "id": "hours",
+          "component": "TextField",
+          "label": "Additional hours",
+          "value": {
+            "@path": "/request/hours"
+          },
+          "variant": "number",
+          "placeholder": "For example 20"
+        },
+        {
+          "id": "partition",
+          "component": "ChoicePicker",
+          "label": "Partitions",
+          "variant": "multipleSelection",
+          "options": [
+            {
+              "label": "GPU",
+              "value": "gpu"
+            },
+            {
+              "label": "Large memory",
+              "value": "large-memory"
+            }
+          ],
+          "value": {
+            "@path": "/request/partitions"
+          }
+        },
+        {
+          "id": "notify",
+          "component": "CheckBox",
+          "label": "Notify me when decided",
+          "value": {
+            "@path": "/request/notify"
+          }
+        },
+        {
+          "id": "submit",
+          "component": "Control",
+          "label": "Review request",
+          "request": {
+            "kind": "platform-request",
+            "operation": "allocation.increase",
+            "arguments": {
+              "hours": {
+                "@path": "/request/hours"
+              },
+              "partitions": {
+                "@path": "/request/partitions"
+              },
+              "notify": {
+                "@path": "/request/notify"
+              },
+              "unit": "gpu-hours"
+            }
+          }
+        }
+      ],
+      "dataModel": {
+        "request": {
+          "hours": "",
+          "partitions": [
+            "gpu"
+          ],
+          "notify": false
+        }
+      }
+    }
+  }
+}

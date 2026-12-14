@@ -6,6 +6,7 @@
 
 coverage/
 dist/
+dist-console/
 node_modules/
 playwright-report/
 test-results/

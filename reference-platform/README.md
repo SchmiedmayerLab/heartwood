@@ -25,6 +25,7 @@ It is kept apart from the Heartwood application packages under `packages/`.
 | `infrastructure/gke/` | OpenTofu configuration of the GKE cluster; see its [README](infrastructure/gke/README.md) |
 | `services/` | Python project `heartwood-reference-platform` with its own `pyproject.toml` and `uv.lock`; package `heartwood_platform` in `src/`, service and chart template tests in `tests/`, and the `Dockerfile` of the platform services image |
 | `tests/cluster/` | Tests that run against a cluster with the chart installed |
+| `tests/gateway/` | Tests that run a Heartwood gateway against the platform services in one process, in the application workspace |
 | `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, and `publish_images.py`, which publishes the platform images and pins them in chart values |
 
 ## Separation Rules
@@ -33,6 +34,7 @@ It is kept apart from the Heartwood application packages under `packages/`.
   No application package can depend on it, and its dependencies stay out of the application lock.
 - The platform services may depend on `heartwood-schemas`, by path, and on no other application package.
 - Nothing in `packages/` may import `heartwood_platform`.
+  Only the tests in `tests/gateway/` import both, from the source tree.
 - Application packages contain no cloud-specific code.
 
 ## Cloud Boundary Check
@@ -58,7 +60,9 @@ The platform is for synthetic and open data only, as [Permitted Data](#permitted
 |---|---|
 | PostgreSQL | One StatefulSet with a role and a database for Keycloak and for LiteLLM |
 | Keycloak | One Deployment that serves HTTPS on port 8443 and imports the realm `heartwood` at its first start |
-| Control service | One StatefulSet that serves HTTPS on port 8443, with the project registry, the launch interface and the provisioning of session namespaces |
+| Control service | One StatefulSet that serves HTTPS on port 8443, with the project registry, the platform operations, the provisioning of session namespaces and the session gateways |
+| Platform console | One Deployment that serves HTTPS on port 8443 on the host `console.host`, see [Platform Console](#platform-console) |
+| Session Gateway | With `control.gateways.gateway.create`, the Gateway (Kubernetes Gateway API) of the session hosts and the console host, see [Hosted Gateways](#hosted-gateways) |
 | LiteLLM | The proxy of the model route, one Deployment that serves HTTPS on port 4000, with one virtual key for each session's workers |
 | Synthetic model | With `inference.syntheticModel.enabled`, a deterministic model behind LiteLLM for tests |
 | Local model | With `inference.localModel.enabled`, `llama-server` from `images.modelRuntime` behind LiteLLM |
@@ -66,20 +70,19 @@ The platform is for synthetic and open data only, as [Permitted Data](#permitted
 | Job service | With `projects`, one StatefulSet that serves HTTPS on port 8443, with the MCP tools of batch tasks, see [Job Service](#job-service) |
 | Job executors | With `jobs.executor` set to `funnel`, one Funnel server from `images.funnel` for each project in `hw-jobs-<project>`, see [Job Executors](#job-executors) |
 | versitygw | S3-compatible object store that serves HTTPS on port 7070, with one bucket `hw-project-<id>` for each entry in `projects` |
-| JupyterHub | The Hub, its HTTPS proxy and the idle culler from the pinned Zero to JupyterHub chart 4.4.5, which start one Heartwood gateway for each researcher and project in `heartwood-sessions` |
-| Platform certificate authority | Secret `platform-ca` with the key, ConfigMap `platform-ca` with the certificate, which the control service copies into each session namespace and each gateway Secret, and the Secrets `keycloak-tls`, `heartwood-control-tls`, `heartwood-data-tls`, `versitygw-tls`, `litellm-tls`, `heartwood-jobs-tls`, `synthetic-model-tls`, `llama-server-tls` and `proxy-tls` with the serving certificates of those services, and the Secret `funnel-server-tls` of each project's Funnel server |
-| Session roles | Six fixed ClusterRoles for session namespaces, the ServiceAccount and rights of the control service, the ServiceAccount `heartwood-operator`, which identifies platform operators at the control service and has no Kubernetes rights, and the Role `heartwood-hub-spawner` of the Hub in `heartwood-sessions` |
-| Admission policies | `heartwood-control-scope`, `heartwood-staging-shape`, `heartwood-staging-names`, `heartwood-session-services`, `heartwood-hub-pods`, `heartwood-project-data-copy` and `heartwood-funnel-worker-jobs` |
+| Platform certificate authority | Secret `platform-ca` with the key, ConfigMap `platform-ca` with the certificate, which the control service copies into each session namespace and each gateway Secret, and the Secrets `keycloak-tls`, `heartwood-control-tls`, `heartwood-data-tls`, `versitygw-tls`, `litellm-tls`, `heartwood-jobs-tls`, `synthetic-model-tls`, `llama-server-tls` and `heartwood-console-tls` with the serving certificates of those services, with `control.gateways.gateway.create` the Secret `heartwood-sessions-tls` with the certificate of the session hosts and the console host, and the Secret `funnel-server-tls` of each project's Funnel server |
+| Session roles | Six fixed ClusterRoles for session namespaces, the ServiceAccount and rights of the control service, and the ServiceAccount `heartwood-operator`, which identifies platform operators at the control service and has no Kubernetes rights |
+| Admission policies | `heartwood-control-scope`, `heartwood-staging-shape`, `heartwood-staging-names`, `heartwood-session-services`, `heartwood-control-gateways`, `heartwood-session-routes`, `heartwood-project-data-copy` and `heartwood-funnel-worker-jobs` |
 | OpenShell objects | `files/openshell-session.json`, the objects of one session namespace |
 
 Every image in `values.yaml` is pinned by digest or has no default, and `values.schema.json` rejects an image reference without a digest.
 `images.litellm` requires the digest of the proxy built from `images/litellm/`.
 `images.platformServices` has no default and is set at installation to the image built from `services/Dockerfile`.
 `images.openshellGateway` and `images.hostedGateway` have no default either.
-`images.hostedGateway` is the `hosted-gateway-image` stage of `images/Dockerfile`, and `hub.worker.image` names the worker image by digest.
-`values-kind.yaml` sets `images.openshellGateway` to the published OpenShell 0.1.9 gateway, `sessions.stagingImages` and `hub.worker.image` to a pinned agnhost test image, and `hub.modelRoute.binaries` to that image's program `/agnhost`.
+`images.hostedGateway` is the `hosted-gateway-image` stage of `images/Dockerfile`, and `control.worker.image` names the worker image by digest.
+`values-kind.yaml` sets `images.openshellGateway` to the published OpenShell 0.1.9 gateway, `sessions.stagingImages` and `control.worker.image` to a pinned agnhost test image, and `control.modelRoute.binaries` to that image's program `/agnhost`.
 These four values let Helm render a test deployment without the built worker images. Supply the services, hosted gateway, and LiteLLM proxy images at installation.
-The [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) installs the chart with the gateway that `images/worker/candidate/gateway.json` builds with its recorded patches, the built hosted gateway image, the worker image of the qualification in `hub.worker.image`, and that worker image and the replacement worker image by digest in `sessions.stagingImages`.
+The [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) installs the chart with the gateway that `images/worker/candidate/gateway.json` builds with its recorded patches, the built hosted gateway image, the worker image of the qualification in `control.worker.image`, and that worker image and the replacement worker image by digest in `sessions.stagingImages`.
 `images.openshellRepository` names a repository, such as a mirror, from which session pods pull the OpenShell supervisor and sandbox runtime images under their upstream names and digests; empty pulls them from `ghcr.io/nvidia/openshell`.
 Helm generates every credential at the first installation and keeps the existing value on an upgrade.
 The chart renders no credential from a fixed value.
@@ -106,6 +109,10 @@ A `keycloak.url` with another host name needs a certificate for that name, which
 
 The realm import creates the client scopes `svc-control`, `svc-data` and `svc-jobs`, each with one audience, and one scope `project-<id>` for each project.
 It creates the client `heartwood-control` with the role `manage-clients` and the optional scope `kc-admin-api`, the audience clients `heartwood-data` and `heartwood-jobs`, and the public client `heartwood-cli`.
+`heartwood-cli` has full scope turned off, so its tokens name only the audiences of the requested scopes, such as `hw-proj-<id>`; the default roles of an account created in Keycloak add no `account` audience to them, and a gateway refuses a token with any other audience.
+Keycloak imports the realm at its first start only, so an existing installation keeps full scope on `heartwood-cli` until it is turned off in Keycloak.
+It creates the confidential client `heartwood-console` of the [platform console](#platform-console), with the authorization code flow and required PKCE (S256), the redirect URI `https://<console.host>/oauth/callback`, the post-logout redirect URI `https://<console.host>/`, standard token exchange and the optional scope `svc-control`; Helm generates its secret in the Secret `heartwood-console-keycloak`.
+The client scope `svc-console` adds the audience `heartwood-console`, is an optional scope of `heartwood-cli` and shows the text "Act as you in the Heartwood console" on the consent page of a device sign-in.
 It creates one account for each entry in `researchers`, with the entry's `subject` as the identifier of the account and the subject of its tokens.
 The accounts are synthetic, and `projects[].members` names them by subject.
 Helm generates the password of each account at the first installation and stores it in the Secret `keycloak-researchers` under the user name.
@@ -116,17 +123,284 @@ An account added to `researchers` after the first installation gets a password i
 
 ### Control Service
 
-The control service keeps the project registry in a SQLite database on its volume: projects with their billing binding and policy, their members, and one session for each researcher and project.
-The chart value `projects` is the source of projects and members, and the service replaces the registry's projects with it at each start.
+The control service keeps the project registry in a SQLite database on its volume: projects with their billing binding and policy, their members with the role `researcher` or `owner`, the administrators, and one session for each researcher and project.
 A member is an OpenID Connect subject in the form the provider issues it: 1 to 255 characters without control or format characters and without leading or trailing whitespace.
+`projects[].members` names a project's researchers and `projects[].owners` its owners; a subject in both is an owner.
+`control.administrators` names the subjects that hold the administrator role, and the service replaces the administrators with it at each start.
 
-The service's paths, the Hub's user names, the gateways' base paths and the redirect URIs name a researcher by a researcher identifier: `r` followed by 32 hexadecimal digits of the HMAC-SHA-256 of the issuer, a zero byte and the subject, under the key in the Secret `heartwood-researcher-ids`.
+`control.registryMode` selects the source of projects, members, owners and budgets:
+
+| Mode | At start | Platform operations |
+|---|---|---|
+| `managed` (default) | The chart value `projects` seeds the registry and the budgets at the first start; later starts keep the registry's state | Every kind, and invitations |
+| `values` | The chart value `projects` replaces the projects, members, owners and budgets at each start | Session launch, stop and deletion; project, member, invitation, role and allocation changes are refused |
+
+In the managed mode a later change to `projects` has no effect; members join by [invitation](#invitations), and an approved `project.request` makes its requester the owner of the new project.
+Set `control.registryMode: values` to turn off project administration and requests while keeping session launch, stop and deletion available.
+
+When upgrading a 0.6.0 control database, move the existing database aside and start the service to reseed the registry from the chart values.
+The current member records require a role and the registry revision at which the membership began.
+
+A project that `project.create` adds has no bucket, datasets, client scope `project-<id>` or job policy, because the chart creates those from `projects`.
+The control service reserves identifiers from the current chart, including entries added after the managed registry's initial seed.
+Its first session needs an inference allocation with enough available budget for the session reservation.
+At each start the service revokes the session of every subject who is no longer a member of its project, as a member removal does.
+
+#### Platform Operations
+
+`POST /v1/operations` takes one platform operation as JSON, with its `kind` and the `project`.
+The caller sends a Keycloak access token that the console client `heartwood-console` obtained by token exchange for `heartwood-control`; the token names the person, and the operation names the project.
+The service decides each operation from the registry and the kind of token alone:
+
+| Kind | Fields | Allowed for |
+|---|---|---|
+| `project.create` | `billing_attribution_ref`, `policy_ref` | Administrators |
+| `allocation.set` | `category` (`inference` or `compute`), `amount` | Administrators |
+| `member.invite` | `role` (`researcher` by default or `owner`), `email` | Administrators and the project's owners, see [Invitations](#invitations) |
+| `invitation.replace` | `invitation` | The issuer with current owner or administrator access |
+| `invitation.revoke` | `invitation` | Administrators and the project's owners |
+| `member.remove` | `researcher` | Administrators and the project's owners |
+| `role.set` | `researcher`, `role` (`researcher` or `owner`) | Administrators and the project's owners |
+| `session.launch`, `session.stop`, `session.delete` | `researcher`, optional | Administrators for any member's session; members for their own session |
+
+`researcher` names a researcher by researcher identifier; a session operation without it names the caller's own session.
+A token of a project client makes no direct change, and the values mode refuses project, member, invitation, role and allocation changes.
+A decision on a request, and an operation that only the administrator role allows, such as `allocation.set` or a member change in a project the administrator does not own, needs a recent sign-in: the token's `auth_time` must be at most `control.recentSignInSeconds` old, 900 by default.
+Otherwise the service answers HTTP 403 with the `code` `sign-in-not-recent` and the bound in `recent_sign_in_seconds`, and journals the refusal; each refused request writes one entry, and a decision's entry names its request.
+The console asks once more after a refresh when the new token carries a later sign-in time, so one browser attempt can write two entries.
+A decision is first checked for who may decide.
+A refused operation answers HTTP 403 with the reason, an operation on a researcher, project or session that does not exist HTTP 404, a `project.create` of an existing project HTTP 409, and an invalid operation HTTP 422.
+An operation that is carried out answers the `sequence` and the `outcome` of its newest journal entry; `session.launch` adds the `session` and its `origin`, and `member.remove` adds `revoked`.
+When the revocation fails, `revoked` is `false` and the outcome `failed`; the next start completes it, and so does a repeated `member.remove` of the former member by an owner or an administrator.
+`POST /v1/operations/proposals` accepts `project.create` and `allocation.set` and returns the exact `operation` with its `effects`.
+It applies the same authorization, recent sign-in and registry checks as the operation, and rolls the transaction back without applying or journaling the change.
+
+`session.stop` deletes the gateway's route, Service and pod, as [Hosted Gateways](#hosted-gateways) describes, and removes the session's gateway Secret and its redirect URI; the volume claim, the namespace, the keys and the reservation stay, and the next launch writes the Secret and the redirect URI again.
+`session.delete` also removes the volume claim.
+`member.remove` deletes the membership and marks the member's session in the project for revocation in one transaction, then revokes the session: it removes the namespace with the OpenShell gateway and the sandboxes, which deletes the member's session workspace in that project, settles and deletes the LiteLLM keys, deletes the gateway Secret and ServiceAccount, removes the redirect URI and deletes the session record.
+The removal, and the revocation at start, delete the gateway's pod, route, Service and volume claim `hw-home-<session>` with it.
+A launch checks the membership under the session's lock, so a launch that saw the membership before the removal is revoked after it.
+Keycloak still issues and accepts the former member's exchanged tokens until they expire, because it does not consult the registry; the control, data and job services check membership with the registry on every call and refuse them.
+
+#### Hosted Gateways
+
+The control service runs each session's Heartwood gateway behind the installation's Gateway (Kubernetes Gateway API).
+The chart configures it from these values:
+
+| Value | Content |
+|---|---|
+| `control.gateways.sessionDomain` | The DNS domain of the session hosts |
+| `control.gateways.gateway.create` | Whether the chart renders the Gateway; otherwise the operator provides it |
+| `control.gateways.gateway.name`, `gateway.namespace` | The Gateway to which the routes attach; with `create`, in the release namespace |
+| `control.gateways.gateway.className` | The GatewayClass of the chart's Gateway |
+| `control.gateways.gateway.listener` | The listener of the Gateway that every route names |
+| `control.gateways.dataPlane.namespace`, `dataPlane.podLabels` | The pods of the Gateway data plane, which alone reach a gateway's web port |
+| `control.gateways.trustedProxySources` | The addresses of the data plane, from which a gateway accepts proxy headers |
+| `control.gateways.resources`, `storage` | The resources of a gateway container and the size and StorageClass of its volume claim |
+| `control.gateways.limits`, `sweepSeconds` | The idle shutdown below |
+
+With `gateway.create`, the chart's Gateway serves HTTPS on port 443 for `*.<sessionDomain>` with a certificate of the platform CA in the Secret `heartwood-sessions-tls` and accepts routes from `heartwood-sessions` only.
+The certificate is valid for 825 days and kept on upgrades while the CA and the domain stay; deleting the Secret and upgrading the chart issues a new one.
+
+`session.launch` prepares the session, as [Session Namespaces](#session-namespaces) describes, and then creates five objects in `heartwood-sessions`, each named after the session:
+
+| Object | Name | Content |
+|---|---|---|
+| Volume claim | `hw-home-<session>` | The research and state directories of the gateway |
+| Pod | `hw-gw-<session>` | The hosted gateway image with the ServiceAccount and Secret `hw-gw-<session>`, the host name `hw-gw-<session>` under the Service `hw-gateways`, the web port 8888 and the activity port 8444 |
+| Service | `hw-gw-<session>` | Port 8888 of the session's gateway pod, selected by its session and role labels |
+| `BackendTLSPolicy` | `hw-gw-<session>` | The data plane's verification of the gateway's serving certificate for `hw-gw-<session>.hw-gateways.heartwood-sessions.svc` against the platform CA in the ConfigMap `platform-ca` of `heartwood-sessions` |
+| `HTTPRoute` | `hw-gw-<session>` | The session's host to that Service, attached to the installation's Gateway, with one path match of `/` and no request timeout, so a command that waits for the session's worker and the event streams of the session are not ended by the data plane |
+
+Each session has its own host `<session>.<control.gateways.sessionDomain>`, so pages of different sessions are different browser origins.
+The data plane needs the policy, because the gateway serves only HTTPS.
+The gateway serves at the root of that origin, accepts proxy headers only from `trusted_proxy_sources`, and its redirect URI is `<origin>/oauth_callback`.
+Because every name derives from the session, a launch that stops at any step and runs again finds what it created and adds only what is missing; a running pod stays as it is, and a pod that finished or is being deleted is replaced.
+A launch returns once the pod exists, before the gateway is ready.
+A running gateway keeps the files of its Secret from its start, so a rotated client secret reaches it at its next stop and launch.
+At each start the service applies the Service and route of every running gateway of a session again without touching its pod, and stops the gateway pods of sessions that its registry does not hold, for example after its database was restored; their claims stay, because they hold research data, and the service logs a warning that names each session.
+
+The service reads each running gateway's activity report every `sweep_seconds` from its [activity listener](../documentation/operate/platform-contract.md#activity-and-drain), at `hw-gw-<session>.hw-gateways.heartwood-sessions.svc:8444`.
+It verifies the gateway's serving certificate against the platform CA and presents its client certificate from the Secret `heartwood-activity-client`; each gateway's manifest names that certificate's authority and the subject the service reads from it.
+Helm creates the certificate and an authority of its own at the first installation and keeps the Secret on upgrades; the authority's key is not kept, so nothing can issue another client certificate that the gateways accept.
+The certificate is valid for 825 days.
+Deleting the Secret and upgrading the chart creates a new certificate and authority; the control service uses them after its next restart, and running gateways accept them only after their next stop and launch.
+The service reads the certificate, its key and the authority once at start.
+Each field of a project's `projects[].sessionLimits` replaces the same field of `control.gateways.limits`:
+
+| Limit | Default | Rule |
+|---|---|---|
+| `idle_seconds` | 3600 | A gateway whose own idle time reached the limit is asked to drain and stopped when it answers `drained` |
+| `review_seconds` | 21600 | A gateway whose only activity is open reviews older than the limit is asked to drain with the limit and stopped when it answers `drained`; the reviews stay in the session journal for the next launch |
+| `maximum_seconds` | 43200 | A gateway whose pod is that old is asked to drain and stopped when it answers `drained`, or after `drain_grace_seconds` (300) whatever it answers |
+| `notice_seconds` | 900 | How long before the maximum duration the researcher's terminal, browser and notebook show a notice of the end; shorter than `maximum_seconds` |
+
+The maximum duration and the drain grace together are at most 27 days, so a gateway stops while its 30-day serving certificate is valid.
+At each launch the service writes the end of the maximum duration into the gateway's manifest as its [`[session_end]`](../documentation/reference/configuration.md#session-end), counted from the creation of a running pod that the launch keeps, or from the launch for a new pod, a moment before the cluster records the pod's creation.
+A running gateway keeps the end from its start, while the service applies changed limits at once.
+A lowered maximum duration can therefore stop a running gateway before its notice shows, and a raised one leaves its notice, which then reads that the session is ending, until its next stop and launch.
+A stop by the platform stops only the pod it judged, and sends no drain to another; when the researcher stopped and launched the session meanwhile, the stop is journaled as `refused`.
+
+A `busy` answer keeps the gateway running until a later check.
+A launch counts as activity, so a gateway launched within the idle limit is not stopped for idleness, also when its pod kept running.
+The service keeps the time of each launch in memory, so a restart forgets it, and it keeps the time of a failed stop for the pod it concerns.
+A gateway whose listener does not answer is not stopped for idleness, and the maximum duration still applies, also to a pod that never becomes ready, such as one whose image cannot be pulled.
+A gateway whose pod failed or exited is stopped at the next check.
+Each stop is journaled as `session.stop` with the actor and channel `platform`, the `session`, and the rule (`idle`, `review-limit`, `maximum-duration` or `pod-failed`) as reason, and it keeps the volume claim, the namespace and the OpenShell gateway.
+A stop that fails is tried again after 15 minutes.
+Exhausting the session's inference reservation stops no gateway; the session's key budget stops its model calls.
+
+#### Session States
+
+`GET /v1/projects` answers a console token with the [console projection](../documentation/operate/platform-contract.md#console-projection) of the person it names: each project of which the person is a member, the role there, and the person's own session in it.
+A project token is refused with HTTP 403, and nobody's projection names another person's session.
+The projection carries at most 200 projects and only `https` origins; a person whose projection exceeds that receives HTTP 503, and the service logs the number of errors.
+The service reads each session's state from its gateway pod:
+
+| State | Pod |
+|---|---|
+| `starting` | Not ready; the step is waiting for a node, preparing the gateway in the init container, or starting the gateway until its readiness probe passes, also again after a failing probe |
+| `running` | Ready |
+| `draining` | Ready and older than the project's `maximum_seconds`, so the service stops it within `drain_grace_seconds` |
+| `stopping` | Being deleted |
+| `stopped` | None |
+| `failed` | Exited, or a container waits because its image cannot be pulled, it cannot be created or started, or it exits after it starts |
+
+A failed gateway can recover on its own, for example when its image becomes available, and then reports its state again.
+The projection offers `session.launch` without a session and for a stopped one, `session.delete` for every session, and `session.stop` for a session that is neither stopped nor stopping; each offer carries its effects for the console to show before the person confirms it.
+
+#### Platform Requests
+
+A member asks for a change that another person decides with a platform request.
+The requester never decides their own request, and the decider approves or denies it with a console token.
+
+| Kind | Fields | Decided by | Applied as |
+|---|---|---|---|
+| `project.request` | `project`, `billing_attribution_ref`, `policy_ref` | An administrator | `project.create`, with the requester as the project's owner |
+| `member.invite` | `project`, `role`, `email` | Another owner of the project, or an administrator when the requester is the only owner | `member.invite`, whose code the decider receives |
+| `member.remove` | `project`, `researcher` | Another owner of the project, or an administrator when the requester is the only owner | `member.remove` |
+| `role.set` | `project`, `researcher`, `role` | Another owner of the project, or an administrator when the requester is the only owner | `role.set` |
+| `allocation.request` | `project`, `category`, `amount` | An administrator | `allocation.set` |
+
+The requester of `project.request` is a member of a project, and the requester of the other kinds is a member of the named project.
+A kind that has no decider other than the requester is not offered to that requester and is refused, so an administrator's own `project.request` needs a second administrator.
+The values mode offers no request kind and refuses every request.
+`GET /v1/projects/{project}/request-kinds` lists the kinds the caller may send for a project, each with its `deciding_role`.
+
+A request starts with a proposal: `POST /v1/requests/proposals` takes `{"change": ...}` and answers `heartwood.platform-change.v1` with the exact change, its effects, the deciding role, the registry revision, the `basis` and its validity of 15 minutes.
+The `basis` records the registry state the change depends on.
+For an invitation request it records the deciding role and the revision at which the requester's membership began.
+Other requests can also depend on the named member's role and membership revision, whether the project exists, or the current allocation.
+A person who leaves and rejoins has a new membership revision.
+The service records each proposal, at most 20 for each requester, because a submission carries only the change.
+`POST /v1/requests` takes `{"operation_id": ..., "change": ...}` and queues the request while its proposal is valid and the `basis` is unchanged, and each proposal is submitted once.
+Without a valid proposal it answers HTTP 409, and with a changed `basis` HTTP 409 with the `current` state; the requester then proposes again.
+A change that would leave the registry as it is, such as a `role.set` to the member's current role, is refused as a request with HTTP 409, while the direct `role.set` accepts it.
+Each registry change advances the registry revision; only a change to the `basis` makes a proposal or a request stale.
+The `operation_id` is the requester's own: the same identifier with the same change returns the existing request, with another change it answers HTTP 409, and after `GET /v1/requests/operations/{operation_id}` reported it as never received, a submission under it answers HTTP 409.
+The service records such an identifier only for a member or a requester with an earlier request, and at most 100 for each requester over the registry's lifetime, because each stays refused; further ones answer HTTP 429.
+A refused submission is recorded under its identifier with its reason, so reading it again reports the refusal and records no such identifier; a repeated submission with the same change is refused again as it was, with the note that the identifier is spent and a new attempt needs a new identifier.
+At the limit, a gateway whose submission was lost before the service received it gets a tool error from the observation tool and keeps that outcome unknown, so it holds that session's further calls to the request tools; the requester continues in another Heartwood session.
+At most `control.requests.waitingPerRequester` requests of one requester and `control.requests.waitingPerSession` requests of one session wait at once; another submission answers HTTP 429.
+A request that nobody decides within `control.requests.lifetimeHours` expires.
+
+The endpoints also accept the project token of a session, for the session's project only and only while the token's subject is a member of it.
+A body with a project token carries the Heartwood operation binding, `project_id` with the session's project and `operation_id`; without it the service refuses the request with HTTP 403.
+Sessions send requests through the [request tools](#request-tools) on the MCP endpoint, which take the same token and binding.
+A request with a project token is recorded with the channel `agent`, the session and the operation identifier.
+Project tokens send requests only: administrator kinds, session operations and administrator role changes are not request kinds, and a project token decides no request.
+
+`GET /v1/requests/operations/{operation_id}` reports the requester's operation with a `status` of the operation observation: `queued` while the request waits, `completed` when it was approved and applied, `denied`, `cancelled` when the requester withdrew it, and `failed` when it expired or the identifier was never received.
+`POST /v1/requests/withdrawals` takes its own `operation_id` and the `target_operation_id` of the request, withdraws the request while it waits and reports `completed` with the request's state; a repeated withdrawal reports the same, and one request has one withdrawal.
+`GET /v1/requests` lists the waiting requests that the console caller may decide, each marked `stale` with the `current` state when its `basis` changed.
+Each listed request also names its `effects` as submitted and the `decisions` the caller may send: `approve` and `deny` for its decider while it is not stale, and `deny` alone otherwise.
+`POST /v1/requests/{request}/decision` takes `{"decision": "approve"}` or `{"decision": "deny"}`.
+An approval applies the requested operation as the decider's own, checked like a direct operation of the decider, in the transaction that marks the request applied; a stale request answers HTTP 409 with the current state, and its decider can deny it.
+An administrator may deny any waiting request, so the list of an administrator also holds the requests of other people that owners decide, with `deny` alone.
+
+#### Invitations
+
+Members join a project by invitation.
+`member.invite` issues an invitation for a project and a role, and its answer carries `invitation` with the invitation's `id`, the `code` and its `expires_at`; an approved invitation request returns the same `invitation` in the answer to the approval.
+Nothing returns the code again: the request's observation, the request listings and the journal never hold it, and the database keeps only its SHA-256 digest.
+Each invitation requires the recipient's email address and stores its keyed digest.
+The proposal response echoes the submitted address to the requester.
+For a waiting request, the approving decider and the requester can see the address in the console. Session responses and listings for an administrator who may only deny show `email_bound`.
+Decision, withdrawal and expiry remove the address from the stored request and its subsequent responses.
+Removed values are overwritten in the database file.
+The issuer can submit `invitation.replace` with the project and invitation identifier while they retain owner or administrator access.
+For an open invitation, the operation invalidates the previous code and returns the replacement once, with the same identifier, recipient, role and expiry.
+In the response to `invitation.replace`, only the issuer with current authority receives HTTP 409 if the invitation was already redeemed.
+Other callers with permission to manage members receive the same HTTP 404 as for a missing, expired or revoked invitation.
+An invitation is valid for `control.invitations.lifetimeHours`, 72 by default.
+`invitation.revoke` with the `invitation` identifier revokes an open invitation of the project, for its owners and administrators, and `GET /v1/projects/{project}/invitations` lists the open ones to them with their identifier, role, `email_bound`, inviter and expiry, without codes or addresses.
+
+Keycloak imports the chart's `keycloak.verifyEmail` realm setting at first installation.
+With `true`, the realm needs an SMTP server, which the chart does not configure, to send verification mail.
+On a realm with verification mail disabled, a user can redeem an invitation once an administrator or a trusted identity provider has marked their address as verified.
+
+A person who signed in at the console client redeems a code with `POST /v1/invitations/redemption`, which takes `{"code": ...}` with a console token.
+The redemption makes the token's subject a member of the project with the invitation's role, once; a used, expired or unknown code answers HTTP 404, a project token HTTP 403, and a member of the project HTTP 409, which leaves the invitation open.
+Redemption requires a token whose `email` claim matches the named address, compared without regard to case, and whose `email_verified` claim is true.
+A token with a missing, mismatched or unverified address receives HTTP 403.
+Each subject may fail 5 redemptions within 15 minutes; further attempts answer HTTP 429 before the code is looked at and are not journaled.
+The values mode refuses invitations and redemptions.
+
+#### Request Tools
+
+The MCP endpoint `/mcp` also serves platform requests to a session's gateway as an operation service, with the researcher's token exchanged for `heartwood-control`:
+
+| Tool | Role | Takes | Answers |
+|---|---|---|---|
+| `describe_platform_operations` | Capabilities, read-only | `project_id` | `heartwood.platform-operation-capabilities.v1` with the tools and the `request_kinds` the session's researcher may send, each with its deciding role |
+| `propose_platform_change` | Proposal, read-only | `project_id`, `tool`, `arguments` | `heartwood.platform-operation-proposal.v1` with the effects as description and the `platform_change`; it records the proposal as `POST /v1/requests/proposals` does |
+| `submit_platform_change` | Submission | `project_id`, `operation_id`, `change` | `heartwood.platform-operation-observation.v1`: `queued` for a waiting request, `denied` with the reason for a refused one, which stays recorded under the identifier |
+| `get_platform_change` | Observation, read-only | `project_id`, `operation_id` | The observation of the request, the refused submission or the withdrawal, or `failed` for an identifier never received |
+| `withdraw_platform_change` | Cancellation | `project_id`, `operation_id`, `target_operation_id` | `completed`, with a limitation that says whether the request was withdrawn or had been decided before |
+
+The `change` of a submission can request a researcher invitation, a member removal or an allocation within the session's project.
+Role changes, owner invitations and new project requests require a console token.
+An operation identifier used for another change, or observed before its submission, is a tool error.
+Each observation names the session's launch context as `project_context_id`, the request as `backend_operation_ref` and its waiting journal entry as `platform_record_ref`.
+
+The control service writes the request tools into each hosted gateway's deployment manifest as an `[[mcp_destinations]]` entry with the service identifier `heartwood-control`, the selectable tools `submit_platform_change` and `withdraw_platform_change`, `get_platform_change` as observation tool, the operation profile of `describe_platform_operations`, `propose_platform_change` and `withdraw_platform_change`, the platform CA and the token exchange of the planning service.
+A researcher adds it as a research service at `https://heartwood-control.<release namespace>.svc.cluster.local:8443/mcp` and enables its tools; the gateway then shows each request of a worker as a proposal with its platform change, submits it after the researcher approves it, observes it as `queued` until a person decides it in the console, and releases the decision to the worker after a further review.
+The journal entries of such a request carry the gateway's operation identifier and the session, by which they are found.
+
+#### Operation Journal
+
+The service journals the decision on each operation that an authenticated caller sends, in the transaction that decides it, in the operation journal in its database.
+An entry holds its `sequence`, `recorded_at`, the `actor` as researcher identifier, or `platform` for the service's own decisions, the `channel` (`console` for a console token, `cli` for a console token of a command line call that the console names with `X-Heartwood-Interface: cli`, `agent` for a project token, `platform` for the service's own decisions), the `operation`, the `outcome`, the `reason` of a refusal or failure, or the rule of a stop by the platform, the `decision` it completes, the `request` it decides, withdraws or expires, the `operation_id`, `session` and `proposal_sha256` of a request, the `previous_hash` of the entry before it and its own `entry_hash`.
+A refused operation has one entry with the outcome `refused`.
+An invitation's entry records its `invitation` identifier and `email_bound`.
+Replacement and revocation use the kinds `invitation.replace` and `invitation.revoke`.
+The journal available to administrators records successful redemption as `invitation.redeem` with the redeemer as actor, the invitation identifier, the project and the granted role.
+Refused replacements of unavailable invitations use the generic journal reason `no open invitation`.
+These entries omit the recipient address and the code.
+A refused redemption uses the outcome `refused`.
+An invitation that nobody redeems before its lifetime ends uses the outcome `expired`.
+A submitted request has an entry with the outcome `waiting`, whose sequence is the request's identifier in `POST /v1/requests/{request}/decision`; its decision, withdrawal or expiry appends an entry with the outcome of the applied operation, `denied`, `withdrawn` or `expired`, whose `request` names it.
+The `proposal_sha256` of a waiting entry is the SHA-256 digest of the canonical JSON of the request's `heartwood.platform-change.v1`, with an invitation's email address replaced by its keyed digest; it is not the digest that a Heartwood gateway computes over its own review record, and the journal entry and the gateway's records are linked by `operation_id` and `session`.
+Project, role and allocation changes commit with one entry with the outcome `applied`.
+A member removal and a session operation commit an entry with the outcome `accepted` before they act, with the membership removal in the same transaction, and then append a second entry whose `decision` is the sequence of the first and whose outcome is `applied`, `refused` or `failed`.
+An accepted entry without a second entry shows an operation whose outcome was not recorded, for example because the service stopped while it acted.
+The hash is the SHA-256 digest of the entry's canonical JSON with `entry_hash` set to null, computed with the hash chain functions of `heartwood.schemas.hash_chain` that the session audit log also uses.
+The service verifies the whole chain at each start and does not start when an entry was changed or removed or is not a JSON object, and it checks the newest entry before each append, refusing the operation with HTTP 500 when it was changed.
+Entries name researchers by researcher identifier and hold no subject.
+`GET /v1/journal` returns every entry to an administrator's console token.
+
+The journal has these limits:
+
+- It is not signed, so a party that can write the database can replace the whole chain with a consistent one.
+- Nothing records its expected newest entry, so removing the newest entries leaves a chain that verifies.
+- It grows by one refused entry for each refused request of any authenticated caller, without a rate limit, and the service verifies the whole chain at each start and for each `GET /v1/journal`, so both take longer as it grows.
+
+Platform operations, the service's paths, the journal and the console projections name a researcher by a researcher identifier: `r` followed by 32 hexadecimal digits of the HMAC-SHA-256 of the issuer, a zero byte and the subject, under the key in the Secret `heartwood-researcher-ids`.
 So the subject appears neither in these URLs nor in access logs that record them.
 The service finds the subject of an identifier among the members and the holders of sessions.
-For an identifier that names nobody, it lists no projects, refuses a launch and answers a deletion as done.
 Helm generates the key at the first installation, keeps it on upgrades and leaves it in place on `helm uninstall`; a render without cluster access, such as `helm template`, generates a new value.
-Only the control service and the Hub mount it.
-Replacing the key renames every researcher: researchers sign in to the Hub as new users, the earlier users' servers no longer reach their sessions, and the redirect URIs under the earlier identifiers stay registered with the project clients until an operator removes them.
+Only the control service mounts it.
+Replacing the key renames every researcher, so journal entries and other records under the earlier identifiers do not match the new identifiers.
 
 The service serves only HTTPS on port 8443, with a certificate that the platform CA signs for the names of its Service (`heartwood-control`, `heartwood-control.heartwood-platform`, and the `.svc` and `.svc.cluster.local` forms), valid for 825 days and kept on an upgrade like the certificate of Keycloak.
 It checks its certificate files every minute and serves a changed certificate to new connections without a restart; a certificate that does not load with its key leaves the previous one in use.
@@ -135,24 +409,31 @@ A Heartwood gateway reaches its MCP endpoint as the planning service of its `[pl
 
 | Request | Caller | Result |
 |---|---|---|
-| `GET /v1/researchers/{researcher}/projects` | Platform component | The projects that the researcher is a member of |
-| `PUT /v1/researchers/{researcher}/projects/{project}/launch` | Platform component | The session with its namespace, the project client and the launch context; the session is created at the first launch |
-| `DELETE /v1/researchers/{researcher}/projects/{project}/launch` | Platform component | The session, its namespace and its redirect URI are removed |
 | `POST /v1/researchers/{researcher}/projects/{project}/model-key` | Platform operator | A new worker key of the session's model route with the remaining budget, see [Model Route](#model-route) |
 | `POST /v1/projects/{project}/client-secret` | Platform operator | A new secret of the project client, generated by Keycloak and written to the gateway Secrets of the members' sessions; the reply lists the rewritten sessions and those that could not be prepared, see [Recovery and Client Secret Rotation](#recovery-and-client-secret-rotation) |
 | `GET /v1/launch-context` | Heartwood gateway | The launch context of the researcher and project that the token names |
+| `POST /v1/operations` | Platform console | Apply one platform operation, see [Platform Operations](#platform-operations) |
+| `POST /v1/operations/proposals` | Platform console | Review the operation and effects of project creation or an allocation change |
+| `GET /v1/projects` | Platform console | The caller's own projects and sessions, see [Session States](#session-states) |
+| `GET /v1/administration` | Platform console | Projects visible to the caller, with member roles, budgets and offered changes |
+| `GET /v1/journal` | Platform console | The operation journal, to administrators |
+| `POST /v1/invitations/redemption` | Platform console | Join a project with an invitation code, see [Invitations](#invitations) |
+| `GET /v1/projects/{project}/invitations` | Platform console | The project's open invitations, to its owners and administrators |
+| `GET /v1/projects/{project}/request-kinds`, `POST /v1/requests/proposals`, `POST /v1/requests`, `GET /v1/requests/operations/{operation_id}`, `POST /v1/requests/withdrawals` | Platform console or Heartwood gateway | Propose, submit, observe and withdraw a request, see [Platform Requests](#platform-requests) |
+| `GET /v1/requests`, `POST /v1/requests/{request}/decision` | Platform console | List and decide waiting requests |
+| `POST /v1/projects/{project}/membership` | Platform service | `{"member": true}` or `{"member": false}` for the subject that the JSON body names, `{"subject": ...}`, for the data service |
 | `POST /v1/projects/{project}/launch-context` | Platform service | The launch context identifier of the session of the researcher whose subject the JSON body names, `{"subject": ...}`, for the data service and the job service; HTTP 403 for a non-member and 404 without a session |
 | `POST /v1/projects/{project}/job-quotes` | Job service | Price of a runtime profile and run time limit in seconds |
 | `PUT /v1/projects/{project}/job-reservations/{operation}` | Job service | Hold the full price of the limit or refuse admission |
 | `POST /v1/projects/{project}/job-reservations/{operation}/settlement` | Job service | Charge observed seconds and release the hold. Zero seconds releases an unused reservation. |
-| `/mcp`, MCP over streamable HTTP | Heartwood gateway | The read-only tools `get_budgets` and `estimate_workload` |
+| `/mcp`, MCP over streamable HTTP | Heartwood gateway | The read-only tools `get_budgets` and `estimate_workload`, and the [request tools](#request-tools) |
 
-A platform component sends a projected service account token with the audience `heartwood-control`.
-The service verifies it with a TokenReview and accepts the service accounts in `control.serviceCallers`.
-A platform operator sends the same kind of token, and the service accepts it for the rotation only from the service accounts in `control.operatorCallers`.
-A platform service sends the same kind of token for a launch context, and the service accepts it only from the ServiceAccounts of the data service and the job service and from the service accounts in `control.contextCallers`.
+A platform operator sends a projected service account token with the audience `heartwood-control`.
+The service verifies it with a TokenReview and accepts it for the rotations only from the service accounts in `control.operatorCallers`.
+A platform service sends the same kind of token for a membership or a launch context, and the service accepts it only from the ServiceAccounts of the data service and the job service and from the service accounts in `control.contextCallers`.
 A Heartwood gateway sends a Keycloak access token that the project client obtained by token exchange.
 The service verifies its signature, issuer, expiry and type, requires `heartwood-control` as its only audience, and takes the project from the authorized party `hw-proj-<project>` and the researcher from the subject.
+A platform console sends a token with the authorized party `heartwood-console`, verified the same way, which names the person and no project and carries the Keycloak session's `auth_time`.
 Every request is checked against the registry, and the billing binding of a launch context comes from the registry only.
 
 The control service prices synthetic work from the price sheet in the chart value `syntheticPrices`.
@@ -177,15 +458,55 @@ A request without such a token receives HTTP 401, and a request during which the
 Both tools refuse a `project_id` other than the token's project and a researcher without a session in the project, and `estimate_workload` refuses a prediction whose `project_context_id` is not the launch context of that session.
 Every price applies to every project, because `SkuPriceEligibility` must be `{"IsGlobalScope": true}`.
 
+### Platform Console
+
+The chart runs the platform console from the platform services image, on the host `console.host`, behind the Gateway of `control.gateways`.
+`console.host` has no default, and the chart does not render without it.
+Its HTTPRoute attaches to the Gateway's listener `console.listener`; when the chart creates the Gateway, it adds that listener for the host, with a certificate of the platform CA that also names the session hosts.
+The route allows a request 90 seconds, longer than the 60 seconds that the console waits for the control service, because a session launch or deletion takes longer than the data plane's default timeout.
+The data plane verifies the console's serving certificate against the platform CA, as for the session gateways.
+The console is one replica and keeps its sessions in memory, so a restart signs everyone out.
+Its ServiceAccount has no role and no token, and the pod mounts only the client secret of `heartwood-console` and its serving certificate: the console holds no Kubernetes, identity-administration or inference credential.
+
+The console signs people in as the confidential client `heartwood-console` with the authorization code flow and PKCE.
+`/oauth/sign-in` starts a sign-in, and `/oauth/sign-in?fresh=1` starts one that asks for the password within a live Keycloak session.
+The page at `/` loads without the session cookie and asks `GET /api/session` for the signed-in person and the session's CSRF token.
+`POST /api/sign-out` ends the console session and the Keycloak session.
+Once signed in, the page shows the person's projects and sessions from `GET /api/projects` as [system views](../documentation/architecture/views.md#platform-console), with the session state and the startup progress, a link to a running session, and launch, stop and delete, each after a review of its effects and the exact operation.
+Below them, the page lists the requests that wait for the person's decision from `GET /api/requests`, each with its effects, its requester, where it came from (the agent of a session with the session and the operation identifier, the console or the command line) and its times; Approve and Deny open the same review with the requested change and the exact decision, and an approved invitation request shows its code once.
+Project Administration lists the members, roles and budgets of each project visible to the signed-in person.
+Administrators see all projects and can create a registry project or set an inference or compute allocation after reviewing the platform's proposal.
+In values mode, the section displays the registry from the chart and provides no change controls.
+While its tab is visible, the page asks for the projects again every two seconds while a session starts, drains or stops, every ten seconds while one has failed, and every 30 seconds otherwise, and for the requests every 30 seconds and after each decision, so a withdrawn, expired or elsewhere decided request leaves the list; after failed requests it waits 2, 4, 8 and 16 seconds, then 30.
+It asks for the administration view every 30 seconds and after a project or allocation change.
+The console API forwards these requests to the control service with a token that the console exchanges for `heartwood-control`:
+
+| Console request | Control service request |
+|---|---|
+| `GET /api/projects` | `GET /v1/projects` |
+| `GET /api/administration` | `GET /v1/administration` |
+| `POST /api/operations` | `POST /v1/operations` |
+| `POST /api/operations/proposals` | `POST /v1/operations/proposals` |
+| `POST /api/requests/{request}/decision` | `POST /v1/requests/{request}/decision` |
+| `GET /api/requests` | `GET /v1/requests` |
+
+A browser sends the session cookie, and each `POST` also needs the console's `Origin`, a JSON body and the CSRF token in `X-Heartwood-CSRF`.
+The command line client sends `Authorization: Bearer` with a token of a device sign-in with the scope `svc-console`, whose `aud` is exactly `heartwood-console`.
+The console forwards such a call with `X-Heartwood-Interface: cli`, so the journal records the channel `cli`; the control service accepts that header only with a console token.
+`heartwood platform` is that client: it lists projects, sessions and waiting requests, launches, stops and deletes a session and decides a request, each after the person confirms the printed proposal at a terminal; see [Platform Sessions and Requests](../documentation/reference/cli.md#platform-sessions-and-requests).
+A refusal of the [recent sign-in bound](#platform-operations) reaches the caller with `sign_in_url`, the console's fresh sign-in; for a browser session the console first refreshes its tokens and asks the control service once more.
+[Platform Console](../documentation/operate/security.md#platform-console) on the security page describes the cookies, the checks and their limits.
+
 ### Budgets
 
 Each project has one budget for each category of its work, `inference` and `compute`, with the amount that `projects[].budgets` allocates to it in the currency of the price sheet.
 The service keeps the budgets in its database together with the reservations of running work and the spending of settled work.
 A budget's available amount is its allocation minus its reservations and its spending.
-The service sets the allocations to the chart values at each start, so a changed value changes the availability of the budget, and a budget that is no longer listed has nothing allocated.
+In the values mode the service sets the allocations to the chart values at each start, so a changed value changes the availability of the budget, and a budget that is no longer listed has nothing allocated.
+In the managed mode the chart values seed the allocations at the first start, and an administrator changes them with `allocation.set`.
 
 A session reserves `control.inference.sessionReservation` of its project's inference budget at its first launch, or the available amount when less is left, and keeps the reservation until it is deleted.
-A launch of a session without a reservation is refused with HTTP 409 when the budget has nothing available, before anything is provisioned, and the Hub refuses the start.
+A launch of a session without a reservation is refused with HTTP 409 when the budget has nothing available, before anything is provisioned.
 Each reservation is one database transaction that checks the available amount, so concurrent launches cannot reserve more than a budget holds.
 Deleting a session settles its reservation: the service records what the session incurred, also when it exceeds the reservation, and releases the rest.
 
@@ -196,7 +517,7 @@ Reading the budgets reserves nothing and admits no work.
 ### Project Clients
 
 At a launch the service creates the Keycloak client `hw-proj-<project>` unless it exists: a confidential client with the authorization code flow and standard token exchange, without direct access grants and without a service account, and with the optional scopes `svc-control`, `svc-data` and `svc-jobs`.
-It adds the redirect URI of the researcher's gateway, `https://<researcher>.<project>.<hub.projectDomain>/user/<researcher>/<project>/oauth_callback`, and serializes the updates of one client, because Keycloak replaces the whole client on an update.
+It adds the redirect URI of the session's gateway, `https://<session>.<control.gateways.sessionDomain>/oauth_callback`, and serializes the updates of one client, because Keycloak replaces the whole client on an update.
 Its Keycloak role `manage-clients` covers every client of the realm.
 
 ### Permitted Data
@@ -216,7 +537,7 @@ These pods trust only the platform CA, so a driver installation that labels its 
 A Mountpoint pod created before a CA rotation keeps the previous certificate until the driver recreates it.
 When a project has a mounted dataset, the chart needs Kubernetes 1.36 or later, which serves the `admissionregistration.k8s.io/v1` MutatingAdmissionPolicy API, and an existing `mount-s3` namespace; the installation fails without either.
 
-The launch API selects the project's configured version for members. An optional `dataset=<id>@<version>` query parameter requires that exact selection. A session receives the version at `/data` through a read-only claim. Reapplying a changed configuration restarts control, which removes sessions whose membership or version grant expired. The session namespace owns the static volume. Namespace deletion retires the claim and volume while the underlying objects remain in the project bucket. Projects without a mount grant use the catalog copy path. Batch tasks stage their declared inputs.
+A launch gives a member's session the project's configured version. A session receives the version at `/data` through a read-only claim. Reapplying a changed configuration restarts control, which removes sessions whose membership or version grant expired. The session namespace owns the static volume. Namespace deletion retires the claim and volume while the underlying objects remain in the project bucket. Projects without a mount grant use the catalog copy path. Batch tasks stage their declared inputs.
 
 The chart loads the synthetic datasets in `files/datasets/`, and the cluster tests write further synthetic objects into the project buckets.
 The platform is not set up for controlled, sensitive or identifiable data, and such data must not be loaded into it.
@@ -242,8 +563,10 @@ The service serves only HTTPS on port 8443, with a certificate that the platform
 | `/mcp`, MCP over streamable HTTP | Heartwood gateway | The read-only catalog tools `list_datasets`, `list_objects`, `resolve_object` and `get_operation` |
 
 A Heartwood gateway sends a Keycloak access token that the project client obtained by token exchange for the audience `heartwood-data`, verified like the tokens of the control service.
-The project comes from the token: an object of another project does not exist for the caller and receives HTTP 404, and a researcher whom `projects[].members` does not list receives HTTP 403.
-The control service sends a projected service account token with the audience `heartwood-data`, which the data service verifies with a TokenReview, and names the researcher and the project, whose membership the data service checks.
+The project comes from the token: an object of another project does not exist for the caller and receives HTTP 404, and a researcher who is not a member of the project receives HTTP 403.
+The control service sends a projected service account token with the audience `heartwood-data`, which the data service verifies with a TokenReview, and names the researcher and the project.
+The data service asks the control service's registry for the membership on every call of the DRS endpoints, and each catalog tool asks it for the launch context, which it refuses to a non-member, so a removed member is refused while their token is valid; when the control service is unavailable, the DRS endpoints answer HTTP 502 and the catalog tools answer with a tool error.
+A volume plan names a researcher whose membership the control service checked under the session's lock during the launch, so the data service does not ask the control service back.
 
 A URL is a presigned S3 request of the data service's versitygw account `heartwood-data`, signed for one object and the method `GET`.
 It stays valid for 300 seconds, which covers starting the copy pod, plus one second for each MiB of the object, up to one hour.
@@ -279,8 +602,8 @@ At each launch the control service fills the session's project data volume with 
 
 A launch with an unchanged catalog reuses the filled claim.
 The claim carries the labels `heartwood.platform/session` and `heartwood.platform/project` and the annotation `heartwood.platform/content-sha256`.
-The reply to the launch and `launch.json` name it in `project_data` with its UID, its content digest, the mount path `/data` and the number of objects.
-The gateway's deployment manifest declares it in `[worker.project_data]` with the project of the launch context, so the gateway attaches it read-only to each worker and admission checks it; the default worker policy in `hub.worker.policy` lists `/data` read-only.
+`launch.json` names it in `project_data` with its UID, its content digest, the mount path `/data` and the number of objects.
+The gateway's deployment manifest declares it in `[worker.project_data]` with the project of the launch context, so the gateway attaches it read-only to each worker and admission checks it; the default worker policy in `control.worker.policy` lists `/data` read-only.
 A project without datasets has no project data volume.
 Until they expire, the URLs of a plan are readable by the ServiceAccount `openshell-certgen` of the OpenShell certificate Job, which reads Secrets of the session namespace, and by cluster administrators.
 The admission policy `heartwood-project-data-copy` keeps the label `heartwood.platform/role=project-data-copy`, which admits a pod to versitygw, to the pods that the Job controller creates for the control service's copy Jobs.
@@ -428,11 +751,10 @@ At each launch the control service brings the namespace `hw-s-<session>` to the 
 7. It creates the ServiceAccount `hw-gw-<session>` in `heartwood-sessions` and waits until the OpenShell gateway is ready.
 8. It gives the session its keys of the model route, see [Model Route](#model-route), and replaces the Secret `hw-gw-<session>`.
 
-The Secret `hw-gw-<session>` holds the gateway's deployment manifest `deployment.toml`, a `kubeconfig` for the session namespace that authenticates with the pod's ServiceAccount token, the worker policy `worker-policy.json`, the launch context `launch-context.json`, `launch.json`, the secret of the project client, the OpenShell client certificate, key and CA certificate, the platform CA certificate `platform-ca.crt`, the deployment's actor key `actor-key`, the session's discovery key `model-discovery-key`, and the gateway's serving key and certificate `gateway-tls.key` and `gateway-tls.crt`.
-`launch.json` is the reply to the launch request: the session, the launch context, the namespace with its UID, the UID of `kube-system`, the gateway ServiceAccount and the OpenShell endpoint.
-The reply carries no credential.
+The Secret `hw-gw-<session>` holds the gateway's deployment manifest `deployment.toml`, a `kubeconfig` for the session namespace that authenticates with the pod's ServiceAccount token, the worker policy `worker-policy.json`, the launch context `launch-context.json`, `launch.json`, the secret of the project client, the OpenShell client certificate, key and CA certificate, the platform CA certificate `platform-ca.crt`, the deployment's actor key `actor-key`, the session's discovery key `model-discovery-key`, the gateway's serving key and certificate `gateway-tls.key` and `gateway-tls.crt`, and `activity-ca.crt`, the authority of the control service's client certificate, which the activity listener trusts.
+`launch.json` names the session, the launch context, the namespace with its UID, the UID of `kube-system`, the gateway ServiceAccount and the OpenShell endpoint, and carries no credential.
 
-Deleting the launch removes the session's subject from `heartwood-openshell-node-reader`, the ServiceAccount and Secret `hw-gw-<session>`, and the namespace with everything in it.
+Deleting the session removes the session's subject from `heartwood-openshell-node-reader`, the ServiceAccount and Secret `hw-gw-<session>`, and the namespace with everything in it.
 
 The API server addresses of the egress policy come from `sessions.apiServer`.
 When that list is empty, Helm reads the address of the Service `kubernetes` and its endpoints from the cluster at installation, and rendering without a cluster fails.
@@ -441,106 +763,51 @@ A launch and a deletion of the same researcher and project run one after the oth
 The certificates and the key of a session do not rotate while the session exists.
 The control service reads the pods of every session namespace.
 
-### JupyterHub
-
-The chart depends on the Zero to JupyterHub chart 4.4.5, and the chart tests compare the SHA-256 digest of its archive `charts/jupyterhub-4.4.5.tgz` with the digest that the chart repository index lists for it.
-The Hub, the proxy `proxy-public` and the idle culler run in `heartwood-platform`; the chart's own RBAC, user scheduler, image pullers, placeholders and network policies are off.
-`files/hub/heartwood_hub.py` configures the Hub, which loads it from its `jupyterhub_config.d` directory and reads its settings from the ConfigMap `heartwood-hub` on each spawn.
-A change of that file takes effect after the Hub restarts.
-
-Researchers sign in to the Hub through Keycloak with the client `heartwood-hub`, whose secret Helm generates into the Secret `heartwood-hub-keycloak`.
-The Hub trusts the platform CA alone for Keycloak and the control service, without the certificate directory that libcurl reads by default, and its user name is the researcher identifier of the subject of the researcher's sign-in.
-Every account of the realm may sign in; the control service decides which projects a researcher may start.
-
-The proxy serves researchers only over HTTPS, on port 443 of the Service `proxy-public`, with the certificate in the Secret `proxy-tls`.
-The chart signs that certificate with the platform CA for the names of the Services `proxy-public` and `proxy-api`, in the same four forms as Keycloak's, and for the host of `hub.publicOrigin`, which must be an `https` origin with a DNS host name.
-Configure wildcard DNS for `*.<project>.<hub.projectDomain>` for each registered project to resolve to the public proxy on port 443.
-The proxy certificate includes each of these wildcard names, and the Hub routes each named server on its researcher and project host.
-Use a dedicated project DNS zone with no shared cookie domain with the Hub or identity provider.
-The Hub uses host-prefixed authentication cookies.
-A change of these names or of the platform CA replaces the certificate at the next upgrade.
-The proxy reads its certificate when it starts, so restart it after such a change with `kubectl rollout restart deployment/proxy --namespace heartwood-platform`.
-The kind cluster configures CoreDNS for the synthetic zone `projects.heartwood.test`.
-When changing a project domain or moving from shared paths, withdraw browser access during the change.
-Keep the session volumes, stop the old gateway processes, and remove obsolete redirect URIs from the project clients.
-Restart the control service, Hub and proxy with the new configuration before reopening access.
-Relaunching a named server registers its new callback and requires a new gateway sign-in.
-The Service has no HTTP port, and no connection reaches the proxy's HTTP port, which would only redirect to HTTPS.
-The proxy serves its API on port 8001 over HTTPS with the same certificate, and the Hub calls it at `proxy-api` trusting the platform CA alone.
-Clients of the proxy, such as the cluster tests, verify it against the platform CA, and a researcher's browser opens it only when it trusts the platform CA.
-The proxy forwards requests to the Hub on port 8081 and to the gateways on port 8888 over TLS.
-It verifies both against the platform CA alone and presents its own certificate as a client certificate, which `proxy-tls` carries with the CA certificate `ca.crt`.
-The proxy forwards the researcher's `Host` header unchanged, and a module that `NODE_OPTIONS` preloads makes it verify each certificate against the host of the route's target.
-
-The Hub serves port 8081, its pages and its API, only over TLS with the certificate in the Secret `hub-tls`, which the chart signs with the platform CA for the names of the Service `hub` and for `localhost`.
-`files/hub/heartwood_hub.py` passes the certificate, its key and the platform CA to JupyterHub through the key, certificate and CA settings of its internal TLS.
-JupyterHub then requires a client certificate of the platform CA on that port; the configuration replaces JupyterHub's TLS context, which would also trust the certificate authorities of the Hub image's system store.
-JupyterHub's full internal TLS mode stays off: it creates certificate authorities of its own, and KubeSpawner then creates a Secret and a Service for each server.
-The idle culler in the Hub's pod reaches the Hub at `localhost` with the Hub's certificate.
-kubelet cannot present a client certificate, so the Hub has no liveness or readiness probe; the start hook of its container waits up to 300 seconds until the Hub answers over TLS, so the pod becomes ready only then.
-kubelet does not restart a Hub that stops answering after it started.
+### Gateway Pods
 
 Each gateway serves HTTPS on port 8888 with its own certificate.
-A gateway pod has the host name `hw-gw-<session>` under the headless Service `hw-gateways` in `heartwood-sessions`, and the proxy and the Hub reach it as `hw-gw-<session>.hw-gateways.heartwood-sessions.svc.cluster.local`.
+A gateway pod has the host name `hw-gw-<session>` under the headless Service `hw-gateways` in `heartwood-sessions`, and the Gateway data plane and the control service reach it as `hw-gw-<session>.hw-gateways.heartwood-sessions.svc`.
 At each start, an init container of the control service creates an issuing CA that the platform CA signs, valid for at most 825 days and no longer than the platform CA.
-Its name constraints permit only DNS names under `hw-gateways.heartwood-sessions.svc` and `hw-gateways.heartwood-sessions.svc.cluster.local` and no IP address, and its extended key usage permits only server certificates, so TLS clients reject a certificate that it signs for another name, and the Hub rejects one that it signs as a client certificate.
+Its name constraints permit only DNS names under `hw-gateways.heartwood-sessions.svc` and `hw-gateways.heartwood-sessions.svc.cluster.local` and no IP address, and its extended key usage permits only server certificates, so TLS clients reject a certificate that it signs for another name or as a client certificate.
 Only that init container mounts the key of the platform CA; it writes the issuing CA into a memory volume of the control service's pod, and a restart of the control service creates a new one.
 At each launch of a session, the control service signs a new key and certificate for the gateway's two names, valid for 30 days, and writes them with the issuing CA's certificate into the session's Secret, so a relaunch replaces them.
-The idle culler stops a server 27 days after its start, whether or not it is used, and its next start receives a new certificate.
+The maximum duration of [Hosted Gateways](#hosted-gateways) stops a gateway while its certificate is valid.
 
-Each project of a researcher is one named server whose name is the project.
-The spawn form offers a server only the project of its name, after the Hub asks the control service for the researcher's projects with a projected token of the audience `heartwood-control`.
-Before each start the Hub asks the control service to prepare the session, and it refuses the start when the researcher is not a member of the project.
-It then starts the gateway pod in `heartwood-sessions` with the ServiceAccount `hw-gw-<session>`, the session label, the volume claim `hw-home-<session>` and the hosted gateway image.
+The control service starts the gateway pod in `heartwood-sessions` with the ServiceAccount `hw-gw-<session>`, the session label, the volume claim `hw-home-<session>` and the hosted gateway image.
 The init container runs `heartwood-hosted-configure`, which copies the Secret `hw-gw-<session>` into a memory volume with owner-only files, registers the session's OpenShell gateway with its client certificate, and creates the research and state directories on the claim.
-The gateway mounts the copies read-only at `/etc/heartwood/deployment` and the registration at `/etc/heartwood/native` from the memory volume, and the research and state directories at `/research` and `/var/lib/heartwood` from the claim; `templates/_hub.tpl` lists these mounts.
-The gateway serves `heartwood gateway serve` with `identity-proxy` ingress under `/user/<researcher>/<project>`, and accepts proxied requests only from `hub.trustedProxySources`.
+The gateway mounts the copies read-only at `/etc/heartwood/deployment` and the registration at `/etc/heartwood/native` from the memory volume, and the research and state directories at `/research` and `/var/lib/heartwood` from the claim; the admission policy `heartwood-control-gateways` checks these mounts.
+The gateway serves `heartwood gateway serve` with `identity-proxy` ingress at the root of its session host, and accepts proxied requests only from `control.gateways.trustedProxySources`.
 The gateway's deployment manifest binds the subject itself, which the gateway compares with the subject of each token.
 The gateway records an actor derived from the issuer and the subject under the deployment's actor key, as [Researcher Identity](../documentation/operate/security.md#researcher-identity) describes.
 Helm generates that key at the first installation into the Secret `heartwood-actor-key`, keeps it on upgrades and leaves it in place on `helm uninstall`; a render without cluster access, such as `helm template`, generates a new value.
 The control service reads the key when it starts and copies it into each gateway's Secret as `actor-key`.
 Back up the Secret with the deployment's other credentials: a lost or replaced key gives every researcher new actors that nothing links to earlier records.
-After replacing the key, restart the control service; a gateway keeps recording under the earlier key until its server starts again, which writes the new key into its Secret.
+After replacing the key, restart the control service; a gateway keeps recording under the earlier key until its next stop and launch, which writes the new key into its Secret.
 
 The control service writes the gateway's deployment manifest into the Secret: the identity of the researcher and the project client, the worker on the Kubernetes driver in the session namespace, the model route, and the control service as the `[planning]` service.
-`hub.worker` sets the worker image and its sandbox policy, and `hub.modelRoute` the model route of the worker, see [Model Route](#model-route).
+The `[identity]` table carries `control.sessionCheckSeconds`, 30 by default and 5 in `values-kind.yaml`, the interval at which the gateway asks Keycloak whether its browser sign-ins still hold, as [Sign-In Checks](../documentation/operate/security.md#sign-in-checks) describes.
+`control.worker` sets the worker image and its sandbox policy, and `control.modelRoute` the model route of the worker, see [Model Route](#model-route).
 The OpenShell gateway admits a worker with the digest of its effective policy, which covers the endpoint of the route's provider and the identity of the provider in the session's OpenShell gateway.
 At each start of the gateway pod, the init container runs `heartwood-hosted-policy`: it creates a sandbox with the worker image, the policy and the provider, writes the digest of its admission into the manifest's `[worker]` table and removes the sandbox, so the gateway admits only workers of that policy.
 The digest is learned from the session's own OpenShell gateway, which is trusted for the session: the check then shows that every worker runs with the effective policy of the probe, and the policy file is checked against the manifest's `policy_file_sha256` first.
 
-The idle culler stops a server after `jupyterhub.cull.timeout` seconds without traffic through the proxy.
-The server's volume claim, the session namespace and the OpenShell gateway stay, and the next start runs the same session; the researcher signs in again, because tokens live in the gateway's memory only.
-Deleting a named server deletes the session at the control service and the server's volume claim.
-
-The Role `heartwood-hub-spawner` in `heartwood-sessions` grants the Hub what KubeSpawner needs: pods `create`, `delete`, `list` and `watch`, volume claims `create`, `delete` and `get`, and events `list` and `watch`.
-It grants no access to Secrets or Services; KubeSpawner touches Secrets and Services only with JupyterHub's internal TLS mode or per-server Services, which the chart leaves off.
-The Hub remains a trusted platform component: it can start the gateway of any session with that session's ServiceAccount and Secret, and delete pods and volume claims in `heartwood-sessions`.
-
-`heartwood-hub-pods` applies to the Hub's ServiceAccount in `heartwood-sessions`:
-
-- A pod carries its session label and the role label `hosted-gateway`, uses the ServiceAccount `hw-gw-<session>` of that session, and has the host name `hw-gw-<session>` under the Service `hw-gateways`.
-- A pod runs one init container and one container of `images.hostedGateway`; the init container runs only `heartwood-hosted-configure`, and the container only `heartwood gateway serve` with the fixed arguments above.
-- A pod carries only the labels of a JupyterHub server and its session labels, and only annotations under `hub.jupyter.org/`.
-- A pod mounts only its session's Secret, a memory volume, a temporary volume, the volume claim `hw-home-<session>` and the standard ServiceAccount token volume, and each container mounts exactly the volumes, paths and subdirectories of the layout above, so only the init container mounts the Secret and the copies stay in the memory volume.
-- A pod sets only environment variables of the names that JupyterHub and KubeSpawner use and `HOME`, with literal values, has no lifecycle hook, no exec probe, no probe of another host and the default termination message, and resolves names through the cluster's DNS only.
-- A pod runs as user `10001` without host access, with the default seccomp profile, a read-only root file system and no capabilities.
-- A volume claim is named `hw-home-<session>` and names no data source, volume or selector.
+A stopped session keeps its volume claim, its namespace and its OpenShell gateway, and the next launch runs the same session; the researcher signs in again, because tokens live in the gateway's memory only.
 
 `heartwood-sessions` enforces the restricted Pod Security Standard.
 
 ### Recovery and Client Secret Rotation
 
-A session's state lives on the server's volume claim and in the control service's registry, so a gateway pod that fails, a Hub that restarts and a control service that restarts leave it intact.
-A Hub restart keeps running gateways and their routes: the Hub leaves its servers running when it stops, and the proxy runs in its own pod.
-After a failed gateway pod, the researcher starts the server again and signs in again.
+A session's state lives on its volume claim and in the control service's registry, so a gateway pod that fails and a control service that restarts leave it intact.
+At its start the control service applies the Service and route of every running gateway again without touching its pod, so a running gateway keeps serving across the restart.
+The service stops a failed gateway pod at its next check, and the researcher launches the session again and signs in again.
 
 The client secret of a project is rotated through the control service by a platform operator, whose ServiceAccount `heartwood-operator` has no Kubernetes rights.
 `control.operatorCallers` lists the accounts that may rotate; no other caller may.
 `POST /v1/projects/<project>/client-secret` replaces the secret in Keycloak, which then refuses the previous one, and writes the new secret into the Secret `hw-gw-<session>` of every session of a current member of the project.
-It answers with the rewritten sessions and with the sessions it could not prepare, whose Secrets keep the previous secret until the next start of their server writes them again.
+It answers with the rewritten sessions and with the sessions it could not prepare, whose Secrets keep the previous secret until the next launch of their session writes them again.
 A project without a client, because nobody has launched in it yet, has nothing to rotate and receives HTTP 409.
 A former member's session keeps the previous secret, which Keycloak refuses.
-A running gateway keeps the tokens it exchanged before the rotation until they expire; afterwards its exchanges fail, and the researcher's sign-in ends when the gateway can no longer refresh it, until its server starts again.
+A running gateway keeps the tokens it exchanged before the rotation until they expire; afterwards its exchanges fail, and the researcher's sign-in ends when the gateway can no longer refresh it, until its next stop and launch.
 Deleting the gateway pods of the listed sessions ends them at once.
 
 ```bash
@@ -603,7 +870,7 @@ inference:
 ```
 
 Each name needs input and output token prices in `syntheticPrices`, and LiteLLM needs egress to the provider's endpoints.
-The models of a deployment and their data handling are the operator's choice; the route records their declared data handling in `hub.modelRoute.dataHandling`.
+The models of a deployment and their data handling are the operator's choice; the route records their declared data handling in `control.modelRoute.dataHandling`.
 
 At its first launch a session gets one virtual key for its workers.
 The key lists the route's models and only the routes `/v1/chat/completions` and `/v1/models`, so it cannot read other keys, the models' addresses or their health.
@@ -614,12 +881,12 @@ This holds while each request's reported usage stays within its model's `maxInpu
 LiteLLM accepts only the request fields that the Heartwood worker sends and a few sampling fields, refuses a query string and every `x-litellm-` header except the conversation's `x-litellm-session-id`, gives a worker request without an output limit the model's `maxOutputTokens`, and refuses with HTTP 400 one that asks for more, for more than one choice, or sets another field such as `extra_body`; the input limit rests on the provider's context window.
 Prices that apply other rates to the same tokens, such as cache writes, service tiers or per-call tool fees, and reasoning tokens that a provider bills outside the output limit can also take a request above its declared worst case.
 A session whose project has no more than that cost available is refused.
-The control service creates the provider `hub.modelRoute.provider` in the workspace `research` of the session's OpenShell gateway with the key, through the pinned OpenShell command-line tool in the platform services image, and records the key’s SHA-256 hash with the provider ID and resource version. On relaunch it verifies the recorded binding and the profile workspace before repairing a changed route profile.
-The provider's profile allows the key only in `POST` requests to LiteLLM's chat completions endpoint from `hub.modelRoute.binaries` of the worker image; a worker that attaches the provider sees a placeholder in `hub.modelRoute.placeholderEnv`.
-OpenShell identifies a program by the path that its links resolve to, so `hub.modelRoute.binaries` names the worker image's interpreter by that path, which depends on the architecture; `deploy/qualify-kubernetes-worker.py images` reports it as `worker_interpreter`, and the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) installs the chart with it.
-The value has no default, and the chart refuses to render without it, or with the stand-in program `/agnhost` of `values-kind.yaml` together with another `hub.worker.image`.
+The control service creates the provider `control.modelRoute.provider` in the workspace `research` of the session's OpenShell gateway with the key, through the pinned OpenShell command-line tool in the platform services image, and records the key’s SHA-256 hash with the provider ID and resource version. On relaunch it verifies the recorded binding and the profile workspace before repairing a changed route profile.
+The provider's profile allows the key only in `POST` requests to LiteLLM's chat completions endpoint from `control.modelRoute.binaries` of the worker image; a worker that attaches the provider sees a placeholder in `control.modelRoute.placeholderEnv`.
+OpenShell identifies a program by the path that its links resolve to, so `control.modelRoute.binaries` names the worker image's interpreter by that path, which depends on the architecture; `deploy/qualify-kubernetes-worker.py images` reports it as `worker_interpreter`, and the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) installs the chart with it.
+The value has no default, and the chart refuses to render without it, or with the stand-in program `/agnhost` of `values-kind.yaml` together with another `control.worker.image`.
 Each launch also gives the session a new discovery key, which may only list the route's models; the previous key stays valid for a gateway started before the launch, and the key before it is deleted.
-The gateway lists models with it through the model connection `hub.modelRoute.profileId` of its manifest, trusting the platform CA alone, and the manifest declares each model's limits and tool support.
+The gateway lists models with it through the model connection `control.modelRoute.profileId` of its manifest, trusting the platform CA alone, and the manifest declares each model's limits and tool support.
 At a later launch the worker key keeps its budget and gets the route's current models, so a model removed from `inference.models` is refused from then on; a session whose OpenShell gateway lost the provider gets a rotated key.
 Only the gateway's answer that the provider is not found counts as a lost provider.
 While the tool cannot connect to the session's OpenShell gateway, as right after the gateway starts or restarts, the control service repeats the request with pauses that grow from half a second to eight seconds, for at most 60 seconds; a gateway it cannot reach in that time, or any other failure of the lookup, fails the launch with HTTP 502 and leaves the session's key unchanged.
@@ -657,21 +924,21 @@ Its health and model list answer without the key, so the network policy admits o
 The model is a model of the route, listed in `inference.models` with the name `inference.localModel.alias`, `api_base` `https://llama-server.<namespace>.svc.cluster.local:8443/v1` and `apiKeySecret` `{name: llama-server, key: api-key}`.
 When the runtime is not running, LiteLLM answers the model's requests with an error.
 
-`values-kind.yaml` serves the tinygemma3 test model with a 33,792-token context for local route and outage tests.
+`values-kind.yaml` serves the TinyGemma test model for local route and outage tests with a 32,768-token runtime context, a 28,672-token input limit, and a 64-token reply limit.
 
 ### Network Policies
 
 The namespaces `heartwood-platform` and `heartwood-sessions` deny ingress by default, and each namespace `hw-jobs-<project>` denies ingress and egress apart from the allowances in [Job Executors](#job-executors).
 PostgreSQL accepts connections from Keycloak and LiteLLM.
-Keycloak accepts connections from `heartwood-sessions`, from the Hub, from the control service, from the job service and from its bootstrap Job.
-The control service accepts connections from `heartwood-sessions`, from the Hub and from the job service.
+Keycloak accepts connections from `heartwood-sessions`, from the control service, from the job service and from its bootstrap Job.
+The control service accepts connections from `heartwood-sessions`, from the job service and from the console.
 LiteLLM accepts connections on port 4000 from the control service, from the supervisors of session sandboxes and from the gateway pods in `heartwood-sessions`, and the synthetic model and `llama-server` accept connections from LiteLLM.
 versitygw accepts connections from its bootstrap Job, from the hook Jobs `heartwood-jobs-store` and `heartwood-bucket-policies`, from the data bootstrap Job, from the job service, from Funnel workers in namespaces with the label `heartwood.platform/jobs` and from pods with the label `heartwood.platform/role=project-data-copy` in session namespaces.
-Keycloak also accepts connections from the data service.
+Keycloak also accepts connections from the data service and the console.
 The data service accepts connections from `heartwood-sessions` and from the control service, and the control service also accepts connections from the data service.
 The policy `heartwood-jobs` lets the job service accept connections on port 8443 from `heartwood-sessions` only.
-The proxy accepts researchers' HTTPS connections on port 8443 from anywhere and configuration from the Hub on port 8001, and the Hub accepts TLS connections from the proxy.
-A gateway pod accepts connections on port 8888 from the proxy and the Hub, so gateways reach each other only through the proxy, where each gateway verifies its researcher.
+A gateway pod accepts connections on port 8888 only from the pods of the Gateway data plane that `control.gateways.dataPlane` selects, and on its activity port 8444 only from the control service, so gateways reach each other only through the data plane, where each gateway verifies its researcher.
+The console accepts connections on port 8443 only from the same data plane pods, and connects only to DNS, Keycloak and the control service.
 
 ### Session Roles and Admission Policies
 
@@ -681,7 +948,7 @@ RBAC cannot name namespaces that are created at run time, so ValidatingAdmission
 
 `heartwood-control-scope` applies to the ServiceAccount `heartwood-control`:
 
-- It writes only in session namespaces, ServiceAccounts and Secrets named `hw-gw-<session>` in `heartwood-sessions`, the subjects of the ClusterRoleBinding `heartwood-openshell-node-reader`, and token reviews.
+- It writes only in session namespaces, ServiceAccounts and Secrets named `hw-gw-<session>` in `heartwood-sessions`, pods, Services, routes and BackendTLSPolicies named `hw-gw-<session>` and volume claims named `hw-home-<session>` there, the subjects of the ClusterRoleBinding `heartwood-openshell-node-reader`, and token reviews.
 - It creates and deletes only namespaces named `hw-s-<session>`, and a new one carries the label `heartwood.platform/session` and `pod-security.kubernetes.io/enforce=restricted`, at the latest version of that standard.
 - It writes only Secrets of the type `Opaque`.
 - A RoleBinding pairs a fixed ClusterRole with its only allowed subject:
@@ -716,6 +983,26 @@ The policy expects the Job controller to act as the ServiceAccount `kube-system:
 `heartwood-session-services` applies to every Service in a namespace that carries the label `heartwood.platform/session`:
 the Service has the type `ClusterIP` and no external address.
 
+Two further policies apply in `heartwood-sessions`.
+`heartwood-control-gateways` applies to the pods and volume claims of the ServiceAccount `heartwood-control`:
+
+- A pod is named `hw-gw-<session>`, carries its session label and the role label `hosted-gateway`, uses the ServiceAccount `hw-gw-<session>` of that session, and has the host name `hw-gw-<session>` under the Service `hw-gateways`.
+- A pod carries only its session labels and no annotation.
+- A pod runs one init container and one container of `images.hostedGateway`; the init container runs only `heartwood-hosted-configure`, and the container only `heartwood gateway serve`, which serves its manifest at the root of `https://<session>.<control.gateways.sessionDomain>` with the fixed arguments of [Gateway Pods](#gateway-pods).
+- A pod mounts only its session's Secret, a memory volume, a temporary volume, the volume claim `hw-home-<session>` and the standard ServiceAccount token volume, and each container mounts exactly the volumes, paths and subdirectories of that layout, so only the init container mounts the Secret and the copies stay in the memory volume.
+- A pod sets only the environment variable `HOME`, with a literal value, uses no host port, has no lifecycle hook, no exec probe, no probe of another host and the default termination message, and resolves names through the cluster's DNS only.
+- A pod runs as user `10001` without host access, with the default seccomp profile, a read-only root file system and no capabilities.
+- A volume claim is named `hw-home-<session>` and names no data source, volume or selector.
+
+`heartwood-session-routes` applies to every principal:
+
+- A route is named `hw-gw-<session>`, carries the one host `<session>.<control.gateways.sessionDomain>`, attaches to the listener `control.gateways.gateway.listener` of the installation's Gateway and to no default Gateway, has one rule with the path match `/` and no header, query or method match, no filter, and one backend, the Service `hw-gw-<session>` of the same namespace at port 8888.
+- A BackendTLSPolicy is named `hw-gw-<session>`, targets the Service `hw-gw-<session>`, and verifies the host name `hw-gw-<session>.hw-gateways.heartwood-sessions.svc` against the ConfigMap `platform-ca` alone.
+- A Service of the control service is named `hw-gw-<session>` and selects only that session's gateway pod at port 8888.
+- The control service creates its Services, routes and BackendTLSPolicies without annotations and changes none of those that another party set later, and its Services name no application protocol.
+  A mutating webhook that adds annotations to these objects at their creation makes the rule refuse them.
+- No Gateway API object other than an HTTPRoute or a BackendTLSPolicy is admitted, so neither another route kind nor a ReferenceGrant, which would let routes of other namespaces reach these Services.
+
 ### OpenShell Objects
 
 `tools/render_openshell.py` renders the OpenShell chart 0.1.9, pinned by the SHA-256 digest of its archive, with the values in `tools/openshell-values.yaml`, and writes `files/openshell-session.json`.
@@ -735,7 +1022,7 @@ uv run python ../tools/render_openshell.py --check  # compares it with a fresh r
 
 ### Published Image Values
 
-`tools/publish_images.py values` writes `chart/heartwood-platform/values-published.yaml`, which pins the [published images](../documentation/operate/platform-requirements.md#published-images) of one main-branch commit by digest: `images.platformServices`, `images.openshellGateway`, `images.hostedGateway`, `images.modelRuntime`, `images.funnel`, `images.litellm`, `hub.worker.image`, `sessions.stagingImages` and the worker's interpreter in `hub.modelRoute.binaries`.
+`tools/publish_images.py values` writes `chart/heartwood-platform/values-published.yaml`, which pins the [published images](../documentation/operate/platform-requirements.md#published-images) of one main-branch commit by digest: `images.platformServices`, `images.openshellGateway`, `images.hostedGateway`, `images.modelRuntime`, `images.funnel`, `images.litellm`, `control.worker.image`, `sessions.stagingImages` and the worker's interpreter in `control.modelRoute.binaries`.
 Pass it after the cluster's values file, for example `--values values-gke.yaml --values values-published.yaml`.
 The file is written and changed only in a reviewed change after a Native Qualification run on the main branch published the images, within the 90 days for which the run keeps its record:
 
@@ -786,7 +1073,8 @@ python3 reference-platform/tools/prepare_funnel.py "${TMPDIR:-/tmp}/funnel-conte
 
 The [Reference Platform workflow](../.github/workflows/reference-platform.yml) runs the cloud boundary check, the offline OpenTofu checks, the platform service checks, the chart template tests, the OpenShell render comparison, and the Funnel build with the tests of its patched packages.
 The OpenTofu checks include `tofu test`, which plans the GKE configuration against a mock provider and checks its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool taint and the absence of service account keys.
-The workflow also renders the chart with `values-gke.yaml` and a project with the GPU entitlement, and validates the objects with kubeconform in strict mode against the JSON schemas of the Kubernetes 1.36 API, the control plane version of the GKE configuration.
+The workflow also renders the chart with `values-gke.yaml`, stand-in Gateway and console values and a project with the GPU entitlement, and validates the objects with kubeconform in strict mode against the JSON schemas of the Kubernetes 1.36 API, the control plane version of the GKE configuration.
+Those schemas have no Gateway API kinds, so kubeconform skips the console's HTTPRoute and BackendTLSPolicy, and the chart tests check their shape.
 To run the same checks locally, with Helm and OpenSSL installed:
 
 ```bash
@@ -802,6 +1090,14 @@ uv run ruff check ..
 uv run mypy
 uv run pytest
 uv run python ../tools/render_openshell.py --check
+```
+
+The tests in `tests/gateway/` run a Heartwood gateway against the control service in one process.
+They run in the application workspace, which has the gateway, and import the services from the source tree; the [Python workflow](../.github/workflows/python.yml) runs them:
+
+```bash
+uv run pytest --no-cov reference-platform/tests/gateway
+MYPYPATH=reference-platform/services/src:reference-platform/services/tests:. uv run mypy reference-platform/tests/gateway
 ```
 
 ## Local Cluster
@@ -829,13 +1125,17 @@ bash reference-platform/cluster/install-chart.sh heartwood --set "images.platfor
   --set "images.hostedGateway=${hosted}" --set "images.modelRuntime=${runtime}" \
   --set "images.funnel=${funnel}" --set "images.litellm=${litellm}"
 (cd reference-platform/services && uv run pytest -c pyproject.toml ../tests/cluster --cluster-context kind-heartwood \
-  --ignore ../tests/cluster/test_hub_spawning.py --ignore ../tests/cluster/test_hosted_recovery.py \
-  --ignore ../tests/cluster/test_hosted_worker.py --ignore ../tests/cluster/test_end_to_end.py)
+  --ignore ../tests/cluster/test_hosted_recovery.py --ignore ../tests/cluster/test_hosted_worker.py \
+  --ignore ../tests/cluster/test_end_to_end.py --ignore ../tests/cluster/test_hosted_gateways.py \
+  --ignore ../tests/cluster/test_gateway_lifetimes.py --ignore ../tests/cluster/test_console_sign_in.py \
+  --ignore ../tests/cluster/test_console_sessions.py --ignore ../tests/cluster/test_platform_commands.py \
+  --ignore ../tests/cluster/test_console_requests.py)
 bash reference-platform/cluster/delete-cluster.sh heartwood
 ```
 
-The Hub's tests in `test_hub_spawning.py`, `test_hosted_recovery.py`, `test_hosted_worker.py` and `test_end_to_end.py` start Heartwood gateways, which require an OpenShell gateway with the recorded patches, so they run with the images of [Worker Qualification](#worker-qualification).
-`test_hosted_worker.py` and `test_end_to_end.py` also need the worker image in `hub.worker.image` and its interpreter in `hub.modelRoute.binaries`.
+The block runs the modules of the workflow's platform stage.
+The modules that it leaves out, as the workflow's hosted, end-to-end and gateways stages run them, use Heartwood gateways that serve researchers, which require an OpenShell gateway with the recorded patches, so they run with the images of [Worker Qualification](#worker-qualification).
+`test_hosted_worker.py` and `test_end_to_end.py` also need the worker image in `control.worker.image` and its interpreter in `control.modelRoute.binaries`.
 
 `create-cluster.sh` installs Calico and the Agent Sandbox controller from pinned manifests whose SHA-256 digests it verifies.
 It also starts a registry on the kind network.
@@ -847,6 +1147,20 @@ It has no GPU, so an executor container runs there as on any other node.
 The control plane node then carries no taint, so every other workload runs there.
 The local volumes of the cluster are bound to one node, so a worker and an executor of one task on different nodes cannot both start.
 The platform stage of the Kubernetes qualification creates its cluster with this option.
+`create-cluster.sh` also installs Envoy Gateway v1.10.0 from its pinned release manifest, with the controller and data plane images pinned by digest and the Gateway API resources, and the GatewayClass `heartwood`, whose data plane Service `heartwood-sessions-gateway` in `envoy-gateway-system` receives the session hosts `<session>.sessions.heartwood.test` and the console host `console.sessions.heartwood.test` through the cluster's DNS.
+`values-kind.yaml` lets the control service run the session gateways behind the chart's Gateway, with the console at `console.sessions.heartwood.test`, and sets `control.recentSignInSeconds` to 60.
+Its projects demo, other and small keep the long session limits of `control.gateways.limits`, so the checks of a running gateway finish before any stop; in project idle, idle gateways and gateways with only old reviews stop after two minutes, and in project brief a session reaches its maximum duration after seven minutes.
+The third researcher is a member of project demo only, and the fourth researcher, `researcher-four`, is a member of no project.
+`test_hosted_gateways.py`, `test_console_sign_in.py`, `test_console_sessions.py`, `test_platform_commands.py`, `test_console_requests.py` and `test_gateway_lifetimes.py` check the session gateways and the console.
+`test_hosted_gateways.py` launches a session of project `demo` with a console token and checks its five objects, the sign-in at the session host through the route with `__Host-` cookies, the refusal of a second researcher there, the end of an open event stream and of the sign-in within the check interval after a sign-out in the console in the same browser, the activity report over mutual TLS from the control service, the network policies of both ports after their positive controls, the admission of the gateway pods, routes, Services and BackendTLSPolicies with one refusal for each condition, the restore of a deleted route after a restart of the control service without a restart of the gateway, a launch interrupted by a restart right after it wrote the gateway Secret, and that the ServiceAccounts of the data plane pods and of the console cannot read Secrets, pods or volume claims in `heartwood-sessions`.
+`test_console_sign_in.py` checks the console's cookies and response headers through the route, the refusal of a change without each CSRF protection, the refusal of a non-member at the control service, also for a forged request that names another researcher's session and for the same request with a console token sent to the control service directly, the refusal of an administrator change and of a decision on a waiting request after the bound, also with a command line token taken before it, and their acceptance after a fresh sign-in that shows the password form, a command line token for the console alone and the refusal of a project token, a console sign-in and a command line token of an account created through Keycloak's admin API with a temporary administrator client, a sign-out that ends the Keycloak session, and that the console's account has no rights and its pod mounts only its client secret and serving certificate.
+`test_console_sessions.py` checks that a researcher who is a member of no project sees none and cannot launch one, and that a researcher launches a session with the operation that the console's projection offers, follows its start until it runs, opens it without input through the Keycloak session of the console sign-in, stops it and deletes it, while another member of the project without the administrator role sees nothing of the session and is refused when a forged stop or deletion names it.
+It also exercises a registry-only project created and funded through the console, from invitation and launch to discovery, selection and enabling of the control service's tools through the running gateway using its token exchange.
+`test_platform_commands.py` runs `heartwood platform` from the hosted gateway image in a pod of `heartwood-sessions` under a pseudo-terminal, confirms each device code with curl in a probe pod, and checks that the commands list projects and sessions and launch, stop and delete a session, journaled with the channel `cli`, that a change without a terminal is refused before the sign-in, and that a decision whose device sign-in reused a Keycloak session older than the bound is refused with the console's fresh sign-in and accepted after it.
+`test_console_requests.py` checks that allocation requests that a session sends with its project token and the operation binding appear in an administrator's console list with the requester, the session and the channel `agent`, that a withdrawn request leaves the list, that a request denied in the console is not withdrawn afterwards, and that a request approved in the console is applied.
+`test_gateway_lifetimes.py` keeps a server-sent event stream and a WebSocket open through the route, runs a synthetic agent turn without browser traffic over several idle limits, and checks the idle, review-limit and maximum-duration stops; `HEARTWOOD_CONNECTION_SECONDS` and `HEARTWOOD_TURN_SECONDS` set how long the streams stay open and the turn runs, and the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) sets both.
+It also checks that a session key whose budget ends stops model calls while the researcher can still decide an open review, review an outside operation, release its result and export the audit log.
+For the stop of a gateway while the job service holds an approved submission, the test stops the project's Funnel server and then the job service with SIGSTOP through `docker exec` on the kind node; the next launch records the operation as `unknown` before the next agent turn, and once the job service continues, the gateway observes the completed task without submitting it again.
 `network-policy-controls.sh` runs a reachable-connection control and two blocked-connection controls, one denied by an ingress policy and one by an egress policy.
 A blocked control passes only after three consecutive connection timeouts.
 The reachable control then runs again, and after the policies are deleted both blocked pods must connect.
@@ -856,7 +1170,7 @@ The script writes `network-policy-controls.json` and exits with an error unless 
 When the chart is installed with other `sessions.stagingImages`, pass one of them to the cluster tests with `--staging-image`; the default is the value in `values-kind.yaml`.
 The pods that the cluster tests run use a pinned agnhost image, independent of `sessions.stagingImages`.
 The cluster tests send each admission policy admitted requests and one denied request for each condition, including each ClusterRole with a subject other than its own, as the confined ServiceAccount.
-They also check which connections the network policies allow, and call the control service as a stand-in for the spawner.
+They also check which connections the network policies allow, and launch sessions with `session.launch` and console tokens.
 A launched session is checked for its namespace objects, its RoleBindings, a ready OpenShell gateway, an unchanged state after a second launch, and complete removal.
 Requests sent from the control service's pod with its own token show that the admission policy confines it.
 A synthetic researcher signs in to a project client with the authorization code flow, and the client exchanges the researcher's token for a token of one service.
@@ -873,12 +1187,14 @@ Requests with a worker token show that the admission policy admits the node sele
 It also checks that a task created around the job service is cancelled, that an executor pod has no token, no credential and no network, that a worker credential reaches only its own task, that one project's credential is refused by another project's server, and that sessions do not reach the executor API.
 Requests with a token bound to a worker pod show that the admission policy admits an executor Job of the worker's own task and refuses one of another task, one that mounts another task's claim or a Secret, and one with another ServiceAccount, a token or no user namespace.
 `test_end_to_end.py` runs the platform as two synthetic researchers use it.
-Both sign in to the Hub; the first starts the servers of projects demo and other, the second the server of project demo, and each gateway starts with its session's launch context.
+Both sign in at the platform console and launch their sessions through its operations API: the first in projects demo and other, the second in project demo, and each gateway starts with its session's launch context.
+Each researcher opens their gateways at the session hosts with the browser of the console sign-in.
 In the first researcher's demo session, a worker on the OpenShell Kubernetes driver follows a script of the synthetic model through the model route: it lists, resolves and reads the project's dataset through the data catalog and the read-only data volume, where a write fails, runs a batch job and cancels a second job through the job service.
 The researcher approves each call of the worker, the gateway's proposal of its outside operation and the release of its result to the worker.
 The tests check the batch job's result in the project's bucket and that the proposal quotes the project's compute budget.
-The second researcher is refused the first researcher's servers, the dataset of project other and the first researcher's jobs, and the tokens of a demo session reach neither the dataset nor the jobs of project other.
-The session's audit export verifies with the application's verifier and names the researcher by the keyed actor, never by subject or user name, and deleting the server settles the session's inference reservation.
+The second researcher is refused the first researcher's sessions, the dataset of project other and the first researcher's jobs, and the tokens of a demo session reach neither the dataset nor the jobs of project other.
+The session's audit export verifies with the application's verifier and names the researcher by the keyed actor, never by subject or user name, and deleting the session settles its inference reservation.
+A console sign-out ends the researcher's gateway sign-ins within the gateways' check interval.
 
 ### Worker Qualification
 
@@ -902,8 +1218,8 @@ runtime="$(bash reference-platform/cluster/push-image.sh heartwood heartwood-run
 bash reference-platform/cluster/install-chart.sh heartwood --set "images.platformServices=${image}" \
   --set "images.modelRuntime=${runtime}" --set "images.litellm=${litellm}" \
   --set "images.openshellGateway=${gateway}" --set "images.openshellRepository=${openshell}" \
-  --set "images.hostedGateway=${hosted}" --set "images.funnel=${funnel}" --set "hub.worker.image=${worker}" \
-  --set-json "sessions.stagingImages=${staging}" --set-json "hub.modelRoute.binaries=${interpreter}"
+  --set "images.hostedGateway=${hosted}" --set "images.funnel=${funnel}" --set "control.worker.image=${worker}" \
+  --set-json "sessions.stagingImages=${staging}" --set-json "control.modelRoute.binaries=${interpreter}"
 local_route_test=../tests/cluster/test_hosted_worker.py::test_a_stopped_local_runtime_fails_the_hosted_worker_without_fallback
 (cd reference-platform/services && uv run pytest -c pyproject.toml ../tests/cluster \
   --ignore ../tests/cluster/test_end_to_end.py \
@@ -912,30 +1228,32 @@ python3 deploy/qualify-kubernetes-worker.py run --cluster heartwood \
   --output test-results/kubernetes-qualification/worker
 ```
 
-Run the local-runtime outage case after the other chart tests. Set `hub.modelRoute.model` to `local-model` so the hosted worker qualifies the route used by the test.
+Run the local-runtime outage case after the other chart tests.
+Select `local-model` for the hosted worker and allow 120 seconds for CPU prompt prefill and the response.
 
 ```bash
 helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
   heartwood-platform reference-platform/chart/heartwood-platform --reuse-values \
-  --set-string hub.modelRoute.model=local-model --wait --timeout 8m
+  --set-string control.modelRoute.model=local-model \
+  --set inference.requestTimeoutSeconds=120 --wait --timeout 8m
 (cd reference-platform/services && uv run pytest -c pyproject.toml \
   "${local_route_test}" --cluster-context kind-heartwood --staging-image "${worker}")
 ```
 
-The end-to-end suite keeps servers idle between cases. Qualify the synthetic model for it and increase the idle cull interval.
+Before running the end-to-end suite, restore the `synthetic-coder` route and the 45-second kind request deadline.
 
 ```bash
 helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
   heartwood-platform reference-platform/chart/heartwood-platform --reuse-values \
-  --set-string hub.modelRoute.model=synthetic-coder --set jupyterhub.cull.timeout=3600 \
-  --wait --timeout 8m
+  --set-string control.modelRoute.model=synthetic-coder \
+  --set inference.requestTimeoutSeconds=45 --wait --timeout 8m
 (cd reference-platform/services && uv run pytest -c pyproject.toml \
   ../tests/cluster/test_end_to_end.py --cluster-context kind-heartwood --staging-image "${worker}")
 ```
 
 `images` verifies the gateway build, packages the gateway image, builds the controller image and pushes both with the worker image to the cluster's registry.
 It also copies the supervisor and sandbox runtime images of the OpenShell release to the cluster's registry under their digests, so the cluster pulls every image of a worker from there, and builds and pushes the symbolic link workspace and replacement worker images of the Docker qualification.
-`run` launches a session as the spawner would, starts the controller pod with that session's gateway ServiceAccount, runs the cases and removes the session.
+`run` launches a session through `session.launch` with a console token of its researcher, starts the controller pod with that session's gateway ServiceAccount, runs the cases and removes the session.
 [Kubernetes Driver Qualification](../documentation/architecture/testing.md#kubernetes-driver-qualification) lists the cases and the evidence.
 
 ### Managed Route Qualification
@@ -948,9 +1266,9 @@ It reuses a cluster on which the chart is installed.
 
 `run` adds an OpenAI-compatible model to `inference.models` under the name `--route-model`, with the API base URL `--base-url`, the provider's model identifier `--model-id`, the request limits `--max-input-tokens` and `--max-output-tokens`, and token prices `--input-price` and `--output-price` in USD per million tokens, and makes it the worker's model.
 LiteLLM does not enforce the declared request limits, so they must not be lower than the limits the model itself enforces.
-It then signs in as the first synthetic researcher, starts the server of project demo and sends the task.
-It approves each action set that the worker proposes until the turn ends or `--task-timeout` passes, reads the digest of the task's output file in the worker, restarts the server and compares the replayed events with the original, and verifies the audit export with the gateway's verifier.
-Deleting the server settles the session's reservation.
+It then launches a session of project demo with `session.launch` and a console token of the first synthetic researcher, signs in at the session host and sends the task.
+It approves each action set that the worker proposes until the turn ends or `--task-timeout` passes, reads the digest of the task's output file in the worker, stops and launches the session again and compares the replayed events with the original, and verifies the audit export with the gateway's verifier.
+Deleting the session settles its reservation.
 It checks the output file even when the turn failed.
 The task step fails when the last terminal command fails, except for a task that allows a final failing command, such as a check of its own work, and whose output file has exactly the expected content.
 The run fails unless the session reports model calls and tokens, and the settled spending is at least that usage at the given prices.

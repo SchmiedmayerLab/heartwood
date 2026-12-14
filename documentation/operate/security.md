@@ -121,8 +121,8 @@ Model risk ratings and model-written summaries are not inputs to that decision.
 | Mode | Allowed automatically | Applies when | Residual exposure |
 |---|---|---|---|
 | `review-all` | Nothing | Always | None beyond the researcher's own decisions |
-| `review-changes` | A set containing only file views of paths the gateway resolved inside the project (rule `read.file-view`), or only task-tracker updates (rule `plan.task-tracker`) | The model route is credential-free or platform-isolated, or the session runs in an isolated worker | Viewed file content reaches the model route without a per-file decision |
-| `review-outside-effects` | A set containing only file views, task-tracker updates, file edits and terminal commands (rule `sandbox.contained`) | The session runs in an admitted, active worker attempt with a live lease | Code runs unreviewed on mounted inputs, can alter or delete the worker workspace, and can send content to the admitted model endpoint |
+| `review-changes` | A set containing only file views of paths the gateway resolved inside the project (rule `read.file-view`), or only task-tracker updates (rule `plan.task-tracker`), or one view the agent presents (rule `present.view`) | The model route is credential-free or platform-isolated, or the session runs in an isolated worker | Viewed file content reaches the model route without a per-file decision; an agent view appears without a decision |
+| `review-outside-effects` | A set containing only file views, task-tracker updates, file edits and terminal commands (rule `sandbox.contained`), or one view the agent presents (rule `present.view`) | The session runs in an admitted, active worker attempt with a live lease | Code runs unreviewed on mounted inputs, can alter or delete the worker workspace, and can send content to the admitted model endpoint; an agent view appears without a decision |
 
 An action set with any other tool, or with an action that the deterministic OpenHands policy-rail and pattern analyzers rate high or cannot assess, waits for the researcher in every mode.
 Outside operations and result releases are never allowed automatically; see [Outside Authorization](#outside-authorization).
@@ -245,6 +245,17 @@ Heartwood does not terminate public TLS.
 With `--tls-certificate` and `--tls-key`, `heartwood gateway serve` accepts only TLS connections on its port, so a proxy can reach it over TLS and must verify its certificate; the options require an `https` public origin.
 Outside `identity-proxy` mode Heartwood does not authenticate end users; the platform proxy must do so and strip client-supplied forwarding and identity headers.
 
+## Activity Listener
+
+The [activity listener](platform-contract.md#activity-and-drain) runs only when the deployment manifest contains an [`[activity_listener]`](../reference/configuration.md#activity-listener) table, and listens on its own address and port.
+It accepts only TLS 1.3 with a client certificate that chains to `client_ca_file` and whose subject equals `client_subject` exactly.
+A connection without a certificate, with a certificate from another authority, or with another subject is closed before the gateway reads a request, so no call is answered.
+The listener does not check certificate revocation; a compromised client key is replaced by issuing the listener's authority anew.
+Its caller can read the activity report and close session command admission for at most `reopen_after_seconds` per drain, and nothing else: it cannot send commands, read sessions or change settings.
+The report contains counts, ages and times only.
+The gateway contains no platform-specific caller authentication, and the listener needs no platform account rights.
+Network policy should admit only the platform's control service to the listener port.
+
 ## Launch Capability
 
 Every API request, server-sent event stream and WebSocket requires a process-lifetime capability.
@@ -265,7 +276,8 @@ The subject may take any form the provider issues, such as a UUID, `auth0|...`, 
 It replaces the launch link: every API request, server-sent event stream and WebSocket needs a sign-in capability or an access token, and a request with neither receives `HW-INGRESS-004`.
 
 A browser that opens the gateway's URL is redirected to `identity/login` and from there to the provider's authorization endpoint with a `state`, a `nonce` and a PKCE challenge.
-The gateway seals these values into the `heartwood-sign-in` cookie with a key that exists only in its process, and keeps no record of a sign-in in progress.
+The gateway seals these values into the sign-in cookie with a key that exists only in its process, and keeps no record of a sign-in in progress.
+A gateway at the root of an `https` public origin names its sign-in and login cookies `__Host-heartwood-sign-in` and `__Host-heartwood-login`, so the browser accepts them only from that origin; a gateway under a base path or on an `http` origin names them `heartwood-sign-in` and `heartwood-login`.
 The provider returns the browser to `oauth_callback`, which accepts the request only with that cookie, unaltered, at most ten minutes old, with a `state` equal to the sealed one and not used before.
 The gateway then redeems the code with its client secret, verifies the ID token and removes the cookie.
 The gateway accepts RS256 and ES256 signatures made with the provider's published keys, and requires the configured issuer, an audience that names its client, an unexpired lifetime, the `nonce` of this sign-in and the bound subject.
@@ -273,7 +285,10 @@ An access token that is a JSON Web Token must carry the same issuer and subject 
 The browser then receives a one-time launch token in the URL fragment and exchanges it at `POST /launch` for a capability of that sign-in, which it sends as in the [launch capability](#launch-capability) flow.
 A sign-in ends when its refresh token expires, when the provider reports that time, and otherwise when its access token expires.
 
-Other clients send `Authorization: Bearer` with an access token of the same issuer whose `aud` contains the gateway's client and whose `sub` is the bound subject.
+Other clients send `Authorization: Bearer` with an access token of the same issuer whose `aud` is exactly the gateway's client, as a string or a one-element list, and whose `sub` is the bound subject.
+A token that also names another audience, such as another project's client, the platform console or `account`, is refused, so the gateway never holds a token that another service accepts.
+An event stream or WebSocket that a bearer token opened closes when the token expires, and the client opens it again with a new token.
+The gateway accepts a request with a token up to 30 seconds past its expiry, for clock differences, but opens no stream with such a token.
 A token that carries a `nonce`, `at_hash` or `c_hash` claim, or a `typ` claim of `ID`, is an identity token and is refused as a bearer token.
 The gateway compares the token's `iss` and `sub` claims with the bound issuer and subject exactly, character for character, for the browser sign-in and for bearer tokens.
 
@@ -289,7 +304,7 @@ Keep a backup of the key with the deployment's other credentials.
 A lost key cannot be recovered: a gateway with a new key records new actors, and nothing links them to the earlier records of the same researcher.
 Replacing the key has the same effect, so a rotation starts a new series of actors for every researcher; keep the old key to compute the earlier actors when a researcher's records must be found.
 Of the gateway's files, only the deployment manifest, which the operator protects, contains the subject.
-A platform that places the subject in the gateway's base path or public origin exposes it in URLs, the redirect URI and proxy logs; the reference platform names researchers there by a derived identifier.
+A platform that places the subject in the gateway's base path or public origin exposes it in URLs, the redirect URI and proxy logs; on the reference platform, each session host carries a random session identifier, and the gateway serves at the root of that host.
 
 After a browser sign-in, the session header shows **Signed in as** with the identity token's `name` claim, or else its `preferred_username` claim, as a display value.
 The gateway keeps that value in memory with the sign-in, removes control and format characters other than the zero-width joiners, shortens it to 128 characters, and never writes it to session records, audit records or exports; it identifies nobody and authorizes nothing.
@@ -297,6 +312,30 @@ A request with a bearer token has no identity token, so it has no display value.
 
 Records that name the same researcher by another actor, such as the subject itself, remain readable and are not rewritten.
 An outside approval that was authorized under another actor and not dispatched is not dispatched for the current actor: a retry of that approval is refused with a message that it was recorded for another actor, and the researcher denies it to withdraw it.
+
+### Sign-In Checks
+
+The gateway asks the provider whether each browser sign-in in use still holds, with a refresh grant, every `session_check_seconds` of the [`[identity]` table](../reference/configuration.md#identity), 30 seconds by default.
+A sign-in counts as in use while a request presents its capability or one of its event streams or WebSockets is open.
+In the background, the gateway refreshes each sign-in that was in use since the previous check.
+A sign-in that was not in use is not refreshed in the background; the next request that presents its capability, including the opening of an event stream, waits for a refresh first when the sign-in's last check is older than the interval.
+Such a request waits at most five seconds for a check of another request or of the background that is in progress; after that it receives `HW-INGRESS-005` and is not served.
+When the provider refuses the refresh, because the researcher signed out, an administrator ended the session or the session expired, the gateway ends the sign-in.
+Its event streams and WebSockets then close within about one second, later requests with its capability receive `HW-INGRESS-004`, and the service tokens exchanged for it are discarded.
+An agent turn that runs at that moment keeps running, and its calls to platform services that need a service token are refused with `HW-INGRESS-004` while no other sign-in is live.
+After a sign-out at the provider, a gateway therefore stops serving that sign-in within one interval and about one second.
+A sign-in that nothing uses is not checked, so an agent turn that runs without an open tab keeps the service tokens exchanged for it after a sign-out until they expire, at most five minutes on the reference platform, and its next exchange is refused.
+
+A refresh extends the provider's session.
+While a tab keeps an event stream open, the gateway refreshes its sign-in at every check, so the provider's idle timeout does not end the session of an unattended workstation with an open tab; the session lasts until a sign-out, until an administrator ends it, or until the provider's maximum session lifetime.
+Shorten that maximum at the provider where unattended workstations are a concern.
+
+While the provider cannot be reached, the gateway keeps every sign-in until its own expiry and serves its requests, because it cannot tell an outage from a sign-out.
+A request whose own check finds the provider unreachable is served, and for the next five seconds requests of every sign-in are served without asking the provider.
+A request that needs a check therefore waits at most about 15 seconds: up to five seconds for another check in progress and the provider timeout of about ten seconds.
+The background check asks again at the next interval, and ends its round at an unreachable or slow answer, so the other sign-ins in use wait for the next interval.
+For these checks, a timeout or rate limit answer, a server error or redirect from the token endpoint, and an answer the gateway cannot use count as unreachable.
+A sign-out at the provider during an outage therefore takes effect at the first check after the provider answers again.
 
 ### Service Tokens
 
@@ -321,14 +360,136 @@ A deployment with `[identity]` should therefore also configure a worker.
 - A restart of the gateway ends every sign-in, and the researcher signs in again.
 - The gateway holds at most eight sign-ins and drops the oldest beyond that.
 - A sign-in completes only in the browser that started it; a second sign-in started in the same browser replaces the first.
-- The `heartwood-login` cookie that the callback sets for one minute authorizes nothing; it lets the page load once so that it can exchange the launch token.
+- The login cookie that the callback sets for one minute authorizes nothing; it lets the page load once so that it can exchange the launch token.
 - The launch token in the URL fragment and the capability in the browser's session storage are readable by every script on the gateway's origin.
 - Gateways of several researchers that share one origin under different paths are therefore separated only while nothing else on that origin serves pages a researcher controls.
 - Static responses forbid framing, so another page cannot embed the gateway; a script on the same origin can still open the gateway in another window and read its launch token.
 - With an `http` public origin, the authorization code, the launch token, the capability, bearer tokens that clients present and the cookies cross the network between the client and the proxy unencrypted, and the cookies carry no `Secure` attribute.
-- An event stream or WebSocket that was opened with a sign-in's capability keeps delivering events after that sign-in ends, until the connection closes.
+- An event stream or WebSocket closes about one second after the sign-in that opened it ends, or after the bearer token that opened it expires.
 - An unsigned token, a token signed with a shared secret, and a token signed with a key the provider does not publish are refused.
 - When the provider cannot be reached or answers with an unusable document, the request receives `HW-INGRESS-005` without the provider's text, and the gateway asks the provider for its discovery document or keys again after five seconds at the earliest.
+
+## Platform Console
+
+The [Kubernetes reference platform](../architecture/reference-platform.md) runs a platform console that signs people in as the confidential OpenID Connect client `heartwood-console`, on its own host.
+
+### Console Sign-In
+
+A sign-in uses the authorization code flow with PKCE, a `state` and a `nonce`.
+The console seals these values into the cookie `__Host-heartwood-console-sign-in` with a key that exists only in its process; the cookie is `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`, lives ten minutes, and each `state` is accepted once.
+`Lax` lets the cookie arrive with Keycloak's redirect, a top-level navigation from another site.
+The callback redeems the code with the client secret and verifies the identity token: an RS256 signature with the realm's published keys, the issuer, the console as audience, the console as authorized party when the token names one or names several audiences, the lifetime and the `nonce` of this sign-in.
+The console remembers each `state` whose code gave tokens for ten minutes, up to the 1024 most recent, and refuses it at a second callback; a callback whose code Keycloak refuses leaves no record.
+The console keeps the access and refresh tokens, a CSRF token and the last exchanged control service token in process memory, under a digest of the session cookie's random value, and does not keep the identity token.
+The session cookie `__Host-heartwood-console` is `HttpOnly`, `Secure`, `SameSite=Strict` and `Path=/`, without `Max-Age`, and the browser accepts it only from the console's host.
+A navigation to `/oauth/sign-in` from the console's own page in a browser with a console session starts a sign-in that replaces that session when it completes; the old cookie value then authorizes nothing.
+This start carries the `Strict` cookie, and the transaction holds a digest of its value, because Keycloak's redirect to the callback may not carry it.
+A navigation to it from another site carries no `Strict` cookie, so its sign-in adds a session and replaces none.
+The new session counts toward the person's bound of five sessions.
+Tokens never reach the browser's storage, a response or a log line of the console; the console's access log lines leave out the query, which carries the authorization code at the callback.
+A Gateway data plane that logs request paths with their query records the callback's single-use code and `state`; the code is bound to the sign-in's PKCE verifier and redeemed only with the client secret.
+
+Pages and their assets load without the session cookie and carry no data; the page asks `GET /api/session` for the signed-in person and the CSRF token.
+A session ends with its refresh token, when Keycloak refuses a refresh, at a sign-out, and when the console restarts.
+The console keeps at most five sessions of one person and 1000 in all, and ends the least recently used beyond either bound.
+A sign-in that creates no session after its code was redeemed, because its identity token does not verify or its `state` was used meanwhile, keeps its tokens in no session; the console discards them, and they never leave its memory.
+
+### Console Requests
+
+Pages of sibling hosts on the same site, such as session hosts under the same domain, still send `SameSite=Strict` cookies.
+Every state-changing request with the session cookie therefore also needs an `Origin` equal to the console's origin, the content type `application/json` and the session's CSRF token in `X-Heartwood-CSRF`, which the console compares in constant time.
+A request that carries both the session cookie and an `Authorization` header is refused.
+The command line client sends a bearer token whose `aud` is exactly `heartwood-console`, as a string or a one-element list, whose authorized party is `heartwood-cli` and whose `typ` is `Bearer`.
+A token that also names a project's client or `account` is refused, so a token that a gateway accepts never reaches the console, and the reverse.
+The console exchanges the session's access token, or the bearer token, for a token of the control service with the scope `svc-control`, and the control service authorizes every call.
+Every response carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Strict-Transport-Security: max-age=31536000`; API and sign-in answers carry `Cache-Control: no-store`.
+
+### Console Projects and Sessions
+
+The control service answers `GET /v1/projects` with the projects of which the person that the console token names is a member and that person's own session in each; it reads the person from the signed token alone, and no parameter names another person or session.
+A project token is refused there.
+Every launch, stop and deletion that the page sends is decided again by the control service when it arrives.
+A forged console request that names another researcher's session is refused, as is one for a project of which the caller is not a member.
+An administrator is the exception: the administrator role may act on any member's session with a recent sign-in.
+The page renders only system views that it builds from the projection, and it sends an operation only after the person confirms its review, whose confirm control stays inert until the pointer is placed anew, as a session's Allow does.
+Its link to a running or draining session opens only an `https` origin from the projection.
+A visible console tab asks for the projects every 30 seconds, and more often while a session changes, so the console refreshes the session's tokens before they expire.
+Each refresh renews the Keycloak session, so an open, visible console tab keeps the person signed in to the console and to the session gateways until the Keycloak session's maximum lifetime, also when nobody uses the workstation.
+A hidden tab asks nothing until it is shown again, so while it is hidden the Keycloak session's idle timeout applies as without the console.
+
+### Project Administration
+
+The administration document lists project members, roles and budget amounts for each project the caller belongs to, or for every project when the caller is a platform administrator.
+Only administrators with a recent sign-in may create a project or set an allocation.
+The proposal and the operation each check authorization and the sign-in time independently.
+The console requests a new proposal when the reviewed project changes in a refresh.
+A direct operation applies to the registry state at submission time, so a concurrent change after the last refresh can affect the result.
+The journal records each applied operation in order.
+
+In `control.registryMode: values`, the document offers no administration changes and the control service refuses project, member, invitation, role and allocation changes or requests.
+Launch, stop and deletion remain available to authorized callers.
+Hosted gateways retain the control destination in both modes.
+In managed mode, a project token can request a researcher invitation, member removal or an allocation for that session's own project.
+The service refuses role changes, owner invitations and new project requests from project tokens.
+
+### Console Decisions
+
+The page lists only the waiting requests that the control service names for the person in `GET /v1/requests`, with the decisions that the control service offers; it sends a decision only after the person confirms its review, which shows the requested change and the exact decision.
+A request that an agent sent is shown as text and facts, never as a view of the agent.
+An invitation request names its recipient's address only to its decider; an administrator who may only deny it sees whether it is bound to an address.
+The code of an invitation that an approval issues reaches the page only in the answer to that approval, is shown once, and stays in the page's memory until the person closes it.
+A sign-out, a reload, leaving the page or the end of the console session removes it for good; while a code is shown, the browser asks before a reload or a navigation away from the page.
+The console removes the code and signs out locally before opening the identity provider's sign-out page.
+If the browser cancels that navigation, the signed-out console keeps a link to finish signing out at the provider.
+The page waits 75 seconds for a decision's answer, longer than the console waits for the control service, and treats a decision without an answer as lost.
+When the answer to an invitation approval is lost, the page does not send the approval again, because the invitation may have been issued; an owner of the project or an administrator can revoke an open invitation.
+
+### Recent Sign-In
+
+The control service refuses a decision on a request, and a change that only the administrator role allows, when the exchanged token's `auth_time` is older than `control.recentSignInSeconds`, and journals each refused request it receives; a browser attempt that the console asks again after a refresh can therefore write two refused entries.
+For a browser session, the console then refreshes its tokens and asks once more when the new token carries a later sign-in time, and otherwise answers with the URL of a fresh sign-in, which asks Keycloak for the password with `max_age=0`.
+`auth_time` is a property of the Keycloak session: a password entry in any client of the session, such as a fresh sign-in in another tab, makes every token of that session recent at its next refresh or exchange.
+A stolen console cookie or refresh token therefore passes the bound as soon as the person enters the password anywhere in that session.
+The bound limits how long after a password entry a decision can happen; it does not bind the decision to the device where the password was entered.
+A device sign-in reuses a live browser session without asking for the password.
+A device sign-in that someone else started and the person confirmed after a recent password entry gives a token that passes the bound; the consent page, which names the console scope, is the only barrier.
+
+### Command Line Platform Commands
+
+[`heartwood platform`](../reference/cli.md#platform-sessions-and-requests) calls the console API with a bearer token of its own device sign-in for the scopes `openid` and `svc-console`, never together with a project's scope.
+Routine commands store only the refresh credential in macOS Keychain or Linux Secret Service, scoped to the console origin, issuer, client and console scopes.
+Access tokens stay in process memory, and a provider-issued replacement refresh credential replaces the saved one before a routine command calls the console.
+On Linux, a process running as the same user can access that user's unlocked Secret Service collection.
+Use `--ephemeral` to keep a routine command's sign-in in process memory.
+The CLI requires one of these operating system stores for persistence and has no plaintext fallback.
+CLI `sign-out` removes the local refresh credential for the connection.
+Console sign-out ends the identity provider's session.
+A launch, stop, deletion or decision is sent only after the person types `yes` at a terminal, and is refused when standard input is not a terminal; no option skips the confirmation.
+Every decision starts a new device grant and keeps its tokens in process memory.
+Before a decision, the command asks the person to confirm the code in a private window or a browser without a session, because a device sign-in in a browser with a live Keycloak session gives a token with that session's sign-in time; the control service's bound then refuses an old one, and the command prints the console's fresh sign-in.
+A process running as the person can type a terminal confirmation.
+A decision also requires the person to complete the new device grant in their browser.
+Device-code phishing is the limit stated under [Recent Sign-In](#recent-sign-in): whoever started a code that the person confirmed after a recent password entry holds a token with the person's decision rights until the bound passes.
+The console forwards a command line call with `X-Heartwood-Interface: cli`, and the control service records the channel `cli` in its journal; it accepts the header only with a console token, and the header grants nothing.
+
+### Console Sign-Out
+
+A sign-out ends the console session first and then posts the session's refresh token with the client secret to Keycloak's logout endpoint, which ends the whole Keycloak session, with every gateway sign-in in it; Keycloak accepts an expired refresh token while the session lives.
+The gateways then end their sign-ins within their [check interval](#sign-in-checks).
+A running agent turn can no longer exchange service tokens, and its calls to the control, data and job services fail once its exchanged tokens expire, at most five minutes on the reference platform; the console states this next to its sign-out button.
+When the console holds no session for the cookie, after a restart or an eviction, or when Keycloak refuses the refresh token, the console sends the browser to Keycloak's end-session endpoint, where the person confirms the sign-out.
+When Keycloak cannot be reached, the console ends its own session, reports that the identity provider session could not be ended, and offers the end-session endpoint; the gateways keep their sign-ins until Keycloak answers again, as [Sign-In Checks](#sign-in-checks) describes.
+
+### Gateway Data Plane
+
+The console and the session gateways of the reference platform are served behind one Gateway of the Kubernetes Gateway API.
+Its data plane terminates TLS for every session host and the console host, so it sees the traffic of every researcher, and it verifies the serving certificates of the gateways and the console against the platform CA.
+The ServiceAccounts of the data plane pods and of the console cannot get, list or watch Secrets, pods or volume claims in `heartwood-sessions`, which `test_hosted_gateways.py` checks on the local cluster.
+The Envoy Gateway release that the local cluster pins grants its controller get, list and watch on Secrets, ConfigMaps and Services and get, list, watch, patch and update on pods in every namespace.
+The controller can therefore read every Secret of the installation, among them the platform CA key, the Keycloak client secrets, the researcher identifier and actor keys and each gateway Secret in `heartwood-sessions`.
+It can also change the mutable fields of a gateway pod, such as its container image or the labels that its session Service selects; the admission policy `heartwood-control-gateways` confines only what the control service's account creates and updates, so it does not apply to the controller's changes to gateway pods.
+The controller is trusted for the whole platform.
+With another Gateway implementation, the rights of its controller apply instead.
 
 ## Model Content
 

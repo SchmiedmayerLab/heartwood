@@ -17,9 +17,11 @@ from heartwood.notebook._widgets import (
     WidgetSpec,
     build_planning_spec,
     build_policy_spec,
+    build_view_specs,
     build_widget_spec,
     render_planning,
     render_policy,
+    render_views,
     render_widgets,
 )
 
@@ -31,9 +33,11 @@ __all__ = [
     "build_planning_spec",
     "build_policy_spec",
     "build_view_model",
+    "build_view_specs",
     "build_widget_spec",
     "render_planning",
     "render_policy",
+    "render_views",
     "render_widgets",
 ]
 

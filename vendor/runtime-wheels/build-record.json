@@ -1,12 +1,12 @@
 {
   "purpose": "maintained-dependencies",
-  "manifest_sha256": "410ff39f97515217c0600919eb0e5ecbcb4727b196ee89b83bf32cbdf6dedea5",
+  "manifest_sha256": "ec4f120886af7a3ed6b3c4e3e48155df7773c7d569abff8416e08ec859de9423",
   "python": "3.12.15",
   "uv": "0.13.7",
   "wheels": {
-    "openhands_agent_server-1.62.0+heartwood.6-py3-none-any.whl": "161648af1d3df20d55c326f5892aa565428180daa008ecc35294ed682910c9f6",
-    "openhands_sdk-1.62.0+heartwood.6-py3-none-any.whl": "944f88d35d5198a30a1533810d513969aa79c1c23303c5eaa14607e5605cf932",
-    "openhands_tools-1.62.0+heartwood.6-py3-none-any.whl": "eb280558f6d646e7d99bccb988a1006c8cfefaf0b78135057c31eba64d1e3db9",
+    "openhands_agent_server-1.62.0+heartwood.9-py3-none-any.whl": "7c5fdf1830dabcafa6d174bdbc204a009473e0326cf336e23f036a85d2b7c3b2",
+    "openhands_sdk-1.62.0+heartwood.9-py3-none-any.whl": "ece0fa602e6db172ede42e1afab68f87e487e9e7f7bebadf900364f780d012ba",
+    "openhands_tools-1.62.0+heartwood.9-py3-none-any.whl": "6e7a510cfa2d5298e0a50bfccdd118d49572d7fe051ff1ec82f342a05a2ed61e",
     "openshell-0.1.9+heartwood.2-py3-none-any.whl": "4f628d5f8cc9b451ad1be2de16ff453c3f82dc88ef053b22454ba9c95b18a87f"
   }
 }

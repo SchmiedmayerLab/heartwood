@@ -551,3 +551,79 @@ def test_platforms_other_than_the_generic_one_do_not_offer_identity_proxy(
 
     with pytest.raises(SystemExit, match=r"does not allow identity-proxy gateway ingress"):
         main(["gateway", "serve", "--web-root", str(web), *_IDENTITY_ROUTE])
+
+
+def test_gateway_launch_serves_the_activity_listener_only_when_the_manifest_enables_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from heartwood.gateway._activity_listener import ActivityListenerApp
+    from packages.gateway.tests.activity_certificates import activity_credentials
+
+    workspace = tmp_path / "research"
+    workspace.mkdir()
+    state_parent = tmp_path / "protected"
+    state_parent.mkdir(mode=0o700)
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<main>Synthetic</main>")
+    listener = activity_credentials(tmp_path / "activity").settings
+    policy = PolicyProfile(
+        policy_id="deployment-test",
+        platform_id="generic",
+        allowed_action_review_modes=("review-all",),
+        allowed_credential_backends=("process",),
+    )
+    served: list[list[str]] = []
+
+    def run(server: uvicorn.Server, **_kwargs: object) -> None:
+        app = server.config.app
+        if isinstance(app, ActivityListenerApp):
+            served[-1].append("activity")
+            assert server.config.port == 8444
+            server.started = True
+            return
+        assert isinstance(app, GatewayAsgiApp)
+        served[-1].append("gateway")
+        app.gateway.stop()
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HEARTWOOD_PLATFORM", "generic")
+    monkeypatch.setattr("heartwood.cli.uvicorn.Server.run", run)
+    monkeypatch.setattr(
+        "heartwood.cli.uvicorn.Config.bind_socket",
+        lambda _config: socket.create_server(("127.0.0.1", 0)),
+    )
+    for enabled in (False, True):
+        identity = uuid4()
+        record: dict[str, object] = {
+            "schema_version": "heartwood.project-deployment.v1",
+            "project_id": str(identity),
+            "workspace": str(workspace),
+            "state_root": str(state_parent / str(identity)),
+            "policy": policy.model_dump(exclude_none=True),
+        }
+        if enabled:
+            record["activity_listener"] = {
+                **listener.model_dump(mode="json"),
+                "port": 8444,
+            }
+        manifest = tmp_path / f"deployment-{enabled}.toml"
+        manifest.write_text(tomli_w.dumps(record))
+        manifest.chmod(0o600)
+        served.append([])
+        assert (
+            main(
+                [
+                    "gateway",
+                    "serve",
+                    "--deployment",
+                    str(manifest),
+                    "--web-root",
+                    str(web),
+                    "--ingress-mode",
+                    "direct-loopback",
+                ]
+            )
+            == 0
+        )
+    assert [sorted(names) for names in served] == [["gateway"], ["activity", "gateway"]]

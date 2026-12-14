@@ -30,22 +30,16 @@ from uuid import uuid4
 
 import pytest
 from heartwood_platform.common.signing import Credentials, presign
-from hub import project_url
 from identity import (
-    FIRST,
     PLATFORM,
     SESSIONS,
+    delete,
     exchange,
-    launch_url,
     private_file,
     probe,
     request,
     secret,
     sign_in,
-    spawner_token,
-)
-from identity import (
-    researcher as researcher_id,
 )
 from kube import CONTROL, Cluster
 from test_estimates import Researcher
@@ -70,7 +64,7 @@ def researcher(cluster: Cluster, probe_image: str) -> Iterator[Researcher]:
             yield found
         finally:
             for project in ("demo", "other"):
-                request(cluster, pod, "DELETE", launch_url(FIRST, project), spawner_token(cluster))
+                delete(cluster, pod, "researcher-one", project)
 
 
 def _sha256(path: str) -> str:
@@ -345,7 +339,8 @@ def test_a_researcher_outside_the_project_is_refused(researcher: Researcher) -> 
         f"hw-gw-{researcher.sessions['other']}",
         "keycloak-client-secret",
     )
-    redirect = project_url(f"/user/{researcher_id(FIRST)}/other/oauth_callback")
+    # The first researcher's session in other registered its redirect URI with the client.
+    redirect = researcher.redirect_uris["other"]
     signed_in = sign_in(
         researcher.cluster,
         researcher.pod,

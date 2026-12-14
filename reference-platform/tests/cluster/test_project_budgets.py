@@ -18,7 +18,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from identity import FIRST, SECOND, launch_url, probe, request, spawner_token
+from identity import delete, launch, probe
 from kube import Cluster
 from test_estimates import Researcher
 
@@ -32,10 +32,12 @@ def researcher(cluster: Cluster, probe_image: str) -> Iterator[Researcher]:
                 found.launch(project)
             yield found
         finally:
-            for subject, project in ((FIRST, "demo"), (FIRST, "other"), (SECOND, "demo")):
-                request(
-                    cluster, pod, "DELETE", launch_url(subject, project), spawner_token(cluster)
-                )
+            for username, project in (
+                ("researcher-one", "demo"),
+                ("researcher-one", "other"),
+                ("researcher-two", "demo"),
+            ):
+                delete(cluster, pod, username, project)
 
 
 def _budgets(researcher: Researcher, project: str, project_id: str) -> dict[str, Any]:
@@ -84,27 +86,15 @@ def test_the_overview_holds_the_chart_allocations_and_the_session_reservation(
 
 def test_a_launch_reserves_and_a_deletion_releases(researcher: Researcher) -> None:
     before = _inference(researcher)
-    status, _ = request(
-        researcher.cluster,
-        researcher.pod,
-        "PUT",
-        launch_url(SECOND, "demo"),
-        spawner_token(researcher.cluster),
-    )
-    assert status == 200
+    # The second researcher launches with their own console token.
+    launch(researcher.cluster, researcher.pod, "researcher-two", "demo")
     launched = _inference(researcher)
     assert Decimal(launched["reserved"]) == Decimal(before["reserved"]) + 1
     assert launched["platform_record_ref"] != before["platform_record_ref"]
 
-    status, _ = request(
-        researcher.cluster,
-        researcher.pod,
-        "DELETE",
-        launch_url(SECOND, "demo"),
-        spawner_token(researcher.cluster),
-    )
-    assert status == 204
-    # Without an inference route the session incurred nothing.
+    status, answer = delete(researcher.cluster, researcher.pod, "researcher-two", "demo")
+    assert status == 200, answer
+    # The session made no model request, so it incurred nothing.
     after = _inference(researcher)
     assert (after["reserved"], after["spent"]) == (before["reserved"], before["spent"])
 

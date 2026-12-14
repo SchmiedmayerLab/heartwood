@@ -41,7 +41,8 @@ storageClassName: ""
 
 # Synthetic projects of the registry. Each project gets an object store bucket and a
 # Keycloak client scope project-<id> that the command line client can request.
-# members lists the Keycloak subject identifiers of the researchers of a project.
+# members lists the Keycloak subject identifiers of the researchers of a project, and
+# owners those of its owners.
 # datasets lists the project's synthetic or open datasets in the data catalog. Each file
 # is read from files/datasets/<dataset id>/<file> of this chart, loaded into the
 # project's bucket and copied into the project data volume of each session.
@@ -50,6 +51,7 @@ projects: []
 #    billingAttributionRef: synthetic-grant-demo
 #    policyRef: synthetic-policy-1
 #    members: []
+#    owners: []
 #    # Amounts allocated to the project's inference and compute work, in the
 #    # currency of syntheticPrices.
 #    budgets:
@@ -75,9 +77,6 @@ control:
   # Identifier of this platform in launch contexts.
   platformId: heartwood-reference-platform
   storage: 1Gi
-  # Service accounts that may list projects and launch sessions for researchers: the Hub.
-  serviceCallers:
-    - system:serviceaccount:heartwood-platform:hub
   # Service accounts that may rotate the client secret of a project.
   operatorCallers:
     - system:serviceaccount:heartwood-platform:heartwood-operator
@@ -89,6 +88,125 @@ control:
   # Further service accounts that may read the launch context of a member's session; the
   # data service and the job service always may.
   contextCallers: []
+  # managed: projects seeds projects, members, owners and budgets at the first start,
+  # platform operations and invitations change them afterwards, and later changes to
+  # projects have no effect. values: projects replaces them at every start, and platform
+  # operations change sessions only. Project administration and requests are disabled.
+  registryMode: managed
+  # Keycloak subject identifiers that hold the administrator role, in both modes.
+  administrators: []
+  # Requests that another person decides: how many may wait for each session and each
+  # requester, and how many hours one waits before it expires.
+  requests:
+    waitingPerSession: 5
+    waitingPerRequester: 10
+    lifetimeHours: 168
+  # Invitations of new members: how many hours a code may be redeemed.
+  invitations:
+    lifetimeHours: 72
+  # How often, in seconds, each session's gateway asks Keycloak whether the browser
+  # sign-ins in use still hold. A sign-out ends a gateway's streams and requests within
+  # this interval.
+  sessionCheckSeconds: 30
+  # How long before a decision on a request, or a change that only the administrator
+  # role allows, the person may have last entered their password, in seconds. The time is
+  # that of the Keycloak session, so a password entry in any client of the session counts.
+  recentSignInSeconds: 900
+  # The control service runs each session's Heartwood gateway behind the Kubernetes
+  # Gateway API. Each session has the host <session>.<sessionDomain>. The cluster needs a
+  # Gateway API implementation that supports BackendTLSPolicy. sessionDomain, dataPlane
+  # and trustedProxySources have no default: set them at installation, and
+  # gateway.className too when gateway.create is set.
+  gateways:
+    sessionDomain: ""
+    # The Gateway to which every session route attaches. With create, the chart renders
+    # it in the release namespace with a wildcard certificate of the platform CA for the
+    # session hosts on its listener https; otherwise the operator provides it.
+    gateway:
+      create: false
+      name: heartwood-sessions
+      namespace: ""
+      className: ""
+      listener: https
+    # The pods of the Gateway data plane, which alone reach a gateway's web port.
+    dataPlane:
+      namespace: ""
+      podLabels: {}
+    # The addresses from which the data plane connects, whose proxy headers the gateways
+    # accept.
+    trustedProxySources: []
+    resources:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        cpu: "2"
+        memory: 2Gi
+    storage:
+      capacity: 1Gi
+      storageClassName: ""
+    # Idle shutdown and the maximum duration: the default limits of every project, in seconds.
+    limits:
+      idleSeconds: 3600
+      reviewSeconds: 21600
+      maximumSeconds: 43200
+      drainGraceSeconds: 300
+      # How long before the maximum duration the researcher sees a notice of the end.
+      noticeSeconds: 900
+    sweepSeconds: 60
+  # The worker of each session's gateway: its image and sandbox policy. The gateway
+  # pod's init container learns the digest with which the session's OpenShell gateway
+  # admits the policy with the model route's provider.
+  worker:
+    image: ""
+    policy:
+      version: 1
+      filesystem:
+        include_workdir: true
+        read_only: [/usr, /bin, /lib, /etc, /proc, /dev/urandom, /opt, /inputs, /skills, /data]
+        read_write: [/tmp, /dev/null, /home/heartwood, /dev/pts, /dev/ptmx, /workspace]
+      landlock:
+        compatibility: hard_requirement
+      process:
+        run_as_user: "10001"
+        run_as_group: "10001"
+    cpu: "1"
+    memory: 2Gi
+  # The model route of the worker through LiteLLM. model is a name of inference.models;
+  # empty selects the first. profileId is the gateway's model connection and the
+  # worker's model profile, and provider the OpenShell provider that holds the session's
+  # key, which the worker sees as a placeholder in placeholderEnv. binaries are the
+  # programs of the worker image that may send the key, by the path that their links
+  # resolve to, and have no default: for the worker image of images/Dockerfile, the
+  # interpreter that deploy/qualify-kubernetes-worker.py images reports as
+  # worker_interpreter. dataHandling declares the recipient and the retention authority
+  # of the route.
+  modelRoute:
+    profileId: platform-route
+    model: ""
+    provider: platform-route
+    placeholderEnv: HEARTWOOD_PLATFORM_MODEL_KEY
+    binaries: []
+    dataHandling:
+      destination: operator-defined
+      retentionAuthority: service-operator
+      route: The platform's LiteLLM proxy and the model behind it
+
+# The platform console: sign-in, sign-out and the console API in front of the control
+# service, on its own host behind the Gateway of control.gateways. It is the Keycloak
+# client heartwood-console, whose sign-ins Keycloak returns to
+# https://<host>/oauth/callback. host has no default: set it at installation.
+console:
+  host: ""
+  # The listener of the Gateway to which the console's route attaches. With
+  # control.gateways.gateway.create, the chart adds it to its Gateway for the host.
+  listener: console
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
 
 # Synthetic prices of the control service's estimates, for development and tests.
 # They are not the prices of any provider.
@@ -287,12 +405,15 @@ keycloak:
   # Public HTTPS URL of Keycloak and the base of every token issuer.
   # Empty selects the in-cluster Service URL, served with the certificate of the platform CA.
   url: ""
+  # Whether the realm verifies email addresses, which needs an SMTP server configured in
+  # the realm. Changes after initial import must also be applied to the realm.
+  verifyEmail: false
 
 versitygw:
   storage: 5Gi
 
 sessions:
-  # Namespace of the Hub and the Heartwood gateway pods.
+  # Namespace of the Heartwood gateway pods.
   namespace: heartwood-sessions
   # Images of the staging pods that a Heartwood gateway may create, by digest: the
   # worker images of the sessions' deployment manifests. During a change of the worker
@@ -323,234 +444,6 @@ sessions:
   attemptStorageClass:
     provisioner: ""
     parameters: {}
-
-# The Hub starts one Heartwood gateway for each researcher and project, as a named server
-# in the sessions namespace. Researchers sign in to the Hub and to their gateways through
-# Keycloak.
-hub:
-  # Wildcard DNS records *.<project>.<projectDomain> point to proxy-public.
-  projectDomain: projects.heartwood.test
-  # HTTPS origin of the Hub. Its default is the in-cluster proxy Service.
-  publicOrigin: "https://proxy-public.heartwood-platform.svc.cluster.local"
-  # Networks from which gateways accept proxied requests: the pod network that holds the
-  # proxy. Required: a gateway does not start without at least one range. Network
-  # policies admit only the proxy and the Hub to the gateway pods.
-  trustedProxySources: []
-  # Volume of one named server, which holds its research and state directories.
-  storage:
-    capacity: 1Gi
-    storageClassName: ""
-  resources:
-    cpuLimit: 2
-    cpuGuarantee: 0.1
-    memoryLimit: 2G
-    memoryGuarantee: 512M
-  # The worker of each session's gateway: its image and sandbox policy. The gateway
-  # pod's init container learns the digest with which the session's OpenShell gateway
-  # admits the policy with the model route's provider.
-  worker:
-    image: ""
-    policy:
-      version: 1
-      filesystem:
-        include_workdir: true
-        read_only: [/usr, /bin, /lib, /etc, /proc, /dev/urandom, /opt, /inputs, /skills, /data]
-        read_write: [/tmp, /dev/null, /home/heartwood, /dev/pts, /dev/ptmx, /workspace]
-      landlock:
-        compatibility: hard_requirement
-      process:
-        run_as_user: "10001"
-        run_as_group: "10001"
-    cpu: "1"
-    memory: 2Gi
-  # The model route of the worker through LiteLLM. model is a name of inference.models;
-  # empty selects the first. profileId is the gateway's model connection and the
-  # worker's model profile, and provider the OpenShell provider that holds the session's
-  # key, which the worker sees as a placeholder in placeholderEnv. binaries are the
-  # programs of the worker image that may send the key, by the path that their links
-  # resolve to, and have no default: for the worker image of images/Dockerfile, the
-  # interpreter that deploy/qualify-kubernetes-worker.py images reports as
-  # worker_interpreter. dataHandling declares the recipient and the retention authority
-  # of the route.
-  modelRoute:
-    profileId: platform-route
-    model: ""
-    provider: platform-route
-    placeholderEnv: HEARTWOOD_PLATFORM_MODEL_KEY
-    binaries: []
-    dataHandling:
-      destination: operator-defined
-      retentionAuthority: service-operator
-      route: The platform's LiteLLM proxy and the model behind it
-
-# Values of the JupyterHub chart. The chart's RBAC is off: the platform chart grants the
-# Hub only what spawning needs, in the sessions namespace. Its user scheduler, image
-# pullers, placeholders and network policies are off; the platform chart's network
-# policies cover the Hub, the proxy and the gateways.
-jupyterhub:
-  fullnameOverride: ""
-  rbac:
-    create: false
-  hub:
-    image:
-      name: quay.io/jupyterhub/k8s-hub
-      tag: "4.4.5@sha256:6ce210488f5598e2dd5130d82e84d9f74b72538b66895861240bd84926ec50bd"
-    networkPolicy:
-      enabled: false
-    # The Hub serves port 8081 over TLS with the certificate in the Secret hub-tls and
-    # requires a client certificate, which a probe of kubelet does not present. The hook
-    # waits until the Hub answers over TLS, so the pod is ready only then.
-    livenessProbe:
-      enabled: false
-    readinessProbe:
-      enabled: false
-    lifecycle:
-      postStart:
-        exec:
-          command: [python3, -I, /usr/local/etc/heartwood/hub/config/heartwood_hub.py]
-    # KubeSpawner uses the Hub's ServiceAccount token.
-    extraPodSpec:
-      automountServiceAccountToken: true
-    extraVolumes:
-      - name: heartwood
-        configMap:
-          name: heartwood-hub
-      - name: heartwood-client
-        secret:
-          secretName: heartwood-hub-keycloak
-      # The key under which the Hub names researchers by identifier.
-      - name: researcher-ids
-        secret:
-          secretName: heartwood-researcher-ids
-      - name: platform-ca
-        configMap:
-          name: platform-ca
-          items:
-            - key: ca.crt
-              path: ca.crt
-      # The Hub's serving certificate and the platform CA, in the layout that the idle
-      # culler reads.
-      - name: tls
-        projected:
-          defaultMode: 0440
-          sources:
-            - secret:
-                name: hub-tls
-                items:
-                  - key: tls.crt
-                    path: hub-internal/hub-internal.crt
-                  - key: tls.key
-                    path: hub-internal/hub-internal.key
-            - configMap:
-                name: platform-ca
-                items:
-                  - key: ca.crt
-                    path: hub-ca/hub-ca.crt
-      # The Hub's token for the control service.
-      - name: control-token
-        projected:
-          sources:
-            - serviceAccountToken:
-                audience: heartwood-control
-                expirationSeconds: 3600
-                path: token
-    extraVolumeMounts:
-      - name: heartwood
-        mountPath: /usr/local/etc/jupyterhub/jupyterhub_config.d/heartwood_hub.py
-        subPath: heartwood_hub.py
-      - name: heartwood
-        mountPath: /usr/local/etc/heartwood/hub/config
-        readOnly: true
-      - name: heartwood-client
-        mountPath: /usr/local/etc/heartwood/hub/client
-        readOnly: true
-      - name: researcher-ids
-        mountPath: /usr/local/etc/heartwood/hub/researcher-ids
-        readOnly: true
-      - name: platform-ca
-        mountPath: /usr/local/etc/heartwood/platform-ca
-        readOnly: true
-      - name: control-token
-        mountPath: /var/run/secrets/heartwood/control
-        readOnly: true
-      - name: tls
-        mountPath: /usr/local/etc/heartwood/hub/tls
-        readOnly: true
-  # The proxy serves researchers and its API over HTTPS with the certificate in the
-  # Secret proxy-tls, which the platform chart signs with the platform CA. Its Service
-  # has no HTTP port. It reaches the Hub and the gateways over HTTPS, presents the same
-  # certificate as its client certificate and verifies them against the platform CA alone.
-  proxy:
-    https:
-      enabled: true
-      type: secret
-      secret:
-        name: proxy-tls
-    service:
-      type: ClusterIP
-      disableHttpPort: true
-    chp:
-      # configurable-http-proxy forwards the researcher's Host header, from which Node
-      # takes the name it verifies an upstream certificate against. The preload makes it
-      # verify the target's host instead and leaves the forwarded Host header unchanged.
-      # configurable-http-proxy has no option for this.
-      extraEnv:
-        HEARTWOOD_NO_TARGET: ""
-        NODE_OPTIONS: >-
-          --import=data:text/javascript,import%7BAgent%7Dfrom%22node:https%22;const%20c=Agent.prototype.createConnection;Agent.prototype.createConnection=function(o,f)%7Breturn%20c.call(this,%7B...o,servername:o.host%7D,f)%7D
-      # Unmatched requests must never fall back to a Hub or project page.
-      # The subchart supplies the Hub for empty values. Kubernetes expands the
-      # empty environment variable after rendering so CHP uses its local 404 page.
-      defaultTarget: $(HEARTWOOD_NO_TARGET)
-      errorTarget: $(HEARTWOOD_NO_TARGET)
-      extraCommandLineFlags:
-        - --host-routing
-        - --api-ssl-key=/etc/chp/tls/tls.key
-        - --api-ssl-cert=/etc/chp/tls/tls.crt
-        - --client-ssl-key=/etc/chp/tls/tls.key
-        - --client-ssl-cert=/etc/chp/tls/tls.crt
-        - --client-ssl-ca=/etc/chp/tls/ca.crt
-      image:
-        name: quay.io/jupyterhub/configurable-http-proxy
-        tag: "5.4.0@sha256:7977d796d372642aa9eb962ff36590b3019f8f24493fcf9f1d07d2c81e8e6080"
-      networkPolicy:
-        enabled: false
-      extraPodSpec:
-        automountServiceAccountToken: false
-        securityContext:
-          runAsNonRoot: true
-          seccompProfile:
-            type: RuntimeDefault
-  singleuser:
-    networkPolicy:
-      enabled: false
-    storage:
-      type: none
-    cloudMetadata:
-      blockWithIptables: false
-  scheduling:
-    userScheduler:
-      enabled: false
-    userPlaceholder:
-      enabled: false
-    podPriority:
-      enabled: false
-  prePuller:
-    hook:
-      enabled: false
-    continuous:
-      enabled: false
-  # The idle culler stops a server without activity through the proxy; the server's
-  # volume, session namespace and OpenShell gateway stay for its next start.
-  cull:
-    enabled: true
-    timeout: 3600
-    every: 300
-    # A gateway's certificate is valid for 30 days from its start, so the culler also
-    # stops a server after 27 days, and its next start receives a new certificate.
-    maxAge: 2332800
-    users: false
-    removeNamedServers: false
 
 # Batch jobs. The job service runs each project's tasks on that project's own executor,
 # in the namespace hw-jobs-<project>.

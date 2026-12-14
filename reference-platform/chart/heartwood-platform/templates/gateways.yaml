@@ -1,0 +1,85 @@
+{{- /*
+This source file is part of the Heartwood open-source project
+
+SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+
+SPDX-License-Identifier: MIT
+*/ -}}
+
+# The headless Service of the gateway pods. Each gateway pod has the host name
+# hw-gw-<session> under it, so clients reach it by the name that its certificate
+# carries. The name resolves as soon as the pod has an address.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "heartwood.gatewayService" . }}
+  namespace: {{ .Values.sessions.namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    heartwood.platform/role: hosted-gateway
+  ports:
+    - name: https
+      port: 8888
+      targetPort: 8888
+{{- $gateways := .Values.control.gateways -}}
+{{- if $gateways.gateway.create }}
+---
+{{- if and $gateways.gateway.namespace (ne $gateways.gateway.namespace .Release.Namespace) }}
+{{- fail "control.gateways.gateway.namespace names another namespace than the release, where the chart creates its Gateway" }}
+{{- end }}
+# The Gateway of the session hosts, when the chart provides it. It terminates TLS with
+# the wildcard certificate of the session hosts and accepts routes from the sessions
+# namespace only; the control service creates one route there for each running session.
+# A second listener serves the console's host and accepts the chart's route in the
+# release namespace.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $gateways.gateway.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  gatewayClassName: {{ required "control.gateways.gateway.className must name the GatewayClass of the chart's Gateway" $gateways.gateway.className }}
+  listeners:
+    - name: {{ $gateways.gateway.listener }}
+      protocol: HTTPS
+      port: 443
+      hostname: {{ printf "*.%s" $gateways.sessionDomain | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: heartwood-sessions-tls
+      allowedRoutes:
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.sessions.namespace }}
+    # The console's host, whose route the chart creates in its own namespace.
+    - name: {{ .Values.console.listener }}
+      protocol: HTTPS
+      port: 443
+      hostname: {{ include "heartwood.consoleHost" . | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: heartwood-sessions-tls
+      allowedRoutes:
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+        namespaces:
+          from: Same
+{{- end }}

@@ -234,7 +234,7 @@ def test_a_deployment_without_planning_gives_the_agent_no_planning_tools(tmp_pat
     try:
         session = gateway._service("session-plain")
         request = gateway._worker_sessions[id(session)]._request
-        assert request.client_tools == ()
+        assert [item.name for item in request.client_tools] == ["present_view"]
         assert id(session) not in gateway._mcp_adapters
     finally:
         gateway.stop()
@@ -250,7 +250,7 @@ def test_worker_sessions_receive_the_planning_tools(
     try:
         session = gateway._service("session-planning")
         request = gateway._worker_sessions[id(session)]._request
-        assert {item.name for item in request.client_tools} == _TOOLS
+        assert {item.name for item in request.client_tools} == {*_TOOLS, "present_view"}
         assert gateway._mcp_adapters[id(session)].tool_names == _TOOLS
         assert all(item.annotations is None for item in request.client_tools)
         assert gateway.planning().agent_tools == PlanningAgentTools(availability="available")
@@ -291,7 +291,9 @@ def test_sessions_with_another_outside_service_receive_no_planning_tools(
     )
     try:
         session = gateway._service("session-outside")
-        assert gateway._worker_sessions[id(session)]._request.client_tools == ()
+        assert [
+            item.name for item in gateway._worker_sessions[id(session)]._request.client_tools
+        ] == ["present_view"]
         assert id(session) not in gateway._mcp_adapters
         tools = gateway.planning().agent_tools
         assert tools is not None

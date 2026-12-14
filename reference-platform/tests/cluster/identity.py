@@ -36,6 +36,8 @@ KEYCLOAK = "https://keycloak.heartwood-platform.svc.cluster.local:8443"
 REALM = f"{KEYCLOAK}/realms/heartwood/protocol/openid-connect"
 FIRST = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001"
 SECOND = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0002"
+THIRD = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0003"
+FOURTH = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0004"
 EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token"
 
@@ -212,28 +214,26 @@ def request(
         return int(status), text
 
 
-def spawner_token(cluster: Cluster) -> str:
-    """Return a token of the Hub's ServiceAccount, the spawner, for the control service."""
-    result = cluster.kubectl(
-        "create", "token", "hub", f"--namespace={PLATFORM}", "--audience=heartwood-control"
-    )
-    assert result.returncode == 0, result.stderr
-    return result.stdout.strip()
-
-
 # The researcher identifier key and the issuer of the installed chart, read once.
 _IDENTIFIERS: dict[str, Any] = {}
 
 
-def load_researcher_identifiers(cluster: Cluster) -> None:
-    """Read the key and the issuer under which the platform names researchers."""
+def issuer(cluster: Cluster) -> str:
+    """Return the issuer of researcher tokens, from the control service's configuration."""
     result = cluster.kubectl(
-        "get", f"--namespace={PLATFORM}", "configmap", "heartwood-hub", "--output=json"
+        "get", f"--namespace={PLATFORM}", "configmap", "heartwood-control", "--output=json"
     )
     assert result.returncode == 0, result.stderr
-    settings = json.loads(json.loads(result.stdout)["data"]["settings.json"])
+    configuration = json.loads(json.loads(result.stdout)["data"]["configuration.json"])
+    found = configuration["keycloak"]["issuer"]
+    assert isinstance(found, str)
+    return found
+
+
+def load_researcher_identifiers(cluster: Cluster) -> None:
+    """Read the key and the issuer under which the platform names researchers."""
     key = secret(cluster, PLATFORM, "heartwood-researcher-ids", "key").removesuffix("\n")
-    _IDENTIFIERS.update(issuer=settings["issuer"], key=key.encode())
+    _IDENTIFIERS.update(issuer=issuer(cluster), key=key.encode())
 
 
 def researcher(subject: str) -> str:
@@ -242,14 +242,23 @@ def researcher(subject: str) -> str:
     return f"r{hmac.new(_IDENTIFIERS['key'], message, hashlib.sha256).hexdigest()[:32]}"
 
 
-def launch_url(subject: str, project: str) -> str:
-    return f"{CONTROL}/v1/researchers/{researcher(subject)}/projects/{project}/launch"
-
-
 def secret(cluster: Cluster, namespace: str, name: str, key: str) -> str:
     result = cluster.kubectl("get", f"--namespace={namespace}", "secret", name, "--output=json")
     assert result.returncode == 0, result.stderr
     return base64.b64decode(json.loads(result.stdout)["data"][key]).decode()
+
+
+def console_redirect(cluster: Cluster) -> str:
+    """Return the redirect URI of the console client, from the installed realm."""
+    result = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "configmap", "keycloak-realm", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    realm = json.loads(json.loads(result.stdout)["data"]["heartwood-realm.json"])
+    (client,) = [item for item in realm["clients"] if item["clientId"] == "heartwood-console"]
+    (redirect,) = client["redirectUris"]
+    assert isinstance(redirect, str)
+    return redirect
 
 
 def claims(token: str) -> dict[str, Any]:
@@ -267,8 +276,9 @@ def token_request(
     *,
     endpoint: str = "token",
     basic: tuple[str, str] | None = None,
+    realm_endpoint: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Send a form to an endpoint of the realm.
+    """Send a form to an endpoint of the realm, or to ``realm_endpoint`` when given.
 
     With ``basic``, the client authenticates with HTTP Basic, as the gateway does, and
     the header reaches curl through a file that only the probe reads.
@@ -283,14 +293,63 @@ def token_request(
                 private_file(cluster, pod, f"Authorization: Basic {credentials}")
             )
             arguments += ["--header", f"@{path}"]
-        output = curl(cluster, pod, *arguments, f"{REALM}/{endpoint}", text_input=urlencode(form))
+        url = realm_endpoint or f"{REALM}/{endpoint}"
+        output = curl(cluster, pod, *arguments, url, text_input=urlencode(form))
     text, _, status = output.rpartition("\n")
     body = json.loads(text)
     assert isinstance(body, dict)
     return int(status), body
 
 
-def device_sign_in(cluster: Cluster, pod: str, *, username: str, scope: str) -> dict[str, Any]:
+def approve_device_code(
+    cluster: Cluster,
+    pod: str,
+    url: str,
+    *,
+    jar: str,
+    username: str,
+    password: str | None = None,
+) -> bool:
+    """Confirm a device code at its verification URL in the browser with the cookie ``jar``.
+
+    A browser with a live Keycloak session confirms it without the password. Returns
+    whether Keycloak asked for the password.
+    """
+    cookies = ("--cookie", jar, "--cookie-jar", jar, "--location")
+    page = curl(cluster, pod, *cookies, url)
+    form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
+    if form is not None:
+        if password is None:
+            password = secret(cluster, PLATFORM, "keycloak-researchers", username)
+        page = curl(
+            cluster,
+            pod,
+            *cookies,
+            "--data",
+            "@-",
+            html.unescape(form.group(1)),
+            text_input=urlencode({"username": username, "password": password}),
+        )
+    # A public client asks the researcher to grant the requested scopes; the consent
+    # form has a relative action and a hidden code.
+    consent = re.search(r'<form[^>]*action="([^"]*login-actions/consent[^"]*)"', page)
+    if consent is not None:
+        fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page))
+        curl(
+            cluster,
+            pod,
+            *cookies,
+            "--data",
+            "@-",
+            urljoin(KEYCLOAK, html.unescape(consent.group(1))),
+            text_input=urlencode({**fields, "accept": "Yes"}),
+        )
+    return form is not None
+
+
+def device_sign_in(
+    cluster: Cluster, pod: str, *, username: str, scope: str, password: str | None = None
+) -> dict[str, Any]:
     """Sign a researcher in with the device authorization grant of the command line client.
 
     The researcher approves the code in a browser, here curl with a cookie jar, and the
@@ -301,35 +360,16 @@ def device_sign_in(cluster: Cluster, pod: str, *, username: str, scope: str) -> 
     )
     assert status == 200, grant.get("error")
     jar = f"/scratch/{secrets.token_hex(8)}.cookies"
-    cookies = ("--cookie", jar, "--cookie-jar", jar, "--location")
     try:
-        page = curl(cluster, pod, *cookies, grant["verification_uri_complete"])
-        form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
-        assert form is not None, page[:400]
-        password = secret(cluster, PLATFORM, "keycloak-researchers", username)
-        page = curl(
+        # A browser without a Keycloak session asks for the password.
+        assert approve_device_code(
             cluster,
             pod,
-            *cookies,
-            "--data",
-            "@-",
-            html.unescape(form.group(1)),
-            text_input=urlencode({"username": username, "password": password}),
+            grant["verification_uri_complete"],
+            jar=jar,
+            username=username,
+            password=password,
         )
-        # A public client asks the researcher to grant the requested scopes; the consent
-        # form has a relative action and a hidden code.
-        consent = re.search(r'<form[^>]*action="([^"]*login-actions/consent[^"]*)"', page)
-        if consent is not None:
-            fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page))
-            curl(
-                cluster,
-                pod,
-                *cookies,
-                "--data",
-                "@-",
-                urljoin(KEYCLOAK, html.unescape(consent.group(1))),
-                text_input=urlencode({**fields, "accept": "Yes"}),
-            )
     finally:
         cluster.kubectl("exec", f"--namespace={SESSIONS}", pod, "--", "rm", "-f", jar)
     status, tokens = token_request(
@@ -354,23 +394,30 @@ def sign_in(
     client_secret: str,
     redirect_uri: str,
     password: str | None = None,
+    pkce: bool = False,
 ) -> dict[str, Any]:
     """Sign a researcher in with the authorization code flow, as a browser would.
 
-    Returns the token response of the client, or the page that Keycloak answered the
-    sign-in form with when it issued no code.
+    With ``pkce``, the sign-in sends an S256 code challenge and redeems the code with its
+    verifier, as a client that requires PKCE must. Returns the token response of the
+    client, or the page that Keycloak answered the sign-in form with when it issued no
+    code.
     """
     jar = f"/scratch/{secrets.token_hex(8)}.cookies"
     state = secrets.token_urlsafe(16)
-    query = urlencode(
-        {
-            "response_type": "code",
-            "client_id": client_id,
-            "redirect_uri": redirect_uri,
-            "scope": "openid",
-            "state": state,
-        }
-    )
+    verifier = secrets.token_urlsafe(48)
+    parameters = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": "openid",
+        "state": state,
+    }
+    if pkce:
+        digest = hashlib.sha256(verifier.encode()).digest()
+        parameters["code_challenge"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+        parameters["code_challenge_method"] = "S256"
+    query = urlencode(parameters)
     page = curl(cluster, pod, "--cookie-jar", jar, f"{REALM}/auth?{query}")
     form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
     assert form is not None, page[:400]
@@ -405,6 +452,7 @@ def sign_in(
             "redirect_uri": redirect_uri,
             "client_id": client_id,
             "client_secret": client_secret,
+            **({"code_verifier": verifier} if pkce else {}),
         },
     )
     assert status == 200, tokens.get("error")
@@ -438,3 +486,70 @@ def exchange(
     if audience is not None:
         form["audience"] = audience
     return token_request(cluster, pod, form, basic=(client_id, client_secret) if basic else None)
+
+
+def console_token(cluster: Cluster, pod: str, username: str = "researcher-one") -> str:
+    """Sign a researcher in at the console client and exchange for the control service.
+
+    Each call is a new password sign-in, so the token's sign-in time is recent.
+    """
+    client_secret = secret(cluster, PLATFORM, "heartwood-console-keycloak", "client-secret")
+    signed_in = sign_in(
+        cluster,
+        pod,
+        username=username,
+        client_id="heartwood-console",
+        client_secret=client_secret,
+        redirect_uri=console_redirect(cluster),
+        # The console client requires PKCE.
+        pkce=True,
+    )
+    status, answer = exchange(
+        cluster,
+        pod,
+        client_id="heartwood-console",
+        client_secret=client_secret,
+        subject_token=signed_in["access_token"],
+        service="control",
+        audience="heartwood-control",
+    )
+    assert status == 200, answer.get("error_description")
+    token = answer["access_token"]
+    assert claims(token)["azp"] == "heartwood-console"
+    assert isinstance(token, str)
+    return token
+
+
+def operation(
+    cluster: Cluster, pod: str, username: str, kind: str, project: str
+) -> tuple[int, Any]:
+    """Send a platform operation of a researcher in a project with a new console token."""
+    return request(
+        cluster,
+        pod,
+        "POST",
+        f"{CONTROL}/v1/operations",
+        console_token(cluster, pod, username),
+        {"kind": kind, "project": project},
+        max_time=300,
+    )
+
+
+def launch(cluster: Cluster, pod: str, username: str, project: str) -> dict[str, Any]:
+    """Launch a researcher's session in a project; return the session's launch.
+
+    The launch is read from launch.json in the session's gateway Secret, which the
+    control service writes before it answers.
+    """
+    status, answer = operation(cluster, pod, username, "session.launch", project)
+    assert status == 200, answer
+    session = answer["session"]
+    launched = json.loads(secret(cluster, SESSIONS, f"hw-gw-{session}", "launch.json"))
+    assert isinstance(launched, dict)
+    assert launched["session"] == session
+    return launched
+
+
+def delete(cluster: Cluster, pod: str, username: str, project: str) -> tuple[int, Any]:
+    """Delete a researcher's session in a project; a missing session is answered with 404."""
+    return operation(cluster, pod, username, "session.delete", project)

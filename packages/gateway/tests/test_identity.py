@@ -17,10 +17,13 @@ import json
 import re
 import secrets
 import shutil
+import threading
 import time
 import tomllib
 import unicodedata
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
@@ -51,6 +54,7 @@ from heartwood.gateway import (
     RestGateway,
     RestRequest,
     SessionGateway,
+    _identity,
     load_project_deployment,
     select_gateway_access,
 )
@@ -121,6 +125,15 @@ class _Provider:
         self.refresh_lifetime: int | None = 1800
         self.opaque_access_tokens = False
         self.unreachable = False
+        # Every request, also one to an unreachable provider, and each refresh grant with
+        # the thread that sent it.
+        self.attempts = 0
+        self.refreshes: list[str] = []
+        self.refresh_delay = 0.0
+        # How long every request takes, also one that fails.
+        self.delay = 0.0
+        # Every token request answers with this status when set.
+        self.token_status: int | None = None
         self.failing: set[str] = set()
         self.discovery: dict[str, Any] = {}
         self.requests: list[str] = []
@@ -142,7 +155,7 @@ class _Provider:
         payload = {
             "iss": self.issuer,
             "sub": self.subject,
-            "aud": [self.client_id, "account"],
+            "aud": self.client_id,
             "azp": "heartwood-cli",
             "iat": now,
             "exp": now + 300,
@@ -214,6 +227,8 @@ class _Provider:
         return token
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
+        self.attempts += 1
+        time.sleep(self.delay)
         if self.unreachable:
             raise httpx.ConnectError(_PROVIDER_TEXT, request=request)
         assert str(request.url).startswith(self.base)
@@ -240,6 +255,8 @@ class _Provider:
         return self._token_endpoint(request)
 
     def _token_endpoint(self, request: httpx.Request) -> httpx.Response:
+        if self.token_status is not None:
+            return httpx.Response(self.token_status, json={"error": "slow_down"})
         expected = base64.b64encode(f"{self.client_id}:{_CLIENT_SECRET}".encode()).decode()
         if request.headers.get("authorization") != f"Basic {expected}":
             return httpx.Response(401, json={"error": "invalid_client", "detail": _PROVIDER_TEXT})
@@ -261,6 +278,8 @@ class _Provider:
                 return refused
             nonce = grant["nonce"]
         elif form.get("refresh_token") in self._refresh_tokens:
+            self.refreshes.append(threading.current_thread().name)
+            time.sleep(self.refresh_delay)
             self._refresh_tokens.discard(form["refresh_token"])
         else:
             return refused
@@ -604,7 +623,10 @@ def test_browser_sign_in_records_the_verified_subject_and_keeps_tokens_in_memory
     ("headers", "status"),
     [
         (lambda provider: _bearer(provider.token()), 200),
-        (lambda provider: _bearer(provider.token(aud=_CLIENT_ID, azp=None)), 200),
+        (lambda provider: _bearer(provider.token(aud=[_CLIENT_ID], azp=None)), 200),
+        (lambda provider: _bearer(provider.token(aud=[_CLIENT_ID, "account"])), 401),
+        (lambda provider: _bearer(provider.token(aud=[_CLIENT_ID, "hw-proj-other"])), 401),
+        (lambda provider: _bearer(provider.token(aud=[_CLIENT_ID, "heartwood-console"])), 401),
         (lambda _provider: {}, 401),
         (lambda provider: {"authorization": f"Basic {provider.token()}"}, 401),
         (lambda provider: _bearer(provider.token(sub="another-researcher")), 401),
@@ -665,7 +687,10 @@ def test_browser_sign_in_records_the_verified_subject_and_keeps_tokens_in_memory
     ],
     ids=[
         "valid",
-        "valid-single-audience",
+        "valid-one-element-audience",
+        "extra-account-audience",
+        "second-project-audience",
+        "console-audience",
         "no-identity",
         "other-scheme",
         "other-subject",
@@ -1082,8 +1107,10 @@ def test_a_sign_in_ends_with_its_refresh_token_or_its_access_token(
     capability, _ = _sign_in(access, provider)
 
     clock.now += ends_after - 1
-    assert access.principal(_capability(capability)) == _ACTOR
+    # Without a request, nothing asks the provider, and the sign-in ends at its expiry.
+    assert access.capability_active(capability)
     clock.now += 1
+    assert not access.capability_active(capability)
     assert access.principal(_capability(capability)) is None
     assert access.principal(_capability("\ud800")) is None
     assert _researcher_token(access) is None
@@ -1229,6 +1256,8 @@ def test_an_authorization_endpoint_keeps_its_own_query(tmp_path: Path) -> None:
         (lambda provider: provider.token_fields.update(expires_in=True), 502),
         (lambda provider: provider.token_fields.update(token_type="mac"), 502),
         (lambda provider: provider.failing.add("keys"), 502),
+        (lambda provider: setattr(provider, "token_status", 408), 503),
+        (lambda provider: setattr(provider, "token_status", 429), 503),
     ],
     ids=[
         "unreachable",
@@ -1238,6 +1267,8 @@ def test_an_authorization_endpoint_keeps_its_own_query(tmp_path: Path) -> None:
         "no-lifetime",
         "other-token-type",
         "key-endpoint-error",
+        "token-endpoint-timeout",
+        "token-endpoint-rate-limit",
     ],
 )
 def test_provider_failures_during_sign_in_report_a_stable_diagnostic(
@@ -1532,6 +1563,565 @@ def test_event_streams_accept_the_sign_in_capability_and_a_bearer_token(tmp_path
         assert refused == [{"type": "websocket.accept"}, {"type": "websocket.close", "code": 1008}]
 
 
+@asynccontextmanager
+async def _open_stream(
+    app: GatewayAsgiApp, transport: str, headers: dict[str, str]
+) -> AsyncIterator[tuple[asyncio.Task[None], asyncio.Queue[dict[str, object]]]]:
+    """Hold one event stream open; the queue receives every message the gateway sends.
+
+    For a WebSocket, a capability header becomes the first frame.
+    """
+    path = f"{_BASE}/sessions/session-1/events"
+    request_headers = {"host": "research.example.test", "origin": _ORIGIN}
+    inputs = asyncio.Queue[dict[str, object]]()
+    if transport == "sse":
+        path += "/stream"
+        request_headers |= {"x-forwarded-proto": "https", **headers}
+    elif "x-heartwood-capability" in headers:
+        frame = {"type": "authenticate", "capability": headers["x-heartwood-capability"]}
+        inputs.put_nowait({"type": "websocket.receive", "text": json.dumps(frame)})
+    else:
+        request_headers |= headers
+    sent = asyncio.Queue[dict[str, object]]()
+    task = asyncio.create_task(
+        app(
+            {
+                "type": "http" if transport == "sse" else "websocket",
+                "method": "GET",
+                "path": path,
+                "raw_path": path.encode(),
+                "headers": [(k.encode(), v.encode()) for k, v in request_headers.items()],
+                "query_string": b"",
+                "client": _PROXY,
+            },
+            inputs.get,
+            sent.put,
+        )
+    )
+    try:
+        yield task, sent
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def _delivered(message: dict[str, object]) -> bool:
+    """Return whether a stream message carries events."""
+    return message["type"] == "websocket.send" or message.get("more_body") is True
+
+
+def _closed(message: dict[str, object]) -> bool:
+    return message in (
+        {"type": "http.response.body", "body": b"", "more_body": False},
+        {"type": "websocket.close", "code": 1008},
+    )
+
+
+async def _until(
+    sent: asyncio.Queue[dict[str, object]], done: Callable[[dict[str, object]], bool]
+) -> list[dict[str, object]]:
+    """Return the messages up to the first one that ``done`` accepts."""
+    messages: list[dict[str, object]] = []
+    while not messages or not done(messages[-1]):
+        messages.append(await sent.get())
+    return messages
+
+
+async def _marked_in_use(access: IdentityAccess, capability: str) -> None:
+    """Wait until an open stream's one-second check marks its sign-in as in use."""
+    while not vars(access)["_logins"][capability].in_use:
+        await asyncio.sleep(0.05)
+
+
+@pytest.mark.parametrize("transport", ["sse", "websocket"])
+def test_a_stream_keeps_its_sign_in_and_closes_once_the_provider_ends_it(
+    tmp_path: Path, transport: str
+) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    gateway = _gateway(tmp_path / "research")
+    app = GatewayAsgiApp(gateway, ingress=_ingress(), access=access)
+    capability, _ = _sign_in(access, provider)
+
+    async def scenario() -> None:
+        try:
+            async with (
+                asyncio.timeout(30),
+                _open_stream(app, transport, {"x-heartwood-capability": capability}) as (
+                    task,
+                    sent,
+                ),
+            ):
+                await _until(sent, _delivered)
+                # An open stream is use, which its one-second check marks: each background
+                # check refreshes its sign-in, which therefore outlasts the refresh token's
+                # lifetime of 1800 seconds.
+                for _ in range(3):
+                    clock.now += 900
+                    await _marked_in_use(access, capability)
+                    await asyncio.to_thread(access.check_sessions)
+                assert len(provider.refreshes) == 3
+                assert access.capability_active(capability)
+                # The researcher signs out elsewhere: the next check ends the sign-in, and
+                # the stream closes at its next one-second check without further events.
+                provider._refresh_tokens.clear()
+                clock.now += 30
+                await _marked_in_use(access, capability)
+                await asyncio.to_thread(access.check_sessions)
+                closed = await _until(sent, _closed)
+                assert not any(_delivered(message) for message in closed)
+                await task
+        finally:
+            gateway.stop()
+
+    asyncio.run(scenario())
+    assert access.principal(_capability(capability)) is None
+
+
+def test_a_sign_in_without_use_is_checked_on_its_next_request_on_a_worker_thread(
+    tmp_path: Path,
+) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    app = GatewayAsgiApp(_gateway(tmp_path / "research"), ingress=_ingress(), access=access)
+    capability, _ = _sign_in(access, provider)
+
+    # Nothing used the sign-in, so the background check leaves it alone.
+    clock.now += 30
+    access.check_sessions()
+    assert provider.refreshes == []
+    # Within the interval of its last check, a request is served from memory.
+    clock.now -= 1
+    assert access.principal(_capability(capability)) == _ACTOR
+    assert provider.refreshes == []
+    # Once the check is older than the interval, the request checks it first.
+    clock.now += 1
+    response = asyncio.run(
+        _call(app, "GET", "/sessions", headers={"x-heartwood-capability": capability})
+    )
+    assert response[0] == 200
+    assert len(provider.refreshes) == 1
+    assert provider.refreshes[0] != threading.main_thread().name
+    # The request was use, so the next background check refreshes the sign-in.
+    clock.now += 30
+    access.check_sessions()
+    assert len(provider.refreshes) == 2
+    access.check_sessions()
+    assert len(provider.refreshes) == 2
+
+
+def test_concurrent_requests_of_one_stale_sign_in_share_one_refresh(tmp_path: Path) -> None:
+    provider = _Provider()
+    provider.refresh_delay = 0.2
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    capability, _ = _sign_in(access, provider)
+    clock.now += 30
+
+    with ThreadPoolExecutor(8) as pool:
+        actors = list(pool.map(lambda _: access.principal(_capability(capability)), range(8)))
+
+    assert actors == [_ACTOR] * 8
+    assert len(provider.refreshes) == 1
+
+
+def test_an_unreachable_provider_keeps_the_sign_in_and_is_asked_at_a_bounded_rate(
+    tmp_path: Path,
+) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    capability, _ = _sign_in(access, provider)
+    provider.unreachable = True
+    clock.now += 30
+    attempts = provider.attempts
+
+    # Requests keep the sign-in and ask the provider again only after its retry pause.
+    for _ in range(5):
+        assert access.principal(_capability(capability)) == _ACTOR
+        clock.now += 1
+    assert provider.attempts == attempts + 1
+    assert access.principal(_capability(capability)) == _ACTOR
+    assert provider.attempts == attempts + 2
+    # The background check asks again at each interval while the sign-in is in use.
+    for expected in range(3, 6):
+        clock.now += 30
+        access.check_sessions()
+        assert provider.attempts == attempts + expected
+        assert access.capability_active(capability)
+    # Once the provider answers, the next check applies the sign-out it recorded.
+    provider.unreachable = False
+    provider._refresh_tokens.clear()
+    clock.now += 30
+    access.check_sessions()
+    assert access.principal(_capability(capability)) is None
+
+
+def test_concurrent_requests_during_an_outage_ask_the_provider_once(tmp_path: Path) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    capability, _ = _sign_in(access, provider)
+    provider.unreachable = True
+    provider.delay = 0.2
+    clock.now += 30
+    attempts = provider.attempts
+
+    with ThreadPoolExecutor(8) as pool:
+        actors = list(pool.map(lambda _: access.principal(_capability(capability)), range(8)))
+
+    assert actors == [_ACTOR] * 8
+    assert provider.attempts == attempts + 1
+
+
+def test_a_stalled_provider_delays_requests_of_several_sign_ins_by_one_timeout(
+    tmp_path: Path,
+) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    capabilities = [_sign_in(access, provider)[0] for _ in range(3)]
+    provider.unreachable = True
+    provider.delay = 0.5
+    clock.now += 30
+    attempts = provider.attempts
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(12) as pool:
+        actors = list(
+            pool.map(
+                lambda index: access.principal(_capability(capabilities[index % 3])), range(12)
+            )
+        )
+
+    # One request waits for the provider's failure; the others then skip the pause.
+    assert actors == [_ACTOR] * 12
+    assert provider.attempts == attempts + 1
+    assert time.monotonic() - started < 2
+
+
+def test_a_request_that_waits_too_long_for_another_check_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_identity, "_CHECK_WAIT_SECONDS", 0.2)
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    app = GatewayAsgiApp(_gateway(tmp_path / "research"), ingress=_ingress(), access=access)
+    first, _ = _sign_in(access, provider)
+    second, _ = _sign_in(access, provider)
+    provider.refresh_delay = 3.0
+    clock.now += 30
+
+    with ThreadPoolExecutor(1) as pool:
+        # The first sign-in's check holds the provider.
+        blocked = pool.submit(access.principal, _capability(first))
+        while not provider.refreshes:
+            time.sleep(0.01)
+        # Neither another sign-in nor the same one is served without its check.
+        for capability in (second, first):
+            with pytest.raises(AccessUnavailableError) as error:
+                access.principal(_capability(capability))
+            assert error.value.status_code == 503
+        response = asyncio.run(
+            _call(app, "GET", "/sessions", headers={"x-heartwood-capability": second})
+        )
+        assert _refusal(response) == (503, "HW-INGRESS-005")
+        assert blocked.result() == _ACTOR
+
+
+def test_stopping_the_checks_waits_at_most_one_provider_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_identity, "_PROVIDER_TIMEOUT_SECONDS", 0.3)
+    provider = _Provider()
+    access = _access(tmp_path, provider, clock=time.monotonic, session_check_seconds=1)
+    capability, _ = _sign_in(access, provider)
+    assert access.capability_active(capability)
+    provider.refresh_delay = 3.0
+    access.start_session_checks()
+    deadline = time.monotonic() + 10
+    while not provider.refreshes:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(1) as pool:
+        # A stop that waits beyond its bound fails here instead of holding the test.
+        pool.submit(access.stop_session_checks).result(timeout=5)
+
+    assert time.monotonic() - started < 1.5
+    # The thread that still waits for the provider is kept, so no second one starts.
+    with pytest.raises(RuntimeError):
+        access.start_session_checks()
+    while any(thread.name == "heartwood-session-checks" for thread in threading.enumerate()):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    access.start_session_checks()
+    access.stop_session_checks()
+
+
+def test_a_slow_provider_error_ends_the_background_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_identity, "_SLOW_CHECK_SECONDS", 0.1)
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    capabilities = [_sign_in(access, provider)[0] for _ in range(3)]
+    for capability in capabilities:
+        assert access.capability_active(capability)
+    # A server error that the provider takes its time to send.
+    provider.failing = {"token"}
+    provider.delay = 0.2
+    clock.now += 30
+    attempts = provider.attempts
+
+    access.check_sessions()
+
+    assert provider.attempts == attempts + 1
+    provider.failing = set()
+    provider.delay = 0.0
+    clock.now += 30
+    access.check_sessions()
+    assert len(provider.refreshes) == 3
+
+
+def test_a_background_round_continues_after_a_fast_failure(tmp_path: Path) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    capabilities = [_sign_in(access, provider)[0] for _ in range(3)]
+    for capability in capabilities:
+        assert access.capability_active(capability)
+    # A server error answers at once; the provider is reachable.
+    provider.failing = {"token"}
+    clock.now += 30
+    attempts = provider.attempts
+
+    access.check_sessions()
+
+    assert provider.attempts == attempts + 3
+    provider.failing = set()
+    clock.now += 30
+    access.check_sessions()
+    assert len(provider.refreshes) == 3
+
+
+def test_a_background_check_stops_asking_an_unreachable_provider_until_the_next(
+    tmp_path: Path,
+) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    capabilities = [_sign_in(access, provider)[0] for _ in range(3)]
+    for capability in capabilities:
+        assert access.capability_active(capability)
+    provider.unreachable = True
+    clock.now += 30
+    attempts = provider.attempts
+
+    access.check_sessions()
+
+    assert provider.attempts == attempts + 1
+    # Every sign-in stays in use, so the next check asks for each of them again.
+    provider.unreachable = False
+    clock.now += 30
+    access.check_sessions()
+    assert len(provider.refreshes) == 3
+
+
+@pytest.mark.parametrize("status", [408, 429])
+def test_a_timeout_or_rate_limit_of_the_provider_keeps_the_sign_in(
+    tmp_path: Path, status: int
+) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    capability, _ = _sign_in(access, provider)
+    assert access.capability_active(capability)
+    provider.token_status = status
+    clock.now += 30
+
+    access.check_sessions()
+
+    assert access.principal(_capability(capability)) == _ACTOR
+
+
+def test_the_session_checks_continue_after_an_unexpected_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider = _Provider()
+    access = _access(tmp_path, provider, clock=time.monotonic, session_check_seconds=1)
+    calls: list[int] = []
+
+    def failing() -> None:
+        calls.append(1)
+        raise RuntimeError(_PROVIDER_TEXT)
+
+    monkeypatch.setattr(access, "check_sessions", failing)
+    access.start_session_checks()
+    try:
+        deadline = time.monotonic() + 10
+        while len(calls) < 2:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    finally:
+        access.stop_session_checks()
+    assert "a sign-in check failed with RuntimeError" in caplog.text
+    assert _PROVIDER_TEXT not in caplog.text
+
+
+@pytest.mark.parametrize("transport", ["sse", "websocket"])
+def test_a_stale_sign_in_that_the_provider_ended_opens_no_stream(
+    tmp_path: Path, transport: str
+) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    gateway = _gateway(tmp_path / "research")
+    app = GatewayAsgiApp(gateway, ingress=_ingress(), access=access)
+    capability, _ = _sign_in(access, provider)
+    provider._refresh_tokens.clear()
+    clock.now += 30
+
+    async def scenario() -> list[dict[str, object]]:
+        try:
+            async with (
+                asyncio.timeout(10),
+                _open_stream(app, transport, {"x-heartwood-capability": capability}) as (
+                    task,
+                    sent,
+                ),
+            ):
+                await task
+                return [sent.get_nowait() for _ in range(sent.qsize())]
+        finally:
+            gateway.stop()
+
+    sent = asyncio.run(scenario())
+    # The admission asked the provider, which refused the refresh.
+    assert provider.requests.count("token") == 2
+    assert not any(_delivered(message) for message in sent)
+    if transport == "sse":
+        assert sent[0]["status"] == 401
+    else:
+        assert sent == [{"type": "websocket.accept"}, {"type": "websocket.close", "code": 1008}]
+    assert not (tmp_path / "research" / ".heartwood" / "sessions").exists()
+
+
+@pytest.mark.parametrize("transport", ["sse", "websocket"])
+def test_a_bearer_stream_closes_when_its_token_expires(tmp_path: Path, transport: str) -> None:
+    provider = _Provider()
+    clock = _Clock()
+    access = _access(tmp_path, provider, clock=clock)
+    gateway = _gateway(tmp_path / "research")
+    app = GatewayAsgiApp(gateway, ingress=_ingress(), access=access)
+    token = provider.token()
+
+    async def scenario() -> None:
+        try:
+            async with (
+                asyncio.timeout(10),
+                _open_stream(app, transport, {"authorization": f"Bearer {token}"}) as (
+                    task,
+                    sent,
+                ),
+            ):
+                await _until(sent, _delivered)
+                clock.now += 298
+                await asyncio.sleep(1.5)
+                assert not task.done()
+                clock.now += 2
+                await _until(sent, _closed)
+                await task
+        finally:
+            gateway.stop()
+
+    asyncio.run(scenario())
+
+
+def test_a_bearer_token_past_its_expiry_opens_no_stream(tmp_path: Path) -> None:
+    provider = _Provider()
+    access = _access(tmp_path, provider)
+    # Inside the clock skew allowance, so a request is still accepted.
+    token = provider.token(exp=int(time.time()) - 5)
+
+    assert access.principal(_bearer(token)) == _ACTOR
+    assert access.stream_validity(_bearer(token)) is None
+
+
+def test_the_lifespan_runs_the_session_checks_at_the_manifest_interval(tmp_path: Path) -> None:
+    provider = _Provider()
+    access = _access(tmp_path, provider, clock=time.monotonic, session_check_seconds=1)
+    app = GatewayAsgiApp(_gateway(tmp_path / "research"), ingress=_ingress(), access=access)
+    capability, _ = _sign_in(access, provider)
+
+    async def scenario() -> None:
+        messages = asyncio.Queue[dict[str, object]]()
+        sent: list[dict[str, object]] = []
+
+        async def send(message: dict[str, object]) -> None:
+            sent.append(message)
+
+        messages.put_nowait({"type": "lifespan.startup"})
+        lifespan = asyncio.create_task(app({"type": "lifespan"}, messages.get, send))
+        async with asyncio.timeout(10):
+            while not provider.refreshes:
+                assert access.capability_active(capability)
+                await asyncio.sleep(0.1)
+            messages.put_nowait({"type": "lifespan.shutdown"})
+            await lifespan
+        assert sent[-1] == {"type": "lifespan.shutdown.complete"}
+
+    asyncio.run(scenario())
+    assert provider.refreshes
+    assert set(provider.refreshes) == {"heartwood-session-checks"}
+    assert not any(thread.name == "heartwood-session-checks" for thread in threading.enumerate())
+
+
+@pytest.mark.parametrize(
+    ("origin", "base", "prefix"),
+    [
+        ("https://research.example.test", "/", "__Host-"),
+        ("https://research.example.test", _BASE, ""),
+        ("http://127.0.0.1:8765", "/", ""),
+    ],
+    ids=["https-root", "https-base-path", "loopback"],
+)
+def test_gateway_cookies_take_the_host_prefix_only_at_the_root_of_an_https_origin(
+    tmp_path: Path, origin: str, base: str, prefix: str
+) -> None:
+    provider = _Provider()
+    access = _access(tmp_path, provider, ingress=_ingress(origin=origin, base=base))
+    attributes = f"Path={base}; HttpOnly; SameSite=Lax" + (
+        "; Secure" if origin.startswith("https://") else ""
+    )
+
+    started = _get(access, "/identity/login")
+    assert started.cookies[0].startswith(f"{prefix}heartwood-sign-in=")
+    assert started.cookies[0].endswith(f"; Max-Age=600; {attributes}")
+    completed = _finish(access, started, provider.authorize(started.location))
+    assert completed.status_code == 302
+    assert completed.cookies == (
+        f"{prefix}heartwood-sign-in=; Max-Age=0; {attributes}",
+        f"{prefix}heartwood-login=1; Max-Age=60; {attributes}",
+    )
+    assert _route(access, "/", cookie=f"{prefix}heartwood-login=1") is None
+    # The marker under the other name does not let the index document through.
+    other = "heartwood-login=1" if prefix else "__Host-heartwood-login=1"
+    assert _route(access, "/", cookie=other) == _get(access, "/")
+    # The callback reads the sign-in cookie only under the name the gateway set.
+    renamed = _sealed(started).replace(f"{prefix}heartwood-sign-in=", "renamed=")
+    again = _get(access, "/identity/login")
+    callback = provider.authorize(again.location)
+    response = _route(access, "/oauth_callback", callback, cookie=renamed)
+    assert response is not None
+    assert response.status_code == 403
+
+
 def test_the_index_document_is_served_only_after_the_sign_in_marker(tmp_path: Path) -> None:
     provider = _Provider()
     ingress = _ingress(origin="http://research.example.test", base="/")
@@ -1699,6 +2289,10 @@ def test_access_requires_the_actor_key_at_start(tmp_path: Path) -> None:
         {"ca_file": "relative/ca.pem"},
         {"allow_plain_http": True},
         {"client_secret": _CLIENT_SECRET},
+        {"session_check_seconds": 0},
+        {"session_check_seconds": 3601},
+        {"session_check_seconds": "30"},
+        {"session_check_seconds": True},
     ],
 )
 def test_identity_table_rejects_unsafe_or_malformed_fields(
@@ -1755,13 +2349,17 @@ def _identity_table(tmp_path: Path, **fields: object) -> dict[str, Any]:
 def test_manifest_binds_the_identity_table(tmp_path: Path) -> None:
     authority = tmp_path / "ca.pem"
     _certificate(authority)
-    manifest, workspace = _manifest(tmp_path, _identity_table(tmp_path, ca_file=str(authority)))
+    manifest, workspace = _manifest(
+        tmp_path, _identity_table(tmp_path, ca_file=str(authority), session_check_seconds=5)
+    )
 
     deployment = load_project_deployment(manifest, project_root=workspace, env={})
 
     assert deployment.identity is not None
     assert deployment.identity.subject == _SUBJECT
     assert deployment.identity.ca_file == authority
+    assert deployment.identity.session_check_seconds == 5
+    assert _deployment(tmp_path).session_check_seconds == 30
     assert not deployment.project.state_root.exists()
 
 
@@ -1992,6 +2590,8 @@ def test_a_refused_exchange_is_reported_without_provider_text(
             ),
             502,
         ),
+        (lambda provider: setattr(provider, "token_status", 408), 503),
+        (lambda provider: setattr(provider, "token_status", 429), 503),
     ],
     ids=[
         "unreachable",
@@ -2001,6 +2601,8 @@ def test_a_refused_exchange_is_reported_without_provider_text(
         "other-token-type",
         "no-lifetime",
         "other-issued-type",
+        "timeout",
+        "rate-limit",
     ],
 )
 def test_an_unavailable_or_unusable_exchange_issues_no_token(

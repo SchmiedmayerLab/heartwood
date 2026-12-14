@@ -79,7 +79,8 @@ class McpOperationProfile(BaseModel):
     """The tools that make a destination a platform operation service.
 
     Every selectable tool of such a destination submits work, except the cancellation
-    tool. The capability and proposal tools are read-only and not selectable.
+    tool. The capability and proposal tools are read-only and not selectable. The request
+    tool, if any, is the submission tool that takes platform requests from view controls.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -87,6 +88,7 @@ class McpOperationProfile(BaseModel):
     capabilities_tool: str = Field(pattern=_TOOL_NAME.pattern)
     proposal_tool: str = Field(pattern=_TOOL_NAME.pattern)
     cancel_tool: str | None = Field(default=None, pattern=_TOOL_NAME.pattern)
+    request_tool: str | None = Field(default=None, pattern=_TOOL_NAME.pattern)
 
 
 class TokenExchange(BaseModel):
@@ -153,6 +155,9 @@ class McpDestination(BaseModel):
                 raise ValueError(
                     "the cancellation tool must be selectable next to a submission tool"
                 )
+            request = self.operations.request_tool
+            if request is not None and (request not in self.tools or self.cancels(request)):
+                raise ValueError("the request tool must be a selectable submission tool")
         exact_origin(self.origin, private_address=self.private_address)
         if self.ca_file is not None and (
             not self.ca_file.is_absolute() or not self.origin.startswith("https://")

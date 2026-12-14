@@ -14,8 +14,9 @@ returns the kept observation, and one with another request is refused. The read-
 failed, so that identifier is refused afterwards.
 
 Calls come with a researcher's token exchanged for the data service; the project is the
-token's, and the researcher must be a member. Each observation names the launch context
-of the researcher's session, which the control service reports.
+token's. Each tool asks the control service for the launch context of the researcher's
+session, which the control service refuses to a non-member, and each observation names
+that launch context.
 """
 
 from __future__ import annotations
@@ -147,20 +148,17 @@ class Operations:
 
 
 class _ExchangedTokens(TokenVerifier):
-    """Accepts exchanged researcher tokens of members of the token's project."""
+    """Accepts exchanged researcher tokens; each tool checks membership with its launch context."""
 
-    def __init__(self, researchers: ResearcherTokens, catalog: Catalog) -> None:
+    def __init__(self, researchers: ResearcherTokens) -> None:
         super().__init__()
         self._researchers = researchers
-        self._catalog = catalog
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        """Return the researcher and project of a token of a project member."""
+        """Return the researcher and project of a valid token."""
         try:
             researcher = await run_in_threadpool(self._researchers.verify, token)
         except (AuthenticationError, httpx.HTTPError):
-            return None
-        if not self._catalog.is_member(researcher.subject, researcher.project):
             return None
         return AccessToken(
             token=token,
@@ -197,7 +195,7 @@ def create_catalog_app(
     """
     server = FastMCP(
         "Heartwood data catalog",
-        auth=_ExchangedTokens(researchers, catalog),
+        auth=_ExchangedTokens(researchers),
         mask_error_details=True,
     )
 

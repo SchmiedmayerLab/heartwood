@@ -14,9 +14,10 @@ from typing import Any
 
 import pytest
 from cryptography.hazmat.primitives import serialization
-from fakes import AUDIENCE, HUB, ISSUER, SigningKey, TokenReviews
+from fakes import AUDIENCE, ISSUER, OPERATOR, SigningKey, TokenReviews
 from heartwood_platform.common.tokens import (
     AuthenticationError,
+    ConsoleUser,
     Researcher,
     ResearcherTokens,
     ServiceTokens,
@@ -42,6 +43,53 @@ def test_exchanged_token_yields_subject_and_project(
 ) -> None:
     assert tokens.verify(key.token()) == Researcher(subject="researcher-1", project="demo")
     assert tokens.verify(key.token(aud=[AUDIENCE])).project == "demo"
+
+
+def test_a_console_token_names_the_person_and_no_project(key: SigningKey) -> None:
+    console = ResearcherTokens(ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console")
+    token = key.token(azp="heartwood-console")
+
+    assert console.verify_caller(token) == ConsoleUser(subject="researcher-1")
+    assert console.verify_caller(key.token()) == Researcher(subject="researcher-1", project="demo")
+    # Services that need a project, and a verifier without a console client, refuse it.
+    with pytest.raises(AuthenticationError):
+        console.verify(token)
+    with pytest.raises(AuthenticationError):
+        ResearcherTokens(ISSUER, AUDIENCE, key.key_set).verify_caller(token)
+    for changes in ({"aud": "heartwood-data"}, {"typ": "ID"}, {"sub": ""}):
+        with pytest.raises(AuthenticationError):
+            console.verify_caller(key.token(azp="heartwood-console", **changes))
+
+
+@pytest.mark.parametrize(
+    ("claims", "email", "verified"),
+    [
+        ({"email": "a@example.invalid", "email_verified": True}, "a@example.invalid", True),
+        ({"email": "a@example.invalid", "email_verified": "true"}, "a@example.invalid", False),
+        ({"email": "a@example.invalid"}, "a@example.invalid", False),
+        ({"email": "", "email_verified": True}, None, True),
+        ({"email": 7}, None, False),
+    ],
+)
+def test_a_console_token_carries_its_email_claim_and_whether_it_is_verified(
+    key: SigningKey, claims: dict[str, object], email: str | None, verified: bool
+) -> None:
+    console = ResearcherTokens(ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console")
+    caller = console.verify_caller(key.token(azp="heartwood-console", **claims))
+    assert caller == ConsoleUser("researcher-1", email=email, email_verified=verified)
+
+
+@pytest.mark.parametrize(
+    ("auth_time", "expected"),
+    [(1_700_000_000, 1_700_000_000), (None, None), ("1700000000", None), (True, None)],
+)
+def test_a_console_token_carries_the_time_of_the_last_password_entry(
+    key: SigningKey, auth_time: object, expected: int | None
+) -> None:
+    console = ResearcherTokens(ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console")
+    caller = console.verify_caller(key.token(azp="heartwood-console", auth_time=auth_time))
+    assert isinstance(caller, ConsoleUser)
+    assert caller.auth_time == expected
 
 
 @pytest.mark.parametrize(
@@ -145,24 +193,24 @@ def test_retired_cached_key_is_refused_after_refresh(key: SigningKey) -> None:
 
 def test_listed_service_account_is_accepted() -> None:
     reviews = TokenReviews()
-    services = ServiceTokens(reviews.review, AUDIENCE, frozenset({HUB}))
+    services = ServiceTokens(reviews.review, AUDIENCE, frozenset({OPERATOR}))
 
-    assert services.verify("hub-token") == HUB
+    assert services.verify("operator-token") == OPERATOR
 
 
 @pytest.mark.parametrize(
     "status",
     [
         {"authenticated": False},
-        {"authenticated": True, "audiences": ["heartwood-data"], "user": {"username": HUB}},
-        {"authenticated": True, "audiences": [AUDIENCE], "user": {"username": HUB + "-other"}},
+        {"authenticated": True, "audiences": ["heartwood-data"], "user": {"username": OPERATOR}},
+        {"authenticated": True, "audiences": [AUDIENCE], "user": {"username": OPERATOR + "-other"}},
         {"authenticated": True, "audiences": [AUDIENCE]},
-        {"audiences": [AUDIENCE], "user": {"username": HUB}},
+        {"audiences": [AUDIENCE], "user": {"username": OPERATOR}},
         {},
     ],
 )
 def test_other_service_account_tokens_are_refused(status: dict[str, Any]) -> None:
-    services = ServiceTokens(lambda _token, _audience: status, AUDIENCE, frozenset({HUB}))
+    services = ServiceTokens(lambda _token, _audience: status, AUDIENCE, frozenset({OPERATOR}))
 
     with pytest.raises(AuthenticationError):
         services.verify("token")

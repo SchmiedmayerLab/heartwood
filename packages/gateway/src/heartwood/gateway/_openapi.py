@@ -793,3 +793,115 @@ def _parameters(path: str) -> list[dict[str, Any]]:
         for name, schema, required in queries
     )
     return parameters
+
+
+def activity_listener_openapi(*, api_version: str | None = None) -> dict[str, Any]:
+    """Return an OpenAPI 3.1 description of the platform's activity listener."""
+    from heartwood.schemas.gateway_activity import (
+        GatewayActivity,
+        GatewayDrainRequest,
+        GatewayDrainResult,
+    )
+
+    adapters: tuple[tuple[Any, Literal["validation", "serialization"]], ...] = (
+        (GatewayActivity, "serialization"),
+        (GatewayDrainRequest, "validation"),
+        (GatewayDrainResult, "serialization"),
+        (GatewayError, "serialization"),
+    )
+    refs, definitions = TypeAdapter.json_schemas(
+        [(record, mode, TypeAdapter(record)) for record, mode in adapters],
+        ref_template="#/components/schemas/{model}",
+    )
+    error = {"content": {"application/json": {"schema": refs[GatewayError, "serialization"]}}}
+    unavailable = {"description": "The gateway is shutting down or stopped.", **error}
+    unknown = {
+        "description": "A session journal cannot be read; activity is unknown and nothing closes.",
+        **error,
+    }
+    return {
+        "openapi": "3.1.0",
+        "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+        "info": {
+            "title": "Heartwood Activity Listener",
+            "version": api_version if api_version is not None else version("heartwood-gateway"),
+            "description": (
+                "A second gateway listener that the deployment manifest enables. It accepts "
+                "only TLS 1.3 connections with a client certificate from the configured "
+                "authority and exactly the configured subject, and closes any other "
+                "connection before reading a request. Reports hold counts, ages and times, "
+                "never session, conversation, file, token or project data."
+            ),
+        },
+        "servers": [{"url": "/", "description": "Replace with the listener's address."}],
+        "security": [{"PlatformClientCertificate": []}],
+        "paths": {
+            "/platform/activity": {
+                "get": {
+                    "operationId": "get_platform_activity",
+                    "summary": "Report what runs in the gateway",
+                    "responses": {
+                        "200": {
+                            "description": "The activity report.",
+                            "content": {
+                                "application/json": {
+                                    "schema": refs[GatewayActivity, "serialization"]
+                                }
+                            },
+                        },
+                        "404": {"description": "The path is not a listener call.", **error},
+                        "405": {"description": "The method is not the call's method.", **error},
+                        "500": unknown,
+                        "503": unavailable,
+                    },
+                }
+            },
+            "/platform/drain": {
+                "post": {
+                    "operationId": "post_platform_drain",
+                    "summary": "Close command and model transfer admission if the gateway is idle",
+                    "description": (
+                        "The check and the close are one step. A session command or the "
+                        "start of a model download, import or bundle transfer that arrives "
+                        "meanwhile waits for the answer; after drained it is refused with "
+                        "HW-INGRESS-006 until admission reopens at reopens_at."
+                    ),
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {"schema": refs[GatewayDrainRequest, "validation"]}
+                        },
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Drained, or busy with the reasons.",
+                            "content": {
+                                "application/json": {
+                                    "schema": refs[GatewayDrainResult, "serialization"]
+                                }
+                            },
+                        },
+                        "400": {"description": "The request body is not valid JSON.", **error},
+                        "404": {"description": "The path is not a listener call.", **error},
+                        "405": {"description": "The method is not the call's method.", **error},
+                        "413": {"description": "The request body exceeds 4 KiB.", **error},
+                        "422": {"description": "The request fails validation.", **error},
+                        "500": unknown,
+                        "503": unavailable,
+                    },
+                }
+            },
+        },
+        "components": {
+            "schemas": definitions.get("$defs", {}),
+            "securitySchemes": {
+                "PlatformClientCertificate": {
+                    "type": "mutualTLS",
+                    "description": (
+                        "A client certificate issued by client_ca_file of the manifest's "
+                        "[activity_listener] table whose subject equals client_subject."
+                    ),
+                }
+            },
+        },
+    }

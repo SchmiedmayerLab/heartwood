@@ -193,6 +193,15 @@ def test_full_audit_verification_rejects_identity_sequence_and_link_changes(
         verify_audit_events((first, second.model_copy(update={"sequence": 3})))
     with pytest.raises(AuditIntegrityError, match="previous hash mismatch"):
         verify_audit_events((first, second.model_copy(update={"previous_event_hash": None})))
+    # A broken link before an event of another session is reported first.
+    with pytest.raises(AuditIntegrityError, match=f"sequence gap at {second.event_id}"):
+        verify_audit_events(
+            (
+                first,
+                second.model_copy(update={"sequence": 3}),
+                second.model_copy(update={"session_id": "session-2"}),
+            )
+        )
 
 
 def test_malformed_audit_exports_and_lock_failures_remain_distinct(

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -71,3 +72,61 @@ def test_concurrent_launches_share_one_session(registry: Registry) -> None:
         )
 
     assert len({session.id for session in sessions if session is not None}) == 1
+
+
+def test_owners_are_members_with_the_owner_role(tmp_path: Path) -> None:
+    registry = Registry(tmp_path / "control.sqlite3")
+    registry.synchronize(
+        [
+            Project(
+                "demo", "grant", "policy", frozenset({"alice", "bob"}), frozenset({"bob", "carol"})
+            )
+        ]
+    )
+
+    with registry.change() as state:
+        roles = {subject: state.role(subject, "demo") for subject in ("alice", "bob", "carol")}
+        assert state.role("mallory", "demo") is None
+    assert roles == {"alice": "researcher", "bob": "owner", "carol": "owner"}
+    assert [project.id for project in registry.projects_of("carol")] == ["demo"]
+
+
+def test_a_failed_change_leaves_the_registry_unchanged(registry: Registry) -> None:
+    def remove_and_fail() -> None:
+        with registry.change() as state:
+            state.remove_member("bob", "demo")
+            raise RuntimeError
+
+    with pytest.raises(RuntimeError):
+        remove_and_fail()
+    assert registry.is_member("bob", "demo")
+    with pytest.raises(NotAMemberError), registry.change() as state:
+        state.set_role("mallory", "demo", "owner")
+
+
+@pytest.mark.parametrize(
+    "columns", ["project_id TEXT, subject TEXT", "project_id TEXT, subject TEXT, role TEXT"]
+)
+def test_a_registry_without_member_roles_or_their_start_is_refused(
+    tmp_path: Path, columns: str
+) -> None:
+    database = tmp_path / "control.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(f"CREATE TABLE member ({columns})")
+    with pytest.raises(ValueError, match="predates the current member records"):
+        Registry(database)
+
+
+def test_a_member_who_joins_again_has_a_new_start(tmp_path: Path) -> None:
+    registry = Registry(tmp_path / "control.sqlite3")
+    registry.synchronize([Project("demo", "grant", "policy", frozenset({"bob"}))])
+    with registry.change() as state:
+        first = state.member_since("bob", "demo")
+        state.remove_member("bob", "demo")
+        state.advance_revision()
+        state.add_member("bob", "demo", "researcher")
+        again = state.member_since("bob", "demo")
+        assert state.member_since("mallory", "demo") is None
+    assert first is not None
+    assert again is not None
+    assert again > first

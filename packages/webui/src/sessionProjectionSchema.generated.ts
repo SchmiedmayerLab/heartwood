@@ -22,6 +22,7 @@ export const sessionProjectionJsonSchema = {
         "replay",
         "audit.export",
         "workflow",
+        "control.press",
       ],
       type: "string",
     },
@@ -58,6 +59,7 @@ export const sessionProjectionJsonSchema = {
         "external_result.recorded",
         "workflow.updated",
         "workflow.execution.recorded",
+        "view.presented",
       ],
       type: "string",
     },
@@ -515,6 +517,18 @@ export const sessionProjectionJsonSchema = {
       required: ["commandId", "commandKind", "status", "errorCode", "message"],
       type: "object",
     },
+    ProjectionControlPress: {
+      additionalProperties: false,
+      properties: {
+        actorId: { type: "string" },
+        controlId: { type: "string" },
+        operation: { type: "string" },
+        origin: { enum: ["system", "agent", "service"], type: "string" },
+        viewEventId: { type: "string" },
+      },
+      required: ["viewEventId", "controlId", "origin", "actorId", "operation"],
+      type: "object",
+    },
     ProjectionFileEditorActionDetails: {
       additionalProperties: false,
       properties: {
@@ -684,6 +698,9 @@ export const sessionProjectionJsonSchema = {
             { type: "null" },
           ],
         },
+        press: {
+          anyOf: [{ $ref: "#/$defs/ProjectionControlPress" }, { type: "null" }],
+        },
         request: { $ref: "#/$defs/ProjectionOutsideContent" },
         serviceId: { type: "string" },
       },
@@ -695,6 +712,7 @@ export const sessionProjectionJsonSchema = {
         "inputs",
         "expiresAt",
         "operation",
+        "press",
       ],
       type: "object",
     },
@@ -708,8 +726,14 @@ export const sessionProjectionJsonSchema = {
           additionalProperties: { $ref: "#/$defs/JsonValue" },
           type: "object",
         },
+        press: {
+          anyOf: [
+            { $ref: "#/$defs/ProjectionOutsideContent" },
+            { type: "null" },
+          ],
+        },
       },
-      required: ["kind", "modelRoute", "content", "expiresAt"],
+      required: ["kind", "modelRoute", "content", "expiresAt", "press"],
       type: "object",
     },
     ProjectionPlatformOperation: {
@@ -856,6 +880,16 @@ export const sessionProjectionJsonSchema = {
       ],
       type: "object",
     },
+    ProjectionSessionEnd: {
+      additionalProperties: false,
+      properties: {
+        endsAt: { format: "date-time", type: "string" },
+        finalNoticeAt: { format: "date-time", type: "string" },
+        noticeAt: { format: "date-time", type: "string" },
+      },
+      required: ["endsAt", "noticeAt", "finalNoticeAt"],
+      type: "object",
+    },
     ProjectionSubagent: {
       additionalProperties: false,
       properties: {
@@ -999,6 +1033,18 @@ export const sessionProjectionJsonSchema = {
         "contextWindow",
         "accumulatedCost",
       ],
+      type: "object",
+    },
+    ProjectionView: {
+      additionalProperties: false,
+      properties: {
+        eventId: { type: "string" },
+        record: { additionalProperties: true, type: "object" },
+        sequence: { minimum: 0, type: "integer" },
+        toolCallId: { type: "string" },
+        viewSha256: { type: "string" },
+      },
+      required: ["eventId", "sequence", "toolCallId", "viewSha256", "record"],
       type: "object",
     },
     PythonExecutable: {
@@ -1770,6 +1816,9 @@ export const sessionProjectionJsonSchema = {
       const: "heartwood.session-projection.v1",
       type: "string",
     },
+    sessionEnd: {
+      anyOf: [{ $ref: "#/$defs/ProjectionSessionEnd" }, { type: "null" }],
+    },
     sessionId: { type: "string" },
     streamEpoch: { type: "string" },
     streamRevision: { minimum: 0, type: "integer" },
@@ -1785,6 +1834,7 @@ export const sessionProjectionJsonSchema = {
       items: { $ref: "#/$defs/ProjectionUsage" },
       type: "array",
     },
+    views: { items: { $ref: "#/$defs/ProjectionView" }, type: "array" },
     workflow: { anyOf: [{ $ref: "#/$defs/WorkflowRun" }, { type: "null" }] },
     workflowControls: {
       items: { $ref: "#/$defs/WorkflowControl" },
@@ -1813,10 +1863,12 @@ export const sessionProjectionJsonSchema = {
     "researcherStatus",
     "researcherNotice",
     "lastCommandOutcome",
+    "sessionEnd",
     "taskPlan",
     "usage",
     "usageByPurpose",
     "subagents",
+    "views",
     "suggestions",
     "streamingText",
     "availableCommands",

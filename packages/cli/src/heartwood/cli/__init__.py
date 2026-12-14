@@ -47,6 +47,7 @@ from heartwood.cli._interactive import (
 )
 from heartwood.cli._launch import LaunchOptions, run_launch
 from heartwood.cli._models import _handle_models, configure_models
+from heartwood.cli._platform import configure_platform, handle_platform
 from heartwood.cli._progress import _run_with_progress
 from heartwood.cli._services import configure_services, handle_services
 from heartwood.cli._setup import (
@@ -95,6 +96,7 @@ from heartwood.gateway import (
     narrowed_review_check,
     select_gateway_access,
 )
+from heartwood.gateway._activity_listener import serve_activity_listener
 from heartwood.gateway._managed_inference import MANAGED_RUNTIME_SOCKET_ENV
 from heartwood.session import CommandKind, EventKind, SessionEvent, validate_session_id
 
@@ -293,6 +295,11 @@ def _build_parser() -> argparse.ArgumentParser:
     configure_identity(
         subparsers.add_parser("identity", help="Sign in for a hosted gateway from a terminal.")
     )
+    configure_platform(
+        subparsers.add_parser(
+            "platform", help="Manage your platform sessions and decide requests from a terminal."
+        )
+    )
 
     configure_signer(
         subparsers.add_parser(
@@ -424,6 +431,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
     if args.command == "identity":
         # The sign-in reads and writes nothing in the current directory.
         return handle_identity(args)
+    if args.command == "platform":
+        # Like the identity command, platform commands read and write no project.
+        return handle_platform(args)
     project = ProjectContext.current()
     if args.command == "project":
         from heartwood.gateway._project_migration import (
@@ -943,7 +953,7 @@ def _interactive_chat(gateway: SessionGateway, *, session_id: str, plain: bool =
                 projection = session.replay()
                 if (approval := projection.pending_approval) is not None:
                     displayed_group_id = approval.group_id
-                    print("\n".join(format_projection_lines(projection)))
+                    print("\n".join(format_projection_lines(session.shown(projection))))
                     print("Review the action set above, then repeat the decision.")
                     continue
             else:
@@ -968,7 +978,7 @@ def _interactive_chat(gateway: SessionGateway, *, session_id: str, plain: bool =
             print(
                 "\n".join(
                     format_projection_lines(
-                        result.projection,
+                        session.shown(result.projection),
                         after_sequence=after_sequence,
                     )
                 )
@@ -1200,13 +1210,20 @@ def _handle_serve(
             host=host,
             port=port,
             log_level="info",
+            # A failed startup stops the server; the identity checks start in the lifespan.
+            lifespan="on",
             proxy_headers=False,
             access_log=False,
             ws_max_size=8192,
             ssl_certfile=tls_certificate,
             ssl_keyfile=tls_key,
         )
-        with config.bind_socket() as listener:
+        with (
+            config.bind_socket() as listener,
+            serve_activity_listener(
+                gateway, None if deployment is None else deployment.activity_listener
+            ),
+        ):
             listener.set_inheritable(False)
             listener.listen(config.backlog)
             launch_url = access.launch_url(ingress)
@@ -1218,6 +1235,7 @@ def _handle_serve(
                     f"  {ingress.external_origin}{ingress.browser_base_path}/\n",
                     flush=True,
                 )
+            # With the lifespan required, a failed startup exits with uvicorn's status 3.
             uvicorn.Server(config).run(sockets=[listener])
     return 0
 

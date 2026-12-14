@@ -49,6 +49,7 @@ import { useColorTheme } from "./colorTheme";
 import { ConversationWorkspace } from "./components/ConversationWorkspace";
 import { ProjectWorkspace } from "./components/ProjectWorkspace";
 import { ResearchWorkspace } from "./components/ResearchWorkspace";
+import { SessionEndNotice } from "./components/SessionEndNotice";
 import {
   SessionRail,
   SessionRailContent,
@@ -1067,6 +1068,10 @@ export const App = ({ client, initialSessionId, onSignedOut }: AppProps) => {
             />
           : null}
 
+          {projection?.sessionEnd ?
+            <SessionEndNotice end={projection.sessionEnd} />
+          : null}
+
           <Tabs
             className="workbench-content"
             value={workspaceView}
@@ -1123,6 +1128,7 @@ export const App = ({ client, initialSessionId, onSignedOut }: AppProps) => {
                   : null
                 }
                 onOpenSettings={() => openPanel("settings")}
+                onPress={(press) => void send("control.press", { ...press })}
                 onPauseToggle={() => {
                   if (projection?.lifecycle.canResume) {
                     void send("resume");

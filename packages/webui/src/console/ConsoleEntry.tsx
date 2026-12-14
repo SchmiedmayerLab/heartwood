@@ -1,0 +1,304 @@
+/*
+ * This source file is part of the Heartwood open-source project
+ *
+ * SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+import { Button } from "@schmiedmayerlab/grove-design-system/components/Button";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { HeartwoodMark } from "../components/HeartwoodMark";
+import { ConsoleAdministration } from "./ConsoleAdministration";
+import { ConsoleProjects } from "./ConsoleProjects";
+
+export const signInPath = "/oauth/sign-in";
+export const freshSignInPath = "/oauth/sign-in?fresh=1";
+
+interface Notice {
+  tone: "info" | "warning";
+  text: string;
+  link?: string;
+}
+
+type ConsoleState =
+  | { kind: "loading" }
+  | { kind: "signed-out"; notice: Notice | null }
+  | {
+      kind: "signed-in";
+      name: string | null;
+      csrfToken: string;
+      notice?: Notice;
+    }
+  | { kind: "unavailable" };
+
+const callbackNotices: Record<string, Notice> = {
+  failed: {
+    tone: "warning",
+    text: "The sign-in did not complete. Sign in again to continue.",
+  },
+  unavailable: {
+    tone: "warning",
+    text: "The identity provider could not be reached. Try to sign in again later.",
+  },
+};
+
+/** Read and remove the outcome that the sign-in callback adds to the address. */
+const takeCallbackNotice = (): Notice | null => {
+  const parameters = new URLSearchParams(window.location.search);
+  const outcome = parameters.get("sign-in");
+  if (outcome === null) return null;
+  window.history.replaceState(null, "", "/");
+  return callbackNotices[outcome] ?? null;
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+
+const readJson = async (
+  response: Response,
+): Promise<Record<string, unknown>> => {
+  try {
+    const body: unknown = await response.json();
+    return isRecord(body) ? body : {};
+  } catch {
+    return {};
+  }
+};
+
+export const ConsoleEntry = () => {
+  const [state, setState] = useState<ConsoleState>({ kind: "loading" });
+  const [signingOut, setSigningOut] = useState(false);
+  // After a sign-out, focus moves to the heading of the page's new state.
+  const signedOutHeadingRef = useRef<HTMLHeadingElement>(null);
+  const providerRedirectRef = useRef<string | null>(null);
+  const [signedOutBySignOut, setSignedOutBySignOut] = useState(false);
+
+  useEffect(() => {
+    if (signedOutBySignOut && state.kind === "signed-out") {
+      signedOutHeadingRef.current?.focus();
+      const redirect = providerRedirectRef.current;
+      providerRedirectRef.current = null;
+      // The signed-in content and its invitation codes have unmounted at this point.
+      if (redirect !== null) window.location.assign(redirect);
+    }
+  }, [signedOutBySignOut, state.kind]);
+
+  useEffect(() => {
+    const notice = takeCallbackNotice();
+    const subscription = { active: true };
+    void (async () => {
+      let next: ConsoleState;
+      try {
+        const response = await fetch("/api/session", {
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+        });
+        const body = await readJson(response);
+        if (response.ok && typeof body.csrf_token === "string") {
+          next = {
+            kind: "signed-in",
+            name: typeof body.name === "string" ? body.name : null,
+            csrfToken: body.csrf_token,
+          };
+        } else if (response.status === 401) {
+          next = { kind: "signed-out", notice };
+        } else {
+          next = { kind: "unavailable" };
+        }
+      } catch {
+        next = { kind: "unavailable" };
+      }
+      if (subscription.active) setState(next);
+    })();
+    return () => {
+      subscription.active = false;
+    };
+  }, []);
+
+  // The console refused the session at a later call, for example after a restart.
+  const sessionEnded = useCallback(() => {
+    setState((current) =>
+      current.kind === "signed-in" ?
+        {
+          kind: "signed-out",
+          notice: {
+            tone: "warning",
+            text: "Your console session ended. Sign in again to continue.",
+          },
+        }
+      : current,
+    );
+  }, []);
+
+  const signOut = useCallback(async (csrfToken: string) => {
+    setSigningOut(true);
+    try {
+      const response = await fetch("/api/sign-out", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "X-Heartwood-CSRF": csrfToken,
+        },
+        body: "{}",
+      });
+      const body = await readJson(response);
+      const endSession =
+        typeof body.end_session_url === "string" ? body.end_session_url : null;
+      if (body.signed_out === true) {
+        setSignedOutBySignOut(true);
+        setState({
+          kind: "signed-out",
+          notice: {
+            tone: "info",
+            text: "You signed out of the console and of your session gateways.",
+          },
+        });
+      } else if (
+        body.signed_out === false &&
+        (response.ok || response.status === 503)
+      ) {
+        const redirect = response.ok ? endSession : null;
+        providerRedirectRef.current = redirect;
+        setSignedOutBySignOut(true);
+        setState({
+          kind: "signed-out",
+          notice: {
+            tone: redirect === null ? "warning" : "info",
+            text:
+              redirect === null ?
+                "You signed out of the console, but the identity provider session could not be ended. Your session gateways stay signed in until it ends."
+              : "You signed out of the console. Finish signing out at the identity provider.",
+            link: endSession ?? undefined,
+          },
+        });
+      } else {
+        // The console refused the sign-out, so the session is still live.
+        setState((current) =>
+          current.kind === "signed-in" ?
+            {
+              ...current,
+              notice: {
+                tone: "warning",
+                text: "The sign-out did not complete. Reload the page and sign out again.",
+              },
+            }
+          : current,
+        );
+      }
+    } catch {
+      setState({ kind: "unavailable" });
+    } finally {
+      setSigningOut(false);
+    }
+  }, []);
+
+  return (
+    <main className="console-entry">
+      <header className="console-entry-header">
+        <HeartwoodMark size={28} />
+        <h1>Heartwood Console</h1>
+      </header>
+      {state.kind === "loading" && (
+        <p className="console-entry-text" role="status">
+          Checking your sign-in.
+        </p>
+      )}
+      {state.kind === "unavailable" && (
+        <section className="console-entry-section" role="alert">
+          <h2>The Console Is Unavailable</h2>
+          <p className="console-entry-text">
+            The console could not check your sign-in. Reload the page to try
+            again.
+          </p>
+        </section>
+      )}
+      {state.kind === "signed-out" && (
+        <section className="console-entry-section" aria-labelledby="signed-out">
+          <h2 id="signed-out" ref={signedOutHeadingRef} tabIndex={-1}>
+            Not Signed In
+          </h2>
+          {state.notice !== null && (
+            <p
+              className={`console-entry-notice console-entry-notice-${state.notice.tone}`}
+              role={state.notice.tone === "warning" ? "alert" : "status"}
+            >
+              {state.notice.text}
+              {state.notice.link !== undefined && (
+                <>
+                  {" "}
+                  <a href={state.notice.link}>
+                    End the identity provider session
+                  </a>
+                </>
+              )}
+            </p>
+          )}
+          <p className="console-entry-text">
+            Sign in with your platform account.
+          </p>
+          <div className="console-entry-actions">
+            <Button asChild>
+              <a href={signInPath}>Sign in</a>
+            </Button>
+          </div>
+        </section>
+      )}
+      {state.kind === "signed-in" && (
+        <section className="console-entry-section" aria-labelledby="signed-in">
+          <h2 id="signed-in">Signed In</h2>
+          {state.notice !== undefined && (
+            <p
+              className="console-entry-notice console-entry-notice-warning"
+              role="alert"
+            >
+              {state.notice.text}
+            </p>
+          )}
+          <p className="console-entry-text">
+            {state.name === null ?
+              "You are signed in to the console."
+            : <>
+                You are signed in as <strong>{state.name}</strong>.
+              </>
+            }
+          </p>
+          <p className="console-entry-text">
+            Signing out also signs you out of your session gateways. Agent turns
+            that are running lose access to platform services within five
+            minutes.
+          </p>
+          <div className="console-entry-actions">
+            <Button
+              isPending={signingOut}
+              onClick={() => void signOut(state.csrfToken)}
+            >
+              Sign out
+            </Button>
+            <Button asChild variant="outline">
+              <a href={freshSignInPath}>Sign in again</a>
+            </Button>
+          </div>
+          <p className="console-entry-hint">
+            Decisions on requests and administrator changes need a recent
+            sign-in. Sign in again to enter your password.
+          </p>
+        </section>
+      )}
+      {state.kind === "signed-in" && (
+        <ConsoleProjects
+          csrfToken={state.csrfToken}
+          onSignedOut={sessionEnded}
+        />
+      )}
+      {state.kind === "signed-in" && (
+        <ConsoleAdministration
+          csrfToken={state.csrfToken}
+          onSignedOut={sessionEnded}
+        />
+      )}
+    </main>
+  );
+};

@@ -42,7 +42,10 @@ When both lists are empty, the workflow takes no qualification artifact.
 The release asset `agent-safety-drills.json` records the synthetic drill outcomes, the verified host observations and the outcomes for every declared managed route.
 Pull-request runs are not attested.
 
-The workflow then builds the native assets from the commit, tests the installer layout and an installation from an empty Ubuntu container, attests every asset, and creates a draft release with GitHub-generated notes.
+The release workflow also runs the full gateway stream and turn lifetime tests on the candidate commit using the signed image digests verified by Native Qualification.
+
+The workflow builds the native assets from the commit and tests the installer layout and an installation from an empty Ubuntu container.
+After the lifetime tests and native asset checks pass, it attests every asset and creates a draft release with GitHub-generated notes.
 After approval it publishes the immutable image tags and the release, then the versioned documentation.
 
 ## Authority
@@ -61,6 +64,7 @@ Administrators may recover an interrupted workflow, which replaces an unpublishe
 | vLLM wheel | The CUDA 12.9 wheel pinned in `images/gpu/compatibility.toml`, for restricted environments such as Carina |
 | `SHA256SUMS` | Checksums of the native archive and the vLLM wheel |
 | Qualification evidence | `native-qualification-evidence.tar.gz`, the commit's native qualification evidence with its `SHA256SUMS`, and `native-qualification-evidence.sigstore.jsonl`, its attestation bundle, verified as described in [Native Qualification Evidence](../architecture/testing.md#native-qualification-evidence) |
+| `gateway-lifetime-evidence.tar.gz` | Full-duration stream and turn test results, release commit and workflow attempt, and the signed image publication record used by the tests |
 | `agent-safety-drills.json` | The [agent safety drill](../architecture/testing.md#agent-safety-drills) results of that evidence for every supported model route |
 | Image tags | `VERSION`, `VERSION-gpu-nvidia`, `VERSION-terra`, and `VERSION-terra-gpu-nvidia`, promoted from the commit's candidate images |
 | Documentation | The `VERSION` path of the versioned site |

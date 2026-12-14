@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import shutil
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, cast
 
@@ -53,6 +54,7 @@ from heartwood.gateway import (
     SessionLifecycle,
     SessionProjection,
 )
+from heartwood.gateway._session_projection import projection_session_end
 from heartwood.gateway.experiments import ExperimentRecorder
 from heartwood.notebook import (
     NotebookSession,
@@ -1352,3 +1354,20 @@ def test_notebook_review_distinguishes_an_outside_result_release() -> None:
     assert "Gateway-provided summary: Send reviewed outside result" in rendered
     assert "Model-provided summary:" not in rendered
     assert '"aggregate": 7' in rendered
+
+
+def test_the_status_shows_the_session_end_from_its_notice_time() -> None:
+    end = projection_session_end(datetime(2026, 11, 20, tzinfo=UTC), 900)
+    projection = SessionProjection(session_id="ending", event_count=0, revision=-1, session_end=end)
+
+    def runtime(minutes: int) -> tuple[str, ...]:
+        view_model = build_view_model(projection, end.ends_at - timedelta(minutes=minutes))
+        return next(
+            section.items for section in build_widget_spec(view_model) if section.title == "Runtime"
+        )
+
+    assert not any(item.startswith("Session Ends") for item in runtime(20))
+    assert runtime(10)[1].startswith("Session Ends at 00:00 UTC: 10 minutes left. The platform")
+    assert runtime(2)[1].startswith("Session Ends at 00:00 UTC: 2 minutes left. ")
+    plain = SessionProjection(session_id="plain", event_count=0, revision=-1)
+    assert build_view_model(plain).session_end_notice is None

@@ -6,6 +6,9 @@ SPDX-License-Identifier: MIT
 
 # Glossary
 
+**A2UI**
+: A declarative user-interface format in which an agent or service sends JSON messages that name components from a catalog; Heartwood accepts only its restricted [view profile](../architecture/views.md).
+
 **Action set**
 : One or more tool calls from a single OpenHands confirmation callback, decided together; an approval binds the complete ordered set and its arguments.
 
@@ -69,6 +72,9 @@ SPDX-License-Identifier: MIT
 **Credential placeholder**
 : A stand-in value the sandbox's inference transport substitutes for the real provider credential, so the worker never holds that credential.
 
+**Cross-site request forgery (CSRF)**
+: An attack in which another page makes a browser send a request with the cookies of a site where the person is signed in; the platform console refuses such requests by their origin and a per-session token.
+
 **CUDA**
 : NVIDIA's software platform and application binary interface for GPU computing.
 
@@ -87,6 +93,9 @@ SPDX-License-Identifier: MIT
 **Docker**
 : Container software; the managed worker's reference driver launches sandboxes through a local Docker socket.
 
+**Drain**
+: A platform request that closes a gateway's session command admission when nothing runs, so the platform can stop the gateway without interrupting work; admission reopens after a timeout if no stop follows.
+
 **Ed25519**
 : A public-key signature algorithm supported by Heartwood checkpoint signers and used by the explicit local fallback.
 
@@ -101,6 +110,9 @@ SPDX-License-Identifier: MIT
 
 **Funnel**
 : An open-source implementation of the GA4GH Task Execution Service; the Kubernetes reference platform runs one Funnel server per project as the executor of batch tasks.
+
+**Gateway API**
+: The Kubernetes routing API whose `Gateway` objects receive traffic, whose `HTTPRoute` objects route hosts and paths to Services, and whose `BackendTLSPolicy` objects make the data plane verify a Service's TLS certificate; the reference platform's control service creates one route and one policy per running session.
 
 **GGUF**
 : A single-file model format commonly used with llama.cpp and quantized CPU inference.
@@ -123,17 +135,23 @@ SPDX-License-Identifier: MIT
 **Ingress**
 : The validated network route through which a browser or API client reaches the Heartwood gateway, such as direct loopback, a Jupyter proxy, or an explicitly trusted platform proxy.
 
+**Interface view**
+: A declarative A2UI document of the profile `heartwood.view.v1` that the terminal, browser, and notebook render with trusted code; its record names whether Heartwood, the agent, or a platform service produced it.
+
+**Invitation**
+: A single-use code that lets the person with the named verified email address join a Kubernetes reference platform project with a specified role. The issuing owner or administrator receives the code once.
+
 **Isolated worker**
 : The researcher-facing name for a managed worker; sessions that run in one can use `review-outside-effects`.
 
 **JSON Lines**
 : A text format that stores one JSON value on each line so records can be appended and processed incrementally.
 
+**JSON Pointer**
+: A string such as `/rows/0/name` that names one value inside a JSON document; view bindings and refusal locations use it.
+
 **JSON Web Token (JWT)**
 : A signed token that carries claims such as issuer, audience, subject and expiry; platform services verify it before acting on a request.
-
-**JupyterHub**
-: A server that signs users in and starts one server process for each of them; the Kubernetes reference platform uses it to start one Heartwood gateway per researcher and project.
 
 **Keycloak**
 : An open-source identity provider; the Kubernetes reference platform uses it for researcher sign-in and for exchanging researcher tokens for platform service tokens.
@@ -216,6 +234,9 @@ SPDX-License-Identifier: MIT
 **OpenTelemetry Protocol (OTLP)**
 : A standard protocol for exporting telemetry such as logs, metrics and traces to a collector.
 
+**Operation journal**
+: The control service's hash-chained record of platform operations in the Kubernetes reference platform: an entry for each decision, applied, accepted or refused, and for the outcome of each accepted operation, with the actor's researcher identifier, the channel and the operation.
+
 **Operator-bound deployment**
 : A project started with `heartwood gateway serve --deployment` and an operator's deployment manifest, with protected state outside the research directory and optionally an isolated worker.
 
@@ -227,6 +248,12 @@ SPDX-License-Identifier: MIT
 
 **Platform job service**
 : A research MCP server that runs work, such as batch or GPU jobs, which the gateway proposes with the platform's description and estimate, sends after review, reconciles by operation identifier, and can cancel by naming an earlier operation.
+
+**Platform operation**
+: A typed change that the Kubernetes reference platform's control service authorizes, applies and journals, such as a member removal or a session launch.
+
+**Platform request**
+: A platform operation that a member asks for and another person decides in the Kubernetes reference platform, such as a project role or an allocation; it waits until an owner or administrator approves or denies it, its requester withdraws it, or it expires.
 
 **Pilot evaluation**
 : A bounded trial in which a small group of researchers uses one standard research environment so the deployment can record installation, workflow, reproducibility, and support evidence before a wider rollout.

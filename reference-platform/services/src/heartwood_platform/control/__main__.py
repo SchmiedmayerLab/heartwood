@@ -8,53 +8,67 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import ssl
 import sys
 import tempfile
+import threading
+from collections.abc import Callable
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Self
+from typing import Any, Literal, Self
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from cryptography import x509
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.applications import Starlette
 
 from heartwood_platform.common.kubernetes import Kubernetes, in_cluster_client
-from heartwood_platform.common.serving import TlsSettings, serve
+from heartwood_platform.common.serving import TlsSettings, access_without_query, serve
 from heartwood_platform.common.subjects import Subject
 from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
-from heartwood_platform.control.app import ProjectId, create_app
+from heartwood_platform.control.administration import Administration
+from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
 from heartwood_platform.control.gateway_certificates import GatewayCertificates
+from heartwood_platform.control.gateways import (
+    ACTIVITY_PORT,
+    GatewayPods,
+    GatewayPodSettings,
+    ParentGateway,
+)
 from heartwood_platform.control.hosted import (
     WORKER_WORKSPACE,
+    ActivityListener,
     HostedGateway,
     HostedGatewaySettings,
     sandbox_digests,
 )
+from heartwood_platform.control.idle import ActivityClient, GatewayCuller, SessionLimits
 from heartwood_platform.control.inference import (
     InferenceSetupError,
     ManagedInference,
     RouteModel,
     request_headroom,
 )
+from heartwood_platform.control.invitations import InvitationPolicy, Invitations
+from heartwood_platform.control.journal import Journal
 from heartwood_platform.control.keycloak import Keycloak
 from heartwood_platform.control.launch import LaunchService
 from heartwood_platform.control.litellm import LiteLLM
 from heartwood_platform.control.openshell import OpenShellProviders, ProviderRoute
+from heartwood_platform.control.operations import Amount, Operations, ProjectId, Reference
 from heartwood_platform.control.prices import PriceSheet
 from heartwood_platform.control.project_data import ProjectData, ProjectDataSettings
+from heartwood_platform.control.projection import Projections
 from heartwood_platform.control.registry import Project, Registry
+from heartwood_platform.control.requests import RequestLimits, Requests
 from heartwood_platform.control.researchers import read_key, researcher_id
 from heartwood_platform.control.sessions import ApiServerAddress, Sessions, SessionSettings
-
-# The form of the references in a launch context.
-Reference = Annotated[str, StringConstraints(pattern=r"^\S{1,512}$")]
-# An amount in the denomination of the price sheet, with at most 18 integer and 12
-# fractional digits.
-Amount = Annotated[str, StringConstraints(pattern=r"^(0|[1-9][0-9]{0,17})(\.[0-9]{1,12})?$")]
 
 
 class _Settings(BaseModel):
@@ -73,6 +87,56 @@ class KeycloakSettings(_Settings):
     client_secret_file: Path
 
 
+_LONGEST_SESSION_SECONDS = 27 * 86_400
+
+
+class SessionLimitSettings(_Settings):
+    """How long a project's gateways may stay idle, keep only open reviews, or run at all."""
+
+    idle_seconds: int = Field(default=3600, ge=1, le=2_592_000)
+    # Without a review limit, an open review keeps a gateway until the maximum duration.
+    review_seconds: int | None = Field(default=21_600, ge=0, le=2_592_000)
+    maximum_seconds: int = Field(default=43_200, ge=1, le=_LONGEST_SESSION_SECONDS)
+    # After the maximum duration, how long a busy gateway has before it stops anyway.
+    drain_grace_seconds: int = Field(default=300, ge=0, le=86_400)
+    # How long before the maximum duration the researcher sees a notice of the end.
+    notice_seconds: int = Field(default=900, ge=1, le=86_400)
+
+    @model_validator(mode="after")
+    def _within_certificate(self) -> Self:
+        # A gateway's serving certificate is valid for 30 days from its launch; a gateway
+        # stops well before, so the data plane and the culler can still verify it.
+        if self.maximum_seconds + self.drain_grace_seconds > _LONGEST_SESSION_SECONDS:
+            raise ValueError("the maximum duration and the drain grace exceed 27 days")
+        # A notice as long as the session would show from its start.
+        if self.notice_seconds >= self.maximum_seconds:
+            raise ValueError("the notice time must be shorter than the maximum duration")
+        return self
+
+    def limits(self) -> SessionLimits:
+        """Return the limits for the culler."""
+        return SessionLimits(
+            self.idle_seconds,
+            self.review_seconds,
+            self.maximum_seconds,
+            self.drain_grace_seconds,
+            self.notice_seconds,
+        )
+
+
+class ProjectSessionLimitSettings(_Settings):
+    """A project's session limits; each field it leaves out follows ``gateways.limits``.
+
+    The fields are checked together with the deployment's after they are merged.
+    """
+
+    idle_seconds: int | None = Field(default=None, ge=1, le=2_592_000)
+    review_seconds: int | None = Field(default=None, ge=0, le=2_592_000)
+    maximum_seconds: int | None = Field(default=None, ge=1, le=_LONGEST_SESSION_SECONDS)
+    drain_grace_seconds: int | None = Field(default=None, ge=0, le=86_400)
+    notice_seconds: int | None = Field(default=None, ge=1, le=86_400)
+
+
 class ProjectSettings(_Settings):
     """One project of the registry."""
 
@@ -80,8 +144,11 @@ class ProjectSettings(_Settings):
     billing_attribution_ref: Reference
     policy_ref: Reference
     members: frozenset[Subject] = frozenset()
+    owners: frozenset[Subject] = frozenset()
     # The amounts allocated to each category of the project's work.
     budgets: dict[Category, Amount] = Field(default_factory=dict)
+    # The project's session limits; each field it leaves out follows ``gateways.limits``.
+    session_limits: ProjectSessionLimitSettings | None = None
 
 
 class RouteModelSettings(_Settings):
@@ -111,6 +178,20 @@ class InferenceSettings(_Settings):
         if Decimal(self.session_reservation) == 0:
             raise ValueError("session_reservation must be positive")
         return self
+
+
+class RequestSettings(_Settings):
+    """How many platform requests may wait, and how long each waits for its decision."""
+
+    waiting_per_session: int = Field(default=5, ge=1, le=100)
+    waiting_per_requester: int = Field(default=10, ge=1, le=1000)
+    lifetime_hours: int = Field(default=168, ge=1, le=24 * 90)
+
+
+class InvitationSettings(_Settings):
+    """How long an invitation remains open."""
+
+    lifetime_hours: int = Field(default=72, ge=1, le=24 * 30)
 
 
 class ApiServerSettings(_Settings):
@@ -146,13 +227,59 @@ class GatewayTlsSettings(_Settings):
     service: str = Field(pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 
+class ParentGatewaySettings(_Settings):
+    """The installation's Gateway, to which every session route attaches."""
+
+    name: str = Field(pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+    namespace: str = Field(pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+    section: str | None = Field(default=None, pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+class ActivityClientSettings(_Settings):
+    """The client certificate with which the control service calls the activity listeners."""
+
+    certificate_file: Path
+    key_file: Path
+    # The authority of the client certificate, which each gateway receives with the
+    # certificate's subject.
+    ca_file: Path
+
+    def subject(self) -> str:
+        """Return the client certificate's subject in RFC 4514 form."""
+        certificate = x509.load_pem_x509_certificate(self.certificate_file.read_bytes())
+        if not certificate.subject.rdns:
+            raise ValueError("the activity client certificate has an empty subject")
+        return certificate.subject.rfc4514_string()
+
+
+class GatewaySettings(_Settings):
+    """How the control service runs each session's hosted gateway."""
+
+    image: str = Field(pattern=r"^[^@\s]+@sha256:[0-9a-f]{64}$")
+    # The origin of a session, with ``{session}`` in its host, such as
+    # ``https://{session}.sessions.example.org``.
+    origin_template: str = Field(
+        pattern=r"^https://[a-z0-9.-]*\{session\}[a-z0-9.-]*(:[0-9]{1,5})?$"
+    )
+    parent: ParentGatewaySettings
+    # The addresses of the Gateway data plane, from which a gateway accepts proxy headers.
+    trusted_proxy_sources: tuple[str, ...] = Field(min_length=1)
+    resources: dict[str, dict[str, str]]
+    init_resources: dict[str, dict[str, str]]
+    storage_capacity: str = Field(pattern=r"^[1-9][0-9]*(Mi|Gi|Ti)$")
+    storage_class: str | None = None
+    activity: ActivityClientSettings
+    limits: SessionLimitSettings = SessionLimitSettings()
+    # How often the control service checks the running gateways.
+    sweep_seconds: float = Field(default=60.0, ge=1, le=3600)
+
+
 class Settings(_Settings):
     """The configuration file of the control service."""
 
     platform_id: Reference
     database: Path
     audience: str
-    service_callers: frozenset[str]
     # Service accounts of platform operators, which may rotate project client secrets.
     operator_callers: frozenset[str] = frozenset()
     # Service accounts of platform services that read researchers' launch contexts.
@@ -160,9 +287,7 @@ class Settings(_Settings):
     # Service accounts that reserve and settle the compute budgets of batch tasks: the
     # job service.
     job_callers: frozenset[str] = frozenset()
-    # Contains ``{researcher}`` and ``{project}``; the researcher is a researcher identifier.
-    redirect_uri_template: str
-    # The key of the researcher identifiers in paths, Hub user names and redirect URIs.
+    # The key of the researcher identifiers in operations, paths and launches.
     researcher_id_key_file: Path
     keycloak: KeycloakSettings
     # The serving certificate from the platform CA; the service serves only HTTPS.
@@ -172,10 +297,25 @@ class Settings(_Settings):
     sessions: SessionNamespaceSettings
     gateway_tls: GatewayTlsSettings
     projects: tuple[ProjectSettings, ...]
+    # managed: the projects seed the registry once, and platform operations change it.
+    # values: the projects replace the registry at every start, and platform operations
+    # change sessions only.
+    registry_mode: Literal["managed", "values"] = "managed"
+    # Subjects that the operator grants the administrator role, in both modes.
+    administrators: frozenset[Subject] = frozenset()
+    # The client of the platform console, whose tokens name the person and no project.
+    console_client: str
+    # How long before a decision on a request, or a change that only the administrator
+    # role allows, the person may have last entered their password.
+    recent_sign_in_seconds: int = Field(default=900, ge=1, le=86_400)
+    requests: RequestSettings = RequestSettings()
+    invitations: InvitationSettings = InvitationSettings()
     synthetic_prices: PriceSheet
     inference: InferenceSettings
     # How project data volumes are filled; without it, sessions get none.
     project_data: ProjectDataSettings | None = None
+    # How the control service runs the sessions' gateways.
+    gateways: GatewaySettings
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
@@ -200,11 +340,32 @@ class Settings(_Settings):
                 "session_reservation must exceed the largest cost of one request, "
                 f"{headroom} for the route's models"
             )
-        try:
-            self.redirect_uri_template.format(researcher="researcher", project="project")
-        except (IndexError, KeyError) as error:
-            raise ValueError("redirect_uri_template has an unknown field") from error
+        for project in self.projects:
+            merged_limits(self.gateways.limits, project.session_limits)
         return self
+
+
+def merged_limits(
+    deployment: SessionLimitSettings, project: ProjectSessionLimitSettings | None
+) -> SessionLimitSettings:
+    """Return a project's limits: the fields it sets, and the deployment's for the others."""
+    if project is None:
+        return deployment
+    return SessionLimitSettings.model_validate(
+        deployment.model_dump() | project.model_dump(include=project.model_fields_set)
+    )
+
+
+def project_limits(
+    settings: GatewaySettings, projects: tuple[ProjectSettings, ...]
+) -> Callable[[str], SessionLimits]:
+    """Return the limits of each project, and the deployment's for a project not in values."""
+    limits = {
+        project.id: merged_limits(settings.limits, project.session_limits).limits()
+        for project in projects
+    }
+    default = settings.limits.limits()
+    return lambda project: limits.get(project, default)
 
 
 def route_models(settings: Settings) -> tuple[RouteModel, ...]:
@@ -253,18 +414,61 @@ def _inference(settings: Settings, ca_file: Path) -> ManagedInference:
     )
 
 
-def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
-    """Assemble the application from its configuration."""
-    ledger = Ledger(settings.database, settings.synthetic_prices.denomination)
-    registry = Registry(settings.database)
+def load_registry(
+    registry: Registry,
+    ledger: Ledger,
+    projects: tuple[ProjectSettings, ...],
+    administrators: frozenset[str],
+) -> frozenset[str]:
+    """Apply the chart values at start: administrators always, projects as the mode says.
+
+    In the values mode the projects, members, owners and budgets replace the registry's at
+    every start; in the managed mode they seed it once. The configured project identifiers
+    stay reserved for the chart in either mode.
+    """
+    configured_projects = frozenset(project.id for project in projects)
+    registry.set_administrators(administrators)
+    if not registry.needs_seed():
+        return configured_projects
     registry.synchronize(
-        Project(project.id, project.billing_attribution_ref, project.policy_ref, project.members)
-        for project in settings.projects
+        Project(
+            project.id,
+            project.billing_attribution_ref,
+            project.policy_ref,
+            project.members,
+            project.owners,
+        )
+        for project in projects
     )
     ledger.synchronize(
         Allocation(project.id, category, Decimal(amount))
-        for project in settings.projects
+        for project in projects
         for category, amount in project.budgets.items()
+    )
+    # Marked last, so a start that stops before this seeds again.
+    registry.mark_seeded()
+    return configured_projects
+
+
+def _activity_client(settings: ActivityClientSettings, ca_file: Path) -> httpx.Client:
+    """Return a client that trusts the platform CA alone and presents the client certificate."""
+    context = ssl.create_default_context(cafile=ca_file)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(settings.certificate_file, settings.key_file)
+    # A short timeout for each connection, read and write keeps a sweep over gateways
+    # whose listeners do not answer short.
+    return httpx.Client(verify=context, timeout=5)
+
+
+def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, GatewayCuller]:
+    """Assemble the application, and the culler of the gateways it runs, from its configuration."""
+    ledger = Ledger(settings.database, settings.synthetic_prices.denomination)
+    registry = Registry(settings.database, managed=settings.registry_mode == "managed")
+    journal = Journal(settings.database)
+    # A changed or removed journal entry stops the service before it serves.
+    journal.verify()
+    configured_projects = load_registry(
+        registry, ledger, settings.projects, settings.administrators
     )
     client = httpx.Client(
         base_url=settings.keycloak.url,
@@ -310,12 +514,35 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
         registry.session_ids,
     )
     supervisor, sandbox = sandbox_digests(openshell_objects)
+    configured = settings.gateways
+    gateways = GatewayPods(
+        kubernetes,
+        GatewayPodSettings(
+            namespace=namespaces.gateway_namespace,
+            service=settings.gateway_tls.service,
+            image=configured.image,
+            origin_template=configured.origin_template,
+            parent=ParentGateway(
+                configured.parent.name, configured.parent.namespace, configured.parent.section
+            ),
+            trusted_proxy_sources=configured.trusted_proxy_sources,
+            resources=configured.resources,
+            init_resources=configured.init_resources,
+            storage_capacity=configured.storage_capacity,
+            storage_class=configured.storage_class,
+        ),
+    )
     hosted = HostedGateway(
         settings.hosted,
         issuer=settings.keycloak.issuer,
         supervisor=supervisor,
         sandbox=sandbox,
         models=route_models(settings),
+        activity=ActivityListener(
+            ACTIVITY_PORT,
+            configured.activity.subject(),
+            configured.activity.ca_file.read_text(encoding="utf-8"),
+        ),
     )
     project_data = (
         None
@@ -332,12 +559,13 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
     )
     researcher_key = read_key(settings.researcher_id_key_file).encode()
     issuer = settings.keycloak.issuer
+    # The launch writes the end that the culler enforces, from the same limits.
+    limits = project_limits(configured, settings.projects)
     launches = LaunchService(
         registry,
         keycloak,
         sessions,
         settings.platform_id,
-        settings.redirect_uri_template,
         lambda subject: researcher_id(issuer, subject, researcher_key),
         hosted=hosted,
         ledger=ledger,
@@ -349,14 +577,59 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
             settings.gateway_tls.service,
             namespaces.gateway_namespace,
         ),
+        gateways=gateways,
+        limits=limits,
     )
-    launches.reconcile_dataset_grants()
-    return create_app(
+    launches.reconcile_grants()
+    # Running gateways keep their pods across a restart of the control service.
+    launches.reconcile_gateways()
+    operations = Operations(
+        registry,
+        journal,
         launches,
-        ResearcherTokens(settings.keycloak.issuer, settings.audience, keys),
-        ServiceTokens(kubernetes.review_token, settings.audience, settings.service_callers),
+        ledger,
+        lambda subject: researcher_id(issuer, subject, researcher_key),
+        invitations=Invitations(
+            registry,
+            journal,
+            lambda subject: researcher_id(issuer, subject, researcher_key),
+            # A key of its own, derived from the researcher identifier key.
+            hmac.new(researcher_key, b"heartwood-invitation-email", hashlib.sha256).digest(),
+            InvitationPolicy(
+                lifetime=timedelta(hours=settings.invitations.lifetime_hours),
+            ),
+        ),
+        recent_sign_in=timedelta(seconds=settings.recent_sign_in_seconds),
+        configured_projects=configured_projects,
+    )
+    requests = Requests(
+        registry,
+        journal,
+        operations,
+        ledger,
+        lambda subject: researcher_id(issuer, subject, researcher_key),
+        RequestLimits(
+            per_session=settings.requests.waiting_per_session,
+            per_requester=settings.requests.waiting_per_requester,
+            lifetime=timedelta(hours=settings.requests.lifetime_hours),
+        ),
+    )
+    application = create_app(
+        launches,
+        ResearcherTokens(
+            settings.keycloak.issuer,
+            settings.audience,
+            keys,
+            console_client=settings.console_client,
+        ),
         settings.synthetic_prices,
         ledger,
+        Projections(
+            registry,
+            gateways,
+            limits,
+            lambda subject: researcher_id(issuer, subject, researcher_key),
+        ),
         operators=ServiceTokens(
             kubernetes.review_token, settings.audience, settings.operator_callers
         )
@@ -368,14 +641,42 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
         jobs=ServiceTokens(kubernetes.review_token, settings.audience, settings.job_callers)
         if settings.job_callers
         else None,
+        operations=operations,
+        administration=Administration(
+            registry,
+            ledger,
+            lambda subject: researcher_id(issuer, subject, researcher_key),
+            requests,
+            operations.invitations,
+        ),
+        requests=requests,
     )
+    culler = GatewayCuller(
+        gateways,
+        ActivityClient(
+            _activity_client(configured.activity, namespaces.platform_ca_file),
+            gateways.pod_host,
+        ),
+        registry.sessions,
+        limits,
+        operations,
+        launched=launches.launched_at,
+    )
+    return application, culler
 
 
 def main() -> None:
     """Serve the control service with the configuration file named on the command line."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    logging.getLogger("uvicorn.access").addFilter(access_without_query)
     settings = Settings.model_validate_json(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    application = build(settings, Kubernetes(in_cluster_client()))
+    application, culler = build(settings, Kubernetes(in_cluster_client()))
+    threading.Thread(
+        target=culler.run,
+        args=(settings.gateways.sweep_seconds, threading.Event()),
+        name="gateway-culler",
+        daemon=True,
+    ).start()
     serve(application, settings.tls)
 
 

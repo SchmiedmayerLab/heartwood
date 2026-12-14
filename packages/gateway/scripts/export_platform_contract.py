@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from heartwood.gateway._openapi import gateway_openapi
+from heartwood.gateway._openapi import activity_listener_openapi, gateway_openapi
 from heartwood.schemas._platform_contract import (
     contract_json_bytes,
     platform_artifact_bytes,
@@ -28,6 +28,7 @@ def main() -> None:
     arguments = parser.parse_args()
     documents = platform_schema_documents()
     documents["gateway.openapi.json"] = gateway_openapi()
+    documents["activity-listener.openapi.json"] = activity_listener_openapi()
     index = platform_contract_index(documents)
     arguments.output.mkdir(parents=True, exist_ok=False)
     for name, document in documents.items():

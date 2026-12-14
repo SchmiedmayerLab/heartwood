@@ -10,7 +10,9 @@ The DRS 1.5 read endpoints serve a Heartwood gateway, which calls them with a
 researcher's exchanged token: the project comes from the token, and only objects of that
 project exist for the caller. The control service asks for the access plan of a
 project data volume with its service account token and passes researcher and project
-as data, which the service checks against its own membership list.
+as data, after it checked the membership. Every DRS call asks the control service's
+registry whether the researcher is a member of the project, so a removed member is
+refused while their token is still valid.
 """
 
 from __future__ import annotations
@@ -83,10 +85,14 @@ def drs_object(entry: Entry, hostname: str) -> dict[str, object]:
     }
 
 
-def member(catalog: Catalog, researchers: ResearcherTokens, request: Request) -> Researcher:
+# Whether a subject is a member of a project, as the control service's registry answers.
+Membership = Callable[[str, str], bool]
+
+
+def member(membership: Membership, researchers: ResearcherTokens, request: Request) -> Researcher:
     """Return the researcher of an exchanged token whose subject is a project member."""
     researcher = researchers.verify(bearer(request))
-    if not catalog.is_member(researcher.subject, researcher.project):
+    if not membership(researcher.subject, researcher.project):
         raise _RefusedError(403, "not a member of the project")
     return researcher
 
@@ -96,12 +102,13 @@ def create_app(
     researchers: ResearcherTokens,
     services: ServiceTokens,
     access: ObjectAccess,
+    membership: Membership,
     *,
     hostname: str,
     platform_id: str,
     catalog_tools: StarletteWithLifespan | None = None,
 ) -> Starlette:
-    """Build the application over a catalog, the token verifiers and object access.
+    """Build the application over a catalog, the token verifiers, object access and membership.
 
     ``hostname`` is the DRS host name of this service, as it appears in DRS URIs, and
     ``catalog_tools`` the MCP application of the catalog tools.
@@ -117,14 +124,16 @@ def create_app(
                 return _error(refused.status, refused.message)
             except ValidationError:
                 return _error(400, "invalid request")
-            except httpx.HTTPError:
-                # The keys of the identity provider or a token review were unavailable.
+            except (httpx.HTTPError, PermissionError):
+                # The keys of the identity provider, a token review or the control
+                # service's registry were unavailable, or the control service refused
+                # the data service.
                 return _error(502, UNAVAILABLE)
 
         return wrapper
 
     def entry(request: Request) -> Entry:
-        researcher = member(catalog, researchers, request)
+        researcher = member(membership, researchers, request)
         found = catalog.entry(researcher.project, request.path_params["object_id"])
         if found is None:
             # An object of another project does not exist for the caller.
@@ -158,9 +167,9 @@ def create_app(
 
     def volume_plan(request: Request, content: bytes) -> Response:
         services.verify(bearer(request))
+        # The control service, the only caller, authorized the member under the session's
+        # lock; asking it back here would wait for its own request.
         body = VolumePlanRequest.model_validate_json(content)
-        if not catalog.is_member(body.subject, body.project):
-            raise _RefusedError(403, "not a member of the project")
         entries = catalog.entries(body.project)
         objects = []
         for found in entries:

@@ -48,11 +48,10 @@ data:
 {{- /*
 The serving certificates of the platform services that clients reach over TLS, signed
 by the platform CA for the names of each Service. An existing certificate is kept
-while the CA is kept. The Hub's certificate also names localhost, under which the idle
-culler in the Hub's pod reaches it.
+while the CA is kept.
 */ -}}
 {{- $authority := buildCustomCert ($certificate | b64enc) ($key | b64enc) -}}
-{{- $services := list "keycloak" "heartwood-control" "heartwood-data" "versitygw" "litellm" "heartwood-jobs" "hub" -}}
+{{- $services := list "keycloak" "heartwood-control" "heartwood-data" "versitygw" "litellm" "heartwood-jobs" "heartwood-console" -}}
 {{- if .Values.inference.syntheticModel.enabled -}}
 {{- $services = append $services "synthetic-model" -}}
 {{- end -}}
@@ -70,9 +69,6 @@ culler in the Hub's pod reaches it.
 {{- else -}}
 {{- $qualified := printf "%s.%s" $service $.Release.Namespace -}}
 {{- $names := list $service $qualified (printf "%s.svc" $qualified) (printf "%s.svc.cluster.local" $qualified) -}}
-{{- if eq $service "hub" -}}
-{{- $names = append $names "localhost" -}}
-{{- end -}}
 {{- $serving := genSignedCert $service nil $names 825 $authority -}}
 {{- $servingCertificate = $serving.Cert -}}
 {{- $servingKey = $serving.Key -}}
@@ -153,50 +149,85 @@ data:
   ca.crt: |
     {{- $certificate | nindent 4 }}
 {{- end }}
+{{- $gateways := .Values.control.gateways -}}
 {{- /*
-The serving certificate of the Hub's proxy, for the names of its public and API Services
-and the host of hub.publicOrigin, which the proxy also presents as its client certificate
-to the Hub. The names are recorded on the Secret, and an existing
-certificate is kept while the CA and the names are kept.
+The client certificate with which the control service calls the activity listeners of
+the hosted gateways, from an authority of its own that signs nothing else. Helm creates
+both at the first installation and keeps the Secret; the authority's key is not kept, so
+nothing can issue another client certificate that the gateways accept.
 */ -}}
-{{- $proxyNames := list -}}
-{{- range $service := list "proxy-public" "proxy-api" -}}
-{{- $qualified := printf "%s.%s" $service $.Release.Namespace -}}
-{{- $proxyNames = concat $proxyNames (list $service $qualified (printf "%s.svc" $qualified) (printf "%s.svc.cluster.local" $qualified)) -}}
-{{- end -}}
-{{- $hubHost := (urlParse .Values.hub.publicOrigin).hostname -}}
-{{- $proxyNames = append $proxyNames $hubHost | uniq -}}
-{{- if or (eq $hubHost .Values.hub.projectDomain) (hasSuffix (printf ".%s" $hubHost) .Values.hub.projectDomain) (hasSuffix (printf ".%s" .Values.hub.projectDomain) $hubHost) -}}
-{{- fail "hub.projectDomain and the Hub host must be separate DNS domains" -}}
-{{- end -}}
-{{- range .Values.projects -}}
-{{- $proxyNames = append $proxyNames (printf "*.%s.%s" .id $.Values.hub.projectDomain) -}}
-{{- end -}}
-{{- $proxyNamesText := join "," $proxyNames -}}
-{{- $proxyCertificate := "" -}}
-{{- $proxyKey := "" -}}
-{{- $proxyExisting := lookup "v1" "Secret" .Release.Namespace "proxy-tls" -}}
-{{- if and $existing $proxyExisting (eq (dig "metadata" "annotations" "heartwood.platform/names" "" $proxyExisting) $proxyNamesText) -}}
-{{- $proxyCertificate = index $proxyExisting.data "tls.crt" | b64dec -}}
-{{- $proxyKey = index $proxyExisting.data "tls.key" | b64dec -}}
+{{- $activityCertificate := "" -}}
+{{- $activityKey := "" -}}
+{{- $activityAuthority := "" -}}
+{{- $activityExisting := lookup "v1" "Secret" .Release.Namespace "heartwood-activity-client" -}}
+{{- if $activityExisting -}}
+{{- $activityCertificate = index $activityExisting.data "tls.crt" | b64dec -}}
+{{- $activityKey = index $activityExisting.data "tls.key" | b64dec -}}
+{{- $activityAuthority = index $activityExisting.data "ca.crt" | b64dec -}}
 {{- else -}}
-{{- $proxyServing := genSignedCert "proxy-public" nil $proxyNames 825 $authority -}}
-{{- $proxyCertificate = $proxyServing.Cert -}}
-{{- $proxyKey = $proxyServing.Key -}}
+{{- $activityCa := genCA "Heartwood Activity CA" 3650 -}}
+{{- $activityClient := genSignedCert "heartwood-control" nil nil 825 $activityCa -}}
+{{- $activityCertificate = $activityClient.Cert -}}
+{{- $activityKey = $activityClient.Key -}}
+{{- $activityAuthority = $activityCa.Cert -}}
 {{- end }}
 ---
 apiVersion: v1
 kind: Secret
 metadata:
-  name: proxy-tls
+  name: heartwood-activity-client
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+type: Opaque
+data:
+  tls.crt: {{ $activityCertificate | b64enc }}
+  tls.key: {{ $activityKey | b64enc }}
+  ca.crt: {{ $activityAuthority | b64enc }}
+---
+# The platform CA, against which the Gateway data plane verifies each hosted gateway's
+# serving certificate, named by the gateway's BackendTLSPolicy in the same namespace.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: platform-ca
+  namespace: {{ .Values.sessions.namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+data:
+  ca.crt: |
+    {{- $certificate | nindent 4 }}
+{{- if $gateways.gateway.create }}
+{{- /*
+The wildcard certificate of the session hosts and the console's host, which the chart's
+Gateway presents. An existing certificate is kept while the CA and the names are kept.
+*/ -}}
+{{- $sessionNames := list (printf "*.%s" $gateways.sessionDomain) -}}
+{{- $sessionNames = append $sessionNames (include "heartwood.consoleHost" .) | uniq -}}
+{{- $sessionNamesText := join "," $sessionNames -}}
+{{- $sessionCertificate := "" -}}
+{{- $sessionKey := "" -}}
+{{- $sessionExisting := lookup "v1" "Secret" .Release.Namespace "heartwood-sessions-tls" -}}
+{{- if and $existing $sessionExisting (eq (dig "metadata" "annotations" "heartwood.platform/names" "" $sessionExisting) $sessionNamesText) -}}
+{{- $sessionCertificate = index $sessionExisting.data "tls.crt" | b64dec -}}
+{{- $sessionKey = index $sessionExisting.data "tls.key" | b64dec -}}
+{{- else -}}
+{{- $sessionServing := genSignedCert (first $sessionNames) nil $sessionNames 825 $authority -}}
+{{- $sessionCertificate = $sessionServing.Cert -}}
+{{- $sessionKey = $sessionServing.Key -}}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: heartwood-sessions-tls
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "heartwood.labels" . | nindent 4 }}
   annotations:
-    heartwood.platform/names: {{ $proxyNamesText | quote }}
+    heartwood.platform/names: {{ $sessionNamesText | quote }}
 type: kubernetes.io/tls
 data:
-  tls.crt: {{ $proxyCertificate | b64enc }}
-  tls.key: {{ $proxyKey | b64enc }}
-  # The proxy verifies the Hub and the gateways against the platform CA alone.
-  ca.crt: {{ $certificate | b64enc }}
+  tls.crt: {{ $sessionCertificate | b64enc }}
+  tls.key: {{ $sessionKey | b64enc }}
+{{- end }}

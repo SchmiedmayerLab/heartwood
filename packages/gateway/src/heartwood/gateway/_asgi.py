@@ -100,8 +100,12 @@ class GatewayAsgiApp:
             message_type = _message_type(message)
             if message_type == "lifespan.startup":
                 self.gateway.start()
+                if isinstance(self.access, IdentityAccess):
+                    self.access.start_session_checks()
                 await send({"type": "lifespan.startup.complete"})
             elif message_type == "lifespan.shutdown":
+                if isinstance(self.access, IdentityAccess):
+                    await asyncio.to_thread(self.access.stop_session_checks)
                 self.gateway.stop()
                 await send({"type": "lifespan.shutdown.complete"})
                 return
@@ -420,24 +424,18 @@ class GatewayAsgiApp:
     async def _subscription_access(
         self, headers: Mapping[str, tuple[str, ...]]
     ) -> Callable[[], bool] | None:
-        """Bind a browser stream to the single capability that admitted it."""
-        for capability in headers.get(CAPABILITY_HEADER, ()):
-            credential = {CAPABILITY_HEADER: (capability,)}
-            if self.access.principal(credential) is not None:
-                if isinstance(self.access, IdentityAccess):
-                    return partial(self._capability_active, credential)
-                return _always_active
-        if (
-            await asyncio.to_thread(
-                self.access.principal, {"authorization": headers.get("authorization", ())}
-            )
-            is not None
-        ):
-            return _always_active
-        return None
+        """Admit a stream and return the check that keeps it open, or None.
 
-    def _capability_active(self, credential: Mapping[str, tuple[str, ...]]) -> bool:
-        return self.access.principal(credential) is not None
+        A browser stream is bound to the single sign-in that admitted it, and a stream of
+        an access token ends when the token expires. Admission may ask the identity
+        provider, so it runs on a worker thread.
+        """
+        if isinstance(self.access, IdentityAccess):
+            return await asyncio.to_thread(self.access.stream_validity, headers)
+        for capability in headers.get(CAPABILITY_HEADER, ()):
+            if self.access.principal({CAPABILITY_HEADER: (capability,)}) is not None:
+                return _always_active
+        return None
 
     async def _authorize_socket(self, receive: AsgiReceive) -> Callable[[], bool] | None:
         try:
@@ -474,6 +472,7 @@ class GatewayAsgiApp:
 
 
 def _always_active() -> bool:
+    """Keep a stream of the process-lifetime launch capability open."""
     return True
 
 

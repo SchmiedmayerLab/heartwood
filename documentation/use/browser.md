@@ -52,6 +52,16 @@ The session header shows the [reasoning effort](../models/index.md#reasoning-eff
 
 Where a deployment provides [outside operations](actions-audit.md#outside-operations-and-result-releases), each review of an operation or result release has its own heading and a marked panel that shows what would be sent and where, without opening a disclosure.
 
+## Views
+
+The agent can present [interface views](../architecture/views.md) with tables, metrics, status, inputs and controls, which the conversation lists under **Views**.
+A view the agent or a service composed sits in a dashed frame under a header that names its origin and says that Heartwood did not verify it.
+Text in a view is plain: a link, address or image appears as text and opens nothing.
+Values you enter stay in the browser until you press a control.
+A control names what it does, such as "Opens a review of platform request allocation.increase"; pressing it opens an outside operation review in the session, and nothing is submitted until you allow it.
+The review of a press lets you allow it after a moment without clicks, once you move the mouse or tap again, or with Enter once Allow has focus, so repeated clicks, taps or keys where the control was never allow it; screen readers announce when it becomes available.
+A view that the browser cannot show displays its digest instead.
+
 ## Work With a Session
 
 - Send further guidance or pause while OpenHands is working.
@@ -62,11 +72,14 @@ Where a deployment provides [outside operations](actions-audit.md#outside-operat
 - Open **Research services** to add, test, enable, disable, or disconnect [research MCP servers](../operate/platform-contract.md#research-mcp-servers); each server shows its destination, token state, reviewed tools and the tools enabled for new sessions, and a test of a platform job service shows the operations and optional capabilities it declares.
 - Open **Activity & audit** for route decisions, tool results, and errors, and use **Export audit** to download the scrubbed [audit export](actions-audit.md#audit-export).
 - Use the appearance button in the session header to switch between light and dark mode.
-- In a reference-platform project, **Sign out of project** ends the current browser sign-in for that gateway. The Hub, identity provider, and other projects have their own sessions.
+- In a reference-platform project, **Sign out of project** ends the current browser sign-in for that gateway. The platform console, identity provider, and other projects have their own sessions.
 - On a hosted deployment that signs you in, the session header shows **Signed in as** with the name from your sign-in; it is a display value, and records name a derived identifier instead.
 
 Status labels are the same as in the other interfaces: ready, working, waiting for review, paused, complete, rejected, and recovery required.
 When a request cannot be applied, the browser shows a separate notice without changing the session state.
+When the platform ends sessions at a maximum duration, a notice below the session header shows the end in your local time and the minutes left, from the start of the platform's notice period.
+In the last five minutes it shows again more prominently.
+The terminal shows the same notice with the end in UTC, and the notebook shows it in its status.
 OpenHands identifiers stay under **Technical details**.
 
 Responses support headings, lists, tables, quotations, links, and code.
@@ -114,3 +127,23 @@ Operators configure the ingress mode, exact origin, base path, and trusted sourc
 | Live updates stop | The page first falls back to another live transport; if both stop, the saved conversation stays visible and **Reconnect** appears |
 
 See [Diagnostics and Troubleshooting](../reference/troubleshooting.md#browser-access).
+
+## Manage Projects in the Platform Console
+
+In the reference platform's console, open **Project Administration** to see members, budgets and the changes the platform offers.
+The console shows members by researcher identifier.
+Ask a member to share the identifier displayed in their console before changing their role or removing them.
+
+Project owners and platform administrators can invite a member by verified email address and choose the member's role.
+Review the invitation, then copy the code and give it to the recipient.
+The code appears once after confirmation and disappears when you close it, sign out or leave the page.
+Under **Open Invitations**, you can revoke an invitation or replace the code of an invitation you issued when the platform offers that action.
+Replacing the code invalidates the previous code and keeps the invitation's recipient, role and expiry.
+
+Platform administrators can stop or delete another member's session when the console offers the operation.
+Review its effects before confirming it.
+
+Use the offered request controls to ask for changes such as a new project or an allocation.
+The review names who decides and shows the change before submission.
+Open **Requests**, then **Your Waiting Requests**, to see your requests from the console, command line or an agent and withdraw one while it is waiting.
+Use the request number and submission time to identify a request before withdrawing it.

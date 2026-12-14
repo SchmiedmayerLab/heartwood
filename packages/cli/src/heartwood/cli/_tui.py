@@ -8,10 +8,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shlex
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import ClassVar, cast
 
@@ -56,6 +58,7 @@ from heartwood.cli._workspace_presentation import (
 )
 from heartwood.gateway import (
     ActionSettingsError,
+    SessionEndNotice,
     SessionProjection,
     action_arguments_label,
     action_mode_label,
@@ -67,6 +70,7 @@ from heartwood.gateway import (
     outside_review_title,
     retained_approval_notice,
     retained_approval_sendable,
+    session_end_notice,
     specialist_review_lines,
 )
 from heartwood.gateway import (
@@ -309,8 +313,13 @@ class HeartwoodTerminalApp(App[None]):
     def __init__(
         self,
         session: InteractiveSession,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         super().__init__()
+        self._clock = clock
+        # The session end notice last rendered, and whether the last announced one was final.
+        self._session_end: SessionEndNotice | None = None
+        self._session_end_final: bool | None = None
         for theme in (HEARTWOOD_DARK_THEME, HEARTWOOD_LIGHT_THEME):
             self.register_theme(theme)
         self.theme = HEARTWOOD_DARK_THEME.name
@@ -339,6 +348,7 @@ class HeartwoodTerminalApp(App[None]):
         self._change_paths: dict[str, str] = {}
         self._selected_file_path: str | None = None
         self._selected_change_path: str | None = None
+        self._worker_result_loop: asyncio.AbstractEventLoop | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -381,8 +391,31 @@ class HeartwoodTerminalApp(App[None]):
                 )
         yield Footer()
 
+    def _finish_from_worker(
+        self, callback: Callable[..., None], *args: object, **kwargs: object
+    ) -> None:
+        """Apply a worker result on the app thread unless shutdown has begun.
+
+        Shutdown removes the screen's widgets while thread workers may still be finishing.
+        """
+
+        def finish() -> None:
+            if self.is_running:
+                callback(*args, **kwargs)
+
+        loop = self._worker_result_loop
+        if loop is None:
+            return
+        try:
+            # Post to Textual from its own thread, since shutdown detaches its loop.
+            loop.call_soon_threadsafe(self.call_later, finish)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
+
     def on_mount(self) -> None:
         """Render and continuously refresh the gateway-owned projection."""
+        self._worker_result_loop = asyncio.get_running_loop()
         self._activity_timer = self.set_interval(
             0.5, self._refresh_working_status, pause=True, name="activity"
         )
@@ -413,7 +446,7 @@ class HeartwoodTerminalApp(App[None]):
             result = self.session.submit(line)
         except Exception as error:
             result = InteractionResult(message=f"Error: {error}", error=True)
-        self.call_from_thread(self._finish_interaction, result)
+        self._finish_from_worker(self._finish_interaction, result)
 
     def _finish_interaction(self, result: InteractionResult) -> None:
         if result.exit_requested:
@@ -473,7 +506,7 @@ class HeartwoodTerminalApp(App[None]):
 
     def _sync_projection_details(self, projection: SessionProjection) -> None:
         details = self.query_one("#projection-details", RichLog)
-        lines = format_runtime_lines(projection)
+        lines = format_runtime_lines(self.session.shown(projection), now=self._clock())
         details.clear()
         details.display = bool(lines)
         for line in lines:
@@ -496,9 +529,9 @@ class HeartwoodTerminalApp(App[None]):
         try:
             projection = self.session.replay()
         except Exception:
-            self.call_from_thread(self._finish_projection_read, None)
+            self._finish_from_worker(self._finish_projection_read, None)
             return
-        self.call_from_thread(self._finish_projection_read, projection)
+        self._finish_from_worker(self._finish_projection_read, projection)
 
     def _finish_projection_read(self, projection: SessionProjection | None) -> None:
         self._projection_read_in_flight = False
@@ -526,6 +559,15 @@ class HeartwoodTerminalApp(App[None]):
         ):
             return
         approval = projection.pending_approval
+        end = session_end_notice(projection.session_end, self._clock())
+        if end is not None and end.final is not self._session_end_final:
+            self._session_end_final = end.final
+            self.notify(
+                end.message,
+                title=end.label,
+                severity="error" if end.final else "warning",
+                timeout=30,
+            )
         signature = (
             projection.revision,
             projection.stream_revision,
@@ -557,6 +599,11 @@ class HeartwoodTerminalApp(App[None]):
             self._sync_runtime_status(projection)
         else:
             self._projection = projection
+            if end != self._session_end:
+                # The notice changes with time alone; only the details render again, so
+                # the review, its selection and the focus stay as they are.
+                self._sync_projection_details(projection)
+        self._session_end = end
         if projection.workspace_revision != self._workspace_revision:
             self._workspace_revision = projection.workspace_revision
             self._request_workspace_overview()
@@ -610,6 +657,9 @@ class HeartwoodTerminalApp(App[None]):
                 composer.focus()
 
     def _refresh_working_status(self) -> None:
+        # Timers can still fire while shutdown removes the widgets.
+        if not self.is_running:
+            return
         runtime_running = (
             self._projection is not None and self._projection.lifecycle.status == "running"
         )
@@ -796,7 +846,7 @@ class HeartwoodTerminalApp(App[None]):
             tree = self.session.workspace_tree()
             changes = self.session.workspace_changes()
         except Exception as error:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_overview,
                 None,
                 None,
@@ -804,7 +854,7 @@ class HeartwoodTerminalApp(App[None]):
                 generation,
             )
         else:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_overview,
                 tree,
                 changes,
@@ -921,14 +971,14 @@ class HeartwoodTerminalApp(App[None]):
         try:
             response = self.session.workspace_file(path)
         except Exception as error:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_file,
                 None,
                 error,
                 generation,
             )
         else:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_file,
                 response,
                 None,
@@ -992,14 +1042,14 @@ class HeartwoodTerminalApp(App[None]):
         try:
             response = self.session.workspace_diff(path)
         except Exception as error:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_diff,
                 None,
                 error,
                 generation,
             )
         else:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_workspace_diff,
                 response,
                 None,
@@ -1071,7 +1121,7 @@ class HeartwoodTerminalApp(App[None]):
             projection = self.session.replay() if show_screen else None
             settings = self.session.action_settings()
         except ActionSettingsError as error:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_action_settings_load,
                 None,
                 error,
@@ -1081,7 +1131,7 @@ class HeartwoodTerminalApp(App[None]):
                 effort_label=effort_label,
             )
         except Exception:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_action_settings_load,
                 None,
                 ActionSettingsError("Action review settings are unavailable"),
@@ -1091,7 +1141,7 @@ class HeartwoodTerminalApp(App[None]):
                 effort_label=effort_label,
             )
         else:
-            self.call_from_thread(
+            self._finish_from_worker(
                 self._finish_action_settings_load,
                 settings,
                 None,
@@ -1158,7 +1208,7 @@ class HeartwoodTerminalApp(App[None]):
             result = self.session.workflow(request)
         except Exception as error:
             result = InteractionResult(message=f"Error: {error}", error=True)
-        self.call_from_thread(self._finish_interaction, result)
+        self._finish_from_worker(self._finish_interaction, result)
 
     def action_replay(self) -> None:
         """Reload the persisted conversation."""
@@ -1218,9 +1268,9 @@ class HeartwoodTerminalApp(App[None]):
         try:
             settings = self.session.select_action_mode(mode)
         except Exception as error:
-            self.call_from_thread(self._finish_action_mode_selection, None, error)
+            self._finish_from_worker(self._finish_action_mode_selection, None, error)
         else:
-            self.call_from_thread(self._finish_action_mode_selection, settings, None)
+            self._finish_from_worker(self._finish_action_mode_selection, settings, None)
 
     def _finish_action_mode_selection(
         self,

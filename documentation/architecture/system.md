@@ -77,6 +77,8 @@ These locks coordinate gateway processes; they do not stop older binaries or sep
 
 Shutdown closes admission to the gateway API, waits up to five seconds for accepted calls, and then stops model transfers and session services.
 If work is still active, shutdown reports failure and keeps session ownership and the gateway lease so it can be retried; REST requests to a stopped gateway return `503`.
+A platform asks a running gateway whether it may stop with the [activity and drain calls](../operate/platform-contract.md#activity-and-drain).
+A drain checks the gateway's activity and closes session command admission in one step, and the platform's stop then runs this shutdown.
 
 ## Agent Worker
 
@@ -368,29 +370,31 @@ OpenHands pauses before every action set (`AlwaysConfirm`), and the session serv
 The OpenHands policy-rail and pattern analyzers rate each action from its typed content; a rating can send an action to the researcher but never allow one, and the model's own risk field is not an input.
 A decision applies to the complete action set and is bound to a digest of its exact content ([Action Decisions](sessions-audit.md#action-decisions)).
 
-The gateway classifies each action from its type: a file-editor `view` of a path it resolved inside the project is `read`, a Task Tracker update is `plan`, any other file-editor or terminal action is `workspace`, and everything else is `other`.
+The gateway classifies each action from its type: a file-editor `view` of a path it resolved inside the project is `read`, a Task Tracker update is `plan`, any other file-editor or terminal action is `workspace`, a call of the fixed [`present_view`](views.md#agent-views) tool is `view`, and everything else is `other`.
 Terminal commands are never classified by their text.
 
 | Mode | The gateway allows a set without the researcher when | Available |
 |---|---|---|
 | `review-all` | never | always; every fail-closed path falls back to it |
-| `review-changes` | every action is `read`, or every action is `plan`, with a low or medium analyzer rating | in a sandbox, or locally when the model route needs no credential or is platform-isolated |
-| `review-outside-effects` | every action is `read`, `plan`, or `workspace` with a low or medium rating, in an admitted sandbox | only while the session's worker attempt is active and admitted |
+| `review-changes` | every action is `read`, or every action is `plan`, or the set's one action is `view`, with a low or medium analyzer rating | in a sandbox, or locally when the model route needs no credential or is platform-isolated |
+| `review-outside-effects` | every action is `read`, `plan`, or `workspace` with a low or medium rating, in an admitted sandbox, or the set's one action is `view` with a low or medium rating | only while the session's worker attempt is active and admitted |
 
+A set with a `present_view` call that the view profile or limits refuse is rejected by the gateway in every mode, and the agent receives the refusal; after a format error the gateway continues the run a bounded number of times so the agent can [repair the view](views.md#view-repair).
+When the set also holds outside work, it waits for the researcher, and an approval rejects it the same way.
 A set always waits for the researcher when it contains an outside operation, a result release, or a tool bound to an outside service, when its proposal is not yet durable, when the researcher paused the session or the run stopped, or when the worker's admission failed.
 Any unknown classification or unreadable setting selects researcher review.
 
 The researcher selects a mode with `--review-mode`, `/permissions`, browser settings, or `PUT /settings/actions/review`; without a selection the mode is `review-outside-effects` in a sandbox when the ceiling permits it, and `review-all` otherwise.
 The policy profile's `allowed_action_review_modes` is the ceiling; [Deployment Ceiling](../operate/security.md#deployment-ceiling) describes the built-in defaults and how manifest and project lists combine.
 
-A gateway decision is recorded like a researcher decision: an accepted command and an `approval.recorded` event with the actor `gateway` and the applied mode and rule (`read.file-view`, `plan.task-tracker`, or `sandbox.contained`), followed by the same checkpoint boundary and resolution events.
+A gateway decision is recorded like a researcher decision: an accepted command and an `approval.recorded` event with the actor `gateway` and the applied mode and rule (`read.file-view`, `plan.task-tracker`, `sandbox.contained`, or `present.view`), followed by the same checkpoint boundary and resolution events.
 If the worker reports executing an action without such a record, the session records an error and fences the attempt.
 Under `review-outside-effects`, containment of automatically allowed actions rests on the OpenShell policy and on outside-operation admission, not on per-action review.
 The [action-review evaluation](testing.md#action-review-evaluation) is the evidence a deployment needs before listing a mode.
 
 ## Outside Operations and Result Releases
 
-An outside operation is a worker tool call that would change state in a platform service.
+An outside operation is a worker tool call, or a researcher's [control press](views.md#control-presses) in an agent view, that would change state in a platform service.
 A result release sends an outside observation back to the worker's model.
 Both always require a researcher decision bound to exact content; no review mode allows them automatically.
 
@@ -411,6 +415,7 @@ An outside operation proceeds through these steps:
 5. The adapter's observation must name the same proposal, operation, project, and service.
    An uncertain dispatch is recorded as `unknown` and later resolved by status lookup, never by resubmission.
 
+A control press has no worker tool call: the proposal names the `view.presented` event as its proposing event and records the press with the researcher as actor and the view's origin, and the gateway checks again before dispatch that the view is current and the control still resolves to the request.
 A platform operation adds to the request the platform project context its observations must report, and the reviewed description of the work: for a submission, the platform's proposal and the estimate it refers to; for a cancellation, the earlier operation it names.
 The gateway proposes a cancellation only for an operation the session sent to the same service, and the identifier the service receives comes from that record ([Platform Job Operations](../operate/platform-contract.md#platform-job-operations)).
 
@@ -519,7 +524,7 @@ The application's default lock installs patched OpenHands and OpenShell SDK whee
 They are reproducible builds of pinned upstream revisions, verified by the digest of their extracted source tree, and the reviewed patches in `images/worker/candidate/`; `deploy/build-worker-candidate.py --bootstrap` verifies the committed wheels against the digests in `sources.json`, and the worker candidate workflow rebuilds them from source and requires the same digests.
 The patches add the remote-event and configuration-admission hooks the trust boundary requires; the gateway refuses to construct a managed worker on an SDK without them.
 
-The OpenShell gateway is also built from pinned source with the patches recorded in `images/worker/candidate/gateway.json`, as version `0.1.9+heartwood.5` with the purpose `deployable`; each deletion patch and the creation-after-absence patch makes the gateway report its behavior as a compute driver capability.
+The OpenShell gateway is also built from pinned source with the patches recorded in `images/worker/candidate/gateway.json`, as version `0.1.9+heartwood.6` with the purpose `deployable`; each deletion patch and the creation-after-absence patch makes the gateway report its behavior as a compute driver capability.
 The build contains the Docker and Kubernetes compute drivers, and each gateway configuration in this repository selects one with `compute_driver`.
 Native qualification and deployments use this [sandbox gateway build](../operate/platform-requirements.md#sandbox-gateway); a deployment's gateway is checked only by the capabilities it reports, and the operator compares it with the qualification record.
 

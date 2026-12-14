@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "purpose": "deployable",
-  "version": "0.1.9+heartwood.5",
+  "version": "0.1.9+heartwood.6",
   "source": {
     "url": "https://codeload.github.com/ai-openshell/openshell/tar.gz/ce58cf8e9b953281352d98a637e41616295b1318",
     "tree_sha256": "daf2239105deca6b3f07d7fe08b343ae84bdc4811f4ee371e5f8eb4199c1c6c0",
@@ -20,8 +20,8 @@
     },
     {
       "path": "kubernetes-delete-conflict.patch",
-      "sha256": "5cf974a3e13b892367adf3ab531780852f7a200b08bd947801de980ae7561e37",
-      "purpose": "Report a conflicting Kubernetes sandbox deletion as an error so the caller retries instead of treating the sandbox as absent."
+      "sha256": "35642f5274875960294945245f035d9196a8eb2a100ec13bd974090ed3f62197",
+      "purpose": "Retry a Kubernetes sandbox deletion after a resource-version conflict only for the original UID, and report unresolved conflicts as errors."
     },
     {
       "path": "gateway-create-after-absence.patch",

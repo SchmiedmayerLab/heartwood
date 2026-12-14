@@ -96,6 +96,14 @@ class CertificateReloader:
             self.reload()
 
 
+def access_without_query(record: logging.LogRecord) -> bool:
+    """Omit query parameters from an ASGI access log record."""
+    if isinstance(record.args, tuple) and len(record.args) == 5:
+        client, method, path, version, status = record.args
+        record.args = (client, method, str(path).partition("?")[0], version, status)
+    return True
+
+
 def _configure(
     application: ASGIApp, tls: TlsSettings, *, host: str, port: int
 ) -> tuple[uvicorn.Config, CertificateReloader]:

@@ -752,10 +752,17 @@ summary:focus-visible {
 }
 
 .connection-notice.reconnecting,
-.connection-notice.degraded {
+.connection-notice.degraded,
+.connection-notice.session-end {
   border-bottom-color: var(--color-warning-border);
   background: var(--color-warning-surface);
   color: var(--color-warning-foreground);
+}
+
+.connection-notice.session-end.final {
+  border-bottom-color: var(--color-destructive-border);
+  background: var(--color-destructive-surface);
+  color: var(--color-destructive-foreground);
 }
 
 .connection-notice-copy {
@@ -763,6 +770,16 @@ summary:focus-visible {
   min-width: 0;
   align-items: baseline;
   gap: 8px;
+}
+
+/* The status region stays mounted; it is empty and hidden while the final alert shows. */
+.connection-notice > .session-end-status:empty {
+  display: none;
+}
+
+.session-end-remaining {
+  flex: 0 0 auto;
+  font-weight: 600;
 }
 
 .connection-notice-copy strong {
@@ -1039,6 +1056,244 @@ summary:focus-visible {
   color: var(--color-muted-foreground);
   font-size: 0.75rem;
   font-style: italic;
+}
+
+/* Allow in a review opened by a press, until the pointer is placed again. */
+.approval-actions .approval-allow-inert {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.session-views {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  gap: 10px;
+}
+
+.session-views > h2 {
+  margin: 0;
+  padding-left: 4px;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.heartwood-view {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface-primary);
+  font-size: 0.85rem;
+}
+
+.heartwood-view[data-origin="agent"],
+.heartwood-view[data-origin="service"] {
+  border: 2px dashed var(--color-warning-border);
+}
+
+.heartwood-view-origin {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--color-warning-foreground);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.heartwood-view-origin svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+}
+
+.heartwood-view-unavailable dl {
+  display: grid;
+  margin: 0;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  font-size: 0.78rem;
+}
+
+.heartwood-view-unavailable p,
+.heartwood-view-unavailable dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.heartwood-view-unavailable dt,
+.view-caption,
+.view-facts dt,
+.view-metric > span,
+.view-metric small,
+.view-timeline small {
+  color: var(--color-muted-foreground);
+}
+
+.view-field-label {
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.view-column,
+.view-card-body,
+.view-field,
+.view-progress {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.view-row {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+}
+
+.view-row > * {
+  min-width: 0;
+  flex: 1 1 10rem;
+}
+
+.view-list,
+.view-timeline {
+  display: grid;
+  margin: 0;
+  gap: 6px;
+}
+
+.view-list {
+  padding-left: 20px;
+  list-style: disc;
+}
+
+.view-timeline {
+  padding: 0;
+  list-style: none;
+}
+
+.view-timeline li {
+  display: grid;
+  gap: 2px;
+}
+
+.view-card {
+  min-width: 0;
+}
+
+.view-card-title {
+  margin: 0;
+  padding: 12px 14px 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.view-card-body {
+  padding: 10px 14px 14px;
+}
+
+.view-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.view-caption {
+  font-size: 0.78rem;
+}
+
+.view-facts {
+  display: grid;
+  margin: 0;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 16px;
+}
+
+.view-facts > div {
+  display: contents;
+}
+
+.view-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.view-table {
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 8px;
+}
+
+/* The region scrolls, so keyboard users can reach every column. */
+.view-table [data-slot="table-wrapper"] {
+  overflow: visible;
+}
+
+.view-table th,
+.view-table td {
+  height: auto;
+  padding: 8px 12px;
+}
+
+.view-table .view-number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.view-metric {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+}
+
+.view-metric strong {
+  font-size: 1.25rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.view-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+
+.view-reference {
+  margin: 0;
+  color: var(--color-muted-foreground);
+}
+
+/* A single checkbox after a field reads apart from that field's options. */
+.view-field + [data-slot="side-label"] {
+  margin-top: 6px;
+}
+
+.view-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.view-divider {
+  margin: 2px 0;
+}
+
+.view-divider[data-orientation="vertical"] {
+  align-self: stretch;
+}
+
+.view-row > .view-divider[data-orientation="vertical"] {
+  flex: 0 0 1px;
+}
+
+.view-tabs [role="tabpanel"][data-state="inactive"] {
+  display: none;
 }
 
 .action-history {
@@ -2825,6 +3080,17 @@ summary:focus-visible {
 }
 
 @media (max-width: 600px) {
+  .connection-notice.session-end {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+
+  .connection-notice.session-end .connection-notice-copy {
+    flex-direction: column;
+    gap: 2px;
+  }
+
   .workspace-title-row {
     gap: 7px;
     padding-block: 8px 0;

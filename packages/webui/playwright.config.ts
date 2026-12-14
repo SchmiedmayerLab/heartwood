@@ -10,11 +10,19 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./src/e2e",
-  webServer: {
-    command: "npm run preview -- --port 4173",
-    reuseExistingServer: !process.env.CI,
-    url: "http://127.0.0.1:4173",
-  },
+  webServer: [
+    {
+      command: "npm run preview -- --port 4173",
+      reuseExistingServer: !process.env.CI,
+      url: "http://127.0.0.1:4173",
+    },
+    // The platform console's page, built by npm run build:console.
+    {
+      command: "npm run preview -- --mode console --port 4174",
+      reuseExistingServer: !process.env.CI,
+      url: "http://127.0.0.1:4174/console.html",
+    },
+  ],
   use: {
     baseURL: "http://127.0.0.1:4173",
     trace: "retain-on-failure",

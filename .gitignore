@@ -20,6 +20,7 @@ __pycache__/
 .eggs/
 build/
 dist/
+dist-console/
 site/
 
 # Virtual environments

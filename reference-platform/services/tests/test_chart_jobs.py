@@ -19,7 +19,7 @@ import yaml
 from heartwood_platform.jobs.__main__ import Settings
 from test_chart import _CHART, _TEMPLATE, _named, _render
 
-_PROJECTS = ("demo", "other", "small")
+_PROJECTS = ("demo", "other", "small", "idle", "brief")
 _SERVER_RULES = [
     {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create", "list", "get", "delete"]},
     {"apiGroups": [""], "resources": ["persistentvolumeclaims"], "verbs": ["create"]},

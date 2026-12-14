@@ -3970,6 +3970,7 @@ describe("App", () => {
         arguments: { content: { rows: ["synthetic final row"] } },
         details: {
           kind: "outside-result",
+          press: null,
           expiresAt: "2026-01-01T00:05:00+00:00",
           modelRoute: {
             endpoint: "https://model.invalid",

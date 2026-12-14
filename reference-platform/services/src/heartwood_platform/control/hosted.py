@@ -22,6 +22,8 @@ import hashlib
 import json
 import re
 import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -100,6 +102,8 @@ class HostedGatewaySettings(_Settings):
     jobs_url: str | None = Field(default=None, pattern=r"^https://[^/\s]+$")
     worker: HostedWorkerSettings
     model_route: ModelRouteSettings
+    # How often each gateway asks Keycloak whether the browser sign-ins in use still hold.
+    session_check_seconds: int = Field(default=30, ge=1, le=3600)
 
 
 def sandbox_digests(openshell_objects: str) -> tuple[str, str]:
@@ -174,6 +178,51 @@ def _jobs_destination(origin: str) -> str:
     )
 
 
+def _control_destination(origin: str) -> str:
+    """The control service's request tools, an operation service decided by other people.
+
+    The planning tools share its origin and its token; the researcher enables the request
+    tools as a research service like any other destination.
+    """
+    return _destination(
+        {
+            "service_id": "heartwood-control",
+            "origin": origin,
+            "tools": ["submit_platform_change", "withdraw_platform_change"],
+            "observation_tool": "get_platform_change",
+        },
+        {"scope": "svc-control", "audience": "heartwood-control"},
+        operations={
+            "capabilities_tool": "describe_platform_operations",
+            "proposal_tool": "propose_platform_change",
+            "cancel_tool": "withdraw_platform_change",
+            "request_tool": "submit_platform_change",
+        },
+    )
+
+
+@dataclass(frozen=True)
+class ActivityListener:
+    """The activity listener that a gateway serves for the control service.
+
+    The listener presents the gateway's serving certificate and accepts only a client
+    certificate from ``client_ca`` with exactly ``client_subject``.
+    """
+
+    port: int
+    client_subject: str
+    # The authority of the control service's client certificate, in PEM form.
+    client_ca: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class SessionEnd:
+    """When the platform stops a session's gateway, and how long before it the notice shows."""
+
+    ends_at: datetime
+    notice_seconds: int
+
+
 class HostedGateway:
     """Render the files of the hosted gateway of one session."""
 
@@ -185,12 +234,15 @@ class HostedGateway:
         supervisor: str,
         sandbox: str,
         models: tuple[RouteModel, ...],
+        activity: ActivityListener,
     ) -> None:
         """Configure gateways for ``issuer`` and the OpenShell images of the sessions.
 
-        ``models`` are the models of the route, which the manifest declares.
+        ``models`` are the models of the route, which the manifest declares. Each gateway
+        serves the activity listener that ``activity`` describes.
         """
         self._settings = settings
+        self._activity = activity
         self._models = models
         self._issuer = issuer
         self._supervisor = supervisor
@@ -255,9 +307,13 @@ class HostedGateway:
         client_id: str,
         namespace: str,
         launch_context: PlatformLaunchContext,
+        session_end: SessionEnd,
         project_data: ProjectDataVolume | None = None,
     ) -> dict[str, str]:
-        """Return the deployment manifest and the files it names, by Secret key."""
+        """Return the deployment manifest and the files it names, by Secret key.
+
+        The gateway shows the researcher ``session_end``, when the platform stops it.
+        """
         settings = self._settings
         worker, route = settings.worker, settings.model_route
         project_id = str(uuid.uuid5(_PROJECT_NAMESPACE, session))
@@ -304,6 +360,7 @@ class HostedGateway:
                         "actor_key_file": f"{_DEPLOYMENT}/actor-key",
                         "subject": subject,
                         "ca_file": f"{_DEPLOYMENT}/platform-ca.crt",
+                        "session_check_seconds": settings.session_check_seconds,
                     },
                 ),
                 _table(
@@ -370,8 +427,29 @@ class HostedGateway:
                     "planning.token_exchange",
                     {"scope": "svc-control", "audience": "heartwood-control"},
                 ),
+                _control_destination(settings.control_url),
                 "" if settings.data_url is None else _catalog_destination(settings.data_url),
                 "" if settings.jobs_url is None else _jobs_destination(settings.jobs_url),
+                _table(
+                    "activity_listener",
+                    {
+                        "host": "0.0.0.0",
+                        "port": self._activity.port,
+                        "certificate_file": f"{_DEPLOYMENT}/gateway-tls.crt",
+                        "key_file": f"{_DEPLOYMENT}/gateway-tls.key",
+                        "client_ca_file": f"{_DEPLOYMENT}/activity-ca.crt",
+                        "client_subject": self._activity.client_subject,
+                    },
+                ),
+                _table(
+                    "session_end",
+                    {
+                        "ends_at": session_end.ends_at.astimezone(UTC)
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "notice_seconds": session_end.notice_seconds,
+                    },
+                ),
             ]
         )
         # The token file and the cluster CA come from the pod's projected ServiceAccount
@@ -403,4 +481,5 @@ class HostedGateway:
             "kubeconfig": json.dumps(kubeconfig, indent=2) + "\n",
             "worker-policy.json": policy,
             "launch-context.json": launch_context.model_dump_json(),
+            "activity-ca.crt": self._activity.client_ca,
         }

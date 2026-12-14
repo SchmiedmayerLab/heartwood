@@ -109,9 +109,11 @@ jobs:
         run: uv run mypy
       - name: Test
         run: uv run pytest
-      # The GKE values with stand-in images and one project with the GPU entitlement,
-      # checked against the API of Kubernetes 1.36, the control plane version of the GKE
-      # configuration. The chart renders only built-in kinds, so no kind is skipped.
+      # The GKE values with stand-in images, stand-in Gateway and console settings, and
+      # one project with the GPU entitlement, checked against the API of Kubernetes 1.36,
+      # the control plane version of the GKE configuration. The core schemas have no
+      # Gateway API kinds, so the console's HTTPRoute and BackendTLSPolicy are skipped;
+      # the chart tests check their shape.
       - name: Validate the GKE chart render against the Kubernetes API
         working-directory: reference-platform/chart/heartwood-platform
         run: |
@@ -120,8 +122,13 @@ jobs:
             --set "images.platformServices=$(digest services)" --set "images.openshellGateway=$(digest gateway)" \
             --set "images.hostedGateway=$(digest hosted-gateway)" --set "images.modelRuntime=$(digest runtime)" \
             --set "images.funnel=$(digest funnel)" --set "images.litellm=$(digest litellm)" \
-            --set "hub.worker.image=$(digest worker)" \
-            --set-json 'hub.modelRoute.binaries=["/opt/heartwood/python/bin/python3.12"]' \
+            --set "control.worker.image=$(digest worker)" \
+            --set-json 'control.modelRoute.binaries=["/opt/heartwood/python/bin/python3.12"]' \
+            --set control.gateways.sessionDomain=sessions.example.test \
+            --set control.gateways.dataPlane.namespace=gateway-system \
+            --set-json 'control.gateways.dataPlane.podLabels={"app.kubernetes.io/name":"gateway"}' \
+            --set-json 'control.gateways.trustedProxySources=["10.0.0.0/8"]' \
+            --set console.host=console.example.test \
             --set-json 'sessions.apiServer=[{"cidr":"10.96.0.1/32","port":443}]' \
             --set-json 'inference.models=[{"name":"synthetic-coder","maxInputTokens":32768,"maxOutputTokens":4096,
               "litellmParams":{"model":"openai/synthetic-coder","api_base":"https://models.example.test/v1"}}]' \
@@ -131,7 +138,7 @@ jobs:
             --set-json 'researchers=[{"subject":"6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001","username":"researcher"}]' \
             > "${RUNNER_TEMP}/gke.yaml"
           kubeconform -strict -summary -kubernetes-version 1.36.0 -schema-location "${KUBERNETES_SCHEMAS}" \
-            "${RUNNER_TEMP}/gke.yaml"
+            -skip HTTPRoute,BackendTLSPolicy "${RUNNER_TEMP}/gke.yaml"
       # Pulls the pinned OpenShell chart, verifies its digest and renders it again.
       - name: Compare the committed OpenShell objects with a fresh render
         run: uv run python ../tools/render_openshell.py --check

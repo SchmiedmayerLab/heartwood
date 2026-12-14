@@ -24,7 +24,7 @@ from heartwood.core_adapter import (
 from heartwood.gateway._action_settings import ActionSettingsError
 from heartwood.gateway._credentials import CredentialStoreError
 from heartwood.gateway._gateway import SessionGateway
-from heartwood.gateway._lifecycle import GatewayClosedError
+from heartwood.gateway._lifecycle import GatewayClosedError, GatewayDrainedError
 from heartwood.gateway._local_model_contract import DEFAULT_LOCAL_CONTEXT_WINDOW
 from heartwood.gateway._local_models import ModelRepositoryError
 from heartwood.gateway._mcp_policy import McpServerError
@@ -868,6 +868,10 @@ def _optional_int(value: str | None) -> int | None:
 
 
 def _error(status_code: int, reason: object) -> RestResponse:
+    if isinstance(reason, GatewayDrainedError):
+        return RestResponse(
+            status_code=status_code, body={"code": reason.code, "error": reason.detail}
+        )
     if isinstance(reason, McpServerError):
         return RestResponse(
             status_code=status_code, body={"code": reason.code, "error": reason.detail}

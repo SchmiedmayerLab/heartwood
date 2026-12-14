@@ -1,0 +1,6 @@
+{
+  "schema_version": "heartwood.gateway-drain.v1",
+  "status": "drained",
+  "reasons": [],
+  "reopens_at": "2026-03-02T14:02:00Z"
+}

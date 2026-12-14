@@ -43,6 +43,7 @@ transcript="${HEARTWOOD_TRANSCRIPT:-${project}/heartwood-transcript.txt}"
 replay="${HEARTWOOD_REPLAY_TRANSCRIPT:-${project}/heartwood-replay.txt}"
 report="${HEARTWOOD_QUALIFICATION_REPORT:-${project}/heartwood-qualification.json}"
 inference="${project}/qualification-inference.json"
+compaction_start="${project}/qualification-compaction-start.json"
 command_timeout="${HEARTWOOD_COMMAND_TIMEOUT:-900}"
 cohort_path="${project}/cohort-summary.json"
 exact_path="${project}/heartwood-exact-output.txt"
@@ -86,7 +87,8 @@ rm -f \
   "${transcript}" \
   "${replay}" \
   "${report}" \
-  "${audit_path}"
+  "${audit_path}" \
+  "${compaction_start}"
 cp "${runtime_root}/fixtures/synthetic/omop-like/"*.csv "${project}/input/"
 cd "${project}"
 
@@ -158,6 +160,21 @@ if [[ -z "${pending_id}" ]]; then
 fi
 run_heartwood --session-id "${session_id}" reject | tee -a "${transcript}"
 
+if [[ "${HEARTWOOD_QUALIFY_COMPACTION:-0}" == "1" ]]; then
+  compaction_prompt="$("${heartwood_python}" - "${events_path}" "${script_dir}" "${compaction_start}" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[2])
+from verify_coding_agent_e2e import prepare_adaptive_compaction
+
+print(prepare_adaptive_compaction(Path(sys.argv[1]), Path(sys.argv[3])))
+PY
+)"
+  run_heartwood --session-id "${session_id}" --prompt "${compaction_prompt}" \
+    | tee -a "${transcript}"
+fi
+
 run_heartwood --session-id "${session_id}" replay | tee "${replay}"
 run_heartwood --session-id "${session_id}" audit export \
   --output "${audit_path}" | tee -a "${transcript}"
@@ -168,5 +185,6 @@ run_heartwood --session-id "${session_id}" audit export \
   --artifact "${cohort_path}" \
   --replay "${replay}" \
   --inference "${inference}" \
+  --compaction-start "${compaction_start}" \
   --report "${report}" \
   --root "${runtime_root}"

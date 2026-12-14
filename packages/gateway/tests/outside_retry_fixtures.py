@@ -35,6 +35,7 @@ from heartwood.core_adapter import (
 from heartwood.core_adapter.checkpoint_evidence import SessionCheckpointEvidence
 from heartwood.core_adapter.external_actions import (
     ExternalActionDecision,
+    ExternalActionError,
     ExternalActionObservation,
     ExternalActionProposal,
     ExternalActionRecord,
@@ -69,6 +70,14 @@ class OutsideService:
 
     def __init__(self) -> None:
         self.submissions = 0
+
+    def prepare_platform_request(
+        self,
+        operation: str,  # noqa: ARG002
+        arguments: dict[str, JsonValue],  # noqa: ARG002
+    ) -> ExternalActionRequest:
+        """This service takes no platform requests from view controls."""
+        raise ExternalActionError("no platform request service is enabled")
 
     def prepare(self, tool_name: str, arguments: dict[str, JsonValue]) -> ExternalActionRequest:
         assert arguments == {"analysis": "synthetic"}

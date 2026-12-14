@@ -7,9 +7,10 @@
 """Allocations, reservations and incurred spending of the projects.
 
 Each project has one budget for each category of work, with the amount that the chart
-allocates to it. Running work holds a reservation on a budget: a session holds one on
-its project's inference budget from its first launch until its deletion, and a batch
-job holds one on its project's compute budget from its submission until its task ends.
+values or an administrator allocate to it. Running work holds a reservation on a
+budget: a session holds one on its project's inference budget from its first launch
+until its deletion, and a batch job holds one on its project's compute budget from its
+submission until its task ends.
 Settling a reservation records what the work incurred, which can exceed the reservation,
 and releases the rest. Every change is one SQLite transaction that checks availability,
 so concurrent sessions and jobs cannot reserve more than a budget holds.
@@ -229,6 +230,25 @@ class Ledger:
                     )
 
     @staticmethod
+    def set_allocation(connection: sqlite3.Connection, allocation: Allocation) -> None:
+        """Set the amount allocated to one budget in the caller's write transaction."""
+        identifier = budget_id(allocation.project, allocation.category)
+        connection.execute(
+            "INSERT INTO budget VALUES (?, ?, ?, ?, 1) ON CONFLICT (id) DO UPDATE"
+            " SET allocated = excluded.allocated, revision = revision + 1"
+            " WHERE allocated != excluded.allocated",
+            (identifier, allocation.project, allocation.category, str(allocation.amount)),
+        )
+
+    @staticmethod
+    def allocated(connection: sqlite3.Connection, project: str, category: Category) -> Decimal:
+        """Return the amount allocated to one budget, read in the caller's transaction."""
+        row = connection.execute(
+            "SELECT allocated FROM budget WHERE id = ?", (budget_id(project, category),)
+        ).fetchone()
+        return Decimal(0) if row is None else Decimal(row[0])
+
+    @staticmethod
     def _balance(connection: sqlite3.Connection, row: tuple[str, str, str, str, int]) -> Balance:
         identifier, project, category, allocated, revision = row
         reserved = spent = estimated = Decimal(0)
@@ -269,12 +289,17 @@ class Ledger:
     def balances(self, project: str) -> list[Balance]:
         """Return the budgets of a project with their amounts."""
         with self._transaction(write=False) as connection:
-            rows = connection.execute(
-                "SELECT id, project_id, category, allocated, revision FROM budget"
-                " WHERE project_id = ? ORDER BY category",
-                (project,),
-            ).fetchall()
-            return [self._balance(connection, row) for row in rows]
+            return self.project_balances(connection, project)
+
+    @classmethod
+    def project_balances(cls, connection: sqlite3.Connection, project: str) -> list[Balance]:
+        """Return the budgets of a project, read in the caller's transaction."""
+        rows = connection.execute(
+            "SELECT id, project_id, category, allocated, revision FROM budget"
+            " WHERE project_id = ? ORDER BY category",
+            (project,),
+        ).fetchall()
+        return [cls._balance(connection, row) for row in rows]
 
     def held(self, holder: str) -> Reservation | None:
         """Return the reservation that a holder holds, if any."""

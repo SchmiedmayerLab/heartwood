@@ -67,14 +67,12 @@ spec:
         - podSelector:
             matchLabels:
               {{- include "heartwood.selector" (dict "context" . "component" "jobs") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "heartwood.selector" (dict "context" . "component" "console") | nindent 14 }}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Values.sessions.namespace }}
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: jupyterhub
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: hub
       ports:
         - protocol: TCP
           port: 8443
@@ -120,8 +118,8 @@ spec:
         - protocol: TCP
           port: 7070
 ---
-# The Hub, the Heartwood gateways and the job service call the control service, which
-# verifies every caller.
+# The Heartwood gateways, the job service and the console call the control service,
+# which verifies every caller.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -141,12 +139,10 @@ spec:
               kubernetes.io/metadata.name: {{ .Values.sessions.namespace }}
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: jupyterhub
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: hub
+              {{- include "heartwood.selector" (dict "context" . "component" "jobs") | nindent 14 }}
         - podSelector:
             matchLabels:
-              {{- include "heartwood.selector" (dict "context" . "component" "jobs") | nindent 14 }}
+              {{- include "heartwood.selector" (dict "context" . "component" "console") | nindent 14 }}
       ports:
         - protocol: TCP
           port: 8443
@@ -173,64 +169,8 @@ spec:
         - protocol: TCP
           port: 8443
 ---
-# The proxy receives researchers' HTTPS requests from anywhere, and only the Hub
-# configures it. Its HTTP port, which only redirects to HTTPS, admits no connection.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: hub-proxy
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "heartwood.labels" . | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: jupyterhub
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: proxy
-  policyTypes: [Ingress]
-  ingress:
-    - ports:
-        - protocol: TCP
-          port: 8443
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: jupyterhub
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: hub
-      ports:
-        - protocol: TCP
-          port: 8001
----
-# The proxy forwards to the Hub, and the culler runs inside the Hub's pod.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: hub
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "heartwood.labels" . | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: jupyterhub
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: hub
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: jupyterhub
-              app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: proxy
-      ports:
-        - protocol: TCP
-          port: 8081
----
-# A Heartwood gateway receives requests from the proxy, and the Hub checks that it
-# answers. Gateways do not reach each other.
+# Only the Gateway data plane forwards requests to a Heartwood gateway, and only the
+# control service reaches its activity port. Gateways do not reach each other.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -244,21 +184,29 @@ spec:
       heartwood.platform/role: hosted-gateway
   policyTypes: [Ingress]
   ingress:
+    {{- $gateways := .Values.control.gateways }}
+    {{- if not $gateways.dataPlane.podLabels }}
+    {{- fail "control.gateways.dataPlane.podLabels must select the pods of the Gateway data plane" }}
+    {{- end }}
+    # The Gateway data plane alone forwards the browser's requests to the web port.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "control.gateways.dataPlane.namespace must name the namespace of the Gateway data plane" $gateways.dataPlane.namespace }}
+          podSelector:
+            matchLabels:
+              {{- $gateways.dataPlane.podLabels | toYaml | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8888
+    # The control service reads the activity report and drains the gateway.
     - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: {{ .Release.Namespace }}
           podSelector:
-            matchExpressions:
-              - key: app.kubernetes.io/name
-                operator: In
-                values: [jupyterhub]
-              - key: app.kubernetes.io/instance
-                operator: In
-                values: [{{ .Release.Name | quote }}]
-              - key: app.kubernetes.io/component
-                operator: In
-                values: [hub, proxy]
+            matchLabels:
+              {{- include "heartwood.selector" (dict "context" . "component" "control") | nindent 14 }}
       ports:
         - protocol: TCP
-          port: 8888
+          port: 8444

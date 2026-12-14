@@ -31,7 +31,7 @@ A schema describes a message; it does not enable a service, authorize a request,
 | [Audit and records](#audit-and-records) | Signed checkpoints and deployment-bound evidence current; signer and records-service qualification is the platform's |
 | [Platform services](#platform-services) over MCP, outside operations, launch context and budgets | Draft; the content-bound [outside operation](#outside-operation-admission) authorization, [research MCP servers](#research-mcp-servers), [platform job operations](#platform-job-operations) and [planning against platform budgets](#planning-against-platform-budgets) are current; `heartwood gateway serve` installs a planning service only from a deployment manifest's `[planning]` table |
 | Verified OpenID Connect identity of one researcher per gateway, with `identity-proxy` ingress | Current, implemented and tested locally with a synthetic provider |
-| Launch of hosted per-project gateways by a platform | Current in the Kubernetes reference platform in `reference-platform/`, which starts one gateway per researcher and project with JupyterHub; tested on a local cluster without a model route for workers |
+| Launch of hosted per-project gateways by a platform | Current in the Kubernetes reference platform in `reference-platform/`, whose control service starts one gateway per researcher and project on a launch from the platform console and routes each session's host to it through the Kubernetes Gateway API; tested on a local cluster |
 | Realtime voice | Unavailable |
 
 ## Responsibilities
@@ -135,6 +135,16 @@ The proxy then adds `X-Heartwood-Capability` with the same secret to each authen
 
 A platform whose proxy forwards requests without authenticating them starts the gateway with `identity-proxy` ingress.
 The gateway then signs the researcher in at the institution's OpenID Connect provider and accepts only the issuer and subject bound in the manifest, in whatever form the provider issues the subject, as [Researcher Identity](security.md#researcher-identity) describes.
+
+### Console Projection
+
+A platform that serves Heartwood's console page answers its `GET /api/projects` with `heartwood.platform-projection.v1` for the signed-in person, and for nobody else.
+Each project names the person's role and the person's own session in it, if any, with the session's state, and lists the session operations that the platform offers now with their effects.
+A session is `starting` until its gateway is ready, with the step it waits for, `running` while the gateway serves, `draining` while the platform waits for its work to end before it stops it, `stopping` while the gateway is removed, `stopped` without a gateway, and `failed` when the gateway stopped with an error or cannot start.
+`heartwood.schemas.platform_projection` holds these states and the word that every interface shows for each.
+The console shows an offered operation with its effects and sends it unchanged to `POST /api/operations` once the person confirms it; the platform decides it again when it arrives.
+[`heartwood platform`](../reference/cli.md#platform-sessions-and-requests) sends the same requests with a bearer token whose audience is only the console, prints the same effects and operation, and sends the operation unchanged after the person confirms it at a terminal.
+`fixtures/synthetic/platform-contract/platform-projection.json` shows every state.
 
 ### Deployment Policy
 
@@ -453,6 +463,80 @@ The [Gateway API reference](../reference/gateway-api.md) explains command envelo
 Proxies must support unbuffered streaming and WebSocket upgrades.
 A successful HTTP exchange does not establish that an asynchronous research action completed.
 
+### Activity and Drain
+
+A platform that stops idle gateways reads the gateway's own activity instead of proxy traffic.
+The [`[activity_listener]`](../reference/configuration.md#activity-listener) table of the deployment manifest enables a second listener with two calls, described by `activity-listener.openapi.json`.
+Without the table the gateway serves no listener.
+The listener accepts only TLS 1.3 connections with a client certificate from the configured authority whose subject equals the configured subject, and closes any other connection before it reads a request.
+
+`GET /platform/activity` returns `heartwood.gateway-activity.v1`:
+
+```json
+{
+  "schema_version": "heartwood.gateway-activity.v1",
+  "observed_at": "2026-03-02T14:00:00Z",
+  "admission": "open",
+  "last_command_at": "2026-03-01T09:00:00Z",
+  "commands": 0,
+  "running_turns": 0,
+  "open_reviews": 1,
+  "oldest_review_age_seconds": 104400,
+  "outside_operations": {"submitting": 0, "unknown": 0},
+  "model_transfers": 0,
+  "client_connections": 0,
+  "idle_seconds": 0
+}
+```
+
+| Signal | Counted when |
+|---|---|
+| `commands` | A session command is in progress |
+| `running_turns` | A session that this gateway serves has an agent turn in progress |
+| `open_reviews` | A session's review waits for a decision, including reviews retained from an earlier gateway run |
+| `outside_operations` | An outside operation is `submitting` or has an `unknown` outcome |
+| `model_transfers` | A Heartwood-managed model download that the gateway started is in progress, including the selection of the downloaded model, or a local model import or a model bundle import or export is in progress |
+| `client_connections` | A browser, terminal or notebook event stream is open |
+
+Any of these keeps `idle_seconds` at zero.
+Otherwise `idle_seconds` is the time since the latest of the gateway's start, the end of the last session command, the close of the last event stream, the end of the last model download, local import, bundle import or bundle export and the last journaled session event, so a turn that ends without a command starts the idle time when it ends.
+The gateway measures the time itself, so the platform's clock does not affect it.
+The report contains counts, ages and times only, and no session identifier, conversation content, file name, token or project data.
+
+`POST /platform/drain` takes `heartwood.gateway-drain-request.v1` with the project's idle limit and, optionally, its review limit:
+
+```json
+{
+  "schema_version": "heartwood.gateway-drain-request.v1",
+  "idle_limit_seconds": 3600,
+  "review_limit_seconds": 86400
+}
+```
+
+The idle limit is at least one second, and both limits are at most thirty days.
+The gateway answers `heartwood.gateway-drain.v1`.
+`drained` means session command admission is closed and nothing keeps the gateway busy under the request's limits; `reopens_at` is when admission reopens unless the gateway stops first, after the manifest's `reopen_after_seconds`.
+Other gateway calls, such as settings changes and audit checkpoints, are not signals.
+`busy` lists its reasons: `command`, `agent-turn`, `review`, `outside-operation`, `model-transfer`, `client-connection`, or `recent-activity` when nothing runs but the gateway's idle time is below the idle limit.
+Open reviews older than the review limit do not count, so a gateway whose only activity is such reviews drains; the reviews stay in the session journal for the next launch.
+Without a review limit, every open review keeps the gateway busy.
+
+The check and the close are one step under the gateway's command admission:
+
+- A command in progress makes the answer `busy` with `command`.
+- A command that arrives while the check runs waits for the answer; after `busy` it runs, after `drained` it is refused with `HW-INGRESS-006`.
+- A command that finished before the check counts as activity, so a drain with an idle limit answers `busy` with `recent-activity`.
+- Drains run one at a time; a second drain waits for the first answer and then checks again.
+- A check that fails, for example on a session journal that cannot be read, leaves admission open, and both calls answer `500`, so the platform treats the activity as unknown.
+
+While drained, session commands receive `503` with `HW-INGRESS-006` and the activity report shows `admission` `drained`; reads, event streams and settings that start no model transfer stay available.
+A model download, a local model import or a model bundle import or export does not start while drained and receives `503` with `HW-INGRESS-006`; one that started before the drain keeps the gateway busy.
+A later `busy` answer, or the reopening time, reopens admission.
+Each new drain checks again, and a `drained` answer sets a new reopening time.
+Stopping a drained gateway follows the ordinary [shutdown](../architecture/system.md#process-ownership).
+
+A platform that stops gateways at a maximum session duration names that end in the manifest's [`[session_end]`](../reference/configuration.md#session-end) table, and the gateway's interfaces show the researcher a notice before it.
+
 ### Outside Operation Admission
 
 A trusted Python embedding can connect platform services to the research session.
@@ -490,6 +574,7 @@ An approved operation that could not be sent is sent only by an exact retry of i
 Denial withdraws an authorization that has not been submitted; an undispatched authorization that reaches the end of its validity interval is recorded as expired and never sent.
 After a review expires, `propose_external_action` for the same worker proposal records the expiry and issues a new identifier and review.
 `reconcile_external_actions` queries the existing operation after an interruption and never resubmits; an observation must match project, service, operation and proposal digest.
+Every command other than an audit export first queries an operation left `submitting` by an earlier process and records its observation or `unknown`.
 Denying an already submitted operation does not cancel it.
 
 The audit records operation identifiers, digests, decisions and status without request or input payloads.
@@ -586,11 +671,17 @@ A [research MCP destination](#research-mcp-servers) whose manifest entry has an 
 Each selectable tool at that origin submits work, except the cancellation tool.
 Besides its observation tool, the service provides:
 
-- a read-only capability tool that takes `project_id` and returns `heartwood.platform-operation-capabilities.v1`, with each operation it offers, the permission the platform requires for it, and the optional capabilities `gpu-resources`, `dataset-attachment` and `application-discovery` it offers the project;
-- a read-only proposal tool that takes `project_id`, the submission's `tool` and its `arguments`, and returns `heartwood.platform-operation-proposal.v1` with what the platform would run, its runtime profile, resource limits, data scope and results destination; and
-- optionally a cancellation tool that requires `target_operation_id` besides `project_id` and `operation_id`.
+- a read-only capability tool that takes `project_id` and returns `heartwood.platform-operation-capabilities.v1`, with each operation it offers, the permission the platform requires for it, the optional capabilities `gpu-resources`, `dataset-attachment` and `application-discovery` it offers the project, and the `request_kinds` the caller may send, each with its `deciding_role`;
+- a read-only proposal tool that takes `project_id`, the submission's `tool` and its `arguments`, and returns `heartwood.platform-operation-proposal.v1` with what the platform would run, its runtime profile, resource limits, data scope and results destination, and for a request that another person decides a `platform_change`;
+- optionally a cancellation tool that requires `target_operation_id` besides `project_id` and `operation_id`; and
+- optionally a request tool, a selectable submission tool that takes a platform request as `change`, an object with the request kind as `kind` and the request's fields, which the gateway sends for a researcher's [control press](../architecture/views.md#control-presses).
 
 Resource limits state the run time limit as the metric `duration` in seconds, and GPUs as the metric `gpu` with the GPU type as unit and the count as maximum.
+
+A `platform_change`, `heartwood.platform-change.v1`, describes a registry change that a person other than the requester decides: its `kind`, the project, the exact `change`, its `effects`, the `deciding_role`, the `registry_revision` and the `basis` it was proposed against, and its validity.
+The platform refuses a submission whose `basis` changed since the proposal, because the gateway sends the reviewed call without the proposal.
+Such a request is observed as `queued` while it waits, `completed` when it was approved and applied, `denied`, `cancelled` when it was withdrawn, and `failed` when it expired.
+A submission that the platform refuses is reported as `denied` with the reason, and the observation tool reports the same for its identifier, because the gateway reads the operation again for the result release; a tool error leaves the outcome unknown, and the gateway then reconciles it through the observation tool.
 
 ```mermaid
 sequenceDiagram
@@ -694,7 +785,7 @@ Both sides must preserve these properties:
 
 ## Versioning
 
-The contract bundle follows [Semantic Versioning 2.0.0](https://semver.org/) independently of the application; this release's bundle is `0.2.0`, recorded as `contract_version` in `contract.json`.
+The contract bundle follows [Semantic Versioning 2.0.0](https://semver.org/) independently of the application; this release's bundle is `0.3.0`, recorded as `contract_version` in `contract.json`.
 
 - Compatibility covers message structure, validation rules and documented behavior.
 - Before `1.0.0`, any version may break compatibility; from `1.0.0`, incompatible changes increment the major version.
@@ -726,6 +817,8 @@ The classes are not an ordered permission hierarchy, an allowance for one class 
 | `policy-profile.schema.json` | `heartwood.policy-profile.v1`, the policy in the deployment manifest, including permitted data destinations | Current |
 | `model-connections.schema.json` | `heartwood.model-connections.v1`, including data-handling descriptors | Current |
 | `usage-summary.schema.json` | `heartwood.project-usage-summary.v1`, content-free project counts and outcomes served at `GET /project/usage-summary` | Current |
+| `activity-listener.openapi.json` | The [activity listener](#activity-and-drain) calls and its client certificate security scheme | Current |
+| `gateway-activity.schema.json`, `gateway-drain-request.schema.json`, `gateway-drain.schema.json` | `heartwood.gateway-activity.v1`, `heartwood.gateway-drain-request.v1` and `heartwood.gateway-drain.v1` | Current |
 | `model-metadata.schema.json` | Model protocol, capability and eligibility declarations | Draft |
 | `data-classification.schema.json` | The data-class vocabulary | Draft |
 | `mcp-service.schema.json`, `mcp-tool-annotations.schema.json` | Deployment service references and required tool annotations | Draft |
@@ -733,7 +826,9 @@ The classes are not an ordered permission hierarchy, an allowance for one class 
 | `launch-context.schema.json`, `budget-observation.schema.json` | Platform project binding and budget observations | Draft |
 | `workload-prediction.schema.json`, `platform-estimate.schema.json` | Predictions and platform estimates with coverage, units and validity | Draft |
 | `operation-set.schema.json`, `researcher-decision.schema.json`, `platform-authorization.schema.json`, `operation-observation.schema.json`, `planning-overview.schema.json` | Reviewed proposals, decisions, platform authorization and observed operations | Draft |
-| `operation-capabilities.schema.json`, `operation-proposal.schema.json` | Operations, permissions and optional capabilities a platform job service declares, and its proposal for a submission | Draft |
+| `operation-capabilities.schema.json`, `operation-proposal.schema.json` | Operations, permissions, optional capabilities and request kinds a platform service declares, and its proposal for a submission, with the platform change of a request | Draft |
+| `platform-projection.schema.json` | The [console projection](#console-projection) `heartwood.platform-projection.v1` of a person's projects and sessions | Draft |
+| `view.schema.json`, `view-catalog.json` | The [interface view](../architecture/views.md) profile `heartwood.view.v1` and its A2UI catalog `heartwood.view-catalog.v1` | Draft |
 
 The bundle does not export the deployment manifest or the worker profile; [Configuration and State](../reference/configuration.md#deployment-manifest) specifies them.
 
@@ -762,9 +857,10 @@ uv run python packages/adapters/scripts/check_platform_response.py model-catalog
 uv run python packages/adapters/scripts/check_platform_response.py mcp-tools tools-result.json
 uv run python packages/adapters/scripts/check_platform_response.py mcp-tasks fixtures/synthetic/platform-contract/mcp-tasks.json
 uv run python packages/adapters/scripts/check_platform_response.py planning-overview.schema.json fixtures/synthetic/platform-contract/batch.overview.json
+uv run python packages/adapters/scripts/check_platform_response.py gateway-activity.schema.json fixtures/synthetic/platform-contract/gateway-activity.review.json
 ```
 
-The first argument is `model-catalog`, `mcp-tools`, `mcp-tasks` or a draft schema filename.
+The first argument is `model-catalog`, `mcp-tools`, `mcp-tasks`, a draft schema filename, or the filename of an activity listener schema.
 The checker never contacts a service.
 It prints a JSON report with its `checks` and `limitations` and exits with status 0, or prints "Response could not be read or failed contract validation." and exits with status 1.
 
@@ -773,7 +869,7 @@ It prints a JSON report with its `checks` and `limitations` and exits with statu
 | `model-catalog` | Page structure and unique, nonempty model identifiers | Model metadata, eligibility, protocol behavior, other pages |
 | `mcp-tools` | Descriptions, unique names, four explicit boolean annotations, object input and output schema syntax | Schema references, tool calls, other pages, safety claims |
 | `mcp-tasks` | Each exchange in a transcript of `server_capabilities` and `request`/`response` pairs against the pinned Tasks definitions | Transition history, input lineage, the complete core protocol |
-| Draft schema | Structure and the owning parser's cross-field consistency | Issuer identity, referenced document bytes, current validity |
+| Draft or activity listener schema | Structure and the owning parser's cross-field consistency | Issuer identity, referenced document bytes, current validity |
 
 Annotations and output schemas are optional upstream but required by this profile.
 An empty catalog or tool list is valid for an identity with nothing available.
