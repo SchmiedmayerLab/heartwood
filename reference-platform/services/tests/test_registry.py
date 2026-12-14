@@ -104,9 +104,29 @@ def test_a_failed_change_leaves_the_registry_unchanged(registry: Registry) -> No
         state.set_role("mallory", "demo", "owner")
 
 
-def test_a_registry_without_member_roles_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "columns", ["project_id TEXT, subject TEXT", "project_id TEXT, subject TEXT, role TEXT"]
+)
+def test_a_registry_without_member_roles_or_their_start_is_refused(
+    tmp_path: Path, columns: str
+) -> None:
     database = tmp_path / "control.sqlite3"
     with sqlite3.connect(database) as connection:
-        connection.execute("CREATE TABLE member (project_id TEXT, subject TEXT)")
-    with pytest.raises(ValueError, match="predates member roles"):
+        connection.execute(f"CREATE TABLE member ({columns})")
+    with pytest.raises(ValueError, match="predates the current member records"):
         Registry(database)
+
+
+def test_a_member_who_joins_again_has_a_new_start(tmp_path: Path) -> None:
+    registry = Registry(tmp_path / "control.sqlite3")
+    registry.synchronize([Project("demo", "grant", "policy", frozenset({"bob"}))])
+    with registry.change() as state:
+        first = state.member_since("bob", "demo")
+        state.remove_member("bob", "demo")
+        state.advance_revision()
+        state.add_member("bob", "demo", "researcher")
+        again = state.member_since("bob", "demo")
+        assert state.member_since("mallory", "demo") is None
+    assert first is not None
+    assert again is not None
+    assert again > first

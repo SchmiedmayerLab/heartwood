@@ -52,5 +52,5 @@ registry lists members by subject. Keycloak reads each password from its environ
 {{- $password := dict "type" "password" "temporary" false "value" (printf "${HEARTWOOD_RESEARCHER_PASSWORD_%d}" $index) -}}
 {{- $users = append $users (dict "id" $researcher.subject "username" $researcher.username "enabled" true "emailVerified" true "email" (printf "%s@example.invalid" $researcher.username) "firstName" "Synthetic" "lastName" "Researcher" "credentials" (list $password)) -}}
 {{- end -}}
-{{- dict "realm" "heartwood" "enabled" true "clientScopes" $scopes "defaultDefaultClientScopes" (list "role_list" "saml_organization" "AuthnContextClassRef" "profile" "email" "roles" "web-origins" "acr" "basic") "defaultOptionalClientScopes" (list "offline_access" "address" "phone" "microprofile-jwt" "organization") "clients" $clients "users" $users | toPrettyJson -}}
+{{- dict "realm" "heartwood" "enabled" true "verifyEmail" .Values.keycloak.verifyEmail "clientScopes" $scopes "defaultDefaultClientScopes" (list "role_list" "saml_organization" "AuthnContextClassRef" "profile" "email" "roles" "web-origins" "acr" "basic") "defaultOptionalClientScopes" (list "offline_access" "address" "phone" "microprofile-jwt" "organization") "clients" $clients "users" $users | toPrettyJson -}}
 {{- end }}

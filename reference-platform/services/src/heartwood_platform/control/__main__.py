@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import ssl
 import sys
@@ -41,6 +43,7 @@ from heartwood_platform.control.inference import (
     RouteModel,
     request_headroom,
 )
+from heartwood_platform.control.invitations import InvitationPolicy, Invitations
 from heartwood_platform.control.journal import Journal
 from heartwood_platform.control.keycloak import Keycloak
 from heartwood_platform.control.launch import LaunchService
@@ -120,6 +123,12 @@ class RequestSettings(_Settings):
     lifetime_hours: int = Field(default=168, ge=1, le=24 * 90)
 
 
+class InvitationSettings(_Settings):
+    """How long an invitation remains open."""
+
+    lifetime_hours: int = Field(default=72, ge=1, le=24 * 30)
+
+
 class ApiServerSettings(_Settings):
     """An address under which pods reach the Kubernetes API server."""
 
@@ -179,15 +188,16 @@ class Settings(_Settings):
     sessions: SessionNamespaceSettings
     gateway_tls: GatewayTlsSettings
     projects: tuple[ProjectSettings, ...]
+    # managed: the projects seed the registry once, and platform operations change it.
     # values: the projects replace the registry at every start, and platform operations
-    # change sessions only. managed: the projects seed the registry once, and platform
-    # operations change it.
-    registry_mode: Literal["managed", "values"] = "values"
+    # change sessions only.
+    registry_mode: Literal["managed", "values"] = "managed"
     # Subjects that the operator grants the administrator role, in both modes.
     administrators: frozenset[Subject] = frozenset()
     # The client of the platform console, whose tokens name the person and no project.
     console_client: str | None = None
     requests: RequestSettings = RequestSettings()
+    invitations: InvitationSettings = InvitationSettings()
     synthetic_prices: PriceSheet
     inference: InferenceSettings
     # How project data volumes are filled; without it, sessions get none.
@@ -401,6 +411,16 @@ def build(settings: Settings, kubernetes: Kubernetes) -> Starlette:
         launches,
         ledger,
         lambda subject: researcher_id(issuer, subject, researcher_key),
+        invitations=Invitations(
+            registry,
+            journal,
+            lambda subject: researcher_id(issuer, subject, researcher_key),
+            # A key of its own, derived from the researcher identifier key.
+            hmac.new(researcher_key, b"heartwood-invitation-email", hashlib.sha256).digest(),
+            InvitationPolicy(
+                lifetime=timedelta(hours=settings.invitations.lifetime_hours),
+            ),
+        ),
     )
     return create_app(
         launches,

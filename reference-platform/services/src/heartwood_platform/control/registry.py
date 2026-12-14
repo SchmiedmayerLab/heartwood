@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS member (
     project_id TEXT NOT NULL REFERENCES project (id) ON DELETE CASCADE,
     subject TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('researcher', 'owner')),
+    -- The registry revision at which the membership began, which is new for a member
+    -- who leaves and joins again.
+    since INTEGER NOT NULL,
     PRIMARY KEY (project_id, subject)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS administrator (
@@ -157,12 +160,19 @@ class RegistryState:
         _advance_revision(self.connection)
 
     def add_member(self, subject: str, project: str, role: Role) -> None:
-        """Make a subject a member of a project with a role."""
+        """Make a subject a member of a project with a role, from the current revision."""
         self.connection.execute(
-            "INSERT INTO member VALUES (?, ?, ?)"
+            "INSERT INTO member VALUES (?, ?, ?, ?)"
             " ON CONFLICT (project_id, subject) DO UPDATE SET role = excluded.role",
-            (project, subject, role),
+            (project, subject, role, _revision(self.connection)),
         )
+
+    def member_since(self, subject: str, project: str) -> int | None:
+        """Return the registry revision at which a membership began, or None for none."""
+        row = self.connection.execute(
+            "SELECT since FROM member WHERE project_id = ? AND subject = ?", (project, subject)
+        ).fetchone()
+        return None if row is None else int(row[0])
 
     def role(self, subject: str, project: str) -> Role | None:
         """Return the role of a member in a project, or None for anybody else."""
@@ -230,10 +240,11 @@ class Registry:
         self.managed = managed
         with self._transaction() as connection:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(member)")}
-            if columns and "role" not in columns:
+            if columns and not {"role", "since"} <= columns:
                 raise ValueError(
-                    "The control database predates member roles. Move it aside and start the "
-                    "service again, which seeds a new registry from the chart values."
+                    "The control database predates the current member records. Move it aside "
+                    "and start the service again, which seeds a new registry from the chart "
+                    "values."
                 )
             for statement in _SCHEMA.split(";"):
                 connection.execute(statement)
@@ -249,6 +260,9 @@ class Registry:
         connection = sqlite3.connect(self._path, timeout=30, isolation_level=None)
         try:
             connection.execute("PRAGMA foreign_keys = ON")
+            # Removed and replaced values, such as a redacted email address, leave no copy
+            # in the database file.
+            connection.execute("PRAGMA secure_delete = ON")
             connection.execute("BEGIN IMMEDIATE")
             yield connection
             connection.execute("COMMIT")
@@ -267,6 +281,7 @@ class Registry:
         """
         with self._transaction() as connection:
             _advance_revision(connection)
+            since = _revision(connection)
             connection.execute("DELETE FROM project")
             for project in projects:
                 connection.execute(
@@ -274,12 +289,13 @@ class Registry:
                     (project.id, project.billing_attribution_ref, project.policy_ref),
                 )
                 connection.executemany(
-                    "INSERT INTO member VALUES (?, ?, ?)",
+                    "INSERT INTO member VALUES (?, ?, ?, ?)",
                     [
                         (
                             project.id,
                             subject,
                             "owner" if subject in project.owners else "researcher",
+                            since,
                         )
                         for subject in sorted(project.members | project.owners)
                     ],

@@ -48,6 +48,7 @@ from heartwood_platform.control.operations import (
     Amount,
     Approval,
     CreateProject,
+    InviteMember,
     Operation,
     OperationRefusedError,
     Operations,
@@ -56,6 +57,7 @@ from heartwood_platform.control.operations import (
     RemoveMember,
     SetAllocation,
     SetRole,
+    journaled,
 )
 from heartwood_platform.control.registry import Registry, RegistryState
 
@@ -63,15 +65,18 @@ from heartwood_platform.control.registry import Registry, RegistryState
 OperationId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")]
 DecidingRole = Literal["owner", "administrator"]
 State = Literal["waiting", "applied", "denied", "withdrawn", "expired"]
-RequestKind = Literal["project.request", "member.remove", "role.set", "allocation.request"]
+RequestKind = Literal[
+    "project.request", "member.invite", "member.remove", "role.set", "allocation.request"
+]
 REQUEST_KINDS: tuple[RequestKind, ...] = (
     "project.request",
+    "member.invite",
     "member.remove",
     "role.set",
     "allocation.request",
 )
 # Member changes that owners decide; the other kinds are decided by administrators.
-_OWNER_DECIDED = frozenset({"member.remove", "role.set"})
+_OWNER_DECIDED = frozenset({"member.invite", "member.remove", "role.set"})
 # How a request's state maps onto the statuses of the operation observation.
 STATUSES: dict[State, Literal["queued", "completed", "denied", "cancelled", "failed"]] = {
     "waiting": "queued",
@@ -145,7 +150,8 @@ class RequestAllocation(_Change):
 
 
 Change = Annotated[
-    RequestProject | RemoveMember | SetRole | RequestAllocation, Field(discriminator="kind")
+    RequestProject | InviteMember | RemoveMember | SetRole | RequestAllocation,
+    Field(discriminator="kind"),
 ]
 
 
@@ -214,12 +220,20 @@ class PlatformRequest:
     reason: str | None
     submitted_at: datetime
     expires_at: datetime
+    # The digest of the change, with an email address keyed, for a repeated submission.
+    change_sha256: str
     # Set when a list shows a waiting request whose state changed, with the current one.
     stale: bool = False
     current: dict[str, JsonValue] | None = None
 
-    def to_json(self, researcher_id: Callable[[str], str]) -> dict[str, JsonValue]:
-        """Return the request for the console, naming the requester by identifier."""
+    def to_json(
+        self, researcher_id: Callable[[str], str], *, reveal: bool = True
+    ) -> dict[str, JsonValue]:
+        """Return the request, naming the requester by identifier.
+
+        Without ``reveal`` the change names no email address, only whether it binds one.
+        """
+        change = self.change if reveal else _redacted(self.change)
         return {
             "request": self.sequence,
             "requester": researcher_id(self.requester),
@@ -227,8 +241,8 @@ class PlatformRequest:
             "project_id": self.project_id,
             "channel": self.channel,
             "session": self.session,
-            "kind": self.change["kind"],
-            "change": self.change,
+            "kind": change["kind"],
+            "change": change,
             "deciding_role": self.deciding_role,
             "basis": self.basis,
             "registry_revision": self.registry_revision,
@@ -335,9 +349,23 @@ class Requests:
             for statement in _SCHEMA.split(";"):
                 state.connection.execute(statement)
 
-    def json(self, request: PlatformRequest) -> dict[str, JsonValue]:
-        """Return a request for the console, naming the requester by researcher identifier."""
-        return request.to_json(self._researcher_id)
+    def json(self, request: PlatformRequest, *, reveal: bool = True) -> dict[str, JsonValue]:
+        """Return a request, naming the requester by researcher identifier.
+
+        A request's email address is shown to its decider and to its requester in the
+        console, and never to a session, whose observations reach its agent.
+        """
+        return request.to_json(self._researcher_id, reveal=reveal)
+
+    def _keyed(self, change: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        """Return a change with its email address replaced by the address's keyed digest."""
+        email = change.get("email")
+        if not isinstance(email, str) or self._operations.invitations is None:
+            return change
+        return {**change, "email": self._operations.invitations.email_digest(email)}
+
+    def _change_digest(self, change: dict[str, JsonValue]) -> str:
+        return _digest(self._keyed(change))
 
     # Discovery and proposals.
 
@@ -386,8 +414,8 @@ class Requests:
                 "INSERT OR REPLACE INTO request_proposal VALUES (?, ?, ?, ?, ?)",
                 (
                     found.subject,
-                    _digest(_dump(change)),
-                    _digest(proposed.model_dump(mode="json")),
+                    self._change_digest(_dump(change)),
+                    self._proposal_digest(proposed),
                     canonical_json(assessment.basis),
                     proposed.valid_until.isoformat(),
                 ),
@@ -417,7 +445,7 @@ class Requests:
                 operation_id = self._operation_id(found, body.operation_id)
                 existing = self._load(state, found.subject, operation_id)
                 if existing is not None:
-                    return self._repeated(existing, recorded)
+                    return self._repeated(existing, self._change_digest(recorded))
                 self._scope(found, change)
                 assessment = self._assess(change, found.subject, named, state)
                 proposal = self._proposal(state, found.subject, recorded, assessment, now)
@@ -454,7 +482,7 @@ class Requests:
                         found.channel,
                         found.session,
                         canonical_json(recorded),
-                        _digest(recorded),
+                        self._change_digest(recorded),
                         named,
                         assessment.deciding_role,
                         canonical_json(assessment.basis),
@@ -467,7 +495,7 @@ class Requests:
                 # the request before it looks for a proposal.
                 state.connection.execute(
                     "DELETE FROM request_proposal WHERE requester = ? AND change_sha256 = ?",
-                    (found.subject, _digest(recorded)),
+                    (found.subject, self._change_digest(recorded)),
                 )
                 created = self._load(state, found.subject, operation_id)
         if refusal is not None:
@@ -589,26 +617,38 @@ class Requests:
 
     def decide(
         self, caller: Researcher | ConsoleUser, sequence: int, body: DecisionBody
-    ) -> PlatformRequest:
-        """Approve or deny a waiting request.
+    ) -> tuple[PlatformRequest, dict[str, object]]:
+        """Approve or deny a waiting request, and return what the applied operation reported.
 
         An approval applies the requested operation as the decider's own, in the
         transaction that marks the request applied, and is refused for a stale request.
+        Only this answer carries what the operation reported, such as an invitation's code.
         """
         if not isinstance(caller, ConsoleUser):
             raise OperationRefusedError(403, "a project token decides no request")
-        now = self._clock()
+        deny = body.decision == "deny"
+        refusal: OperationRefusedError | None = None
         with self._registry.change() as state:
-            self._expire(state, now)
-            request = self._by_sequence(state, sequence)
-            if body.decision == "deny":
-                self._check_decider(request, caller.subject, state, deny=True)
-                decider = _Caller(caller.subject, "console", None)
-                self._close(state, request, "denied", "the decider denied it", decider)
-                return self._reload(state, request)
+            self._expire(state, self._clock())
+            try:
+                request = self._by_sequence(state, sequence)
+                # Closed requests may have dropped fields that an operation requires.
+                if deny or request.state != "waiting":
+                    self._check_decider(request, caller.subject, state, deny=deny)
+            except OperationRefusedError as refused:
+                # Commit expiry, redaction and their journal entries before returning a refusal.
+                refusal = refused
+            else:
+                if deny:
+                    decider = _Caller(caller.subject, "console", None)
+                    self._close(state, request, "denied", "the decider denied it", decider)
+                    return self._reload(state, request), {}
+        if refusal is not None:
+            raise refusal
         operation = self._operation(request)
 
         def check(state: RegistryState) -> None:
+            self._expire(state, self._clock())
             current = self._by_sequence(state, sequence)
             self._check_decider(current, caller.subject, state)
             fresh = self._current(current, state)
@@ -623,13 +663,16 @@ class Requests:
             if request.change["kind"] == "project.request":
                 state.add_member(request.requester, request.project_id, "owner")
             state.connection.execute(
-                "UPDATE platform_request SET state = 'applied', reason = ? WHERE sequence = ?",
-                ("the decider approved it", sequence),
+                "UPDATE platform_request SET state = 'applied', reason = ?, change = ?"
+                " WHERE sequence = ?",
+                ("the decider approved it", canonical_json(_redacted(request.change)), sequence),
             )
 
-        self._operations.run(operation, caller, approval=Approval(sequence, check, applied))
+        result = self._operations.run(
+            operation, caller, approval=Approval(sequence, check, applied)
+        )
         with self._registry.change() as state:
-            return self._reload(state, request)
+            return self._reload(state, request), result.details
 
     # Deciders and the state a request depends on.
 
@@ -656,11 +699,23 @@ class Requests:
         """Decide whether a change can be requested now, by whom it is decided and on what."""
         role = self._decider(change.kind, requester, change.project, state)
         basis: dict[str, JsonValue] = {"deciding_role": role}
+        if not isinstance(change, RequestProject):
+            # A requester who left and joined again is another membership than the one
+            # that made the request.
+            basis["requester_since"] = state.member_since(requester, change.project)
         if isinstance(change, RequestProject):
             if state.has_project(change.project):
                 raise OperationRefusedError(409, "the project exists")
             basis["project_exists"] = False
             effects = (f"Project {change.project} is created with the requester as its owner.",)
+        elif isinstance(change, InviteMember):
+            invitations = self._operations.invitations
+            if invitations is None:
+                raise OperationRefusedError(403, "invitations are not offered")
+            effects = (
+                f"An invitation to {change.project} as {_article(change.role)} is issued"
+                " for the named verified email address.",
+            )
         elif isinstance(change, RequestAllocation):
             allocated = Ledger.allocated(state.connection, change.project, change.category)
             if allocated == Decimal(change.amount):
@@ -673,9 +728,12 @@ class Requests:
             )
         else:
             member_role = None if named is None else state.role(named, change.project)
-            if member_role is None:
+            if named is None or member_role is None:
                 raise OperationRefusedError(404, "not a member of the project")
             basis["member_role"] = member_role
+            # A member who left and joined again is another membership than the one the
+            # request was made about.
+            basis["member_since"] = state.member_since(named, change.project)
             if isinstance(change, SetRole):
                 if member_role == change.role:
                     raise OperationRefusedError(409, "the member already has this role")
@@ -778,7 +836,7 @@ class Requests:
         row = state.connection.execute(
             "SELECT proposal_sha256, basis, valid_until FROM request_proposal"
             " WHERE requester = ? AND change_sha256 = ?",
-            (requester, _digest(recorded)),
+            (requester, self._change_digest(recorded)),
         ).fetchone()
         if row is None or datetime.fromisoformat(row[2]) <= now:
             raise OperationRefusedError(409, "the change has no valid proposal; propose it again")
@@ -830,7 +888,7 @@ class Requests:
             recorded_at=self._clock(),
             actor=self._researcher_id(caller.subject),
             channel=caller.channel,
-            operation=operation,
+            operation=journaled(operation),
             outcome=outcome,
             reason=reason,
             request=request,
@@ -862,8 +920,8 @@ class Requests:
             operation_id=operation_id,
         )
         state.connection.execute(
-            "UPDATE platform_request SET state = ?, reason = ? WHERE sequence = ?",
-            (outcome, reason, request.sequence),
+            "UPDATE platform_request SET state = ?, reason = ?, change = ? WHERE sequence = ?",
+            (outcome, reason, canonical_json(_redacted(request.change)), request.sequence),
         )
 
     def _expire(self, state: RegistryState, now: datetime) -> None:
@@ -879,16 +937,21 @@ class Requests:
             owner = _Caller(request.requester, request.channel, None, request.session)
             self._close(state, request, "expired", "nobody decided it before it expired", owner)
 
+    def _proposal_digest(self, proposed: PlatformChange) -> str:
+        """Return the digest of a proposal, with its email address keyed."""
+        document = proposed.model_dump(mode="json")
+        return _digest({**document, "change": self._keyed(document["change"])})
+
     def _repeated(
         self,
         existing: PlatformRequest | Literal["withdrawal", "absent"],
-        change: dict[str, JsonValue],
+        change_sha256: str,
     ) -> PlatformRequest:
         if existing == "absent":
             raise OperationRefusedError(
                 409, "the operation identifier was reported as not received"
             )
-        if existing == "withdrawal" or existing.change != change:
+        if existing == "withdrawal" or existing.change_sha256 != change_sha256:
             raise OperationRefusedError(409, "operation identifier conflict")
         return existing
 
@@ -982,7 +1045,8 @@ class Requests:
 
 _COLUMNS = (
     "sequence, requester, operation_id, project_id, channel, session_id, change,"
-    " deciding_role, basis, registry_revision, state, reason, submitted_at, expires_at"
+    " deciding_role, basis, registry_revision, state, reason, submitted_at, expires_at,"
+    " change_sha256"
 )
 
 
@@ -1002,6 +1066,7 @@ def _request(row: tuple[object, ...]) -> PlatformRequest:
         reason,
         submitted_at,
         expires_at,
+        change_sha256,
     ) = row
     assert isinstance(change, str)
     assert isinstance(basis, str)
@@ -1022,10 +1087,23 @@ def _request(row: tuple[object, ...]) -> PlatformRequest:
         reason=None if reason is None else str(reason),
         submitted_at=datetime.fromisoformat(submitted_at),
         expires_at=datetime.fromisoformat(expires_at),
+        change_sha256=str(change_sha256),
     )
 
 
 _STATES: dict[str, State] = {state: state for state in STATUSES}
+
+
+def _redacted(change: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Return a change without an invitation's email address, only whether it binds one.
+
+    A request keeps the address only while it waits for its decider.
+    """
+    if "email" not in change:
+        return change
+    redacted = {key: value for key, value in change.items() if key != "email"}
+    redacted["email_bound"] = change["email"] is not None
+    return redacted
 
 
 def _dump(change: Change) -> dict[str, JsonValue]:

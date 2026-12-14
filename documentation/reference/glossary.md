@@ -132,6 +132,9 @@ SPDX-License-Identifier: MIT
 **Interface view**
 : A declarative A2UI document of the profile `heartwood.view.v1` that the terminal, browser, and notebook render with trusted code; its record names whether Heartwood, the agent, or a platform service produced it.
 
+**Invitation**
+: A single-use code that lets the person with the named verified email address join a Kubernetes reference platform project with a specified role. The issuing owner or administrator receives the code once.
+
 **Isolated worker**
 : The researcher-facing name for a managed worker; sessions that run in one can use `review-outside-effects`.
 
