@@ -166,6 +166,7 @@ jobs:
               --ignore=../tests/cluster/test_hosted_gateways.py
               --ignore=../tests/cluster/test_gateway_lifetimes.py
               --ignore=../tests/cluster/test_console_sign_in.py
+              --ignore=../tests/cluster/test_console_sessions.py
           - stage: hosted
             runner: ubuntu-24.04
             tests: >-
@@ -188,6 +189,7 @@ jobs:
             tests: >-
               ../tests/cluster/test_hosted_gateways.py
               ../tests/cluster/test_console_sign_in.py
+              ../tests/cluster/test_console_sessions.py
               ../tests/cluster/test_gateway_lifetimes.py
           - stage: worker
             runner: ubuntu-24.04

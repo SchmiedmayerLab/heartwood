@@ -58,6 +58,11 @@ It does not contact the server, establish transition history, or authenticate th
 The gateway tests produce these states, using the deterministic service fakes for the model failures, and check the terminal and notebook presentation; the browser tests render the same file.
 Entries with the `model-discovery` surface are failures of model setup, which the terminal, browser and notebook report.
 
+## Console Projection
+
+`platform-projection.json` is the console projection of one researcher with a project without a session and one project for each session state.
+A control service test checks that it matches what the reference platform projects from gateway pods in those states, the schema tests validate it, and the browser tests render it.
+
 ## Activity and Drain
 
 `gateway-activity.idle.json` is an activity report of a gateway idle for 90 minutes, and `gateway-activity.review.json` one whose only activity is a review open for 29 hours.

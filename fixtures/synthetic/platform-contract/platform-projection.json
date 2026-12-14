@@ -1,0 +1,228 @@
+{
+  "schema_version": "heartwood.platform-projection.v1",
+  "observed_at": "2026-11-19T12:00:00Z",
+  "researcher": "r09fd3f716537ffd0b1c9317bba27776d",
+  "projects": [
+    {
+      "project_id": "demo",
+      "role": "owner",
+      "session": null,
+      "operations": [
+        {
+          "operation": {
+            "kind": "session.launch",
+            "project": "demo"
+          },
+          "effects": [
+            "Creates your session in this project and reserves part of the project's inference budget for it until the session is deleted.",
+            "Starts the session's gateway. The session opens when the gateway is ready."
+          ]
+        }
+      ]
+    },
+    {
+      "project_id": "analysis",
+      "role": "researcher",
+      "session": {
+        "session_id": "0000000000000001",
+        "state": "starting",
+        "origin": "https://0000000000000001.sessions.example.test",
+        "started_at": "2026-11-19T11:30:00Z",
+        "ends_at": "2026-11-19T12:30:00Z",
+        "startup": {
+          "step": 2,
+          "steps": 3,
+          "description": "Preparing the gateway"
+        },
+        "failure": null
+      },
+      "operations": [
+        {
+          "operation": {
+            "kind": "session.stop",
+            "project": "analysis"
+          },
+          "effects": [
+            "Stops the session's gateway, which ends a running agent turn.",
+            "The session's files, settings and inference reservation stay for the next launch."
+          ]
+        },
+        {
+          "operation": {
+            "kind": "session.delete",
+            "project": "analysis"
+          },
+          "effects": [
+            "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
+            "Settles the session's inference reservation with what the session incurred and releases the rest."
+          ]
+        }
+      ]
+    },
+    {
+      "project_id": "cohort",
+      "role": "researcher",
+      "session": {
+        "session_id": "0000000000000002",
+        "state": "running",
+        "origin": "https://0000000000000002.sessions.example.test",
+        "started_at": "2026-11-19T11:30:00Z",
+        "ends_at": "2026-11-19T12:30:00Z",
+        "startup": null,
+        "failure": null
+      },
+      "operations": [
+        {
+          "operation": {
+            "kind": "session.stop",
+            "project": "cohort"
+          },
+          "effects": [
+            "Stops the session's gateway, which ends a running agent turn.",
+            "The session's files, settings and inference reservation stay for the next launch."
+          ]
+        },
+        {
+          "operation": {
+            "kind": "session.delete",
+            "project": "cohort"
+          },
+          "effects": [
+            "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
+            "Settles the session's inference reservation with what the session incurred and releases the rest."
+          ]
+        }
+      ]
+    },
+    {
+      "project_id": "imaging",
+      "role": "researcher",
+      "session": {
+        "session_id": "0000000000000003",
+        "state": "draining",
+        "origin": "https://0000000000000003.sessions.example.test",
+        "started_at": "2026-11-19T11:00:00Z",
+        "ends_at": "2026-11-19T12:02:00Z",
+        "startup": null,
+        "failure": null
+      },
+      "operations": [
+        {
+          "operation": {
+            "kind": "session.stop",
+            "project": "imaging"
+          },
+          "effects": [
+            "Stops the session's gateway, which ends a running agent turn.",
+            "The session's files, settings and inference reservation stay for the next launch."
+          ]
+        },
+        {
+          "operation": {
+            "kind": "session.delete",
+            "project": "imaging"
+          },
+          "effects": [
+            "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
+            "Settles the session's inference reservation with what the session incurred and releases the rest."
+          ]
+        }
+      ]
+    },
+    {
+      "project_id": "notes",
+      "role": "researcher",
+      "session": {
+        "session_id": "0000000000000004",
+        "state": "stopping",
+        "origin": "https://0000000000000004.sessions.example.test",
+        "started_at": "2026-11-19T11:30:00Z",
+        "ends_at": null,
+        "startup": null,
+        "failure": null
+      },
+      "operations": [
+        {
+          "operation": {
+            "kind": "session.delete",
+            "project": "notes"
+          },
+          "effects": [
+            "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
+            "Settles the session's inference reservation with what the session incurred and releases the rest."
+          ]
+        }
+      ]
+    },
+    {
+      "project_id": "survey",
+      "role": "researcher",
+      "session": {
+        "session_id": "0000000000000005",
+        "state": "stopped",
+        "origin": "https://0000000000000005.sessions.example.test",
+        "started_at": null,
+        "ends_at": null,
+        "startup": null,
+        "failure": null
+      },
+      "operations": [
+        {
+          "operation": {
+            "kind": "session.launch",
+            "project": "survey"
+          },
+          "effects": [
+            "Starts the session's gateway with the session's files and settings.",
+            "The session opens when the gateway is ready."
+          ]
+        },
+        {
+          "operation": {
+            "kind": "session.delete",
+            "project": "survey"
+          },
+          "effects": [
+            "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
+            "Settles the session's inference reservation with what the session incurred and releases the rest."
+          ]
+        }
+      ]
+    },
+    {
+      "project_id": "trial",
+      "role": "researcher",
+      "session": {
+        "session_id": "0000000000000006",
+        "state": "failed",
+        "origin": "https://0000000000000006.sessions.example.test",
+        "started_at": "2026-11-19T11:30:00Z",
+        "ends_at": "2026-11-19T12:30:00Z",
+        "startup": null,
+        "failure": "The gateway image cannot be pulled."
+      },
+      "operations": [
+        {
+          "operation": {
+            "kind": "session.stop",
+            "project": "trial"
+          },
+          "effects": [
+            "Stops the session's gateway, which ends a running agent turn.",
+            "The session's files, settings and inference reservation stay for the next launch."
+          ]
+        },
+        {
+          "operation": {
+            "kind": "session.delete",
+            "project": "trial"
+          },
+          "effects": [
+            "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
+            "Settles the session's inference reservation with what the session incurred and releases the rest."
+          ]
+        }
+      ]
+    }
+  ]
+}

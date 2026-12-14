@@ -136,6 +136,15 @@ The proxy then adds `X-Heartwood-Capability` with the same secret to each authen
 A platform whose proxy forwards requests without authenticating them starts the gateway with `identity-proxy` ingress.
 The gateway then signs the researcher in at the institution's OpenID Connect provider and accepts only the issuer and subject bound in the manifest, in whatever form the provider issues the subject, as [Researcher Identity](security.md#researcher-identity) describes.
 
+### Console Projection
+
+A platform that serves Heartwood's console page answers its `GET /api/projects` with `heartwood.platform-projection.v1` for the signed-in person, and for nobody else.
+Each project names the person's role and the person's own session in it, if any, with the session's state, and lists the session operations that the platform offers now with their effects.
+A session is `starting` until its gateway is ready, with the step it waits for, `running` while the gateway serves, `draining` while the platform waits for its work to end before it stops it, `stopping` while the gateway is removed, `stopped` without a gateway, and `failed` when the gateway stopped with an error or cannot start.
+`heartwood.schemas.platform_projection` holds these states and the word that every interface shows for each.
+The console shows an offered operation with its effects and sends it unchanged to `POST /api/operations` once the person confirms it; the platform decides it again when it arrives.
+`fixtures/synthetic/platform-contract/platform-projection.json` shows every state.
+
 ### Deployment Policy
 
 Required:
@@ -816,6 +825,7 @@ The classes are not an ordered permission hierarchy, an allowance for one class 
 | `workload-prediction.schema.json`, `platform-estimate.schema.json` | Predictions and platform estimates with coverage, units and validity | Draft |
 | `operation-set.schema.json`, `researcher-decision.schema.json`, `platform-authorization.schema.json`, `operation-observation.schema.json`, `planning-overview.schema.json` | Reviewed proposals, decisions, platform authorization and observed operations | Draft |
 | `operation-capabilities.schema.json`, `operation-proposal.schema.json` | Operations, permissions, optional capabilities and request kinds a platform service declares, and its proposal for a submission, with the platform change of a request | Draft |
+| `platform-projection.schema.json` | The [console projection](#console-projection) `heartwood.platform-projection.v1` of a person's projects and sessions | Draft |
 | `view.schema.json`, `view-catalog.json` | The [interface view](../architecture/views.md) profile `heartwood.view.v1` and its A2UI catalog `heartwood.view-catalog.v1` | Draft |
 
 The bundle does not export the deployment manifest or the worker profile; [Configuration and State](../reference/configuration.md#deployment-manifest) specifies them.

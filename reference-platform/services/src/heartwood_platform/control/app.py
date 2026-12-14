@@ -16,7 +16,8 @@ a console token, which names the person, for platform operations and the journal
 Requests that another person decides take either token: a console token, or a project
 token from a session's gateway that names the session's project and an operation
 identifier; decisions on them take a console token. A person who is not a member yet
-redeems an invitation with a console token.
+redeems an invitation with a console token. The console reads the person's own projects
+and sessions with a console token.
 """
 
 from __future__ import annotations
@@ -77,6 +78,7 @@ from heartwood_platform.control.operations import (
 from heartwood_platform.control.planning import MCP_PATH, UNAVAILABLE, create_planning_app
 from heartwood_platform.control.prices import PriceSheet, UnpricedError, task_rate
 from heartwood_platform.control.project_data import DatasetDeniedError
+from heartwood_platform.control.projection import Projections
 from heartwood_platform.control.registry import NotAMemberError
 from heartwood_platform.control.requests import (
     DecisionBody,
@@ -166,6 +168,7 @@ def create_app(
     jobs: ServiceTokens | None = None,
     operations: Operations | None = None,
     requests: Requests | None = None,
+    projections: Projections | None = None,
 ) -> Starlette:
     """Build the application around the launch service, the prices and the verifiers.
 
@@ -176,7 +179,10 @@ def create_app(
     job service, which reserves and settles the compute budgets of batch tasks.
     ``operations`` applies the platform operations of console tokens and serves the
     journal to administrators; without it, neither is offered. ``requests`` proposes,
-    accepts and decides platform requests; without it, none are offered.
+    accepts and decides platform requests; without it, none are offered. ``projections``
+    answers a console token with the person's own projects and sessions; without it, which
+    is the case when the control service does not run the session gateways, it is not
+    offered.
     """
     if prices.denomination != ledger.denomination:
         raise ValueError("Price sheet and ledger denominations differ")
@@ -335,6 +341,21 @@ def create_app(
         return JSONResponse(
             {"sequence": result.sequence, "outcome": result.outcome, **result.details}
         )
+
+    def own_projects(request: Request) -> Response:
+        if projections is None:
+            return _error(404, "the control service does not run the session gateways")
+        caller = researchers.verify_caller(_bearer(request))
+        if not isinstance(caller, ConsoleUser):
+            return _error(403, "the projects of a person need a console token")
+        try:
+            projection = projections.of(caller.subject)
+        except ValidationError as error:
+            # The registry or the gateway settings hold what the projection cannot carry,
+            # such as more memberships than it lists or an origin that is not https.
+            _LOGGER.error("the projection of a person is invalid: %d errors", error.error_count())
+            return _error(503, "the projects cannot be shown")
+        return JSONResponse(projection.model_dump(mode="json"))
 
     def journal(request: Request) -> Response:
         if operations is None:
@@ -567,6 +588,7 @@ def create_app(
             ),
             Route("/v1/projects/{project}/membership", bounded(membership), methods=["POST"]),
             Route("/v1/operations", bounded(operation), methods=["POST"]),
+            Route("/v1/projects", handled(own_projects)),
             Route("/v1/journal", handled(journal)),
             Route("/v1/invitations/redemption", bounded(redeem_invitation), methods=["POST"]),
             Route("/v1/projects/{project}/invitations", handled(open_invitations)),

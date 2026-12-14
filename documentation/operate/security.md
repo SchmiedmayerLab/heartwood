@@ -404,6 +404,19 @@ A token that also names a project's client or `account` is refused, so a token t
 The console exchanges the session's access token, or the bearer token, for a token of the control service with the scope `svc-control`, and the control service authorizes every call.
 Every response carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Strict-Transport-Security: max-age=31536000`; API and sign-in answers carry `Cache-Control: no-store`.
 
+### Console Projects and Sessions
+
+The control service answers `GET /v1/projects` with the projects of which the person that the console token names is a member and that person's own session in each; it reads the person from the signed token alone, and no parameter names another person or session.
+A project token is refused there.
+Every launch, stop and deletion that the page sends is decided again by the control service when it arrives.
+A forged console request that names another researcher's session is refused, as is one for a project of which the caller is not a member.
+An administrator is the exception: the administrator role may act on any member's session with a recent sign-in.
+The page renders only system views that it builds from the projection, and it sends an operation only after the person confirms its review, whose confirm control stays inert until the pointer is placed anew, as a session's Allow does.
+Its link to a running or draining session opens only an `https` origin from the projection.
+A visible console tab asks for the projects every 30 seconds, and more often while a session changes, so the console refreshes the session's tokens before they expire.
+Each refresh renews the Keycloak session, so an open, visible console tab keeps the person signed in to the console and to the session gateways until the Keycloak session's maximum lifetime, also when nobody uses the workstation.
+A hidden tab asks nothing until it is shown again, so while it is hidden the Keycloak session's idle timeout applies as without the console.
+
 ### Recent Sign-In
 
 The control service refuses a decision on a request, and a change that only the administrator role allows, when the exchanged token's `auth_time` is older than `control.recentSignInSeconds`, and journals each refused request it receives; a browser attempt that the console asks again after a refresh can therefore write two refused entries.

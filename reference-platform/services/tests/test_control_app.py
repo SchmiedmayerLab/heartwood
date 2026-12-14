@@ -53,6 +53,7 @@ from heartwood_platform.control.openshell import OpenShellProviders, ProviderRou
 from heartwood_platform.control.operations import Operations
 from heartwood_platform.control.prices import PriceSheet
 from heartwood_platform.control.project_data import MountedDataset, ProjectData, ProjectDataSettings
+from heartwood_platform.control.projection import Projections
 from heartwood_platform.control.registry import NotAMemberError, Project, Registry, Session
 from heartwood_platform.control.requests import RequestLimits, Requests
 from heartwood_platform.control.researchers import read_key, researcher_id
@@ -203,6 +204,15 @@ class Platform:
                     )
                 ),
             )
+        # A launch that waits for a stopping pod does not sleep in tests.
+        pods = (
+            None
+            if gateways is None
+            else GatewayPods(
+                Kubernetes(self.kubernetes.client()), gateways, sleep=lambda _seconds: None
+            )
+        )
+        project_limits = limits or (lambda _project: SessionLimitSettings().limits())
         self.launches = launches = LaunchService(
             self.registry,
             keycloak,
@@ -222,13 +232,8 @@ class Platform:
                 "heartwood-sessions",
                 clock=lambda: _NOW,
             ),
-            gateways=None
-            if gateways is None
-            # A launch that waits for a stopping pod does not sleep in tests.
-            else GatewayPods(
-                Kubernetes(self.kubernetes.client()), gateways, sleep=lambda _seconds: None
-            ),
-            limits=limits or (lambda _project: SessionLimitSettings().limits()),
+            gateways=pods,
+            limits=project_limits,
         )
         self.journal = Journal(directory / "control.sqlite3")
         # The time of platform requests and invitations, which tests move forward.
@@ -274,6 +279,9 @@ class Platform:
                 jobs=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({JOBS})),
                 operations=self.operations,
                 requests=self.requests,
+                projections=None
+                if pods is None
+                else Projections(self.registry, pods, project_limits, _id, clock=lambda: _NOW),
             )
         )
 

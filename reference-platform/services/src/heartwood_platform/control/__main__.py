@@ -63,6 +63,7 @@ from heartwood_platform.control.openshell import OpenShellProviders, ProviderRou
 from heartwood_platform.control.operations import Amount, Operations, ProjectId, Reference
 from heartwood_platform.control.prices import PriceSheet
 from heartwood_platform.control.project_data import ProjectData, ProjectDataSettings
+from heartwood_platform.control.projection import Projections
 from heartwood_platform.control.registry import Project, Registry
 from heartwood_platform.control.requests import RequestLimits, Requests
 from heartwood_platform.control.researchers import read_key, researcher_id
@@ -634,6 +635,14 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         if settings.job_callers
         else None,
         operations=operations,
+        projections=None
+        if gateways is None or limits is None
+        else Projections(
+            registry,
+            gateways,
+            limits,
+            lambda subject: researcher_id(issuer, subject, researcher_key),
+        ),
         requests=Requests(
             registry,
             journal,

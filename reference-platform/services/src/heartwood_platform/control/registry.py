@@ -357,6 +357,27 @@ class Registry:
             ).fetchall()
         return [Project(*row) for row in rows]
 
+    def memberships(self, subject: str) -> list[tuple[str, Role, Session | None]]:
+        """Return each project of a subject with its role and its session there, if any."""
+        with self._transaction() as connection:
+            rows = connection.execute(
+                "SELECT member.project_id, member.role, session.id, session.created_at"
+                " FROM member LEFT JOIN session"
+                " ON session.subject = member.subject AND session.project_id = member.project_id"
+                " WHERE member.subject = ? ORDER BY member.project_id",
+                (subject,),
+            ).fetchall()
+        return [
+            (
+                project,
+                role,
+                None
+                if session is None
+                else Session(session, subject, project, datetime.fromisoformat(created)),
+            )
+            for project, role, session, created in rows
+        ]
+
     def is_member(self, subject: str, project: str) -> bool:
         """Return whether a subject is a member of a project."""
         with self._transaction() as connection:

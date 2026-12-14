@@ -32,6 +32,7 @@ import type {
   StartupPlan,
   WorkflowCatalog,
 } from "../types";
+import { settle } from "./settle";
 
 test.beforeEach(async ({ page }) => installGatewayRoutes(page));
 
@@ -816,23 +817,6 @@ for (const [name, colorScheme, width, height] of [
     await expect(page.locator("body")).toHaveJSProperty("scrollWidth", width);
     await expectNoAccessibilityViolations(page);
   });
-
-/** Wait until finite animations and transitions have finished and a frame has painted. */
-const settle = async (page: Page): Promise<void> => {
-  await page.evaluate(async () => {
-    const finite = document
-      .getAnimations()
-      .filter(
-        (animation) =>
-          animation.effect?.getComputedTiming().endTime !== Infinity,
-      );
-    // A cancelled animation rejects its promise; it has stopped all the same.
-    await Promise.allSettled(finite.map((animation) => animation.finished));
-    await new Promise((resolve) =>
-      requestAnimationFrame(() => requestAnimationFrame(resolve)),
-    );
-  });
-};
 
 const expectNoAccessibilityViolations = async (page: Page): Promise<void> => {
   await settle(page);

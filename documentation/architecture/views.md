@@ -267,7 +267,7 @@ The content-minimized audit record of the operation keeps the view event, the or
 ## Rendering
 
 Each interface renders a view from the recorded document with trusted code, and the profile defines the rendering of every component in the catalog table.
-In session views, every interface renders a `Reference` as unavailable.
+In session views, every interface renders a `Reference` as unavailable; the [platform console](#platform-console) links a session reference to the running session.
 Every interface writes numbers from their value alone, because JSON does not keep `12.0` apart from `12`: an integral value without a fraction, such as `12`, and any other value in positional notation from its shortest round-trip form, such as `0.0000001`; `format_number` in `heartwood.schemas.views` is the rule, and the browser follows it.
 Terminal table cells use scientific notation when the positional form exceeds the cell width.
 The terminal renderer produces plain text lines and the notebook renderer `ipywidgets`, both through `display_safe_text`, so markup, control characters and ANSI sequences render as inert, visible text.
@@ -286,7 +286,7 @@ The renderer has one entry for each catalog component and renders nothing of a v
 A record that the browser refuses, or that fails to render, shows only its digest and a reason code, never part of its content.
 Text renders as React text nodes, so links, URLs, email addresses, Markdown images and markup appear as the characters they are.
 Input values stay in the view's component and reach nothing until a press; a view that a later view replaces is rendered anew, without the earlier values.
-A `platform-request` control of an agent or service view sends `control.press` with the values of the inputs it binds, and the review that the gateway opens takes keyboard focus on its heading; controls of system views are shown with their effect and disabled.
+A `platform-request` control of an agent or service view sends `control.press` with the values of the inputs it binds, and the review that the gateway opens takes keyboard focus on its heading; in a session, controls of system views are shown with their effect and disabled.
 The review of a press can appear where the researcher clicked, so its Allow control stays inert until 600 milliseconds have passed without a press since the review appeared.
 A pointer click then needs the pointer placed anew: the mouse travelled 8 pixels since its last press, or a touch or pen pointer comes down after that interval, which also presses Allow.
 Every press before that restarts the interval, so repeated clicks or taps where the control was approve nothing.
@@ -294,7 +294,17 @@ A press of the inert Allow does not focus it, and a refused click returns focus 
 A click without a pointer, from the keyboard on a focused Allow or from assistive technology, presses Allow once the interval has passed, and a polite status announces when Allow becomes available.
 A control that a view lists more than once at the same template item is shown disabled with a note, because the gateway refuses its press.
 Each view is named by its first text, or by its surface identifier; the name of an agent or service view starts with its origin label.
+A `HeartwoodView` host may also resolve references and apply the `platform-change` controls of system views, as the platform console does.
 The browser does not use A2UI's own web renderer: the profile allows one `createSurface` message and no actions, functions or data model updates, so the parts that renderer adds are not needed.
+
+### Platform Console
+
+The platform console builds one system view for each project of the signed-in person from the platform's [console projection](../operate/platform-contract.md#console-projection) and renders it with `HeartwoodView`.
+It renders no agent or service view.
+Each view shows the person's role, the session's state with its start, its latest end and, while it starts, the startup step as progress, and the reason of a failure.
+The `Reference` of a running or draining session links to its gateway.
+Each operation that the projection offers is a `platform-change` control; its press opens the console's review, which shows the effects and the exact operation, and the operation is sent only when the person confirms it.
+The review appears where the person pressed, so its confirm control follows the same inert interval and pointer rules as a session's Allow.
 
 ## Compatibility
 
