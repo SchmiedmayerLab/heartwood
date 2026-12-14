@@ -80,6 +80,7 @@ from heartwood.gateway._deployment import (
     read_manifest_sha256,
 )
 from heartwood.gateway._experiment_store import ExperimentStore
+from heartwood.gateway._gateway_activity import ActivityState, SessionSignals, session_signals
 from heartwood.gateway._gpu_environment import (
     GpuEnvironment,
 )
@@ -239,6 +240,12 @@ from heartwood.schemas.experiments import (
     ExperimentCollection,
     ExperimentExport,
     ExperimentExportBinding,
+)
+from heartwood.schemas.gateway_activity import (
+    DrainReason,
+    GatewayActivity,
+    GatewayDrainRequest,
+    GatewayDrainResult,
 )
 from heartwood.schemas.parallel_reviews import ParallelReviewPlan
 from heartwood.schemas.planning import PlanningEstimateRequest, PlanningProjection
@@ -728,6 +735,8 @@ class SessionGateway:
             state_lock=self._state_lock,
             authorize_selection=self._require_permitted_route,
             on_selection_changed=self._reset_services,
+            clock=lambda: self._operations.clock(),
+            admit_transfer=lambda: self._operations.model_transfer(),
         )
         self.local_model_manager = self.local_models.local_model_manager
         self.model_transfer_manager = self.local_models.model_transfer_manager
@@ -756,7 +765,7 @@ class SessionGateway:
         self._session_command_locks: dict[str, Lock] = {}
         self._session_command_locks_lock = Lock()
         self._service_configurations: dict[str, _ServiceConfiguration] = {}
-        self._streams = EventStreamHub()
+        self._streams = EventStreamHub(clock=lambda: self._operations.clock())
         self._streaming_text: dict[str, str] = {}
         self._stream_revisions: dict[str, int] = {}
         self._streaming_active: set[str] = set()
@@ -895,10 +904,88 @@ class SessionGateway:
 
     @gateway_operation
     def handle(self, command: SessionCommand) -> SessionResult:
-        """Handle one command and publish emitted events."""
+        """Handle one command and publish emitted events.
+
+        A command waits while a platform drain decides and is refused after it drained.
+        """
         if {"experiment_export", "checkpoint_context"}.intersection(command.payload):
             raise CommandConflictError("Checkpoint bindings must be computed by the gateway")
-        return self._handle_command(command)
+        with self._operations.command():
+            return self._handle_command(command)
+
+    @gateway_operation
+    def activity(self) -> GatewayActivity:
+        """Report what runs in this gateway, without session or project content."""
+        return self._activity_state().report()
+
+    @gateway_operation
+    def drain(self, request: GatewayDrainRequest, *, reopen_after: float) -> GatewayDrainResult:
+        """Close session command admission if the gateway is idle under the project's limits.
+
+        The check and the close are one step: a command either runs before it, and the
+        answer is ``busy``, or waits for it and is refused after ``drained``. Admission
+        reopens after ``reopen_after`` seconds unless the gateway stops first.
+        """
+        status, reasons, reopens = self._operations.drain(
+            lambda: self._activity_state().busy_reasons(
+                idle_limit_seconds=request.idle_limit_seconds,
+                review_limit_seconds=request.review_limit_seconds,
+            ),
+            reopen_after=reopen_after,
+        )
+        return GatewayDrainResult(
+            status=cast(Literal["drained", "busy"], status),
+            reasons=cast(tuple[DrainReason, ...], reasons),
+            reopens_at=None if reopens is None else datetime.fromtimestamp(reopens, UTC),
+        )
+
+    def _activity_state(self) -> ActivityState:
+        signals: list[SessionSignals] = []
+        for summary in self.session_catalog.list():
+            session_id = summary.session_id
+            # Each journal is read under the state lock, as a session read does, so a
+            # served session's report is complete and other sessions keep their turn.
+            with self._state_lock:
+                service = self._services.get(session_id)
+                # A worker that still closes or is being revoked can still run its turn.
+                served = (
+                    service is not None
+                    or session_id in self._releasing
+                    or session_id in self._reconciling
+                )
+                events = (
+                    FileSessionStore(self.sessions_root, session_id).replay_events()
+                    if service is None
+                    else service.replay_complete_reports()
+                )
+            signals.append(session_signals(events, session_id=session_id, served=served))
+        operations = self._operations
+        return ActivityState(
+            observed_at=operations.clock(),
+            drained=operations.drained,
+            commands=operations.commands,
+            last_command_at=operations.last_command_at,
+            sessions=tuple(signals),
+            model_transfers=(
+                self.local_model_manager.downloading()
+                + self.model_transfer_manager.running()
+                + operations.imports
+            ),
+            client_connections=self._streams.connection_count(),
+            last_activity_at=max(
+                moment
+                for moment in (
+                    operations.started_at,
+                    operations.last_command_end,
+                    self._streams.last_closed_at,
+                    self.local_model_manager.last_finished_at,
+                    self.model_transfer_manager.last_finished_at,
+                    operations.last_import_end,
+                    *(session.last_event_at for session in signals),
+                )
+                if moment is not None
+            ),
+        )
 
     def _handle_command(self, command: SessionCommand) -> SessionResult:
         """Handle one command; a session's worker answers without the gateway's locks.
@@ -2422,7 +2509,6 @@ class SessionGateway:
         )
 
     @gateway_operation
-    @_serialized_state
     def import_local_model(
         self,
         source: Path,
@@ -2432,15 +2518,20 @@ class SessionGateway:
         license_posture: str,
         context_window: int,
     ) -> LocalModelImportResponse:
-        """Import and select a reviewed local GGUF file or vLLM snapshot."""
+        """Import and select a reviewed local GGUF file or vLLM snapshot.
+
+        The copy runs outside the state lock and counts as a model transfer, so a drain
+        neither waits for it nor answers ``drained`` while it runs.
+        """
         self._project_activity.initialize()
-        return self.local_models.import_local_model(
-            source,
-            source_repository=source_repository,
-            source_revision=source_revision,
-            license_posture=license_posture,
-            context_window=context_window,
-        )
+        with self._operations.local_import():
+            return self.local_models.import_local_model(
+                source,
+                source_repository=source_repository,
+                source_revision=source_revision,
+                license_posture=license_posture,
+                context_window=context_window,
+            )
 
     @gateway_operation
     def inspect_local_model_bundle(self, path: Path) -> ModelTransferPlanResponse:

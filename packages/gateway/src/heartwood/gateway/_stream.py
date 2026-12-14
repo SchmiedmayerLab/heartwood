@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from threading import Lock
@@ -114,9 +115,12 @@ class GatewayEventStream:
 class EventStreamHub:
     """Track active event streams by session id."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
         self._streams: dict[str, list[GatewayEventStream]] = defaultdict(list)
         self._lock = Lock()
+        self._clock = clock
+        self.last_closed_at: float | None = None
+        """When a stream last closed, for the gateway's idle time."""
 
     def connect(
         self,
@@ -156,6 +160,11 @@ class EventStreamHub:
         with self._lock:
             return len(self._streams.get(session_id, ()))
 
+    def connection_count(self) -> int:
+        """Return the number of open streams across all sessions."""
+        with self._lock:
+            return sum(len(streams) for streams in self._streams.values())
+
     def close_all(self) -> None:
         """Close and wake all connected streams after gateway admission stops."""
         with self._lock:
@@ -166,6 +175,7 @@ class EventStreamHub:
 
     def _remove(self, stream: GatewayEventStream) -> None:
         with self._lock:
+            self.last_closed_at = self._clock()
             remaining = [
                 candidate
                 for candidate in self._streams.get(stream.session_id, ())

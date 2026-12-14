@@ -30,7 +30,11 @@ def test_complete_bundle_exports_valid_schemas_and_exact_digests(tmp_path: Path)
     index = json.loads((destination / "contract.json").read_text())
     assert index["contract_version"] == PLATFORM_CONTRACT_VERSION
     artifacts = {item["path"]: item for item in index["artifacts"]}
-    assert set(artifacts) == {*platform_schema_documents(), "gateway.openapi.json"}
+    assert set(artifacts) == {
+        *platform_schema_documents(),
+        "gateway.openapi.json",
+        "activity-listener.openapi.json",
+    }
     for name, entry in artifacts.items():
         content = (destination / name).read_bytes()
         assert hashlib.sha256(content).hexdigest() == entry["sha256"]
@@ -38,6 +42,13 @@ def test_complete_bundle_exports_valid_schemas_and_exact_digests(tmp_path: Path)
         if name.endswith(".schema.json"):
             Draft202012Validator.check_schema(document)
     assert artifacts["gateway.openapi.json"]["maturity"] == "current"
+    listener = artifacts["activity-listener.openapi.json"]
+    assert (listener["maturity"], listener["media_type"]) == (
+        "current",
+        "application/vnd.oai.openapi+json",
+    )
+    paths = json.loads((destination / "activity-listener.openapi.json").read_text())["paths"]
+    assert set(paths) == {"/platform/activity", "/platform/drain"}
     assert artifacts["platform-estimate.schema.json"]["maturity"] == "draft"
     assert artifacts["operation-set.schema.json"]["maturity"] == "draft"
     assert artifacts["mcp-tasks.schema.json"]["maturity"] == "upstream"

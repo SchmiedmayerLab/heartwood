@@ -95,6 +95,7 @@ from heartwood.gateway import (
     narrowed_review_check,
     select_gateway_access,
 )
+from heartwood.gateway._activity_listener import serve_activity_listener
 from heartwood.gateway._managed_inference import MANAGED_RUNTIME_SOCKET_ENV
 from heartwood.session import CommandKind, EventKind, SessionEvent, validate_session_id
 
@@ -1206,7 +1207,12 @@ def _handle_serve(
             ssl_certfile=tls_certificate,
             ssl_keyfile=tls_key,
         )
-        with config.bind_socket() as listener:
+        with (
+            config.bind_socket() as listener,
+            serve_activity_listener(
+                gateway, None if deployment is None else deployment.activity_listener
+            ),
+        ):
             listener.set_inheritable(False)
             listener.listen(config.backlog)
             launch_url = access.launch_url(ingress)

@@ -24,6 +24,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from heartwood.adapters.platform import select_platform_adapter
+from heartwood.gateway._activity_settings import ActivityListenerDeployment
 from heartwood.gateway._diagnostics import diagnostic_for
 from heartwood.gateway._identity import IdentityDeployment
 from heartwood.gateway._mcp_policy import McpDestination, mcp_destinations_from_mapping
@@ -71,6 +72,7 @@ _OPTIONAL_FIELDS = {
     "mcp_destinations",
     "planning",
     "identity",
+    "activity_listener",
 }
 
 
@@ -110,6 +112,8 @@ class ProjectDeployment:
     # The planning service and the launch context the platform issued for this gateway.
     planning: PlanningDeployment | None = None
     platform_launch: PlatformLaunchContext | None = None
+    # The platform's activity and drain listener; absent, the gateway serves no listener.
+    activity_listener: ActivityListenerDeployment | None = None
     manifest: Path | None = None
     manifest_sha256: str | None = None
 
@@ -323,6 +327,11 @@ def _read_manifest(
         mcp_destinations=mcp_destinations,
         planning=planning,
         platform_launch=platform_launch,
+        activity_listener=(
+            _activity_listener(record["activity_listener"], project)
+            if "activity_listener" in record
+            else None
+        ),
         manifest=resolved,
         manifest_sha256=hashlib.sha256(content.encode()).hexdigest(),
     )
@@ -348,6 +357,31 @@ def _identity(table: object, project: ProjectContext) -> IdentityDeployment:
     if identity.ca_file is not None:
         validate_operator_file(identity.ca_file, project)
     return identity
+
+
+def _activity_listener(table: object, project: ProjectContext) -> ActivityListenerDeployment:
+    """Load the listener table, check its operator files and load its TLS context."""
+    try:
+        listener = ActivityListenerDeployment.model_validate(table)
+    except ValidationError as error:
+        details = "; ".join(
+            f"{'.'.join(str(part) for part in item['loc']) or 'activity_listener'}: {item['msg']}"
+            for item in error.errors(include_input=False, include_url=False)
+        )
+        raise DeploymentError(
+            "deployment-manifest", f"invalid activity_listener table: {details}"
+        ) from None
+    for path in (listener.certificate_file, listener.key_file, listener.client_ca_file):
+        validate_operator_file(path, project)
+    if stat.S_IMODE(listener.key_file.stat().st_mode) & 0o077:
+        raise ProjectStateError("the activity listener key requires owner-only access")
+    try:
+        listener.server_context()
+    except (OSError, ValueError, ssl.SSLError):
+        raise DeploymentError(
+            "deployment-manifest", "the activity listener certificate, key or authority is unusable"
+        ) from None
+    return listener
 
 
 def _planning(

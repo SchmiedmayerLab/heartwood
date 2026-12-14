@@ -171,7 +171,7 @@ OpenAPI lists the statuses each operation can return.
 | `409` | Command, ownership, or lock conflict; integrity recovery; unresolved required evidence | Read current state and resolve it; never force another writer |
 | `413` | Body exceeds the limit | Reduce the request |
 | `422` | Validation failure or unmet readiness condition | Correct the fields or resolve the condition |
-| `503` | Gateway stopping or verification environment unavailable | Reconnect to a running gateway; reconcile mutations before retrying |
+| `503` | Gateway stopping, session commands and model transfer starts closed by a platform [drain](../operate/platform-contract.md#activity-and-drain) (`HW-INGRESS-006`), or verification environment unavailable | Reconnect to a running gateway; reconcile mutations before retrying |
 
 Shutdown ends open streams and rejects new requests; reconnect to the replacement gateway with the retained cursor.
 Gateway capabilities and streams do not authorize platform operations, whose submission, reconciliation, cancellation, and billing follow their own contracts.

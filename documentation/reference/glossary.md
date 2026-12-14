@@ -90,6 +90,9 @@ SPDX-License-Identifier: MIT
 **Docker**
 : Container software; the managed worker's reference driver launches sandboxes through a local Docker socket.
 
+**Drain**
+: A platform request that closes a gateway's session command admission when nothing runs, so the platform can stop the gateway without interrupting work; admission reopens after a timeout if no stop follows.
+
 **Ed25519**
 : A public-key signature algorithm supported by Heartwood checkpoint signers and used by the explicit local fallback.
 
