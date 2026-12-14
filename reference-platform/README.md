@@ -180,6 +180,7 @@ It applies the same authorization, recent sign-in and registry checks as the ope
 `member.remove` deletes the membership and marks the member's session in the project for revocation in one transaction, then revokes the session: it removes the namespace with the OpenShell gateway and the sandboxes, which deletes the member's session workspace in that project, settles and deletes the LiteLLM keys, deletes the gateway Secret and ServiceAccount, removes the redirect URI and deletes the session record.
 The removal, and the revocation at start, delete the gateway's pod, route, Service and volume claim `hw-home-<session>` with it.
 Removal holds the session lock from confirmation through cleanup, so it revokes a launch already admitted under the old membership.
+A session awaiting revocation cannot supply a launch context or act on platform requests, including after the member rejoins.
 A member who rejoins can start a new session once the old session has been revoked.
 Keycloak still issues and accepts the former member's exchanged tokens until they expire, because it does not consult the registry; the control, data and job services check membership with the registry on every call and refuse them.
 
@@ -269,6 +270,7 @@ The service reads each session's state from its gateway pod:
 
 A failed gateway can recover on its own, for example when its image becomes available, and then reports its state again.
 The projection offers `session.launch` without a session and for a stopped one, `session.delete` for every session, and `session.stop` for a session that is neither stopped nor stopping; each offer carries its effects for the console to show before the person confirms it.
+For a session marked for revocation, the projection keeps the session identifier and available cleanup operations, hides the gateway origin and omits the launch offer.
 
 #### Platform Requests
 

@@ -21,15 +21,16 @@ from threading import Barrier, Event
 from typing import Any
 
 import pytest
-from heartwood_platform.common.tokens import ConsoleUser
+from heartwood_platform.common.tokens import ConsoleUser, Researcher
 from heartwood_platform.control.invitations import email_digest
 from heartwood_platform.control.operations import Operation
 from heartwood_platform.control.registry import RegistryState
-from heartwood_platform.control.requests import DecisionBody, PlatformRequest
+from heartwood_platform.control.requests import DecisionBody, OperationScopeError, PlatformRequest
 from httpx2 import Response
 from test_control_app import _ALICE, _BOB, Platform, _id
 from test_operations import _ADMIN, _OUTSIDER, _OWNER, _platform
 from test_requests import (
+    _ALLOCATION,
     _REMOVE,
     _ROLE,
     _decide,
@@ -547,7 +548,7 @@ def test_removal_finishes_old_cleanup_before_the_rejoined_members_launch(
     assert platform.registry.is_member(_BOB, "demo")
 
 
-def test_rejoining_after_failed_removal_cannot_relaunch_the_retiring_session(
+def test_rejoining_after_failed_removal_cannot_use_the_retiring_session(
     platform: Platform,
 ) -> None:
     previous = platform.launch(_BOB, "demo")["session"]
@@ -568,11 +569,49 @@ def test_rejoining_after_failed_removal_cannot_relaunch_the_retiring_session(
     refused = platform.confirm(change, headers=platform.console(_BOB))
     assert refused.status_code == 503
     assert refused.json() == {"error": "the session is being deleted"}
+
+    def jobs_context() -> Response:
+        return platform.client.post(
+            "/v1/projects/demo/launch-context",
+            headers={"Authorization": "Bearer jobs-token"},
+            json={"subject": _BOB},
+        )
+
+    headers = platform.researcher(_BOB, "demo")
+    researcher = Researcher(_BOB, "demo")
+    context = jobs_context()
+    proposal = _propose(platform, headers, _ALLOCATION)
+    assert context.status_code == 404
+    assert proposal.status_code == 403
+    refused_request = _submit(platform, headers, _ALLOCATION, "work-request")
+    assert refused_request.status_code == 403
+    with pytest.raises(OperationScopeError):
+        platform.requests.observe(researcher, "work-request", "demo", context_id=previous)
+
+    # The namespace DELETE failed before local binding cleanup. Provisioning a
+    # healthy session rebuilds the grant while the old session still exists.
+    healthy = platform.launch(_ALICE, "demo")
+    assert set(platform.registry.session_ids()) == {previous, healthy["session"]}
+    binding = platform.kubernetes.kind("ClusterRoleBinding")["heartwood-openshell-node-reader"]
+    assert binding["subjects"] == [
+        {"kind": "ServiceAccount", "name": "openshell", "namespace": healthy["namespace"]}
+    ]
+
     platform.kubernetes.failing.remove(failure)
     platform.launches.reconcile_grants()
+    assert platform.registry.session_ids() == [healthy["session"]]
+    assert f"/api/v1/namespaces/hw-s-{previous}" not in platform.kubernetes.objects
     launched = platform.confirm(change, headers=platform.console(_BOB))
     assert launched.status_code == 200
-    assert launched.json()["session"] != previous
+    current = launched.json()["session"]
+    assert current != previous
+    assert jobs_context().json() == {"project_context_id": current}
+    request = _request(platform, headers, _ALLOCATION, operation_id="work-request")
+    assert request["session"] == current
+    with pytest.raises(OperationScopeError):
+        platform.requests.observe(researcher, "work-request", "demo", context_id=previous)
+    observed = platform.requests.observe(researcher, "work-request", "demo", context_id=current)
+    assert observed.status == "queued"
 
 
 @pytest.mark.parametrize("changed", ["expired", "rotated"])

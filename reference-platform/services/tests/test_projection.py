@@ -233,6 +233,40 @@ def test_the_projection_follows_stop_and_delete(platform: Platform) -> None:
     assert _projection(platform, _ALICE)["projects"][0]["session"] is None
 
 
+def test_retiring_gateway_projects_only_its_cleanup_controls(platform: Platform) -> None:
+    session = platform.launch(_BOB, "demo")["session"]
+    pod = platform.kubernetes.kind("Pod", "heartwood-sessions")[f"hw-gw-{session}"]
+    pod["status"] = _pod(phase="Running", conditions=("PodScheduled", "Initialized", "Ready"))[
+        "status"
+    ]
+    headers = platform.console(_BOB)
+    (healthy,) = _projection(platform, _BOB)["projects"]
+    assert healthy["session"]["origin"] == platform.launches.origin(session)
+    with platform.registry.change() as state:
+        state.remove_member(_BOB, "demo")
+        state.advance_revision()
+        state.add_member(_BOB, "demo", "researcher")
+
+    for expected_state, expected_kinds in (
+        ("running", ["session.stop", "session.delete"]),
+        ("stopped", ["session.delete"]),
+    ):
+        (project,) = _projection(platform, _BOB)["projects"]
+        assert project["session"]["session_id"] == session
+        assert project["session"]["state"] == expected_state
+        assert project["session"]["origin"] is None
+        offers = project["operations"]
+        assert [offer["operation"]["kind"] for offer in offers] == expected_kinds
+        confirmation = {key: offers[0][key] for key in ("operation", "proposal_sha256")}
+        result = platform.client.post("/v1/operations", headers=headers, json=confirmation)
+        assert result.status_code == 200
+        assert result.json()["outcome"] == "applied"
+
+    (cleaned,) = _projection(platform, _BOB)["projects"]
+    assert cleaned["session"] is None
+    assert [offer["operation"]["kind"] for offer in cleaned["operations"]] == ["session.launch"]
+
+
 def test_an_owner_sees_the_owner_role(platform: Platform) -> None:
     with platform.registry.change() as state:
         state.set_role(_BOB, "demo", "owner")

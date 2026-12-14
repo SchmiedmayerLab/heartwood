@@ -387,11 +387,13 @@ class _Caller:
         """
         if self.project is None:
             return
-        self.session = state.session_id(self.subject, self.project)
         if self.named_project not in (None, self.project):
             raise OperationRefusedError(403, "project_id is not the project of the token")
         if state.role(self.subject, self.project) is None:
             raise OperationRefusedError(403, "not a member of the project")
+        if state.is_retiring(self.subject, self.project):
+            raise OperationScopeError
+        self.session = state.session_id(self.subject, self.project)
         if self.context_id is not None and self.session != self.context_id:
             raise OperationScopeError
 

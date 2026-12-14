@@ -180,6 +180,10 @@ class Projections:
                     or state.role(subject, project) != role
                 ):
                     continue
+                kinds = offered_kinds(None if current is None else current.state)
+                if current is not None and state.is_retiring(subject, project):
+                    current = current.model_copy(update={"origin": None})
+                    kinds = tuple(kind for kind in kinds if kind != "session.launch")
                 offers = tuple(
                     OfferedOperation.model_validate(
                         session_offer(
@@ -193,7 +197,7 @@ class Projections:
                             gateway,
                         )
                     )
-                    for kind in offered_kinds(None if current is None else current.state)
+                    for kind in kinds
                 )
                 projects.append(
                     PlatformProject(

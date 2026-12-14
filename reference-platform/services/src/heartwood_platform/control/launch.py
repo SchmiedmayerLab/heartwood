@@ -237,10 +237,10 @@ class LaunchService:
     def _redirect_uri(self, session: Session) -> str:
         return self._gateways.redirect_uri(session.id)
 
-    def _context(self, project: Project, session: Session) -> PlatformLaunchContext:
+    def _context(self, project: Project, session_id: str) -> PlatformLaunchContext:
         # The billing binding comes from the registry and never from the caller.
         return PlatformLaunchContext(
-            project_context_id=session.id,
+            project_context_id=session_id,
             platform_id=self._platform_id,
             project_id=project.id,
             billing_attribution_ref=project.billing_attribution_ref,
@@ -372,7 +372,7 @@ class LaunchService:
             project=project,
             client_id=project_client(project),
             redirect_uri=redirect_uri,
-            launch_context=self._context(found, session),
+            launch_context=self._context(found, session.id),
             namespace=provisioned.namespace,
             namespace_uid=provisioned.namespace_uid,
             kube_system_uid=provisioned.kube_system_uid,
@@ -456,12 +456,13 @@ class LaunchService:
         return self._registry.is_member(subject, project)
 
     def context(self, subject: str, project: str) -> PlatformLaunchContext:
-        """Return the launch context of a member's existing session."""
-        found = self._registry.project(subject, project)
-        session = self._registry.session(subject, project)
-        if session is None:
-            raise NoSessionError
-        return self._context(found, session)
+        """Return the launch context of a member's session unless it is awaiting revocation."""
+        with self._registry.change() as state:
+            found = state.project(subject, project)
+            session_id = state.session_id(subject, project)
+            if session_id is None or state.is_retiring(subject, project):
+                raise NoSessionError
+            return self._context(found, session_id)
 
     def rotate_client_secret(self, project: str) -> Rotation:
         """Replace the secret of a project's client and rewrite the gateway Secrets.

@@ -193,7 +193,7 @@ class Platform:
                 platform_ca="-----BEGIN CERTIFICATE-----\n",
                 actor_key=_ACTOR_KEY,
             ),
-            self.registry.session_ids,
+            self.registry.node_reader_session_ids,
         )
         prices = prices or PriceSheet.model_validate_json(json.dumps(SYNTHETIC_PRICES))
         self.ledger = Ledger(directory / "control.sqlite3", prices.denomination, clock=lambda: _NOW)

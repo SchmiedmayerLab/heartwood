@@ -148,8 +148,7 @@ class Sessions:
     ) -> None:
         """Provision with the service's own Kubernetes rights.
 
-        active_sessions lists every session, so the subjects of the node reader
-        binding always follow the registry.
+        active_sessions lists the registry sessions eligible for node-reader access.
         """
         self._kubernetes = kubernetes
         self._settings = settings
@@ -290,10 +289,10 @@ class Sessions:
         return items
 
     def _apply_node_reader(self, session: str, *, removed: bool = False) -> None:
-        """Set the subjects of the node reader binding to the sessions of the registry.
+        """Rebuild the node reader binding from eligible sessions.
 
-        A launch of a session whose removal failed midway provisions it again, so it
-        counts as removed only until its next launch.
+        Removal excludes the subject locally while Kubernetes cleanup runs. A later
+        provision can restore the subject only if the registry still grants access.
         """
         with self._node_reader_lock:
             if removed:
