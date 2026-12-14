@@ -24,6 +24,16 @@ from pathlib import Path
 from typing import Literal
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS direct_proposal (
+    requester TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    basis TEXT NOT NULL,
+    proposal_sha256 TEXT NOT NULL,
+    valid_until TEXT NOT NULL,
+    PRIMARY KEY (basis, slot)
+) STRICT;
+CREATE INDEX IF NOT EXISTS direct_proposal_expiry ON direct_proposal(valid_until);
+CREATE INDEX IF NOT EXISTS direct_proposal_slot ON direct_proposal(requester, slot, valid_until);
 CREATE TABLE IF NOT EXISTS project (
     id TEXT PRIMARY KEY,
     billing_attribution_ref TEXT NOT NULL,
@@ -180,6 +190,17 @@ class RegistryState:
             "SELECT role FROM member WHERE project_id = ? AND subject = ?", (project, subject)
         ).fetchone()
         return None if row is None else row[0]
+
+    def project(self, subject: str, project: str) -> Project:
+        """Read a member's project and its billing binding in this transaction."""
+        row = self.connection.execute(
+            "SELECT project.id, billing_attribution_ref, policy_ref FROM project"
+            " JOIN member ON member.project_id = project.id WHERE subject = ? AND project.id = ?",
+            (subject, project),
+        ).fetchone()
+        if row is None:
+            raise NotAMemberError
+        return Project(*row)
 
     def has_project(self, project: str) -> bool:
         """Return whether the registry holds a project."""
@@ -388,10 +409,8 @@ class Registry:
 
     def project(self, subject: str, project: str) -> Project:
         """Return a project of which the subject is a member."""
-        for candidate in self.projects_of(subject):
-            if candidate.id == project:
-                return candidate
-        raise NotAMemberError
+        with self.change() as state:
+            return state.project(subject, project)
 
     def session(
         self, subject: str, project: str, *, create: bool = False, selection: str | None = None
@@ -455,6 +474,14 @@ class Registry:
         """Return the identifiers of all sessions."""
         with self._transaction() as connection:
             return [row[0] for row in connection.execute("SELECT id FROM session ORDER BY id")]
+
+    def node_reader_session_ids(self) -> list[str]:
+        """Return the sessions eligible for the OpenShell node-reader binding."""
+        with self._transaction() as connection:
+            rows = connection.execute(
+                "SELECT id FROM session EXCEPT SELECT session_id FROM retiring_session ORDER BY id"
+            )
+            return [row[0] for row in rows]
 
     def delete_session(self, subject: str, project: str) -> None:
         """Remove the session of a subject in a project."""

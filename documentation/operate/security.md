@@ -423,8 +423,8 @@ The administration document lists project members, roles and budget amounts for 
 Only administrators with a recent sign-in may create a project or set an allocation.
 The proposal and the operation each check authorization and the sign-in time independently.
 The console requests a new proposal when the reviewed project changes in a refresh.
-A direct operation applies to the registry state at submission time, so a concurrent change after the last refresh can affect the result.
-The journal records each applied operation in order.
+Control checks the confirmed operation and its effects against the caller's stored proposal in the transaction that accepts or applies it.
+A stale review requires a new confirmation. The initial journal entry records the confirmed proposal digest.
 
 In `control.registryMode: values`, the document offers no administration changes and the control service refuses project, member, invitation, role and allocation changes or requests.
 Launch, stop and deletion remain available to authorized callers.

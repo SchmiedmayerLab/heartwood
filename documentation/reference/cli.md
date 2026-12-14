@@ -192,7 +192,7 @@ These commands never show private project state and exit nonzero for unavailable
 
 ## Platform Sessions and Requests
 
-On a platform with a [platform console](../operate/security.md#platform-console), such as the [Kubernetes reference platform](../architecture/reference-platform.md), `heartwood platform` manages your own platform sessions and decides requests through the console's API.
+On a platform with a [platform console](../operate/security.md#platform-console), such as the [Kubernetes reference platform](../architecture/reference-platform.md), `heartwood platform` manages your own platform sessions and lets you submit or decide requests through the console's API.
 
 | Command | Purpose |
 |---|---|
@@ -204,6 +204,8 @@ On a platform with a [platform console](../operate/security.md#platform-console)
 | `heartwood platform stop OPTIONS PROJECT` | Stop your session's gateway; its files and settings stay |
 | `heartwood platform delete OPTIONS PROJECT` | Delete your session with its files and settings |
 | `heartwood platform requests OPTIONS` | The requests that wait for your decision |
+| `heartwood platform requests --own OPTIONS` | Your waiting requests and their operation IDs |
+| `heartwood platform request KIND PROJECT FIELDS OPTIONS` | Review and submit a request offered by the platform |
 | `heartwood platform decide OPTIONS REQUEST {approve,deny}` | Approve or deny a waiting request |
 
 ```bash
@@ -235,11 +237,27 @@ Session states use the words of the console page: Starting, Running, Draining, S
 
 `launch`, `stop` and `delete` print the operation that the console offers for the project, with its effects and the exact operation sent to the platform, and send it only after you type `yes`.
 A project whose session is in a state without that operation, such as `launch` for a running session, is refused without a prompt.
+`request` lists the effects, who decides, when the proposal expires and the exact change before asking you to type `yes`.
+Use the identifier of a new project for `project.request` and the identifier of an existing project for the other kinds.
+
+| Request kind | Fields after the project |
+|---|---|
+| `project.request` | `--billing-attribution-ref REF --policy-ref REF` |
+| `member.invite` | `--email EMAIL --role {researcher,owner}` |
+| `member.remove` | `--researcher ID` |
+| `role.set` | `--researcher ID --role {researcher,owner}` |
+| `allocation.request` | `--category {inference,compute} --amount DECIMAL` |
+
+Amounts use the platform's budget unit and are passed as decimal strings, such as `12.50`.
+If submission cannot be confirmed, use `requests --own` with the same connection options and match the reported operation ID.
+If absent from the waiting list, ask a platform administrator to check that operation before submitting again.
+
 `decide` prints the request, its change and the exact decision, and also asks for `yes`.
 Every change needs standard input to be a terminal and is refused otherwise; no option skips the confirmation.
 Input typed before the prompt appears is discarded.
 The proposal and the prompt go to standard error, lists and outcomes to standard output.
-A change waits up to two minutes for the console's answer; when the answer does not arrive, is unusable or reports a server error, the command says that the change may still complete, and `sessions` or `requests` shows the outcome.
+A change waits up to two minutes for the console's answer.
+If the reply to a session operation or decision is uncertain, use `sessions` or `requests` to check the outcome.
 A stale request, whose registry state changed since it was submitted, can only be denied.
 `requests` marks a request that the person may only deny, such as one that the project's owners decide in the list of an administrator, and `decide` refuses its approval before the prompt.
 Approving an invitation request prints the invitation's identifier, code and expiry; the platform shows the code only in this answer, so a lost code needs a replacement invitation.

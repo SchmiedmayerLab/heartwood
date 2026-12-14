@@ -19,6 +19,10 @@ import {
 import { decisionReceipt, requestsFixture } from "../test/requestsFixture";
 import { settle } from "./settle";
 
+const proposal_sha256 = "a".repeat(64);
+const reviewFields = { proposal_sha256, valid_until: "2099-01-01T00:00:00Z" };
+const confirmation = (operation: unknown) => ({ operation, proposal_sha256 });
+
 // The console's own policy, so a page that needs anything else fails here.
 const contentSecurityPolicy =
   "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -276,7 +280,9 @@ test("launches a session from the keyboard after the review settles", async ({
     expect(route.request().headers()["x-heartwood-csrf"]).toBe(
       "synthetic-csrf",
     );
-    await route.fulfill({ json: { sequence: 3, outcome: "applied" } });
+    await route.fulfill({
+      json: { proposal_sha256, sequence: 3, outcome: "applied" },
+    });
   });
   await openConsole(page, true, projection);
   const demo = project(page, "demo");
@@ -295,7 +301,9 @@ test("launches a session from the keyboard after the review settles", async ({
   await expect(demo.getByRole("status")).toHaveText(
     "The launch was accepted. The session opens when its gateway is ready.",
   );
-  expect(sent).toEqual([{ kind: "session.launch", project: "demo" }]);
+  expect(sent).toEqual([
+    confirmation({ kind: "session.launch", project: "demo" }),
+  ]);
 });
 
 test.describe("on a touch screen", () => {
@@ -311,7 +319,9 @@ test.describe("on a touch screen", () => {
     const sent: unknown[] = [];
     await page.route("**/api/operations", async (route) => {
       sent.push(route.request().postDataJSON());
-      await route.fulfill({ json: { sequence: 4, outcome: "applied" } });
+      await route.fulfill({
+        json: { proposal_sha256, sequence: 4, outcome: "applied" },
+      });
     });
     await openConsole(page, true, projection);
     const cohort = project(page, "cohort");
@@ -328,7 +338,9 @@ test.describe("on a touch screen", () => {
     await expect(cohort.getByRole("status")).toHaveText(
       "The session was stopped.",
     );
-    expect(sent).toEqual([{ kind: "session.stop", project: "cohort" }]);
+    expect(sent).toEqual([
+      confirmation({ kind: "session.stop", project: "cohort" }),
+    ]);
   });
 });
 
@@ -343,7 +355,8 @@ test("shows a refusal inside the review that passes the checks in dark mode", as
       json: {
         error: "the change needs a sign-in within the last 900 seconds",
         code: "sign-in-not-recent",
-        sign_in_url: "/oauth/sign-in?fresh=1",
+        sign_in_url: new URL("/oauth/sign-in?fresh=1", route.request().url())
+          .href,
       },
     }),
   );
@@ -422,6 +435,8 @@ for (const [name, colorScheme, width, height] of [
     await armByPointer(page);
     await scan(page, width);
     await keep(page, `decision-review-${name}`);
+    await review.getByRole("button", { name: "Approve Request" }).hover();
+    await scan(page, width);
     await review.getByRole("button", { name: "Cancel" }).click();
 
     const invitation = request(page, "Invitation in cohort");
@@ -436,6 +451,55 @@ for (const [name, colorScheme, width, height] of [
     await scan(page, width);
     await keep(page, `invitation-code-${name}`);
   });
+
+test("keeps the default light hover tint on inert and pending confirmations", async ({
+  page,
+}) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  const release = Promise.withResolvers<undefined>();
+  await page.route("**/api/requests/12/decision", async (route) => {
+    await release.promise;
+    await route.fulfill({ json: decisionReceipt(12, "applied") });
+  });
+  await openConsole(page, true, emptyProjection, requestsFixture());
+  const allocation = request(page, "Allocation in demo");
+  await allocation
+    .getByRole("button", { name: "Approve", exact: true })
+    .click();
+  const review = allocation.getByRole("region", { name: "Approve Request" });
+  const confirm = review.getByRole("button", { name: "Approve Request" });
+  await expect(confirm).toHaveAttribute("aria-disabled", "true");
+
+  // Force hover without moving the pointer, which would arm the review.
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("DOM.enable");
+  await cdp.send("CSS.enable");
+  const { root } = await cdp.send("DOM.getDocument");
+  const { nodeId } = await cdp.send("DOM.querySelector", {
+    nodeId: root.nodeId,
+    selector: ".console-review-actions > button[aria-disabled='true']",
+  });
+  const groveHoverTint = / \/ 0\.8\)$/;
+  await cdp.send("CSS.forcePseudoState", {
+    nodeId,
+    forcedPseudoClasses: ["hover"],
+  });
+  await expect.soft(confirm).toHaveCSS("background-color", groveHoverTint);
+  await expect(confirm).toHaveCSS("opacity", "0.5");
+  await cdp.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: [] });
+  await cdp.detach();
+
+  await armByPointer(page);
+  await confirm.click();
+  try {
+    await expect(review).toHaveAttribute("aria-busy", "true");
+    const pending = review.getByRole("button", { name: "Loading" });
+    await pending.hover();
+    await expect.soft(pending).toHaveCSS("background-color", groveHoverTint);
+  } finally {
+    release.resolve(undefined);
+  }
+});
 
 test("denies a request from the keyboard after the review settles", async ({
   page,
@@ -492,6 +556,7 @@ test("wraps a 512-character reference in the project creation effects on a phone
   await page.route("**/api/operations/proposals", (route) =>
     route.fulfill({
       json: {
+        ...reviewFields,
         operation: route.request().postDataJSON() as unknown,
         effects: [
           `Project trial is created without members, with the billing attribution ${reference} and the policy policy-1.`,
@@ -548,6 +613,7 @@ for (const [name, colorScheme, width, height] of [
       >;
       await route.fulfill({
         json: {
+          ...reviewFields,
           operation,
           effects:
             operation.kind === "project.create" ?
@@ -582,12 +648,12 @@ for (const [name, colorScheme, width, height] of [
     ).toBeVisible();
     await expect(allocation.locator("pre")).toHaveText(
       JSON.stringify(
-        {
+        confirmation({
           kind: "allocation.set",
           project: "demo",
           category: "compute",
           amount: "70",
-        },
+        }),
         null,
         2,
       ),
@@ -666,15 +732,20 @@ for (const [name, colorScheme, width] of [
     await page.route("**/api/operations/proposals", async (route) => {
       expect(route.request().postDataJSON()).toEqual(operation);
       await route.fulfill({
-        json: { operation, effects: ["Issue the named invitation."] },
+        json: {
+          ...reviewFields,
+          operation,
+          effects: ["Issue the named invitation."],
+        },
       });
     });
     let sent = 0;
     await page.route("**/api/operations", async (route) => {
-      expect(route.request().postDataJSON()).toEqual(operation);
+      expect(route.request().postDataJSON()).toEqual(confirmation(operation));
       sent += 1;
       await route.fulfill({
         json: {
+          proposal_sha256,
           sequence: 8,
           outcome: "applied",
           invitation: {
@@ -768,11 +839,14 @@ test("clears the invitation and signed-in console before provider navigation tha
     invitation: ownInvitation,
   };
   await page.route("**/api/operations/proposals", (route) =>
-    route.fulfill({ json: { operation, effects: ["Replace the code."] } }),
+    route.fulfill({
+      json: { ...reviewFields, operation, effects: ["Replace the code."] },
+    }),
   );
   await page.route("**/api/operations", (route) =>
     route.fulfill({
       json: {
+        proposal_sha256,
         sequence: 9,
         outcome: "applied",
         invitation: {
@@ -867,10 +941,12 @@ test("keeps a pending stop review attached when a refresh removes Stop", async (
   const release = Promise.withResolvers<undefined>();
   let posts = 0;
   await page.route("**/api/operations", async (route) => {
-    expect(route.request().postDataJSON()).toEqual({
-      kind: "session.stop",
-      project: "cohort",
-    });
+    expect(route.request().postDataJSON()).toEqual(
+      confirmation({
+        kind: "session.stop",
+        project: "cohort",
+      }),
+    );
     posts += 1;
     if (posts === 1) {
       await release.promise;
@@ -879,7 +955,9 @@ test("keeps a pending stop review attached when a refresh removes Stop", async (
         json: { error: "the control service is unavailable" },
       });
     } else {
-      await route.fulfill({ json: { sequence: 9, outcome: "applied" } });
+      await route.fulfill({
+        json: { proposal_sha256, sequence: 9, outcome: "applied" },
+      });
     }
   });
   await openConsole(page, true, () => listed);

@@ -720,6 +720,50 @@ class _SessionReduction:
     attempt_usage: dict[str, ProjectionUsage] = field(default_factory=dict)
     replaced_usage: dict[str, ProjectionUsage] = field(default_factory=dict)
 
+    @property
+    def recoverable(self) -> bool:
+        return not (self.session.fatal or self.integrity_failed)
+
+
+def _reduce_session(
+    events: tuple[SessionEvent, ...],
+) -> tuple[_SessionReduction, SessionActivity, SessionLifecycle, ProjectionApprovalGroup | None]:
+    reduction = _SessionReduction()
+    # Malformed outside-result records must fail the projection before any event is reduced.
+    external_result_records(events)
+    for event in events:
+        reduction.activity.append(_activity(event))
+        reduction.session.apply(event)
+        reduce_event = _EVENT_REDUCERS.get(str(event.kind))
+        if reduce_event is not None:
+            reduce_event(reduction, event)
+    activity = reduction.session.activity()
+    lifecycle_error_recoverable = reduction.recoverable
+    run_status = _run_lifecycle(activity, recoverable=lifecycle_error_recoverable)
+    _settle_actions(reduction, activity, run_status)
+
+    pending_approval = _pending_approval(
+        reduction.actions, reduction.session, activity, can_review=lifecycle_error_recoverable
+    )
+    # An open review is decided first: it is the only thing the gateway accepts until then.
+    # Without one, nothing waits for a review, whatever the backend last reported.
+    lifecycle_status = (
+        SessionLifecycle.WAITING_FOR_CONFIRMATION
+        if pending_approval is not None and lifecycle_error_recoverable
+        else SessionLifecycle.IDLE
+        if run_status == SessionLifecycle.WAITING_FOR_CONFIRMATION
+        else run_status
+    )
+    return reduction, activity, lifecycle_status, pending_approval
+
+
+def project_session_activity(
+    events: tuple[SessionEvent, ...],
+) -> tuple[SessionLifecycle, tuple[int, ...]]:
+    """Return lifecycle and the opening sequence for each review that can still be decided."""
+    reduction, activity, lifecycle_status, _ = _reduce_session(events)
+    return lifecycle_status, activity.open_review_sequences if reduction.recoverable else ()
+
 
 def project_session(
     events: tuple[SessionEvent, ...],
@@ -735,16 +779,8 @@ def project_session(
 
     ``session_end`` is when the platform stops the gateway, if it set an end.
     """
-    reduction = _SessionReduction()
-    # Malformed outside-result records must fail the projection before any event is reduced.
-    external_result_records(events)
-    for event in events:
-        reduction.activity.append(_activity(event))
-        reduction.session.apply(event)
-        reduce_event = _EVENT_REDUCERS.get(str(event.kind))
-        if reduce_event is not None:
-            reduce_event(reduction, event)
-    activity = reduction.session.activity()
+    reduction, _, lifecycle_status, pending_approval = _reduce_session(events)
+    lifecycle_error_recoverable = reduction.recoverable
     if (
         reduction.integrity_message is not None
         and reduction.command_outcome is not None
@@ -760,23 +796,6 @@ def project_session(
                 "message": reduction.integrity_message,
             }
         )
-    lifecycle_error_recoverable = not (activity.fatal or reduction.integrity_failed)
-    run_status = _run_lifecycle(activity, recoverable=lifecycle_error_recoverable)
-    _settle_actions(reduction, activity, run_status)
-
-    actions = reduction.actions
-    pending_approval = _pending_approval(
-        actions, reduction.session, activity, can_review=lifecycle_error_recoverable
-    )
-    # An open review is decided first: it is the only thing the gateway accepts until then.
-    # Without one, nothing waits for a review, whatever the backend last reported.
-    lifecycle_status = (
-        SessionLifecycle.WAITING_FOR_CONFIRMATION
-        if pending_approval is not None and lifecycle_error_recoverable
-        else SessionLifecycle.IDLE
-        if run_status == SessionLifecycle.WAITING_FOR_CONFIRMATION
-        else run_status
-    )
     lifecycle = ProjectionLifecycleState(
         status=lifecycle_status,
         can_pause=lifecycle_status == SessionLifecycle.RUNNING,
@@ -792,7 +811,7 @@ def project_session(
             or (lifecycle_status == SessionLifecycle.ERROR and lifecycle_error_recoverable)
         ),
     )
-    projected_actions = tuple(actions.values())
+    projected_actions = tuple(reduction.actions.values())
     projected_subagents = tuple(
         _enrich_subagent(subagent, actions=projected_actions)
         for subagent in reduction.subagents.values()

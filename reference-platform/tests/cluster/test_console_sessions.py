@@ -37,8 +37,8 @@ from identity import (
     console_token,
     load_researcher_identifiers,
     probe,
-    request,
     researcher,
+    reviewed_operation,
 )
 from kube import Cluster
 from test_console_sign_in import _served
@@ -75,7 +75,7 @@ def _offer(project: dict[str, Any], kind: str) -> dict[str, Any]:
         if offer["operation"]["kind"] == kind:
             operation = offer["operation"]
             assert isinstance(operation, dict)
-            return operation
+            return {"operation": operation, "proposal_sha256": offer["proposal_sha256"]}
     raise AssertionError(f"{kind} is not offered: {project['operations']}")
 
 
@@ -96,13 +96,7 @@ def _administered(browser: Browser, project: str) -> AdministeredProject:
 
 
 def _review_and_send(browser: Browser, operation: dict[str, Any]) -> dict[str, Any]:
-    status, proposal = console.change(
-        browser, "/api/operations/proposals", operation, csrf=console.csrf(browser)
-    )
-    assert status == 200, status
-    assert proposal["operation"] == operation
-    assert proposal["effects"]
-    return _send(browser, proposal["operation"])
+    return _send(browser, console.review(browser, operation))
 
 
 def _signed_in(cluster: Cluster, pod: str, username: str) -> Browser:
@@ -123,7 +117,7 @@ def test_a_non_member_sees_no_project_and_cannot_launch(cluster: Cluster, pod: s
     status, answer = console.change(
         browser,
         "/api/operations",
-        {"kind": "session.launch", "project": "demo"},
+        {"operation": {"kind": "session.launch", "project": "demo"}, "proposal_sha256": "0" * 64},
         csrf=console.csrf(browser),
     )
     assert (status, answer) == (403, {"error": "not a member of the project"})
@@ -145,22 +139,19 @@ def test_a_member_launches_in_a_registry_only_project(cluster: Cluster, pod: str
         "amount": "10",
     }
     for operation in (create, allocate):
-        status, proposal = console.change(
-            administrator, "/api/operations/proposals", operation, csrf=console.csrf(administrator)
-        )
-        assert status == 200, proposal
-        assert proposal["operation"] == operation
-        assert proposal["effects"]
-        _send(administrator, proposal["operation"])
+        _review_and_send(administrator, operation)
 
     username = "researcher-four"
-    status, invitation = request(
+    status, invitation = reviewed_operation(
         cluster,
         pod,
-        "POST",
-        f"{CONTROL}/v1/operations",
         console_token(cluster, pod),
-        {"kind": "member.invite", "project": project, "email": f"{username}@example.invalid"},
+        {
+            "kind": "member.invite",
+            "role": "researcher",
+            "project": project,
+            "email": f"{username}@example.invalid",
+        },
     )
     assert status == 200
     status, _ = _redeem(
@@ -221,7 +212,7 @@ def test_a_member_launches_in_a_registry_only_project(cluster: Cluster, pod: str
         assert delete.kind == "session.delete"
         assert stop.researcher == delete.researcher == target.researcher
         console.sign_in(administrator, fresh=True)
-        _send(administrator, stop.model_dump(mode="json"))
+        _send(administrator, target.offers[0].model_dump(mode="json", exclude={"effects"}))
         poll(
             "the administrator's stop",
             lambda: _project(member, project)["session"]["state"] == "stopped",
@@ -230,11 +221,9 @@ def test_a_member_launches_in_a_registry_only_project(cluster: Cluster, pod: str
     finally:
         # Removing this project's test membership also revokes its session, including a
         # launch that failed or has yet to finish.
-        status, removed = request(
+        status, removed = reviewed_operation(
             cluster,
             pod,
-            "POST",
-            f"{CONTROL}/v1/operations",
             console_token(cluster, pod),
             {"kind": "member.remove", "project": project, "researcher": researcher(FOURTH)},
         )
@@ -313,7 +302,7 @@ def test_an_owner_manages_a_named_invitation_and_the_member_through_the_console(
     finally:
         console.sign_in(administrator, fresh=True)
         for member in _administered(administrator, project).members:
-            _send(
+            _review_and_send(
                 administrator,
                 {"kind": "member.remove", "project": project, "researcher": member.researcher},
             )
@@ -329,7 +318,7 @@ def test_a_session_launches_opens_stops_and_is_deleted_through_the_console(
         demo = _project(browser, "demo")
     assert demo["session"] is None
     launch = _offer(demo, "session.launch")
-    assert launch == {"kind": "session.launch", "project": "demo"}
+    assert launch["operation"] == {"kind": "session.launch", "project": "demo"}
 
     answer = _send(browser, launch)
     session = answer["session"]
@@ -389,7 +378,12 @@ def test_a_session_launches_opens_stops_and_is_deleted_through_the_console(
     assert session not in json.dumps(_projects(other).model_dump(mode="json"))
     for kind in ("session.stop", "session.delete"):
         forged = {"kind": kind, "project": "demo", "researcher": researcher(FIRST)}
-        status, refused = console.change(other, "/api/operations", forged, csrf=console.csrf(other))
+        status, refused = console.change(
+            other,
+            "/api/operations",
+            {"operation": forged, "proposal_sha256": "0" * 64},
+            csrf=console.csrf(other),
+        )
         assert (status, refused) == (403, {"error": "the session belongs to another researcher"})
     assert _project(browser, "demo")["session"]["state"] == "running"
 
@@ -418,11 +412,14 @@ def test_a_session_launches_opens_stops_and_is_deleted_through_the_console(
 
 def test_a_malformed_project_is_refused_through_the_console(cluster: Cluster, pod: str) -> None:
     browser = _signed_in(cluster, pod, "researcher-one")
-    for project in ("../other", "Demo", "demo%2F", "demo/x", ""):
+    confirmation = console.review(browser, {"kind": "session.launch", "project": "demo"})
+    csrf = console.csrf(browser)
+    for project in ("../other", "Demo", "demo%2F", "demo/x", "", "other"):
         status, answer = console.change(
             browser,
             "/api/operations",
-            {"kind": "session.launch", "project": project},
-            csrf=console.csrf(browser),
+            {**confirmation, "operation": {**confirmation["operation"], "project": project}},
+            csrf=csrf,
         )
-        assert status == 422, (project, answer)
+        # A well-formed other project reaches the digest check.
+        assert status == (409 if project == "other" else 422), (project, answer)

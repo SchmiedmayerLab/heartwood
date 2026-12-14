@@ -511,7 +511,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             actor_key=read_key(namespaces.actor_key_file),
             openshell_repository=namespaces.openshell_repository,
         ),
-        registry.session_ids,
+        registry.node_reader_session_ids,
     )
     supervisor, sandbox = sandbox_digests(openshell_objects)
     configured = settings.gateways
@@ -648,6 +648,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             lambda subject: researcher_id(issuer, subject, researcher_key),
             requests,
             operations.invitations,
+            gateways,
         ),
         requests=requests,
     )

@@ -22,9 +22,9 @@ from heartwood_platform.control import requests as requests_module
 from heartwood_platform.control.__main__ import ProjectSettings
 from heartwood_platform.control.journal import Journal
 from heartwood_platform.control.operations import OperationRefusedError
+from heartwood_platform.control.proposals import PROPOSAL_SECONDS
 from heartwood_platform.control.registry import Project
 from heartwood_platform.control.requests import (
-    PROPOSAL_SECONDS,
     ConsoleProposal,
     DecisionBody,
     RequestLimits,
@@ -428,7 +428,7 @@ def test_administrator_kinds_and_session_deletion_are_never_requests(
     assert _propose(platform, session, change).status_code == 422
     assert _submit(platform, session, change).status_code == 422
     # A project token makes no direct change either.
-    direct = platform.client.post("/v1/operations", json=change, headers=session)
+    direct = platform.confirm(change, headers=session)
     assert direct.status_code == 403
 
 
@@ -534,7 +534,7 @@ def test_a_submission_needs_a_current_proposal(platform: Platform) -> None:
     assert missing.json() == {"error": "the change has no valid proposal; propose it again"}
     quote = _quote(_propose(platform, console, _REMOVE))
     # The owner makes Bob an owner directly, which changes what the removal acts on.
-    direct = platform.client.post("/v1/operations", json=_ROLE, headers=platform.console(_OWNER))
+    direct = platform.confirm(_ROLE, headers=platform.console(_OWNER))
     assert direct.status_code == 200
     stale = _submit(platform, console, _REMOVE, proposal_sha256=quote)
     bob = _since(platform, _BOB)
@@ -571,10 +571,8 @@ def test_a_proposal_names_the_exact_change_its_effects_and_the_registry_revision
     }
     assert first.effects == (f"Researcher {_id(_BOB)} becomes an owner of demo.",)
     assert (first.valid_until - first.proposed_at).total_seconds() == PROPOSAL_SECONDS
-    platform.client.post(
-        "/v1/operations",
-        json={"kind": "allocation.set", "project": "other", "category": "inference"}
-        | {"amount": "3"},
+    platform.confirm(
+        {"kind": "allocation.set", "project": "other", "category": "inference"} | {"amount": "3"},
         headers=platform.console(_ADMIN),
     )
     second = ConsoleProposal.model_validate_json(
@@ -596,9 +594,8 @@ def test_console_tabs_submit_their_own_review_and_replay_requires_the_same_diges
 ) -> None:
     console = platform.console(_ALICE)
     old = ConsoleProposal.model_validate_json(_propose(platform, console, _ALLOCATION).content)
-    direct = platform.client.post(
-        "/v1/operations",
-        json={"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "6"},
+    direct = platform.confirm(
+        {"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "6"},
         headers=platform.console(_ADMIN),
     )
     assert direct.status_code == 200
@@ -645,7 +642,7 @@ def test_a_stale_waiting_request_is_shown_with_the_current_state_and_can_only_be
     platform: Platform,
 ) -> None:
     request = _request(platform, platform.console(_ALICE), _REMOVE)
-    platform.client.post("/v1/operations", json=_ROLE, headers=platform.console(_OWNER))
+    platform.confirm(_ROLE, headers=platform.console(_OWNER))
     (shown,) = platform.client.get("/v1/requests", headers=platform.console(_OWNER)).json()[
         "requests"
     ]
@@ -849,7 +846,12 @@ def test_approved_requests_apply_their_change_and_journal_it(platform: Platform)
     for request, decider in ((project, _ADMIN), (allocation, _ADMIN), (removal, _OWNER)):
         decided = _decide(platform, decider, request["request"], "approve")
         assert decided.status_code == 200, decided.text
-        assert decided.json()["state"] == "applied"
+        receipt = decided.json()
+        assert receipt["state"] == receipt["outcome"] == "applied"
+        entries = platform.journal.entries()
+        assert entries[receipt["sequence"]]["request"] == receipt["request"] == request["request"]
+        assert entries[receipt["request"]]["proposal_sha256"]
+        assert entries[receipt["sequence"]]["proposal_sha256"] is None
     with platform.registry.change() as state:
         assert state.role(_ALICE, "fresh") == "owner"
         assert state.role(_BOB, "demo") is None
@@ -1142,9 +1144,8 @@ def test_the_list_keeps_the_effects_as_submitted_when_the_registry_changes(
     platform: Platform,
 ) -> None:
     request = _request(platform, platform.console(_ALICE), _ALLOCATION)
-    changed = platform.client.post(
-        "/v1/operations",
-        json={"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "70"},
+    changed = platform.confirm(
+        {"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "70"},
         headers=platform.console(_ADMIN),
     )
     assert changed.status_code == 200, changed.text
@@ -1249,9 +1250,8 @@ def test_an_orphaned_request_shows_no_address_to_the_administrator(platform: Pla
     invite = {"kind": "member.invite", "project": "demo", "email": "carol@example.test"}
     request = _request(platform, platform.console(_ALICE), invite)
     # The only other owner leaves the owner role, so no owner can decide the request.
-    demoted = platform.client.post(
-        "/v1/operations",
-        json={
+    demoted = platform.confirm(
+        {
             "kind": "role.set",
             "project": "demo",
             "researcher": _id(_OWNER),

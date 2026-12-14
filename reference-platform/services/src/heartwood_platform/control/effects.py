@@ -99,3 +99,29 @@ def operation_effects(
             " Its previous code stops working. Its recipient, role and expiry stay the same.",
         )
     raise ValueError(f"no effects for the kind {kind}")
+
+
+_LAUNCH_FIRST = (
+    "Creates your session in this project and reserves part of the project's inference "
+    "budget for it until the session is deleted.",
+    "Starts the session's gateway. The session opens when the gateway is ready.",
+)
+_LAUNCH = (
+    "Starts the session's gateway with the session's files and settings.",
+    "The session opens when the gateway is ready.",
+)
+
+
+def session_effects(
+    kind: str, project: str, researcher: str | None, *, exists: bool
+) -> tuple[str, ...]:
+    """Describe a session offer, including the target of an administrative action."""
+    if kind == "session.launch":
+        effects = _LAUNCH if exists else _LAUNCH_FIRST
+    else:
+        effects = SESSION_STOP_EFFECTS if kind == "session.stop" else SESSION_DELETE_EFFECTS
+    return (
+        effects
+        if researcher is None
+        else (f"Session of researcher {researcher} in {project}.", *effects)
+    )

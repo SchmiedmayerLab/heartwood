@@ -16,7 +16,8 @@
           "effects": [
             "Creates your session in this project and reserves part of the project's inference budget for it until the session is deleted.",
             "Starts the session's gateway. The session opens when the gateway is ready."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
       ]
     },
@@ -45,7 +46,8 @@
           "effects": [
             "Stops the session's gateway, which ends a running agent turn.",
             "The session's files, settings and inference reservation stay for the next launch."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         {
           "operation": {
@@ -55,7 +57,8 @@
           "effects": [
             "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
             "Settles the session's inference reservation with what the session incurred and releases the rest."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
       ]
     },
@@ -80,7 +83,8 @@
           "effects": [
             "Stops the session's gateway, which ends a running agent turn.",
             "The session's files, settings and inference reservation stay for the next launch."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         {
           "operation": {
@@ -90,7 +94,8 @@
           "effects": [
             "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
             "Settles the session's inference reservation with what the session incurred and releases the rest."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
       ]
     },
@@ -115,7 +120,8 @@
           "effects": [
             "Stops the session's gateway, which ends a running agent turn.",
             "The session's files, settings and inference reservation stay for the next launch."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         {
           "operation": {
@@ -125,7 +131,8 @@
           "effects": [
             "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
             "Settles the session's inference reservation with what the session incurred and releases the rest."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
       ]
     },
@@ -150,7 +157,8 @@
           "effects": [
             "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
             "Settles the session's inference reservation with what the session incurred and releases the rest."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
       ]
     },
@@ -175,7 +183,8 @@
           "effects": [
             "Starts the session's gateway with the session's files and settings.",
             "The session opens when the gateway is ready."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         {
           "operation": {
@@ -185,7 +194,8 @@
           "effects": [
             "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
             "Settles the session's inference reservation with what the session incurred and releases the rest."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
       ]
     },
@@ -210,7 +220,8 @@
           "effects": [
             "Stops the session's gateway, which ends a running agent turn.",
             "The session's files, settings and inference reservation stay for the next launch."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         {
           "operation": {
@@ -220,7 +231,8 @@
           "effects": [
             "Deletes the session with its files, workspace, model keys and settings. This cannot be undone.",
             "Settles the session's inference reservation with what the session incurred and releases the rest."
-          ]
+          ],
+          "proposal_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
       ]
     }

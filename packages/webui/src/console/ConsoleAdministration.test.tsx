@@ -27,6 +27,10 @@ import { requestsFixture } from "../test/requestsFixture";
 import { ConsoleAdministration } from "./ConsoleAdministration";
 import { steadyRefreshMilliseconds } from "./useRefreshing";
 
+const proposal_sha256 = "a".repeat(64);
+const reviewFields = { proposal_sha256, valid_until: "2099-01-01T00:00:00Z" };
+const confirmation = (operation: unknown) => ({ operation, proposal_sha256 });
+
 const answer = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), {
     status,
@@ -166,9 +170,15 @@ describe("ConsoleAdministration", () => {
     const fetchMock = mockFetch({
       "/api/administration": [answer(200, fixture), answer(200, fixture)],
       "/api/operations/proposals": [
-        answer(200, { operation: allocation, effects: allocationEffects }),
+        answer(200, {
+          ...reviewFields,
+          operation: allocation,
+          effects: allocationEffects,
+        }),
       ],
-      "/api/operations": [answer(200, { sequence: 0, outcome: "applied" })],
+      "/api/operations": [
+        answer(200, { proposal_sha256, sequence: 0, outcome: "applied" }),
+      ],
     });
     show();
     const demo = await reviewAllocation();
@@ -205,7 +215,7 @@ describe("ConsoleAdministration", () => {
     const operations = sent(fetchMock, "/api/operations");
     expect(operations).toHaveLength(1);
     expect(operations[0]?.[1]).toMatchObject({
-      body: JSON.stringify(allocation),
+      body: JSON.stringify(confirmation(allocation)),
     });
     expect(
       screen.getByRole("heading", { name: "Project Administration" }),
@@ -226,11 +236,14 @@ describe("ConsoleAdministration", () => {
       "/api/administration": [answer(200, fixture)],
       "/api/operations/proposals": [
         answer(200, {
+          ...reviewFields,
           operation: creation,
           effects: ["Project trial is created without members."],
         }),
       ],
-      "/api/operations": [answer(200, { sequence: 5, outcome: "applied" })],
+      "/api/operations": [
+        answer(200, { proposal_sha256, sequence: 5, outcome: "applied" }),
+      ],
     });
     show();
     const form = await screen.findByRole("form", { name: "Create a Project" });
@@ -261,7 +274,7 @@ describe("ConsoleAdministration", () => {
     );
     expect(await screen.findByText("Project trial was created.")).toBeVisible();
     expect(sent(fetchMock, "/api/operations")[0]?.[1]).toMatchObject({
-      body: JSON.stringify(creation),
+      body: JSON.stringify(confirmation(creation)),
     });
   });
 
@@ -272,7 +285,7 @@ describe("ConsoleAdministration", () => {
         answer(403, {
           error: "the change needs a sign-in within the last 900 seconds",
           code: "sign-in-not-recent",
-          sign_in_url: "/oauth/sign-in?fresh=1",
+          sign_in_url: window.location.origin + "/oauth/sign-in?fresh=1",
         }),
       ],
     });
@@ -297,6 +310,7 @@ describe("ConsoleAdministration", () => {
 
   it("settles after the proposal arrives and again after a refresh changes it", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    const updatedDigest = "b".repeat(64);
     const initial = deferredAnswer();
     const replacement = deferredAnswer();
     const changed = structuredClone(fixture);
@@ -306,7 +320,13 @@ describe("ConsoleAdministration", () => {
     const fetchMock = mockFetch({
       "/api/administration": [answer(200, fixture), answer(200, changed)],
       "/api/operations/proposals": [initial.response, replacement.response],
-      "/api/operations": [answer(200, { sequence: 1, outcome: "applied" })],
+      "/api/operations": [
+        answer(200, {
+          proposal_sha256: updatedDigest,
+          sequence: 1,
+          outcome: "applied",
+        }),
+      ],
     });
     show();
     const demo = await reviewAllocation();
@@ -318,7 +338,11 @@ describe("ConsoleAdministration", () => {
     await act(() => vi.advanceTimersByTimeAsync(650));
     await act(async () => {
       initial.resolve(
-        answer(200, { operation: allocation, effects: allocationEffects }),
+        answer(200, {
+          ...reviewFields,
+          operation: allocation,
+          effects: allocationEffects,
+        }),
       );
       await initial.response;
     });
@@ -332,7 +356,12 @@ describe("ConsoleAdministration", () => {
     const effect = "The compute allocation of demo changes from 55 to 70 USD.";
     await act(async () => {
       replacement.resolve(
-        answer(200, { operation: allocation, effects: [effect] }),
+        answer(200, {
+          ...reviewFields,
+          operation: allocation,
+          proposal_sha256: updatedDigest,
+          effects: [effect],
+        }),
       );
       await replacement.response;
     });
@@ -345,7 +374,11 @@ describe("ConsoleAdministration", () => {
     expect(
       await screen.findByText("The compute allocation of demo is 70 USD."),
     ).toBeVisible();
-    expect(sent(fetchMock, "/api/operations")).toHaveLength(1);
+    const posts = sent(fetchMock, "/api/operations");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.[1]?.body).toBe(
+      JSON.stringify({ operation: allocation, proposal_sha256: updatedDigest }),
+    );
   });
 
   it("closes a review when a refresh removes its project", async () => {
@@ -359,7 +392,11 @@ describe("ConsoleAdministration", () => {
     const fetchMock = mockFetch({
       "/api/administration": [answer(200, fixture), answer(200, remaining)],
       "/api/operations/proposals": [
-        answer(200, { operation: allocation, effects: allocationEffects }),
+        answer(200, {
+          ...reviewFields,
+          operation: allocation,
+          effects: allocationEffects,
+        }),
       ],
     });
     show();
@@ -393,6 +430,7 @@ describe("ConsoleAdministration", () => {
       "/api/administration": [answer(200, fixture)],
       "/api/operations/proposals": [
         answer(200, {
+          ...reviewFields,
           operation: { ...allocation, amount: "80" },
           effects: allocationEffects,
         }),
@@ -409,16 +447,38 @@ describe("ConsoleAdministration", () => {
 
   it.each([
     ["the control service is unavailable", 502, { error: "unavailable" }],
-    ["the outcome is missing", 200, { sequence: 0 }],
-    ["the outcome is not applied", 200, { sequence: 0, outcome: "failed" }],
+    [
+      "the digest differs",
+      200,
+      { proposal_sha256: "b".repeat(64), sequence: 0, outcome: "applied" },
+    ],
+    ["the digest is missing", 200, { sequence: 0, outcome: "applied" }],
+    ["the outcome is missing", 200, { proposal_sha256, sequence: 0 }],
+    [
+      "the outcome is not applied",
+      200,
+      { proposal_sha256, sequence: 0, outcome: "failed" },
+    ],
     ["the sequence is missing", 200, { outcome: "applied" }],
-    ["the sequence is a string", 200, { sequence: "0", outcome: "applied" }],
+    [
+      "the sequence is a string",
+      200,
+      { proposal_sha256, sequence: "0", outcome: "applied" },
+    ],
     ["the sequence is negative", 200, { sequence: -1, outcome: "applied" }],
-    ["the sequence is fractional", 200, { sequence: 1.5, outcome: "applied" }],
+    [
+      "the sequence is fractional",
+      200,
+      { proposal_sha256, sequence: 1.5, outcome: "applied" },
+    ],
     [
       "the sequence exceeds JavaScript's safe range",
       200,
-      { sequence: Number.MAX_SAFE_INTEGER + 1, outcome: "applied" },
+      {
+        proposal_sha256,
+        sequence: Number.MAX_SAFE_INTEGER + 1,
+        outcome: "applied",
+      },
     ],
   ] as const)(
     "refreshes without replay when %s",
@@ -427,7 +487,11 @@ describe("ConsoleAdministration", () => {
       const fetchMock = mockFetch({
         "/api/administration": [answer(200, fixture), answer(200, fixture)],
         "/api/operations/proposals": [
-          answer(200, { operation: allocation, effects: allocationEffects }),
+          answer(200, {
+            ...reviewFields,
+            operation: allocation,
+            effects: allocationEffects,
+          }),
         ],
         "/api/operations": [answer(status, receipt)],
       });
@@ -481,6 +545,7 @@ describe("member administration", () => {
     email: "named@example.test",
   };
   const codeReceipt = {
+    proposal_sha256,
     sequence: 7,
     outcome: "applied",
     invitation: {
@@ -507,6 +572,7 @@ describe("member administration", () => {
       ],
       "/api/operations/proposals": [
         answer(200, {
+          ...reviewFields,
           operation: invite,
           effects: ["Issue the named invitation."],
         }),
@@ -531,7 +597,7 @@ describe("member administration", () => {
     const code = await screen.findByRole("region", { name: "Invitation Code" });
     expect(code).toHaveTextContent(codeReceipt.invitation.code);
     expect(sent(fetchMock, "/api/operations")[0]?.[1]).toMatchObject({
-      body: JSON.stringify(invite),
+      body: JSON.stringify(confirmation(invite)),
     });
     expect(
       screen.queryByRole("button", { name: /Stop Session for/ }),
@@ -558,6 +624,7 @@ describe("member administration", () => {
       "/api/administration": [answer(200, members), answer(200, refreshed)],
       "/api/operations/proposals": [
         answer(200, {
+          ...reviewFields,
           operation: replacement,
           effects: ["Replace the code and invalidate the old one."],
         }),
@@ -615,10 +682,19 @@ describe("member administration", () => {
       const fetchMock = mockFetch({
         "/api/administration": [answer(200, members)],
         "/api/operations/proposals": [
-          answer(200, { operation, effects: ["Apply the named change."] }),
+          answer(200, {
+            ...reviewFields,
+            operation,
+            effects: ["Apply the named change."],
+          }),
         ],
         "/api/operations": [
-          answer(200, { sequence: 8, outcome: "applied", revoked: true }),
+          answer(200, {
+            proposal_sha256,
+            sequence: 8,
+            outcome: "applied",
+            revoked: true,
+          }),
         ],
       });
       show();
@@ -630,7 +706,7 @@ describe("member administration", () => {
       await waitFor(() => expect(review).not.toBeInTheDocument());
       await vi.waitFor(() =>
         expect(sent(fetchMock, "/api/operations")[0]?.[1]).toMatchObject({
-          body: JSON.stringify(operation),
+          body: JSON.stringify(confirmation(operation)),
         }),
       );
     },
@@ -640,7 +716,11 @@ describe("member administration", () => {
     const fetchMock = mockFetch({
       "/api/administration": [answer(200, members), answer(200, members)],
       "/api/operations/proposals": [
-        answer(200, { operation: replacement, effects: ["Rotate the code."] }),
+        answer(200, {
+          ...reviewFields,
+          operation: replacement,
+          effects: ["Rotate the code."],
+        }),
       ],
       "/api/operations": [
         answer(200, {
@@ -674,10 +754,19 @@ describe("member administration", () => {
     mockFetch({
       "/api/administration": [answer(200, members), answer(200, members)],
       "/api/operations/proposals": [
-        answer(200, { operation, effects: ["Remove the named member."] }),
+        answer(200, {
+          ...reviewFields,
+          operation,
+          effects: ["Remove the named member."],
+        }),
       ],
       "/api/operations": [
-        answer(200, { sequence: 8, outcome: "failed", revoked: false }),
+        answer(200, {
+          proposal_sha256,
+          sequence: 8,
+          outcome: "failed",
+          revoked: false,
+        }),
       ],
     });
     show();
@@ -699,7 +788,9 @@ describe("member administration", () => {
   it("reviews an administrator's offered stop without asking for a proposal", async () => {
     const fetchMock = mockFetch({
       "/api/administration": [answer(200, members)],
-      "/api/operations": [answer(200, { sequence: 8, outcome: "applied" })],
+      "/api/operations": [
+        answer(200, { proposal_sha256, sequence: 8, outcome: "applied" }),
+      ],
     });
     show();
     fireEvent.click(
@@ -717,11 +808,13 @@ describe("member administration", () => {
     await screen.findByText("The session stop was accepted.");
     expect(sent(fetchMock, "/api/operations/proposals")).toHaveLength(0);
     expect(sent(fetchMock, "/api/operations")[0]?.[1]?.body).toBe(
-      JSON.stringify({
-        kind: "session.stop",
-        project: "demo",
-        researcher: otherMember,
-      }),
+      JSON.stringify(
+        confirmation({
+          kind: "session.stop",
+          project: "demo",
+          researcher: otherMember,
+        }),
+      ),
     );
   });
 

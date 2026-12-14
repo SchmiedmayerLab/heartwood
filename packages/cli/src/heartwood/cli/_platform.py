@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Platform sessions and request decisions from a terminal, through the platform console.
+"""Platform sessions and requests from a terminal, through the platform console.
 
 Routine commands refresh a sign-in from the operating system credential store. Decisions
 always start their own in-memory device sign-in. The platform enforces the recent
@@ -16,13 +16,17 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import re
 import sys
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NoReturn
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from heartwood.cli._identity import (
     DeviceEndpoints,
@@ -45,7 +49,9 @@ from heartwood.cli._platform_credentials import (
 )
 from heartwood.gateway import display_safe_text
 from heartwood.gateway._transport import require_protected_transport
-from heartwood.schemas import JsonValue
+from heartwood.schemas import JsonValue, PlatformChange
+from heartwood.schemas.hash_chain import canonical_json
+from heartwood.schemas.platform_administration import PlatformAdministration
 from heartwood.schemas.platform_projection import (
     SESSION_STATE_LABELS,
     OfferedOperation,
@@ -76,6 +82,21 @@ _OUTCOMES = {
     "session.delete": "The session was deleted.",
 }
 _ROLES = {"owner": "Owner", "researcher": "Researcher"}
+_REQUEST_COMMANDS = {
+    "project.request": ("Request a new project.", ("billing_attribution_ref", "policy_ref")),
+    "member.invite": ("Request an invitation to a project.", ("email", "role")),
+    "member.remove": ("Request removal of a project member.", ("researcher",)),
+    "role.set": ("Request a different role for a project member.", ("researcher", "role")),
+    "allocation.request": ("Request a project budget allocation.", ("category", "amount")),
+}
+_REQUEST_PATTERNS = {
+    "project": r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?",
+    "billing_attribution_ref": r"\S{1,512}",
+    "policy_ref": r"\S{1,512}",
+    "email": r"[^@\s]{1,64}@[^@\s]{1,255}",
+    "researcher": r"r[0-9a-f]{32}",
+    "amount": r"(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,12})?",
+}
 _FRESH_SIGN_IN = (
     "A decision needs a recent sign-in. Confirm the code in a private window or in a browser "
     "that is not signed in, so that the identity provider asks for your password."
@@ -117,8 +138,43 @@ class _WaitingRequests(BaseModel):
     requests: list[WaitingRequest] = Field(max_length=1000)
 
 
+class _RequestProposal(PlatformChange):
+    schema_version: Literal["heartwood.platform-change.v1"]
+    deciding_role: Literal["owner", "administrator"]
+    proposal_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class _OwnRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, hide_input_in_errors=True)
+
+    request: int = Field(ge=0)
+    operation_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+    project_id: str
+    kind: str
+    expires_at: AwareDatetime
+    stale: bool
+
+
+class _OwnRequests(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, hide_input_in_errors=True)
+
+    requests: list[_OwnRequest] = Field(max_length=1000)
+
+
+class _RequestReceipt(_OwnRequest):
+    requester: str
+    change: dict[str, JsonValue]
+    deciding_role: Literal["owner", "administrator"]
+    basis: dict[str, JsonValue]
+    channel: Literal["cli"]
+    session: None
+    state: Literal["waiting"]
+    status: Literal["queued"]
+    submitted_at: AwareDatetime
+
+
 def configure_platform(parser: argparse.ArgumentParser) -> None:
-    """Attach the commands that manage the person's platform sessions and decide requests."""
+    """Attach the commands that manage the person's platform sessions and requests."""
     parser.set_defaults(ephemeral=False)
     connection = argparse.ArgumentParser(add_help=False)
     connection.add_argument(
@@ -165,7 +221,23 @@ def configure_platform(parser: argparse.ArgumentParser) -> None:
         commands.add_parser(name, parents=[routine], help=summary).add_argument("project")
     commands.add_parser(
         "requests", parents=[routine], help="List the requests that wait for your decision."
+    ).add_argument(
+        "--own", action="store_true", help="List your own waiting requests and operation IDs."
     )
+    request = commands.add_parser("request", help="Review and submit a platform request.")
+    kinds = request.add_subparsers(dest="kind", required=True, metavar="<request-kind>")
+    for kind, (help_text, fields) in _REQUEST_COMMANDS.items():
+        command = kinds.add_parser(kind, parents=[routine], help=help_text)
+        command.set_defaults(request_fields=fields)
+        command.add_argument("project", type=_request_argument("project"))
+        for field in fields:
+            option = "--" + field.replace("_", "-")
+            if field == "role":
+                command.add_argument(option, required=True, choices=("researcher", "owner"))
+            elif field == "category":
+                command.add_argument(option, required=True, choices=("inference", "compute"))
+            else:
+                command.add_argument(option, required=True, type=_request_argument(field))
     decide = commands.add_parser(
         "decide",
         parents=[authentication],
@@ -173,6 +245,15 @@ def configure_platform(parser: argparse.ArgumentParser) -> None:
     )
     decide.add_argument("request", type=_request_number, metavar="REQUEST")
     decide.add_argument("decision", choices=("approve", "deny"))
+
+
+def _request_argument(field: str) -> Callable[[str], str]:
+    def checked(value: str) -> str:
+        if re.fullmatch(_REQUEST_PATTERNS[field], value) is None:
+            raise argparse.ArgumentTypeError(f"invalid {field.replace('_', ' ')}")
+        return value
+
+    return checked
 
 
 def _request_number(value: str) -> int:
@@ -184,7 +265,7 @@ def _request_number(value: str) -> int:
 def handle_platform(args: argparse.Namespace) -> int:
     """Run one platform command using a cached or fresh device sign-in."""
     command = args.platform_command
-    changing = command in _KINDS or command == "decide"
+    changing = command in _KINDS or command in {"decide", "request"}
     if changing and not sys.stdin.isatty():
         print(
             "This change needs confirmation at a terminal, and standard input is not one. "
@@ -213,7 +294,17 @@ def handle_platform(args: argparse.Namespace) -> int:
             elif command == "sessions":
                 print(api.redact(format_sessions(api.projection())))
             elif command == "requests":
-                print(api.redact(format_requests(api.waiting())))
+                listing = (
+                    _format_own_requests(api.own()) if args.own else format_requests(api.waiting())
+                )
+                print(api.redact(listing))
+            elif command == "request":
+                change = {
+                    "kind": args.kind,
+                    "project": args.project,
+                    **{field: getattr(args, field) for field in args.request_fields},
+                }
+                _request(api, change)
             elif command in _KINDS:
                 _operate(api, _KINDS[command], args.project)
             else:
@@ -317,6 +408,47 @@ class _Console:
             pass
         raise PlatformCommandError("the console returned an unusable request list")
 
+    def own(self) -> list[_OwnRequest]:
+        _, content = self._call("GET", "/api/requests?own=true")
+        try:
+            return _OwnRequests.model_validate_json(content).requests
+        except ValidationError:
+            raise PlatformCommandError("the console returned an unusable request list") from None
+
+    def administration(self) -> PlatformAdministration:
+        _, content = self._call("GET", "/api/administration")
+        try:
+            return PlatformAdministration.model_validate_json(content)
+        except ValidationError:
+            raise PlatformCommandError(
+                "the console returned an unusable administration list"
+            ) from None
+
+    def propose_request(self, change: dict[str, str]) -> _RequestProposal:
+        _, content = self._call(
+            "POST", "/api/requests/proposals", _compact({"change": change}), uncertainty=""
+        )
+        try:
+            return _RequestProposal.model_validate_json(content)
+        except ValidationError:
+            raise PlatformCommandError(
+                "the console returned an unusable request proposal"
+            ) from None
+
+    def submit_request(
+        self, operation_id: str, change: dict[str, str], digest: str, uncertainty: str
+    ) -> _RequestReceipt:
+        body = _compact({"operation_id": operation_id, "change": change, "proposal_sha256": digest})
+        try:
+            _, content = self._call("POST", "/api/requests", body, uncertainty=uncertainty)
+        except KeyboardInterrupt:
+            print(f"\n{uncertainty}", file=sys.stderr)
+            raise
+        try:
+            return _RequestReceipt.model_validate_json(content)
+        except ValidationError:
+            raise PlatformCommandError(uncertainty) from None
+
     def send(self, path: str, body: str) -> dict[str, object]:
         _, content = self._call("POST", path, body)
         try:
@@ -327,8 +459,12 @@ class _Console:
             raise PlatformCommandError(f"the console returned an unusable answer; {_MAY_COMPLETE}")
         return answer
 
-    def _call(self, method: str, path: str, body: str | None = None) -> tuple[int, bytes]:
+    def _call(
+        self, method: str, path: str, body: str | None = None, *, uncertainty: str | None = None
+    ) -> tuple[int, bytes]:
         changing = body is not None
+        note = _MAY_COMPLETE if uncertainty is None and changing else uncertainty
+        suffix = f"; {note}" if note else ""
         headers = {"authorization": f"Bearer {self._token}", "accept": "application/json"}
         if changing:
             headers["content-type"] = "application/json"
@@ -347,17 +483,14 @@ class _Console:
             failure = "the console could not be reached"
         except httpx.HTTPError:
             # A change may have reached the console before the connection broke.
-            failure = "the console's answer did not arrive"
-            if changing:
-                failure += f"; {_MAY_COMPLETE}"
+            failure = "the console's answer did not arrive" + suffix
         else:
             if content is None:
-                raise PlatformCommandError(
-                    "the console returned an unusable answer"
-                    + (f"; {_MAY_COMPLETE}" if changing else "")
-                )
+                raise PlatformCommandError("the console returned an unusable answer" + suffix)
             if status != 200:
-                self._refused(status, content, changing=changing)
+                if uncertainty and (status < 400 or status == 408 or status >= 500):
+                    raise PlatformCommandError(f"the console answered {status}{suffix}")
+                self._refused(status, content, changing=changing and uncertainty is None)
             return status, content
         raise PlatformCommandError(failure)
 
@@ -437,15 +570,91 @@ def _operate(api: _Console, kind: str, project_id: str) -> None:
         raise PlatformCommandError(
             f"the platform offers no {kind} in {project_id} now; the project {state}"
         )
-    body = _compact(offer.operation.model_dump(mode="json"))
+    body = _compact(
+        {
+            "operation": offer.operation.model_dump(mode="json"),
+            "proposal_sha256": offer.proposal_sha256,
+        }
+    )
     print(api.redact(format_proposal(offer)), file=sys.stderr)
     if not _confirm(f"{_TITLES[kind]} in {project_id}?"):
         print("Nothing was changed.")
         return
-    api.send("/api/operations", body)
+    receipt = api.send("/api/operations", body)
+    sequence = receipt.get("sequence")
+    if (
+        receipt.get("proposal_sha256") != offer.proposal_sha256
+        or receipt.get("outcome") != "applied"
+        or type(sequence) is not int
+        or sequence < 0
+    ):
+        raise PlatformCommandError(f"the console returned an unusable receipt; {_MAY_COMPLETE}")
     print(_OUTCOMES[kind])
     if kind == "session.launch":
         print("Run `heartwood platform sessions` to follow its start.")
+
+
+def _request(api: _Console, change: dict[str, str]) -> None:
+    kind, project = change["kind"], change["project"]
+    administration = api.administration()
+    if kind == "project.request":
+        offers = administration.request_kinds
+    else:
+        entry = next((item for item in administration.projects if item.project_id == project), None)
+        offers = entry.request_kinds if entry is not None else ()
+    offered = [item for item in offers if item.kind == kind]
+    if not administration.administration or not offered:
+        raise PlatformCommandError(f"the platform offers no {kind} for {project} now")
+    if len(offered) != 1 or offered[0].deciding_role not in {"owner", "administrator"}:
+        raise PlatformCommandError("the console returned an unusable request offer")
+
+    proposal = api.propose_request(change)
+    if (
+        proposal.kind != kind
+        or proposal.project_id != project
+        or proposal.change != change
+        or proposal.deciding_role != offered[0].deciding_role
+    ):
+        raise PlatformCommandError("the proposal does not match the requested change and its offer")
+    if proposal.valid_until <= datetime.now(UTC):
+        raise PlatformCommandError("the request proposal expired; run the command for a new review")
+
+    decider = "A project owner" if proposal.deciding_role == "owner" else "An administrator"
+    lines = [
+        f"Request {kind} for {project}",
+        *(f"  - {effect}" for effect in proposal.effects),
+        f"  {decider} decides this request.",
+        f"  Proposal expires {proposal.valid_until.isoformat()}",
+        f"Change sent to the platform: {_compact(change)}",
+    ]
+    print(api.redact("\n".join(display_safe_text(line) for line in lines)), file=sys.stderr)
+    if not _confirm("Submit this request?"):
+        print("Nothing was submitted.")
+        return
+    if proposal.valid_until <= datetime.now(UTC):
+        raise PlatformCommandError("the request proposal expired; run the command for a new review")
+
+    operation_id = str(uuid4())
+    uncertainty = (
+        f"submission is unconfirmed for operation {operation_id}. "
+        "Run `heartwood platform requests --own` with the same connection options "
+        "and look for this operation ID. If it is absent, ask a platform administrator "
+        "to check the operation before submitting again."
+    )
+    receipt = api.submit_request(operation_id, change, proposal.proposal_sha256, uncertainty)
+    if (
+        receipt.operation_id != operation_id
+        or receipt.requester != administration.researcher
+        or receipt.kind != kind
+        or receipt.project_id != project
+        or receipt.change != change
+        or receipt.deciding_role != proposal.deciding_role
+        or canonical_json(receipt.basis) != canonical_json(proposal.basis)
+        or receipt.stale
+        or receipt.expires_at <= receipt.submitted_at
+    ):
+        raise PlatformCommandError(uncertainty)
+    print(f"Request {receipt.request} is waiting for a decision (operation {operation_id}).")
 
 
 def _decide(api: _Console, number: int, decision: str) -> None:
@@ -586,3 +795,16 @@ def format_requests(requests: list[WaitingRequest]) -> str:
         )
         lines.append(f"    {_compact(request.change)}")
     return "\n".join(display_safe_text(line) for line in lines)
+
+
+def _format_own_requests(requests: list[_OwnRequest]) -> str:
+    if not requests:
+        return "You have no waiting requests."
+    return "\n".join(
+        display_safe_text(
+            f"{request.request}  {request.kind} in {request.project_id}  "
+            f"operation {request.operation_id}  expires {request.expires_at.isoformat()}"
+            + ("  stale" if request.stale else "")
+        )
+        for request in requests
+    )

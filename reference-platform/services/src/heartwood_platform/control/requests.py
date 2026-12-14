@@ -29,7 +29,6 @@ the operation identifier.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Callable
 from contextlib import nullcontext, suppress
@@ -61,11 +60,16 @@ from heartwood_platform.control.operations import (
     SetRole,
     journaled,
 )
+from heartwood_platform.control.proposals import (
+    PROPOSAL_SECONDS,
+    PROPOSALS_PER_REQUESTER,
+    ProposalDigest,
+)
+from heartwood_platform.control.proposals import digest as _digest
 from heartwood_platform.control.registry import Registry, RegistryState
 
 # The operation identifiers that requesters and Heartwood gateways choose.
 OperationId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")]
-ProposalDigest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 DecidingRole = Literal["owner", "administrator"]
 State = Literal["waiting", "applied", "denied", "withdrawn", "expired"]
 RequestKind = Literal[
@@ -92,11 +96,6 @@ STATUSES: dict[State, Literal["queued", "completed", "denied", "cancelled", "fai
     "withdrawn": "cancelled",
     "expired": "failed",
 }
-# How long a proposal can be submitted; a gateway's review lasts five minutes and asks
-# again when it is replaced.
-PROPOSAL_SECONDS = 15 * 60
-# Proposals kept for one requester; the oldest are removed first.
-_PROPOSALS_PER_REQUESTER = 20
 # Identifiers one requester may have observed before submitting them. Each stays refused,
 # so further ones are refused instead of replacing them.
 _ABSENT_PER_REQUESTER = 100
@@ -388,11 +387,13 @@ class _Caller:
         """
         if self.project is None:
             return
-        self.session = state.session_id(self.subject, self.project)
         if self.named_project not in (None, self.project):
             raise OperationRefusedError(403, "project_id is not the project of the token")
         if state.role(self.subject, self.project) is None:
             raise OperationRefusedError(403, "not a member of the project")
+        if state.is_retiring(self.subject, self.project):
+            raise OperationScopeError
+        self.session = state.session_id(self.subject, self.project)
         if self.context_id is not None and self.session != self.context_id:
             raise OperationScopeError
 
@@ -526,7 +527,7 @@ class Requests:
                 "DELETE FROM request_proposal WHERE requester = ? AND rowid NOT IN"
                 " (SELECT rowid FROM request_proposal WHERE requester = ?"
                 " ORDER BY valid_until DESC, rowid DESC LIMIT ?)",
-                (found.subject, found.subject, _PROPOSALS_PER_REQUESTER),
+                (found.subject, found.subject, PROPOSALS_PER_REQUESTER),
             )
         if quote is not None:
             return ConsoleProposal(**proposed.model_dump(), proposal_sha256=quote)
@@ -864,7 +865,11 @@ class Requests:
             operation, caller, approval=Approval(sequence, check, applied)
         )
         with self._registry.change() as state:
-            return self._reload(state, request), result.details
+            return self._reload(state, request), {
+                "sequence": result.sequence,
+                "outcome": result.outcome,
+                **result.details,
+            }
 
     # Deciders and the state a request depends on.
 
@@ -1346,10 +1351,6 @@ def _redacted(change: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 def _dump(change: Change) -> dict[str, JsonValue]:
     return change.model_dump(mode="json")
-
-
-def _digest(value: object) -> str:
-    return hashlib.sha256(canonical_json(value).encode()).hexdigest()
 
 
 class _EarlierRefusalError(Exception):

@@ -23,6 +23,7 @@ from heartwood_platform.control.__main__ import GatewaySettings, SessionLimitSet
 from heartwood_platform.control.gateways import (
     GatewayPods,
     GatewayPodSettings,
+    ReviewedGateway,
 )
 from heartwood_platform.control.idle import (
     RETRY_AFTER,
@@ -64,9 +65,8 @@ def platform(tmp_path: Path) -> Platform:
 
 
 def _run(platform: Platform, kind: str, subject: str = _ALICE, **fields: object) -> Response:
-    return platform.client.post(
-        "/v1/operations",
-        json={"kind": kind, "project": "demo", **fields},
+    return platform.confirm(
+        {"kind": kind, "project": "demo", **fields},
         headers=platform.console(subject),
     )
 
@@ -250,11 +250,160 @@ def test_stop_deletes_the_route_service_and_pod_and_keeps_the_volume(platform: P
     assert f"hw-home-{session}" in _objects(platform, _CLAIMS)
     assert f"/api/v1/namespaces/hw-s-{session}" in platform.kubernetes.objects
     deleted = [path for path, _ in platform.kubernetes.deletions]
-    # The route goes before the pod, so no new connection reaches a stopping gateway.
-    assert deleted.index(f"{_ROUTES}/{name}") < deleted.index(f"{_PODS}/{name}")
+    # The UID-conditional pod deletion succeeds before cleanup of shared names.
+    assert deleted.index(f"{_PODS}/{name}") < deleted.index(f"{_ROUTES}/{name}")
     # The next launch starts the gateway again on the same volume.
     assert _launch(platform) == session
     assert name in _objects(platform, _PODS)
+
+
+@pytest.mark.parametrize("kind", ["session.stop", "session.delete"])
+def test_browser_confirmation_refuses_the_gateway_relaunched_by_cli(
+    platform: Platform, kind: str
+) -> None:
+    session = _launch(platform)
+    browser = platform.console(_ALICE)
+    cli = {**browser, "x-heartwood-interface": "cli"}
+
+    def offer(headers: dict[str, str], action: str) -> dict[str, Any]:
+        document = platform.client.get("/v1/projects", headers=headers).json()
+        project = next(item for item in document["projects"] if item["project_id"] == "demo")
+        reviewed = next(
+            item for item in project["operations"] if item["operation"]["kind"] == action
+        )
+        return {key: reviewed[key] for key in ("operation", "proposal_sha256")}
+
+    stale = offer(browser, kind)
+    pod = f"{_PODS}/hw-gw-{session}"
+    old_uid = platform.kubernetes.objects[pod]["metadata"]["uid"]
+    for action in ("session.stop", "session.launch"):
+        applied = platform.client.post("/v1/operations", headers=cli, json=offer(cli, action))
+        assert applied.status_code == 200
+    new_uid = platform.kubernetes.objects[pod]["metadata"]["uid"]
+    assert old_uid != new_uid
+    deletions = list(platform.kubernetes.deletions)
+    refused = platform.client.post("/v1/operations", headers=browser, json=stale)
+    assert refused.status_code == 409
+    assert platform.kubernetes.objects[pod]["metadata"]["uid"] == new_uid
+    assert platform.kubernetes.deletions == deletions
+    assert offer(browser, kind)["proposal_sha256"] != stale["proposal_sha256"]
+
+
+def test_a_launch_reviewed_while_stopped_expires_when_the_gateway_restarts(
+    platform: Platform,
+) -> None:
+    session = _launch(platform)
+    assert _run(platform, "session.stop").status_code == 200
+    headers = platform.console(_ALICE)
+    change = {"kind": "session.launch", "project": "demo"}
+    review = platform.client.post("/v1/operations/proposals", headers=headers, json=change).json()
+    assert _launch(platform) == session
+    refused = platform.client.post(
+        "/v1/operations",
+        headers=headers,
+        json={"operation": change, "proposal_sha256": review["proposal_sha256"]},
+    )
+    assert refused.status_code == 409
+
+
+@pytest.mark.parametrize("administration", [False, True], ids=["project", "administrator"])
+@pytest.mark.parametrize("initial", ["terminating", "absent", "active"])
+def test_delete_offer_refuses_a_changed_gateway(
+    platform: Platform, administration: bool, initial: str
+) -> None:
+    session = _launch(platform)
+    name = f"hw-gw-{session}"
+    path = f"{_PODS}/{name}"
+    pod = platform.kubernetes.objects[path]
+    if initial == "terminating":
+        pod["metadata"]["deletionTimestamp"] = _NOW.isoformat()
+    if initial == "absent":
+        del platform.kubernetes.objects[path]
+    if administration:
+        platform.registry.set_administrators([_BOB])
+    headers = platform.console(_BOB if administration else _ALICE)
+
+    def offer() -> dict[str, Any]:
+        endpoint = "/v1/administration" if administration else "/v1/projects"
+        response = platform.client.get(endpoint, headers=headers)
+        assert response.status_code == 200
+        project = next(p for p in response.json()["projects"] if p["project_id"] == "demo")
+        if administration:
+            member = next(m for m in project["members"] if m["researcher"] == _id(_ALICE))
+            offers = member["offers"]
+        else:
+            offers = project["operations"]
+        delete = next(o for o in offers if o["operation"]["kind"] == "session.delete")
+        return {key: delete[key] for key in ("operation", "proposal_sha256")}
+
+    stale = offer()
+    if initial != "active":
+        pod["metadata"]["uid"] = "replacement"
+    pod["metadata"]["deletionTimestamp"] = _NOW.isoformat()
+    platform.kubernetes.objects[path] = pod
+    deletions = list(platform.kubernetes.deletions)
+    refused = platform.client.post("/v1/operations", headers=headers, json=stale)
+    assert refused.status_code == 409
+    assert platform.kubernetes.deletions == deletions
+    assert _objects(platform, _PODS)[name] == pod
+    assert name in _objects(platform, _ROUTES)
+    assert name in _objects(platform, _SERVICES)
+    assert f"hw-home-{session}" in _objects(platform, _CLAIMS)
+    fresh = offer()
+    assert fresh["proposal_sha256"] != stale["proposal_sha256"]
+    assert platform.client.post("/v1/operations", headers=headers, json=fresh).status_code == 200
+
+
+def test_delete_reviewed_without_a_pod_refuses_one_appearing_at_cleanup(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _launch(platform)
+    path = f"{_PODS}/hw-gw-{session}"
+    pod = platform.kubernetes.objects.pop(path)
+    remove = GatewayPods.remove
+
+    def appeared(
+        gateways: GatewayPods, session: str, *, reviewed: ReviewedGateway | None = None
+    ) -> None:
+        pod["metadata"]["uid"] = "new-uid"
+        pod["metadata"]["deletionTimestamp"] = _NOW.isoformat()
+        platform.kubernetes.objects[path] = pod
+        remove(gateways, session, reviewed=reviewed)
+
+    monkeypatch.setattr(GatewayPods, "remove", appeared)
+    resources = set(platform.kubernetes.objects)
+    deletions = list(platform.kubernetes.deletions)
+    response = _run(platform, "session.delete")
+    assert response.status_code == 409
+    assert set(platform.kubernetes.objects) == resources | {path}
+    assert platform.kubernetes.deletions == deletions
+    assert platform.kubernetes.objects[path]["metadata"]["uid"] == "new-uid"
+
+
+@pytest.mark.parametrize("kind", ["session.stop", "session.delete"])
+def test_precondition_refuses_a_pod_replaced_at_deletion(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    session = _launch(platform)
+    pod = f"{_PODS}/hw-gw-{session}"
+    if kind == "session.delete":
+        platform.kubernetes.objects[pod]["metadata"]["deletionTimestamp"] = _NOW.isoformat()
+    delete = Kubernetes.delete_pod_if_uid
+
+    def replaced(kube: Kubernetes, name: str, namespace: str, uid: str) -> bool:
+        platform.kubernetes.objects[pod]["metadata"]["uid"] = "new-uid"
+        return delete(kube, name, namespace, uid)
+
+    monkeypatch.setattr(Kubernetes, "delete_pod_if_uid", replaced)
+    resources = set(platform.kubernetes.objects)
+    response = _run(platform, kind)
+    assert response.status_code == 409
+    assert set(platform.kubernetes.objects) == resources
+    assert platform.kubernetes.objects[pod]["metadata"]["uid"] == "new-uid"
+    accepted, refused = platform.journal.entries()[-2:]
+    assert accepted["outcome"] == "accepted"
+    assert refused["outcome"] == "refused"
+    assert refused["decision"] == accepted["sequence"]
 
 
 def test_delete_removes_the_volume_claim_too(platform: Platform) -> None:

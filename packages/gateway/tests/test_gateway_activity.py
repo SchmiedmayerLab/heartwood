@@ -13,7 +13,7 @@ import json
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Condition, Event
 from types import SimpleNamespace
@@ -21,11 +21,17 @@ from typing import Any, cast
 
 import pytest
 
+from heartwood.audit import prepare_audit_event
 from heartwood.core_adapter import (
+    BackendConfirmationRequestEvent,
+    BackendConfirmationResolutionEvent,
     BackendEvent,
     BackendLifecycle,
     BackendLifecycleEvent,
+    BackendToolCallEvent,
     DeterministicAgentBackend,
+    FileSessionStore,
+    ProposedToolCall,
     SessionService,
 )
 from heartwood.core_adapter.external_actions import (
@@ -49,7 +55,14 @@ from heartwood.gateway._lifecycle import (
 )
 from heartwood.gateway._local_models import LocalModelChoice
 from heartwood.schemas.gateway_activity import GatewayActivity, GatewayDrainRequest
-from heartwood.session import CommandKind, SessionCommand
+from heartwood.session import (
+    CommandKind,
+    EventKind,
+    JsonValue,
+    SessionCommand,
+    SessionEvent,
+    compute_session_event_hash,
+)
 from packages.gateway.tests.outside_retry_fixtures import OutsideService, outside_review
 
 _HOUR = 3600
@@ -207,6 +220,162 @@ def test_an_open_review_keeps_the_gateway_busy_until_the_review_limit(
         assert stopped.activity().open_reviews == 1
     finally:
         stopped.stop()
+
+
+def test_overlapping_reviews_use_the_oldest_age_and_wait_for_each_review_limit(
+    tmp_path: Path,
+) -> None:
+    backend = DeterministicAgentBackend()
+    gateway = SessionGateway(
+        project=ProjectContext(tmp_path),
+        env={},
+        service_factory=lambda root, session_id: SessionService.local_default(
+            root,
+            session_id=session_id,
+            backend=backend,
+            env={},
+            clock=lambda: datetime.fromtimestamp(clock(), UTC).isoformat(),
+        ),
+    )
+    try:
+        clock = _with_clock(gateway)
+        clock.now = float(int(clock.now) + 1)
+        gateway.handle(_command(CommandKind.CHAT, prompt=_PROMPT))
+        older = gateway.session_projection(session_id="session-1").pending_approval
+        assert older is not None
+
+        clock.advance(2 * _HOUR)
+        newer_call = ProposedToolCall(
+            tool_call_id="synthetic-newer-call",
+            tool_name="heartwood.synthetic.noop",
+            risk="low",
+            summary="Review a second synthetic action",
+        )
+        newer_group = "synthetic-newer-group"
+        backend._event_sink(
+            (
+                BackendToolCallEvent(tool_call=newer_call),
+                BackendConfirmationRequestEvent(tool_call=newer_call, action_group_id=newer_group),
+            )
+        )
+        selected = gateway.session_projection(session_id="session-1").pending_approval
+        assert selected is not None
+        assert selected.group_id == newer_group
+        report = gateway.activity()
+        assert report.open_reviews == 1
+        assert report.oldest_review_age_seconds == 2 * _HOUR
+        assert report.idle_seconds == 0
+
+        limit = _drain(review=_HOUR)
+        clock.advance(_HOUR - 1)
+        assert gateway.drain(limit, reopen_after=60).reasons == ("review",)
+        clock.advance(1)
+        assert gateway.drain(limit, reopen_after=60).status == "drained"
+        assert gateway.activity().open_reviews == 1
+        with pytest.raises(GatewayDrainedError):
+            gateway.handle(
+                _command(CommandKind.DENY, target_type="action-set", target_id=newer_group)
+            )
+        clock.advance(60)
+        assert gateway.activity().admission == "open"
+
+        backend._event_sink(
+            (
+                BackendConfirmationResolutionEvent(
+                    tool_call=newer_call, action_group_id=newer_group, approved=False
+                ),
+            )
+        )
+        selected = gateway.session_projection(session_id="session-1").pending_approval
+        assert selected is not None
+        assert selected.group_id == older.group_id
+        report = gateway.activity()
+        assert report.open_reviews == 1
+        assert report.oldest_review_age_seconds == 3 * _HOUR + 60
+        assert gateway.drain(_drain(), reopen_after=60).reasons == ("review",)
+
+        gateway.handle(
+            _command(CommandKind.DENY, target_type="action-set", target_id=older.group_id)
+        )
+        report = gateway.activity()
+        assert report.open_reviews == 0
+        assert report.oldest_review_age_seconds is None
+    finally:
+        gateway.stop()
+
+
+@pytest.mark.parametrize("proposal_first", [True, False])
+def test_review_age_uses_confirmation_time_when_replaying_an_unserved_session(
+    gateway: SessionGateway, *, proposal_first: bool
+) -> None:
+    clock = _with_clock(gateway)
+    start = int(clock.now) + 1
+    session_id = "session-1"
+    gateway.project.initialize()
+    gateway.session_catalog.ensure(session_id)
+    store = FileSessionStore(gateway.sessions_root, session_id)
+
+    def append(seconds: int, kind: EventKind, **payload: JsonValue) -> None:
+        sequence, previous_hash = store.verified_head()
+        event = SessionEvent(
+            event_id=f"event-{sequence}",
+            session_id=session_id,
+            sequence=sequence,
+            kind=kind,
+            occurred_at=datetime.fromtimestamp(start + seconds, UTC).isoformat(),
+            payload=payload,
+            previous_event_hash=previous_hash,
+        )
+        store.commit_event(
+            event,
+            prepare_audit_event(
+                session_id=session_id,
+                sequence=sequence,
+                previous_event_hash=previous_hash,
+                event_type=kind.value,
+                occurred_at=event.occurred_at,
+                payload={"session_event_hash": compute_session_event_hash(event)},
+            ),
+        )
+
+    old_call = {"tool_call_id": "old-call", "tool_name": "terminal"}
+    new_call = {"tool_call_id": "new-call", "tool_name": "terminal"}
+    new_request: dict[str, JsonValue] = {**new_call, "group_id": "new-review"}
+
+    store.acquire_writer()
+    try:
+        append(1, EventKind.CONFIRMATION_REQUESTED, request={**old_call, "group_id": "old-review"})
+        if proposal_first:
+            append(2, EventKind.TOOL_CALL_PROPOSED, **new_call)
+        append(90, EventKind.CONFIRMATION_REQUESTED, request=new_request)
+        append(
+            91,
+            EventKind.CONFIRMATION_RESOLVED,
+            tool_call_id="old-call",
+            group_id="old-review",
+            decision="denied",
+        )
+        if not proposal_first:
+            append(95, EventKind.TOOL_CALL_PROPOSED, **new_call)
+        append(96, EventKind.CONFIRMATION_REQUESTED, request=new_request)
+    finally:
+        store.release_writer()
+
+    clock.now = start + 101
+    assert session_id not in gateway._services
+    report = gateway.activity()
+    assert report.open_reviews == 1
+    assert report.oldest_review_age_seconds == 11
+    assert report.idle_seconds == 0
+    limit = GatewayDrainRequest(
+        schema_version="heartwood.gateway-drain-request.v1",
+        idle_limit_seconds=1,
+        review_limit_seconds=60,
+    )
+    busy = gateway.drain(limit, reopen_after=60)
+    assert (busy.status, busy.reasons) == ("busy", ("review",))
+    clock.now = start + 150
+    assert gateway.drain(limit, reopen_after=60).status == "drained"
 
 
 def test_a_command_admitted_before_a_review_limit_drain_keeps_the_gateway_busy(

@@ -367,6 +367,10 @@ class FakeKubernetes:
             self.deletions.append((path, request.url.params.get("propagationPolicy")))
             if path not in self.objects:
                 return httpx.Response(404)
+            if request.content:
+                uid = json.loads(request.content)["preconditions"]["uid"]
+                if uid != self.objects[path]["metadata"]["uid"]:
+                    return httpx.Response(409)
             if self.terminating.get(path, 0) > 0:
                 # The object stays for a number of further reads, as a pod that stops.
                 self.terminating[path] -= 1

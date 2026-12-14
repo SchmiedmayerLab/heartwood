@@ -14,7 +14,14 @@ describe("signInUrl", () => {
     expect(signInUrl({ sign_in_url: "/oauth/sign-in?fresh=1" })).toBe(
       "/oauth/sign-in?fresh=1",
     );
+    const absolute = new URL("/oauth/sign-in?fresh=1", window.location.origin);
+    expect(signInUrl({ sign_in_url: absolute.href })).toBe(
+      absolute.pathname + absolute.search,
+    );
+    absolute.username = "another-user";
     for (const url of [
+      absolute.href,
+      window.location.origin + "//attacker.example/sign-in",
       "//attacker.example/sign-in",
       "/\\attacker.example/sign-in",
       "/\t/attacker.example/sign-in",

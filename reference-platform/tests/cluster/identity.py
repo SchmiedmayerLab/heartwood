@@ -520,15 +520,27 @@ def console_token(cluster: Cluster, pod: str, username: str = "researcher-one") 
     return token
 
 
+def reviewed_operation(
+    cluster: Cluster, pod: str, token: str, operation: dict[str, Any], *, max_time: int = 60
+) -> tuple[int, Any]:
+    """Confirm the typed operation that control reviewed with this console token."""
+    status, review = request(
+        cluster, pod, "POST", f"{CONTROL}/v1/operations/proposals", token, operation
+    )
+    if status != 200:
+        return status, review
+    assert review["operation"] == operation
+    body = {"operation": operation, "proposal_sha256": review["proposal_sha256"]}
+    return request(cluster, pod, "POST", f"{CONTROL}/v1/operations", token, body, max_time=max_time)
+
+
 def operation(
     cluster: Cluster, pod: str, username: str, kind: str, project: str
 ) -> tuple[int, Any]:
     """Send a platform operation of a researcher in a project with a new console token."""
-    return request(
+    return reviewed_operation(
         cluster,
         pod,
-        "POST",
-        f"{CONTROL}/v1/operations",
         console_token(cluster, pod, username),
         {"kind": kind, "project": project},
         max_time=300,

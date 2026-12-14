@@ -127,6 +127,7 @@ export interface MemberSessionOffer {
    */
   effects: string[];
   operation: MemberSessionOperation;
+  proposal_sha256: string;
 }
 /**
  * A stop or deletion that names the member whose session it affects.

@@ -151,7 +151,7 @@ def test_the_values_mode_shows_the_projects_without_any_change(tmp_path: Path) -
 
 
 def _invite(platform: Platform, issuer: str) -> dict[str, Any]:
-    answer = platform.client.post("/v1/operations", json=_INVITE, headers=platform.console(issuer))
+    answer = platform.confirm(_INVITE, headers=platform.console(issuer))
     assert answer.status_code == 200, answer.text
     invitation = answer.json()["invitation"]
     assert isinstance(invitation, dict)
@@ -164,9 +164,8 @@ def test_open_invitations_show_safe_metadata_and_only_the_issuers_replace_offer(
     expired = _invite(platform, _OWNER)
     platform.now += timedelta(hours=73)
     revoked = _invite(platform, _OWNER)
-    response = platform.client.post(
-        "/v1/operations",
-        json={"kind": "invitation.revoke", "project": "demo", "invitation": revoked["id"]},
+    response = platform.confirm(
+        {"kind": "invitation.revoke", "project": "demo", "invitation": revoked["id"]},
         headers=platform.console(_OWNER),
     )
     assert response.status_code == 200
@@ -214,6 +213,17 @@ def test_only_an_administrator_sees_member_sessions_and_targeted_offers(
         for kind in ("session.stop", "session.delete")
     ]
     assert all(_id(_BOB) in offer["effects"][0] for offer in offers)
+    stop, _ = offers
+    confirmation = {key: stop[key] for key in ("operation", "proposal_sha256")}
+    receipt = platform.client.post(
+        "/v1/operations", headers=platform.console(subject), json=confirmation
+    ).json()
+    assert receipt["proposal_sha256"] == stop["proposal_sha256"]
+    applied = platform.journal.entries()[receipt["sequence"]]
+    accepted = platform.journal.entries()[applied["decision"]]
+    assert accepted["actor"] == _id(subject)
+    assert accepted["operation"] == stop["operation"]
+    assert accepted["proposal_sha256"] == stop["proposal_sha256"]
 
 
 def test_request_kinds_match_discovery_and_name_the_project_decider(platform: Platform) -> None:
@@ -278,9 +288,7 @@ def test_a_proposal_decides_as_the_operation_does_and_changes_nothing(
     before = _state(platform)
     proposed = _propose(platform, subject, operation)
     assert _state(platform) == before
-    applied = platform.client.post(
-        "/v1/operations", json=operation, headers=platform.console(subject)
-    )
+    applied = platform.confirm(operation, headers=platform.console(subject))
     assert proposed.status_code == applied.status_code
     if proposed.status_code != 200:
         assert proposed.json() == applied.json()
@@ -304,14 +312,16 @@ def test_a_proposal_states_the_effects_of_each_kind(platform: Platform) -> None:
     ]
 
 
-def test_a_proposal_refuses_a_stale_sign_in_and_other_kinds(platform: Platform) -> None:
+def test_a_proposal_refuses_a_stale_sign_in_and_allows_a_members_session(
+    platform: Platform,
+) -> None:
     before = _state(platform)
     stale = _propose(platform, _ADMIN, _ALLOCATE, auth_time=_STALE)
     assert stale.status_code == 403
     assert stale.json()["code"] == "sign-in-not-recent"
-    refused = _propose(platform, _OWNER, {"kind": "session.launch", "project": "demo"})
-    assert refused.status_code == 422
-    assert refused.json() == {"error": "the platform proposes no session.launch"}
+    offer = _propose(platform, _OWNER, {"kind": "session.launch", "project": "demo"})
+    assert offer.status_code == 200
+    assert offer.json()["proposal_sha256"]
     assert _state(platform) == before
 
 
@@ -346,16 +356,14 @@ def test_member_proposals_match_run_keep_the_named_target_and_roll_back(
     proposed = _propose(platform, subject, operation)
     assert _document(platform, _OWNER) == before
     assert platform.journal.entries() == journal
-    applied = platform.client.post(
-        "/v1/operations", json=operation, headers=platform.console(subject)
-    )
+    applied = platform.confirm(operation, headers=platform.console(subject))
     assert (
         proposed.status_code == applied.status_code == (200 if subject in (_OWNER, _ADMIN) else 403)
     )
     if proposed.status_code != 200:
         assert proposed.json() == applied.json()
         return
-    assert set(proposed.json()) == {"operation", "effects"}
+    assert set(proposed.json()) == {"operation", "effects", "proposal_sha256", "valid_until"}
     assert all(proposed.json()["operation"][field] == value for field, value in operation.items())
     effects = " ".join(proposed.json()["effects"])
     assert _INVITE["email"] not in effects
@@ -375,7 +383,7 @@ def test_a_replacement_proposal_preserves_the_code_and_only_its_issuer_can_rotat
     journal = platform.journal.entries()
     proposed = _propose(platform, _OWNER, operation)
     assert proposed.status_code == 200, proposed.text
-    assert set(proposed.json()) == {"operation", "effects"}
+    assert set(proposed.json()) == {"operation", "effects", "proposal_sha256", "valid_until"}
     assert proposed.json()["operation"] == operation
     assert invitation["code"] not in proposed.text
     assert _document(platform, _OWNER) == before
@@ -387,14 +395,10 @@ def test_a_replacement_proposal_preserves_the_code_and_only_its_issuer_can_rotat
     invitation = _invite(platform, _OWNER)
     operation["invitation"] = invitation["id"]
     denied = _propose(platform, _ADMIN, operation)
-    answer = platform.client.post(
-        "/v1/operations", json=operation, headers=platform.console(_ADMIN)
-    )
+    answer = platform.confirm(operation, headers=platform.console(_ADMIN))
     assert denied.status_code == answer.status_code == 404
     assert denied.json() == answer.json()
-    answer = platform.client.post(
-        "/v1/operations", json=operation, headers=platform.console(_OWNER)
-    )
+    answer = platform.confirm(operation, headers=platform.console(_OWNER))
     assert answer.status_code == 200
     replaced = answer.json()["invitation"]
     assert replaced["id"] == invitation["id"]
@@ -413,7 +417,8 @@ def test_a_project_added_to_the_chart_after_seeding_is_reserved(tmp_path: Path) 
     demo = ProjectSettings(id="demo", billing_attribution_ref="grant-demo", policy_ref="policy-1")
     administrators = frozenset({_ADMIN})
     original = Platform(tmp_path, chart_projects=(demo,), administrators=administrators)
-    assert _propose(original, _ADMIN, _CREATE).status_code == 200
+    reviewed = _propose(original, _ADMIN, _CREATE)
+    assert reviewed.status_code == 200
 
     fresh = ProjectSettings(id="fresh", billing_attribution_ref="chart-f", policy_ref="chart-p")
     restarted = Platform(tmp_path, chart_projects=(demo, fresh), administrators=administrators)
@@ -431,7 +436,9 @@ def test_a_project_added_to_the_chart_after_seeding_is_reserved(tmp_path: Path) 
     assert _state(restarted) == before
 
     applied = restarted.client.post(
-        "/v1/operations", json=_CREATE, headers=restarted.console(_ADMIN)
+        "/v1/operations",
+        headers=restarted.console(_ADMIN),
+        json={"operation": _CREATE, "proposal_sha256": reviewed.json()["proposal_sha256"]},
     )
     assert applied.status_code == proposed.status_code
     assert applied.json() == proposed.json()

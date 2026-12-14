@@ -142,13 +142,24 @@ access='urn:ietf:params:oauth:token-type:access_token'
 exchanged=post(realm+'/token',{'grant_type':'urn:ietf:params:oauth:grant-type:token-exchange',
  **client,'subject_token':signed_in['access_token'],'subject_token_type':access,
  'requested_token_type':access,'scope':'svc-control','audience':'heartwood-control'})
-request=urllib.request.Request(control+'/v1/operations',
- data=json.dumps({'kind':kind,'project':project}).encode(),
- headers={'Authorization':'Bearer '+exchanged['access_token'],
-  'Content-Type':'application/json'})
+operation={'kind':kind,'project':project}
+def send(path, body):
+ request=urllib.request.Request(control+path,data=json.dumps(body).encode(),
+  headers={'Authorization':'Bearer '+exchanged['access_token'],'Content-Type':'application/json'})
+ return opener.open(request,timeout=300)
 try:
- with opener.open(request,timeout=300) as response:
-  print(json.dumps({'status':response.status,'body':response.read().decode()}))
+ with send('/v1/operations/proposals',operation) as response:
+  review=json.load(response)
+ quote=review.get('proposal_sha256','')
+ if review.get('operation')!=operation or not re.fullmatch('[0-9a-f]{64}',quote):
+  sys.exit('control returned no review of the operation')
+ with send('/v1/operations',{'operation':operation,'proposal_sha256':quote}) as response:
+  receipt=json.load(response)
+  sequence=receipt.get('sequence')
+  if (receipt.get('proposal_sha256')!=quote or receipt.get('outcome')!='applied'
+      or type(sequence) is not int or sequence<0):
+   sys.exit('control returned no receipt for the confirmed operation')
+  print(json.dumps({'status':response.status,'body':json.dumps(receipt)}))
 except urllib.error.HTTPError as error:
  print(json.dumps({'status':error.code,'body':error.read().decode()}))
 """

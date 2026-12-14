@@ -23,6 +23,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
+from uuid import uuid4
 
 import console
 import pytest
@@ -33,6 +34,7 @@ from identity import (
     FIRST,
     KEYCLOAK,
     PLATFORM,
+    SECOND,
     SESSIONS,
     approve_device_code,
     console_token,
@@ -222,6 +224,62 @@ def test_a_change_without_a_terminal_is_refused_before_the_sign_in(
     assert status == 1, _shown(output)
     assert "standard input is not one. Nothing was changed." in output
     assert _VERIFICATION.search(output) is None
+
+
+def test_a_researcher_reviews_submits_and_finds_their_own_request(
+    cluster: Cluster, pod: str, terminal: str
+) -> None:
+    browser = Browser(cluster, pod, "researcher-two")
+    _served(browser)
+    project = f"requested-{uuid4().hex[:8]}"
+    status, output, _ = _platform(
+        cluster,
+        terminal,
+        browser,
+        "request",
+        "project.request",
+        project,
+        "--billing-attribution-ref",
+        "synthetic-billing",
+        "--policy-ref",
+        "synthetic-policy",
+    )
+    assert status == 0, _shown(output)
+    receipt = re.search(
+        r"Request ([0-9]+) is waiting for a decision \(operation ([0-9a-f-]+)\)\.", output
+    )
+    assert receipt is not None, _shown(output)
+    number, operation = receipt.groups()
+    try:
+        assert "An administrator decides this request." in output
+        assert "Proposal expires" in output
+        assert "Change sent to the platform:" in output
+        status, listed, _ = _platform(cluster, terminal, browser, "requests", "--own")
+        assert status == 0, _shown(listed)
+        assert f"{number}  project.request in {project}  operation {operation}" in listed
+        (entry,) = [item for item in _journal(cluster, pod) if item["operation_id"] == operation]
+        assert entry["actor"] == researcher(SECOND)
+        assert entry["channel"] == "cli"
+        assert entry["outcome"] == "waiting"
+        assert entry["session"] is None
+        assert entry["operation"] == {
+            "kind": "project.request",
+            "project": project,
+            "billing_attribution_ref": "synthetic-billing",
+            "policy_ref": "synthetic-policy",
+        }
+        assert re.fullmatch(r"[0-9a-f]{64}", entry["proposal_sha256"])
+    finally:
+        withdrawn, answer = request(
+            cluster,
+            pod,
+            "POST",
+            f"{CONTROL}/v1/requests/withdrawals",
+            console_token(cluster, pod, "researcher-two"),
+            {"operation_id": str(uuid4()), "target_operation_id": operation},
+        )
+        assert withdrawn == 200, answer
+        assert answer["request"]["state"] == "withdrawn"
 
 
 def test_the_command_line_lists_launches_stops_and_deletes_a_session(

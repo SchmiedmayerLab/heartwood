@@ -53,14 +53,18 @@ export const actionBody = (
       operation_id: operationId,
       target_operation_id: draft.request.operation_id,
     };
-  if (draft.mode === "session") return draft.offer.operation;
+  if (draft.mode === "session")
+    return {
+      operation: draft.offer.operation,
+      proposal_sha256: draft.offer.proposal_sha256,
+    };
   if (draft.mode === "request")
     return {
       operation_id: operationId,
       change: draft.change,
       proposal_sha256: proposalSha256,
     };
-  return draft.change;
+  return { operation: draft.change, proposal_sha256: proposalSha256 };
 };
 
 export const sessionOffers = (
@@ -186,10 +190,13 @@ export interface ReviewedProposal {
 const effectsSchema = z.object({
   effects: z.array(z.string().min(1)).min(1),
 });
-const requestProposalSchema = effectsSchema.extend({
-  deciding_role: z.enum(["owner", "administrator"]),
+const directProposalSchema = effectsSchema.extend({
   proposal_sha256: z.string().regex(/^[a-f0-9]{64}$/),
   valid_until: z.iso.datetime({ offset: true }),
+});
+
+const requestProposalSchema = directProposalSchema.extend({
+  deciding_role: z.enum(["owner", "administrator"]),
 });
 
 export const readProposal = (
@@ -229,9 +236,13 @@ export const readProposal = (
       validUntil: Date.parse(valid_until),
     };
   }
-  const parsed = effectsSchema.safeParse(body);
+  const parsed = directProposalSchema.safeParse(body);
   return parsed.success ?
-      { effects: parsed.data.effects, proposalSha256: null, validUntil: null }
+      {
+        effects: parsed.data.effects,
+        proposalSha256: parsed.data.proposal_sha256,
+        validUntil: Date.parse(parsed.data.valid_until),
+      }
     : null;
 };
 
@@ -271,6 +282,7 @@ export const confirmedOutcome = (
   operationId: string | null,
   body: unknown,
   unit: string,
+  proposalSha256: string | null,
 ): string | null => {
   if (draft.mode === "request") {
     const saved = submissionSchema.safeParse(body);
@@ -301,13 +313,16 @@ export const confirmedOutcome = (
   }
   if (draft.mode === "direct" && draft.change.kind === "member.remove") {
     const removal = memberRemovalReceipt.safeParse(body);
-    if (!removal.success) return null;
+    if (!removal.success || removal.data.proposal_sha256 !== proposalSha256)
+      return null;
     const { outcome, revoked } = removal.data;
     if (outcome === "applied" && revoked) return "The member was removed.";
     if (outcome === "failed" && !revoked) return pendingRevocationNotice;
     return null;
   }
-  if (!operationReceiptSchema.safeParse(body).success) return null;
+  const receipt = operationReceiptSchema.safeParse(body);
+  if (!receipt.success || receipt.data.proposal_sha256 !== proposalSha256)
+    return null;
   if (draft.mode === "session")
     return draft.offer.operation.kind === "session.stop" ?
         "The session stop was accepted."

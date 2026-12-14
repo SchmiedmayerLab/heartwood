@@ -193,7 +193,7 @@ class Platform:
                 platform_ca="-----BEGIN CERTIFICATE-----\n",
                 actor_key=_ACTOR_KEY,
             ),
-            self.registry.session_ids,
+            self.registry.node_reader_session_ids,
         )
         prices = prices or PriceSheet.model_validate_json(json.dumps(SYNTHETIC_PRICES))
         self.ledger = Ledger(directory / "control.sqlite3", prices.denomination, clock=lambda: _NOW)
@@ -268,7 +268,7 @@ class Platform:
             limits=project_limits,
         )
         self.journal = Journal(directory / "control.sqlite3")
-        # The time of platform requests and invitations, which tests move forward.
+        # The time of platform requests, invitations and session projections.
         self.now = _NOW
         self.invitations = Invitations(
             self.registry,
@@ -305,7 +305,7 @@ class Platform:
                 ),
                 prices,
                 self.ledger,
-                Projections(self.registry, pods, project_limits, _id, clock=lambda: _NOW),
+                Projections(self.registry, pods, project_limits, _id, clock=lambda: self.now),
                 clock=lambda: _NOW,
                 operators=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({OPERATOR})),
                 contexts=ServiceTokens(self.reviews.review, AUDIENCE, frozenset({_DATA, JOBS})),
@@ -318,6 +318,7 @@ class Platform:
                     _id,
                     self.requests,
                     self.invitations,
+                    pods,
                     clock=lambda: _NOW,
                 ),
             )
@@ -327,11 +328,24 @@ class Platform:
         """Launch a member's session and return the launch that its gateway Secret holds."""
         return self.launches.launch(subject, project).model_dump(mode="json")
 
-    def operate(self, subject: str, kind: str, project: str, **fields: object) -> Response:
-        """Send a platform operation with a console token of a person."""
+    def confirm(
+        self, operation: object, *, headers: dict[str, str] | list[tuple[str, str]] | None = None
+    ) -> Response:
+        """Review and confirm as a client, also exercising authorization on refused attempts."""
+        proposed = self.client.post("/v1/operations/proposals", json=operation, headers=headers)
+        if not proposed.is_success and proposed.status_code != 403:
+            return proposed
+        quote = proposed.json().get("proposal_sha256", "0" * 64)
         return self.client.post(
             "/v1/operations",
-            json={"kind": kind, "project": project, **fields},
+            json={"operation": operation, "proposal_sha256": quote},
+            headers=headers,
+        )
+
+    def operate(self, subject: str, kind: str, project: str, **fields: object) -> Response:
+        """Send a platform operation with a console token of a person."""
+        return self.confirm(
+            {"kind": kind, "project": project, **fields},
             headers=self.console(subject),
         )
 
@@ -499,9 +513,7 @@ def test_launch_outside_the_registry_is_refused_and_changes_nothing(
 def test_calls_need_an_accepted_token(platform: Platform, headers: dict[str, str]) -> None:
     operation = {"kind": "session.launch", "project": "demo"}
 
-    assert (
-        platform.client.post("/v1/operations", json=operation, headers=headers).status_code == 401
-    )
+    assert platform.confirm(operation, headers=headers).status_code == 401
     assert platform.client.get("/v1/projects", headers=headers).status_code == 401
     assert platform.client.get("/v1/launch-context", headers=headers).status_code == 401
     assert platform.keycloak.clients == {}
@@ -581,7 +593,9 @@ def test_deletion_before_key_creation_blocks_reservation_and_provisioning_on_rel
     assert response.status_code == 503
     assert "the session is being deleted" in response.text
     assert platform.ledger.held(holder) is None
-    assert platform.kubernetes.calls == kubernetes_calls
+    # The proposal and its confirmation each observe the gateway incarnation.
+    pod = f"/api/v1/namespaces/heartwood-sessions/pods/hw-gw-{session}"
+    assert platform.kubernetes.calls == [*kubernetes_calls, ("GET", pod), ("GET", pod)]
 
 
 def test_keycloak_failure_is_reported_as_an_unavailable_component(

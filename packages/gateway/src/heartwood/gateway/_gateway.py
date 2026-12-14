@@ -991,7 +991,7 @@ class SessionGateway:
                     if service is None
                     else service.replay_complete_reports()
                 )
-            signals.append(session_signals(events, session_id=session_id, served=served))
+            signals.append(session_signals(events, served=served))
         operations = self._operations
         return ActivityState(
             observed_at=operations.clock(),

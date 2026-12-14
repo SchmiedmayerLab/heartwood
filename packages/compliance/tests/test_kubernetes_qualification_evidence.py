@@ -520,9 +520,22 @@ def test_the_session_is_launched_with_a_console_token_of_its_researcher(
 
         def do_POST(self) -> None:
             body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            if self.path == "/v1/operations/proposals":
+                assert self.headers["Authorization"] == "Bearer control-token"
+                self._answer(200, {"operation": json.loads(body), "proposal_sha256": "a" * 64})
+                return
             if self.path == "/v1/operations":
                 operations.append((self.headers["Authorization"], json.loads(body)))
-                self._answer(200, {"session": "0123456789abcdef", "origin": "https://example"})
+                self._answer(
+                    200,
+                    {
+                        "session": "0123456789abcdef",
+                        "origin": "https://example",
+                        "proposal_sha256": "a" * 64,
+                        "outcome": "applied",
+                        "sequence": 1,
+                    },
+                )
                 return
             form = {name: values[0] for name, values in parse_qs(body).items()}
             if self.path == "/realm/login?session=1&tab=2":
@@ -607,7 +620,15 @@ def test_the_session_is_launched_with_a_console_token_of_its_researcher(
     assert launched == {**launch, "launch_requests": 1}
     assert len(sent) == 2
     # Only the complete input reached the pod, and the operation carried the exchanged token.
-    assert operations == [("Bearer control-token", {"kind": "session.launch", "project": "demo"})]
+    assert operations == [
+        (
+            "Bearer control-token",
+            {
+                "operation": {"kind": "session.launch", "project": "demo"},
+                "proposal_sha256": "a" * 64,
+            },
+        )
+    ]
     # The password and the client secret reach the pod on standard input alone.
     assert not any(
         secret in argument

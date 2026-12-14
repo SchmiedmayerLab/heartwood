@@ -14,10 +14,12 @@ import logging
 import ssl
 import termios
 import traceback
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs
+from uuid import UUID
 
 import httpcore
 import httpx
@@ -67,6 +69,13 @@ _REQUEST = {
     "current": None,
     "decisions": ["approve", "deny"],
 }
+_REQUEST_NOW = datetime(2026, 12, 14, 12, tzinfo=UTC)
+_REQUEST_DIGEST = "b" * 64
+_MEMBER = "r" + "a" * 32
+
+
+def _request_offer(kind: str, deciding_role: str = "administrator") -> dict[str, str]:
+    return {"kind": kind, "deciding_role": deciding_role}
 
 
 class _Keyring:
@@ -119,6 +128,36 @@ class _Platform:
         self.calls: list[tuple[str, str, str | None, bytes]] = []
         self.projection: Any = json.loads(json.dumps(_PROJECTION))
         self.requests: list[dict[str, Any]] = [dict(_REQUEST)]
+        self.own_requests: list[dict[str, Any]] = []
+        self.administration: dict[str, Any] = {
+            "schema_version": "heartwood.platform-administration.v1",
+            "observed_at": _REQUEST_NOW.isoformat(),
+            "researcher": _REQUEST["requester"],
+            "administrator": False,
+            "administration": True,
+            "unit": "USD",
+            "changes": [],
+            "request_kinds": [_request_offer("project.request")],
+            "projects": [
+                {
+                    "project_id": "demo",
+                    "role": "researcher",
+                    "members": [{"researcher": _MEMBER, "role": "researcher"}],
+                    "budgets": [],
+                    "changes": [],
+                    "invitations": [],
+                    "request_kinds": [
+                        _request_offer("member.invite", "owner"),
+                        _request_offer("member.remove", "owner"),
+                        _request_offer("role.set", "owner"),
+                        _request_offer("allocation.request"),
+                    ],
+                }
+            ],
+        }
+        self.proposal_updates: dict[str, Any] = {}
+        self.receipt_updates: dict[str, Any] = {}
+        self.submission_answer: httpx.Response | BaseException | None = None
         self.answer: httpx.Response | None = None
         # What an applied operation reported, which only the decision's answer carries.
         self.reported: dict[str, Any] = {}
@@ -141,15 +180,78 @@ class _Platform:
             return self.answer
         if request.url.path == "/api/projects":
             return httpx.Response(200, json=self.projection)
+        if request.url.path == "/api/administration":
+            return httpx.Response(200, json=self.administration)
+        if request.url.path == "/api/requests/proposals":
+            change = json.loads(request.content)["change"]
+            role = self.request_decider(change)
+            return httpx.Response(
+                200,
+                json={
+                    "schema_version": "heartwood.platform-change.v1",
+                    "kind": change["kind"],
+                    "project_id": change["project"],
+                    "change": change,
+                    "effects": ["A person reviews the requested change."],
+                    "deciding_role": role,
+                    "registry_revision": 3,
+                    "basis": {"decider": role},
+                    "proposed_at": _REQUEST_NOW.isoformat(),
+                    "valid_until": (_REQUEST_NOW + timedelta(minutes=15)).isoformat(),
+                    "proposal_sha256": _REQUEST_DIGEST,
+                    **self.proposal_updates,
+                },
+            )
         if request.url.path == "/api/requests":
+            if request.method == "POST":
+                if isinstance(self.submission_answer, BaseException):
+                    raise self.submission_answer
+                if self.submission_answer is not None:
+                    return self.submission_answer
+                body = json.loads(request.content)
+                change = body["change"]
+                role = self.request_decider(change)
+                return httpx.Response(
+                    200,
+                    json={
+                        **_REQUEST,
+                        "operation_id": body["operation_id"],
+                        "kind": change["kind"],
+                        "project_id": change["project"],
+                        "change": change,
+                        "deciding_role": role,
+                        "basis": {"decider": role},
+                        "channel": "cli",
+                        "session": None,
+                        **self.receipt_updates,
+                    },
+                )
+            if request.url.params.get("own") == "true":
+                return httpx.Response(200, json={"requests": self.own_requests})
             return httpx.Response(200, json={"requests": self.requests})
         if request.url.path == "/api/operations":
-            return httpx.Response(200, json={"sequence": 4, "outcome": "accepted"})
+            return httpx.Response(
+                200, json={"sequence": 4, "outcome": "applied", "proposal_sha256": "a" * 64}
+            )
         if request.url.path == "/api/requests/7/decision":
             decision = json.loads(request.content)["decision"]
             state = "applied" if decision == "approve" else "denied"
             return httpx.Response(200, json={**_REQUEST, "state": state, **self.reported})
         return httpx.Response(404, json={"error": "not found"})
+
+    def request_decider(self, change: dict[str, str]) -> str:
+        if change["kind"] == "project.request":
+            offers = self.administration["request_kinds"]
+        else:
+            project = next(
+                item
+                for item in self.administration["projects"]
+                if item["project_id"] == change["project"]
+            )
+            offers = project["request_kinds"]
+        return str(
+            next(offer["deciding_role"] for offer in offers if offer["kind"] == change["kind"])
+        )
 
     def _provider(self, request: httpx.Request) -> httpx.Response:
         name = request.url.path.rsplit("/", 1)[-1]
@@ -259,6 +361,339 @@ def _run(
     )
 
 
+@pytest.fixture
+def request_console(platform: _Platform, monkeypatch: pytest.MonkeyPatch) -> _Platform:
+    monkeypatch.setattr(
+        "heartwood.cli._platform.datetime", SimpleNamespace(now=lambda _: _REQUEST_NOW)
+    )
+    return platform
+
+
+@pytest.mark.parametrize(
+    ("kind", "project", "arguments", "fields", "decider"),
+    [
+        (
+            "project.request",
+            "new-project",
+            ("--billing-attribution-ref", "grant-1", "--policy-ref", "policy-1"),
+            {"billing_attribution_ref": "grant-1", "policy_ref": "policy-1"},
+            "An administrator",
+        ),
+        (
+            "member.invite",
+            "demo",
+            ("--email", "invitee@example.test", "--role", "researcher"),
+            {"email": "invitee@example.test", "role": "researcher"},
+            "A project owner",
+        ),
+        (
+            "member.remove",
+            "demo",
+            ("--researcher", _MEMBER),
+            {"researcher": _MEMBER},
+            "A project owner",
+        ),
+        (
+            "role.set",
+            "demo",
+            ("--researcher", _MEMBER, "--role", "owner"),
+            {"researcher": _MEMBER, "role": "owner"},
+            "A project owner",
+        ),
+        (
+            "allocation.request",
+            "demo",
+            ("--category", "compute", "--amount", "4.2500"),
+            {"category": "compute", "amount": "4.2500"},
+            "An administrator",
+        ),
+    ],
+)
+def test_a_request_submits_only_the_reviewed_change_with_one_operation_id(
+    request_console: _Platform,
+    terminal: _Terminal,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    project: str,
+    arguments: tuple[str, ...],
+    fields: dict[str, str],
+    decider: str,
+) -> None:
+    assert _run("request", kind, project, *arguments, "--ephemeral") == 0
+    assert [(method, path) for method, path, _, _ in request_console.calls] == [
+        ("GET", "/api/administration"),
+        ("POST", "/api/requests/proposals"),
+        ("POST", "/api/requests"),
+    ]
+    [(proposal_path, proposal_body), (submit_path, submit_body)] = request_console.posts()
+    assert (proposal_path, submit_path) == ("/api/requests/proposals", "/api/requests")
+    change = {"kind": kind, "project": project, **fields}
+    assert json.loads(proposal_body) == {"change": change}
+    operation_id = json.loads(submit_body)["operation_id"]
+    assert str(UUID(operation_id, version=4)) == operation_id
+    assert json.loads(submit_body) == {
+        "operation_id": operation_id,
+        "change": change,
+        "proposal_sha256": _REQUEST_DIGEST,
+    }
+    [(_, review)] = terminal.before_prompt
+    assert f"{decider} decides this request." in review
+    assert "A person reviews the requested change." in review
+    assert "Proposal expires" in review
+    rendered_change = review.split("Change sent to the platform: ", 1)[1].splitlines()[0]
+    assert json.loads(rendered_change) == change
+    assert terminal.flushes == [0]
+    assert capsys.readouterr().out == (
+        f"Request 7 is waiting for a decision (operation {operation_id}).\n"
+    )
+
+
+def _request_allocation() -> int:
+    return _run("request", "allocation.request", "demo", "--category", "compute", "--amount", "5")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("project.request", "bad/project", "--billing-attribution-ref", "ref", "--policy-ref", "p"),
+        ("project.request", "valid", "--billing-attribution-ref", "bad ref", "--policy-ref", "p"),
+        ("member.invite", "demo", "--email", "someone", "--role", "owner"),
+        ("member.invite", "demo", "--email", "a@example.test", "--role", "administrator"),
+        ("member.remove", "demo", "--researcher", "username"),
+        ("allocation.request", "demo", "--category", "compute", "--amount", "1e3"),
+        ("allocation.request", "demo", "--category", "compute", "--amount=-1"),
+        ("allocation.request", "demo", "--category", "storage", "--amount", "1"),
+        ("session.delete", "demo"),
+    ],
+)
+def test_invalid_request_inputs_are_refused_before_authentication(
+    platform: _Platform,
+    args: tuple[str, ...],
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        _run("request", *args)
+    assert exited.value.code == 2
+    assert platform.device_forms == []
+    assert platform.calls == []
+
+
+def test_a_request_needs_a_terminal_before_authentication(
+    platform: _Platform,
+    terminal: _Terminal,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    terminal.terminal = False
+    assert _request_allocation() == 1
+    assert "standard input is not one" in capsys.readouterr().err
+    assert platform.keyring.calls == []
+    assert platform.device_forms == []
+    assert platform.calls == []
+
+
+def test_direct_change_availability_does_not_offer_a_request(
+    request_console: _Platform,
+    terminal: _Terminal,
+) -> None:
+    project = request_console.administration["projects"][0]
+    project.update(changes=["allocation.set"], request_kinds=[])
+    assert _request_allocation() == 1
+    assert request_console.posts() == []
+    assert terminal.before_prompt == []
+
+
+def test_a_member_request_accepts_the_administrator_fallback(
+    request_console: _Platform, terminal: _Terminal
+) -> None:
+    offers = request_console.administration["projects"][0]["request_kinds"]
+    next(item for item in offers if item["kind"] == "member.remove")["deciding_role"] = (
+        "administrator"
+    )
+    assert _run("request", "member.remove", "demo", "--researcher", _MEMBER) == 0
+    [(_, review)] = terminal.before_prompt
+    assert "An administrator decides this request." in review
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"kind": "role.set"},
+        {"project_id": "other"},
+        {
+            "change": {
+                "kind": "allocation.request",
+                "project": "demo",
+                "category": "compute",
+                "amount": 5,
+            }
+        },
+        {
+            "change": {
+                "kind": "allocation.request",
+                "project": "demo",
+                "category": "compute",
+                "amount": "5",
+                "extra": True,
+            }
+        },
+        {"deciding_role": "owner"},
+        {"deciding_role": "researcher"},
+        {"effects": []},
+        {"effects": ["  "]},
+        {"proposal_sha256": "B" * 64},
+        {"valid_until": "2026-12-14T12:15:00"},
+        {
+            "valid_until": _REQUEST_NOW.isoformat(),
+            "proposed_at": (_REQUEST_NOW - timedelta(minutes=1)).isoformat(),
+        },
+    ],
+)
+def test_an_unusable_request_proposal_is_refused_before_confirmation(
+    request_console: _Platform,
+    terminal: _Terminal,
+    update: dict[str, Any],
+) -> None:
+    request_console.proposal_updates.update(update)
+    assert _request_allocation() == 1
+    assert [path for path, _ in request_console.posts()] == ["/api/requests/proposals"]
+    assert terminal.before_prompt == []
+
+
+def test_a_declined_request_is_never_submitted(
+    request_console: _Platform,
+    terminal: _Terminal,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    terminal.answers = ["no\n"]
+    request_console.proposal_updates["effects"] = [f"Review\x1b[31m {_TOKEN}"]
+    assert _request_allocation() == 0
+    assert [path for path, _ in request_console.posts()] == ["/api/requests/proposals"]
+    [(_, review)] = terminal.before_prompt
+    assert "\\x1b[31m [redacted]" in review
+    assert "\x1b" not in review
+    assert _TOKEN not in review
+    assert "Nothing was submitted." in capsys.readouterr().out
+
+
+def test_a_request_that_expires_at_the_prompt_is_never_submitted(
+    request_console: _Platform,
+    terminal: _Terminal,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    times = iter([_REQUEST_NOW, _REQUEST_NOW + timedelta(minutes=15)])
+    monkeypatch.setattr(
+        "heartwood.cli._platform.datetime", SimpleNamespace(now=lambda _: next(times))
+    )
+    assert _request_allocation() == 1
+    assert [path for path, _ in request_console.posts()] == ["/api/requests/proposals"]
+    assert len(terminal.before_prompt) == 1
+
+
+@pytest.mark.usefixtures("terminal")
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"request": True},
+        {"operation_id": "different"},
+        {"project_id": "other"},
+        {"kind": "allocation.set"},
+        {"channel": "console"},
+        {"status": "completed"},
+        {"state": "applied"},
+        {"requester": _MEMBER},
+        {"deciding_role": "owner"},
+        {"change": {}},
+        {"basis": {}},
+        {"stale": True},
+    ],
+)
+def test_a_mismatched_receipt_names_the_original_operation_without_retrying(
+    request_console: _Platform,
+    capsys: pytest.CaptureFixture[str],
+    update: dict[str, Any],
+) -> None:
+    request_console.receipt_updates.update(update)
+    assert _request_allocation() == 1
+    _assert_unconfirmed(request_console, capsys)
+
+
+@pytest.mark.usefixtures("terminal")
+def test_an_integer_in_the_receipt_does_not_match_a_reviewed_boolean(
+    request_console: _Platform, capsys: pytest.CaptureFixture[str]
+) -> None:
+    request_console.proposal_updates["basis"] = {"project_exists": False}
+    request_console.receipt_updates["basis"] = {"project_exists": 0}
+
+    assert (
+        _run(
+            "request",
+            "project.request",
+            "new-project",
+            "--billing-attribution-ref",
+            "grant-1",
+            "--policy-ref",
+            "policy-1",
+        )
+        == 1
+    )
+    _assert_unconfirmed(request_console, capsys)
+
+
+@pytest.mark.usefixtures("terminal")
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.ReadTimeout("response lost"),
+        httpx.Response(408),
+        httpx.Response(502, json={"error": "connection lost"}),
+        httpx.Response(200, json={"unexpected": "reply"}),
+        httpx.Response(303, headers={"location": "https://elsewhere.example.test/"}),
+        KeyboardInterrupt(),
+    ],
+)
+def test_an_ambiguous_reply_names_the_original_operation_without_retrying(
+    request_console: _Platform,
+    capsys: pytest.CaptureFixture[str],
+    answer: httpx.Response | BaseException,
+) -> None:
+    request_console.submission_answer = answer
+    assert _request_allocation() == (130 if isinstance(answer, KeyboardInterrupt) else 1)
+    _assert_unconfirmed(request_console, capsys)
+
+
+def _assert_unconfirmed(platform: _Platform, capsys: pytest.CaptureFixture[str]) -> None:
+    assert [path for path, _ in platform.posts()] == ["/api/requests/proposals", "/api/requests"]
+    operation_id = json.loads(platform.posts()[1][1])["operation_id"]
+    output = capsys.readouterr()
+    assert str(UUID(operation_id, version=4)) == operation_id
+    assert f"submission is unconfirmed for operation {operation_id}." in output.err
+    assert "heartwood platform requests --own" in output.err
+    assert output.out == ""
+
+
+@pytest.mark.usefixtures("terminal")
+def test_a_stale_proposal_refusal_does_not_retry(
+    request_console: _Platform,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request_console.submission_answer = httpx.Response(409, json={"error": "the proposal is stale"})
+    assert _request_allocation() == 1
+    assert [path for path, _ in request_console.posts()] == [
+        "/api/requests/proposals",
+        "/api/requests",
+    ]
+    assert "the proposal is stale" in capsys.readouterr().err
+
+
+def test_own_waiting_requests_list_recovery_operation_ids(
+    platform: _Platform,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    platform.own_requests = [{**_REQUEST, "operation_id": "own-operation", "decisions": []}]
+    assert _run("requests", "--own") == 0
+    assert "operation own-operation" in capsys.readouterr().out
+    assert [(method, path) for method, path, _, _ in platform.calls] == [("GET", "/api/requests")]
+
+
 def test_projects_list_roles_states_and_offers_with_the_console_scope_alone(
     platform: _Platform, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -329,7 +764,15 @@ def test_a_change_prints_the_offered_proposal_and_sends_it_unchanged_after_confi
     for effect in offer["effects"]:
         assert f"  - {effect}\n" in shown
     assert f"Operation sent to the platform: {operation}\n" in shown
-    assert platform.posts() == [("/api/operations", operation.encode())]
+    assert platform.posts() == [
+        (
+            "/api/operations",
+            json.dumps(
+                {"operation": offer["operation"], "proposal_sha256": offer["proposal_sha256"]},
+                separators=(",", ":"),
+            ).encode(),
+        )
+    ]
 
 
 def test_a_declined_change_sends_nothing(
@@ -396,6 +839,9 @@ def test_no_platform_command_offers_a_confirmation_flag(platform: _Platform) -> 
         assert not any("yes" in option or option == "-y" for option in options), name
     with pytest.raises(SystemExit) as exited:
         _run("decide", "7", "approve", "--yes")
+    assert exited.value.code == 2
+    with pytest.raises(SystemExit) as exited:
+        _run("request", "member.remove", "demo", "--researcher", _MEMBER, "--yes")
     assert exited.value.code == 2
     assert platform.calls == []
 
@@ -486,6 +932,18 @@ def test_a_stale_request_is_not_approved(
 @pytest.mark.parametrize(
     ("answer", "message"),
     [
+        (
+            httpx.Response(
+                200, json={"outcome": "applied", "sequence": 4, "proposal_sha256": "b" * 64}
+            ),
+            "unusable receipt",
+        ),
+        (
+            httpx.Response(
+                200, json={"outcome": "applied", "sequence": True, "proposal_sha256": "a" * 64}
+            ),
+            "unusable receipt",
+        ),
         (httpx.ReadTimeout("slow"), "did not arrive; the change may still complete"),
         (httpx.ReadError("reset"), "did not arrive; the change may still complete"),
         (httpx.RemoteProtocolError("closed"), "did not arrive; the change may still complete"),

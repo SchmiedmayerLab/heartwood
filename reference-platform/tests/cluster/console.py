@@ -110,7 +110,18 @@ def change(
     return status, answer
 
 
-def submit_launch(browser: Browser, operation: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
+def review(browser: Browser, operation: dict[str, Any]) -> dict[str, Any]:
+    """Build the confirmation for the operation control reviewed."""
+    status, proposal = change(browser, "/api/operations/proposals", operation, csrf=csrf(browser))
+    assert status == 200, status
+    assert proposal["operation"] == operation
+    assert proposal["effects"]
+    return {"operation": operation, "proposal_sha256": proposal["proposal_sha256"]}
+
+
+def submit_launch(
+    browser: Browser, confirmation: dict[str, Any]
+) -> tuple[int, dict[str, Any] | None]:
     """Submit a launch once. The caller follows the projection if it gets no launch result."""
     status, _, text = fetch(
         browser,
@@ -121,7 +132,7 @@ def submit_launch(browser: Browser, operation: dict[str, Any]) -> tuple[int, dic
             f"Origin: {CONSOLE}",
             f"X-Heartwood-CSRF: {csrf(browser)}",
         ),
-        body=json.dumps(operation),
+        body=json.dumps(confirmation),
         # Let the console's 60-second control timeout and the route's 90-second
         # deadline answer before curl gives up. The kubectl runner allows 300 seconds.
         max_time=120,
@@ -132,6 +143,8 @@ def submit_launch(browser: Browser, operation: dict[str, Any]) -> tuple[int, dic
     assert status == 200, (status, text[:300])
     answer = json.loads(text)
     assert isinstance(answer, dict)
+    assert answer.get("proposal_sha256") == confirmation["proposal_sha256"]
+    assert answer.get("outcome") == "applied"
     return status, answer
 
 

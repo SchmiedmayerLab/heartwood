@@ -34,6 +34,7 @@ from heartwood.gateway._session_projection import (
     ProjectionOutsideOperationActionDetails,
     ProjectionOutsideResultActionDetails,
     project_session,
+    project_session_activity,
 )
 from heartwood.schemas import PlatformOperationObservation
 from heartwood.session import EventKind, SessionEvent
@@ -101,6 +102,7 @@ def test_outside_review_uses_shared_action_group(proposal: ExternalActionProposa
         _source(proposal),
         _event(ExternalActionRecord(phase="proposed", proposal=proposal), 1),
     )
+    assert project_session_activity(events)[1] == (1,)
     projection = project_session(events, session_id="synthetic-session")
     assert projection.pending_approval is not None
     assert projection.pending_approval.group_id == proposal.group_id
@@ -386,6 +388,7 @@ def test_outside_review_closed_before_dispatch_is_not_pending_or_uncertain(
     final = _event(closed, len(events)).model_copy(
         update={"occurred_at": proposal.expires_at.isoformat()}
     )
+    assert project_session_activity((*events, final))[1] == ()
     projection = project_session((*events, final), session_id="synthetic-session")
     assert projection.pending_approval is None
     action = projection.actions[-1]
@@ -402,6 +405,7 @@ def test_outside_review_closed_before_dispatch_is_not_pending_or_uncertain(
         ("unknown", "outcome-unknown"),
         ("submitted", "succeeded"),
         ("denied", "rejected"),
+        ("expired", "failed"),
     ],
 )
 def test_result_release_has_independent_review_and_delivery_outcome(
@@ -446,16 +450,18 @@ def test_result_release_has_independent_review_and_delivery_outcome(
         proposal_sha256=release.sha256,
     )
     phases = ["proposed"]
-    if phase != "proposed":
-        phases.append("denied" if phase == "denied" else "submitting")
-    if phase in {"submitted", "unknown"}:
+    if phase in {"denied", "expired"}:
         phases.append(phase)
+    elif phase != "proposed":
+        phases.append("submitting")
+        if phase != "submitting":
+            phases.append(phase)
     for current in phases:
         record = ExternalResultRecord.model_validate(
             {
                 "phase": current,
                 "proposal": release,
-                "decision": None if current == "proposed" else release_decision,
+                "decision": None if current in {"proposed", "expired"} else release_decision,
             }
         )
         events.append(
@@ -464,7 +470,7 @@ def test_result_release_has_independent_review_and_delivery_outcome(
                 session_id="synthetic-session",
                 sequence=len(events),
                 kind=EventKind.EXTERNAL_RESULT_RECORDED,
-                occurred_at=_NOW.isoformat(),
+                occurred_at=(release.expires_at if current == "expired" else _NOW).isoformat(),
                 payload={"record": record.model_dump(mode="json")},
             )
         )
@@ -477,8 +483,10 @@ def test_result_release_has_independent_review_and_delivery_outcome(
     if phase == "proposed":
         assert projected.pending_approval is not None
         assert projected.pending_approval.group_id == release.group_id
+        assert project_session_activity(tuple(events))[1] == (4,)
     else:
         assert projected.pending_approval is None
+        assert project_session_activity(tuple(events))[1] == ()
     if phase == "submitted":
         assert action.outcome is not None
         assert action.outcome.result is not None

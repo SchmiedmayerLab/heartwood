@@ -70,6 +70,7 @@ class MemberSessionOperation(_AdministrationRecord):
 class MemberSessionOffer(_AdministrationRecord):
     """A session operation with its effects, offered to an administrator."""
 
+    proposal_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     operation: MemberSessionOperation
     effects: Annotated[
         tuple[Annotated[str, Field(min_length=1, max_length=512)], ...],

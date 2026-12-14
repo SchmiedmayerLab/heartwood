@@ -138,6 +138,18 @@ class Kubernetes:
             response.raise_for_status()
         return response.status_code == httpx.codes.NOT_FOUND
 
+    def delete_pod_if_uid(self, name: str, namespace: str, uid: str) -> bool:
+        """Delete this incarnation of a pod or report that it is gone."""
+        response = self._client.request(
+            "DELETE",
+            f"{_collection('Pod', namespace)}/{name}",
+            json={"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid}},
+        )
+        if response.status_code in {httpx.codes.CONFLICT, httpx.codes.NOT_FOUND}:
+            return False
+        response.raise_for_status()
+        return True
+
     def review_token(self, token: str, audience: str) -> dict[str, Any]:
         """Return the status of a TokenReview of a token for one audience."""
         response = self._client.post(

@@ -148,7 +148,7 @@ At each start the service revokes the session of every subject who is no longer 
 
 #### Platform Operations
 
-`POST /v1/operations` takes one platform operation as JSON, with its `kind` and the `project`.
+`POST /v1/operations` takes `{"operation": ..., "proposal_sha256": ...}`. The operation names its `kind` and `project`.
 The caller sends a Keycloak access token that the console client `heartwood-console` obtained by token exchange for `heartwood-control`; the token names the person, and the operation names the project.
 The service decides each operation from the registry and the kind of token alone:
 
@@ -170,16 +170,18 @@ Otherwise the service answers HTTP 403 with the `code` `sign-in-not-recent` and 
 The console asks once more after a refresh when the new token carries a later sign-in time, so one browser attempt can write two entries.
 A decision is first checked for who may decide.
 A refused operation answers HTTP 403 with the reason, an operation on a researcher, project or session that does not exist HTTP 404, a `project.create` of an existing project HTTP 409, and an invalid operation HTTP 422.
-An operation that is carried out answers the `sequence` and the `outcome` of its newest journal entry; `session.launch` adds the `session` and its `origin`, and `member.remove` adds `revoked`.
+An operation that is carried out answers the confirmed `proposal_sha256` and the `sequence` and `outcome` of its newest journal entry; `session.launch` adds the `session` and its `origin`, and `member.remove` adds `revoked`.
 When the revocation fails, `revoked` is `false` and the outcome `failed`; the next start completes it, and so does a repeated `member.remove` of the former member by an owner or an administrator.
-`POST /v1/operations/proposals` accepts `project.create` and `allocation.set` and returns the exact `operation` with its `effects`.
-It applies the same authorization, recent sign-in and registry checks as the operation, and rolls the transaction back without applying or journaling the change.
+`POST /v1/operations/proposals` returns the typed `operation`, its `effects`, a `proposal_sha256` and a `valid_until` time. Session offers in the project and administration documents also carry the digest.
+It applies the same authorization, recent sign-in and registry checks as the operation, and retains the review for confirmation. Control checks the caller, interface, operation, effects and reviewed state before consuming the digest in the transaction that records the decision. An expired, changed or already used review requires a new proposal.
 
 `session.stop` deletes the gateway's route, Service and pod, as [Hosted Gateways](#hosted-gateways) describes, and removes the session's gateway Secret and its redirect URI; the volume claim, the namespace, the keys and the reservation stay, and the next launch writes the Secret and the redirect URI again.
 `session.delete` also removes the volume claim.
 `member.remove` deletes the membership and marks the member's session in the project for revocation in one transaction, then revokes the session: it removes the namespace with the OpenShell gateway and the sandboxes, which deletes the member's session workspace in that project, settles and deletes the LiteLLM keys, deletes the gateway Secret and ServiceAccount, removes the redirect URI and deletes the session record.
 The removal, and the revocation at start, delete the gateway's pod, route, Service and volume claim `hw-home-<session>` with it.
-A launch checks the membership under the session's lock, so a launch that saw the membership before the removal is revoked after it.
+Removal holds the session lock from confirmation through cleanup, so it revokes a launch already admitted under the old membership.
+A session awaiting revocation cannot supply a launch context or act on platform requests, including after the member rejoins.
+A member who rejoins can start a new session once the old session has been revoked.
 Keycloak still issues and accepts the former member's exchanged tokens until they expire, because it does not consult the registry; the control, data and job services check membership with the registry on every call and refuse them.
 
 #### Hosted Gateways
@@ -268,6 +270,7 @@ The service reads each session's state from its gateway pod:
 
 A failed gateway can recover on its own, for example when its image becomes available, and then reports its state again.
 The projection offers `session.launch` without a session and for a stopped one, `session.delete` for every session, and `session.stop` for a session that is neither stopped nor stopping; each offer carries its effects for the console to show before the person confirms it.
+For a session marked for revocation, the projection keeps the session identifier and available cleanup operations, hides the gateway origin and omits the launch offer.
 
 #### Platform Requests
 
@@ -330,8 +333,10 @@ Decision, withdrawal and expiry remove the address from the stored request and i
 Removed values are overwritten in the database file.
 The issuer can submit `invitation.replace` with the project and invitation identifier while they retain owner or administrator access.
 For an open invitation, the operation invalidates the previous code and returns the replacement once, with the same identifier, recipient, role and expiry.
-In the response to `invitation.replace`, only the issuer with current authority receives HTTP 409 if the invitation was already redeemed.
-Other callers with permission to manage members receive the same HTTP 404 as for a missing, expired or revoked invitation.
+In the response to `invitation.replace`, only the issuer with current authority receives HTTP 409 with the already-redeemed reason.
+This includes confirmation of an unexpired replacement review when the reviewed code was redeemed in the meantime.
+When reviewing a replacement, other callers with permission to manage members receive the same HTTP 404 as for a missing, expired or revoked invitation.
+Confirmation with a mismatched or expired review returns the ordinary stale-proposal response.
 An invitation is valid for `control.invitations.lifetimeHours`, 72 by default.
 `invitation.revoke` with the `invitation` identifier revokes an open invitation of the project, for its owners and administrators, and `GET /v1/projects/{project}/invitations` lists the open ones to them with their identifier, role, `email_bound`, inviter and expiry, without codes or addresses.
 
@@ -380,6 +385,7 @@ These entries omit the recipient address and the code.
 A refused redemption uses the outcome `refused`.
 An invitation that nobody redeems before its lifetime ends uses the outcome `expired`.
 A submitted request has an entry with the outcome `waiting`, whose sequence is the request's identifier in `POST /v1/requests/{request}/decision`; its decision, withdrawal or expiry appends an entry with the outcome of the applied operation, `denied`, `withdrawn` or `expired`, whose `request` names it.
+For a confirmed direct operation, the initial applied or accepted entry carries its `proposal_sha256`. A completion names the accepted entry in `decision`.
 The `proposal_sha256` of a waiting entry is the SHA-256 digest of the canonical JSON of the request's `heartwood.platform-change.v1`, with an invitation's email address replaced by its keyed digest; it is not the digest that a Heartwood gateway computes over its own review record, and the journal entry and the gateway's records are linked by `operation_id` and `session`.
 Project, role and allocation changes commit with one entry with the outcome `applied`.
 A member removal and a session operation commit an entry with the outcome `accepted` before they act, with the membership removal in the same transaction, and then append a second entry whose `decision` is the sequence of the first and whose outcome is `applied`, `refused` or `failed`.
@@ -413,7 +419,7 @@ A Heartwood gateway reaches its MCP endpoint as the planning service of its `[pl
 | `POST /v1/projects/{project}/client-secret` | Platform operator | A new secret of the project client, generated by Keycloak and written to the gateway Secrets of the members' sessions; the reply lists the rewritten sessions and those that could not be prepared, see [Recovery and Client Secret Rotation](#recovery-and-client-secret-rotation) |
 | `GET /v1/launch-context` | Heartwood gateway | The launch context of the researcher and project that the token names |
 | `POST /v1/operations` | Platform console | Apply one platform operation, see [Platform Operations](#platform-operations) |
-| `POST /v1/operations/proposals` | Platform console | Review the operation and effects of project creation or an allocation change |
+| `POST /v1/operations/proposals` | Platform console | Review a direct operation and its effects |
 | `GET /v1/projects` | Platform console | The caller's own projects and sessions, see [Session States](#session-states) |
 | `GET /v1/administration` | Platform console | Projects visible to the caller, with member roles, budgets and offered changes |
 | `GET /v1/journal` | Platform console | The operation journal, to administrators |
