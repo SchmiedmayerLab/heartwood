@@ -19,7 +19,7 @@
     "license:check": "node scripts/check-licenses.mjs",
     "lint": "eslint .",
     "preview": "vite preview --host 127.0.0.1",
-    "screenshots:docs": "npm run build && npm run build:console && node scripts/smoke-reference-analysis.cjs --screenshot-dir ../../documentation/assets/screenshots",
+    "screenshots:docs": "npm run build && npm run build:console && node scripts/smoke-reference-analysis.cjs --documentation-screenshots --screenshot-dir ../../documentation/assets/screenshots",
     "test": "vitest run --coverage",
     "test:e2e": "npm run build && npm run build:console && playwright test",
     "test:gateway": "node scripts/smoke-gateway.cjs",

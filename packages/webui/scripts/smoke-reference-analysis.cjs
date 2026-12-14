@@ -15,6 +15,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { chromium, expect } = require("@playwright/test");
 const { writeBrowserFrame } = require("./browser-frame.ts");
+const { publishScreenshots } = require("./screenshot-output.ts");
 
 const packageRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(packageRoot, "../..");
@@ -33,6 +34,7 @@ const screenshotDirectory =
   screenshotOption === null ? null : (
     path.resolve(process.cwd(), screenshotOption)
   );
+let referenceScreenshotDirectory = null;
 const desktopViewport = { height: 1024, width: 1440 };
 const cohortPrompt =
   "Build the synthetic target-condition cohort for concept 201826 with the " +
@@ -60,6 +62,24 @@ let launchLinksUsed = 0;
 let capability = "";
 let runtimeEnvironment;
 
+const referenceScenes = [
+  "browser-specialists.png",
+  "browser-action-settings.png",
+  "browser-action-review.png",
+  "browser-conversation.png",
+  "browser-files.png",
+  "browser-changes.png",
+];
+
+const syntheticScenes = [
+  "browser-reasoning-effort-settings.png",
+  "browser-agent-view.png",
+  "browser-view-control-review.png",
+  "browser-session-end-warning.png",
+  "console-projects.png",
+  "console-project-administration.png",
+];
+
 main().catch((error) => {
   console.error(error);
   if (logs.length) console.error(logs.join(""));
@@ -68,81 +88,80 @@ main().catch((error) => {
 
 async function main() {
   const syntheticOnly = process.argv.includes("--synthetic-screenshots-only");
-  if (syntheticOnly && screenshotDirectory === null) {
-    throw new Error(
-      "--synthetic-screenshots-only requires a screenshot directory",
-    );
+  const includeSynthetic =
+    syntheticOnly || process.argv.includes("--documentation-screenshots");
+  if (includeSynthetic && screenshotDirectory === null) {
+    throw new Error("Documentation screenshots require a screenshot directory");
   }
-  if (screenshotDirectory !== null) {
-    generateSyntheticScreenshots();
+  if (!syntheticOnly) checkReferencePrerequisites();
+  if (screenshotDirectory === null) {
+    await runReferenceAnalysis();
+    return;
   }
-  if (!syntheticOnly) await runReferenceAnalysis();
-}
 
-function generateSyntheticScreenshots() {
-  const scenes = [
-    "browser-reasoning-effort-settings.png",
-    "browser-agent-view.png",
-    "browser-view-control-review.png",
-    "browser-session-end-warning.png",
-    "console-projects.png",
-    "console-project-administration.png",
-  ];
   const captureRoot = fs.mkdtempSync(
     path.join(os.tmpdir(), "heartwood-screenshots-"),
   );
   try {
-    const result = spawnSync(
-      process.execPath,
-      [
-        require.resolve("@playwright/test/cli"),
-        "test",
-        "--grep",
-        "@documentation-screenshot",
-        "--workers",
-        "1",
-        "--output",
-        path.join(captureRoot, "test-results"),
-      ],
-      {
-        cwd: packageRoot,
-        env: {
-          ...process.env,
-          HEARTWOOD_DOCUMENTATION_SCREENSHOTS: captureRoot,
-        },
-        stdio: "inherit",
-      },
-    );
-    if (result.error) throw result.error;
-    if (result.status !== 0) {
-      throw new Error("Synthetic documentation screenshot capture failed");
+    const scenes = [];
+    if (!syntheticOnly) {
+      referenceScreenshotDirectory = captureRoot;
+      await runReferenceAnalysis();
+      scenes.push(...referenceScenes);
     }
-
-    const screenshots = scenes.flatMap((scene) =>
+    if (includeSynthetic) {
+      generateSyntheticScreenshots(captureRoot);
+      scenes.push(...syntheticScenes);
+    }
+    const filenames = scenes.flatMap((scene) =>
       ["light", "dark"].map((theme) =>
         scene.replace(/\.png$/u, `-${theme}.png`),
       ),
     );
-    for (const filename of screenshots) {
-      if (fs.statSync(path.join(captureRoot, filename)).size < 1_000) {
-        throw new Error(
-          `Documentation screenshot is unexpectedly small: ${filename}`,
-        );
+    for (const filename of filenames) {
+      const image = fs.readFileSync(path.join(captureRoot, filename));
+      if (
+        image.length < 1_000 ||
+        !image.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
+      ) {
+        throw new Error(`Invalid documentation screenshot: ${filename}`);
       }
     }
-    fs.mkdirSync(screenshotDirectory, { recursive: true });
-    for (const filename of screenshots) {
-      fs.copyFileSync(
-        path.join(captureRoot, filename),
-        path.join(screenshotDirectory, filename),
-      );
-    }
+    publishScreenshots(captureRoot, screenshotDirectory, filenames);
   } finally {
     fs.rmSync(captureRoot, { force: true, recursive: true });
   }
 }
 
-async function runReferenceAnalysis() {
+function generateSyntheticScreenshots(captureRoot) {
+  const result = spawnSync(
+    process.execPath,
+    [
+      require.resolve("@playwright/test/cli"),
+      "test",
+      "--grep",
+      "@documentation-screenshot",
+      "--workers",
+      "1",
+      "--output",
+      path.join(captureRoot, "test-results"),
+    ],
+    {
+      cwd: packageRoot,
+      env: {
+        ...process.env,
+        HEARTWOOD_DOCUMENTATION_SCREENSHOTS: captureRoot,
+      },
+      stdio: "inherit",
+    },
+  );
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error("Synthetic documentation screenshot capture failed");
+  }
+}
+
+function checkReferencePrerequisites() {
   if (!fs.existsSync(path.join(webRoot, "index.html"))) {
     throw new Error("web UI assets are missing; run npm run build first");
   }
@@ -151,7 +170,9 @@ async function runReferenceAnalysis() {
       "Python workspace is missing; run uv sync --locked --all-extras",
     );
   }
+}
 
+async function runReferenceAnalysis() {
   stateRoot = fs.mkdtempSync(
     path.join(os.tmpdir(), "heartwood-reference-analysis-"),
   );
@@ -636,7 +657,7 @@ async function assertFullyVisible(page, locator, stateName) {
 }
 
 async function captureReferenceScreenshots(page) {
-  if (screenshotDirectory === null) return;
+  if (referenceScreenshotDirectory === null) return;
   await page
     .getByRole("log", { name: "Conversation transcript" })
     .evaluate((element) => {
@@ -686,8 +707,8 @@ async function inspectProjectEvidence(page) {
 }
 
 async function captureDesktopScreenshots(page, filename, stateName) {
-  if (screenshotDirectory === null) return;
-  fs.mkdirSync(screenshotDirectory, { recursive: true });
+  if (referenceScreenshotDirectory === null) return;
+  fs.mkdirSync(referenceScreenshotDirectory, { recursive: true });
   await assertNoHorizontalOverflow(page, stateName);
   await page.evaluate(() => {
     const activeElement = globalThis.document.activeElement;
@@ -699,7 +720,10 @@ async function captureDesktopScreenshots(page, filename, stateName) {
     await page.emulateMedia({ colorScheme: theme });
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
     const themedFilename = filename.replace(/\.png$/u, `-${theme}.png`);
-    const screenshotPath = path.join(screenshotDirectory, themedFilename);
+    const screenshotPath = path.join(
+      referenceScreenshotDirectory,
+      themedFilename,
+    );
     const capture = await page.screenshot({ animations: "disabled" });
     await writeBrowserFrame(page, capture, theme, screenshotPath);
     if (fs.statSync(screenshotPath).size < 1_000) {
