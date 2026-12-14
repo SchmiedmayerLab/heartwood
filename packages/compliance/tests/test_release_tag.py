@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import urllib.error
+from email.message import Message
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock, call
@@ -52,7 +53,7 @@ def test_accepts_exact_signed_tag(
 def test_only_reference_404_can_mean_missing(
     verifier: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    missing = urllib.error.HTTPError(_REF_URL, 404, "Not Found", {}, None)
+    missing = urllib.error.HTTPError(_REF_URL, 404, "Not Found", Message(), None)
     get_json = Mock(side_effect=missing)
     monkeypatch.setattr(verifier, "_get_json", get_json)
 
@@ -60,7 +61,10 @@ def test_only_reference_404_can_mean_missing(
     with pytest.raises(ValueError, match="is missing"):
         verifier.verify_release_tag(_VERSION, _COMMIT)
 
-    get_json.side_effect = [_REF, urllib.error.HTTPError(_TAG_URL, 404, "Not Found", {}, None)]
+    get_json.side_effect = [
+        _REF,
+        urllib.error.HTTPError(_TAG_URL, 404, "Not Found", Message(), None),
+    ]
     with pytest.raises(urllib.error.HTTPError, match="404"):
         verifier.verify_release_tag(_VERSION, _COMMIT, allow_missing=True)
 
@@ -68,8 +72,8 @@ def test_only_reference_404_can_mean_missing(
 @pytest.mark.parametrize(
     "error",
     [
-        urllib.error.HTTPError(_REF_URL, 403, "Forbidden", {}, None),
-        urllib.error.HTTPError("https://example.test/other", 404, "Not Found", {}, None),
+        urllib.error.HTTPError(_REF_URL, 403, "Forbidden", Message(), None),
+        urllib.error.HTTPError("https://example.test/other", 404, "Not Found", Message(), None),
         urllib.error.URLError("network unavailable"),
     ],
 )
