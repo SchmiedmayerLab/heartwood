@@ -35,7 +35,8 @@ spec:
 # the wildcard certificate of the session hosts and accepts routes from the sessions
 # namespace only; the control service creates one route there for each running session.
 # A second listener serves the console's host and accepts the chart's route in the
-# release namespace.
+# release namespace. With a public keycloak.url, a third listener serves Keycloak's host
+# in the same way.
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
@@ -55,7 +56,7 @@ spec:
         certificateRefs:
           - group: ""
             kind: Secret
-            name: heartwood-sessions-tls
+            name: {{ include "heartwood.listenerCertificate" . }}
       allowedRoutes:
         kinds:
           - group: gateway.networking.k8s.io
@@ -75,11 +76,30 @@ spec:
         certificateRefs:
           - group: ""
             kind: Secret
-            name: heartwood-sessions-tls
+            name: {{ include "heartwood.listenerCertificate" . }}
       allowedRoutes:
         kinds:
           - group: gateway.networking.k8s.io
             kind: HTTPRoute
         namespaces:
           from: Same
+    {{- with include "heartwood.keycloakHost" . }}
+    # Keycloak's public host, whose route the chart creates in its own namespace.
+    - name: keycloak
+      protocol: HTTPS
+      port: 443
+      hostname: {{ . | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: {{ include "heartwood.listenerCertificate" $ }}
+      allowedRoutes:
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+        namespaces:
+          from: Same
+    {{- end }}
 {{- end }}

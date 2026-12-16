@@ -197,13 +197,17 @@ metadata:
 data:
   ca.crt: |
     {{- $certificate | nindent 4 }}
-{{- if $gateways.gateway.create }}
+{{- if and $gateways.gateway.create (not $gateways.gateway.certificateSecret) }}
 {{- /*
-The wildcard certificate of the session hosts and the console's host, which the chart's
-Gateway presents. An existing certificate is kept while the CA and the names are kept.
+The wildcard certificate of the session hosts, the console's host and Keycloak's public
+host, which the chart's Gateway presents unless the operator names a certificate of its
+own. An existing certificate is kept while the CA and the names are kept.
 */ -}}
 {{- $sessionNames := list (printf "*.%s" $gateways.sessionDomain) -}}
 {{- $sessionNames = append $sessionNames (include "heartwood.consoleHost" .) | uniq -}}
+{{- with include "heartwood.keycloakHost" . -}}
+{{- $sessionNames = append $sessionNames . -}}
+{{- end -}}
 {{- $sessionNamesText := join "," $sessionNames -}}
 {{- $sessionCertificate := "" -}}
 {{- $sessionKey := "" -}}
