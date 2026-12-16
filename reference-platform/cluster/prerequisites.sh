@@ -70,7 +70,9 @@ pin_image() {
 
 # Downloads the verified manifests to DIRECTORY/agent-sandbox.yaml,
 # DIRECTORY/envoy-gateway.yaml and DIRECTORY/cert-manager.yaml, each with its images
-# pinned by digest.
+# pinned by digest. It fetches all three also for a cluster without cert-manager, so
+# installation and removal verify the same set; removal deletes the objects of the
+# manifests that this file pins now.
 # Usage: fetch_prerequisites DIRECTORY
 fetch_prerequisites() {
   local file tagged count digest

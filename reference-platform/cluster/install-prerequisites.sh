@@ -16,8 +16,9 @@
 # and letsencrypt-staging, which answer DNS-01 challenges in the Cloud DNS zone ZONE of
 # the project PROJECT.
 # Every kubectl call names the context, and kubectl reads the kubeconfig that KUBECONFIG
-# selects. A repeated run applies the same objects again and changes nothing that is in
-# place.
+# selects. A repeated run applies the same objects again: objects in place stay as they
+# are, and the certificate Job of Envoy Gateway, which deletes itself after it ran,
+# runs again.
 # Usage: install-prerequisites.sh CONTEXT [--load-balancer ADDRESS]
 #          [--dns01 PROJECT ZONE ACCOUNT]
 
@@ -43,7 +44,8 @@ while (($#)); do
     --dns01)
       (($# >= 4)) || usage
       dns_project="$2" dns_zone="$3" dns_account="$4"
-      [[ -n "${dns_project}" && -n "${dns_zone}" && "${dns_account}" == *@*.iam.gserviceaccount.com ]] || usage
+      [[ "${dns_project}" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ && "${dns_zone}" =~ ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ &&
+        "${dns_account}" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z0-9-]+\.iam\.gserviceaccount\.com$ ]] || usage
       shift 4
       ;;
     *) usage ;;

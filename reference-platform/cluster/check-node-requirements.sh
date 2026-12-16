@@ -52,8 +52,11 @@ check "Supplemental groups policy support" \
   "$(cluster get node "${node}" --output json | jq --raw-output '.status.features.supplementalGroupsPolicy // false')" \
   true
 
-cluster create namespace "${namespace}" --dry-run=client --output yaml | cluster apply --filename - >/dev/null
-trap 'cluster delete namespace "${namespace}" --wait=false >/dev/null 2>&1 || true' EXIT
+# A namespace that an earlier run left terminating refuses new pods, so the run waits
+# until it is gone, and deletes its own namespace before it ends.
+cluster wait --for=delete "namespace/${namespace}" --timeout 180s >/dev/null
+cluster create namespace "${namespace}" >/dev/null
+trap 'cluster delete namespace "${namespace}" --ignore-not-found --wait --timeout 180s >/dev/null 2>&1 || true' EXIT
 
 # Runs COMMAND in a pod with SPEC on the node and prints its output.
 run() {

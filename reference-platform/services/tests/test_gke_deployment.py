@@ -69,6 +69,7 @@ class FakeCloud:
         self.namespaces: set[str] = {"default", "kube-system"}
         self.volumes = 0
         self.balancer = False
+        self.cluster_gone = False
         self.leftover_disks: list[dict[str, Any]] = []
         self.calls: list[list[str]] = []
         self.failures: dict[str, Any] = {}
@@ -204,7 +205,7 @@ class FakeCloud:
         raise AssertionError(f"unexpected gcloud {arguments}")
 
     def _clusters(self) -> list[dict[str, Any]]:
-        if not self.applied:
+        if not self.applied or self.cluster_gone:
             return []
         return [
             {
@@ -306,7 +307,8 @@ class FakeCloud:
             ]
             description = _flag(arguments, "description")
             if self.interrupt_helm:
-                self.release.append({"status": "pending-upgrade", "description": description})
+                status = "pending-upgrade" if self.release else "pending-install"
+                self.release.append({"status": status, "description": description})
                 raise KeyboardInterrupt
             self.release.append({"status": "deployed", "description": description})
             self.namespaces |= {"heartwood-platform", "heartwood-sessions", "hw-s-session"}
@@ -430,7 +432,10 @@ def test_a_second_deploy_reports_no_changes_and_asks_nothing(tmp_path: Path) -> 
     assert not any(
         call.startswith("--kube-context") and "upgrade" in call for call in cloud.commands("helm")
     )
-    assert "No changes: the infrastructure and the release are as configured." in lines
+    assert (
+        "No changes: the infrastructure, the release and the prerequisites are as configured."
+        in lines
+    )
     assert "OpenTofu changes: 0 resource(s)." in lines
 
 
@@ -466,24 +471,70 @@ def test_a_declined_deploy_changes_nothing(
     assert cloud.commands("helm") == []
 
 
-def test_an_interrupted_upgrade_is_rolled_back_and_installed_again(tmp_path: Path) -> None:
+def _helm_steps(cloud: FakeCloud) -> list[str]:
+    return [call.split()[2] for call in cloud.commands("helm") if call.split()[2] != "history"]
+
+
+def test_an_interrupted_first_install_is_uninstalled_and_installed_again(tmp_path: Path) -> None:
     cloud = FakeCloud()
     cloud.interrupt_helm = True
     with pytest.raises(KeyboardInterrupt):
         _run(cloud, tmp_path, "deploy")
     assert cloud.applied
+    assert cloud.release[-1]["status"] == "pending-install"
     cloud.interrupt_helm = False
     cloud.calls.clear()
     status, _, prompt = _run(cloud, tmp_path, "deploy")
     assert status == 0
     # The infrastructure is in place; the pending release still asks before it changes.
     assert len(prompt.questions) == 1
-    helm = cloud.commands("helm")
-    rollback = next(i for i, call in enumerate(helm) if " rollback " in f" {call} ")
-    upgrade = next(i for i, call in enumerate(helm) if "upgrade --install" in call)
-    assert rollback < upgrade
+    assert _helm_steps(cloud) == ["uninstall", "upgrade"]
     assert cloud.release[-1]["status"] == "deployed"
     assert not any("apply -input" in call for call in cloud.commands("tofu"))
+
+
+def test_an_interrupted_upgrade_is_rolled_back_and_upgraded_again(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    (tmp_path / "deployment.yaml").write_text("projects: [{id: demo}]\n")
+    cloud.interrupt_helm = True
+    options = gke_deployment.Options(
+        project=_PROJECT,
+        yes=True,
+        images=tmp_path / "images.yaml",
+        values=(tmp_path / "deployment.yaml",),
+    )
+    deployment = gke_deployment.Deployment(options, cloud, cloud, out=lambda _: None)
+    with pytest.raises(KeyboardInterrupt):
+        deployment.deploy()
+    assert cloud.release[-1]["status"] == "pending-upgrade"
+    cloud.interrupt_helm = False
+    cloud.calls.clear()
+    assert deployment.deploy() == 0
+    assert _helm_steps(cloud) == ["rollback", "upgrade"]
+    assert cloud.release[-1]["status"] == "deployed"
+
+
+def test_a_release_left_uninstalling_by_a_removal_is_uninstalled_first(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    cloud.release.append({"status": "uninstalling", "description": ""})
+    cloud.calls.clear()
+    status, _, _ = _run(cloud, tmp_path, "deploy")
+    assert status == 0
+    assert _helm_steps(cloud) == ["uninstall", "upgrade"]
+
+
+def test_main_reports_an_interrupt_and_that_the_command_can_continue(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud = FakeCloud()
+    cloud.interrupt_helm = True
+    images = tmp_path / "images.yaml"
+    images.write_text("images: {}\n")
+    argv = ["deploy", "--project", _PROJECT, "--images", str(images), "--yes"]
+    assert gke_deployment.main(argv, run=cloud, stream=cloud) == 130
+    assert "can be run again" in capsys.readouterr().err
 
 
 def test_a_failed_step_stops_the_deployment_before_the_release(tmp_path: Path) -> None:
@@ -566,6 +617,7 @@ def test_the_staging_certificate_comes_from_the_staging_issuer(tmp_path: Path) -
         ["--dns-name", "dev.example.org"],
         ["--dns-zone", "heartwood", "--dns-name", "Dev.Example.org"],
         ["--staging-certificate"],
+        ["--dns-zone", "Heartwood", "--dns-name", "dev.example.org"],
     ],
 )
 def test_incomplete_dns_options_are_refused(tmp_path: Path, extra: list[str]) -> None:
@@ -674,13 +726,25 @@ def test_a_removal_after_an_interruption_skips_the_cluster_that_is_gone(tmp_path
     # An earlier removal deleted the load balancer and the cluster, but the state still
     # holds the other resources and the outputs.
     cloud.balancer = False
-    cloud.failures["container clusters describe"] = _fail("not found")
+    cloud.cluster_gone = True
     cloud.calls.clear()
     status, _, _ = _run(cloud, tmp_path, "remove")
     assert status == 0
     assert cloud.commands("helm") == []
     assert cloud.commands("bash") == []
     assert any("destroy" in call for call in cloud.commands("tofu"))
+
+
+def test_an_unreadable_cluster_list_stops_the_removal_before_the_destroy(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    cloud.calls.clear()
+    cloud.failures["container clusters list"] = _fail("PERMISSION_DENIED")
+    with pytest.raises(gke_project.SetupError, match="PERMISSION_DENIED"):
+        _run(cloud, tmp_path, "remove", "--yes")
+    assert cloud.applied
+    assert not any("destroy" in call for call in cloud.commands("tofu"))
+    assert not any("uninstall" in call for call in cloud.commands("helm"))
 
 
 def test_a_disk_left_by_a_volume_fails_the_removal_and_is_named(tmp_path: Path) -> None:
@@ -692,7 +756,12 @@ def test_a_disk_left_by_a_volume_fails_the_removal_and_is_named(tmp_path: Path) 
             "type": "diskTypes/pd-balanced",
             "zone": "zones/us-central1-a",
             "sizeGb": "2",
-            "description": '{"kubernetes.io/created-for/pv/name":"pvc-0f1e2d3c"}',
+            "description": json.dumps(
+                {
+                    "kubernetes.io/created-for/pv/name": "pvc-0f1e2d3c",
+                    "kubernetes.io/created-for/pvc/namespace": "hw-s-session",
+                }
+            ),
         }
     )
     status, lines, _ = _run(cloud, tmp_path, "remove")
@@ -703,9 +772,17 @@ def test_a_disk_left_by_a_volume_fails_the_removal_and_is_named(tmp_path: Path) 
 
 def test_resources_of_other_deployments_do_not_fail_the_removal(tmp_path: Path) -> None:
     cloud = FakeCloud()
-    cloud.leftover_disks.append(
-        {"name": "other-data", "type": "diskTypes/pd-standard", "zone": "zones/us-central1-a"}
-    )
+    cloud.leftover_disks += [
+        {"name": "other-data", "type": "diskTypes/pd-standard", "zone": "zones/us-central1-a"},
+        {
+            "name": f"gke-{_CLUSTER}-2-system-1",
+            "labels": {"goog-k8s-cluster-name": f"{_CLUSTER}-2"},
+        },
+        {
+            "name": "pvc-other",
+            "description": json.dumps({"kubernetes.io/created-for/pvc/namespace": "other-app"}),
+        },
+    ]
     status, lines, _ = _run(cloud, tmp_path, "remove", "--yes")
     assert status == 0
     assert any("Disk other-data" in line for line in lines)
@@ -747,3 +824,15 @@ def test_the_chart_renders_with_the_generated_cluster_values(tmp_path: Path) -> 
     assert gateway["spec"]["gatewayClassName"] == "heartwood"
     assert gateway["metadata"]["name"] == gke_deployment.GATEWAY
     assert "10.20.0.0/16" in output
+
+
+def test_switching_the_certificate_issuer_counts_as_a_change(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    dns = ["--dns-zone", "heartwood", "--dns-name", "dev.example.org"]
+    _run(cloud, tmp_path, "deploy", *dns)
+    cloud.calls.clear()
+    status, lines, prompt = _run(cloud, tmp_path, "deploy", *dns, "--staging-certificate")
+    assert status == 0
+    assert len(prompt.questions) == 1
+    assert "Helm release heartwood-platform: install or upgrade." in lines
+    assert cloud.certificate["spec"]["issuerRef"]["name"] == "letsencrypt-staging"

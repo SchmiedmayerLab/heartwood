@@ -1285,7 +1285,7 @@ bash reference-platform/cluster/check-node-requirements.sh CONTEXT PIDS
 `install-prerequisites.sh` also creates the GatewayClass `heartwood` with the EnvoyProxy `heartwood`, which names the data plane Service `heartwood-sessions-gateway`.
 That Service is of type `ClusterIP`, or with `--load-balancer` of type `LoadBalancer` at the given reserved address.
 With `--dns01`, the script installs cert-manager, lets its controller act as the Google service account `ACCOUNT` through Workload Identity, and creates the ClusterIssuers `letsencrypt` and `letsencrypt-staging`, which answer DNS-01 challenges in the Cloud DNS zone `ZONE` of the project `PROJECT`.
-A repeated run changes nothing that is in place.
+A repeated run applies the same objects again: objects in place stay as they are, and the certificate Job of Envoy Gateway, which deletes itself after it ran, runs again.
 
 `remove-prerequisites.sh` deletes the Gateways of the GatewayClass `heartwood` and every Service of type `LoadBalancer` in `envoy-gateway-system`, and waits until each Service is gone, which the cloud provider allows only after it has deleted the load balancer.
 It then deletes the prerequisites with every object of their resource types, so the cluster's network can be removed afterwards.

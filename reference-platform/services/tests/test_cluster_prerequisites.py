@@ -218,6 +218,7 @@ def test_a_load_balancer_receives_the_reserved_address(cluster: Cluster) -> None
         ["--load-balancer", "not-an-address"],
         ["--dns01", "synthetic-project", "heartwood"],
         ["--dns01", "synthetic-project", "heartwood", "not-an-account"],
+        ["--dns01", "synthetic-project", "zone: x", _ACCOUNT],
         ["--unknown"],
     ],
 )

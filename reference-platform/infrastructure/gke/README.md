@@ -33,13 +33,14 @@ python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
 The command:
 
 1. initializes OpenTofu with the state bucket `gs://PROJECT-heartwood-state`, from which another machine can continue, and plans this configuration;
-2. shows the project's resources with their estimated cost, the estimated cost per hour of the deployment once the platform runs and of each GPU node, and the planned changes, and asks before it creates or changes anything;
+2. shows the project's resources with their estimated cost, the estimated cost per hour of the deployment once the platform runs and of each GPU node, and the planned changes, and asks before it creates or changes any resource; when the cluster exists, it first fetches the cluster's credentials to compare the release;
 3. applies the plan and fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects;
 4. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
 5. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
 6. waits until the platform's deployments are available, the Gateway is programmed and its load balancer has the reserved address, and prints the address.
 
-A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart and of every values file of its last installation.
+A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
+The run still applies the prerequisites again and checks the node requirements and the platform's health.
 An interrupted run can be started again and continues from the state it finds.
 A release that an interrupted run left pending is rolled back to its last revision first, or uninstalled when its first installation did not finish.
 OpenTofu releases its state lock when it is interrupted; a lock that remains after a machine stopped is released with `tofu force-unlock` and the lock ID from the error.
@@ -83,9 +84,10 @@ It then:
 3. removes the cluster prerequisites, which waits until the load balancer of the data plane is deleted;
 4. runs `tofu destroy`, which deletes the cluster, its node pools, the address, the DNS records, the network, and the service accounts with their IAM bindings.
 
-It ends with an inventory of the project, each resource with its estimated cost, and exits with a non-zero status that names each resource of the deployment that is left: the cluster, the VMs of its node pools, the disks of its nodes, the disks of dynamically provisioned volumes, the address `CLUSTER-gateway` and the forwarding rules at that address or of a Service in `envoy-gateway-system`.
-It counts every disk of a dynamically provisioned volume in the project as part of the deployment.
-A repeated run continues where an interrupted one stopped, and skips the steps in the cluster when the cluster is gone.
+It ends with an inventory of the project, each resource with its estimated cost.
+When a resource of the deployment is left, the command names it and exits with a non-zero status.
+The resources of the deployment are the cluster, the VMs and boot disks of its node pools, the disks that the Persistent Disk CSI driver created for volume claims in the platform's namespaces, the address `CLUSTER-gateway`, and the forwarding rules at that address or of the Service `envoy-gateway-system/heartwood-sessions-gateway`.
+A repeated run continues where an interrupted one stopped, and skips the steps in the cluster when the project's cluster list no longer contains the cluster.
 What the project setup created stays: the operator and spend limit service accounts, the state bucket, the budget and the spend limit function.
 The Compute Engine and Kubernetes Engine APIs stay enabled, because other resources in the project can depend on them.
 `--yes` skips the question.
@@ -275,16 +277,16 @@ The tests of `gke_project.py`, `gke_deployment.py`, the cluster prerequisite scr
 
 ## Individual Steps
 
-The deploy command runs these steps, which can also be run one at a time from the repository root:
+The first steps of the deploy command can also be run one at a time from the repository root:
 
 ```bash
 tofu -chdir=reference-platform/infrastructure/gke init -backend-config=bucket=PROJECT-heartwood-state
 tofu -chdir=reference-platform/infrastructure/gke apply -var project_id=PROJECT
 gcloud container clusters get-credentials heartwood-reference --zone us-central1-a --project PROJECT
 bash reference-platform/cluster/install-prerequisites.sh CONTEXT --load-balancer ADDRESS
+bash reference-platform/cluster/check-node-requirements.sh CONTEXT 4096
 ```
 
-A second apply of the unchanged configuration reported no changes on a cluster.
 OpenTofu keeps the state in the state bucket, which keeps earlier versions of it.
 `tofu output` prints the Gateway address, the pod address range and the other values that the chart installation needs.
 

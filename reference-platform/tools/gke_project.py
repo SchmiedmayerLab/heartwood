@@ -1266,14 +1266,16 @@ def report(items: list[Item], out: Callable[[str], None] = print) -> float:
     return total
 
 
-def _ask(prompt: str) -> str | None:
+def ask(prompt: str) -> str | None:
+    """Ask a question on the terminal; return None when there is no input."""
     try:
         return input(prompt)
     except EOFError:
         return None
 
 
-def _project(value: str) -> str:
+def project_id(value: str) -> str:
+    """Return a Google Cloud project ID, or fail the argument."""
     if not _PROJECT.fullmatch(value):
         raise argparse.ArgumentTypeError(f"{value!r} is not a project ID")
     return value
@@ -1290,7 +1292,7 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser("setup", help=Setup.run.__doc__)
-    setup.add_argument("--project", required=True, type=_project)
+    setup.add_argument("--project", required=True, type=project_id)
     budget = setup.add_mutually_exclusive_group()
     budget.add_argument(
         "--budget", type=_budget, default=1000, help="monthly spend limit in USD (default 1000)"
@@ -1309,7 +1311,7 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
     )
     setup.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     checked = commands.add_parser("cost", help=cost.__doc__)
-    checked.add_argument("--project", required=True, type=_project)
+    checked.add_argument("--project", required=True, type=project_id)
     arguments = parser.parse_args(None if argv is None else list(argv))
     if (
         arguments.command == "setup"
@@ -1337,7 +1339,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             yes=arguments.yes,
         )
         api = google_api(arguments.project, gcloud)
-        return Setup(options, gcloud, api, _ask).run()
+        return Setup(options, gcloud, api, ask).run()
     except SetupError as error:
         print(f"gke_project: {error}", file=sys.stderr)
         return 1

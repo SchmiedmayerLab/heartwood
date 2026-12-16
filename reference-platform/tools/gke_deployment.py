@@ -9,13 +9,14 @@
 ``deploy`` runs in a project that ``gke_project.py setup`` prepared. It initializes the
 OpenTofu configuration in ``infrastructure/gke`` with the state bucket
 ``gs://PROJECT-heartwood-state`` and plans it, shows the project's resources and the
-deployment's estimated cost per hour, and asks before it creates or changes anything. It
-then applies the plan, fetches the cluster's credentials, installs the cluster
+deployment's estimated cost per hour, and asks before it creates or changes any
+resource; when the cluster exists, it first fetches the cluster's credentials to compare
+the release. It then applies the plan, fetches the cluster's credentials, installs the cluster
 prerequisites, checks the node requirements, requests the platform's certificate when a
 DNS zone is given, installs or upgrades the chart with the GKE values, the image values
 and the cluster facts from the OpenTofu outputs, waits until the platform is healthy and
-prints its addresses. A run whose plan and release values are unchanged changes nothing
-and reports so.
+prints its addresses. A run whose plan, chart, prerequisites and values are unchanged
+asks nothing and reports no changes.
 
 ``remove`` shows the project's resources with their cost and asks before it deletes
 anything. It then uninstalls the chart, deletes the platform's namespaces with their
@@ -58,11 +59,11 @@ from gke_project import (
     SetupError,
     estimate,
     inventory,
+    project_id,
     report,
     run_command,
 )
-from gke_project import _ask as ask_input
-from gke_project import _project as project_id
+from gke_project import ask as ask_input
 from gke_project import cost as show_cost
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -84,6 +85,7 @@ BOOT_DISK_TYPE = "pd-balanced"
 # Namespaces that hold the platform's objects and volumes: the chart's two and the ones
 # that the control service creates for sessions and project jobs.
 PLATFORM_NAMESPACES = re.compile(r"heartwood-platform|heartwood-sessions|hw-s-.+|hw-jobs-.+")
+_DNS_ZONE = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 _DNS_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
 
 
@@ -308,22 +310,32 @@ class Deployment:
     def _recover(self, context: str, release: dict[str, Any] | None) -> None:
         """Finish a release operation that an interrupted run left pending."""
         status = (release or {}).get("status", "")
-        if status == "pending-install":
-            self.out("The release's first installation did not finish; it is uninstalled.")
-            self._streamed(*self._helm(context, "uninstall", RELEASE, "--wait"))
+        if status in ("pending-install", "uninstalling"):
+            self.out(f"The release is {status}; it is uninstalled before it is installed again.")
+            self._streamed(*self._helm(context, "uninstall", RELEASE, "--wait", "--timeout=15m"))
         elif status in ("pending-upgrade", "pending-rollback"):
             self.out(f"The release is {status}; it is rolled back to its last revision.")
-            self._streamed(*self._helm(context, "rollback", RELEASE, "--wait"))
+            self._streamed(*self._helm(context, "rollback", RELEASE, "--wait", "--timeout=20m"))
 
     def _fingerprint(self, files: list[Path], generated: Path) -> str:
-        """Return the digest of the chart and of every value file in order."""
+        """Return the digest of everything a deployment installs into the cluster.
+
+        It covers the chart, the prerequisite scripts with their pinned sources, every
+        value file in order, and the certificate request.
+        """
         digest = hashlib.sha256()
-        for path in sorted(CHART.rglob("*")):
-            if path.is_file():
-                digest.update(str(path.relative_to(CHART)).encode() + b"\0")
-                digest.update(path.read_bytes() + b"\0")
+        sources = [path for path in sorted(CHART.rglob("*")) if path.is_file()]
+        sources += [
+            CLUSTER_SCRIPTS / "prerequisites.sh",
+            CLUSTER_SCRIPTS / "install-prerequisites.sh",
+        ]
+        for path in sources:
+            digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
+            digest.update(path.read_bytes() + b"\0")
         for path in [*files, generated]:
             digest.update(path.read_bytes() + b"\0")
+        if self.options.dns_name:
+            digest.update(json.dumps(self.certificate(), sort_keys=True).encode())
         return f"gke-deployment sha256:{digest.hexdigest()}"
 
     def _release_changes(
@@ -397,7 +409,10 @@ class Deployment:
             show_cost(options.project, self.gcloud, self.out)
             running, scaled = self.planned(shown)
             self.out("")
-            self.out("Estimated cost of the deployment once the platform runs, in USD per hour:")
+            self.out(
+                "Estimated cost of the deployment once the platform runs, in USD per hour, "
+                "without the disks of the platform's volumes:"
+            )
             report(running, self.out)
             if scaled:
                 self.out("While a pool that scales from zero has a node, each node adds:")
@@ -481,8 +496,8 @@ class Deployment:
                 ]
                 self._streamed(*self._helm(context, *arguments))
 
-            # Health: the platform's deployments, the Gateway with its load balancer at the
-            # reserved address, and the certificate.
+            # Health: the platform's deployments, the certificate that the Gateway's listeners
+            # present, and the Gateway with its load balancer at the reserved address.
             self._streamed(
                 *self._kubectl(
                     context,
@@ -494,17 +509,6 @@ class Deployment:
                     "--timeout=600s",
                 )
             )
-            self._streamed(
-                *self._kubectl(
-                    context,
-                    f"--namespace={NAMESPACE}",
-                    "wait",
-                    "--for=condition=Programmed",
-                    f"gateway/{GATEWAY}",
-                    "--timeout=600s",
-                )
-            )
-            self._wait_for_address(context, outputs["gateway_address"])
             if options.dns_name:
                 self._streamed(
                     *self._kubectl(
@@ -517,6 +521,17 @@ class Deployment:
                     )
                 )
 
+            self._streamed(
+                *self._kubectl(
+                    context,
+                    f"--namespace={NAMESPACE}",
+                    "wait",
+                    "--for=condition=Programmed",
+                    f"gateway/{GATEWAY}",
+                    "--timeout=600s",
+                )
+            )
+            self._wait_for_address(context, outputs["gateway_address"])
         address = outputs["gateway_address"]
         self.out("")
         self.out(f"The platform is healthy. Kubernetes context: {context}")
@@ -532,39 +547,61 @@ class Deployment:
                 "address once DNS records name it."
             )
         if not (infrastructure_changes or release_changes):
-            self.out("No changes: the infrastructure and the release are as configured.")
+            self.out(
+                "No changes: the infrastructure, the release and the prerequisites are as "
+                "configured."
+            )
         return 0
 
     # Remove.
 
     def _owned(self, found: Inventory, cluster: str, address: str) -> list[str]:
         """Describe the resources of the inventory that belong to the deployment."""
+
+        def described(item: dict[str, Any]) -> dict[str, Any]:
+            try:
+                found = json.loads(str(item.get("description") or "{}"))
+            except ValueError:
+                return {}
+            return found if isinstance(found, dict) else {}
+
+        def of_cluster(item: dict[str, Any]) -> bool:
+            labels = item.get("labels") or {}
+            if "goog-k8s-cluster-name" in labels:
+                return bool(labels["goog-k8s-cluster-name"] == cluster)
+            return str(item.get("name", "")).startswith(f"gke-{cluster}-")
+
         left = [
             f"Cluster {item.get('name')}" for item in found.clusters if item.get("name") == cluster
         ]
         left += [
             f"VM {item.get('name')}"
             for item in found.instances
-            if item.get("labels", {}).get("goog-k8s-cluster-name") == cluster
+            if (item.get("labels") or {}).get("goog-k8s-cluster-name") == cluster
         ]
-        # Boot disks of the nodes, and disks of dynamically provisioned volumes, which the
-        # Persistent Disk CSI driver describes with the volume they were created for.
+        # The boot disks of the nodes, and the disks that the Persistent Disk CSI driver
+        # created for the volume claims of the platform's namespaces, which it describes
+        # with the claim.
+        claim = "kubernetes.io/created-for/pvc/namespace"
         left += [
             f"Disk {item.get('name')}"
             for item in found.disks
-            if str(item.get("name", "")).startswith(f"gke-{cluster}-")
-            or "kubernetes.io/created-for/pv/name" in str(item.get("description", ""))
+            if (claim not in described(item) and of_cluster(item))
+            or PLATFORM_NAMESPACES.fullmatch(str(described(item).get(claim, "")))
         ]
         left += [
             f"Address {item.get('name')}"
             for item in found.addresses
             if item.get("name") == f"{cluster}-gateway"
         ]
+        # The forwarding rule of the data plane's load balancer, which the cloud provider
+        # describes with the Service it serves.
         left += [
             f"Forwarding rule {item.get('name')}"
             for item in found.rules
             if (address and item.get("IPAddress") == address)
-            or f"{DATA_PLANE}/" in str(item.get("description", ""))
+            or described(item).get("kubernetes.io/service-name")
+            == f"{DATA_PLANE}/{DATA_PLANE_SERVICE}"
         ]
         return left
 
@@ -597,16 +634,15 @@ class Deployment:
         if stopped is not None:
             return stopped
 
-        location = outputs.get("cluster_location")
-        if location and self.gcloud.succeeds(
-            "container",
-            "clusters",
-            "describe",
-            cluster,
-            f"--location={location}",
-            f"--project={options.project}",
-            "--format=value(name)",
-        ):
+        # The listing fails rather than reporting no cluster when it cannot be read, so a
+        # cluster that still holds volumes and the load balancer is never destroyed with them.
+        running = [
+            item
+            for item in inventory(options.project, self.gcloud).clusters
+            if item.get("name") == cluster
+        ]
+        if running:
+            location = str(running[0].get("location", ""))
             context = self.credentials({"cluster_name": cluster, "cluster_location": location})
             if self.run(self._helm(context, "status", RELEASE)).returncode == 0:
                 self._streamed(
@@ -656,6 +692,13 @@ class Deployment:
         return 0
 
 
+def _dns_zone(value: str) -> str:
+    # argparse also passes the empty default through this function.
+    if value and not _DNS_ZONE.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a Cloud DNS zone name")
+    return value
+
+
 def _dns_name(value: str) -> str:
     # argparse also passes the empty default through this function.
     if value and not _DNS_NAME.fullmatch(value):
@@ -682,7 +725,9 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
         default=[],
         help="further chart values, such as projects, researchers and models; repeatable",
     )
-    deploy.add_argument("--dns-zone", default="", help="Cloud DNS zone for records and certificate")
+    deploy.add_argument(
+        "--dns-zone", default="", type=_dns_zone, help="Cloud DNS zone for records and certificate"
+    )
     deploy.add_argument("--dns-name", default="", type=_dns_name, help="DNS name of the console")
     deploy.add_argument(
         "--staging-certificate",
@@ -733,6 +778,12 @@ def main(
             "The command can be run again; it continues from the state it finds.", file=sys.stderr
         )
         return 1
+    except KeyboardInterrupt:
+        print("gke_deployment: interrupted", file=sys.stderr)
+        print(
+            "The command can be run again; it continues from the state it finds.", file=sys.stderr
+        )
+        return 130
 
 
 if __name__ == "__main__":
