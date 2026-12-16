@@ -132,6 +132,9 @@ SPDX-License-Identifier: MIT
 **Hugging Face**
 : A model repository service used by Heartwood to inspect public metadata and download supported model artifacts.
 
+**Identity brokering**
+: Sign-in in which one identity provider, such as the Kubernetes reference platform's Keycloak, sends the person to another provider, such as an institution's sign-in service, and issues its own tokens from the answer.
+
 **Ingress**
 : The validated network route through which a browser or API client reaches the Heartwood gateway, such as direct loopback, a Jupyter proxy, or an explicitly trusted platform proxy.
 
@@ -279,11 +282,17 @@ SPDX-License-Identifier: MIT
 **Quantization**
 : A lower-precision model representation, such as AWQ, GPTQ, or FP8, used to reduce memory and storage requirements.
 
+**Realm role**
+: A role that Keycloak grants to accounts of a realm and lists in their tokens; on the Kubernetes reference platform, the role `heartwood-administrator` grants the administrator role of the control service.
+
 **Reconciliation**
 : Settling a worker attempt whose outcome is uncertain, such as after a gateway stop, by observing the sandbox outside the worker and recording revocation or keeping the attempt fenced.
 
 **Records service**
 : The deployment-owned storage service that retains signed audit checkpoints outside the project.
+
+**Relying party**
+: An application registered at an OpenID Connect provider that receives its sign-ins, such as the reference platform's Keycloak at an institution's provider.
 
 **Research MCP server**
 : An MCP server at a deployment-approved origin that the gateway calls as a client; its selected tools reach a worker as client tools, and every call is an outside operation.
