@@ -25,6 +25,7 @@ Its tests and the tests of the spend limit function in `spend-limit/` run agains
 | Cluster | Zonal GKE Standard cluster, `REGULAR` release channel, control plane version 1.36, no default node pool (which needs 1.36.4-gke.1469000 or later) |
 | Network | Dedicated VPC network and subnet with secondary ranges for pods and services |
 | Network policy | Dataplane V2 (`ADVANCED_DATAPATH`), which enforces Kubernetes NetworkPolicy |
+| Node image | Ubuntu with containerd on both node pools; the sandbox needs Landlock, which the kernel of Container-Optimized OS does not have |
 | DNS | kube-dns without NodeLocal DNSCache; the platform's network policies allow DNS to the pods labelled `k8s-app=kube-dns`, and with the cache a pod under an egress policy cannot resolve names |
 | Workload identity | Workload Identity pool `PROJECT.svc.id.goog`; node pools expose the GKE metadata server to pods |
 | System node pool | `e2-standard-4` nodes, autoscaled from one to three; the pool is created without nodes and receives its first node from the autoscaler within a few minutes |

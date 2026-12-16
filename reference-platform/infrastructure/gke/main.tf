@@ -120,7 +120,9 @@ resource "google_container_node_pool" "system" {
   }
 
   node_config {
-    machine_type    = var.system_machine_type
+    machine_type = var.system_machine_type
+    # The sandbox needs Landlock, which the kernel of Container-Optimized OS does not have.
+    image_type      = "UBUNTU_CONTAINERD"
     service_account = google_service_account.nodes.email
     oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
 
@@ -162,7 +164,9 @@ resource "google_container_node_pool" "gpu" {
   }
 
   node_config {
-    machine_type    = var.gpu_machine_type
+    machine_type = var.gpu_machine_type
+    # The sandbox needs Landlock, which the kernel of Container-Optimized OS does not have.
+    image_type      = "UBUNTU_CONTAINERD"
     spot            = true
     service_account = google_service_account.nodes.email
     oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
