@@ -30,7 +30,12 @@ from starlette.applications import Starlette
 from heartwood_platform.common.kubernetes import Kubernetes, in_cluster_client
 from heartwood_platform.common.serving import TlsSettings, access_without_query, serve
 from heartwood_platform.common.subjects import Subject
-from heartwood_platform.common.tokens import BrokeredSignIn, ResearcherTokens, ServiceTokens
+from heartwood_platform.common.tokens import (
+    BrokeredSignIn,
+    ConsoleUser,
+    ResearcherTokens,
+    ServiceTokens,
+)
 from heartwood_platform.control.administration import Administration
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
@@ -70,6 +75,8 @@ from heartwood_platform.control.requests import RequestLimits, Requests
 from heartwood_platform.control.researchers import read_key, researcher_id
 from heartwood_platform.control.sessions import ApiServerAddress, Sessions, SessionSettings
 
+_LOGGER = logging.getLogger(__name__)
+
 
 class _Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -100,6 +107,9 @@ class IdentityProviderSettings(_Settings):
     # The claim of a console token with the email address the provider released at the
     # sign-in, which counts as verified.
     email_claim: str = Field(min_length=1)
+    # The longest a Keycloak sign-in lasts, the realm's SSO session maximum: a recorded
+    # realm role counts for this long after the token that named it.
+    role_lifetime_seconds: int = Field(ge=60, le=2_592_000)
 
 
 _LONGEST_SESSION_SECONDS = 27 * 86_400
@@ -432,6 +442,22 @@ def _inference(settings: Settings, ca_file: Path) -> ManagedInference:
     )
 
 
+def _record_role(registry: Registry, caller: ConsoleUser, identifier: Callable[[str], str]) -> None:
+    """Record a console token's realm role, and log a change of the administrator role.
+
+    The log names the researcher identifier, never the subject or the token.
+    """
+    changed = registry.record_administrator_role(
+        caller.subject, holds=caller.administrator_role, issued_at=caller.issued_at
+    )
+    if changed is not None:
+        _LOGGER.info(
+            "researcher %s %s the administrator role through the identity provider",
+            identifier(caller.subject),
+            "gained" if changed else "lost",
+        )
+
+
 def load_registry(
     registry: Registry,
     ledger: Ledger,
@@ -486,11 +512,17 @@ def _activity_client(settings: ActivityClientSettings, ca_file: Path) -> httpx.C
 def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, GatewayCuller]:
     """Assemble the application, and the culler of the gateways it runs, from its configuration."""
     ledger = Ledger(settings.database, settings.synthetic_prices.denomination)
-    registry = Registry(settings.database, managed=settings.registry_mode == "managed")
+    provider = settings.identity_provider
+    registry = Registry(
+        settings.database,
+        managed=settings.registry_mode == "managed",
+        role_lifetime=timedelta(seconds=provider.role_lifetime_seconds)
+        if provider is not None
+        else None,
+    )
     journal = Journal(settings.database)
     # A changed or removed journal entry stops the service before it serves.
     journal.verify()
-    provider = settings.identity_provider
     configured_projects = load_registry(
         registry,
         ledger,
@@ -683,7 +715,9 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         ),
         requests=requests,
         administrator_roles=(
-            lambda subject, holds: registry.record_administrator_role(subject, holds=holds)
+            lambda caller: _record_role(
+                registry, caller, lambda subject: researcher_id(issuer, subject, researcher_key)
+            )
         )
         if provider is not None
         else None,

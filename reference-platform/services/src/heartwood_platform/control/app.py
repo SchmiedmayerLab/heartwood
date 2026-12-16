@@ -158,7 +158,7 @@ def _bearer(request: Request) -> str:
 def _caller(
     researchers: ResearcherTokens,
     request: Request,
-    administrator_roles: Callable[[str, bool], None] | None,
+    administrator_roles: Callable[[ConsoleUser], object] | None,
 ) -> Researcher | ConsoleUser:
     """Return the caller of a researcher or console token, with the console's interface.
 
@@ -169,7 +169,7 @@ def _caller(
     """
     caller = researchers.verify_caller(_bearer(request))
     if administrator_roles is not None and isinstance(caller, ConsoleUser):
-        administrator_roles(caller.subject, caller.administrator_role)
+        administrator_roles(caller)
     reported = request.headers.getlist(INTERFACE_HEADER)
     if not reported:
         return caller
@@ -195,7 +195,7 @@ def create_app(
     operations: Operations | None = None,
     requests: Requests | None = None,
     administration: Administration | None = None,
-    administrator_roles: Callable[[str, bool], None] | None = None,
+    administrator_roles: Callable[[ConsoleUser], object] | None = None,
 ) -> Starlette:
     """Build the application around the launch service, the prices and the verifiers.
 

@@ -327,8 +327,8 @@ class Platform:
                     clock=lambda: _NOW,
                 ),
                 administrator_roles=(
-                    lambda subject, holds: self.registry.record_administrator_role(
-                        subject, holds=holds
+                    lambda caller: self.registry.record_administrator_role(
+                        caller.subject, holds=caller.administrator_role, issued_at=caller.issued_at
                     )
                 )
                 if brokered is not None

@@ -132,6 +132,34 @@ def test_a_brokered_console_token_names_the_administrators_realm_role(
     assert caller.administrator_role is holds
 
 
+@pytest.mark.parametrize(
+    ("iat", "issued_at"), [(1_700_000_000, 1_700_000_000), (1.7e9, 1_700_000_000)]
+)
+def test_a_brokered_console_token_names_its_issue_time(
+    key: SigningKey, iat: object, issued_at: int
+) -> None:
+    console = ResearcherTokens(
+        ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console", brokered=_BROKERED
+    )
+    caller = console.verify_caller(key.token(azp="heartwood-console", iat=iat))
+    assert isinstance(caller, ConsoleUser)
+    assert caller.issued_at == issued_at
+
+
+def test_a_brokered_console_token_without_a_numeric_issue_time_counts_as_oldest(
+    key: SigningKey,
+) -> None:
+    console = ResearcherTokens(
+        ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console", brokered=_BROKERED
+    )
+    with pytest.raises(AuthenticationError):
+        console.verify_caller(key.token(azp="heartwood-console", iat=None))
+    # A string that the decoding accepts records nothing over a recorded token.
+    caller = console.verify_caller(key.token(azp="heartwood-console", iat="1700000000"))
+    assert isinstance(caller, ConsoleUser)
+    assert caller.issued_at == 0
+
+
 def test_a_realm_role_grants_nothing_without_an_identity_provider(key: SigningKey) -> None:
     console = ResearcherTokens(ISSUER, AUDIENCE, key.key_set, console_client="heartwood-console")
     token = key.token(azp="heartwood-console", realm_access={"roles": ["heartwood-administrator"]})

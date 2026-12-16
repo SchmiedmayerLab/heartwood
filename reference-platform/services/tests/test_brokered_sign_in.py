@@ -8,13 +8,16 @@
 
 from __future__ import annotations
 
+import logging
+import time
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from heartwood_platform.common.tokens import BrokeredSignIn
-from heartwood_platform.control.__main__ import ProjectSettings, load_registry
-from heartwood_platform.control.registry import Project
-from test_control_app import _ALICE, Platform
+from heartwood_platform.common.tokens import BrokeredSignIn, ConsoleUser
+from heartwood_platform.control.__main__ import ProjectSettings, _record_role, load_registry
+from heartwood_platform.control.registry import Project, Registry
+from test_control_app import _ALICE, _NOW, Platform
 from test_requests import _ALLOCATION, _PROJECT, _decide, _offered, _propose, _request
 
 _ROLE = "heartwood-administrator"
@@ -45,9 +48,9 @@ def _role(holds: bool) -> dict[str, object]:
     return {"realm_access": {"roles": roles}}
 
 
-def _journal(platform: Platform, subject: str, *, holds: bool) -> int:
+def _journal(platform: Platform, subject: str, *, holds: bool, **claims: object) -> int:
     return platform.client.get(
-        "/v1/journal", headers=platform.console(subject, **_role(holds))
+        "/v1/journal", headers=platform.console(subject, **_role(holds), **claims)
     ).status_code
 
 
@@ -83,7 +86,7 @@ def test_the_realm_role_grants_nothing_without_an_identity_provider(tmp_path: Pa
 def test_a_project_token_records_no_role(platform: Platform) -> None:
     token = platform.key.token(sub=_ALICE, azp="hw-proj-demo", **_role(True))
     answer = platform.client.get("/v1/launch-context", headers={"Authorization": f"Bearer {token}"})
-    assert answer.status_code in {200, 404}
+    assert answer.status_code == 404, answer.text
     with platform.registry.change() as state:
         assert not state.is_administrator(_ALICE)
 
@@ -156,11 +159,84 @@ def test_a_person_without_invitation_or_role_sees_nothing_and_only_redeems(
         assert state.role(_NEWCOMER, "demo") == "researcher"
 
 
+def test_an_older_token_changes_no_recorded_role(platform: Platform) -> None:
+    now = int(time.time())
+    assert _journal(platform, _GROUP_ADMIN, holds=False, iat=now - 30) == 403
+    # A token issued before the latest one, such as a replayed one, restores no role.
+    assert _journal(platform, _GROUP_ADMIN, holds=True, iat=now - 90) == 403
+    assert _journal(platform, _GROUP_ADMIN, holds=True, iat=now) == 200
+    # Nor does an older token without the role take away the role of a later one.
+    assert _journal(platform, _GROUP_ADMIN, holds=False, iat=now - 60) == 200
+    with platform.registry.change() as state:
+        assert state.administrators() == sorted({_GROUP_ADMIN, _NAMED_ADMIN})
+
+
+def test_a_recorded_role_ends_with_the_longest_sign_in(tmp_path: Path) -> None:
+    clock = [1_800_000_000.0]
+    registry = Registry(
+        tmp_path / "control.sqlite3", role_lifetime=timedelta(hours=10), clock=lambda: clock[0]
+    )
+    registry.record_administrator_role(_GROUP_ADMIN, holds=True, issued_at=int(clock[0]))
+    clock[0] += 10 * 3600
+    with registry.change() as state:
+        assert state.administrators() == [_GROUP_ADMIN]
+    # After the realm's session maximum, the person can no longer hold a sign-in with it.
+    clock[0] += 1
+    with registry.change() as state:
+        assert state.administrators() == []
+        assert not state.is_administrator(_GROUP_ADMIN)
+    # A token from before the bound records nothing, and a new sign-in records the role.
+    registry.record_administrator_role(_GROUP_ADMIN, holds=True, issued_at=int(clock[0]) - 36_001)
+    with registry.change() as state:
+        assert not state.is_administrator(_GROUP_ADMIN)
+    registry.record_administrator_role(_GROUP_ADMIN, holds=True, issued_at=int(clock[0]))
+    with registry.change() as state:
+        assert state.is_administrator(_GROUP_ADMIN)
+
+
+@pytest.mark.parametrize(
+    ("auth_time", "allowed"),
+    [(None, False), (int(_NOW.timestamp()) - 901, False), (int(_NOW.timestamp()) - 60, True)],
+)
+def test_an_administrator_change_needs_a_recent_sign_in_at_the_provider(
+    platform: Platform, auth_time: int | None, allowed: bool
+) -> None:
+    # Keycloak's token carries the provider's auth_time, and none when it is absent.
+    headers = platform.console(_GROUP_ADMIN, auth_time=auth_time, **_role(True))
+    answer = platform.confirm(
+        {"kind": "allocation.set", "project": "demo", "category": "inference", "amount": "7"},
+        headers=headers,
+    )
+    if allowed:
+        assert answer.status_code == 200, answer.text
+    else:
+        assert answer.status_code == 403
+        assert answer.json()["code"] == "sign-in-not-recent"
+
+
+def test_a_change_of_the_role_is_logged_by_researcher_identifier(
+    platform: Platform, caplog: pytest.LogCaptureFixture
+) -> None:
+    caller = ConsoleUser(_GROUP_ADMIN, administrator_role=True, issued_at=int(time.time()))
+    with caplog.at_level(logging.INFO, logger="heartwood_platform.control.__main__"):
+        _record_role(platform.registry, caller, lambda subject: f"id-{subject[-2:]}")
+        _record_role(platform.registry, caller, lambda subject: f"id-{subject[-2:]}")
+        later = ConsoleUser(_GROUP_ADMIN, administrator_role=False, issued_at=caller.issued_at + 1)
+        _record_role(platform.registry, later, lambda subject: f"id-{subject[-2:]}")
+    assert caplog.messages == [
+        "researcher id-33 gained the administrator role through the identity provider",
+        "researcher id-33 lost the administrator role through the identity provider",
+    ]
+    assert _GROUP_ADMIN not in caplog.text
+
+
 @pytest.mark.parametrize("provider", [True, False])
 def test_a_start_without_an_identity_provider_forgets_the_role_administrators(
     platform: Platform, provider: bool
 ) -> None:
-    platform.registry.record_administrator_role(_GROUP_ADMIN, holds=True)
+    platform.registry.record_administrator_role(
+        _GROUP_ADMIN, holds=True, issued_at=int(time.time())
+    )
     chart = (ProjectSettings(id="demo", billing_attribution_ref="g", policy_ref="p"),)
     load_registry(
         platform.registry,

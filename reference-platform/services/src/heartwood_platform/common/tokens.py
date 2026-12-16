@@ -19,7 +19,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import jwt
@@ -62,7 +62,8 @@ class ConsoleUser:
     ``interface`` is the interface through which the person reached the console, its page
     or the command line client, as the console reports it. ``administrator_role`` is
     whether the token names the realm role that grants the administrator role, which the
-    identity provider's claims give at each sign-in.
+    identity provider's claims give at each sign-in, and ``issued_at`` the token's
+    issue time in seconds since the epoch.
     """
 
     subject: str
@@ -71,6 +72,7 @@ class ConsoleUser:
     auth_time: int | None = None
     interface: Literal["console", "cli"] = "console"
     administrator_role: bool = False
+    issued_at: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True)
@@ -184,6 +186,11 @@ class ResearcherTokens:
 
     def _console_user(self, subject: str, claims: dict[str, Any]) -> ConsoleUser:
         auth_time = claims.get("auth_time")
+        # The decoding requires iat, a number; a token without a usable one counts as
+        # issued at the epoch, older than any recorded token.
+        issued = claims.get("iat")
+        if isinstance(issued, bool):
+            issued = None
         if self._brokered is None:
             email = claims.get("email")
             verified = claims.get("email_verified") is True
@@ -205,6 +212,7 @@ class ResearcherTokens:
             if isinstance(auth_time, int) and not isinstance(auth_time, bool)
             else None,
             administrator_role=administrator_role,
+            issued_at=int(issued) if isinstance(issued, int | float) else 0,
         )
 
 
