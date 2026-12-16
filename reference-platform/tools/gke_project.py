@@ -126,6 +126,7 @@ _COST_LINE = re.compile(r"Cost [0-9.eE+-]+, budget [0-9.eE+-]+\.")
 # reported as not estimated.
 MACHINE_PRICES = {
     ("e2-standard-4", False): 0.134012,
+    ("t2d-standard-8", False): 0.337968,
     ("g2-standard-8", False): 0.853624312,
     ("g2-standard-8", True): 0.510832,
 }
@@ -1186,8 +1187,19 @@ def latest_cost(gcloud: Gcloud, project: str) -> str | None:
     return None
 
 
-def cost(project: str, gcloud: Gcloud, out: Callable[[str], None] = print) -> int:
-    """Print the project's resources with their estimated cost; change nothing."""
+@dataclass(frozen=True)
+class Inventory:
+    """The billable resources of a project, as gcloud lists them."""
+
+    clusters: list[dict[str, Any]]
+    instances: list[dict[str, Any]]
+    disks: list[dict[str, Any]]
+    addresses: list[dict[str, Any]]
+    rules: list[dict[str, Any]]
+
+
+def inventory(project: str, gcloud: Gcloud) -> Inventory:
+    """List the clusters, VMs, disks, addresses and forwarding rules of a project."""
     enabled = set(
         gcloud.output(
             "services", "list", "--enabled", f"--project={project}", "--format=value(config.name)"
@@ -1202,14 +1214,38 @@ def cost(project: str, gcloud: Gcloud, out: Callable[[str], None] = print) -> in
         if "compute.googleapis.com" in enabled:
             found = gcloud.json("compute", kind, "list", f"--project={project}") or []
         listed[kind] = found
-    items = estimate(
+    return Inventory(
         clusters,
         listed["instances"],
         listed["disks"],
         listed["addresses"],
         listed["forwarding-rules"],
     )
+
+
+def cost(
+    project: str,
+    gcloud: Gcloud,
+    out: Callable[[str], None] = print,
+    found: Inventory | None = None,
+) -> int:
+    """Print the project's resources with their estimated cost; change nothing."""
+    if found is None:
+        found = inventory(project, gcloud)
+    items = estimate(found.clusters, found.instances, found.disks, found.addresses, found.rules)
     out(f"Resources in {project} with their estimated cost in USD per hour:")
+    report(items, out)
+    line = latest_cost(gcloud, project)
+    out(
+        f"Spend limit function, {line}"
+        if line
+        else "No cost line of the spend limit function was readable."
+    )
+    return 0
+
+
+def report(items: list[Item], out: Callable[[str], None] = print) -> float:
+    """Print resources with their estimated cost and the total; return the hourly total."""
     if not items:
         out("  none")
     for item in items:
@@ -1227,13 +1263,7 @@ def cost(project: str, gcloud: Gcloud, out: Callable[[str], None] = print) -> in
         f"These figures are estimates from {REGION} list prices, without discounts, credits, "
         "the GKE free tier, network traffic and taxes."
     )
-    line = latest_cost(gcloud, project)
-    out(
-        f"Spend limit function, {line}"
-        if line
-        else "No cost line of the spend limit function was readable."
-    )
-    return 0
+    return total
 
 
 def _ask(prompt: str) -> str | None:
