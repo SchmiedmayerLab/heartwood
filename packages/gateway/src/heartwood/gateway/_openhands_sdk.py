@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -1616,7 +1617,14 @@ class OpenHandsSdkBackend:
             if self._run_cancelled.is_set():
                 return
             self._agent_started = True
-        await conversation.arun()
+        if isinstance(conversation, RemoteConversation):
+            # The SDK stops waiting for a worker's run after one hour by default and
+            # leaves it running. A turn has no time limit of its own; it ends with the
+            # run, a pause, a lost worker connection or the session. The SDK's tracing
+            # decorator hides the method's parameters from the type checker.
+            await cast(Any, conversation).arun(timeout=math.inf)
+        else:
+            await conversation.arun()
 
     def _request_run_cancellation(self) -> bool:
         with self._run_lock:
