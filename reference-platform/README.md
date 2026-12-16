@@ -907,7 +907,7 @@ CPU tasks receive no GPU toleration and no node selector.
 The worker and the executor of a task share its ReadWriteOnce workspace claim, so the executor template requires the node of the task's worker pod through a pod affinity on its role and task labels.
 A GPU task therefore runs on one GPU node, and a CPU task on one node without the GPU taint.
 An executor that does not fit on its worker's node waits for that node; the cluster autoscaler cannot help, because a new node does not satisfy the affinity.
-The kind platform stage covers this placement with a simulated GPU node; it has not run on GKE.
+The kind platform stage covers this placement with a simulated GPU node; with the GKE profile of the cluster tests, the same tests select the nodes of the installed `gpu.nodeSelector`, see [Cluster Tests on GKE](#cluster-tests-on-gke).
 Worker and executor run as root in their own user namespaces, without capabilities and without privilege escalation; the server runs as a non-root user.
 
 The ValidatingAdmissionPolicy `heartwood-funnel-worker-jobs` applies to the Jobs that a `funnel-worker` ServiceAccount creates in a jobs namespace.
@@ -1359,6 +1359,7 @@ The platform stage of the Kubernetes qualification creates its cluster with this
 `values-kind.yaml` lets the control service run the session gateways behind the chart's Gateway, with the console at `console.sessions.heartwood.test`, and sets `control.recentSignInSeconds` to 60.
 Its projects demo, other and small keep the long session limits of `control.gateways.limits`, so the checks of a running gateway finish before any stop; in project idle, idle gateways and gateways with only old reviews stop after two minutes, and in project brief a session reaches its maximum duration after seven minutes.
 The third researcher is a member of project demo only, and the fourth researcher, `researcher-four`, is a member of no project.
+`tests/cluster/values-fixtures.yaml` holds the same projects, researchers, limits and model routes without the settings of the kind cluster, for a test installation on another cluster; a chart test keeps it equal to `values-kind.yaml` without those settings.
 `test_hosted_gateways.py`, `test_console_sign_in.py`, `test_console_sessions.py`, `test_platform_commands.py`, `test_console_requests.py` and `test_gateway_lifetimes.py` check the session gateways and the console.
 `test_hosted_gateways.py` launches a session of project `demo` with a console token and checks its five objects, the sign-in at the session host through the route with `__Host-` cookies, the refusal of a second researcher there, the end of an open event stream and of the sign-in within the check interval after a sign-out in the console in the same browser, the activity report over mutual TLS from the control service, the network policies of both ports after their positive controls, the admission of the gateway pods, routes, Services and BackendTLSPolicies with one refusal for each condition, the restore of a deleted route after a restart of the control service without a restart of the gateway, a launch interrupted by a restart right after it wrote the gateway Secret, and that the ServiceAccounts of the data plane pods and of the console cannot read Secrets, pods or volume claims in `heartwood-sessions`.
 `test_console_sign_in.py` checks the console's cookies and response headers through the route, the refusal of a change without each CSRF protection, the refusal of a non-member at the control service, also for a forged request that names another researcher's session and for the same request with a console token sent to the control service directly, the refusal of an administrator change and of a decision on a waiting request after the bound, also with a command line token taken before it, and their acceptance after a fresh sign-in that shows the password form, a command line token for the console alone and the refusal of a project token, a console sign-in and a command line token of an account created through Keycloak's admin API with a temporary administrator client, a sign-out that ends the Keycloak session, and that the console's account has no rights and its pod mounts only its client secret and serving certificate.
@@ -1522,3 +1523,67 @@ python3 reference-platform/tools/qualify_managed_route.py run --cluster heartwoo
 The model, its prices and the limits stay installed after the run, so the cluster serves this qualification only.
 An earlier route model keeps its reference to the deleted Secret, so use one `--route-model` per cluster; a run with another route model needs a new cluster.
 Delete the cluster with `bash reference-platform/cluster/delete-cluster.sh heartwood-route`.
+
+## Cluster Tests on GKE
+
+The cluster tests take `--cluster-profile gke` for a GKE cluster of [`infrastructure/gke/`](infrastructure/gke/README.md).
+The default profile is `kind`, which the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) uses.
+The tests need a freshly installed platform for each stage, because they change the platform's state: a second end-to-end run on the same installation fails, for example, because the data catalog is already configured.
+The installation combines the test fixtures with the cluster's values and the [published image values](#published-image-values), and trusts the proxy headers of the GKE configuration's pod range:
+
+```bash
+context="$(kubectl config current-context)"
+helm --kube-context "${context}" upgrade --install heartwood-platform reference-platform/chart/heartwood-platform \
+  --namespace heartwood-platform --create-namespace \
+  --values reference-platform/tests/cluster/values-fixtures.yaml \
+  --values reference-platform/chart/heartwood-platform/values-gke.yaml \
+  --values reference-platform/chart/heartwood-platform/values-published.yaml \
+  --set-json 'control.gateways.trustedProxySources=["10.20.0.0/16"]' --wait --timeout 12m
+bash reference-platform/tests/cluster/resolve-test-hosts.sh "${context}"
+```
+
+`resolve-test-hosts.sh` is test harness only.
+It makes `<session>.sessions.heartwood.test` and `console.sessions.heartwood.test` resolve inside the cluster to the data plane Service `heartwood-sessions-gateway`, as the CoreDNS rewrite of `create-cluster.sh` does on kind: a CoreDNS in the namespace `heartwood-test-dns` answers the zone `heartwood.test`, and kube-dns forwards the zone to it.
+It refuses to replace a kube-dns configuration that holds other settings, and `--remove` undoes it.
+
+`tests/cluster/run_stage.py` runs one stage, each file in its own pytest process with a time limit, `--time-limit`, 3600 seconds by default.
+It writes a log and a JUnit report for each file and `summary.txt` to `--output`, and exits with an error when a file fails, collects no test or reaches its time limit.
+`--staging-image` names the published worker image of `sessions.stagingImages`.
+`--wrapper` names a program that runs each pytest process, for example one that supplies a fresh credential for the cluster:
+
+```bash
+cd reference-platform/services
+uv sync --locked
+worker="$(uv run python -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["sessions"]["stagingImages"][0])' \
+  ../chart/heartwood-platform/values-published.yaml)"
+uv run python ../tests/cluster/run_stage.py platform --cluster-context "${context}" --cluster-profile gke \
+  --staging-image "${worker}" --output ../../test-results/gke/platform
+```
+
+The stages `platform`, `hosted`, `end-to-end` and `gateways` run the test files of the workflow's stages.
+`worker` runs the two hosted worker tests that the workflow's worker stage runs to observe published images; the rest of that stage, [Worker Qualification](#worker-qualification), needs a kind cluster.
+Give each stage its own `--output` directory, because the reports are named after their files and `summary.txt` is written for each run.
+`hosted-local-route` is the hosted stage's last step, which needs the local model route first:
+
+```bash
+helm --kube-context "${context}" --namespace heartwood-platform upgrade heartwood-platform \
+  ../chart/heartwood-platform --reuse-values --set-string control.modelRoute.model=local-model \
+  --set inference.requestTimeoutSeconds=120 --wait --timeout 8m
+```
+
+The GKE profile differs from the kind profile where the cluster does:
+
+- GKE's own admission refuses a Service with an external address, and its webhook for the annotation `cloud.google.com/neg` refuses a malformed value of it, before the platform's policies decide; the tests accept either refusal on GKE and only the platform's on kind, and also send a well-formed other value of that annotation, which only the platform refuses.
+- The API server adds the node's topology labels to a pod when it binds it, which the label rules of the staging and gateway pod policies refuse in an update; the platform creates, reads and deletes these pods and never updates them, so the admission tests send updates and copies of a pod with the labels the pod was created with.
+- A project data volume on a Persistent Disk has `lost+found` at its root, which the worker's read-only mount shows beside the datasets.
+- A connection to a Service without endpoints is not refused, so a request to a stopped local model runtime lasts until LiteLLM's request timeout for each of its attempts; the test bounds it by the installed timeout.
+- GPU tasks run on the nodes of the installed `gpu.nodeSelector`, the NVIDIA L4 node pool, which scales from zero; a GPU task must start within `jobs.startDeadlineSeconds`, which includes adding a node.
+
+The hosted failure cases stop the local runtime, withdraw a session's model access and interrupt model requests, so on either cluster they require an installation that serves only the synthetic fixture models.
+
+Some tests and steps run only on kind:
+
+- `test_gateway_lifetimes.py::test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_dispatch` stops the Funnel server and the job service with SIGSTOP from the kind node through `docker exec`.
+  On GKE that needs a privileged pod, a debug container on the node or a login to the node, and the tests of a deployed platform use none of these; the test is skipped there with this reason.
+- The observation of published images, which `PUBLISHED_IMAGE_RECORD` enables, reads the image manifests from the content store of each kind node through `docker exec`.
+- [Worker Qualification](#worker-qualification) builds its images and pushes them to the kind cluster's registry.

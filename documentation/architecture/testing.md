@@ -32,6 +32,7 @@ Release documentation states the supported contract; run-specific results stay i
 | Capable-model acceptance | Capable model workflow, optional GPU qualification | Real inference driving the gateway and OpenHands through approval, rejection, replay, and audit export |
 | Reference platform boundary and services | Reference platform workflow | Application packages free of cloud SDKs, cloud infrastructure identifiers and platform code; platform service lint, types and tests; the worker request accounting of the LiteLLM overlay against a PostgreSQL service, including worst-case charges for requests without usage, refused late reports, concurrent reports, the restart sweep and the request deadline; plan-only OpenTofu tests of the GKE configuration against a mock provider; the chart rendered with the GKE values and validated against the Kubernetes API schemas |
 | Kubernetes cluster stage | Kubernetes qualification workflow | A kind cluster with Calico, the Agent Sandbox controller and Envoy Gateway; a reachable-connection control and two blocked-connection controls show that the cluster enforces NetworkPolicy; the platform chart and its admission policies; GPU tasks of the job service, whose worker and executor run together on a second node that carries the GPU node label and taint and advertises a GPU without having one; hosted gateways that the control service runs behind the Gateway API, whose event streams and agent turn outlast several idle limits, which stop for idleness, old reviews and the maximum duration, whose next launch records an outside operation left submitting as unknown before the next agent turn, and whose exhausted session key leaves review, result release and audit export available; the managed worker on the OpenShell Kubernetes driver, see [Kubernetes Driver Qualification](#kubernetes-driver-qualification) |
+| Kubernetes cluster tests on GKE | Operator run of `reference-platform/tests/cluster/run_stage.py` with `--cluster-profile gke` | The platform, hosted, end-to-end, gateways and worker stages of the cluster tests on a freshly installed platform with the published images and synthetic fixtures, on a GKE cluster of the reference configuration; see [Kubernetes Cluster Tests on GKE](#kubernetes-cluster-tests-on-gke) |
 | Native qualification | Worker candidate workflow | The installed application, worker image, and qualification gateway across the complete managed worker boundary |
 | Live synthetic validation | Operator run in Terra or Carina | The exact published artifact in the named platform without protected data |
 
@@ -64,6 +65,17 @@ Pull-request jobs that build and run candidate code hold no signing or package-w
 Multi-platform manifests, moving tags, and evidence attestation run only on the main branch.
 Registry writes run on the main branch, except that the manual Terra GPU Qualification Candidate workflow pushes a `candidate-sha-<commit>-terra-gpu-nvidia` image from the branch it is started on, and an approved manual Native Qualification run on another branch publishes that commit's platform images.
 Release creation requires `Release Candidate Ready`, the `Analyze (python)` and `Analyze (javascript-typescript)` code-scanning checks, and the attested Native Qualification evidence for the exact commit.
+
+## Kubernetes Cluster Tests on GKE
+
+The cluster tests take a cluster profile, `kind` by default or `gke`, which selects what differs between the two clusters; CI runs the `kind` profile.
+On GKE, the tests accept the refusal of GKE's own admission for a request that the platform's policy also refuses, where GKE answers first, select the GPU nodes by the installed `gpu.nodeSelector`, and allow for the `lost+found` directory of a Persistent Disk volume and for a Service without endpoints that does not refuse connections.
+A test that stops processes from a kind node, the observation of published images from the kind nodes' content stores, and the managed worker qualification run only on kind.
+The section Cluster Tests on GKE of `reference-platform/README.md` lists the commands, each difference and each kind-only test with its reason.
+
+The GKE profile runs only when an operator starts it, one stage per freshly installed platform, and is not part of CI.
+A passing run with the published images is live synthetic validation of the reference platform on that GKE cluster.
+It does not cover the kind-only tests, and it is not institutional approval.
 
 ## Capable-Model Acceptance
 
