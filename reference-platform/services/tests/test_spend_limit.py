@@ -26,6 +26,8 @@ import pytest
 
 _SOURCE = Path(__file__).resolve().parents[2] / "infrastructure" / "gke" / "spend-limit" / "main.py"
 _POOL = "projects/synthetic-project/locations/us-central1-a/clusters/c/nodePools"
+_LINK = "https://container.googleapis.com/v1/projects/123/zones/us-central1-a/clusters/c"
+_GROUPS = "https://www.googleapis.com/compute/v1/projects/synthetic-project/zones/us-central1-a"
 
 
 class Clusters:
@@ -40,6 +42,15 @@ class Clusters:
             raise RuntimeError("container unavailable")
         return SimpleNamespace(clusters=self.world.clusters)
 
+    def list_operations(self, parent: str) -> SimpleNamespace:
+        self.world.operation_listings.append(parent)
+        if self.world.operations_finish_after is not None:
+            if self.world.operations_finish_after == 0:
+                for operation in self.world.operations:
+                    operation.status = "DONE"
+            self.world.operations_finish_after -= 1
+        return SimpleNamespace(operations=self.world.operations)
+
     def set_node_pool_autoscaling(self, request: dict[str, Any]) -> SimpleNamespace:
         if self.world.autoscaling_error:
             raise RuntimeError("operation in progress")
@@ -51,11 +62,35 @@ class Clusters:
         return SimpleNamespace(name="op-size")
 
     def get_operation(self, name: str) -> SimpleNamespace:
-        assert name.startswith("projects/synthetic-project/locations/us-central1-a/operations/")
+        assert name.startswith("projects/synthetic-project/locations/")
         self.world.polls += 1
-        # Every operation reports RUNNING once before it is DONE.
-        status = "DONE" if self.world.polls % 2 == 0 else "RUNNING"
-        return SimpleNamespace(status=status, error=self.world.operation_error)
+        # Every operation reports RUNNING once before it is DONE, unless it never ends.
+        done = not self.world.operations_never_end and self.world.polls % 2 == 0
+        return SimpleNamespace(status="DONE" if done else "RUNNING", error=self.world.error)
+
+
+class Group:
+    """Stand-in for a managed instance group; `in` reports whether a field is set."""
+
+    def __init__(self, target_size: int | None) -> None:
+        self.target_size = target_size
+
+    def __contains__(self, field: str) -> bool:
+        return field == "target_size" and self.target_size is not None
+
+
+class Groups:
+    """Stand-in for the Compute Engine instance group managers client."""
+
+    def __init__(self, world: World) -> None:
+        self.world = world
+
+    def get(self, project: str, zone: str, instance_group_manager: str) -> Group:
+        assert project == "synthetic-project"
+        assert zone == "us-central1-a"
+        if self.world.group_error:
+            raise RuntimeError("compute unavailable")
+        return Group(self.world.group_sizes[instance_group_manager])
 
 
 class Instances:
@@ -80,24 +115,21 @@ class World:
 
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
+        self.clock = 0.0
         self.polls = 0
         self.autoscaling_error = False
         self.cluster_listing_error = False
         self.instance_listing_error = False
-        self.operation_error = SimpleNamespace(code=0, message="")
+        self.group_error = False
+        self.operations_never_end = False
+        self.error = SimpleNamespace(code=0, message="")
+        self.operations: list[SimpleNamespace] = []
+        # Listings after which the running operations finish; None keeps them as they are.
+        self.operations_finish_after: int | None = None
+        self.operation_listings: list[str] = []
+        self.group_sizes: dict[str, int | None] = {"system-group": 1, "gpu-group": 1}
         self.clusters = [
-            _cluster(
-                "c",
-                [
-                    SimpleNamespace(
-                        name="system",
-                        autoscaling=SimpleNamespace(
-                            enabled=True, min_node_count=1, max_node_count=3
-                        ),
-                    ),
-                    SimpleNamespace(name="gpu", autoscaling=SimpleNamespace(enabled=False)),
-                ],
-            )
+            _cluster("c", [_pool("system", autoscaled=True), _pool("gpu", autoscaled=False)])
         ]
         self.instances = [
             (
@@ -118,13 +150,33 @@ class World:
         return [call[0] for call in self.calls]
 
 
-def _cluster(name: str, pools: list[SimpleNamespace], autopilot: bool = False) -> SimpleNamespace:
+def _pool(name: str, autoscaled: bool) -> SimpleNamespace:
     return SimpleNamespace(
         name=name,
-        location="us-central1-a",
+        autoscaling=SimpleNamespace(enabled=autoscaled, min_node_count=1, max_node_count=3),
+        instance_group_urls=[f"{_GROUPS}/instanceGroupManagers/{name}-group"],
+    )
+
+
+def _cluster(
+    name: str,
+    pools: list[SimpleNamespace],
+    autopilot: bool = False,
+    location: str = "us-central1-a",
+    autoprovisioning: bool = False,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        name=name,
+        location=location,
         node_pools=pools,
         autopilot=SimpleNamespace(enabled=autopilot),
-        autoscaling=SimpleNamespace(enable_node_autoprovisioning=False),
+        autoscaling=SimpleNamespace(enable_node_autoprovisioning=autoprovisioning),
+    )
+
+
+def _operation(kind: str, target: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        name="operation-1", status="RUNNING", operation_type=kind, target_link=target
     )
 
 
@@ -155,10 +207,12 @@ def function(world: World, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     container = ModuleType("google.cloud.container_v1")
     container.ClusterManagerClient = lambda: Clusters(world)  # type: ignore[attr-defined]
     container.Operation = SimpleNamespace(  # type: ignore[attr-defined]
-        Status=SimpleNamespace(DONE="DONE")
+        Status=SimpleNamespace(DONE="DONE"),
+        Type=SimpleNamespace(SET_NODE_POOL_SIZE="SET_NODE_POOL_SIZE"),
     )
     compute = ModuleType("google.cloud.compute_v1")
     compute.InstancesClient = lambda: Instances(world)  # type: ignore[attr-defined]
+    compute.InstanceGroupManagersClient = lambda: Groups(world)  # type: ignore[attr-defined]
     cloud = ModuleType("google.cloud")
     cloud.container_v1 = container  # type: ignore[attr-defined]
     cloud.compute_v1 = compute  # type: ignore[attr-defined]
@@ -175,7 +229,13 @@ def function(world: World, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     assert specification.loader is not None
     module = importlib.util.module_from_spec(specification)
     specification.loader.exec_module(module)
-    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+
+    def sleep(seconds: float) -> None:
+        world.clock += seconds
+
+    # A simulated clock, so waits up to the deadline take no time.
+    monkeypatch.setattr(module.time, "sleep", sleep)
+    monkeypatch.setattr(module.time, "monotonic", lambda: world.clock)
     return module
 
 
@@ -246,7 +306,7 @@ def test_one_failing_pool_does_not_block_the_other(function: ModuleType, world: 
 
 
 def test_a_finished_operation_with_an_error_fails(function: ModuleType, world: World) -> None:
-    world.operation_error = SimpleNamespace(code=9, message="quota")
+    world.error = SimpleNamespace(code=9, message="quota")
 
     with pytest.raises(RuntimeError) as raised:
         function.enforce_limit(_event())
@@ -256,7 +316,7 @@ def test_a_finished_operation_with_an_error_fails(function: ModuleType, world: W
 
 
 def test_an_autopilot_cluster_is_skipped(function: ModuleType, world: World) -> None:
-    world.clusters = [_cluster("auto", [SimpleNamespace(name="p")], autopilot=True)]
+    world.clusters = [_cluster("auto", [_pool("p", autoscaled=True)], autopilot=True)]
 
     function.enforce_limit(_event())
 
@@ -281,3 +341,115 @@ def test_a_failed_cluster_listing_still_stops_the_vms(function: ModuleType, worl
         function.enforce_limit(_event())
 
     assert ("stop", "us-central1-a", "vm") in world.calls
+
+
+def test_a_regional_cluster_is_addressed_by_its_region(function: ModuleType, world: World) -> None:
+    world.clusters = [_cluster("c", [_pool("system", autoscaled=False)], location="us-central1")]
+
+    function.enforce_limit(_event())
+
+    regional = "projects/synthetic-project/locations/us-central1"
+    assert world.operation_listings == [regional]
+    assert ("size", f"{regional}/clusters/c/nodePools/system", 0) in world.calls
+
+
+def test_node_autoprovisioning_is_reported_and_the_pools_still_suspended(
+    function: ModuleType, world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.clusters = [_cluster("c", [_pool("system", autoscaled=False)], autoprovisioning=True)]
+
+    function.enforce_limit(_event())
+
+    assert "node auto-provisioning" in capsys.readouterr().out
+    assert ("size", f"{_POOL}/system", 0) in world.calls
+
+
+def test_an_unparsable_publish_time_does_not_drop_the_notification(
+    function: ModuleType, world: World
+) -> None:
+    event = _event()
+    event.data["message"]["publishTime"] = "yesterday"
+
+    function.enforce_limit(event)
+
+    assert ("size", f"{_POOL}/gpu", 0) in world.calls
+
+
+def test_a_resize_still_running_at_the_deadline_is_in_progress(
+    function: ModuleType, world: World
+) -> None:
+    world.operations_never_end = True
+
+    with pytest.raises(RuntimeError) as raised:
+        function.enforce_limit(_event())
+
+    # Autoscaling could not be disabled in time on the system pool; the GPU pool, which
+    # has no autoscaling, is still being resized and counts as in progress.
+    assert "c/system" in str(raised.value)
+    assert "c/gpu" not in str(raised.value)
+    assert world.clock > function.DEADLINE_SECONDS
+
+
+def test_a_retried_delivery_waits_for_the_running_resize(
+    function: ModuleType, world: World
+) -> None:
+    world.clusters = [
+        _cluster("c", [_pool("system", autoscaled=False), _pool("gpu", autoscaled=False)])
+    ]
+    world.operations = [_operation("SET_NODE_POOL_SIZE", f"{_LINK}/nodePools/system")]
+    world.operations_finish_after = 2
+    world.group_sizes = {"system-group": 0, "gpu-group": 0}
+
+    function.enforce_limit(_event())
+
+    assert len(world.operation_listings) == 3
+    assert "size" not in world.kinds()
+
+
+def test_a_resize_that_outlasts_the_deadline_is_not_a_failure(
+    function: ModuleType, world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.clusters = [
+        _cluster("c", [_pool("system", autoscaled=False), _pool("gpu", autoscaled=False)])
+    ]
+    world.operations = [_operation("SET_NODE_POOL_SIZE", f"{_LINK}/nodePools/system")]
+    world.group_sizes = {"system-group": 1, "gpu-group": 0}
+
+    function.enforce_limit(_event())
+
+    assert "size" not in world.kinds()
+    assert "Node pool c/system is being resized to zero." in capsys.readouterr().out
+
+
+def test_another_running_operation_blocks_the_pools_and_fails(
+    function: ModuleType, world: World
+) -> None:
+    world.operations = [_operation("UPGRADE_MASTER", _LINK)]
+
+    with pytest.raises(RuntimeError, match="c/system, c/gpu"):
+        function.enforce_limit(_event())
+
+    assert "size" not in world.kinds()
+    assert "autoscaling" not in world.kinds()
+
+
+def test_operations_of_another_cluster_do_not_block(function: ModuleType, world: World) -> None:
+    world.operations = [_operation("UPGRADE_MASTER", f"{_LINK}-other")]
+
+    function.enforce_limit(_event())
+
+    assert world.kinds().count("size") == 2
+
+
+@pytest.mark.parametrize("sizes", [{"system-group": 1, "gpu-group": None}, None])
+def test_an_unreadable_group_size_resizes_the_pool_again(
+    function: ModuleType, world: World, sizes: dict[str, int | None] | None
+) -> None:
+    if sizes is None:
+        world.group_error = True
+    else:
+        world.group_sizes = sizes
+
+    function.enforce_limit(_event())
+
+    assert ("size", f"{_POOL}/gpu", 0) in world.calls

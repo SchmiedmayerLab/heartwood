@@ -15,6 +15,12 @@ are scaled up. Data on the nodes themselves is lost with the nodes.
 Autopilot clusters and clusters with node auto-provisioning cannot be suspended
 this way and are reported in the log.
 
+GKE runs one operation at a time on a cluster, and a notification is delivered again
+while a node pool was not suspended. Before it changes a cluster, the function therefore
+waits for the cluster's running operations. A resize to zero that is still running on a
+pool without autoscaling counts as in progress, and a pool without autoscaling whose
+instance groups have a target size of zero is left as it is.
+
 `reference-platform/tools/gke_project.py setup` deploys this directory as a Cloud Run
 function.
 """
@@ -28,11 +34,13 @@ import os
 import time
 from typing import TYPE_CHECKING, Any
 
-import functions_framework
-from google.cloud import compute_v1, container_v1
+# The function runtime installs these from requirements.txt; the platform services, whose
+# type check covers this file, do not depend on them.
+import functions_framework  # type: ignore[import-not-found]
+from google.cloud import compute_v1, container_v1  # type: ignore[import-not-found]
 
 if TYPE_CHECKING:
-    from cloudevents.http import CloudEvent
+    from cloudevents.http import CloudEvent  # type: ignore[import-not-found]
 
 PROJECT = os.environ["LIMIT_PROJECT"]
 DEADLINE_SECONDS = 480
@@ -57,17 +65,80 @@ def _wait(
     location: str,
     operation: container_v1.Operation,
     deadline: float,
-) -> None:
+) -> bool:
+    """Wait for an operation; return whether it finished before the deadline."""
     name = f"projects/{PROJECT}/locations/{location}/operations/{operation.name}"
     while True:
         current = clusters.get_operation(name=name)
         if current.status == container_v1.Operation.Status.DONE:
             if current.error.code or current.error.message:
                 raise RuntimeError(f"operation {operation.name} failed: {current.error.message}")
-            return
+            return True
         if time.monotonic() > deadline:
-            raise TimeoutError(f"operation {operation.name} is still running")
+            return False
         time.sleep(5)
+
+
+def _targets(operation: container_v1.Operation, cluster: container_v1.Cluster) -> bool:
+    marker = f"/clusters/{cluster.name}"
+    return operation.target_link.endswith(marker) or f"{marker}/" in operation.target_link
+
+
+def _running_operations(
+    clusters: container_v1.ClusterManagerClient, cluster: container_v1.Cluster, deadline: float
+) -> list[container_v1.Operation]:
+    """Wait until the cluster runs no operation; return those still running at the deadline.
+
+    GKE runs one operation at a time on a cluster. A retried notification can arrive while
+    the resize that an earlier delivery started is still running.
+    """
+    parent = f"projects/{PROJECT}/locations/{cluster.location}"
+    announced = False
+    while True:
+        running = [
+            operation
+            for operation in clusters.list_operations(parent=parent).operations
+            if operation.status != container_v1.Operation.Status.DONE
+            and _targets(operation, cluster)
+        ]
+        if not running or time.monotonic() > deadline:
+            return running
+        if not announced:
+            print(f"Cluster {cluster.name} has a running operation; waiting for it.")
+            announced = True
+        time.sleep(5)
+
+
+def _is_resizing(
+    operation: container_v1.Operation, cluster: container_v1.Cluster, pool: container_v1.NodePool
+) -> bool:
+    resizing = operation.operation_type == container_v1.Operation.Type.SET_NODE_POOL_SIZE
+    return bool(resizing) and str(operation.target_link).endswith(
+        f"/clusters/{cluster.name}/nodePools/{pool.name}"
+    )
+
+
+def _is_at_zero(pool: container_v1.NodePool) -> bool:
+    """Return whether a pool without autoscaling has a target size of zero in every group.
+
+    A pool's size is the target size of its managed instance groups. A group that cannot
+    be read counts as not at zero, so the pool is resized again.
+    """
+    if pool.autoscaling.enabled or not pool.instance_group_urls:
+        return False
+    managers = compute_v1.InstanceGroupManagersClient()
+    try:
+        for url in pool.instance_group_urls:
+            parts = url.split("/")
+            zone, name = parts[parts.index("zones") + 1], parts[-1]
+            group = managers.get(project=PROJECT, zone=zone, instance_group_manager=name)
+            # A group without a reported target size counts as not at zero.
+            if "target_size" not in group or group.target_size != 0:
+                return False
+    except Exception as error:
+        print(f"Node pool {pool.name}: the instance group size could not be read: {error}")
+        return False
+    return True
 
 
 def _suspend_pool(
@@ -75,7 +146,8 @@ def _suspend_pool(
     cluster: container_v1.Cluster,
     pool: container_v1.NodePool,
     deadline: float,
-) -> None:
+) -> bool:
+    """Disable autoscaling and resize to zero; return False while the resize still runs."""
     name = (
         f"projects/{PROJECT}/locations/{cluster.location}"
         f"/clusters/{cluster.name}/nodePools/{pool.name}"
@@ -88,10 +160,14 @@ def _suspend_pool(
         operation = clusters.set_node_pool_autoscaling(
             request={"name": name, "autoscaling": {"enabled": False}}
         )
-        _wait(clusters, cluster.location, operation, deadline)
+        if not _wait(clusters, cluster.location, operation, deadline):
+            raise TimeoutError(f"operation {operation.name} is still running")
     operation = clusters.set_node_pool_size(request={"name": name, "node_count": 0})
-    _wait(clusters, cluster.location, operation, deadline)
+    if not _wait(clusters, cluster.location, operation, deadline):
+        print(f"Node pool {cluster.name}/{pool.name} is still being resized to zero.")
+        return False
     print(f"Node pool {cluster.name}/{pool.name} resized to zero.")
+    return True
 
 
 def _suspend_clusters(deadline: float) -> list[str]:
@@ -104,12 +180,27 @@ def _suspend_clusters(deadline: float) -> list[str]:
             continue
         if cluster.autoscaling.enable_node_autoprovisioning:
             print(f"Cluster {cluster.name} uses node auto-provisioning and may add nodes again.")
+        running = _running_operations(clusters, cluster, deadline)
         for pool in cluster.node_pools:
+            label = f"{cluster.name}/{pool.name}"
+            if not pool.autoscaling.enabled and any(
+                _is_resizing(operation, cluster, pool) for operation in running
+            ):
+                # A resize that an earlier delivery started; it needs no new request.
+                print(f"Node pool {label} is being resized to zero.")
+                continue
+            if _is_at_zero(pool):
+                print(f"Node pool {label} is already at zero.")
+                continue
+            if running:
+                print(f"Node pool {label} was not suspended: the cluster runs another operation.")
+                failures.append(label)
+                continue
             try:
                 _suspend_pool(clusters, cluster, pool, deadline)
             except Exception as error:  # Keep going; the retry picks up what failed.
-                print(f"Node pool {cluster.name}/{pool.name} was not suspended: {error}")
-                failures.append(f"{cluster.name}/{pool.name}")
+                print(f"Node pool {label} was not suspended: {error}")
+                failures.append(label)
     return failures
 
 
@@ -136,7 +227,7 @@ def _stop_instances() -> list[str]:
     return failures
 
 
-@functions_framework.cloud_event
+@functions_framework.cloud_event  # type: ignore[untyped-decorator]
 def enforce_limit(cloud_event: CloudEvent) -> None:
     """Suspend the project's compute when a budget notification reaches the budget.
 
