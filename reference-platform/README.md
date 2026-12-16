@@ -1092,9 +1092,14 @@ python3 reference-platform/tools/publish_images.py values "${TMPDIR:-/tmp}/publi
 `publish_images.py values` checks that the record names every image under the commit's tag by digest, runs `gh attestation verify` for the record and for each digest, bound to the Native Qualification workflow, the main branch and the commit, and only then writes the file.
 The change names the commit and the run.
 
+For images that a manual run published from another branch, pass `--source-ref refs/heads/<branch>` and an `--output` file outside the chart.
+The tool then requires the record's `source_ref` to name that branch, verifies the attestations against it, and states the branch in the header of the written file.
+Without `--source-ref`, it accepts only a record from main, as the release workflows do.
+
 The workflow's `publish-images` job runs `publish_images.py build` and then `publish_images.py push`, and logs in to the registry between the two.
 `build` requires a checkout of the commit without changes to tracked files and builds the images as the qualification does.
 `push` refuses to replace an existing `sha-<commit>` tag, fails when the registry cannot be read, and writes the record `published-images.json` with the digest that each push reported.
+With `--source-ref` naming a branch other than main, the record names that branch in `source_ref`.
 
 ## Funnel Image
 

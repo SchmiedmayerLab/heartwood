@@ -255,6 +255,12 @@ gh attestation verify "oci://${image}@${digest}" --repo SchmiedmayerLab/heartwoo
 The attestation establishes where and from which commit the image came; the run's qualification evidence establishes what was tested.
 Deploy the verified reference `${image}@${digest}`, never the tag.
 
+A manual run of the workflow on another branch with the input `publish_branch_images` publishes the images of that branch's commit to the same repositories under the same `sha-<commit>` tag, after approval in the `branch-images` environment, so a test cluster can pull them by digest.
+The images of a branch commit are public once published.
+Their attestations name the branch's ref, so the verification above with `--source-ref refs/heads/main` refuses them, and the record `published-images-<commit>` names the branch in its `source_ref` field.
+Such a run attests no native qualification evidence and no stage receipts, and release creation accepts only images published from main.
+It fails when the commit's tags exist, as a manual run on main does, so a branch run at a commit of main whose images are not yet published takes that commit's tags and its main run then fails.
+
 ### Sandbox Gateway
 
 Heartwood provides a sandbox gateway build: the upstream OpenShell gateway at the revision recorded in `images/worker/candidate/gateway.json`, with the patches listed there, both the Docker and the Kubernetes compute drivers, and version `0.1.9+heartwood.6`, a local version that no upstream release uses.
