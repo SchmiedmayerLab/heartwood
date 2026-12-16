@@ -14,21 +14,22 @@ no key is created; ``--encrypt-to`` instead writes one key, encrypted to the cer
 the machine that will use it. Unless ``--no-budget`` is given, it also sets up a spend
 limit: a monthly budget with alert emails, whose notifications reach a function in the
 project that scales every GKE node pool to zero and stops every other VM once the cost
-reaches the budget. It shows the signed-in account, the project and what will change, and
-asks before it changes anything. A repeated run changes only what is missing or differs.
-The last line states whether the spend limit is active.
+reaches the budget. It shows the signed-in account, the project and every change it will
+make, and asks before it changes anything. A repeated run changes only what is missing or
+differs. The last line states whether the spend limit is active.
 
 ``cost`` lists the clusters, VMs, disks, addresses and forwarding rules of a project with
 an estimated cost per hour from list prices, and the latest cost that the spend limit
 function received. It changes nothing.
 
-Both commands call ``gcloud`` as the signed-in account. The budget and the alert email
-channel use their REST APIs directly, because gcloud does not offer the project-scoped
-budget requests that work without a role on the billing account. The access token for
-those requests goes only into the request header.
+Both commands call ``gcloud`` as the signed-in person; ``setup`` refuses to run while
+gcloud impersonates a service account. The budget and the alert email channel use their
+REST APIs directly, because gcloud does not offer the project-scoped budget requests that
+work without a role on the billing account. The access token for those requests goes only
+into the request header.
 
 Usage: gke_project.py setup --project ID [--budget USD | --no-budget] [--alert-email ADDRESS]
-           [--encrypt-to CERTIFICATE [--output FILE] [--new-key]] [--owner] [--yes]
+           [--encrypt-to CERTIFICATE [--output FILE] [--new-key]] [--yes]
        gke_project.py cost --project ID
 """
 
@@ -37,6 +38,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -44,7 +46,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -56,6 +58,12 @@ FUNCTION_FILES = ("main.py", "requirements.txt")
 REGION = "us-central1"
 OPERATOR = "heartwood-operator"
 LIMIT = "heartwood-spend-limit"
+LIMIT_BUILD = f"{LIMIT}-build"
+ACCOUNT_NAMES = {
+    OPERATOR: "Heartwood GKE test operator",
+    LIMIT: "Heartwood spend limit",
+    LIMIT_BUILD: "Heartwood spend limit build",
+}
 SOURCE_LABEL = "heartwood-source"
 OUTPUT = Path("heartwood-gke-credentials.pem")
 TOKEN_CREATOR = "roles/iam.serviceAccountTokenCreator"
@@ -64,14 +72,26 @@ OPERATOR_ROLES = (
     "roles/compute.admin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.serviceAccountUser",
-    "roles/resourcemanager.projectIamAdmin",
     "roles/serviceusage.serviceUsageAdmin",
     "roles/logging.viewer",
-    "roles/dns.admin",
-    "roles/storage.admin",
+    "roles/storage.objectAdmin",
 )
+# OpenTofu grants the node service account its role. The operator's IAM administration is
+# limited to granting and revoking that one role.
+IAM_ADMIN = "roles/resourcemanager.projectIamAdmin"
+NODE_ROLE = "roles/container.defaultNodeServiceAccount"
+IAM_ADMIN_CONDITION = (
+    f"api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly(['{NODE_ROLE}'])"
+)
+IAM_ADMIN_TITLE = "Grant only the GKE node role"
 # Lets the operator publish a test notification to rehearse the limit.
 OPERATOR_LIMIT_ROLE = "roles/pubsub.publisher"
+LIMIT_ROLES = (
+    (LIMIT, "roles/container.clusterAdmin"),
+    (LIMIT, "roles/compute.instanceAdmin.v1"),
+    (LIMIT, "roles/run.invoker"),
+    (LIMIT_BUILD, "roles/cloudbuild.builds.builder"),
+)
 BASE_APIS = (
     "serviceusage.googleapis.com",
     "cloudresourcemanager.googleapis.com",
@@ -95,8 +115,8 @@ LIMIT_APIS = (
 # Connecting the budget to the topic and deploying the function's service set access
 # policies, which Owner may do and Editor may not.
 CALLER_LIMIT_ROLES = ("roles/pubsub.admin", "roles/run.admin")
-# The service account binding for impersonation needs iam.serviceAccounts.setIamPolicy.
-CALLER_IMPERSONATION_ROLES = ("roles/iam.serviceAccountAdmin", "roles/iam.securityAdmin")
+# Bindings on a service account need iam.serviceAccounts.setIamPolicy.
+CALLER_ACCOUNT_ROLES = ("roles/iam.serviceAccountAdmin", "roles/iam.securityAdmin")
 THRESHOLDS = (0.25, 0.5, 0.8, 1.0)
 _PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 _COST_LINE = re.compile(r"Cost [0-9.eE+-]+, budget [0-9.eE+-]+\.")
@@ -122,6 +142,10 @@ class SetupError(Exception):
     """A command or request failed, or the project is not ready for the setup."""
 
 
+class ChannelError(SetupError):
+    """The alert channel is unknown and no budget exists whose channels could be kept."""
+
+
 @dataclass(frozen=True)
 class Result:
     """Outcome of one command."""
@@ -138,10 +162,20 @@ Api = Callable[[str, str, dict[str, Any] | None], Any]
 
 def run_command(arguments: list[str]) -> Result:
     """Run a command and capture its output; a command that would ask a question fails."""
-    completed = subprocess.run(
-        arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
-    )
+    try:
+        completed = subprocess.run(
+            arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+        )
+    except FileNotFoundError:
+        return Result(127, "", f"{arguments[0]} is not installed or not on PATH")
     return Result(completed.returncode, completed.stdout, completed.stderr)
+
+
+def _parse(text: str, source: str) -> Any:  # noqa: ANN401
+    try:
+        return json.loads(text or "null")
+    except ValueError:
+        raise SetupError(f"{source} answered with malformed JSON") from None
 
 
 class Gcloud:
@@ -165,7 +199,15 @@ class Gcloud:
 
     def json(self, *arguments: str) -> Any:  # noqa: ANN401
         """Run gcloud with JSON output and return the parsed answer."""
-        return json.loads(self.output(*arguments, "--format=json") or "null")
+        output = self.output(*arguments, "--format=json")
+        return _parse(output, f"gcloud {' '.join(arguments[:3])}")
+
+    def optional_json(self, *arguments: str) -> Any:  # noqa: ANN401
+        """Return the parsed JSON answer, or None when the command fails."""
+        result = self.call(*arguments, "--format=json")
+        if result.returncode != 0:
+            return None
+        return _parse(result.stdout, f"gcloud {' '.join(arguments[:3])}")
 
     def succeeds(self, *arguments: str) -> bool:
         """Return whether a gcloud command succeeds."""
@@ -188,10 +230,13 @@ def google_api(
     opener: Callable[..., Any] = urllib.request.urlopen,
 ) -> Api:
     """Return a REST caller that sends the signed-in account's token in the header only."""
+    tokens: list[str] = []
 
     def call(method: str, url: str, body: dict[str, Any] | None = None) -> Any:  # noqa: ANN401
-        token = gcloud.output("auth", "print-access-token").strip()
-        headers = {"Authorization": f"Bearer {token}", "x-goog-user-project": project}
+        # One token serves the whole run, which takes less than the token's lifetime.
+        if not tokens:
+            tokens.append(gcloud.output("auth", "print-access-token").strip())
+        headers = {"Authorization": f"Bearer {tokens[0]}", "x-goog-user-project": project}
         data = None
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -199,7 +244,7 @@ def google_api(
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with opener(request, timeout=60) as response:
-                return json.loads(response.read() or b"null")
+                return _parse(response.read().decode(), f"{method} {url}")
         except urllib.error.HTTPError as error:
             answer = error.read().decode(errors="replace")[:2000]
             raise SetupError(f"{method} {url} answered {error.code}: {answer}") from None
@@ -226,24 +271,6 @@ def _basename(url: str) -> str:
     return url.rsplit("/", 1)[-1]
 
 
-def _members(policy: dict[str, Any], role: str) -> set[str]:
-    """Return the members that hold a role without a condition."""
-    return {
-        member
-        for binding in policy.get("bindings", [])
-        if binding.get("role") == role and not binding.get("condition")
-        for member in binding.get("members", [])
-    }
-
-
-def _roles_of(policy: dict[str, Any], member: str) -> list[str]:
-    return sorted(
-        binding["role"]
-        for binding in policy.get("bindings", [])
-        if member in binding.get("members", []) and not binding.get("condition")
-    )
-
-
 def _account_email(name: str, project: str) -> str:
     return f"{name}@{project}.iam.gserviceaccount.com"
 
@@ -251,6 +278,56 @@ def _account_email(name: str, project: str) -> str:
 def _member(account: str) -> str:
     kind = "serviceAccount" if account.endswith(".gserviceaccount.com") else "user"
     return f"{kind}:{account}"
+
+
+@dataclass(frozen=True)
+class Grant:
+    """A role for a member, unconditional or with a condition expression."""
+
+    member: str
+    role: str
+    condition: str | None = None
+
+    def command(self) -> list[str]:
+        """Return the gcloud flags that add this binding."""
+        flags = [f"--member={self.member}", f"--role={self.role}"]
+        if self.condition is None:
+            return [*flags, "--condition=None"]
+        # The expression contains commas, so the key-value pairs use another delimiter.
+        return [*flags, f"--condition=^;^title={IAM_ADMIN_TITLE};expression={self.condition}"]
+
+    def describe(self) -> str:
+        """Return the grant for the plan and the log."""
+        limited = f", limited to granting {NODE_ROLE}" if self.condition else ""
+        return f"{self.role} to {self.member}{limited}"
+
+
+def _holds(policy: dict[str, Any], grant: Grant) -> bool:
+    """Return whether a policy already gives the member the role.
+
+    Members compare without regard to case. An unconditional binding is sufficient for a
+    conditional grant; a conditional binding counts only with the same expression.
+    """
+    member = grant.member.lower()
+    for binding in policy.get("bindings", []):
+        if binding.get("role") != grant.role:
+            continue
+        if member not in {item.lower() for item in binding.get("members", [])}:
+            continue
+        condition = binding.get("condition")
+        if not condition or (grant.condition and condition.get("expression") == grant.condition):
+            return True
+    return False
+
+
+def _roles_of(policy: dict[str, Any], member: str) -> list[str]:
+    member = member.lower()
+    return sorted(
+        binding["role"]
+        for binding in policy.get("bindings", [])
+        if member in {item.lower() for item in binding.get("members", [])}
+        and not binding.get("condition")
+    )
 
 
 @dataclass(frozen=True)
@@ -263,7 +340,6 @@ class Options:
     encrypt_to: Path | None = None
     output: Path = OUTPUT
     new_key: bool = False
-    owner: bool = False
     yes: bool = False
 
 
@@ -281,14 +357,16 @@ class Survey:
     caller_roles: list[str] | None
     instances: list[dict[str, Any]] | None
     clusters: list[dict[str, Any]] | None
-    operator_exists: bool
-    operator_policy: dict[str, Any]
+    accounts: set[str]
+    account_policies: dict[str, dict[str, Any]]
+    topic: bool
     bucket: dict[str, Any] | None
     keys: list[str]
     apis: list[str] = field(default_factory=list)
-    operator_roles: list[str] = field(default_factory=list)
-    caller_roles_to_grant: list[str] = field(default_factory=list)
-    impersonation: bool = False
+    new_accounts: list[str] = field(default_factory=list)
+    project_grants: list[Grant] = field(default_factory=list)
+    # Bindings on a service account, by the account's name.
+    account_grants: list[tuple[str, Grant]] = field(default_factory=list)
 
 
 def _function_hash(arguments: list[str]) -> str:
@@ -303,7 +381,7 @@ def _function_hash(arguments: list[str]) -> str:
 
 def _deploy_arguments(project: str, source: Path) -> list[str]:
     limit_email = _account_email(LIMIT, project)
-    build_email = _account_email(f"{LIMIT}-build", project)
+    build_email = _account_email(LIMIT_BUILD, project)
     return [
         "functions",
         "deploy",
@@ -317,6 +395,8 @@ def _deploy_arguments(project: str, source: Path) -> list[str]:
         f"--trigger-topic={LIMIT}",
         "--retry",
         "--timeout=540s",
+        # The client libraries need more than the default 256 MiB.
+        "--memory=512Mi",
         "--max-instances=1",
         "--no-allow-unauthenticated",
         f"--set-env-vars=LIMIT_PROJECT={project}",
@@ -327,15 +407,15 @@ def _deploy_arguments(project: str, source: Path) -> list[str]:
     ]
 
 
-def budget_body(project: str, amount: int, channel: str) -> dict[str, Any]:
+def budget_body(project: str, amount: int, channels: list[str]) -> dict[str, Any]:
     """Return the budget: a monthly amount for the project, with alerts and the topic."""
     rule: dict[str, Any] = {
         "pubsubTopic": f"projects/{project}/topics/{LIMIT}",
         "schemaVersion": "1.0",
         "disableDefaultIamRecipients": True,
     }
-    if channel:
-        rule["monitoringNotificationChannels"] = [channel]
+    if channels:
+        rule["monitoringNotificationChannels"] = channels
     # Credits are left out, so the limit applies to the usage before credits.
     return {
         "displayName": f"{project} monthly",
@@ -390,8 +470,9 @@ class Setup:
         options: Options,
         gcloud: Gcloud,
         api: Api,
-        ask: Callable[[str], str],
+        ask: Callable[[str], str | None],
         out: Callable[[str], None] = print,
+        environ: Mapping[str, str] = os.environ,
     ) -> None:
         """Bind the options to the command runner, the REST caller and the prompt."""
         self.options = options
@@ -399,17 +480,33 @@ class Setup:
         self.api = api
         self.ask = ask
         self.out = out
+        self.environ = environ
         self.project = options.project
         self.operator = _account_email(OPERATOR, options.project)
         self.bucket = f"gs://{options.project}-heartwood-state"
+        self.limit_checked = False
         self.budget_ok = False
         self.deployed = False
 
     # Survey, before any change.
 
+    def _refuse_impersonation(self) -> None:
+        """Stop when gcloud acts as a service account; the setup runs as the person."""
+        variable = "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT"
+        configured = (
+            self.environ.get(variable, "")
+            or self.gcloud.output("config", "get", "auth/impersonate_service_account").strip()
+        )
+        if configured:
+            raise SetupError(
+                f"gcloud impersonates {configured}. The setup runs as your own account: "
+                f"unset {variable} and run gcloud config unset auth/impersonate_service_account."
+            )
+
     def survey(self) -> Survey:
         """Read the project and decide what will change."""
         gcloud, project, options = self.gcloud, self.project, self.options
+        self._refuse_impersonation()
         account = gcloud.output(
             "auth", "list", "--filter=status:ACTIVE", "--format=value(account)"
         ).strip()
@@ -434,40 +531,31 @@ class Setup:
             instances = gcloud.json("compute", "instances", "list", f"--project={project}")
         if "container.googleapis.com" in enabled:
             clusters = gcloud.json("container", "clusters", "list", f"--project={project}")
-        policy_result = gcloud.call("projects", "get-iam-policy", project, "--format=json")
-        policy = json.loads(policy_result.stdout) if policy_result.returncode == 0 else {}
+        policy = gcloud.optional_json("projects", "get-iam-policy", project)
         member = _member(account)
-        caller_roles = _roles_of(policy, member) if policy_result.returncode == 0 else None
-        operator_exists = gcloud.succeeds(
-            "iam", "service-accounts", "describe", self.operator, f"--project={project}"
+        accounts: set[str] = set()
+        account_policies: dict[str, dict[str, Any]] = {}
+        for name in ACCOUNT_NAMES:
+            email = _account_email(name, project)
+            if gcloud.succeeds(
+                "iam", "service-accounts", "describe", email, f"--project={project}"
+            ):
+                accounts.add(name)
+                account_policies[name] = (
+                    gcloud.optional_json(
+                        "iam", "service-accounts", "get-iam-policy", email, f"--project={project}"
+                    )
+                    or {}
+                )
+        topic = "pubsub.googleapis.com" in enabled and gcloud.succeeds(
+            "pubsub", "topics", "describe", LIMIT, f"--project={project}"
         )
-        operator_policy: dict[str, Any] = {}
-        if operator_exists:
-            result = gcloud.call(
-                "iam",
-                "service-accounts",
-                "get-iam-policy",
-                self.operator,
-                f"--project={project}",
-                "--format=json",
-            )
-            operator_policy = json.loads(result.stdout) if result.returncode == 0 else {}
-        bucket_result = gcloud.call(
-            "storage", "buckets", "describe", self.bucket, f"--project={project}", "--format=json"
+        bucket = gcloud.optional_json(
+            "storage", "buckets", "describe", self.bucket, f"--project={project}"
         )
-        bucket = json.loads(bucket_result.stdout) if bucket_result.returncode == 0 else None
         keys: list[str] = []
-        if options.encrypt_to is not None and operator_exists:
-            keys = gcloud.output(
-                "iam",
-                "service-accounts",
-                "keys",
-                "list",
-                f"--iam-account={self.operator}",
-                f"--project={project}",
-                "--managed-by=user",
-                "--format=value(name.basename())",
-            ).split()
+        if options.encrypt_to is not None and OPERATOR in accounts:
+            keys = self._keys()
         survey = Survey(
             account=account,
             member=member,
@@ -475,42 +563,69 @@ class Setup:
             number=str(described.get("projectNumber", "")),
             billing=billing_account,
             enabled=enabled,
-            policy=policy,
-            caller_roles=caller_roles,
+            policy=policy or {},
+            caller_roles=None if policy is None else _roles_of(policy, member),
             instances=instances,
             clusters=clusters,
-            operator_exists=operator_exists,
-            operator_policy=operator_policy,
+            accounts=accounts,
+            account_policies=account_policies,
+            topic=topic,
             bucket=bucket,
             keys=keys,
         )
         self._plan(survey)
         return survey
 
+    def _keys(self) -> list[str]:
+        return self.gcloud.output(
+            "iam",
+            "service-accounts",
+            "keys",
+            "list",
+            f"--iam-account={self.operator}",
+            f"--project={self.project}",
+            "--managed-by=user",
+            "--format=value(name.basename())",
+        ).split()
+
     def _plan(self, survey: Survey) -> None:
-        options = self.options
+        options, project = self.options, self.project
         limit = options.budget is not None
         wanted = [*BASE_APIS, *(LIMIT_APIS if limit else ())]
         survey.apis = [api for api in wanted if api not in survey.enabled]
-        roles = ["roles/owner"] if options.owner else list(OPERATOR_ROLES)
+        names = [OPERATOR, *((LIMIT, LIMIT_BUILD) if limit else ())]
+        survey.new_accounts = [name for name in names if name not in survey.accounts]
+        operator = f"serviceAccount:{self.operator}"
+        grants = [Grant(operator, role) for role in OPERATOR_ROLES]
+        grants.append(Grant(operator, IAM_ADMIN, IAM_ADMIN_CONDITION))
+        account_grants: list[tuple[str, Grant]] = []
+        if options.encrypt_to is None:
+            account_grants.append((OPERATOR, Grant(survey.member, TOKEN_CREATOR)))
         if limit:
-            roles.append(OPERATOR_LIMIT_ROLE)
-        member = f"serviceAccount:{self.operator}"
-        survey.operator_roles = [
-            role for role in roles if member not in _members(survey.policy, role)
+            grants.append(Grant(operator, OPERATOR_LIMIT_ROLE))
+            grants.extend(
+                Grant(f"serviceAccount:{_account_email(name, project)}", role)
+                for name, role in LIMIT_ROLES
+            )
+            # Pub/Sub signs its deliveries to the function as the trigger service account;
+            # projects created before April 2021 need this grant.
+            agent = f"serviceAccount:service-{survey.number}@gcp-sa-pubsub.iam.gserviceaccount.com"
+            account_grants.append((LIMIT, Grant(agent, TOKEN_CREATOR)))
+        survey.account_grants = [
+            (name, grant)
+            for name, grant in account_grants
+            if not _holds(survey.account_policies.get(name, {}), grant)
         ]
-        survey.impersonation = options.encrypt_to is None and survey.member not in _members(
-            survey.operator_policy, TOKEN_CREATOR
-        )
         held = set(survey.caller_roles or [])
         if "roles/owner" not in held:
             needed = list(CALLER_LIMIT_ROLES) if limit else []
-            if survey.impersonation and not held.intersection(CALLER_IMPERSONATION_ROLES):
-                needed.append(CALLER_IMPERSONATION_ROLES[0])
-            survey.caller_roles_to_grant = [role for role in needed if role not in held]
+            if survey.account_grants and not held.intersection(CALLER_ACCOUNT_ROLES):
+                needed.append(CALLER_ACCOUNT_ROLES[0])
+            grants.extend(Grant(survey.member, role) for role in needed)
+        survey.project_grants = [grant for grant in grants if not _holds(survey.policy, grant)]
 
     def show(self, survey: Survey) -> None:
-        """Print the project and what the setup will change."""
+        """Print the project and every change the setup will make."""
         out, options = self.out, self.options
         out(f"Signed in as:      {survey.account}")
         out(f"Project:           {self.project} ({survey.name})")
@@ -539,19 +654,28 @@ class Setup:
         changes = []
         if survey.apis:
             changes.append(f"enable {' '.join(survey.apis)}")
-        if not survey.operator_exists:
-            changes.append(f"create the service account {self.operator}")
-        if survey.operator_roles:
-            changes.append(f"grant {' '.join(survey.operator_roles)} to {self.operator}")
-        if survey.caller_roles_to_grant:
-            granted = " ".join(survey.caller_roles_to_grant)
-            changes.append(f"grant {granted} to {survey.account} on the project")
-        if survey.impersonation:
-            changes.append(f"let {survey.account} act as {self.operator} ({TOKEN_CREATOR})")
+        changes.extend(
+            f"create the service account {_account_email(name, self.project)}"
+            for name in survey.new_accounts
+        )
+        changes.extend(
+            f"grant {grant.describe()} on the project" for grant in survey.project_grants
+        )
+        changes.extend(
+            f"grant {grant.describe()} on {_account_email(name, self.project)}"
+            for name, grant in survey.account_grants
+        )
         if survey.bucket is None:
             changes.append(f"create the state bucket {self.bucket} in {REGION}")
         elif _bucket_updates(survey.bucket):
             changes.append(f"update {self.bucket}: {' '.join(_bucket_updates(survey.bucket))}")
+        if options.budget is not None:
+            if not survey.topic:
+                changes.append(f"create the Pub/Sub topic {LIMIT}")
+            changes.append(
+                "create or update the alert channel, the budget and the spend limit function "
+                "where they are missing or differ"
+            )
         if options.encrypt_to is not None:
             if survey.keys and not options.new_key:
                 changes.append("keep the existing service account key; write no key file")
@@ -561,69 +685,62 @@ class Setup:
                     f"create a service account key, encrypted to {options.encrypt_to}, "
                     f"in {options.output}{replaced}"
                 )
-        if options.budget is not None:
-            changes.append(
-                "create or update the budget, the alert channel and the spend limit function "
-                "where they are missing or differ"
-            )
         for change in changes or ["none"]:
             out(f"  - {change}")
 
     # Steps, after the confirmation.
 
-    def _grant(self, member: str, role: str) -> None:
+    def _grant(self, grant: Grant) -> None:
         # A new service account can take a moment to become visible to IAM.
+        self.gcloud.retry(
+            6, 10, "projects", "add-iam-policy-binding", self.project, *grant.command()
+        )
+        self.out(f"Granted {grant.describe()}.")
+
+    def _grant_on_account(self, name: str, grant: Grant) -> None:
+        # IAM can take a minute to apply a new grant to the caller.
+        email = _account_email(name, self.project)
         self.gcloud.retry(
             6,
             10,
-            "projects",
+            "iam",
+            "service-accounts",
             "add-iam-policy-binding",
-            self.project,
-            f"--member={member}",
-            f"--role={role}",
-            "--condition=None",
+            email,
+            f"--project={self.project}",
+            *grant.command(),
         )
-        self.out(f"Granted {role} to {member}.")
+        self.out(f"Granted {grant.describe()} on {email}.")
 
-    def _ensure_account(self, name: str, display: str) -> None:
-        email = _account_email(name, self.project)
-        if not self.gcloud.succeeds(
-            "iam", "service-accounts", "describe", email, f"--project={self.project}"
-        ):
-            self.gcloud.output(
-                "iam",
-                "service-accounts",
-                "create",
-                name,
-                f"--project={self.project}",
-                f"--display-name={display}",
-            )
-            self.out(f"Created the service account {email}.")
+    def _create_account(self, name: str) -> None:
+        self.gcloud.output(
+            "iam",
+            "service-accounts",
+            "create",
+            name,
+            f"--project={self.project}",
+            f"--display-name={ACCOUNT_NAMES[name]}",
+        )
+        self.out(f"Created the service account {_account_email(name, self.project)}.")
+
+    def _is_limit_member(self, member: str) -> bool:
+        return member.lower() in {
+            f"serviceaccount:{_account_email(name, self.project)}" for name in (LIMIT, LIMIT_BUILD)
+        }
 
     def prepare(self, survey: Survey) -> None:
         """Enable the APIs, create the operator, grant its roles and create the bucket."""
         if survey.apis:
             self.gcloud.output("services", "enable", f"--project={self.project}", *survey.apis)
             self.out(f"Enabled {' '.join(survey.apis)}.")
-        self._ensure_account(OPERATOR, "Heartwood GKE test operator")
-        for role in survey.operator_roles:
-            self._grant(f"serviceAccount:{self.operator}", role)
-        for role in survey.caller_roles_to_grant:
-            self._grant(survey.member, role)
-        if survey.impersonation:
-            # IAM can take a minute to apply a new grant to the caller.
-            self.gcloud.retry(
-                6,
-                10,
-                "iam",
-                "service-accounts",
-                "add-iam-policy-binding",
-                self.operator,
-                f"--project={self.project}",
-                f"--member={survey.member}",
-                f"--role={TOKEN_CREATOR}",
-            )
-            self.out(f"Granted {TOKEN_CREATOR} on {self.operator} to {survey.member}.")
+        if OPERATOR in survey.new_accounts:
+            self._create_account(OPERATOR)
+        for grant in survey.project_grants:
+            if not self._is_limit_member(grant.member):
+                self._grant(grant)
+        for name, grant in survey.account_grants:
+            if name == OPERATOR:
+                self._grant_on_account(name, grant)
         if survey.bucket is None:
             self.gcloud.output(
                 "storage",
@@ -645,24 +762,30 @@ class Setup:
         """Set up the topic, the alert channel, the budget and the spend limit function."""
         gcloud, project, amount = self.gcloud, self.project, self.options.budget
         assert amount is not None
-        if not gcloud.succeeds("pubsub", "topics", "describe", LIMIT, f"--project={project}"):
+        self.limit_checked = True
+        if not survey.topic:
             gcloud.output("pubsub", "topics", "create", LIMIT, f"--project={project}")
             self.out(f"Created the topic {LIMIT}.")
         email = self.options.alert_email or survey.account
+        channel: str | None = None
+        channel_error: SetupError | None = None
         try:
             channel = self._alert_channel(email)
             self.out(f"Alert emails go to {email}.")
         except SetupError as error:
-            channel = ""
-            self.out(f"{error}\nThe email channel could not be set up; the budget sends no emails.")
+            channel_error = error
+            self.out(f"{error}\nThe email channel could not be determined.")
         failure: SetupError | None = None
         for attempt in range(4):
             if attempt:
                 self.out("The budget was not accepted yet; trying again in 30 seconds.")
                 gcloud.sleep(30)
             try:
-                self._set_budget(survey.billing, amount, channel)
+                self._set_budget(survey.billing, amount, channel, channel_error)
                 self.budget_ok = True
+                break
+            except ChannelError as error:
+                failure = error
                 break
             except SetupError as error:
                 failure = error
@@ -685,15 +808,26 @@ class Setup:
         }
         return str(self.api("POST", url, body)["name"])
 
-    def _set_budget(self, billing: str, amount: int, channel: str) -> None:
-        """Create the budget, or update the one of the same name; leave other budgets."""
+    def _set_budget(
+        self, billing: str, amount: int, channel: str | None, channel_error: SetupError | None
+    ) -> None:
+        """Create the budget, or update the one of the same name; leave other budgets.
+
+        Without a known alert channel, an existing budget keeps its channels, and no
+        budget is created, so a working channel is never removed.
+        """
         url = f"https://billingbudgets.googleapis.com/v1/billingAccounts/{billing}/budgets"
-        body = budget_body(self.project, amount, channel)
         listed = _list_all(self.api, f"{url}?scope=projects/{self.project}", "budgets")
-        existing = next(
-            (item for item in listed if item.get("displayName") == body["displayName"]), None
-        )
-        name = body["displayName"]
+        name = f"{self.project} monthly"
+        existing = next((item for item in listed if item.get("displayName") == name), None)
+        if channel is not None:
+            channels = [channel]
+        elif existing is not None:
+            rule = existing.get("notificationsRule", {})
+            channels = list(rule.get("monitoringNotificationChannels", []))
+        else:
+            raise ChannelError(f"No budget was created, because {channel_error}")
+        body = budget_body(self.project, amount, channels)
         if existing is None:
             self.api("POST", url, body)
             self.out(f'Created the budget "{name}" of {amount} USD.')
@@ -710,30 +844,19 @@ class Setup:
 
     def _deploy_function(self, survey: Survey) -> None:
         gcloud, project = self.gcloud, self.project
-        limit_member = f"serviceAccount:{_account_email(LIMIT, project)}"
-        build_member = f"serviceAccount:{_account_email(f'{LIMIT}-build', project)}"
-        self._ensure_account(LIMIT, "Heartwood spend limit")
-        self._ensure_account(f"{LIMIT}-build", "Heartwood spend limit build")
-        for member, role in (
-            (limit_member, "roles/container.clusterAdmin"),
-            (limit_member, "roles/compute.instanceAdmin.v1"),
-            (limit_member, "roles/run.invoker"),
-            (build_member, "roles/cloudbuild.builds.builder"),
-        ):
-            if member not in _members(survey.policy, role):
-                self._grant(member, role)
-        # Pub/Sub signs its deliveries to the function; projects created before April 2021
-        # need this grant.
-        agent = f"serviceAccount:service-{survey.number}@gcp-sa-pubsub.iam.gserviceaccount.com"
-        if agent not in _members(survey.policy, TOKEN_CREATOR) and not gcloud.succeeds(
-            "projects",
-            "add-iam-policy-binding",
-            project,
-            "--condition=None",
-            f"--member={agent}",
-            f"--role={TOKEN_CREATOR}",
-        ):
-            self.out("The Pub/Sub service agent was not granted the token creator role.")
+        for name in (LIMIT, LIMIT_BUILD):
+            if name in survey.new_accounts:
+                self._create_account(name)
+        for grant in survey.project_grants:
+            if self._is_limit_member(grant.member):
+                self._grant(grant)
+        for name, grant in survey.account_grants:
+            if name == LIMIT:
+                try:
+                    self._grant_on_account(name, grant)
+                except SetupError as error:
+                    # Projects created after April 2021 do not need this binding.
+                    self.out(f"{error}\nThe Pub/Sub service agent binding was not added.")
         with TemporaryDirectory() as work:
             source = Path(work) / "function"
             source.mkdir()
@@ -742,24 +865,22 @@ class Setup:
             arguments = _deploy_arguments(project, source)
             # The temporary path differs on every run, so the label leaves it out.
             label = _function_hash(_deploy_arguments(project, Path("function")))
-            described = gcloud.call(
+            current = gcloud.optional_json(
                 "functions",
                 "describe",
                 LIMIT,
                 "--gen2",
                 f"--project={project}",
                 f"--region={REGION}",
-                "--format=json",
             )
-            if described.returncode == 0:
-                current = json.loads(described.stdout or "{}")
-                if (
-                    current.get("labels", {}).get(SOURCE_LABEL) == label
-                    and current.get("state") == "ACTIVE"
-                ):
-                    self.deployed = True
-                    self.out("The spend limit function is current.")
-                    return
+            if (
+                current
+                and current.get("labels", {}).get(SOURCE_LABEL) == label
+                and current.get("state") == "ACTIVE"
+            ):
+                self.deployed = True
+                self.out("The spend limit function is current.")
+                return
             self.out("Deploying the spend limit function.")
             # New service accounts and roles can take a minute to reach the build and
             # trigger services.
@@ -776,32 +897,23 @@ class Setup:
             self.out(result.stderr.strip())
             self.out("The spend limit function was not deployed; continuing with the rest.")
 
-    def show_quota(self) -> None:
-        """Print the GPU and CPU quota that the test deployment needs."""
-        self.out(f"Quota in {REGION} (the test needs one PREEMPTIBLE_NVIDIA_L4_GPUS):")
-        try:
-            region = self.gcloud.json(
-                "compute", "regions", "describe", REGION, f"--project={self.project}"
+    def _delete_keys(self, keys: Iterable[str]) -> None:
+        for key in keys:
+            self.gcloud.output(
+                "iam",
+                "service-accounts",
+                "keys",
+                "delete",
+                key,
+                f"--iam-account={self.operator}",
+                f"--project={self.project}",
+                "--quiet",
             )
-            info = self.gcloud.json(
-                "compute", "project-info", "describe", f"--project={self.project}"
-            )
-        except (SetupError, ValueError):
-            self.out("  The quota could not be read.")
-            return
-        metrics = ("PREEMPTIBLE_NVIDIA_L4_GPUS", "NVIDIA_L4_GPUS", "CPUS", "E2_CPUS")
-        for quota in region.get("quotas", []):
-            if quota.get("metric") in metrics:
-                self.out(f"  {quota['metric']:<28} limit {quota.get('limit', 0):g}")
-        found = [q for q in info.get("quotas", []) if q.get("metric") == "GPUS_ALL_REGIONS"]
-        for quota in found:
-            self.out(f"  {quota['metric']:<28} limit {quota.get('limit', 0):g}")
-        if not found:
-            self.out(f"  {'GPUS_ALL_REGIONS':<28} not listed for this project")
+            self.out(f"Deleted the key {key}.")
 
     def encrypted_key(self, survey: Survey) -> None:
         """Write one new key, encrypted to the certificate; the plain key never stays."""
-        options, gcloud, project = self.options, self.gcloud, self.project
+        options, gcloud = self.options, self.gcloud
         assert options.encrypt_to is not None
         if survey.keys and not options.new_key:
             self.out(
@@ -809,6 +921,7 @@ class Setup:
             )
             self.out("Run again with --new-key to replace it.")
             return
+        before = set(self._keys())
         with TemporaryDirectory() as work:
             plain, encrypted = Path(work) / "key.json", Path(work) / "key.pem"
             result = gcloud.call(
@@ -818,50 +931,41 @@ class Setup:
                 "create",
                 str(plain),
                 f"--iam-account={self.operator}",
-                f"--project={project}",
+                f"--project={self.project}",
             )
             if result.returncode != 0:
                 raise SetupError(
                     f"Key creation failed: {result.stderr.strip()}\n"
                     "An organization policy may forbid service account keys."
                 )
-            sealed = gcloud.run(
-                [
-                    "openssl",
-                    "smime",
-                    "-encrypt",
-                    "-aes256",
-                    "-binary",
-                    "-outform",
-                    "PEM",
-                    "-in",
-                    str(plain),
-                    "-out",
-                    str(encrypted),
-                    str(options.encrypt_to),
-                ]
-            )
-            if sealed.returncode != 0:
-                raise SetupError(
-                    "The key was created but could not be encrypted; "
-                    f"run again with --new-key to replace it: {sealed.stderr.strip()}"
+            try:
+                sealed = gcloud.run(
+                    [
+                        "openssl",
+                        "smime",
+                        "-encrypt",
+                        "-aes256",
+                        "-binary",
+                        "-outform",
+                        "PEM",
+                        "-in",
+                        str(plain),
+                        "-out",
+                        str(encrypted),
+                        str(options.encrypt_to),
+                    ]
                 )
-            shutil.copyfile(encrypted, options.output)
-            options.output.chmod(0o644)
+                if sealed.returncode != 0:
+                    raise SetupError(f"The key could not be encrypted: {sealed.stderr.strip()}")
+                shutil.copyfile(encrypted, options.output)
+                options.output.chmod(0o644)
+            except (SetupError, OSError) as error:
+                # The key exists only in the temporary directory, so it is deleted again.
+                self._delete_keys(sorted(set(self._keys()) - before))
+                raise SetupError(f"{error}\nThe new key was deleted again.") from None
         self.out(f"Wrote the encrypted key to {options.output.resolve()}.")
         self.out("Only the holder of the certificate's private key can decrypt it.")
-        for key in survey.keys:
-            gcloud.output(
-                "iam",
-                "service-accounts",
-                "keys",
-                "delete",
-                key,
-                f"--iam-account={self.operator}",
-                f"--project={project}",
-                "--quiet",
-            )
-            self.out(f"Deleted the earlier key {key}.")
+        self._delete_keys(survey.keys)
 
     def show_access(self) -> None:
         """Print how to act as the operator service account and how to start OpenTofu."""
@@ -879,34 +983,39 @@ class Setup:
 
     def _check_key_output(self, survey: Survey) -> None:
         options = self.options
-        if options.encrypt_to is None:
+        if options.encrypt_to is None or (survey.keys and not options.new_key):
             return
-        if (not survey.keys or options.new_key) and options.output.exists():
+        if options.output.exists():
             raise SetupError(f"{options.output} already exists; move it away first.")
+        if not options.output.resolve().parent.is_dir():
+            raise SetupError(f"The directory of {options.output} does not exist.")
         check = self.gcloud.run(["openssl", "x509", "-in", str(options.encrypt_to), "-noout"])
         if check.returncode != 0:
-            raise SetupError(f"{options.encrypt_to} is not a PEM certificate.")
+            raise SetupError(
+                f"{options.encrypt_to} is not a PEM certificate: {check.stderr.strip()}"
+            )
 
     def run(self) -> int:
         """Survey, confirm, apply the steps and state whether the spend limit is active."""
         try:
             survey = self.survey()
             self._check_key_output(survey)
-        except SetupError as error:
+        except (SetupError, OSError) as error:
             self.out(str(error))
             self.out("")
             self.out("Nothing changed; the spend limit was not checked.")
             return 1
         self.show(survey)
-        if not self.options.yes and self.ask("Continue? [y/N] ").strip().lower() != "y":
-            self.out("Stopped; nothing changed.")
-            return 0
+        if not self.options.yes:
+            answer = self.ask("Continue? [y/N] ")
+            if answer is None or answer.strip().lower() != "y":
+                self.out("Stopped; nothing changed.")
+                return 1 if answer is None else 0
         status = 0
         try:
             self.prepare(survey)
             if self.options.budget is not None:
                 self.spend_limit(survey)
-            self.show_quota()
             if self.options.encrypt_to is not None:
                 self.encrypted_key(survey)
             self.show_access()
@@ -916,6 +1025,9 @@ class Setup:
         self.out("")
         if self.options.budget is None:
             self.out("No spend limit was requested.")
+        elif not self.limit_checked:
+            self.out("The spend limit was not checked; the command can be run again.")
+            status = 1
         elif self.budget_ok and self.deployed:
             self.out(f"The spend limit of {self.options.budget} USD per month is active.")
         else:
@@ -1103,11 +1215,11 @@ def cost(project: str, gcloud: Gcloud, out: Callable[[str], None] = print) -> in
     return 0
 
 
-def _ask(prompt: str) -> str:
+def _ask(prompt: str) -> str | None:
     try:
         return input(prompt)
     except EOFError:
-        return ""
+        return None
 
 
 def _project(value: str) -> str:
@@ -1144,9 +1256,6 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
     setup.add_argument(
         "--new-key", action="store_true", help="replace the existing keys with a new one"
     )
-    setup.add_argument(
-        "--owner", action="store_true", help="grant the service account Owner on the project"
-    )
     setup.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     checked = commands.add_parser("cost", help=cost.__doc__)
     checked.add_argument("--project", required=True, type=_project)
@@ -1174,7 +1283,6 @@ def main(argv: Iterable[str] | None = None) -> int:
             encrypt_to=arguments.encrypt_to,
             output=arguments.output,
             new_key=arguments.new_key,
-            owner=arguments.owner,
             yes=arguments.yes,
         )
         api = google_api(arguments.project, gcloud)
