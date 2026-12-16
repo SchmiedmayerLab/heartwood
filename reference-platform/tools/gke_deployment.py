@@ -586,8 +586,11 @@ class Deployment:
         left += [
             f"Disk {item.get('name')}"
             for item in found.disks
-            if (claim not in described(item) and of_cluster(item))
-            or PLATFORM_NAMESPACES.fullmatch(str(described(item).get(claim, "")))
+            if of_cluster(item)
+            or (
+                "goog-k8s-cluster-name" not in (item.get("labels") or {})
+                and PLATFORM_NAMESPACES.fullmatch(str(described(item).get(claim, "")))
+            )
         ]
         left += [
             f"Address {item.get('name')}"

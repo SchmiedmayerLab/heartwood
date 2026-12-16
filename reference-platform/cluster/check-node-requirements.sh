@@ -52,9 +52,9 @@ check "Supplemental groups policy support" \
   "$(cluster get node "${node}" --output json | jq --raw-output '.status.features.supplementalGroupsPolicy // false')" \
   true
 
-# A namespace that an earlier run left terminating refuses new pods, so the run waits
-# until it is gone, and deletes its own namespace before it ends.
-cluster wait --for=delete "namespace/${namespace}" --timeout 180s >/dev/null
+# A namespace that an earlier run left, active or terminating, is deleted first, because a
+# terminating namespace refuses new pods. The run deletes its own namespace before it ends.
+cluster delete namespace "${namespace}" --ignore-not-found --wait --timeout 180s >/dev/null
 cluster create namespace "${namespace}" >/dev/null
 trap 'cluster delete namespace "${namespace}" --ignore-not-found --wait --timeout 180s >/dev/null 2>&1 || true' EXIT
 

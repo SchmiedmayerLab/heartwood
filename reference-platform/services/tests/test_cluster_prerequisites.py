@@ -305,3 +305,41 @@ def test_a_load_balancer_that_is_not_released_stops_the_removal(cluster: Cluster
     assert result.returncode != 0
     joined = [" ".join(call["arguments"]) for call in cluster.calls()]
     assert not any("delete --filename" in call for call in joined)
+
+
+def _node_answers(cluster: Cluster, pids: int) -> None:
+    node = {
+        "metadata": {"name": "node-1"},
+        "spec": {},
+        "status": {
+            "conditions": [{"type": "Ready", "status": "True"}],
+            "features": {"supplementalGroupsPolicy": True},
+        },
+    }
+    cluster.answers["get nodes --output json"] = (json.dumps({"items": [node]}), 0)
+    cluster.answers["proxy/configz"] = (json.dumps({"kubeletconfig": {"podPidsLimit": pids}}), 0)
+    cluster.answers["get node node-1 --output json"] = (json.dumps(node), 0)
+    cluster.answers["get pod"] = ("Succeeded", 0)
+    cluster.answers["logs user-namespace"] = ("         0 2957836288      65536\n", 0)
+    cluster.answers["logs strict-groups"] = ("1000 2000\n", 0)
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+def test_the_node_check_replaces_a_namespace_left_by_an_earlier_run(cluster: Cluster) -> None:
+    _node_answers(cluster, 4096)
+    result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "User namespace of a pod with hostUsers: false: separate" in result.stdout
+    joined = [" ".join(call["arguments"][2:]) for call in cluster.calls()]
+    delete = joined.index(
+        "delete namespace hw-node-requirements --ignore-not-found --wait --timeout 180s"
+    )
+    assert delete < joined.index("create namespace hw-node-requirements")
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+def test_the_node_check_fails_without_the_pod_process_limit(cluster: Cluster) -> None:
+    _node_answers(cluster, -1)
+    result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096")
+    assert result.returncode != 0
+    assert "Pod process limit: -1, expected 4096" in result.stdout

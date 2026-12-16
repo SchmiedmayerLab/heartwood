@@ -836,3 +836,17 @@ def test_switching_the_certificate_issuer_counts_as_a_change(tmp_path: Path) -> 
     assert len(prompt.questions) == 1
     assert "Helm release heartwood-platform: install or upgrade." in lines
     assert cloud.certificate["spec"]["issuerRef"]["name"] == "letsencrypt-staging"
+
+
+def test_a_volume_disk_labelled_with_the_cluster_counts_in_any_namespace(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.leftover_disks.append(
+        {
+            "name": "pvc-default",
+            "labels": {"goog-k8s-cluster-name": _CLUSTER},
+            "description": json.dumps({"kubernetes.io/created-for/pvc/namespace": "default"}),
+        }
+    )
+    status, lines, _ = _run(cloud, tmp_path, "remove", "--yes")
+    assert status == 1
+    assert "  Disk pvc-default" in lines
