@@ -24,8 +24,11 @@ import html
 import json
 import re
 import secrets
+import subprocess
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
@@ -461,10 +464,11 @@ def test_a_former_group_member_loses_the_role_at_the_next_sign_in(
     token = _signed_in_token(cluster, pod, provider, institution, "group-admin")
     assert ROLE in _roles(token)
     users = f"{KEYCLOAK}/admin/realms/{INSTITUTION}/users"
-    status, (user,) = request(
+    status, found = request(
         cluster, pod, "GET", f"{users}?username=group-admin&exact=true", administrator()
     )
-    assert status == 200
+    assert status == 200, found
+    (user,) = found
     status, groups = request(
         cluster, pod, "GET", f"{KEYCLOAK}/admin/realms/{INSTITUTION}/groups", administrator()
     )
@@ -542,6 +546,8 @@ def test_a_fresh_sign_in_asks_the_provider_for_the_password_again(
     try:
         assert first.tokens is not None
         before = claims(_control_token(cluster, pod, first.tokens["access_token"]))["auth_time"]
+        # The provider's authentication times count in seconds.
+        time.sleep(1.5)
         fresh = _sign_in(
             cluster,
             pod,
@@ -559,8 +565,9 @@ def test_a_fresh_sign_in_asks_the_provider_for_the_password_again(
         url.endswith("/login-actions/authenticate") and f"/realms/{INSTITUTION}/" in url
         for _, url in fresh.browsed.visited
     )
+    # A new authentication at the provider, whose time Keycloak takes.
     after = claims(_control_token(cluster, pod, fresh.tokens["access_token"]))["auth_time"]
-    assert after >= before
+    assert after > before
 
 
 def test_a_device_sign_in_goes_through_the_provider(
@@ -626,3 +633,30 @@ def test_the_route_serves_the_broker_paths_of_a_sign_in(
         f"{broker}{provider.alias}/token",
     )
     assert status == "404"
+
+
+def test_an_upgrade_that_changes_the_provider_is_refused(
+    cluster: Cluster, provider: Provider
+) -> None:
+    """Keycloak keeps the imported realm, so the chart refuses a changed provider."""
+    chart = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
+    result = subprocess.run(
+        [
+            "helm",
+            "--kube-context",
+            cluster.context,
+            "--namespace",
+            PLATFORM,
+            "upgrade",
+            "heartwood-platform",
+            str(chart),
+            "--reuse-values",
+            "--set",
+            f"keycloak.identityProvider.displayName={provider.alias} changed",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode != 0
+    assert "differs from the one that Keycloak imported" in result.stderr, result.stderr[-500:]

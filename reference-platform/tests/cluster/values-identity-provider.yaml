@@ -16,7 +16,8 @@
 # The issuer is the synthetic realm under Keycloak's own issuer: with a keycloak.url,
 # set issuer to <keycloak.url>/realms/synthetic-institution. Keycloak reaches the realm's
 # endpoints at its in-cluster address with the platform CA, and the test's browser, in a
-# pod of the cluster, does too.
+# pod of the cluster, does too. inCluster lets Keycloak trust the platform CA and call
+# its own Service.
 researchers: []
 
 keycloak:
@@ -32,6 +33,8 @@ keycloak:
     clientSecretName: synthetic-identity-provider
     scopes: [openid, profile, email]
     emailDomains: [institution.example]
+    # The synthetic realm runs in the platform's Keycloak.
+    inCluster: true
     administrators:
       claim: preferred_username
       values: [institution-admin]
