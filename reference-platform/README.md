@@ -942,8 +942,12 @@ A proposal whose description or data scope is longer than 8192 characters is ref
 | `UNKNOWN` | unknown |
 
 A reported state never moves back to an earlier one.
-The service cancels a task that does not start within the start deadline or runs longer than its run time limit and reports it as failed with the reason.
-A failure carries a fixed explanation: an exit code, a task that ran out of memory, a task killed with exit code 137 without an out-of-memory report, as when its pod is deleted or evicted, an input that could not be downloaded, an output that was not written, an image that could not be pulled, or a lost worker.
+A task starts when its Funnel worker runs, and `jobs.startDeadlineSeconds`, 600 by default, bounds the wait for it, including the time to add a node to an autoscaled pool.
+The Funnel server fails a task whose worker pod no node has taken for that long, measured from the pod's condition `PodScheduled=False`, with its `Kubernetes.Timeout` and the system log `worker pod scheduling timed out`, and the service reports it as a task that no node of the cluster could take before its start deadline.
+The service waits 60 seconds beyond the deadline for that report, two reconcile periods of the Funnel server, and then cancels a task that has not started for another reason.
+It also cancels a task that runs longer than its run time limit, and reports each cancelled task as failed with the reason.
+The cluster autoscaler's events, such as `NotTriggerScaleUp` or `FailedScaleUp`, do not reach the report, because neither the job service nor the Funnel server may read events.
+A failure carries a fixed explanation: an exit code, a task that ran out of memory, a task killed with exit code 137 without an out-of-memory report, as when its pod is deleted or evicted, an input that could not be downloaded, an output that was not written, an image that could not be pulled, a task that no node could take, or a lost worker.
 System logs and task output are not passed on, because system logs contain presigned URLs.
 
 The service reserves a project's compute budget through the `JobBudgets` interface, for the task's hard limits at submission, and settles the reservation by its holder, `job/<project>/<operation>`, with the task's run time when the task ends.
@@ -1696,7 +1700,7 @@ The GKE profile differs from the kind profile where the cluster does:
 - GKE's own admission refuses a Service with an external address, and its webhook for the annotation `cloud.google.com/neg` refuses a malformed value of it, before the platform's policies decide; the tests accept either refusal on GKE and only the platform's on kind, and also send a well-formed other value of that annotation, which only the platform refuses.
 - The API server adds the node's topology labels to a pod when it binds it, which the label rules of the staging and gateway pod policies refuse in an update; the platform creates, reads and deletes these pods and never updates them, so the admission tests send updates and copies of a pod with the labels the pod was created with.
 - A project data volume on a Persistent Disk has `lost+found` at its root, which the worker's read-only mount shows beside the datasets.
-- GPU tasks run on the nodes of the installed `gpu.nodeSelector`, the NVIDIA L4 node pool, which scales from zero; a GPU task must start within `jobs.startDeadlineSeconds`, which includes adding a node.
+- GPU tasks run on the nodes of the installed `gpu.nodeSelector`, the NVIDIA L4 node pool, which scales from zero; a GPU task must start within `jobs.startDeadlineSeconds`, which includes adding a node and installing its GPU driver, and fails as a task that no node could take when no node becomes available.
 
 The hosted failure cases stop the local runtime, withdraw a session's model access and interrupt model requests, so on either cluster they require an installation that serves only the synthetic fixture models.
 

@@ -250,7 +250,8 @@ def _settings(**changes: object) -> dict[str, object]:
     "changes",
     [
         {"images": ["registry.example.test/task:latest"]},
-        {"reconcile_seconds": 300},
+        # The enforcement waits for the executor's report of an unscheduled task.
+        {"reconcile_seconds": 240},
         {"start_deadline_seconds": 7 * 24 * 3600},
         # Presigned URLs never travel in plain HTTP.
         {"store": {"endpoint": "http://versitygw:7070", "ca_file": "/ca.crt"}},

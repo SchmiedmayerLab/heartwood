@@ -527,7 +527,9 @@ jobs:
   workspaceStorage: 1Gi
   # Task images the platform runs, by digest. An empty list denies every task.
   taskImages: []
-  # Seconds a task may wait to start before the job service cancels it.
+  # Seconds a task may wait to start, including the time to add a node to an autoscaled
+  # pool. A task whose worker pod no node took within it fails as not schedulable; a task
+  # that did not start for another reason is cancelled up to a minute later.
   startDeadlineSeconds: 600
   # ResourceQuota of each project's jobs namespace. The chart adds the GPU quota
   # requests.nvidia.com/gpu from the GPU entitlement and the limits below.

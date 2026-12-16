@@ -38,6 +38,7 @@ from heartwood_platform.jobs.platform import (
 from heartwood_platform.jobs.records import Records
 from heartwood_platform.jobs.service import (
     OPERATION_TAG,
+    SCHEDULING_REPORT_SECONDS,
     JobService,
     ProjectPolicy,
     ServiceSettings,
@@ -568,8 +569,13 @@ def test_a_task_that_does_not_start_in_time_is_cancelled_and_failed(
 ) -> None:
     service, client = jobs
     service.observe(client, "create_task", task())
-    service.now = _START + timedelta(seconds=_DEADLINE + 1)
-    observed = service.observe(client, "get_task", {"project_id": "demo", "operation_id": "op-1"})
+    status = {"project_id": "demo", "operation_id": "op-1"}
+    # The service waits beyond the deadline for the executor's report of an unscheduled task.
+    service.now = _START + timedelta(seconds=_DEADLINE + SCHEDULING_REPORT_SECONDS)
+    assert service.observe(client, "get_task", status).status == "queued"
+    assert service.executors["demo"].cancelled == []
+    service.now = _START + timedelta(seconds=_DEADLINE + SCHEDULING_REPORT_SECONDS + 1)
+    observed = service.observe(client, "get_task", status)
 
     assert observed.status == "failed"
     assert observed.limitations[0] == f"The task did not start within {_DEADLINE} seconds."
@@ -683,6 +689,14 @@ def test_reconciliation_cancels_tasks_that_no_operation_recorded(
         ("EXECUTOR_ERROR", (), 3),
         ("SYSTEM_ERROR", ("download failed url='https://store/x?X-Amz-Signature=secret'",), None),
         ("SYSTEM_ERROR", ("execution owner Pod abc is missing",), None),
+        (
+            "SYSTEM_ERROR",
+            (
+                "level='error' msg='Kubernetes job in FAILED state' "
+                "error='worker pod scheduling timed out'",
+            ),
+            None,
+        ),
     ],
 )
 def test_failures_are_explained_without_passing_on_executor_logs(
@@ -706,6 +720,8 @@ def test_failures_are_explained_without_passing_on_executor_logs(
         assert "exited with code 3" in text
     elif "download" in logs[0]:
         assert "input could not be downloaded" in text
+    elif "scheduling timed out" in logs[0]:
+        assert "No node of the cluster could take the task before its start deadline" in text
     else:
         assert "worker of the task was lost" in text
 
@@ -887,7 +903,7 @@ def test_an_unfinished_enforced_cancellation_is_sent_again(
     executor = service.executors["demo"]
     calls: list[str] = []
     monkeypatch.setattr(executor, "cancel", calls.append)
-    service.now = _START + timedelta(seconds=_DEADLINE + 1)
+    service.now = _START + timedelta(seconds=_DEADLINE + SCHEDULING_REPORT_SECONDS + 1)
     status = {"project_id": "demo", "operation_id": "op-1"}
     assert service.observe(client, "get_task", status).status == "failed"
     service.observe(client, "get_task", status)

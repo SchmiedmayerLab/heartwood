@@ -76,6 +76,13 @@ OPERATION_TAG = "heartwood-operation"
 SUBMISSION_GRACE_SECONDS = 120
 # Seconds that a presigned URL stays valid beyond the latest moment the task needs it.
 URL_MARGIN_SECONDS = 300
+# Seconds that the service waits beyond the start deadline for the executor's own report
+# that no node took the task's worker pod, two reconcile periods of the Funnel server,
+# before it cancels the task as not started.
+SCHEDULING_REPORT_SECONDS = 60
+# The executor's system log of a task whose worker pod no node took within the start
+# deadline, the Funnel server's Kubernetes.Timeout.
+_UNSCHEDULED = "worker pod scheduling timed out"
 # Pages of tasks read in one listing, of 100 tasks each.
 MAX_PAGES = 100
 # The longest description and data scope of a proposal.
@@ -302,6 +309,11 @@ def _outcome(view: TesTaskView) -> str | None:
             return "The task image could not be pulled."
         if "is missing" in system:
             return "The worker of the task was lost."
+        if _UNSCHEDULED in system:
+            return (
+                "No node of the cluster could take the task before its start deadline, "
+                "as when no node with the requested resources became available."
+            )
         return "The executor reported a system error."
     if view.state == "PREEMPTED":
         return "The task was preempted."
@@ -867,8 +879,10 @@ class JobService:
             return record
         failure = None
         if record.started_at is None:
-            if now - record.created_at > timedelta(seconds=self._settings.start_deadline_seconds):
-                deadline = self._settings.start_deadline_seconds
+            # The executor reports a task that no node took, so the service waits for that
+            # report before it cancels a task that did not start for another reason.
+            deadline = self._settings.start_deadline_seconds
+            if now - record.created_at > timedelta(seconds=deadline + SCHEDULING_REPORT_SECONDS):
                 failure = f"The task did not start within {deadline} seconds."
         elif now - record.started_at > timedelta(seconds=record.max_runtime_seconds):
             failure = (

@@ -243,6 +243,22 @@ def test_the_job_service_configuration_matches_the_executors(
         assert project.store.bucket == f"hw-project-{project.id}"
 
 
+def test_the_executors_report_a_task_that_no_node_takes_within_the_start_deadline(
+    objects: list[dict[str, Any]],
+) -> None:
+    config_map = _named(objects, "ConfigMap", "heartwood-jobs", "heartwood-platform")
+    settings = Settings.model_validate_json(config_map["data"]["configuration.json"])
+    for project in settings.projects:
+        kubernetes = _server_config(objects, project.id)["Kubernetes"]
+        # The Funnel server fails a task whose worker pod stays unscheduled this long.
+        assert kubernetes["Timeout"] == {"duration": f"{settings.start_deadline_seconds}s"}
+        # The job service waits two reconcile periods for that report.
+        assert kubernetes["ReconcileRate"] == "30s"
+    changed = _render_gpu_project("--set", "jobs.startDeadlineSeconds=900")
+    kubernetes = _server_config(changed, "synthetic")["Kubernetes"]
+    assert kubernetes["Timeout"] == {"duration": "900s"}
+
+
 def test_the_job_service_is_reached_by_gateways_and_uses_no_api_token(
     objects: list[dict[str, Any]],
 ) -> None:

@@ -30,6 +30,7 @@ import yaml
 from heartwood_platform.jobs.tes import TesExecutorSpec, TesOutput, TesResources, TesTask
 from identity import (
     SESSIONS,
+    claims,
     delete,
     exchange,
     launch,
@@ -50,43 +51,63 @@ from jobs import (
 from kube import Cluster
 
 JOBS = "https://heartwood-jobs.heartwood-platform.svc.cluster.local:8443"
+# A token closer than this to its expiry is replaced before a call.
+_TOKEN_MARGIN_SECONDS = 60
 _BUCKET = "hw-project-demo"
 
 
 class Researcher:
-    """The first researcher, with a session and a job service token in each project."""
+    """The first researcher, with a session and a job service token in each project.
+
+    A wait for a GPU task can outlast a token, so each call takes a new token when the
+    current one is within a minute of its expiry, signing in again as other long tests do.
+    """
 
     def __init__(self, cluster: Cluster, pod: str) -> None:
         self.cluster = cluster
         self.pod = pod
         self.sessions: dict[str, str] = {}
-        self.tokens: dict[str, str] = {}
+        self._clients: dict[str, dict[str, str]] = {}
+        self._tokens: dict[str, str] = {}
         for project in ("demo", "other"):
             launched = launch(cluster, pod, "researcher-one", project)
-            client = {
+            self.sessions[project] = launched["session"]
+            self._clients[project] = {
                 "client_id": launched["client_id"],
                 "client_secret": secret(
                     cluster, SESSIONS, f"hw-gw-{launched['session']}", "keycloak-client-secret"
                 ),
+                "redirect_uri": launched["redirect_uri"],
             }
-            signed_in = sign_in(
-                cluster,
-                pod,
-                username="researcher-one",
-                redirect_uri=launched["redirect_uri"],
-                **client,
-            )
-            status, exchanged = exchange(
-                cluster,
-                pod,
-                subject_token=signed_in["access_token"],
-                service="jobs",
-                audience="heartwood-jobs",
-                **client,
-            )
-            assert status == 200, exchanged.get("error_description")
-            self.sessions[project] = launched["session"]
-            self.tokens[project] = exchanged["access_token"]
+
+    def token(self, project: str) -> str:
+        """A job service token of the project that stays valid for at least a minute."""
+        current = self._tokens.get(project)
+        if current is not None and claims(current)["exp"] - _TOKEN_MARGIN_SECONDS > time.time():
+            return current
+        client = self._clients[project]
+        signed_in = sign_in(
+            self.cluster,
+            self.pod,
+            username="researcher-one",
+            redirect_uri=client["redirect_uri"],
+            client_id=client["client_id"],
+            client_secret=client["client_secret"],
+        )
+        status, exchanged = exchange(
+            self.cluster,
+            self.pod,
+            subject_token=signed_in["access_token"],
+            service="jobs",
+            audience="heartwood-jobs",
+            client_id=client["client_id"],
+            client_secret=client["client_secret"],
+        )
+        assert status == 200, exchanged.get("error_description")
+        token = exchanged["access_token"]
+        assert isinstance(token, str)
+        self._tokens[project] = token
+        return token
 
     def call(
         self, project: str, tool: str, arguments: dict[str, Any], token: str | None = None
@@ -98,7 +119,7 @@ class Researcher:
             "params": {"name": tool, "arguments": arguments},
         }
         status, answer = request(
-            self.cluster, self.pod, "POST", f"{JOBS}/mcp", token or self.tokens[project], body
+            self.cluster, self.pod, "POST", f"{JOBS}/mcp", token or self.token(project), body
         )
         assert status == 200, answer
         result = answer["result"]
