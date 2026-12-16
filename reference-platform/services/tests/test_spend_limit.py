@@ -170,6 +170,8 @@ class Instances:
         assert retry is None
         self.world.check_timeout(timeout)
         self.world.calls.append(("stop", zone, instance))
+        if instance in self.world.refused_stops:
+            raise RuntimeError("resource not ready")
         return SimpleNamespace(name=f"stop-{instance}")
 
 
@@ -209,6 +211,8 @@ class World:
         self.instance_pages_before_error: int | None = None
         # Compute Engine operations that fail, and those that never end.
         self.failing_operations: set[str] = set()
+        # VMs whose stop request fails.
+        self.refused_stops: set[str] = set()
         self.running_operations: set[str] = set()
         # The clock at the last resize of each group.
         self.resize_times: dict[str, float] = {}
@@ -270,7 +274,7 @@ class World:
 
     def check_timeout(self, timeout: float) -> None:
         """Assert that a call is bounded by the time left until the deadline."""
-        assert 1 <= timeout <= max(self.deadline - self.clock, 1)
+        assert 1 <= timeout <= min(max(self.deadline - self.clock, 1), 30)
 
 
 def _pool(name: str, autoscaled: bool, groups: list[str] | None = None) -> SimpleNamespace:
@@ -364,6 +368,8 @@ def function(world: World, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     assert world.deadline == module.DEADLINE_SECONDS
 
     def sleep(seconds: float) -> None:
+        # A wait that misses the deadline fails here instead of running on.
+        assert world.clock < 2 * world.deadline
         world.clock += seconds
 
     # A simulated clock, so waits up to the deadline take no time.
@@ -473,10 +479,34 @@ def test_stops_requested_before_a_failed_page_are_waited_for(
     world.instance_pages_before_error = 1
     world.failing_operations = {"stop-vm"}
 
-    with pytest.raises(RuntimeError, match=r"not suspended: listing, vm$"):
+    with pytest.raises(RuntimeError, match=r"not suspended: VM listing, vm$"):
         function.enforce_limit(_event())
 
     assert ("poll", "stop-vm") in world.calls
+
+
+def test_a_refused_stop_fails_and_the_pools_are_still_suspended(
+    function: ModuleType, world: World
+) -> None:
+    world.refused_stops = {"vm"}
+
+    with pytest.raises(RuntimeError, match=r"not suspended: vm$"):
+        function.enforce_limit(_event())
+
+    assert world.kinds().count("resize") == 2
+
+
+def test_a_pool_with_one_group_above_zero_is_resized(function: ModuleType, world: World) -> None:
+    other = _GROUPS.replace("us-central1-a", "us-central1-b")
+    groups = [f"{_GROUPS}/instanceGroupManagers/gpu-a", f"{other}/instanceGroupManagers/gpu-b"]
+    world.clusters = [_cluster("c", [_pool("gpu", autoscaled=False, groups=groups)])]
+    world.group_sizes = {"gpu-a": 0, "gpu-b": 1}
+    world.group_zones = {"gpu-b": "us-central1-b"}
+
+    function.enforce_limit(_event())
+
+    assert world.kinds().count("resize") == 2
+    assert world.group_sizes == {"gpu-a": 0, "gpu-b": 0}
 
 
 def test_a_vm_with_local_ssd_a_node_and_a_stopped_vm_are_left(
@@ -583,9 +613,8 @@ def test_instances_still_present_at_the_deadline_fail(
         function.enforce_limit(_event())
 
     assert world.clock > function.DEADLINE_SECONDS
-    assert "Node pool c/gpu was not suspended: it still has an instance." in (
-        capsys.readouterr().out
-    )
+    message = "Node pool c/gpu was not suspended: its instances are not known to be gone."
+    assert message in capsys.readouterr().out
 
 
 def test_an_instance_left_in_the_second_group_fails_the_pool(
@@ -617,7 +646,8 @@ def test_groups_unreadable_until_the_deadline_fail_the_pool(
 
     assert world.clock > function.DEADLINE_SECONDS
     output = capsys.readouterr().out
-    assert "Node pool c/gpu was not suspended: its instance groups could not be read." in output
+    assert "Node pool c/gpu: the instance groups could not be read" in output
+    assert "Node pool c/gpu was not suspended: its instances are not known to be gone." in output
 
 
 def test_a_pool_without_an_instance_group_fails(function: ModuleType, world: World) -> None:
@@ -646,7 +676,7 @@ def test_a_failed_vm_listing_still_suspends_the_clusters(
 ) -> None:
     world.instance_pages_before_error = 0
 
-    with pytest.raises(RuntimeError, match="listing"):
+    with pytest.raises(RuntimeError, match=r"not suspended: VM listing$"):
         function.enforce_limit(_event())
 
     assert world.kinds().count("resize") == 2
@@ -655,7 +685,7 @@ def test_a_failed_vm_listing_still_suspends_the_clusters(
 def test_a_failed_cluster_listing_still_stops_the_vms(function: ModuleType, world: World) -> None:
     world.cluster_listing_error = True
 
-    with pytest.raises(RuntimeError, match="listing"):
+    with pytest.raises(RuntimeError, match=r"not suspended: cluster listing$"):
         function.enforce_limit(_event())
 
     assert ("stop", "us-central1-a", "vm") in world.calls

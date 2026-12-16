@@ -149,17 +149,12 @@ The command therefore connects a monthly budget to a function that suspends the 
   It sends emails at 25, 50, 80 and 100 percent of the amount and at a forecast of 100 percent to the signed-in account or the address given with `--alert-email`; the billing account's administrators are not notified.
   The command creates or updates only this budget; other budgets of the billing account stay as they are.
 - The budget publishes its notifications to the Pub/Sub topic `heartwood-spend-limit`, which triggers the Cloud Run function `heartwood-spend-limit` in `us-central1`, deployed from `spend-limit/`.
-- Once a notification reports a cost at or above the budget amount, the function disables autoscaling on every GKE node pool, resizes its managed instance groups to zero and stops every other started VM.
-  It resizes the instance groups through Compute Engine.
+- Once a notification reports a cost at or above the budget amount, the function disables autoscaling on every GKE node pool, resizes the pool's managed instance groups to zero through Compute Engine and stops every other started VM.
   It skips Autopilot clusters, and VMs with a local SSD, whose data stopping would discard, and reports them in its log.
   In a cluster with node auto-provisioning, the limit has no lasting effect, because GKE can create node pools again.
   A VM in a managed instance group outside GKE is started again by its group.
-- GKE runs one operation at a time on a cluster, so the function first suspends the clusters that run no operation and then waits for the others.
-  A node pool without autoscaling whose instance groups have a target size of zero needs no change.
-  A cluster operation that still runs when the invocation ends leaves the other node pools of that cluster unsuspended until a later delivery.
-- The function then waits until the instance groups of every node pool hold no instance and the stopped VMs have stopped.
-  A node pool that still holds an instance when the invocation ends, or whose target size was raised again in that time, counts as not suspended.
-  A node pool or VM that was not suspended, or a listing that misses a zone, makes the invocation fail, so Pub/Sub delivers the notification again and the next delivery checks the pools again.
+- An invocation fails, and Pub/Sub delivers the notification again, when at its end a node pool still has an instance, a VM has not stopped or a listing was incomplete.
+  A node pool of a cluster whose GKE operation still runs at that point stays as it is until a later delivery.
   A notification older than 30 minutes is ignored.
 
 Cost data reaches the budget with a delay of several hours or more, so the suspension follows the limit with that delay and the cost at that time can exceed the amount.
@@ -168,7 +163,7 @@ Data on the nodes themselves is lost with the nodes.
 After a suspension, autoscaling of the node pools stays disabled until `tofu apply` or a manual change enables it again.
 
 To continue in a month in which the limit was reached, run the setup again with a higher `--budget`.
-A notification that was sent before the budget was raised can still suspend the project for up to 30 minutes after it was sent, so wait that long before you resume.
+A notification is accepted for 30 minutes after it was sent and its invocation can then run for up to 9 more minutes, the function's timeout, so wait 40 minutes after raising the budget before you resume.
 Then resume in two steps:
 
 1. Run `tofu apply`, which enables autoscaling of the node pools again with their bounds.
