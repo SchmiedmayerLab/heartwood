@@ -1,0 +1,186 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+# The fixtures of the cluster tests, for an installation on any cluster: synthetic
+# projects, researchers, session limits, model routes and job limits. They hold no
+# setting of a particular cluster: the address range of the data plane
+# (control.gateways.trustedProxySources), the GPU node selector, the attempt volume
+# provisioner and the images come from the cluster's own values, such as
+# reference-platform/chart/heartwood-platform/values-gke.yaml and the published image
+# values. values-kind.yaml in that directory holds these fixtures with the settings of the
+# kind cluster; reference-platform/services/tests/test_cluster_fixture_values.py keeps both
+# the same.
+
+# The members are the subject identifiers of synthetic researchers. The third researcher
+# is a member of demo only, so a cluster test can remove it, and the fourth is a member
+# of no project. Each project has the session limits of its tests: demo, other and small
+# keep the long limits of control.gateways, so the checks of a running gateway finish
+# before any stop. In idle, idle gateways and gateways with only old reviews stop after
+# two minutes, and in brief a session reaches its maximum duration after seven minutes.
+projects:
+  - id: demo
+    billingAttributionRef: synthetic-grant-demo
+    policyRef: synthetic-policy-1
+    members:
+      - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001
+      - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0002
+      - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0003
+    budgets:
+      inference: "5"
+      compute: "50"
+    datasets:
+      - id: synthetic-cohort
+        name: Synthetic cohort
+        description: Synthetic participants and their blood pressure and heart rate at two visits.
+        created: "2026-11-01T00:00:00Z"
+        files: [README.md, participants.csv, measurements.csv]
+  - id: other
+    billingAttributionRef: synthetic-grant-other
+    policyRef: synthetic-policy-1
+    members:
+      - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001
+    # The GPU entitlement. The cluster tests run this project's GPU tasks on the nodes
+    # that gpu.nodeSelector of the cluster's values selects.
+    gpu: true
+    budgets:
+      inference: "1.5"
+      compute: "20"
+    datasets:
+      - id: synthetic-panel
+        name: Synthetic household panel
+        description: Synthetic households with their region and size.
+        created: "2026-11-01T00:00:00Z"
+        files: [panel.csv]
+  # A session in this project reserves its whole budget, which ends the session key's
+  # budget after two requests to the synthetic model.
+  - id: small
+    billingAttributionRef: synthetic-grant-small
+    policyRef: synthetic-policy-1
+    members:
+      - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001
+    budgets:
+      inference: "0.020192"
+  - id: idle
+    billingAttributionRef: synthetic-grant-idle
+    policyRef: synthetic-policy-1
+    members:
+      - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001
+      - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0002
+    budgets:
+      inference: "5"
+    sessionLimits:
+      idleSeconds: 120
+      reviewSeconds: 120
+  - id: brief
+    billingAttributionRef: synthetic-grant-brief
+    policyRef: synthetic-policy-1
+    members:
+      - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001
+    budgets:
+      inference: "5"
+    sessionLimits:
+      maximumSeconds: 420
+      noticeSeconds: 300
+
+researchers:
+  - subject: 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001
+    username: researcher-one
+  - subject: 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0002
+    username: researcher-two
+  - subject: 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0003
+    username: researcher-three
+  - subject: 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0004
+    username: researcher-four
+
+# The console on a host under the session domain, which the cluster's DNS sends to the
+# Gateway's data plane like the session hosts.
+console:
+  host: console.sessions.heartwood.test
+
+# The first researcher holds the administrator role.
+control:
+  administrators:
+    - 6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001
+  # The cluster tests observe a sign-out at the gateways within a few seconds.
+  sessionCheckSeconds: 5
+  # A short bound, so the cluster tests reach it.
+  recentSignInSeconds: 60
+  # The session gateways behind the chart's Gateway, served by Envoy Gateway, which the
+  # cluster prerequisites install.
+  gateways:
+    sessionDomain: sessions.heartwood.test
+    gateway:
+      create: true
+      className: heartwood
+    dataPlane:
+      namespace: envoy-gateway-system
+      podLabels:
+        app.kubernetes.io/name: envoy
+        gateway.envoyproxy.io/owning-gateway-name: heartwood-sessions
+        gateway.envoyproxy.io/owning-gateway-namespace: heartwood-platform
+    limits:
+      idleSeconds: 3600
+      reviewSeconds: 3600
+      # Four hours, longer than the longest check of a running gateway.
+      maximumSeconds: 14400
+      drainGraceSeconds: 60
+      noticeSeconds: 300
+    sweepSeconds: 10
+
+# The deterministic synthetic model reports 1000 input and 500 output tokens per request.
+inference:
+  models:
+    # The native-tool fixture covers sessions with catalog, jobs and planning tools.
+    - name: synthetic-coder
+      maxInputTokens: 32768
+      maxOutputTokens: 1024
+      supportsToolCalls: true
+      litellmParams:
+        model: openai/synthetic-coder
+        api_base: https://synthetic-model.heartwood-platform.svc.cluster.local:8443/v1
+      apiKeySecret:
+        name: synthetic-model
+        key: api-key
+    # The TinyGemma fixture renders tools as prompt text and uses short replies in CI.
+    - name: local-model
+      maxInputTokens: 28672
+      maxOutputTokens: 64
+      litellmParams:
+        model: openai/local-model
+        api_base: https://llama-server.heartwood-platform.svc.cluster.local:8443/v1
+      apiKeySecret:
+        name: llama-server
+        key: api-key
+  # The test cluster records spending frequently so completed requests drain quickly.
+  spendWriteSeconds: 1
+  settleWaitSeconds: 8
+  # Short enough for the synthetic model's held stream to reach it.
+  requestTimeoutSeconds: 45
+  syntheticModel:
+    enabled: true
+  localModel:
+    enabled: true
+    # Total runtime context for the local-model route above.
+    contextSize: 32768
+    model:
+      url: https://huggingface.co/ggml-org/tinygemma3-GGUF/resolve/7ba518b975467bdd36b350454045a24d46cfde8e/tinygemma3-Q8_0.gguf
+      sha256: 7566ae7219c93ea2ecc692a931ee122d30c55261d0e2c3347acb8b939d2e9abd
+    threads: 1
+    resources:
+      cpu: "1"
+      memory: 768Mi
+jobs:
+  # A small image for synthetic tasks, with a shell.
+  taskImages:
+    - registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85
+  limits:
+    maxCpuCores: 1
+    maxRamGb: 1
+    maxDiskGb: 1
+    maxRuntimeSeconds: 900
+    maxGpuCount: 1
+    maxActiveTasks: 4
+
