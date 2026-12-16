@@ -17,9 +17,10 @@ this way and are reported in the log.
 
 GKE runs one operation at a time on a cluster, and a notification is delivered again
 while a node pool was not suspended. Before it changes a cluster, the function therefore
-waits for the cluster's running operations. A resize to zero that is still running on a
-pool without autoscaling counts as in progress, and a pool without autoscaling whose
-instance groups have a target size of zero is left as it is.
+waits for the cluster's running operations and reads the cluster again. A pool without
+autoscaling whose instance groups have a target size of zero is left as it is, also while
+its resize still runs, and a resize that this invocation started counts as in progress.
+Any other running operation blocks the pool, and the notification is delivered again.
 
 `reference-platform/tools/gke_project.py setup` deploys this directory as a Cloud Run
 function.
@@ -181,16 +182,18 @@ def _suspend_clusters(deadline: float) -> list[str]:
         if cluster.autoscaling.enable_node_autoprovisioning:
             print(f"Cluster {cluster.name} uses node auto-provisioning and may add nodes again.")
         running = _running_operations(clusters, cluster, deadline)
+        # Read the cluster again, so a change made during the wait, such as autoscaling that
+        # was enabled again, is seen.
+        cluster = clusters.get_cluster(
+            name=f"projects/{PROJECT}/locations/{cluster.location}/clusters/{cluster.name}"
+        )
         for pool in cluster.node_pools:
             label = f"{cluster.name}/{pool.name}"
-            if not pool.autoscaling.enabled and any(
-                _is_resizing(operation, cluster, pool) for operation in running
-            ):
-                # A resize that an earlier delivery started; it needs no new request.
-                print(f"Node pool {label} is being resized to zero.")
-                continue
             if _is_at_zero(pool):
-                print(f"Node pool {label} is already at zero.")
+                # A running resize of such a pool is one to zero that needs no new request.
+                resizing = any(_is_resizing(operation, cluster, pool) for operation in running)
+                state = "being resized to zero" if resizing else "already at zero"
+                print(f"Node pool {label} is {state}.")
                 continue
             if running:
                 print(f"Node pool {label} was not suspended: the cluster runs another operation.")

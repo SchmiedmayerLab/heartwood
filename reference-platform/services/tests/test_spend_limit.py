@@ -42,6 +42,12 @@ class Clusters:
             raise RuntimeError("container unavailable")
         return SimpleNamespace(clusters=self.world.clusters)
 
+    def get_cluster(self, name: str) -> SimpleNamespace:
+        self.world.cluster_reads.append(name)
+        if self.world.cluster_after_wait is not None:
+            return self.world.cluster_after_wait
+        return next(cluster for cluster in self.world.clusters if name.endswith(f"/{cluster.name}"))
+
     def list_operations(self, parent: str) -> SimpleNamespace:
         self.world.operation_listings.append(parent)
         if self.world.operations_finish_after is not None:
@@ -127,6 +133,9 @@ class World:
         # Listings after which the running operations finish; None keeps them as they are.
         self.operations_finish_after: int | None = None
         self.operation_listings: list[str] = []
+        self.cluster_reads: list[str] = []
+        # The cluster as read again after the wait; None reads it unchanged.
+        self.cluster_after_wait: SimpleNamespace | None = None
         self.group_sizes: dict[str, int | None] = {"system-group": 1, "gpu-group": 1}
         self.clusters = [
             _cluster("c", [_pool("system", autoscaled=True), _pool("gpu", autoscaled=False)])
@@ -350,6 +359,7 @@ def test_a_regional_cluster_is_addressed_by_its_region(function: ModuleType, wor
 
     regional = "projects/synthetic-project/locations/us-central1"
     assert world.operation_listings == [regional]
+    assert world.cluster_reads == [f"{regional}/clusters/c"]
     assert ("size", f"{regional}/clusters/c/nodePools/system", 0) in world.calls
 
 
@@ -406,19 +416,56 @@ def test_a_retried_delivery_waits_for_the_running_resize(
     assert "size" not in world.kinds()
 
 
-def test_a_resize_that_outlasts_the_deadline_is_not_a_failure(
+def test_a_running_resize_of_a_pool_at_zero_is_in_progress(
     function: ModuleType, world: World, capsys: pytest.CaptureFixture[str]
 ) -> None:
     world.clusters = [
         _cluster("c", [_pool("system", autoscaled=False), _pool("gpu", autoscaled=False)])
     ]
     world.operations = [_operation("SET_NODE_POOL_SIZE", f"{_LINK}/nodePools/system")]
-    world.group_sizes = {"system-group": 1, "gpu-group": 0}
+    world.group_sizes = {"system-group": 0, "gpu-group": 0}
 
     function.enforce_limit(_event())
 
     assert "size" not in world.kinds()
+    assert world.clock > function.DEADLINE_SECONDS
     assert "Node pool c/system is being resized to zero." in capsys.readouterr().out
+
+
+def test_a_running_resize_of_a_pool_not_at_zero_blocks_it(
+    function: ModuleType, world: World
+) -> None:
+    world.clusters = [
+        _cluster("c", [_pool("system", autoscaled=False), _pool("gpu", autoscaled=False)])
+    ]
+    world.operations = [_operation("SET_NODE_POOL_SIZE", f"{_LINK}/nodePools/system")]
+    world.group_sizes = {"system-group": 2, "gpu-group": 0}
+
+    with pytest.raises(RuntimeError, match=r"not suspended: c/system$"):
+        function.enforce_limit(_event())
+
+    assert "size" not in world.kinds()
+
+
+def test_the_cluster_is_read_again_after_the_wait(function: ModuleType, world: World) -> None:
+    world.clusters = [
+        _cluster("c", [_pool("system", autoscaled=False), _pool("gpu", autoscaled=False)])
+    ]
+    world.operations = [_operation("UPGRADE_MASTER", _LINK)]
+    world.operations_finish_after = 1
+    world.group_sizes = {"system-group": 0, "gpu-group": 0}
+    # Autoscaling of the system pool was enabled again while the function waited.
+    world.cluster_after_wait = _cluster(
+        "c", [_pool("system", autoscaled=True), _pool("gpu", autoscaled=False)]
+    )
+
+    function.enforce_limit(_event())
+
+    assert world.cluster_reads == ["projects/synthetic-project/locations/us-central1-a/clusters/c"]
+    assert world.calls[-2:] == [
+        ("autoscaling", f"{_POOL}/system", {"enabled": False}),
+        ("size", f"{_POOL}/system", 0),
+    ]
 
 
 def test_another_running_operation_blocks_the_pools_and_fails(
