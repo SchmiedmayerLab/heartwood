@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import socket
+import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -26,6 +28,16 @@ _LOCATION = "us-central1-a"
 _CONTEXT = f"gke_{_PROJECT}_{_LOCATION}_{_CLUSTER}"
 _ADDRESS = "203.0.113.7"
 _ACCOUNT = f"{_CLUSTER}-dns01@{_PROJECT}.iam.gserviceaccount.com"
+
+
+@pytest.fixture(autouse=True)
+def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refuse every network connection, so no test reaches a real address."""
+
+    def refuse(*_: Any, **__: Any) -> Any:  # noqa: ANN401
+        raise AssertionError("a test tried to open a network connection")
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
 
 
 def _load(name: str) -> ModuleType:
@@ -75,10 +87,16 @@ class FakeCloud:
         self.failures: dict[str, Any] = {}
         self.interrupt_helm = False
         self.handshake_failures = 0
+        self.handshake_error: OSError | None = None
+        self.release_values: dict[str, Any] = {
+            "console": {"host": "console.sessions.heartwood.test"}
+        }
 
     def handshake(self, address: str, host: str, verify: bool) -> str:
         """Answer a TLS handshake with the data plane once its load balancer exists."""
         self.calls.append(["tls", address, host, str(verify)])
+        if self.handshake_error is not None:
+            raise self.handshake_error
         if not self.balancer or self.handshake_failures:
             self.handshake_failures = max(self.handshake_failures - 1, 0)
             raise ConnectionRefusedError("connection refused")
@@ -130,6 +148,8 @@ class FakeCloud:
             self.applied = True
             self.variables = self.planned
             return _ok()
+        if command == "state":
+            return _ok("google_container_cluster.platform\n" if self.applied else "")
         if command == "output":
             return _ok(json.dumps(self._outputs()))
         if command == "destroy":
@@ -299,6 +319,10 @@ class FakeCloud:
         raise AssertionError(f"unexpected kubectl {arguments}")
 
     def _helm(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[0] == "template":
+            # The render before the question needs no cluster.
+            assert "--kube-context" not in arguments
+            return _ok("kind: Synthetic\n")
         assert arguments[:2] == ["--kube-context", _CONTEXT]
         assert arguments[-2:] == ["--namespace", "heartwood-platform"]
         command = arguments[2]
@@ -308,7 +332,7 @@ class FakeCloud:
             return _ok(json.dumps(self.release[-1:]))
         if command == "get":
             assert arguments[3:6] == ["values", "heartwood-platform", "--all"]
-            return _ok(json.dumps({"console": {"host": "console.sessions.heartwood.test"}}))
+            return _ok(json.dumps(self.release_values))
         if command == "status":
             return _ok() if self.release else _fail("release: not found")
         if command == "upgrade":
@@ -490,11 +514,13 @@ def test_a_declined_deploy_changes_nothing(
     assert not cloud.applied
     assert "Stopped; nothing changed." in lines
     assert cloud.commands("bash") == []
-    assert cloud.commands("helm") == []
+    assert [call for call in cloud.commands("helm") if not call.startswith("template")] == []
 
 
 def _helm_steps(cloud: FakeCloud) -> list[str]:
-    steps = [call.split()[2] for call in cloud.commands("helm")]
+    steps = [
+        call.split()[2] for call in cloud.commands("helm") if call.startswith("--kube-context")
+    ]
     return [step for step in steps if step not in ("history", "get")]
 
 
@@ -959,3 +985,56 @@ def test_the_chart_renders_the_public_hosts_of_a_dns_zone(tmp_path: Path) -> Non
         "id.dev.example.org",
         "*.sessions.dev.example.org",
     }
+
+
+def test_values_the_chart_refuses_stop_the_deployment_before_the_question(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.failures["template heartwood-platform"] = _fail("console.host is required")
+    with pytest.raises(gke_project.SetupError, match=r"does not render.*console\.host"):
+        _run(cloud, tmp_path, "deploy")
+    assert not cloud.applied
+    assert not any("apply -input" in call for call in cloud.commands("tofu"))
+
+
+def test_the_render_before_the_question_uses_a_stand_in_before_the_first_apply(
+    tmp_path: Path,
+) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    template = cloud.calls[cloud.index("template heartwood-platform")]
+    files = [template[i + 1] for i, item in enumerate(template) if item == "--values"]
+    assert files[1:3] == [str(tmp_path / "images.yaml"), str(tmp_path / "deployment.yaml")]
+    assert cloud.index("template heartwood-platform") < cloud.index("apply -input")
+
+
+def test_a_removal_with_a_state_prefix_that_holds_nothing_stops(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    cloud.applied = False
+    original = cloud._clusters
+    cloud._clusters = lambda: [{"name": _CLUSTER, "location": _LOCATION}]  # type: ignore[method-assign]
+    cloud.calls.clear()
+    status, lines, prompt = _run(cloud, tmp_path, "remove", "--state-prefix", "other")
+    cloud._clusters = original  # type: ignore[method-assign]
+    assert status == 1
+    assert prompt.questions == []
+    assert any("check --state-prefix" in line for line in lines)
+    assert cloud.commands("helm") == []
+    assert not any("destroy" in call for call in cloud.commands("tofu"))
+
+
+def test_an_operator_certificate_is_named_as_its_source(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.release_values["control"] = {"gateways": {"gateway": {"certificateSecret": "own-tls"}}}
+    _, lines, _ = _run(cloud, tmp_path, "deploy")
+    assert any("from the operator's Secret, was not verified" in line for line in lines)
+
+
+def test_an_untrusted_certificate_is_reported_as_a_trust_store_failure(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    failure = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    failure.verify_message = "unable to get local issuer certificate"
+    cloud.handshake_error = failure
+    dns = ["--dns-zone", "heartwood", "--dns-name", "dev.example.org"]
+    with pytest.raises(gke_project.SetupError, match="trust store of this machine"):
+        _run(cloud, tmp_path, "deploy", *dns)

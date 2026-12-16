@@ -33,14 +33,15 @@ python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
 The command:
 
 1. initializes OpenTofu with the state bucket `gs://PROJECT-heartwood-state`, from which another machine can continue, and plans this configuration; the state lies at the bucket's root, or under the object prefix given with `--state-prefix`;
-2. shows the project's resources with their estimated cost, the estimated cost per hour of the deployment once the platform runs and of each GPU node, and the planned changes, and asks before it creates or changes any resource; when the cluster exists, it first fetches the cluster's credentials to compare the release;
-3. applies the plan and fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects;
-4. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
-5. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
-6. waits until the platform's deployments are available, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
-7. completes a TLS handshake with the console host at the reserved address, and prints the addresses.
+2. renders the chart with all values, with a stand-in pod range before the first apply, and stops when the chart refuses them;
+3. shows the project's resources with their estimated cost, the estimated cost per hour of the deployment once the platform runs and of each GPU node, and the planned changes, and asks before it creates or changes any resource; when the cluster exists, it first fetches the cluster's credentials to compare the release;
+4. applies the plan and fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects;
+5. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
+6. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
+7. waits until the platform's deployments are available, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
+8. completes a TLS handshake with the console host at the reserved address, and prints the addresses.
 
-In the handshake, a certificate from Let's Encrypt must be trusted by the machine that runs the command and name the host; a certificate of the platform CA or of the Let's Encrypt staging environment is not verified, and the output says so.
+In the handshake, a certificate from Let's Encrypt must be trusted by the machine that runs the command and name the host; a certificate of the platform CA, of the Let's Encrypt staging environment or from the operator's `control.gateways.gateway.certificateSecret` is not verified, and the output says so.
 
 A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
 The run still applies the prerequisites again and checks the node requirements and the platform's health.
@@ -48,12 +49,13 @@ An interrupted run can be started again and continues from the state it finds.
 A release that an interrupted run left pending is rolled back to its last revision first, or uninstalled when its first installation did not finish.
 OpenTofu releases its state lock when it is interrupted; a lock that remains after a machine stopped is released with `tofu force-unlock` and the lock ID from the error.
 `--yes` skips the question.
-`remove` takes the same `--state-prefix`.
+`remove` takes the same `--state-prefix`, and stops before it asks when the state under that prefix holds no resource while the cluster exists.
 
 ### Credentials
 
 The commands pass their environment unchanged to `tofu`, `gcloud`, `kubectl` and `helm`, and need no particular way of signing in.
 The operator either acts as `heartwood-operator` through service account impersonation, as [Operator Credentials](#operator-credentials) describes, or provides a short-lived access token of that account in `CLOUDSDK_AUTH_ACCESS_TOKEN` for `gcloud` and in `GOOGLE_OAUTH_ACCESS_TOKEN` for OpenTofu.
+With impersonation, OpenTofu acts as the operator from the application default credentials of `gcloud auth application-default login`.
 With `CLOUDSDK_AUTH_ACCESS_TOKEN` set, `gke-gcloud-auth-plugin` gives `kubectl` and Helm that token and caches none.
 An access token expires after one hour, and a deployment can take longer.
 The step that runs when the token expires fails with an authentication error; the command stops and can be run again with a new token.
@@ -74,7 +76,7 @@ The prerequisites then include cert-manager, which acts as that service account 
 The command requests the Certificate `heartwood-public` in `heartwood-platform` for the three hosts, sets `console.host`, `keycloak.url`, `control.gateways.sessionDomain` and `control.gateways.gateway.certificateSecret`, waits until the certificate is issued, and prints the three addresses.
 cert-manager renews the certificate before it expires.
 
-The account that runs OpenTofu needs `roles/dns.admin` on the zone to create the records and to grant the zone role, which the operator of the project setup does not hold.
+The account that runs OpenTofu needs `roles/dns.admin` on the zone to create the records and to grant the zone role; `gke_project.py setup --dns-zone ZONE` grants it to the operator on that zone only.
 Let's Encrypt issues at most five certificates for the same set of host names in seven days.
 For repeated test deployments, `--staging-certificate` requests the certificate from the Let's Encrypt staging environment, whose certificates browsers do not trust.
 
@@ -110,8 +112,8 @@ The Compute Engine and Kubernetes Engine APIs stay enabled, because other resour
 - OpenTofu 1.13 or later, the Google Cloud CLI (`gcloud`) with `gke-gcloud-auth-plugin`, Python 3.12 or later, and OpenSSL.
 - For the deploy and remove commands also kubectl, Helm, bash, curl and jq.
 - An existing Google Cloud project that is linked to a billing account, with quota for one spot NVIDIA L4 GPU in the chosen region.
-- A `gcloud` sign-in of your own account with Owner, or with Editor and Project IAM Admin, on that project, without service account impersonation. No role on the billing account is needed.
-- Application default credentials from the same sign-in for OpenTofu: `gcloud auth application-default login`.
+- For the project setup, a `gcloud` sign-in of your own account with Owner, or with Editor and Project IAM Admin, on that project, without service account impersonation. No role on the billing account is needed.
+- For the deploy and remove commands, the credentials that [Credentials](#credentials) describes.
 
 ## Project Setup
 
@@ -130,7 +132,8 @@ It then:
 - enables the APIs that the configuration, the state bucket and the spend limit need;
 - creates the operator service account `heartwood-operator` with the roles below;
 - creates the state bucket `gs://PROJECT-heartwood-state` in `us-central1` with object versioning, uniform bucket-level access and public access prevention;
-- sets up the spend limit described below.
+- sets up the spend limit described below;
+- with `--dns-zone ZONE`, grants the operator `roles/dns.admin` on that Cloud DNS managed zone, and removes a binding of that role for the operator on the project.
 
 The command lists every account, grant and resource it will add before it asks.
 It grants only the roles that are missing, enables only the APIs that are disabled, and creates only what does not exist, so a repeated run changes nothing that is in place.
@@ -145,6 +148,7 @@ The command ends with a line that states whether the spend limit is active, and 
 | `heartwood-operator` | `roles/container.admin`, `roles/compute.admin`, `roles/iam.serviceAccountAdmin`, `roles/iam.serviceAccountUser`, `roles/serviceusage.serviceUsageAdmin`, `roles/logging.viewer`, `roles/storage.objectAdmin` | Project |
 | `heartwood-operator` | `roles/resourcemanager.projectIamAdmin`, with a condition that allows granting and revoking only `roles/container.defaultNodeServiceAccount` | Project |
 | `heartwood-operator` | `roles/pubsub.publisher`, to publish a test notification, with the spend limit only | Project |
+| `heartwood-operator` | `roles/dns.admin`, with `--dns-zone` only | The managed zone `ZONE` |
 | Signed-in account | `roles/iam.serviceAccountTokenCreator`, without `--encrypt-to` | `heartwood-operator` |
 | Signed-in account | `roles/pubsub.admin` and `roles/run.admin` with the spend limit, and `roles/iam.serviceAccountAdmin` for the bindings on service accounts, when it is not Owner | Project |
 | `heartwood-spend-limit` | `roles/container.clusterAdmin`, `roles/compute.instanceAdmin.v1`, `roles/run.invoker` | Project |
@@ -152,12 +156,12 @@ The command ends with a line that states whether the spend limit is active, and 
 | Pub/Sub service agent of the project | `roles/iam.serviceAccountTokenCreator`, which projects created before April 2021 need for push deliveries | `heartwood-spend-limit` |
 
 With its own roles, the operator can create and change clusters, node pools, VMs, networks, disks and load balancers, create service accounts, enable APIs, read logs, and read and write objects in the project's buckets, which includes the OpenTofu state.
-Its own roles let it grant and revoke only the GKE node role on the project, and they do not let it grant other project roles, create or delete buckets, change DNS zones, or change billing.
+Its own roles let it grant and revoke only the GKE node role on the project, and they do not let it grant other project roles, create or delete buckets, change DNS zones other than the zone of `--dns-zone`, or change billing.
 These limits apply to the operator's own roles only.
 Service Account Admin and Service Account User on the project let the operator act as every service account of the project and use that account's roles, so its effective access includes the roles of all service accounts in the project.
 In many projects, the Compute Engine default service account holds Editor, and the operator can then use Editor through it.
 
-The command never removes grants.
+The command removes no grant other than a project binding of `roles/dns.admin` for the operator, which `--dns-zone` replaces with the zone grant.
 A project that was prepared with broader operator roles keeps them until they are removed by hand.
 A conditional binding of a role next to an unconditional binding of the same role for the same member has no effect, because the unconditional binding already grants the role.
 

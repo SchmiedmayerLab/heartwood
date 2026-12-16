@@ -11,8 +11,9 @@
 # which the cloud provider's finalizer allows only after it has deleted the load
 # balancer. It then deletes the GatewayClass, the EnvoyProxy, the ClusterIssuers,
 # cert-manager, Envoy Gateway with the Gateway API resources and the Agent Sandbox
-# controller, with every object of their resource types. A repeated run skips what is
-# gone. kubectl reads the kubeconfig that KUBECONFIG selects.
+# controller, with every object of their resource types; an object that is not gone within
+# its time limit is reported and left, and only the load balancers fail the script. A
+# repeated run skips what is gone. kubectl reads the kubeconfig that KUBECONFIG selects.
 # Usage: remove-prerequisites.sh CONTEXT
 
 set -euo pipefail
@@ -48,15 +49,23 @@ cluster --namespace envoy-gateway-system get services --ignore-not-found --outpu
       --ignore-not-found --wait --timeout 600s
   done
 
+# The load balancers are gone. A controller that no longer runs, for example on a cluster
+# whose node pools are at zero, cannot remove the finalizers of its objects, so the
+# remaining deletions wait a bounded time and leave what is left to the cluster's removal.
+remove() {
+  if ! cluster "$@"; then
+    echo "Not removed within its time limit, left for the removal of the cluster: $*" >&2
+  fi
+}
 if cluster get crd envoyproxies.gateway.envoyproxy.io >/dev/null 2>&1; then
-  cluster delete gatewayclasses.gateway.networking.k8s.io heartwood --ignore-not-found --wait --timeout 120s
-  cluster --namespace envoy-gateway-system delete envoyproxies.gateway.envoyproxy.io heartwood \
+  remove delete gatewayclasses.gateway.networking.k8s.io heartwood --ignore-not-found --wait --timeout 120s
+  remove --namespace envoy-gateway-system delete envoyproxies.gateway.envoyproxy.io heartwood \
     --ignore-not-found --wait --timeout 120s
 fi
 if cluster get crd clusterissuers.cert-manager.io >/dev/null 2>&1; then
-  cluster delete clusterissuers.cert-manager.io letsencrypt letsencrypt-staging \
+  remove delete clusterissuers.cert-manager.io letsencrypt letsencrypt-staging \
     --ignore-not-found --wait --timeout 120s
 fi
-cluster delete --filename "${downloads}/cert-manager.yaml" --ignore-not-found --wait --timeout 600s
-cluster delete --filename "${downloads}/envoy-gateway.yaml" --ignore-not-found --wait --timeout 600s
-cluster delete --filename "${downloads}/agent-sandbox.yaml" --ignore-not-found --wait --timeout 600s
+remove delete --filename "${downloads}/cert-manager.yaml" --ignore-not-found --wait --timeout 600s
+remove delete --filename "${downloads}/envoy-gateway.yaml" --ignore-not-found --wait --timeout 600s
+remove delete --filename "${downloads}/agent-sandbox.yaml" --ignore-not-found --wait --timeout 600s

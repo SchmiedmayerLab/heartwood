@@ -379,10 +379,30 @@ class Deployment:
             and release.get("description") == self._fingerprint(files, generated)
         )
 
+    def _preflight(self, files: list[Path], outputs: dict[str, Any] | None, work: Path) -> None:
+        """Render the chart with the deployment's values before anything is created.
+
+        Before the first apply, a stand-in pod range takes the place of the OpenTofu
+        output, and a stand-in API server address the place of the cluster's.
+        """
+        values = work / "preflight-values.json"
+        facts = outputs or {"pod_address_range": "10.20.0.0/16"}
+        values.write_text(json.dumps(self.values(facts)))
+        arguments = ["helm", "template", RELEASE, str(CHART), "--namespace", NAMESPACE]
+        for path in [*files, values]:
+            arguments += ["--values", str(path)]
+        arguments += ["--set-json", 'sessions.apiServer=[{"cidr":"10.96.0.1/32","port":443}]']
+        result = self.run(arguments)
+        if result.returncode != 0:
+            raise SetupError(
+                f"The chart does not render with these values: {result.stderr.strip()}"
+            )
+
     def _check_tls(self, context: str, address: str) -> None:
         """Complete a TLS handshake with the console host at the reserved address."""
         options = self.options
         host = options.dns_name
+        source = "the Let's Encrypt staging environment"
         if not host:
             values = json.loads(
                 self._captured(
@@ -390,6 +410,9 @@ class Deployment:
                 )
             )
             host = str((values.get("console") or {}).get("host") or "")
+            gateway = ((values.get("control") or {}).get("gateways") or {}).get("gateway") or {}
+            provided = gateway.get("certificateSecret")
+            source = "the operator's Secret" if provided else "the platform CA"
         verify = bool(options.dns_name) and not options.staging_certificate
         error: OSError | None = None
         for attempt in range(30):
@@ -397,6 +420,12 @@ class Deployment:
                 self.sleep(10)
             try:
                 version = self.handshake(address, host, verify)
+            except ssl.SSLCertVerificationError as failure:
+                error = OSError(
+                    f"the trust store of this machine did not verify the certificate: "
+                    f"{failure.verify_message or failure}"
+                )
+                continue
             except OSError as failure:
                 error = failure
                 continue
@@ -406,11 +435,6 @@ class Deployment:
                     f"trusts ({version})."
                 )
             else:
-                source = (
-                    "the Let's Encrypt staging environment"
-                    if options.dns_name
-                    else "the platform CA"
-                )
                 self.out(
                     f"TLS: the handshake with {address} for {host} completed ({version}); the "
                     f"certificate, from {source}, was not verified."
@@ -464,12 +488,14 @@ class Deployment:
             files = [CHART / "values-gke.yaml", *images, *options.values]
             # Without infrastructure changes the cluster exists, and its release shows
             # whether the chart or its values changed.
+            outputs = self.outputs()
             release_changes = True
             if not infrastructure_changes:
-                outputs = self.outputs()
                 context = self.credentials(outputs)
                 release_changes = self._release_changes(context, files, outputs, generated)
 
+            # The pod range of a state from an earlier run, or a stand-in before the first.
+            self._preflight(files, outputs if "pod_address_range" in outputs else None, work)
             show_cost(options.project, self.gcloud, self.out)
             running, scaled = self.planned(shown)
             self.out("")
@@ -692,6 +718,16 @@ class Deployment:
         outputs = self.outputs()
         cluster = outputs.get("cluster_name") or CLUSTER
         address = outputs.get("gateway_address") or ""
+        if not self._captured(*self._tofu("state", "list")).strip() and any(
+            item.get("name") == cluster for item in inventory(options.project, self.gcloud).clusters
+        ):
+            self.out(
+                f"The state in {options.project}-heartwood-state"
+                + (f" under {options.state_prefix}" if options.state_prefix else "")
+                + f" holds no resource, but the cluster {cluster} exists; check --state-prefix."
+            )
+            self.out("Stopped; nothing changed.")
+            return 1
         show_cost(options.project, self.gcloud, self.out)
         self.out("")
         self.out(
@@ -731,8 +767,9 @@ class Deployment:
                         "namespace",
                         *namespaces,
                         "--ignore-not-found",
-                        "--wait",
-                        "--timeout=900s",
+                        # The volume wait below bounds the removal; a namespace that a
+                        # stopped controller's finalizer holds goes with the cluster.
+                        "--wait=false",
                     )
                 )
             # Deleting a volume claim deletes its volume and the disk behind it.
@@ -836,6 +873,8 @@ def main(
     argv: Iterable[str] | None = None,
     run: Runner = run_command,
     stream: Runner = stream_command,
+    handshake: Callable[[str, str, bool], str] = tls_handshake,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """Run the command named on the command line."""
     arguments = parse(argv)
@@ -854,7 +893,7 @@ def main(
         options = Options(
             project=arguments.project, yes=arguments.yes, state_prefix=arguments.state_prefix
         )
-    deployment = Deployment(options, run, stream)
+    deployment = Deployment(options, run, stream, handshake=handshake, sleep=sleep)
     try:
         return deployment.deploy() if arguments.command == "deploy" else deployment.remove()
     except (SetupError, OSError, ValueError) as error:

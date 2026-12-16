@@ -343,3 +343,15 @@ def test_the_node_check_fails_without_the_pod_process_limit(cluster: Cluster) ->
     result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096")
     assert result.returncode != 0
     assert "Pod process limit: -1, expected 4096" in result.stdout
+
+
+def test_a_controller_that_cannot_finish_leaves_its_objects_to_the_cluster_removal(
+    cluster: Cluster,
+) -> None:
+    # Envoy Gateway's finalizer holds the GatewayClass while no controller runs.
+    cluster.answers["delete gatewayclasses.gateway.networking.k8s.io heartwood"] = ("", 1)
+    result = cluster.run("remove-prerequisites.sh", _CONTEXT)
+    assert result.returncode == 0, result.stderr
+    assert "left for the removal of the cluster" in result.stderr
+    joined = [" ".join(call["arguments"]) for call in cluster.calls()]
+    assert sum("delete --filename" in call for call in joined) == 3
