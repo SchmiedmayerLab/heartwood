@@ -23,8 +23,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import pytest
+import yaml
 from identity import PLATFORM, SESSIONS, probe, secret
 from kube import Cluster
 from test_model_route import GATEWAY_ROLE, WORKER_ROUTES, Proxy
@@ -155,6 +157,34 @@ def test_a_key_reaches_the_local_model_through_litellm(proxy: Proxy) -> None:
         proxy.call(proxy.master, "POST", "/key/delete", {"keys": [key]})
 
 
+# The retries of LiteLLM's router when litellm_settings has no num_retries.
+_LITELLM_RETRIES = 2
+
+
+def unreachable_runtime_seconds(configuration: dict[str, Any]) -> int:
+    """How long LiteLLM may take to fail a request to a runtime that it cannot reach.
+
+    A Service without endpoints refuses connections on kind, so the request fails at once.
+    Where the cluster's data plane does not refuse them, each attempt lasts LiteLLM's
+    request_timeout, the bound of inference.requestTimeoutSeconds, and the router retries.
+    """
+    settings = configuration["litellm_settings"]
+    attempts = int(settings.get("num_retries", _LITELLM_RETRIES)) + 1
+    return int(settings["request_timeout"]) * attempts + 30
+
+
+def _stopped_runtime_seconds(cluster: Cluster) -> int:
+    """The time limit of a request to the stopped runtime."""
+    if cluster.on_kind:
+        return 60
+    result = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "configmap", "litellm", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    configuration = yaml.safe_load(json.loads(result.stdout)["data"]["config.yaml"])
+    return unreachable_runtime_seconds(configuration)
+
+
 def _scale(cluster: Cluster, replicas: int) -> None:
     result = cluster.kubectl(
         "scale", f"--namespace={PLATFORM}", "deployment/llama-server", f"--replicas={replicas}"
@@ -265,7 +295,8 @@ def test_a_stopped_or_squatted_runtime_fails_the_request_and_receives_no_prompt(
     key = proxy.generate([LOCAL], WORKER_ROUTES, 1.0)
     try:
         _scale(cluster, 0)
-        status, answer = proxy.chat(key, LOCAL, max_tokens=8)
+        stopped = _stopped_runtime_seconds(cluster)
+        status, answer = proxy.chat(key, LOCAL, max_tokens=8, max_time=stopped)
         assert status >= 500, answer
         with TemporaryDirectory(prefix="squatter-") as name:
             cluster.apply(_squatter(cluster, probe_image, Path(name)))

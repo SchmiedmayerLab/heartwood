@@ -8,7 +8,8 @@
 
 The tests need an installed chart. They run only with --cluster-context, which names
 the kubectl context of that cluster. --staging-image names one of the sessions.stagingImages
-that the chart was installed with.
+that the chart was installed with. --cluster-profile names the kind of cluster: kind, the
+default, or gke. Tests marked kind_only are skipped on other clusters with their reason.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from pathlib import Path
 import pytest
 import yaml
 from identity import load_researcher_identifiers
-from kube import PROBE_CA, Cluster
+from kube import PROBE_CA, PROFILES, Cluster
 
 _VALUES = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform" / "values-kind.yaml"
 # The image of the pods that the tests run and exec into, with its /agnhost commands.
@@ -44,11 +45,35 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=_kind_staging_image(),
         help="an image of sessions.stagingImages of the installed chart (default: values-kind)",
     )
+    parser.addoption(
+        "--cluster-profile",
+        choices=PROFILES,
+        default="kind",
+        help="the kind of cluster: kind or gke (default: kind)",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "kind_only(reason): the test needs the kind cluster; it is skipped on other clusters",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if config.getoption("--cluster-profile") == "kind":
+        return
+    for item in items:
+        if (marker := item.get_closest_marker("kind_only")) is not None:
+            item.add_marker(pytest.mark.skip(reason=f"kind only: {marker.args[0]}"))
 
 
 @pytest.fixture(scope="session")
 def cluster(request: pytest.FixtureRequest) -> Cluster:
-    return Cluster(request.config.getoption("--cluster-context"))
+    return Cluster(
+        request.config.getoption("--cluster-context"),
+        request.config.getoption("--cluster-profile"),
+    )
 
 
 @pytest.fixture(scope="session")

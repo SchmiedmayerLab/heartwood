@@ -6,7 +6,7 @@
 
 """How long hosted gateways run under their project's session limits.
 
-values-kind.yaml gives each project the limits of its tests: idle stops an idle gateway
+The fixture values give each project the limits of its tests: idle stops an idle gateway
 and one with only old reviews after 120 seconds, brief reaches its maximum duration after
 420 seconds, and small's session key ends after two requests to the synthetic model, so
 its test needs a cluster where no earlier session of small spent the budget. The control service
@@ -23,7 +23,12 @@ In project other, a stop while the job service holds an approved submission leav
 outside operation submitting. The test freezes the project's Funnel server and then the
 job service from the kind node with SIGSTOP, so the submission waits at a known point,
 and checks that the next launch records the operation as unknown before the next command
-reaches the worker.
+reaches the worker. That test runs only on kind: it signals the processes from the node,
+which a kind node offers as a Docker container. On a managed cluster that would take a
+privileged pod, a debug container on the node or a login to the node, which the tests of a
+deployed platform do not use. Blocking the traffic with a NetworkPolicy would let the job
+service's request time out instead of holding it, and the Kubernetes API has no pause of a
+process.
 """
 
 from __future__ import annotations
@@ -69,7 +74,7 @@ _MODEL = "synthetic-coder"
 # stream unless the route disables its idle timeout.
 _CONNECTION_SECONDS = int(os.environ.get("HEARTWOOD_CONNECTION_SECONDS", "360"))
 _TURN_SECONDS = int(os.environ.get("HEARTWOOD_TURN_SECONDS", "840"))
-# The limits of values-kind.yaml.
+# The limits of the fixture values.
 _IDLE_SECONDS = 120
 _REVIEW_SECONDS = 120
 _BRIEF_MAXIMUM_SECONDS = 420
@@ -646,6 +651,7 @@ def _send(gateway: Gateway, kind: str, payload: dict[str, Any], answers: list[ob
         answers.append(error)
 
 
+@pytest.mark.kind_only("it stops the Funnel server and the job service from the kind node")
 def test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_dispatch(
     cluster: Cluster, probe_pod: str
 ) -> None:

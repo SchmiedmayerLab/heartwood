@@ -61,9 +61,15 @@ class Proxy:
         self.master = secret(cluster, PLATFORM, "litellm", "master-key")
 
     def call(
-        self, key: str, method: str, path: str, body: dict[str, Any] | None = None
+        self,
+        key: str,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        max_time: int = 60,
     ) -> tuple[int, Any]:
-        return request(self.cluster, self.pod, method, f"{LITELLM}{path}", key, body)
+        return request(self.cluster, self.pod, method, f"{LITELLM}{path}", key, body, max_time)
 
     def generate(
         self, models: list[str], routes: list[str], budget: float, *, worker: bool = False
@@ -83,7 +89,12 @@ class Proxy:
         return key
 
     def chat(
-        self, key: str, model: str = SYNTHETIC, *, max_tokens: int | None = None
+        self,
+        key: str,
+        model: str = SYNTHETIC,
+        *,
+        max_tokens: int | None = None,
+        max_time: int = 60,
     ) -> tuple[int, Any]:
         body: dict[str, object] = {
             "model": model,
@@ -91,7 +102,7 @@ class Proxy:
         }
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
-        return self.call(key, "POST", "/v1/chat/completions", body)
+        return self.call(key, "POST", "/v1/chat/completions", body, max_time=max_time)
 
 
 @pytest.fixture(scope="module")
