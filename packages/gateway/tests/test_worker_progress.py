@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 import tracemalloc
 import uuid
@@ -597,6 +598,7 @@ def test_remote_progress_reads_are_bounded_and_always_finish(
     )
     started, release, progress_published = Event(), Event(), Event()
     emitted: list[BackendEvent] = []
+    waits: list[float] = []
     worker = _Worker()
     worker.workspace._response_budget = worker.budget = WorkerResponseBudget(max_responses=10)
     worker.workspace.reset_client()
@@ -626,7 +628,9 @@ def test_remote_progress_reads_are_bounded_and_always_finish(
 
         worker.after_read = concurrent
 
-    async def run_remote(_conversation: _Remote) -> None:
+    async def run_remote(_conversation: _Remote, timeout: float = 3600.0) -> None:
+        # A worker's turn may outlast the SDK's default wait of one hour.
+        waits.append(timeout)
         started.set()
         while not release.is_set():
             await asyncio.sleep(0.005)
@@ -665,6 +669,7 @@ def test_remote_progress_reads_are_bounded_and_always_finish(
         release.set()
         assert backend.wait_for_idle(2)
         backend.close()
+    assert waits == [math.inf]
     assert 2 <= reads() <= 8
     assert sum(route == "snapshot" for route, _page in worker.requests) == 1
     assert any(isinstance(event, BackendExecutionSettledEvent) for event in emitted)
