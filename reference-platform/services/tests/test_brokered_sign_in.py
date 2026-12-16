@@ -208,7 +208,15 @@ def test_a_recorded_role_ends_with_the_longest_sign_in(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("auth_time", "allowed"),
-    [(None, False), (int(_NOW.timestamp()) - 901, False), (int(_NOW.timestamp()) - 60, True)],
+    [
+        (None, False),
+        (int(_NOW.timestamp()) - 901, False),
+        (int(_NOW.timestamp()) - 60, True),
+        (int(_NOW.timestamp()) + 60, True),
+        # A provider's clock far ahead would otherwise keep a sign-in recent for long.
+        (int(_NOW.timestamp()) + 61, False),
+        (int(_NOW.timestamp()) + 100_000, False),
+    ],
 )
 def test_an_administrator_change_needs_a_recent_sign_in_at_the_provider(
     platform: Platform, auth_time: int | None, allowed: bool
