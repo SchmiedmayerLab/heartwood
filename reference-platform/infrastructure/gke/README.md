@@ -27,7 +27,7 @@ Its tests and the tests of the spend limit function in `spend-limit/` run agains
 | Network policy | Dataplane V2 (`ADVANCED_DATAPATH`), which enforces Kubernetes NetworkPolicy |
 | Workload identity | Workload Identity pool `PROJECT.svc.id.goog`; node pools expose the GKE metadata server to pods |
 | System node pool | `e2-standard-4` nodes, autoscaled from one to three; the pool is created without nodes and receives its first node from the autoscaler within a few minutes |
-| GPU node pool | `g2-standard-8` spot nodes with one NVIDIA L4 GPU each, autoscaled from zero to one; GKE installs the driver; the pool taints its nodes with `nvidia.com/gpu=present:NoSchedule`; the worker and the executor of a GPU task both run on one node of the pool, because they share the task's ReadWriteOnce workspace claim. An executor that does not fit on its worker's node waits there, and the autoscaler cannot help, because a new node does not satisfy the affinity. With `gpu_node_count_max` above 1, the worker of a second GPU task can land on a node whose GPU is in use, and its executor then waits for that GPU. Spot L4 capacity in a single zone can be unavailable |
+| GPU node pool | `g2-standard-8` spot nodes with one NVIDIA L4 GPU each, autoscaled from zero to one; GKE installs the driver; the pool taints its nodes with `nvidia.com/gpu=present:NoSchedule`; the worker and the executor of a GPU task both run on one node of the pool, because they share the task's ReadWriteOnce workspace claim. An executor that does not fit on its worker's node waits there, and the autoscaler cannot help, because a new node does not satisfy the affinity. With `gpu_node_count_max` above 1, the worker of a second GPU task can land on a node whose GPU is in use, and its executor then waits for that GPU. Spot capacity is per zone: an attempt to create a spot L4 node in the cluster's zone has failed because the zone had no capacity, and the pool then stays without a node until capacity returns |
 | Pod process limit | The kubelet of both node pools limits each pod to `pod_pids_limit` processes, 4096 by default |
 | Node identity | Dedicated service account with the role `roles/container.defaultNodeServiceAccount` only |
 | Access | Nodes have public addresses; the control plane endpoint accepts authenticated requests from any address |
@@ -67,6 +67,7 @@ The command lists every account, grant and resource it will add before it asks.
 It grants only the roles that are missing, enables only the APIs that are disabled, and creates only what does not exist, so a repeated run changes nothing that is in place.
 `--yes` skips the question.
 The command stops before any change when `gcloud` impersonates a service account, through `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` or the `auth/impersonate_service_account` property, because it runs as your own account.
+The command ends with a line that states whether the spend limit is active, and exits with a non-zero status when a requested spend limit is not active.
 
 ### Grants
 
@@ -81,13 +82,18 @@ The command stops before any change when `gcloud` impersonates a service account
 | `heartwood-spend-limit-build` | `roles/cloudbuild.builds.builder` | Project |
 | Pub/Sub service agent of the project | `roles/iam.serviceAccountTokenCreator`, which projects created before April 2021 need for push deliveries | `heartwood-spend-limit` |
 
-The operator can create and change clusters, node pools, VMs, networks, disks and load balancers, create service accounts and act as them, enable APIs, read logs, and read and write objects in the project's buckets, which includes the OpenTofu state.
-It can grant and revoke only the GKE node role on the project.
-It cannot grant other project roles, create or delete buckets, change DNS zones, or change billing.
+With its own roles, the operator can create and change clusters, node pools, VMs, networks, disks and load balancers, create service accounts, enable APIs, read logs, and read and write objects in the project's buckets, which includes the OpenTofu state.
+Its own roles let it grant and revoke only the GKE node role on the project, and they do not let it grant other project roles, create or delete buckets, change DNS zones, or change billing.
+These limits apply to the operator's own roles only.
+Service Account Admin and Service Account User on the project let the operator act as every service account of the project and use that account's roles, so its effective access includes the roles of all service accounts in the project.
+In many projects, the Compute Engine default service account holds Editor, and the operator can then use Editor through it.
+
+The command never removes grants.
+A project that was prepared with broader operator roles keeps them until they are removed by hand.
+A conditional binding of a role next to an unconditional binding of the same role for the same member has no effect, because the unconditional binding already grants the role.
 
 The command reads only direct bindings of the signed-in account.
 An account that is Owner through a group, a folder or the organization still receives the three roles of its row, which add no access that Owner lacks.
-The command ends with a line that states whether the spend limit is active, and exits with a non-zero status when a requested spend limit is not active.
 
 ### Operator Credentials
 
@@ -174,7 +180,7 @@ tofu -chdir=reference-platform/infrastructure/gke init -backend-config=bucket=PR
 tofu -chdir=reference-platform/infrastructure/gke apply -var project_id=PROJECT
 ```
 
-A repeated apply of an unchanged configuration is expected to report no changes; this has not been verified on a cluster.
+A second apply of the unchanged configuration reported no changes on a cluster.
 OpenTofu keeps the state in the state bucket, which keeps earlier versions of it.
 
 To use the cluster with `kubectl`:
