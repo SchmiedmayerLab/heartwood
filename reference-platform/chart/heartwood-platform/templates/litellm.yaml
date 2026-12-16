@@ -39,7 +39,7 @@ from the token prices of the model's runtime profile in syntheticPrices.
 {{- end -}}
 {{- $parameters := deepCopy ($model.litellmParams | default dict) -}}
 {{- /* The providers whose calls the proxy's connect bound covers; the proxy checks the same list at its start. */ -}}
-{{- $covered := list "openai" "hosted_vllm" "anthropic" "bedrock" "vertex_ai" "gemini" -}}
+{{- $covered := list "anthropic" "bedrock" "gemini" "hosted_vllm" "openai" "vertex_ai" -}}
 {{- $provider := $parameters.custom_llm_provider | default (regexFind "^[^/]+/" (toString $parameters.model) | trimSuffix "/") -}}
 {{- if not (has $provider $covered) -}}
 {{- fail (printf "inference.models %s must name its LiteLLM provider as a model prefix, one of %s, whose calls the connect bound covers" $model.name (join ", " $covered)) -}}

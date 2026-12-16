@@ -346,6 +346,7 @@ def _silent_runtime(cluster: Cluster) -> dict[str, object]:
         },
         "spec": {
             "automountServiceAccountToken": False,
+            "terminationGracePeriodSeconds": 0,
             "securityContext": {
                 "runAsNonRoot": True,
                 "runAsUser": 65532,

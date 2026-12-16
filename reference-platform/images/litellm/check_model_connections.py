@@ -6,7 +6,7 @@
 
 """Check the connect bound in the patched proxy image, so a changed LiteLLM fails the build.
 
-The aiohttp transport must take each attempt's connect timeout from the bound, and report
+The aiohttp transport must take each attempt's connect timeouts from the bound, and report
 an attempt that reaches it as ConnectionNotEstablishedError, which LiteLLM's
 AsyncHTTPHandler does not retry and which is no timeout.
 """
@@ -55,6 +55,8 @@ async def _check() -> None:
         raise AssertionError("a connect timeout is not reported as ConnectionNotEstablishedError")
     assert session.timeout is not None
     assert session.timeout.sock_connect == 5, session.timeout
+    # The connect limit covers the name resolution and every address of the host.
+    assert session.timeout.connect == 5, session.timeout
     assert session.timeout.sock_read == 600, session.timeout
     retried_or_timeout = (httpx.ConnectError, httpx.TimeoutException)
     assert not issubclass(ConnectionNotEstablishedError, retried_or_timeout)

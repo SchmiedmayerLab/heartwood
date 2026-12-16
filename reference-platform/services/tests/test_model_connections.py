@@ -79,7 +79,7 @@ def test_the_proxy_starts_only_with_models_whose_calls_the_bound_covers() -> Non
         [_deployment(provider, f"{provider}/model") for provider in connections.COVERED_PROVIDERS],
         _prefix,
     )
-    with pytest.raises(RuntimeError, match=r"refusing fast, other$"):
+    with pytest.raises(RuntimeError, match=r"refusing fast \(aiohttp_openai\), other \(ollama\)$"):
         connections.require_covered(
             [
                 _deployment("synthetic", "openai/synthetic"),
@@ -88,7 +88,37 @@ def test_the_proxy_starts_only_with_models_whose_calls_the_bound_covers() -> Non
             ],
             _prefix,
         )
-    with pytest.raises(RuntimeError, match="refusing broken"):
+    with pytest.raises(RuntimeError, match=r"refusing broken \(unknown\)"):
         connections.require_covered([{"model_name": "broken"}], _prefix)
     with pytest.raises(RuntimeError, match="requires the model list"):
         connections.require_covered([], _prefix)
+
+
+def test_only_the_vertex_ai_routes_served_over_http_are_covered() -> None:
+    def provider(model: str) -> str:
+        provider, _, name = model.partition("/")
+        routes = {"gemini-2.5-pro": "gemini", "claude-3-5-sonnet@20240620": "partner_models"}
+        covered = connections.covered_vertex_provider(
+            provider, lambda: routes.get(name, "non_gemini")
+        )
+        assert isinstance(covered, str)
+        return covered
+
+    def deployment(model: str) -> dict[str, object]:
+        return _deployment(model, model)
+
+    connections.require_covered(
+        [
+            deployment("vertex_ai/gemini-2.5-pro"),
+            deployment("vertex_ai/claude-3-5-sonnet@20240620"),
+        ],
+        lambda parameters: provider(str(parameters["model"])),
+    )
+    # A legacy model, such as chat-bison, calls the vertexai SDK over gRPC.
+    refusal = r"refusing vertex_ai/chat-bison \(vertex_ai \(non_gemini\)\)"
+    with pytest.raises(RuntimeError, match=refusal):
+        connections.require_covered(
+            [deployment("vertex_ai/chat-bison")],
+            lambda parameters: provider(str(parameters["model"])),
+        )
+    assert connections.covered_vertex_provider("openai", lambda: "non_gemini") == "openai"

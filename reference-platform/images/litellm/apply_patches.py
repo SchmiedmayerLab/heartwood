@@ -379,6 +379,13 @@ def patch_model_connections(transports: Path) -> None:
         "                sock_connect=timeout.connect,\n",
         "                sock_connect=bounded_connect(timeout.connect),\n",
     )
+    # aiohttp's connect limit covers the name resolution and every address of the host,
+    # and also the wait for a pooled connection.
+    source = replace_once(
+        source,
+        "                connect=timeout.pool,\n",
+        "                connect=bounded_connect(timeout.pool),\n",
+    )
     source = replace_once(
         source,
         "    except Exception as exc:\n        mapped_exc: type[Exception] | None = None\n",
@@ -938,8 +945,10 @@ def apply(package: Path, inputs: Path) -> None:
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
     from litellm.llms.custom_httpx.heartwood_model_connections import (
         connect_timeout,
+        covered_vertex_provider,
         require_covered,
     )
+    from litellm.llms.vertex_ai.common_utils import get_vertex_ai_model_route
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.proxy.heartwood_request_accounting import install
 
@@ -947,14 +956,17 @@ def apply(package: Path, inputs: Path) -> None:
     # Only the aiohttp transport bounds connections, and only some providers use it.
     if not AsyncHTTPHandler.should_use_aiohttp_transport():
         raise RuntimeError("The platform proxy requires LiteLLM's aiohttp transport")
-    require_covered(
-        llm_model_list or [],
-        lambda parameters: get_llm_provider(
+    def heartwood_provider(parameters: Mapping[str, object]) -> str:
+        model, provider, _, _ = get_llm_provider(
             model=str(parameters.get("model")),
             custom_llm_provider=parameters.get("custom_llm_provider"),
             api_base=parameters.get("api_base"),
-        )[1],
-    )
+        )
+        return covered_vertex_provider(
+            provider, lambda: get_vertex_ai_model_route(model, parameters).value
+        )
+
+    require_covered(llm_model_list or [], heartwood_provider)
     if prisma_client is None:
         raise RuntimeError("The platform proxy requires an accounting database")
     await install(prisma_client.writer_db)

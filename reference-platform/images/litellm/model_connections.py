@@ -30,9 +30,15 @@ CONNECT_TIMEOUT_VARIABLE = "HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS"
 # The LiteLLM providers whose chat completions LiteLLM 1.110.0 sends through its aiohttp
 # transport, through the OpenAI SDK with LiteLLM's HTTP client or through LiteLLM's
 # AsyncHTTPHandler. Others, such as aiohttp_openai with its own aiohttp session, bypass it.
+# The coverage was measured for this pinned version and has to be measured again, with
+# a backend that drops connections, whenever the pin changes.
 COVERED_PROVIDERS = frozenset(
     {"openai", "hosted_vllm", "anthropic", "bedrock", "vertex_ai", "gemini"}
 )
+# The Vertex AI routes, from LiteLLM's get_vertex_ai_model_route, that were measured to use
+# the transport. Others, such as non_gemini, which calls the vertexai SDK over gRPC,
+# bypass it or were not measured.
+COVERED_VERTEX_ROUTES = frozenset({"gemini", "partner_models"})
 
 
 class ConnectionNotEstablishedError(httpx.NetworkError):
@@ -69,7 +75,8 @@ def require_covered(
     """Refuse a model list that is empty or has a model whose calls bypass the bound.
 
     ``provider_of`` maps a deployment's LiteLLM parameters to its provider, as LiteLLM's
-    ``get_llm_provider`` resolves it.
+    ``get_llm_provider`` resolves it, and a Vertex AI model to ``vertex_ai`` only for a
+    route in ``COVERED_VERTEX_ROUTES``.
     """
     uncovered = []
     count = 0
@@ -77,8 +84,9 @@ def require_covered(
         count += 1
         parameters = deployment.get("litellm_params")
         name = str(deployment.get("model_name"))
-        if not isinstance(parameters, Mapping) or provider_of(parameters) not in COVERED_PROVIDERS:
-            uncovered.append(name)
+        provider = provider_of(parameters) if isinstance(parameters, Mapping) else "unknown"
+        if provider not in COVERED_PROVIDERS:
+            uncovered.append(f"{name} ({provider})")
     if not count:
         raise RuntimeError("The platform proxy requires the model list of its configuration")
     if uncovered:
@@ -86,3 +94,11 @@ def require_covered(
             "The platform proxy bounds model connections only for the LiteLLM providers "
             f"{', '.join(sorted(COVERED_PROVIDERS))}; refusing {', '.join(sorted(uncovered))}"
         )
+
+
+def covered_vertex_provider(provider: str, route: Callable[[], str]) -> str:
+    """Return the provider, naming a Vertex AI route outside the covered ones."""
+    if provider != "vertex_ai":
+        return provider
+    name = route()
+    return provider if name in COVERED_VERTEX_ROUTES else f"vertex_ai ({name})"

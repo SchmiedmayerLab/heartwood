@@ -9,6 +9,6 @@ FROM ghcr.io/berriai/litellm-non_root:v1.110.0@sha256:825dc1814bbdb30f8800ea5f5b
 
 USER root
 RUN --mount=type=bind,source=.,target=/patch,ro \
-    /app/.venv/bin/python /patch/apply_patches.py && \
-    /app/.venv/bin/python /patch/check_model_connections.py
+    /app/.venv/bin/python -B /patch/apply_patches.py && \
+    /app/.venv/bin/python -B /patch/check_model_connections.py
 USER 65534:65534

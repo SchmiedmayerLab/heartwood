@@ -1383,4 +1383,6 @@ def test_litellm_models_use_only_providers_that_the_connect_bound_covers() -> No
     ):
         result = render(*refused)
         assert result.returncode != 0
-        assert "whose calls the connect bound covers" in result.stderr
+        # The chart names exactly the providers that the proxy checks at its start.
+        covered = ", ".join(sorted(connections.COVERED_PROVIDERS))
+        assert f"one of {covered}, whose calls the connect bound covers" in result.stderr
