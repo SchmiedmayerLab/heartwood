@@ -50,6 +50,13 @@ release, and the default scope lists below repeat that release's defaults.
 {{- $clients = append $clients (dict "clientId" "heartwood-console" "publicClient" false "secret" "${HEARTWOOD_CONSOLE_CLIENT_SECRET}" "standardFlowEnabled" true "directAccessGrantsEnabled" false "serviceAccountsEnabled" false "redirectUris" (list (printf "https://%s/oauth/callback" $consoleHost)) "attributes" (dict "standard.token.exchange.enabled" "true" "post.logout.redirect.uris" (printf "https://%s/" $consoleHost) "pkce.code.challenge.method" "S256") "defaultClientScopes" $defaults "optionalClientScopes" (list "svc-control")) -}}
 {{- /* The command line client signs in with the device authorization grant, for one project or, with svc-console, for the console. Without full scope, its tokens name only the audiences of the requested scopes, such as one project's client, and no client of the user's default roles, such as account. */ -}}
 {{- $clients = append $clients (dict "clientId" "heartwood-cli" "publicClient" true "fullScopeAllowed" false "standardFlowEnabled" false "directAccessGrantsEnabled" false "attributes" (dict "oauth2.device.authorization.grant.enabled" "true") "defaultClientScopes" $defaults "optionalClientScopes" (append $projectScopes "svc-console")) -}}
+{{- /*
+Keycloak creates the built-in client admin-cli of a new realm with the password grant
+unless the realm file lists it, and creates the other built-in clients either way, none
+of them with that grant. The platform signs nobody in with a password grant in this
+realm, so the file lists admin-cli as Keycloak creates it, without the grant.
+*/ -}}
+{{- $clients = append $clients (dict "clientId" "admin-cli" "name" "${client_admin-cli}" "enabled" true "publicClient" true "fullScopeAllowed" true "standardFlowEnabled" false "directAccessGrantsEnabled" false "alwaysDisplayInConsole" false "protocol" "openid-connect" "attributes" (dict "client.use.lightweight.access.token.enabled" "true")) -}}
 {{- $serviceAccount := dict "username" "service-account-heartwood-control" "enabled" true "serviceAccountClientId" "heartwood-control" "clientRoles" (dict "realm-management" (list "manage-clients")) -}}
 {{- $users := list $serviceAccount -}}
 {{- /*
@@ -60,5 +67,13 @@ registry lists members by subject. Keycloak reads each password from its environ
 {{- $password := dict "type" "password" "temporary" false "value" (printf "${HEARTWOOD_RESEARCHER_PASSWORD_%d}" $index) -}}
 {{- $users = append $users (dict "id" $researcher.subject "username" $researcher.username "enabled" true "emailVerified" true "email" (printf "%s@example.invalid" $researcher.username) "firstName" "Synthetic" "lastName" "Researcher" "credentials" (list $password)) -}}
 {{- end -}}
-{{- dict "realm" "heartwood" "enabled" true "verifyEmail" .Values.keycloak.verifyEmail "clientScopes" $scopes "defaultDefaultClientScopes" (list "role_list" "saml_organization" "AuthnContextClassRef" "profile" "email" "roles" "web-origins" "acr" "basic") "defaultOptionalClientScopes" (list "offline_access" "address" "phone" "microprofile-jwt" "organization") "clients" $clients "users" $users | toPrettyJson -}}
+{{- /*
+Brute-force detection: from the fifth failed sign-in of a user, Keycloak refuses that
+user's sign-ins for one minute after each failure, one minute longer for every five
+failures, up to fifteen minutes. Two failures within a second also lock the user for a
+minute. A successful sign-in or twelve hours without a failure reset the count. The
+lockout is temporary, so failures from someone else cannot disable an account for good.
+*/ -}}
+{{- $bruteForce := dict "bruteForceProtected" true "permanentLockout" false "maxTemporaryLockouts" 0 "bruteForceStrategy" "MULTIPLE" "failureFactor" 5 "waitIncrementSeconds" 60 "maxFailureWaitSeconds" 900 "maxDeltaTimeSeconds" 43200 "quickLoginCheckMilliSeconds" 1000 "minimumQuickLoginWaitSeconds" 60 -}}
+{{- merge (dict "realm" "heartwood" "enabled" true "verifyEmail" .Values.keycloak.verifyEmail "clientScopes" $scopes "defaultDefaultClientScopes" (list "role_list" "saml_organization" "AuthnContextClassRef" "profile" "email" "roles" "web-origins" "acr" "basic") "defaultOptionalClientScopes" (list "offline_access" "address" "phone" "microprofile-jwt" "organization") "clients" $clients "users" $users) $bruteForce | toPrettyJson -}}
 {{- end }}

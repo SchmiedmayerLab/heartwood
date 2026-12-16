@@ -123,6 +123,15 @@ The Job `keycloak-bootstrap` disables the temporary administrator that Keycloak 
 Keycloak skips the import when the realm exists, so a later change to the realm needs a temporary administrator from `kc.sh bootstrap-admin`.
 An account added to `researchers` after the first installation gets a password in the Secret and no account in Keycloak until it is created that way.
 
+A new realm has brute-force detection turned on with a temporary lockout.
+From the fifth failed sign-in of an account, Keycloak refuses that account's sign-ins for one minute after each failure, one minute longer for every five failures, up to fifteen minutes; two failures within one second also lock it for a minute.
+A successful sign-in or twelve hours without a failure reset the count.
+The lockout is never permanent, so failed sign-ins by someone else delay an account's sign-in by at most fifteen minutes at a time and cannot disable it.
+An administrator unlocks an account early in the administration console or with `kcadm.sh`.
+No client of a new realm accepts the password grant (direct access grants): the realm file lists Keycloak's built-in client `admin-cli` without it, and Keycloak creates the other built-in clients, `account`, `account-console`, `broker`, `realm-management` and `security-admin-console`, without it.
+The platform signs people in only with the authorization code flow and the device authorization grant, and its services use client credentials and token exchange.
+A realm that exists keeps its settings, so an existing installation keeps brute-force detection off and the password grant of `admin-cli` until an administrator changes them in Keycloak.
+
 ### Control Service
 
 The control service keeps the project registry in a SQLite database on its volume: projects with their billing binding and policy, their members with the role `researcher` or `owner`, the administrators, and one session for each researcher and project.
@@ -284,6 +293,7 @@ With `keycloak.url` and `gateway.create`, the chart adds to its Gateway a listen
 
 The administration console under `/admin`, the admin REST API, the realm `master`, the account console and client registration have no route, so they stay reachable only inside the cluster.
 The token endpoint is reachable from outside, as the device sign-in of the command line needs it.
+It accepts no password grant in a new realm, and the login form is subject to the realm's brute-force detection, as [Keycloak Realm](#keycloak-realm) describes; a realm imported before these settings needs them applied by an administrator before Keycloak's host is published.
 The BackendTLSPolicy `keycloak` verifies Keycloak's serving certificate for `keycloak.heartwood-platform.svc.cluster.local` against the platform CA, and Keycloak's network policy admits the pods of `control.gateways.dataPlane` on port 8443.
 The chart sets no proxy header option on Keycloak, so Keycloak trusts no `Forwarded` or `X-Forwarded-*` header and takes the addresses it issues from `keycloak.url` in `KC_HOSTNAME`.
 The chart refuses a `keycloak.url` whose host is not a lowercase DNS name.
