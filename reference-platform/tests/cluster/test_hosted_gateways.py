@@ -651,6 +651,69 @@ def test_services_and_backend_policies_are_pinned_to_their_session(gateway: Serv
     )
 
 
+def _cluster_service_annotations(cluster: Cluster) -> dict[str, str]:
+    """The annotations of control.gateways.clusterServiceAnnotations, from the installed rule.
+
+    The rule compares a new Service's annotations with these as a JSON object literal; a
+    rule without that comparison was installed with none configured.
+    """
+    policy = _json(cluster, "validatingadmissionpolicy", "heartwood-session-routes")
+    marker = "variables.resource == 'services' && object.metadata.annotations == "
+    for validation in policy["spec"]["validations"]:
+        expression = validation["expression"]
+        if _ANNOTATED in validation.get("message", "") and marker in expression:
+            start = expression.index(marker) + len(marker)
+            configured, _ = json.JSONDecoder().raw_decode(expression, start)
+            assert isinstance(configured, dict), configured
+            return configured
+    return {}
+
+
+def test_a_service_may_carry_exactly_the_annotations_the_cluster_adds(gateway: Server) -> None:
+    """Holds with and without control.gateways.clusterServiceAnnotations set."""
+    cluster = gateway.browser.cluster
+    configured = _cluster_service_annotations(cluster)
+    other = "0123456789abcdef"
+    labels = {"heartwood.platform/session": other, "heartwood.platform/role": "hosted-gateway"}
+    service: dict[str, Any] = {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": f"hw-gw-{other}", "namespace": SESSIONS, "labels": labels},
+        "spec": {
+            "selector": labels,
+            "ports": [{"name": "https", "port": 8888, "targetPort": 8888}],
+        },
+    }
+
+    def annotated(document: dict[str, Any], annotations: dict[str, str]) -> dict[str, Any]:
+        return {**document, "metadata": {**document["metadata"], "annotations": annotations}}
+
+    # Exactly the configured annotations, or none when none are configured.
+    exact = annotated(service, configured) if configured else service
+    assert _as_control(cluster, exact) == (0, "")
+    # An extra key beside them.
+    _refused(cluster, annotated(service, {**configured, **_ANNOTATIONS}), _ANNOTATED)
+    # Another value of a configured key.
+    for key in configured:
+        _refused(cluster, annotated(service, {**configured, key: "changed"}), _ANNOTATED)
+    # Routes carry no annotations, also not those configured for Services.
+    route = _json(cluster, f"--namespace={SESSIONS}", _ROUTES, gateway.name)
+    spec = route["spec"]
+    backend = {**spec["rules"][0]["backendRefs"][0], "name": f"hw-gw-{other}"}
+    own_route = {
+        "apiVersion": route["apiVersion"],
+        "kind": "HTTPRoute",
+        "metadata": {"name": f"hw-gw-{other}", "namespace": SESSIONS},
+        "spec": {
+            **spec,
+            "hostnames": [f"{other}.{DOMAIN}"],
+            "rules": [{**spec["rules"][0], "backendRefs": [backend]}],
+        },
+    }
+    assert _as_control(cluster, own_route) == (0, "")
+    _refused(cluster, annotated(own_route, configured or _ANNOTATIONS), _ANNOTATED)
+
+
 def test_the_control_service_creates_only_gateway_pods_of_the_admitted_shape(
     gateway: Server,
 ) -> None:
