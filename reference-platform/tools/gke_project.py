@@ -137,8 +137,10 @@ Api = Callable[[str, str, dict[str, Any] | None], Any]
 
 
 def run_command(arguments: list[str]) -> Result:
-    """Run a command and capture its output."""
-    completed = subprocess.run(arguments, capture_output=True, text=True, check=False)
+    """Run a command and capture its output; a command that would ask a question fails."""
+    completed = subprocess.run(
+        arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+    )
     return Result(completed.returncode, completed.stdout, completed.stderr)
 
 
@@ -525,6 +527,14 @@ class Setup:
             names = ", ".join(item.get("name", "") for item in survey.clusters)
             out(f"Existing clusters: {len(survey.clusters)}" + (f" ({names})" if names else ""))
         out(f"Enabled APIs:      {len(survey.enabled)}")
+        if options.budget is not None:
+            email = options.alert_email or survey.account
+            out(
+                f"Spend limit:       {options.budget} USD per month, alert emails to {email}; "
+                "at the limit, node pools go to zero and VMs stop"
+            )
+        else:
+            out("Spend limit:       none")
         out("Changes:")
         changes = []
         if survey.apis:
@@ -552,14 +562,11 @@ class Setup:
                     f"in {options.output}{replaced}"
                 )
         if options.budget is not None:
-            email = options.alert_email or survey.account
             changes.append(
-                f"spend limit of {options.budget} USD per month with alert emails to {email}; "
-                "at the limit, node pools go to zero and VMs stop"
+                "create or update the budget, the alert channel and the spend limit function "
+                "where they are missing or differ"
             )
-        else:
-            changes.append("no spend limit")
-        for change in changes:
+        for change in changes or ["none"]:
             out(f"  - {change}")
 
     # Steps, after the confirmation.
