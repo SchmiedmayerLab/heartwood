@@ -74,7 +74,7 @@ ConfigMap that the operator deleted, after applying a change through the admin A
 not compared.
 */}}
 {{- with lookup "v1" "ConfigMap" .Release.Namespace "keycloak-realm" }}
-{{- include "heartwood.importedRealm" (dict "context" $ "installed" (get (.data | default dict) "heartwood-realm.json")) }}
+{{- include "heartwood.importedRealm" (dict "context" $ "installed" (get (.data | default dict) "heartwood-realm.json") "installedChart" (get (.metadata.labels | default dict) "helm.sh/chart")) }}
 {{- end }}
 data:
   heartwood-realm.json: |
@@ -192,9 +192,10 @@ spec:
               value: file
             - name: KC_VAULT_DIR
               value: /opt/keycloak/vault
-            # Keycloak also trusts the platform CA for its calls to the provider, so a
-            # provider in the cluster, such as the synthetic one of the cluster tests,
-            # can serve a certificate of the platform CA.
+            {{- end }}
+            {{- if and .Values.keycloak.identityProvider.alias .Values.keycloak.identityProvider.inCluster }}
+            # A provider in the cluster serves a certificate of the platform CA, which
+            # Keycloak trusts in addition to its default authorities.
             - name: KC_TRUSTSTORE_PATHS
               value: /opt/keycloak/conf/platform-ca/ca.crt
             {{- end }}
@@ -234,9 +235,11 @@ spec:
             - name: vault
               mountPath: /opt/keycloak/vault
               readOnly: true
+            {{- if .Values.keycloak.identityProvider.inCluster }}
             - name: platform-ca
               mountPath: /opt/keycloak/conf/platform-ca
               readOnly: true
+            {{- end }}
             {{- end }}
       volumes:
         - name: realm
@@ -257,9 +260,11 @@ spec:
             items:
               - key: client-secret
                 path: heartwood_identity-provider-client-secret
+        {{- if .inCluster }}
         - name: platform-ca
           configMap:
             name: platform-ca
+        {{- end }}
         {{- end }}
         {{- end }}
 ---

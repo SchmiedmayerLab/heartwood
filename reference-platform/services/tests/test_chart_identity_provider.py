@@ -285,13 +285,18 @@ def test_the_provider_signs_in_with_pkce_and_its_secret_from_the_vault(
     assert config["defaultScope"] == "openid profile email entitlements"
     assert config["syncMode"] == "FORCE"
     assert config["disableUserInfo"] == "false"
-    # Keycloak takes the sign-in time from the provider, forwards a fresh sign-in's
-    # max_age and refuses an answer whose auth_time is older or absent.
+    # Keycloak takes the sign-in time from the provider and forwards a fresh sign-in's
+    # max_age, refusing an older auth_time; the claim filter refuses every answer whose
+    # identity token has no auth_time, whatever the authorization request carried.
     assert config["passMaxAge"] == "true"
+    assert (config["filteredByClaim"], config["claimFilterName"]) == ("true", "auth_time")
+    assert config["claimFilterValue"] == "[0-9]+"
+    # A fresh sign-in's max_age is the control service's recent sign-in bound.
     console = json.loads(
         _named(brokered, "ConfigMap", "heartwood-console")["data"]["configuration.json"]
     )
-    assert console["identity_provider"] == {"fresh_max_age": 60, "max_age": 36000}
+    assert console["identity_provider"] == {"fresh_max_age": 60}
+    assert _control(brokered)["recent_sign_in_seconds"] == 60
 
     pod = _keycloak(brokered)
     env = {variable["name"]: variable.get("value") for variable in pod["containers"][0]["env"]}
@@ -304,10 +309,12 @@ def test_the_provider_signs_in_with_pkce_and_its_secret_from_the_vault(
     }
     (mount,) = [m for m in pod["containers"][0]["volumeMounts"] if m["name"] == "vault"]
     assert mount == {"name": "vault", "mountPath": "/opt/keycloak/vault", "readOnly": True}
-    # Keycloak trusts the platform CA in addition to its default authorities.
-    assert env["KC_TRUSTSTORE_PATHS"] == "/opt/keycloak/conf/platform-ca/ca.crt"
-    (ca,) = [volume for volume in pod["volumes"] if volume["name"] == "platform-ca"]
-    assert ca["configMap"] == {"name": "platform-ca"}
+    # A provider outside the cluster uses public authorities alone.
+    assert "KC_TRUSTSTORE_PATHS" not in env
+    assert "platform-ca" not in {volume["name"] for volume in pod["volumes"]}
+    # Keycloak is not admitted to its own Service: the rules are the in-cluster callers
+    # and the Gateway's data plane of the public host.
+    assert len(_named(brokered, "NetworkPolicy", "keycloak")["spec"]["ingress"]) == 2
     # The chart renders no Secret of the provider; the operator creates it.
     assert not [
         item
@@ -431,15 +438,19 @@ def test_the_cluster_test_values_install_a_synthetic_institution() -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "value"),
+    ("name", "option", "value"),
     [
-        ("issuer", "https://login.example.test"),
-        ("clientId", "heartwood"),
-        ("clientSecretName", "sign-in"),
+        ("issuer", "--set", "https://login.example.test"),
+        ("clientId", "--set", "heartwood"),
+        ("clientSecretName", "--set", "sign-in"),
+        ("emailDomains", "--set-json", '["example.test"]'),
+        ("administrators.values", "--set-json", '["first-admin"]'),
+        ("administratorGroups.values", "--set-json", '["admins"]'),
+        ("inCluster", "--set", "true"),
     ],
 )
-def test_provider_values_without_an_alias_are_refused(name: str, value: str) -> None:
-    result = _run("--set", f"keycloak.identityProvider.{name}={value}")
+def test_provider_values_without_an_alias_are_refused(name: str, option: str, value: str) -> None:
+    result = _run(option, f"keycloak.identityProvider.{name}={value}")
     assert result.returncode != 0
     assert f"keycloak.identityProvider.{name} is set without" in result.stderr
 
@@ -491,4 +502,65 @@ def test_an_upgrade_that_changes_the_imported_provider_is_refused(tmp_path: Path
     ):
         result = _against_installed(tmp_path / directory, installed, *extra)
         assert result.returncode != 0, directory
-        assert "differ from the realm that Keycloak imported" in result.stderr
+        assert "differs from the one that Keycloak imported" in result.stderr
+
+
+def test_a_provider_in_the_cluster_is_trusted_and_reached_through_the_platform_ca() -> None:
+    objects = _render(
+        "--values", str(_PROVIDER), "--set", "keycloak.identityProvider.inCluster=true"
+    )
+    pod = _keycloak(objects)
+    env = {variable["name"]: variable.get("value") for variable in pod["containers"][0]["env"]}
+    assert env["KC_TRUSTSTORE_PATHS"] == "/opt/keycloak/conf/platform-ca/ca.crt"
+    (ca,) = [volume for volume in pod["volumes"] if volume["name"] == "platform-ca"]
+    assert ca["configMap"] == {"name": "platform-ca"}
+    # Keycloak may call its own Service, as a provider realm in the same Keycloak needs.
+    rules = _named(objects, "NetworkPolicy", "keycloak")["spec"]["ingress"]
+    keycloak = {"app.kubernetes.io/component": "keycloak"}
+    assert [
+        rule
+        for rule in rules
+        if any(
+            keycloak.items() <= peer.get("podSelector", {}).get("matchLabels", {}).items()
+            for peer in rule["from"]
+        )
+    ] == [rules[1]]
+    assert rules[1]["ports"] == [{"protocol": "TCP", "port": 8443}]
+
+
+def test_the_upgrade_check_runs_where_the_chart_looks_up_the_installed_realm(
+    tmp_path: Path,
+) -> None:
+    """Render the real template with a simulated lookup of the installed ConfigMap.
+
+    helm template has no cluster, so its lookup finds nothing; the copy replaces the
+    lookup call, which must appear exactly once, with the installed ConfigMap.
+    """
+    brokered = json.dumps(_realm(_render("--values", str(_PROVIDER))))
+    chart = tmp_path / "heartwood-platform"
+    shutil.copytree(_CHART, chart)
+    (chart / "installed-realm.json").write_text(brokered, encoding="utf-8")
+    template = chart / "templates" / "keycloak.yaml"
+    text = template.read_text(encoding="utf-8")
+    call = 'lookup "v1" "ConfigMap" .Release.Namespace "keycloak-realm"'
+    assert text.count(call) == 1
+    simulated = (
+        '(dict "metadata" (dict "labels" (dict "helm.sh/chart" "heartwood-platform-0.0.0")) '
+        '"data" (dict "heartwood-realm.json" ($.Files.Get "installed-realm.json")))'
+    )
+    template.write_text(text.replace(call, simulated), encoding="utf-8")
+    command = [str(chart) if part == str(_CHART) else part for part in _TEMPLATE]
+    values = ["--values", str(_CHART / "values-kind.yaml"), "--values", str(_PROVIDER)]
+    unchanged = subprocess.run([*command, *values], capture_output=True, text=True)
+    assert unchanged.returncode == 0, unchanged.stderr
+    changed = subprocess.run(
+        [*command, *values, "--set", "keycloak.identityProvider.displayName=Another"],
+        capture_output=True,
+        text=True,
+    )
+    assert changed.returncode != 0
+    assert (
+        "differs from the one that Keycloak imported, which Keycloak keeps, in identityProviders"
+        in changed.stderr
+    )
+    assert "comes from the chart heartwood-platform-0.0.0" in changed.stderr

@@ -99,12 +99,6 @@ identity provider's claims give at each sign-in.
 */ -}}
 {{- define "heartwood.administratorRole" -}}heartwood-administrator{{- end }}
 
-{{- /*
-The max_age of a fresh console sign-in with an identity provider, in seconds: the
-provider's password entry has to be at most this old when Keycloak receives its answer.
-*/ -}}
-{{- define "heartwood.freshSignInSeconds" -}}60{{- end }}
-
 {{- /* The claim of the control service's tokens with the email address that the identity provider released. */ -}}
 {{- define "heartwood.providerEmailClaim" -}}provider_email{{- end }}
 
@@ -114,8 +108,9 @@ identity provider, as JSON, or the empty object without keycloak.identityProvide
 
 The browser flow keeps a live Keycloak session and otherwise sends the browser to the
 provider; it has no password form, so a failed redirect ends the sign-in. Keycloak takes
-the time of the person's sign-in from the provider's auth_time and forwards a client's
-max_age, refusing an answer whose auth_time is older or absent. A first sign-in
+the time of the person's sign-in from the provider's auth_time, refuses every answer whose
+identity token carries none, and forwards a client's max_age, refusing an answer whose
+auth_time is older. A first sign-in
 creates the account from the provider's claims without a form, also without an email
 address or a name, and ends with an error when another account has the same user name or
 email address, without linking to it. Every required action is disabled, so no account
@@ -129,8 +124,9 @@ tokens.
 {{- define "heartwood.identityProvider" -}}
 {{- $values := .Values.keycloak.identityProvider -}}
 {{- if not $values.alias -}}
-{{- range $key := list "displayName" "issuer" "authorizationUrl" "tokenUrl" "userInfoUrl" "jwksUrl" "clientId" "clientSecretName" -}}
-{{- if index $values $key -}}
+{{- $set := dict "displayName" $values.displayName "issuer" $values.issuer "authorizationUrl" $values.authorizationUrl "tokenUrl" $values.tokenUrl "userInfoUrl" $values.userInfoUrl "jwksUrl" $values.jwksUrl "clientId" $values.clientId "clientSecretName" $values.clientSecretName "emailDomains" $values.emailDomains "inCluster" $values.inCluster "administrators.values" $values.administrators.values "administratorGroups.values" $values.administratorGroups.values -}}
+{{- range $key := keys $set | sortAlpha -}}
+{{- if get $set $key -}}
 {{- fail (printf "keycloak.identityProvider.%s is set without keycloak.identityProvider.alias, which turns the identity provider on" $key) -}}
 {{- end -}}
 {{- end -}}
@@ -151,7 +147,7 @@ tokens.
 {{- end -}}
 {{- end -}}
 {{- $alias := $values.alias -}}
-{{- $config := dict "syncMode" "FORCE" "clientAuthMethod" "client_secret_basic" "clientSecret" "${vault.identity-provider-client-secret}" "pkceEnabled" "true" "pkceMethod" "S256" "validateSignature" "true" "useJwksUrl" "true" "disableUserInfo" "false" "backchannelSupported" "false" "passMaxAge" "true" "loginHint" "false" "acceptsPromptNoneForwardFromClient" "false" "defaultScope" (join " " $values.scopes) -}}
+{{- $config := dict "syncMode" "FORCE" "clientAuthMethod" "client_secret_basic" "clientSecret" "${vault.identity-provider-client-secret}" "pkceEnabled" "true" "pkceMethod" "S256" "validateSignature" "true" "useJwksUrl" "true" "disableUserInfo" "false" "backchannelSupported" "false" "passMaxAge" "true" "filteredByClaim" "true" "claimFilterName" "auth_time" "claimFilterValue" "[0-9]+" "loginHint" "false" "acceptsPromptNoneForwardFromClient" "false" "defaultScope" (join " " $values.scopes) -}}
 {{- range $name := list "issuer" "authorizationUrl" "tokenUrl" "userInfoUrl" "jwksUrl" "clientId" -}}
 {{- $_ := set $config $name (required (printf "keycloak.identityProvider.%s is required with keycloak.identityProvider.alias" $name) (index $values $name)) -}}
 {{- end -}}
@@ -208,11 +204,18 @@ and installed.
 {{- $rendered := include "heartwood.realm" .context | fromJson -}}
 {{- $before := dict -}}
 {{- $after := dict -}}
+{{- $differing := list -}}
 {{- range $key := list "identityProviders" "identityProviderMappers" "authenticationFlows" "authenticatorConfig" "browserFlow" "requiredActions" "roles" "scopeMappings" "ssoSessionMaxLifespan" -}}
-{{- $_ := set $before $key (get $installed $key) -}}
-{{- $_ := set $after $key (get $rendered $key) -}}
+{{- if ne (get $installed $key | toJson) (get $rendered $key | toJson) -}}
+{{- $differing = append $differing $key -}}
 {{- end -}}
-{{- if ne (toJson $before) (toJson $after) -}}
-{{- fail "keycloak.identityProvider or keycloak.sessionMaxSeconds differ from the realm that Keycloak imported, which Keycloak keeps. To change the provider's settings, apply the change through Keycloak's admin API, delete the ConfigMap keycloak-realm and upgrade. To add or remove the identity provider, install anew: uninstall, delete the release's volume claims, which hold Keycloak's, LiteLLM's and the control service's data, and install again." -}}
+{{- end -}}
+{{- if $differing -}}
+{{- $chart := printf "%s-%s" $.context.Chart.Name $.context.Chart.Version -}}
+{{- $cause := "" -}}
+{{- if and .installedChart (ne .installedChart $chart) -}}
+{{- $cause = printf " The installed realm file comes from the chart %s and this one is %s, whose realm file may differ without a change of the values." .installedChart $chart -}}
+{{- end -}}
+{{- fail (printf "the realm file differs from the one that Keycloak imported, which Keycloak keeps, in %s: keycloak.identityProvider or keycloak.sessionMaxSeconds changed.%s To change the provider's settings, apply the change through Keycloak's admin API, delete the ConfigMap keycloak-realm and upgrade. To add or remove the identity provider, install anew: uninstall, delete the release's volume claims, which hold Keycloak's, LiteLLM's and the control service's data, and install again." (join ", " $differing) $cause) -}}
 {{- end -}}
 {{- end }}

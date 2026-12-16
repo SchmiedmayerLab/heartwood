@@ -452,6 +452,11 @@ keycloak:
     # secret under the key client-secret. Keycloak reads it from a file at each use.
     clientSecretName: ""
     scopes: [openid, profile, email]
+    # Whether the provider runs in the cluster and serves a certificate of the platform CA,
+    # as the synthetic provider of the cluster tests does: Keycloak then trusts the
+    # platform CA and may call its own Service. A provider outside the cluster uses a
+    # publicly trusted certificate.
+    inCluster: false
     # The domains of the email addresses that the platform takes from the provider, such
     # as example.org; empty takes any address. An address in another domain counts as no
     # address, so its owner can redeem no invitation.

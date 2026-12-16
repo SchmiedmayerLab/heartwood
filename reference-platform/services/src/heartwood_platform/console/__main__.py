@@ -23,7 +23,7 @@ from heartwood_platform.common.serving import TlsSettings, access_without_query,
 from heartwood_platform.common.tokens import ResearcherTokens
 from heartwood_platform.console.app import create_app
 from heartwood_platform.console.oidc import Keycloak
-from heartwood_platform.console.sessions import BrokeredMaxAge, Sessions
+from heartwood_platform.console.sessions import Sessions
 
 
 class _Settings(BaseModel):
@@ -44,10 +44,10 @@ class KeycloakSettings(_Settings):
 
 
 class IdentityProviderSettings(_Settings):
-    """The max_age of the console's sign-ins through an identity provider."""
+    """The fresh sign-in through an identity provider."""
 
-    fresh_max_age: int = Field(ge=1, le=900)
-    max_age: int = Field(ge=60, le=2_592_000)
+    # The max_age of a fresh sign-in, the control service's recent sign-in bound.
+    fresh_max_age: int = Field(ge=1, le=86_400)
 
 
 class ControlSettings(_Settings):
@@ -71,7 +71,7 @@ class Settings(_Settings):
     static_directory: Path
     maximum_sessions: int = Field(default=1000, ge=1, le=100_000)
     # With an identity provider, the max_age of a fresh sign-in, within which the provider
-    # must report a password entry, and of any other sign-in, the realm's session maximum.
+    # must report a password entry.
     identity_provider: IdentityProviderSettings | None = None
 
     @model_validator(mode="after")
@@ -125,9 +125,7 @@ def build(settings: Settings) -> ASGIApp:
         origin=settings.origin,
         control_audience=settings.control.audience,
         maximum=settings.maximum_sessions,
-        brokered=BrokeredMaxAge(
-            settings.identity_provider.fresh_max_age, settings.identity_provider.max_age
-        )
+        brokered_max_age=settings.identity_provider.fresh_max_age
         if settings.identity_provider is not None
         else None,
     )

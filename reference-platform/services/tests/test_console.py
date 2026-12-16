@@ -36,7 +36,6 @@ from heartwood_platform.console.oidc import Keycloak
 from heartwood_platform.console.sessions import (
     SESSION_COOKIE,
     SIGN_IN_COOKIE,
-    BrokeredMaxAge,
     Sessions,
 )
 from httpx2 import Response
@@ -234,7 +233,7 @@ class Console:
 
 
 def _console(
-    directory: Path, *, maximum: int = 1000, brokered: BrokeredMaxAge | None = None
+    directory: Path, *, maximum: int = 1000, brokered_max_age: int | None = None
 ) -> Console:
     static = directory / "static"
     (static / "assets").mkdir(parents=True)
@@ -261,7 +260,7 @@ def _console(
         origin=ORIGIN,
         control_audience="heartwood-control",
         maximum=maximum,
-        brokered=brokered,
+        brokered_max_age=brokered_max_age,
         clock=clock,
     )
     application = create_app(
@@ -334,17 +333,17 @@ def test_a_fresh_sign_in_asks_for_the_password_and_other_values_are_refused(
     assert console.client.get("/oauth/sign-in", params={"fresh": "yes"}).status_code == 400
 
 
-def test_a_sign_in_through_a_provider_needs_its_auth_time(tmp_path: Path) -> None:
+def test_a_fresh_sign_in_through_a_provider_asks_it_for_the_password(tmp_path: Path) -> None:
     # Keycloak forwards max_age and prompt to the provider and refuses an answer whose
-    # auth_time is absent or older than max_age; max_age=0 would refuse every answer that
-    # takes a second.
-    console = _console(tmp_path, brokered=BrokeredMaxAge(fresh=60, regular=36000))
+    # auth_time is older than max_age; max_age=0 would refuse every answer that takes a
+    # second.
+    console = _console(tmp_path, brokered_max_age=900)
     started = console.client.get("/oauth/sign-in", params={"fresh": "1"})
     query = parse_qs(urlsplit(started.headers["location"]).query)
-    assert (query["max_age"], query["prompt"]) == (["60"], ["login"])
+    assert (query["max_age"], query["prompt"]) == (["900"], ["login"])
     started = console.client.get("/oauth/sign-in")
     query = parse_qs(urlsplit(started.headers["location"]).query)
-    assert query["max_age"] == ["36000"]
+    assert "max_age" not in query
     assert "prompt" not in query
 
 

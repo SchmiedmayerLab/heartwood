@@ -85,20 +85,6 @@ class Session:
     lock: Lock = field(default_factory=Lock)
 
 
-@dataclass(frozen=True)
-class BrokeredMaxAge:
-    """The max_age of the console's sign-ins through an identity provider, in seconds.
-
-    Keycloak forwards max_age to the provider and refuses an answer whose auth_time is
-    absent or older. ``fresh`` bounds a fresh sign-in, so the person enters the password at
-    the provider; ``regular`` is the realm's session maximum, which any sign-in meets, so
-    that a provider answer without auth_time is refused.
-    """
-
-    fresh: int
-    regular: int
-
-
 class Sessions:
     """Signs people in through Keycloak and keeps their sessions, bounded in count."""
 
@@ -109,17 +95,18 @@ class Sessions:
         origin: str,
         control_audience: str,
         maximum: int = 1000,
-        brokered: BrokeredMaxAge | None = None,
+        brokered_max_age: int | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Keep at most ``maximum`` sessions of the console at ``origin``.
 
-        A new session beyond the bound ends the least recently used one. ``brokered`` is
-        set when Keycloak delegates sign-in to an identity provider, to which it forwards
-        max_age and prompt.
+        A new session beyond the bound ends the least recently used one.
+        ``brokered_max_age`` is set when Keycloak delegates sign-in to an identity
+        provider: the max_age of a fresh sign-in, which Keycloak forwards to the provider
+        with prompt=login, refusing an answer whose auth_time is older.
         """
         self._keycloak = keycloak
-        self._brokered = brokered
+        self._brokered_max_age = brokered_max_age
         self._redirect_uri = f"{origin}{CALLBACK_PATH}"
         self._control_audience = control_audience
         self._maximum = maximum
@@ -157,17 +144,11 @@ class Sessions:
             "code_challenge": challenge.rstrip(b"=").decode(),
             "code_challenge_method": "S256",
         }
-        if self._brokered is None:
-            if fresh:
-                parameters["max_age"] = "0"
+        if fresh and self._brokered_max_age is None:
+            parameters["max_age"] = "0"
         elif fresh:
-            # Keycloak forwards both to the provider and refuses the provider's answer when
-            # its auth_time is absent or older than max_age.
-            parameters["max_age"] = str(self._brokered.fresh)
+            parameters["max_age"] = str(self._brokered_max_age)
             parameters["prompt"] = "login"
-        else:
-            # A max_age that any sign-in meets, so that the provider has to state auth_time.
-            parameters["max_age"] = str(self._brokered.regular)
         return self._keycloak.authorization_url(parameters), sealed.decode()
 
     def complete(self, query: Mapping[str, str], transaction: str) -> tuple[str, Session]:
