@@ -228,7 +228,8 @@ resource "google_dns_record_set" "platform" {
 
 # cert-manager answers the DNS-01 challenges of the platform's certificate in the zone as
 # this service account, through Workload Identity, with DNS administration of that zone
-# only. No service account key is created.
+# only. No narrower predefined role covers the record changes, so the account can also
+# change the zone's IAM policy. No service account key is created.
 resource "google_service_account" "dns01" {
   count = var.dns_zone == "" ? 0 : 1
 

@@ -9,14 +9,15 @@
 ``deploy`` runs in a project that ``gke_project.py setup`` prepared. It initializes the
 OpenTofu configuration in ``infrastructure/gke`` with the state bucket
 ``gs://PROJECT-heartwood-state``, under the object prefix of ``--state-prefix`` or at the
-bucket's root, and plans it, shows the project's resources and the
-deployment's estimated cost per hour, and asks before it creates or changes any
-resource; when the cluster exists, it first fetches the cluster's credentials to compare
-the release. It then applies the plan, fetches the cluster's credentials, installs the cluster
-prerequisites, checks the node requirements, requests the platform's certificate when a
-DNS zone is given, installs or upgrades the chart with the GKE values, the image values
-and the cluster facts from the OpenTofu outputs, waits until the platform is healthy and
-completes a TLS handshake with the console host at the reserved address, and
+bucket's root, plans it, and renders the chart with every values file. It shows the
+project's resources and the deployment's estimated cost per hour, and asks before it
+creates or changes any resource; when the plan has no changes, it first fetches the
+cluster's credentials into the kubeconfig, which selects the cluster's context, to compare
+the release. It then applies the plan, fetches the cluster's credentials, installs the
+cluster prerequisites, checks the node requirements, requests the platform's certificate
+when a DNS zone is given, installs or upgrades the chart with the GKE values, the image
+values and the cluster facts from the OpenTofu outputs, waits until the platform is
+healthy, completes a TLS handshake with the console host at the reserved address, and
 prints its addresses. A run whose plan, chart, prerequisites and values are unchanged
 asks nothing and reports no changes.
 
@@ -175,7 +176,10 @@ class Deployment:
     def _streamed(self, *arguments: str) -> None:
         result = self.stream(list(arguments))
         if result.returncode != 0:
-            raise SetupError(f"{' '.join(arguments[:3])} failed with status {result.returncode}")
+            detail = f": {result.stderr.strip()}" if result.stderr.strip() else ""
+            raise SetupError(
+                f"{' '.join(arguments[:3])} failed with status {result.returncode}{detail}"
+            )
 
     def _tofu(self, *arguments: str) -> list[str]:
         return ["tofu", f"-chdir={INFRASTRUCTURE}", *arguments]
@@ -211,7 +215,9 @@ class Deployment:
         backend = [f"-backend-config=bucket={self.options.project}-heartwood-state"]
         if self.options.state_prefix:
             backend.append(f"-backend-config=prefix={self.options.state_prefix}")
-        self._streamed(*self._tofu("init", "-input=false", "-reconfigure", *backend))
+        self._streamed(
+            *self._tofu("init", "-input=false", "-reconfigure", "-lockfile=readonly", *backend)
+        )
 
     def outputs(self) -> dict[str, Any]:
         """Return the outputs of the OpenTofu state, empty when it has none."""
@@ -514,6 +520,8 @@ class Deployment:
             ]
             self.out("")
             self.out(f"OpenTofu changes: {len(changes)} resource(s).")
+            if infrastructure_changes and not changes:
+                self.out("  the outputs of the configuration change")
             for change in changes:
                 actions = "/".join(change["change"]["actions"])
                 self.out(f"  {actions} {change.get('address', '')}")
@@ -688,15 +696,18 @@ class Deployment:
             for item in found.addresses
             if item.get("name") == f"{cluster}-gateway"
         ]
+
         # The forwarding rule of the data plane's load balancer, which the cloud provider
         # describes with the Service it serves.
-        left += [
-            f"Forwarding rule {item.get('name')}"
-            for item in found.rules
-            if (address and item.get("IPAddress") == address)
-            or described(item).get("kubernetes.io/service-name")
-            == f"{DATA_PLANE}/{DATA_PLANE_SERVICE}"
-        ]
+        # With the address known, only the rule at that address counts, since another
+        # cluster's data plane Service can have the same name.
+        def balancer(item: dict[str, Any]) -> bool:
+            if address:
+                return bool(item.get("IPAddress") == address)
+            service = described(item).get("kubernetes.io/service-name")
+            return bool(service == f"{DATA_PLANE}/{DATA_PLANE_SERVICE}")
+
+        left += [f"Forwarding rule {item.get('name')}" for item in found.rules if balancer(item)]
         return left
 
     def _wait_for_volumes(self, context: str) -> None:
@@ -709,7 +720,11 @@ class Deployment:
             if not volumes:
                 return
         names = ", ".join(volume["metadata"]["name"] for volume in volumes)
-        raise SetupError(f"Persistent volumes remain: {names}")
+        raise SetupError(
+            f"Persistent volumes remain: {names}. A volume with the reclaim policy Retain or "
+            "of a claim outside the platform's namespaces stays until it is deleted with "
+            "kubectl delete persistentvolume; its disk stays until it is deleted as well."
+        )
 
     def remove(self) -> int:
         """Show the cost, confirm, remove every part of the deployment and take an inventory."""
@@ -745,6 +760,12 @@ class Deployment:
             for item in inventory(options.project, self.gcloud).clusters
             if item.get("name") == cluster
         ]
+        # A cluster that is being created or deleted, or whose creation failed, holds no
+        # volume and no load balancer, and its API cannot serve the steps in the cluster.
+        status = str(running[0].get("status", "RUNNING")) if running else ""
+        if running and status in ("PROVISIONING", "STOPPING", "ERROR"):
+            self.out(f"The cluster {cluster} is {status}; the steps in the cluster are skipped.")
+            running = []
         if running:
             location = str(running[0].get("location", ""))
             context = self.credentials({"cluster_name": cluster, "cluster_location": location})
@@ -791,7 +812,7 @@ class Deployment:
                 self.out(f"  {item}")
             return 1
         self.out(
-            "No cluster, VM, disk, address, forwarding rule or load balancer of the deployment "
+            "No cluster, VM, disk, address or load balancer forwarding rule of the deployment "
             "is left."
         )
         return 0

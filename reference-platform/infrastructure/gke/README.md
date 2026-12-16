@@ -34,7 +34,7 @@ The command:
 
 1. initializes OpenTofu with the state bucket `gs://PROJECT-heartwood-state`, from which another machine can continue, and plans this configuration; the state lies at the bucket's root, or under the object prefix given with `--state-prefix`;
 2. renders the chart with all values, with a stand-in pod range before the first apply, and stops when the chart refuses them;
-3. shows the project's resources with their estimated cost, the estimated cost per hour of the deployment once the platform runs and of each GPU node, and the planned changes, and asks before it creates or changes any resource; when the cluster exists, it first fetches the cluster's credentials to compare the release;
+3. shows the project's resources with their estimated cost, the estimated cost per hour of the deployment once the platform runs and of each GPU node, and the planned changes, and asks before it creates or changes any resource; when the plan has no changes, it first fetches the cluster's credentials into the kubeconfig, which selects the cluster's context, to compare the release;
 4. applies the plan and fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects;
 5. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
 6. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
@@ -80,6 +80,8 @@ The account that runs OpenTofu needs `roles/dns.admin` on the zone to create the
 Let's Encrypt issues at most five certificates for the same set of host names in seven days.
 For repeated test deployments, `--staging-certificate` requests the certificate from the Let's Encrypt staging environment, whose certificates browsers do not trust.
 
+A later deployment without `--dns-zone` removes the records and the DNS-01 service account, and leaves cert-manager, its ClusterIssuers and the Certificate `heartwood-public` in the cluster until the removal.
+
 Without a DNS zone, the console host and the session domain come from `--values`, the listeners present certificates of the platform CA, and the operator points those names at the printed address.
 
 ## Remove
@@ -102,7 +104,7 @@ It then:
 It ends with an inventory of the project, each resource with its estimated cost.
 When a resource of the deployment is left, the command names it and exits with a non-zero status.
 The resources of the deployment are the cluster, the VMs and boot disks of its node pools, the disks that the Persistent Disk CSI driver created for volume claims in the platform's namespaces, the address `CLUSTER-gateway`, and the forwarding rules at that address or of the Service `envoy-gateway-system/heartwood-sessions-gateway`.
-A repeated run continues where an interrupted one stopped, and skips the steps in the cluster when the project's cluster list no longer contains the cluster.
+A repeated run continues where an interrupted one stopped, and skips the steps in the cluster when the project's cluster list no longer contains the cluster or lists it as provisioning, stopping or failed.
 What the project setup created stays: the operator and spend limit service accounts, the state bucket, the budget and the spend limit function.
 The Compute Engine and Kubernetes Engine APIs stay enabled, because other resources in the project can depend on them.
 `--yes` skips the question.
@@ -133,7 +135,7 @@ It then:
 - creates the operator service account `heartwood-operator` with the roles below;
 - creates the state bucket `gs://PROJECT-heartwood-state` in `us-central1` with object versioning, uniform bucket-level access and public access prevention;
 - sets up the spend limit described below;
-- with `--dns-zone ZONE`, grants the operator `roles/dns.admin` on that Cloud DNS managed zone, and removes a binding of that role for the operator on the project.
+- with `--dns-zone ZONE`, grants the operator `roles/dns.admin` on that Cloud DNS managed zone, and removes a binding of that role for the operator on the project; a signed-in account that is not Owner and holds neither `roles/dns.admin` nor `roles/iam.securityAdmin` on the project receives `roles/dns.admin`, which setting the zone's IAM policy needs.
 
 The command lists every account, grant and resource it will add before it asks.
 It grants only the roles that are missing, enables only the APIs that are disabled, and creates only what does not exist, so a repeated run changes nothing that is in place.
@@ -150,7 +152,7 @@ The command ends with a line that states whether the spend limit is active, and 
 | `heartwood-operator` | `roles/pubsub.publisher`, to publish a test notification, with the spend limit only | Project |
 | `heartwood-operator` | `roles/dns.admin`, with `--dns-zone` only | The managed zone `ZONE` |
 | Signed-in account | `roles/iam.serviceAccountTokenCreator`, without `--encrypt-to` | `heartwood-operator` |
-| Signed-in account | `roles/pubsub.admin` and `roles/run.admin` with the spend limit, and `roles/iam.serviceAccountAdmin` for the bindings on service accounts, when it is not Owner | Project |
+| Signed-in account | `roles/pubsub.admin` and `roles/run.admin` with the spend limit, `roles/iam.serviceAccountAdmin` for the bindings on service accounts, and `roles/dns.admin` with `--dns-zone` for the zone's IAM policy, when it is not Owner | Project |
 | `heartwood-spend-limit` | `roles/container.clusterAdmin`, `roles/compute.instanceAdmin.v1`, `roles/run.invoker` | Project |
 | `heartwood-spend-limit-build` | `roles/cloudbuild.builds.builder` | Project |
 | Pub/Sub service agent of the project | `roles/iam.serviceAccountTokenCreator`, which projects created before April 2021 need for push deliveries | `heartwood-spend-limit` |

@@ -82,6 +82,7 @@ class FakeCloud:
         self.volumes = 0
         self.balancer = False
         self.cluster_gone = False
+        self.cluster_status = "RUNNING"
         self.leftover_disks: list[dict[str, Any]] = []
         self.calls: list[list[str]] = []
         self.failures: dict[str, Any] = {}
@@ -240,6 +241,7 @@ class FakeCloud:
             {
                 "name": _CLUSTER,
                 "location": _LOCATION,
+                "status": self.cluster_status,
                 "nodePools": [
                     {
                         "name": "system",
@@ -709,7 +711,7 @@ def test_removal_runs_in_reverse_order_and_ends_with_an_empty_inventory(tmp_path
     destroy = cloud.index("destroy")
     assert any("compute forwarding-rules list" in " ".join(call) for call in cloud.calls[destroy:])
     assert lines[-1] == (
-        "No cluster, VM, disk, address, forwarding rule or load balancer of the deployment is left."
+        "No cluster, VM, disk, address or load balancer forwarding rule of the deployment is left."
     )
 
 
@@ -1038,3 +1040,39 @@ def test_an_untrusted_certificate_is_reported_as_a_trust_store_failure(tmp_path:
     dns = ["--dns-zone", "heartwood", "--dns-name", "dev.example.org"]
     with pytest.raises(gke_project.SetupError, match="trust store of this machine"):
         _run(cloud, tmp_path, "deploy", *dns)
+
+
+def test_a_removal_skips_the_cluster_steps_of_a_cluster_in_error(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    # An interrupted first apply left a cluster that failed before it ran anything.
+    cloud.balancer = False
+    cloud.cluster_status = "ERROR"
+    cloud.calls.clear()
+    status, lines, _ = _run(cloud, tmp_path, "remove", "--yes")
+    assert status == 0
+    assert f"The cluster {_CLUSTER} is ERROR; the steps in the cluster are skipped." in lines
+    assert cloud.commands("kubectl") == []
+    assert any("destroy" in call for call in cloud.commands("tofu"))
+
+
+def test_a_missing_tool_is_named_in_the_error(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.failures["tofu"] = Result(127, "", "tofu is not installed or not on PATH")
+    with pytest.raises(gke_project.SetupError, match="tofu is not installed or not on PATH"):
+        _run(cloud, tmp_path, "deploy")
+
+
+def test_a_plan_that_changes_only_outputs_says_so(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    original = cloud._tofu
+
+    def tofu(arguments: list[str]) -> Any:  # noqa: ANN401
+        result = original(arguments)
+        return Result(2, "", "") if arguments[1] == "plan" else result
+
+    cloud._tofu = tofu  # type: ignore[method-assign]
+    _, lines, _ = _run(cloud, tmp_path, "deploy")
+    assert "OpenTofu changes: 0 resource(s)." in lines
+    assert "  the outputs of the configuration change" in lines

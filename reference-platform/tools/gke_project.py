@@ -124,6 +124,8 @@ CALLER_ACCOUNT_ROLES = ("roles/iam.serviceAccountAdmin", "roles/iam.securityAdmi
 # this role on a managed zone, and it holds the zone's change, record set and IAM policy
 # permissions.
 DNS_ROLE = "roles/dns.admin"
+# Setting a managed zone's IAM policy needs dns.managedZones.setIamPolicy.
+CALLER_ZONE_ROLES = (DNS_ROLE, "roles/iam.securityAdmin")
 THRESHOLDS = (0.25, 0.5, 0.8, 1.0)
 _ZONE = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 _PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
@@ -659,6 +661,8 @@ class Setup:
             needed = list(CALLER_LIMIT_ROLES) if limit else []
             if survey.account_grants and not held.intersection(CALLER_ACCOUNT_ROLES):
                 needed.append(CALLER_ACCOUNT_ROLES[0])
+            if options.dns_zone is not None and not held.intersection(CALLER_ZONE_ROLES):
+                needed.append(CALLER_ZONE_ROLES[0])
             grants.extend(Grant(survey.member, role) for role in needed)
         survey.project_grants = [grant for grant in grants if not _holds(survey.policy, grant)]
         if options.dns_zone is not None:

@@ -1139,3 +1139,26 @@ def test_a_missing_dns_zone_stops_before_any_change() -> None:
 def test_a_malformed_dns_zone_is_refused() -> None:
     with pytest.raises(SystemExit):
         gke_project.parse(["setup", "--project", _PROJECT, "--dns-zone", "Heart_wood"])
+
+
+def test_a_caller_without_a_zone_policy_role_receives_dns_admin_with_a_dns_zone() -> None:
+    project = FakeProject()
+    lines: list[str] = []
+
+    assert _setup(project, lines, dns_zone="heartwood") == 0
+
+    assert "roles/dns.admin" in _granted(project, _CALLER)
+    kinds = [entry[0] for entry in project.writes]
+    first_caller = next(
+        index
+        for index, entry in enumerate(project.writes)
+        if entry[0] == "project binding" and entry[1] == _CALLER and entry[2] == "roles/dns.admin"
+    )
+    assert first_caller < kinds.index("zone policy")
+
+
+def test_an_owner_or_security_admin_receives_no_dns_role() -> None:
+    for role in ("roles/owner", "roles/iam.securityAdmin"):
+        project = FakeProject(roles=(role,))
+        assert _setup(project, dns_zone="heartwood", budget=None) == 0
+        assert "roles/dns.admin" not in _granted(project, _CALLER)
