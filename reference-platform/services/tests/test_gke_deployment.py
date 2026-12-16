@@ -74,6 +74,15 @@ class FakeCloud:
         self.calls: list[list[str]] = []
         self.failures: dict[str, Any] = {}
         self.interrupt_helm = False
+        self.handshake_failures = 0
+
+    def handshake(self, address: str, host: str, verify: bool) -> str:
+        """Answer a TLS handshake with the data plane once its load balancer exists."""
+        self.calls.append(["tls", address, host, str(verify)])
+        if not self.balancer or self.handshake_failures:
+            self.handshake_failures = max(self.handshake_failures - 1, 0)
+            raise ConnectionRefusedError("connection refused")
+        return "TLSv1.3"
 
     # Dispatch.
 
@@ -297,6 +306,9 @@ class FakeCloud:
             if not self.release:
                 return _fail("release: not found")
             return _ok(json.dumps(self.release[-1:]))
+        if command == "get":
+            assert arguments[3:6] == ["values", "heartwood-platform", "--all"]
+            return _ok(json.dumps({"console": {"host": "console.sessions.heartwood.test"}}))
         if command == "status":
             return _ok() if self.release else _fail("release: not found")
         if command == "upgrade":
@@ -364,11 +376,18 @@ def _run(
         dns_zone=getattr(arguments, "dns_zone", ""),
         dns_name=getattr(arguments, "dns_name", ""),
         staging_certificate=getattr(arguments, "staging_certificate", False),
+        state_prefix=arguments.state_prefix,
     )
     lines: list[str] = []
     prompt = Prompt(answer)
     deployment = gke_deployment.Deployment(
-        options, cloud, cloud, ask=prompt, out=lines.append, sleep=lambda _: None
+        options,
+        cloud,
+        cloud,
+        ask=prompt,
+        out=lines.append,
+        sleep=lambda _: None,
+        handshake=cloud.handshake,
     )
     status = deployment.deploy() if command == "deploy" else deployment.remove()
     return status, lines, prompt
@@ -390,6 +409,7 @@ def test_a_first_deploy_runs_every_step_in_order_after_showing_the_cost(tmp_path
         "--for=condition=Available",
         "gateway/heartwood-sessions",
         "get service heartwood-sessions-gateway",
+        "tls",
     ]
     positions = [cloud.index(step) for step in order]
     assert positions == sorted(positions)
@@ -450,7 +470,9 @@ def test_a_changed_value_file_upgrades_the_release_after_asking(tmp_path: Path) 
     )
     prompt = Prompt("y")
     lines: list[str] = []
-    deployment = gke_deployment.Deployment(options, cloud, cloud, ask=prompt, out=lines.append)
+    deployment = gke_deployment.Deployment(
+        options, cloud, cloud, ask=prompt, out=lines.append, handshake=cloud.handshake
+    )
     assert deployment.deploy() == 0
     assert len(prompt.questions) == 1
     assert any("upgrade --install" in call for call in cloud.commands("helm"))
@@ -472,7 +494,8 @@ def test_a_declined_deploy_changes_nothing(
 
 
 def _helm_steps(cloud: FakeCloud) -> list[str]:
-    return [call.split()[2] for call in cloud.commands("helm") if call.split()[2] != "history"]
+    steps = [call.split()[2] for call in cloud.commands("helm")]
+    return [step for step in steps if step not in ("history", "get")]
 
 
 def test_an_interrupted_first_install_is_uninstalled_and_installed_again(tmp_path: Path) -> None:
@@ -504,7 +527,9 @@ def test_an_interrupted_upgrade_is_rolled_back_and_upgraded_again(tmp_path: Path
         images=tmp_path / "images.yaml",
         values=(tmp_path / "deployment.yaml",),
     )
-    deployment = gke_deployment.Deployment(options, cloud, cloud, out=lambda _: None)
+    deployment = gke_deployment.Deployment(
+        options, cloud, cloud, out=lambda _: None, handshake=cloud.handshake
+    )
     with pytest.raises(KeyboardInterrupt):
         deployment.deploy()
     assert cloud.release[-1]["status"] == "pending-upgrade"
@@ -850,3 +875,87 @@ def test_a_volume_disk_labelled_with_the_cluster_counts_in_any_namespace(tmp_pat
     status, lines, _ = _run(cloud, tmp_path, "remove", "--yes")
     assert status == 1
     assert "  Disk pvc-default" in lines
+
+
+def test_the_last_health_step_is_a_tls_handshake_with_the_console_host(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.handshake_failures = 2
+    status, lines, _ = _run(cloud, tmp_path, "deploy")
+    assert status == 0
+    handshakes = [call for call in cloud.calls if call[0] == "tls"]
+    assert handshakes == [["tls", _ADDRESS, "console.sessions.heartwood.test", "False"]] * 3
+    assert (
+        f"TLS: the handshake with {_ADDRESS} for console.sessions.heartwood.test completed "
+        "(TLSv1.3); the certificate, from the platform CA, was not verified."
+    ) in lines
+
+
+def test_a_public_certificate_is_verified_and_a_staging_one_is_not(tmp_path: Path) -> None:
+    dns = ["--dns-zone", "heartwood", "--dns-name", "dev.example.org"]
+    cloud = FakeCloud()
+    _, lines, _ = _run(cloud, tmp_path, "deploy", *dns)
+    assert ["tls", _ADDRESS, "dev.example.org", "True"] in cloud.calls
+    assert (
+        f"TLS: {_ADDRESS} presented a certificate for dev.example.org that this machine "
+        "trusts (TLSv1.3)."
+    ) in lines
+    cloud = FakeCloud()
+    _, lines, _ = _run(cloud, tmp_path, "deploy", *dns, "--staging-certificate")
+    assert ["tls", _ADDRESS, "dev.example.org", "False"] in cloud.calls
+    assert any(
+        "from the Let's Encrypt staging environment, was not verified" in line for line in lines
+    )
+
+
+def test_a_data_plane_that_never_answers_fails_the_deployment(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.handshake_failures = 1000
+    with pytest.raises(gke_project.SetupError, match=r"No TLS handshake with 203\.0\.113\.7"):
+        _run(cloud, tmp_path, "deploy")
+
+
+def test_the_state_prefix_selects_the_state_in_the_bucket(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    init = next(call for call in cloud.calls if call[:1] == ["tofu"] and call[2] == "init")
+    assert not any(item.startswith("-backend-config=prefix=") for item in init)
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "remove", "--yes", "--state-prefix", "reference")
+    init = next(call for call in cloud.calls if call[:1] == ["tofu"] and call[2] == "init")
+    assert "-backend-config=prefix=reference" in init
+    with pytest.raises(SystemExit):
+        gke_deployment.parse(["remove", "--project", _PROJECT, "--state-prefix", "/root"])
+
+
+def test_the_chart_renders_the_public_hosts_of_a_dns_zone(tmp_path: Path) -> None:
+    from test_chart import _TEMPLATE
+
+    options = gke_deployment.Options(
+        project=_PROJECT, dns_zone="heartwood", dns_name="dev.example.org"
+    )
+    deployment = gke_deployment.Deployment(options, None, None)
+    generated = tmp_path / "cluster-values.json"
+    generated.write_text(json.dumps(deployment.values({"pod_address_range": "10.20.0.0/16"})))
+    chart = gke_deployment.CHART
+    output = subprocess.run(
+        [*_TEMPLATE, "--values", str(chart / "values-gke.yaml"), "--values", str(generated)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    objects = [item for item in yaml.safe_load_all(output) if item is not None]
+    (gateway,) = [item for item in objects if item["kind"] == "Gateway"]
+    listeners = {item["name"]: item for item in gateway["spec"]["listeners"]}
+    secret = deployment.certificate()["spec"]["secretName"]
+    hosts = {listener.get("hostname") for listener in listeners.values()}
+    assert {"*.sessions.dev.example.org", "dev.example.org", "id.dev.example.org"} <= hosts
+    for listener in listeners.values():
+        if listener["protocol"] == "HTTPS":
+            assert [ref["name"] for ref in listener["tls"]["certificateRefs"]] == [secret]
+    routes = {item["metadata"]["name"]: item for item in objects if item["kind"] == "HTTPRoute"}
+    assert routes["keycloak"]["spec"]["hostnames"] == ["id.dev.example.org"]
+    assert set(deployment.certificate()["spec"]["dnsNames"]) == {
+        "dev.example.org",
+        "id.dev.example.org",
+        "*.sessions.dev.example.org",
+    }

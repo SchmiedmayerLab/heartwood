@@ -32,12 +32,15 @@ python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
 
 The command:
 
-1. initializes OpenTofu with the state bucket `gs://PROJECT-heartwood-state`, from which another machine can continue, and plans this configuration;
+1. initializes OpenTofu with the state bucket `gs://PROJECT-heartwood-state`, from which another machine can continue, and plans this configuration; the state lies at the bucket's root, or under the object prefix given with `--state-prefix`;
 2. shows the project's resources with their estimated cost, the estimated cost per hour of the deployment once the platform runs and of each GPU node, and the planned changes, and asks before it creates or changes any resource; when the cluster exists, it first fetches the cluster's credentials to compare the release;
 3. applies the plan and fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects;
 4. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
 5. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
-6. waits until the platform's deployments are available, the Gateway is programmed and its load balancer has the reserved address, and prints the address.
+6. waits until the platform's deployments are available, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
+7. completes a TLS handshake with the console host at the reserved address, and prints the addresses.
+
+In the handshake, a certificate from Let's Encrypt must be trusted by the machine that runs the command and name the host; a certificate of the platform CA or of the Let's Encrypt staging environment is not verified, and the output says so.
 
 A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
 The run still applies the prerequisites again and checks the node requirements and the platform's health.
@@ -45,6 +48,16 @@ An interrupted run can be started again and continues from the state it finds.
 A release that an interrupted run left pending is rolled back to its last revision first, or uninstalled when its first installation did not finish.
 OpenTofu releases its state lock when it is interrupted; a lock that remains after a machine stopped is released with `tofu force-unlock` and the lock ID from the error.
 `--yes` skips the question.
+`remove` takes the same `--state-prefix`.
+
+### Credentials
+
+The commands pass their environment unchanged to `tofu`, `gcloud`, `kubectl` and `helm`, and need no particular way of signing in.
+The operator either acts as `heartwood-operator` through service account impersonation, as [Operator Credentials](#operator-credentials) describes, or provides a short-lived access token of that account in `CLOUDSDK_AUTH_ACCESS_TOKEN` for `gcloud` and in `GOOGLE_OAUTH_ACCESS_TOKEN` for OpenTofu.
+With `CLOUDSDK_AUTH_ACCESS_TOKEN` set, `gke-gcloud-auth-plugin` gives `kubectl` and Helm that token and caches none.
+An access token expires after one hour, and a deployment can take longer.
+The step that runs when the token expires fails with an authentication error; the command stops and can be run again with a new token.
+OpenTofu can then fail to release its state lock as well; the next run reports the lock, which `tofu force-unlock` with the lock ID releases.
 
 ### Public Host Names
 

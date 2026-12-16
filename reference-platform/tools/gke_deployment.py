@@ -8,13 +8,15 @@
 
 ``deploy`` runs in a project that ``gke_project.py setup`` prepared. It initializes the
 OpenTofu configuration in ``infrastructure/gke`` with the state bucket
-``gs://PROJECT-heartwood-state`` and plans it, shows the project's resources and the
+``gs://PROJECT-heartwood-state``, under the object prefix of ``--state-prefix`` or at the
+bucket's root, and plans it, shows the project's resources and the
 deployment's estimated cost per hour, and asks before it creates or changes any
 resource; when the cluster exists, it first fetches the cluster's credentials to compare
 the release. It then applies the plan, fetches the cluster's credentials, installs the cluster
 prerequisites, checks the node requirements, requests the platform's certificate when a
 DNS zone is given, installs or upgrades the chart with the GKE values, the image values
 and the cluster facts from the OpenTofu outputs, waits until the platform is healthy and
+completes a TLS handshake with the console host at the reserved address, and
 prints its addresses. A run whose plan, chart, prerequisites and values are unchanged
 asks nothing and reports no changes.
 
@@ -25,13 +27,16 @@ the load balancer, and destroys the OpenTofu resources. An inventory of the proj
 shows that no cluster, VM, disk, address or forwarding rule of the deployment is left.
 
 Both commands can be run again after an interruption and continue from the state they
-find. They call ``tofu``, ``gcloud``, ``kubectl``, ``helm`` and ``bash`` with the
-signed-in account or the impersonation that the environment selects, and use the
-kubeconfig that ``KUBECONFIG`` selects.
+find. They run ``tofu``, ``gcloud``, ``kubectl``, ``helm`` and ``bash`` with the
+environment unchanged, so these use the credentials that it selects: a signed-in account,
+service account impersonation, or short-lived access tokens in
+``CLOUDSDK_AUTH_ACCESS_TOKEN`` and ``GOOGLE_OAUTH_ACCESS_TOKEN``. They use the kubeconfig
+that ``KUBECONFIG`` selects.
 
 Usage: gke_deployment.py deploy --project ID --images VALUES [--values FILE]...
-           [--dns-zone ZONE --dns-name NAME [--staging-certificate]] [--yes]
-       gke_deployment.py remove --project ID [--yes]
+           [--dns-zone ZONE --dns-name NAME [--staging-certificate]]
+           [--state-prefix PREFIX] [--yes]
+       gke_deployment.py remove --project ID [--state-prefix PREFIX] [--yes]
 """
 
 from __future__ import annotations
@@ -40,6 +45,8 @@ import argparse
 import hashlib
 import json
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -85,6 +92,7 @@ BOOT_DISK_TYPE = "pd-balanced"
 # Namespaces that hold the platform's objects and volumes: the chart's two and the ones
 # that the control service creates for sessions and project jobs.
 PLATFORM_NAMESPACES = re.compile(r"heartwood-platform|heartwood-sessions|hw-s-.+|hw-jobs-.+")
+_STATE_PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,200}")
 _DNS_ZONE = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 _DNS_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
 
@@ -106,6 +114,23 @@ def stream_command(arguments: list[str]) -> Result:
         raise
 
 
+def tls_handshake(address: str, host: str, verify: bool) -> str:
+    """Complete a TLS handshake with port 443 of an address for a server name.
+
+    With verify, the certificate must be trusted by the system and name the host. Returns
+    the negotiated TLS version; a failed connection or handshake raises OSError.
+    """
+    context = ssl.create_default_context()
+    if not verify:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    with (
+        socket.create_connection((address, 443), timeout=10) as connection,
+        context.wrap_socket(connection, server_hostname=host) as tls,
+    ):
+        return tls.version() or "TLS"
+
+
 @dataclass(frozen=True)
 class Options:
     """The command line of one run."""
@@ -117,6 +142,9 @@ class Options:
     dns_zone: str = ""
     dns_name: str = ""
     staging_certificate: bool = False
+    # The object prefix of the OpenTofu state in the state bucket; empty keeps the state at
+    # the bucket's root.
+    state_prefix: str = ""
 
 
 @dataclass
@@ -129,6 +157,7 @@ class Deployment:
     ask: Callable[[str], str | None] = ask_input
     out: Callable[[str], None] = print
     sleep: Callable[[float], None] = time.sleep
+    handshake: Callable[[str, str, bool], str] = tls_handshake
     gcloud: Gcloud = field(init=False)
 
     def __post_init__(self) -> None:
@@ -178,15 +207,11 @@ class Deployment:
         return 1 if answer is None else 0
 
     def init(self) -> None:
-        """Initialize OpenTofu with the project's state bucket."""
-        self._streamed(
-            *self._tofu(
-                "init",
-                "-input=false",
-                "-reconfigure",
-                f"-backend-config=bucket={self.options.project}-heartwood-state",
-            )
-        )
+        """Initialize OpenTofu with the project's state bucket and the state prefix."""
+        backend = [f"-backend-config=bucket={self.options.project}-heartwood-state"]
+        if self.options.state_prefix:
+            backend.append(f"-backend-config=prefix={self.options.state_prefix}")
+        self._streamed(*self._tofu("init", "-input=false", "-reconfigure", *backend))
 
     def outputs(self) -> dict[str, Any]:
         """Return the outputs of the OpenTofu state, empty when it has none."""
@@ -353,6 +378,45 @@ class Deployment:
             and release.get("status") == "deployed"
             and release.get("description") == self._fingerprint(files, generated)
         )
+
+    def _check_tls(self, context: str, address: str) -> None:
+        """Complete a TLS handshake with the console host at the reserved address."""
+        options = self.options
+        host = options.dns_name
+        if not host:
+            values = json.loads(
+                self._captured(
+                    *self._helm(context, "get", "values", RELEASE, "--all", "--output=json")
+                )
+            )
+            host = str((values.get("console") or {}).get("host") or "")
+        verify = bool(options.dns_name) and not options.staging_certificate
+        error: OSError | None = None
+        for attempt in range(30):
+            if attempt:
+                self.sleep(10)
+            try:
+                version = self.handshake(address, host, verify)
+            except OSError as failure:
+                error = failure
+                continue
+            if verify:
+                self.out(
+                    f"TLS: {address} presented a certificate for {host} that this machine "
+                    f"trusts ({version})."
+                )
+            else:
+                source = (
+                    "the Let's Encrypt staging environment"
+                    if options.dns_name
+                    else "the platform CA"
+                )
+                self.out(
+                    f"TLS: the handshake with {address} for {host} completed ({version}); the "
+                    f"certificate, from {source}, was not verified."
+                )
+            return
+        raise SetupError(f"No TLS handshake with {address} for {host}: {error}")
 
     def _wait_for_address(self, context: str, address: str) -> None:
         for attempt in range(60):
@@ -532,6 +596,7 @@ class Deployment:
                 )
             )
             self._wait_for_address(context, outputs["gateway_address"])
+            self._check_tls(context, outputs["gateway_address"])
         address = outputs["gateway_address"]
         self.out("")
         self.out(f"The platform is healthy. Kubernetes context: {context}")
@@ -695,6 +760,13 @@ class Deployment:
         return 0
 
 
+def _state_prefix(value: str) -> str:
+    # argparse also passes the empty default through this function.
+    if value and not _STATE_PREFIX.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"{value!r} is not an object prefix")
+    return value
+
+
 def _dns_zone(value: str) -> str:
     # argparse also passes the empty default through this function.
     if value and not _DNS_ZONE.fullmatch(value):
@@ -741,6 +813,13 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
     remove = commands.add_parser("remove", help=Deployment.remove.__doc__)
     remove.add_argument("--project", required=True, type=project_id)
     remove.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    for command in (deploy, remove):
+        command.add_argument(
+            "--state-prefix",
+            default="",
+            type=_state_prefix,
+            help="object prefix of the OpenTofu state in the bucket (default: the bucket root)",
+        )
     arguments = parser.parse_args(None if argv is None else list(argv))
     if arguments.command == "deploy":
         if bool(arguments.dns_zone) != bool(arguments.dns_name):
@@ -769,9 +848,12 @@ def main(
             dns_zone=arguments.dns_zone,
             dns_name=arguments.dns_name,
             staging_certificate=arguments.staging_certificate,
+            state_prefix=arguments.state_prefix,
         )
     else:
-        options = Options(project=arguments.project, yes=arguments.yes)
+        options = Options(
+            project=arguments.project, yes=arguments.yes, state_prefix=arguments.state_prefix
+        )
     deployment = Deployment(options, run, stream)
     try:
         return deployment.deploy() if arguments.command == "deploy" else deployment.remove()
