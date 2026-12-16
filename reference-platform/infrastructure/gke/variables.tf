@@ -35,7 +35,7 @@ variable "cluster_name" {
 variable "system_machine_type" {
   description = "Machine type of the system node pool."
   type        = string
-  default     = "t2d-standard-4"
+  default     = "t2d-standard-8"
 }
 
 variable "system_node_count_max" {
