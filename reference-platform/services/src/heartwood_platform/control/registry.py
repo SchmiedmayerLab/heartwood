@@ -405,12 +405,14 @@ class Registry:
         name keeps the administrator role either way. Returns whether the subject now holds
         the role through the realm role when that changed, and None otherwise.
         """
+        if self._recorded(subject, holds=holds, issued_at=issued_at):
+            return None
         with self._transaction() as connection:
             cutoff = self._role_cutoff()
             before = connection.execute(
                 "SELECT issued_at, holds FROM role_administrator WHERE subject = ?", (subject,)
             ).fetchone()
-            if before is not None and (issued_at < before[0] or before == (issued_at, holds)):
+            if before is not None and _superseded(before, holds=holds, issued_at=issued_at):
                 return None
             held = before is not None and before[1] == 1 and before[0] >= cutoff
             now = holds and issued_at >= cutoff
@@ -423,6 +425,21 @@ class Registry:
             )
             connection.execute("DELETE FROM role_administrator WHERE issued_at < ?", (cutoff,))
         return now if held != now else None
+
+    def _recorded(self, subject: str, *, holds: bool, issued_at: int) -> bool:
+        """Return whether a token changes nothing, read without the write lock.
+
+        Most console requests carry the token that is recorded already, so they take no
+        write transaction; a token that may change the record is decided again under it.
+        """
+        connection = sqlite3.connect(self._path, timeout=30)
+        try:
+            before = connection.execute(
+                "SELECT issued_at, holds FROM role_administrator WHERE subject = ?", (subject,)
+            ).fetchone()
+        finally:
+            connection.close()
+        return before is not None and _superseded(before, holds=holds, issued_at=issued_at)
 
     def clear_administrator_roles(self) -> None:
         """Forget every realm-role record, for a realm without the administrators' realm role."""
@@ -575,6 +592,18 @@ class Registry:
 def _revision(connection: sqlite3.Connection) -> int:
     row = connection.execute("SELECT revision FROM registry_revision WHERE id = 1").fetchone()
     return 0 if row is None else int(row[0])
+
+
+def _superseded(before: tuple[int, int], *, holds: bool, issued_at: int) -> bool:
+    """Return whether the recorded token wins over one issued at ``issued_at``.
+
+    A token issued earlier changes nothing, nor does one that repeats the record. Of two
+    tokens issued in the same second, the one without the role wins.
+    """
+    recorded_at, recorded_holds = before
+    if issued_at != recorded_at:
+        return issued_at < recorded_at
+    return recorded_holds == int(holds) or not recorded_holds
 
 
 def _advance_revision(connection: sqlite3.Connection) -> None:

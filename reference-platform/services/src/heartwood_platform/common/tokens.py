@@ -82,8 +82,9 @@ class BrokeredSignIn:
     ``administrator_role`` is the realm role that the provider's claims grant at each
     sign-in, which a console token lists in ``realm_access.roles``. ``email_claim`` is the
     claim of a console token with the email address that the provider released at the
-    sign-in; the token's ``email`` and ``email_verified`` claims are not used, because a
-    person may enter an address in Keycloak when the provider releases none.
+    sign-in; the token's ``email`` and ``email_verified`` claims are not used, because
+    Keycloak keeps an address that the provider no longer releases, and the provider's
+    ``email_verified`` does not reach them reliably.
     """
 
     administrator_role: str

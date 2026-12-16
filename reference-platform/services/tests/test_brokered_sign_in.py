@@ -57,12 +57,13 @@ def _journal(platform: Platform, subject: str, *, holds: bool, **claims: object)
 def test_the_realm_role_grants_the_administrator_role_until_a_token_without_it(
     platform: Platform,
 ) -> None:
-    assert _journal(platform, _GROUP_ADMIN, holds=False) == 403
-    assert _journal(platform, _GROUP_ADMIN, holds=True) == 200
+    now = int(time.time())
+    assert _journal(platform, _GROUP_ADMIN, holds=False, iat=now - 30) == 403
+    assert _journal(platform, _GROUP_ADMIN, holds=True, iat=now - 20) == 200
     with platform.registry.change() as state:
         assert state.administrators() == sorted({_GROUP_ADMIN, _NAMED_ADMIN})
     # The next sign-in after the membership ended gives tokens without the role.
-    assert _journal(platform, _GROUP_ADMIN, holds=False) == 403
+    assert _journal(platform, _GROUP_ADMIN, holds=False, iat=now - 10) == 403
     with platform.registry.change() as state:
         assert state.administrators() == [_NAMED_ADMIN]
         assert not state.is_administrator(_GROUP_ADMIN)
@@ -169,6 +170,17 @@ def test_an_older_token_changes_no_recorded_role(platform: Platform) -> None:
     assert _journal(platform, _GROUP_ADMIN, holds=False, iat=now - 60) == 200
     with platform.registry.change() as state:
         assert state.administrators() == sorted({_GROUP_ADMIN, _NAMED_ADMIN})
+
+
+def test_of_two_tokens_of_one_second_the_one_without_the_role_wins(tmp_path: Path) -> None:
+    registry = Registry(tmp_path / "control.sqlite3")
+    second = int(time.time())
+    assert registry.record_administrator_role(_GROUP_ADMIN, holds=True, issued_at=second)
+    assert registry.record_administrator_role(_GROUP_ADMIN, holds=False, issued_at=second) is False
+    assert registry.record_administrator_role(_GROUP_ADMIN, holds=True, issued_at=second) is None
+    with registry.change() as state:
+        assert not state.is_administrator(_GROUP_ADMIN)
+    assert registry.record_administrator_role(_GROUP_ADMIN, holds=True, issued_at=second + 1)
 
 
 def test_a_recorded_role_ends_with_the_longest_sign_in(tmp_path: Path) -> None:
