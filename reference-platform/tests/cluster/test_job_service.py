@@ -510,8 +510,10 @@ def test_a_task_that_no_node_takes_is_reported_as_such(
     operation = str(uuid.uuid4())
     submitted = researcher.observe("other", "create_task", _gpu_task(operation, ["true"]))
     assert submitted["status"] in {"queued", "running"}, submitted
-    # The Funnel server reports the worker pod within one reconcile period of 30 seconds
-    # after the deadline; the job service would cancel the task 60 seconds after it.
+    # The Funnel server reports the worker pod within one reconcile period of 15 seconds
+    # after the deadline, counted from the pod's PodScheduled=False condition; the job
+    # service would cancel the task no earlier than 60 seconds after the deadline, counted
+    # from the submission.
     failed = researcher.wait("other", operation, {"completed", "failed", "cancelled"}, 300)
     assert failed["status"] == "failed", failed
     assert any(

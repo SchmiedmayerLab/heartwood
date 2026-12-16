@@ -75,8 +75,8 @@ OPERATION_TAG = "heartwood-operation"
 # found counts as not accepted.
 SUBMISSION_GRACE_SECONDS = 120
 # Seconds that the service waits beyond the start deadline for the executor's own report
-# that no node took the task's worker pod, two reconcile periods of the Funnel server,
-# before it cancels the task as not started.
+# that no node took the task's worker pod, four of the Funnel server's reconcile periods
+# of 15 seconds, before it cancels the task as not started.
 SCHEDULING_REPORT_SECONDS = 60
 # Seconds that a presigned URL stays valid beyond the start deadline: the wait for the
 # executor's report and up to 300 seconds until the service's next refresh cancels the task.

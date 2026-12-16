@@ -252,8 +252,8 @@ def test_the_executors_report_a_task_that_no_node_takes_within_the_start_deadlin
         kubernetes = _server_config(objects, project.id)["Kubernetes"]
         # The Funnel server fails a task whose worker pod stays unscheduled this long.
         assert kubernetes["Timeout"] == {"duration": f"{settings.start_deadline_seconds}s"}
-        # The job service waits two reconcile periods for that report.
-        assert kubernetes["ReconcileRate"] == "30s"
+        # The job service waits four reconcile periods for that report.
+        assert kubernetes["ReconcileRate"] == "15s"
     changed = _render_gpu_project("--set", "jobs.startDeadlineSeconds=900")
     kubernetes = _server_config(changed, "synthetic")["Kubernetes"]
     assert kubernetes["Timeout"] == {"duration": "900s"}
