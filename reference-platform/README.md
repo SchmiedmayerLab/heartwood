@@ -1422,7 +1422,7 @@ uv run python ../tests/cluster/run_stage.py platform --cluster-context "${contex
 
 The stages `platform`, `hosted`, `end-to-end` and `gateways` run the test files of the workflow's stages.
 `worker` runs the two hosted worker tests that the workflow's worker stage runs to observe published images; the rest of that stage, [Worker Qualification](#worker-qualification), needs a kind cluster.
-Each stage writes to its own `--output` directory, because the reports are named after their files.
+Give each stage its own `--output` directory, because the reports are named after their files and `summary.txt` is written for each run.
 `hosted-local-route` is the hosted stage's last step, which needs the local model route first:
 
 ```bash

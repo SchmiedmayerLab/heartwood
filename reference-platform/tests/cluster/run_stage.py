@@ -15,7 +15,7 @@ hosted-local-route is the hosted stage's last step, which needs the platform upg
 the local model route first. The worker stage runs the two hosted worker tests that the
 workflow's worker stage runs to observe published images; the managed worker qualification
 of deploy/qualify-kubernetes-worker.py, the rest of that stage, needs a kind cluster. Units
-are named after their files, so each stage writes to its own output directory.
+are named after their files, so give each stage its own output directory.
 
 Usage: python ../tests/cluster/run_stage.py STAGE --cluster-context CONTEXT --output DIRECTORY
 [--cluster-profile gke] [--staging-image IMAGE] [--time-limit SECONDS] [--wrapper PROGRAM]
@@ -25,6 +25,7 @@ from reference-platform/services, after uv sync --locked.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import signal
 import subprocess
@@ -130,13 +131,17 @@ def command(unit: Unit, options: argparse.Namespace, output: Path) -> list[str]:
 
 
 def _stop(process: subprocess.Popen[bytes]) -> None:
-    """Interrupt a pytest process, which then tears down its fixtures and writes its report."""
-    for name, seconds in ((signal.SIGINT, 120), (signal.SIGTERM, 30), (signal.SIGKILL, None)):
-        os.killpg(process.pid, name)
+    """Interrupt a pytest process, which then tears down its fixtures and writes its report.
+
+    A further interrupt of the runner moves on to the next, harder signal.
+    """
+    for signum, seconds in ((signal.SIGINT, 120), (signal.SIGTERM, 30), (signal.SIGKILL, None)):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signum)
         try:
             process.wait(timeout=seconds)
             return
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
             continue
 
 
@@ -176,6 +181,8 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument("--time-limit", type=int, default=3600, help="seconds per file")
     parser.add_argument("--wrapper", help="a program that runs each pytest process")
     options = parser.parse_args(arguments)
+    # A terminated runner stops its pytest process as an interrupted one does.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     output = options.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     failed = False
