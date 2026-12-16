@@ -76,6 +76,15 @@ resource "google_container_cluster" "platform" {
     workload_pool = "${var.project_id}.svc.id.goog"
   }
 
+  # The platform's network policies allow DNS to the pods labelled k8s-app=kube-dns.
+  # With NodeLocal DNSCache, queries go to the cache's pods, which carry another label,
+  # so a pod under an egress policy cannot resolve names.
+  addons_config {
+    dns_cache_config {
+      enabled = false
+    }
+  }
+
   release_channel {
     channel = "REGULAR"
   }

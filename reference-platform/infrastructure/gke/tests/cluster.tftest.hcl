@@ -96,6 +96,11 @@ run "cluster" {
   }
 
   assert {
+    condition     = google_container_cluster.platform.addons_config[0].dns_cache_config[0].enabled == false
+    error_message = "NodeLocal DNSCache must be off, because the network policies allow DNS to kube-dns pods."
+  }
+
+  assert {
     condition     = length(google_container_node_pool.system.node_config[0].taint) == 0
     error_message = "The system pool must not taint its nodes."
   }
