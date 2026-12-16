@@ -241,7 +241,8 @@ The address is a note of the Keycloak session, set when the session reaches the 
 Keycloak takes a person's sign-in time from the `auth_time` of the provider's identity token, so the control service's [recent sign-in bound](#platform-operations) counts the last password entry at the provider.
 The provider's settings filter on that claim: Keycloak refuses every answer whose identity token carries no `auth_time`, for the console, the command line's device sign-in and the session gateways alike, whatever the authorization request carried.
 A fresh console sign-in sends `prompt=login` and a `max_age` of `control.recentSignInSeconds`, which Keycloak forwards to the provider, and Keycloak refuses the provider's answer when its `auth_time` is older.
-An administrator change or a decision therefore needs a password entry at the provider within the bound: a provider that ignores `prompt=login` and `max_age` ends the fresh sign-in with an error, and a browser that removes them from the request gets the old `auth_time`, which the control service refuses.
+An administrator change or a decision therefore needs a password entry at the provider within the bound: a provider that ignores `prompt=login` and `max_age` ends the fresh sign-in with an error once its last authentication is older than the bound, and a browser that removes them from the request gets the old `auth_time`, which the control service refuses.
+The bound follows the provider's clock; the control service also refuses an `auth_time` more than a minute ahead of its own clock.
 
 #### Sign-Out
 
@@ -352,7 +353,6 @@ unset -f admin
 kill %1
 rm platform-ca.crt
 ```
-
 
 ### Control Service
 
@@ -1678,5 +1678,6 @@ Some tests and steps run only on kind:
 
 The stage `identity-provider` runs `tests/cluster/test_identity_provider.py` on an installation of its own with `tests/cluster/values-identity-provider.yaml` after the fixtures and the cluster's values.
 The file names a synthetic institution as the provider and describes the Secret with its client secret, which the operator creates before the installation.
-The test creates the institution as the realm `synthetic-institution` of the platform's own Keycloak, signs a named administrator, a group member and a person without a project in through it, and checks the administrator role and `provider_email` in the control service's tokens, that the person without a project sees none, that the password and profile actions show no form and, with a `keycloak.url`, that the public route serves the sign-in.
-It removes the realm and the accounts afterwards, and on an installation without a provider it skips every test.
+The stage runs by hand on that installation, and its last test runs `helm upgrade` on the release, which the chart refuses.
+The test creates the institution as the realm `synthetic-institution` of the platform's own Keycloak, signs a named administrator, a group member and a person without a project in through it, and checks the administrator role and `provider_email` in the control service's tokens, the loss of the role after leaving the group, that the person without a project sees none, that the password and profile actions show no form, a fresh sign-in at the provider, the command line's device sign-in, that an answer without `auth_time` is refused, the refusal of an upgrade that changes the provider and, with a `keycloak.url`, that the public route serves the sign-in.
+It removes the realm and the accounts afterwards, also those that an interrupted run left behind, and on an installation without a provider it skips every test.
