@@ -321,6 +321,9 @@ SPDX-License-Identifier: MIT
 **Server-sent events (SSE)**
 : A one-way HTTP event stream from the gateway to an interface; Heartwood reconnects using an explicit event cursor.
 
+**Service account impersonation**
+: A Google Cloud mechanism in which a signed-in account that holds the Service Account Token Creator role on a service account obtains short-lived credentials of that service account, so no service account key is needed.
+
 **SHA-256**
 : A cryptographic hash function Heartwood uses to verify that model files and other artifacts have not changed.
 

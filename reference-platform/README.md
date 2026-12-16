@@ -22,11 +22,11 @@ It is kept apart from the Heartwood application packages under `packages/`.
 | `cluster/` | kind cluster fixture: configuration, creation and deletion scripts, the network policy controls and the chart installation script |
 | `images/funnel/` | Build of the Funnel image: `funnel.json` with the pinned source and its recorded patches, the patches and the `Dockerfile` |
 | `images/litellm/` | Docker build context for the platform proxy, based on the pinned non-root LiteLLM release |
-| `infrastructure/gke/` | OpenTofu configuration of the GKE cluster; see its [README](infrastructure/gke/README.md) |
+| `infrastructure/gke/` | OpenTofu configuration of the GKE cluster and the spend limit function of its project; see its [README](infrastructure/gke/README.md) |
 | `services/` | Python project `heartwood-reference-platform` with its own `pyproject.toml` and `uv.lock`; package `heartwood_platform` in `src/`, service and chart template tests in `tests/`, and the `Dockerfile` of the platform services image |
 | `tests/cluster/` | Tests that run against a cluster with the chart installed |
 | `tests/gateway/` | Tests that run a Heartwood gateway against the platform services in one process, in the application workspace |
-| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, and `publish_images.py`, which publishes the platform images and pins them in chart values |
+| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, `publish_images.py`, which publishes the platform images and pins them in chart values, and `gke_project.py`, which prepares a Google Cloud project for the GKE configuration and reports its cost |
 
 ## Separation Rules
 
