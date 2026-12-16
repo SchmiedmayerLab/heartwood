@@ -14,7 +14,7 @@ This OpenTofu configuration defines the Google Kubernetes Engine (GKE) cluster f
 It holds every cloud-specific setting of that deployment.
 
 Continuous integration checks it offline with `tofu fmt -check`, `tofu validate` and `tofu test`, which contact no cloud provider.
-The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool, pod process limit, Gateway address and the absence of service account keys.
+The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool, pod process limit, Gateway address, DNS records, DNS-01 identity and the absence of service account keys.
 `../../tools/gke_project.py` prepares a project for this configuration and reports its cost.
 Its tests and the tests of the spend limit function in `spend-limit/` run against simulated Google Cloud interfaces.
 
@@ -32,12 +32,14 @@ Its tests and the tests of the spend limit function in `spend-limit/` run agains
 | GPU node pool | `g2-standard-8` spot nodes with one NVIDIA L4 GPU each, autoscaled from zero to one; GKE installs the driver, and on the Ubuntu image with Secure Boot GKE installed it and `nvidia-smi` reported an NVIDIA L4; the pool taints its nodes with `nvidia.com/gpu=present:NoSchedule`; the worker and the executor of a GPU task both run on one node of the pool, because they share the task's ReadWriteOnce workspace claim. An executor that does not fit on its worker's node waits there, and the autoscaler cannot help, because a new node does not satisfy the affinity. With `gpu_node_count_max` above 1, the worker of a second GPU task can land on a node whose GPU is in use, and its executor then waits for that GPU. Spot capacity is per zone: an attempt to create a spot L4 node in the cluster's zone has failed because the zone had no capacity, and the pool then stays without a node until capacity returns |
 | Pod process limit | The kubelet of both node pools limits each pod to `pod_pids_limit` processes, 4096 by default |
 | Gateway address | Reserved regional external address `CLUSTER-gateway`, which the load balancer of the Envoy Gateway data plane uses; `install-prerequisites.sh --load-balancer` gives it to the data plane Service |
+| DNS records | With `dns_zone`, A records in that Cloud DNS zone for `dns_name`, `id.<dns_name>` and `*.sessions.<dns_name>`, each with the Gateway address |
+| DNS-01 identity | With `dns_zone`, the service account `CLUSTER-dns01` with `roles/dns.admin` on that zone only, which the Kubernetes service account `cert-manager/cert-manager` uses through Workload Identity to answer the DNS-01 challenges of the platform's certificate |
 | Node identity | Dedicated service account with the role `roles/container.defaultNodeServiceAccount` only |
 | Access | Nodes have public addresses; the control plane endpoint accepts authenticated requests from any address |
 | APIs | Compute Engine and Kubernetes Engine, left enabled on removal |
 
 The configuration creates no service account keys.
-Variables in `variables.tf` set the project, region, zone, cluster name, machine types, autoscaler bounds and pod process limit.
+Variables in `variables.tf` set the project, region, zone, cluster name, machine types, autoscaler bounds, pod process limit, and the optional DNS zone and name.
 The chart values for this cluster are in `../../chart/heartwood-platform/values-gke.yaml`.
 
 ## Prerequisites

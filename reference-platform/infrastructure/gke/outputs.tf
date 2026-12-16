@@ -38,3 +38,8 @@ output "pod_pids_limit" {
   description = "Maximum number of processes in one pod that the kubelet of every node enforces."
   value       = var.pod_pids_limit
 }
+
+output "dns01_service_account" {
+  description = "Email of the service account that answers DNS-01 challenges in dns_zone, or an empty string without a zone."
+  value       = try(google_service_account.dns01[0].email, "")
+}
