@@ -228,7 +228,7 @@ class Console:
         return self.client.post(path, content=json.dumps(body), headers=sent)
 
 
-def _console(directory: Path, *, maximum: int = 1000) -> Console:
+def _console(directory: Path, *, maximum: int = 1000, fresh_max_age: int = 0) -> Console:
     static = directory / "static"
     (static / "assets").mkdir(parents=True)
     (static / "console.html").write_text("<!doctype html><title>Heartwood</title>")
@@ -254,6 +254,7 @@ def _console(directory: Path, *, maximum: int = 1000) -> Console:
         origin=ORIGIN,
         control_audience="heartwood-control",
         maximum=maximum,
+        fresh_max_age=fresh_max_age,
         clock=clock,
     )
     application = create_app(
@@ -324,6 +325,19 @@ def test_a_fresh_sign_in_asks_for_the_password_and_other_values_are_refused(
     assert query["max_age"] == ["0"]
     assert query["prompt"] == ["login"]
     assert console.client.get("/oauth/sign-in", params={"fresh": "yes"}).status_code == 400
+
+
+def test_a_fresh_sign_in_through_a_provider_allows_its_password_entry_a_short_age(
+    tmp_path: Path,
+) -> None:
+    # Keycloak refuses the provider's answer when its auth_time is older than max_age, and
+    # max_age=0 would refuse every answer that takes a second.
+    console = _console(tmp_path, fresh_max_age=60)
+    started = console.client.get("/oauth/sign-in", params={"fresh": "1"})
+    query = parse_qs(urlsplit(started.headers["location"]).query)
+    assert (query["max_age"], query["prompt"]) == (["60"], ["login"])
+    started = console.client.get("/oauth/sign-in")
+    assert "max_age" not in parse_qs(urlsplit(started.headers["location"]).query)
 
 
 def test_the_callback_sets_a_strict_session_cookie_without_lifetime(console: Console) -> None:

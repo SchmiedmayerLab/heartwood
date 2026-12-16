@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -101,10 +102,14 @@ def test_without_a_provider_the_realm_keeps_local_accounts_and_password_sign_in(
         "audience"
     ]
     assert "identity_provider" not in _control(objects)
+    console = json.loads(
+        _named(objects, "ConfigMap", "heartwood-console")["data"]["configuration.json"]
+    )
+    assert "fresh_sign_in_max_age" not in console
     pod = _keycloak(objects)
     names = {variable["name"] for variable in pod["containers"][0]["env"]}
-    assert not names & {"KC_VAULT", "KC_VAULT_DIR"}
-    assert "vault" not in {volume["name"] for volume in pod["volumes"]}
+    assert not names & {"KC_VAULT", "KC_VAULT_DIR", "KC_TRUSTSTORE_PATHS"}
+    assert not {"vault", "platform-ca"} & {volume["name"] for volume in pod["volumes"]}
     if extra:
         assert not any("/broker/" in match["path"]["value"] for match in _routed(objects))
 
@@ -129,17 +134,128 @@ def test_a_provider_replaces_local_accounts_and_every_password_form(
         ("auth-cookie", "ALTERNATIVE"),
         ("identity-provider-redirector", "ALTERNATIVE"),
     ]
+    # A first sign-in shows no form, so nobody enters an address that another person's
+    # first sign-in would then collide with.
     first = flows["heartwood first broker login"]["authenticationExecutions"]
     assert [(e["authenticator"], e["requirement"]) for e in first] == [
-        ("idp-review-profile", "REQUIRED"),
         ("idp-create-user-if-unique", "REQUIRED"),
     ]
     configs = {config["alias"]: config["config"] for config in realm["authenticatorConfig"]}
     assert configs[browser[1]["authenticatorConfig"]] == {"defaultProvider": "example"}
-    assert configs[first[0]["authenticatorConfig"]] == {"update.profile.on.first.login": "missing"}
-    assert configs[first[1]["authenticatorConfig"]] == {
+    assert configs[first[0]["authenticatorConfig"]] == {
         "require.password.update.after.registration": "false"
     }
+
+
+# The required actions that Keycloak 26.8 registers in a new realm, which kc_action
+# could otherwise open for any account.
+_REQUIRED_ACTIONS = {
+    "VERIFY_EMAIL",
+    "UPDATE_PROFILE",
+    "CONFIGURE_TOTP",
+    "UPDATE_PASSWORD",
+    "TERMS_AND_CONDITIONS",
+    "delete_account",
+    "delete_credential",
+    "update_user_locale",
+    "UPDATE_EMAIL",
+    "CONFIGURE_RECOVERY_AUTHN_CODES",
+    "webauthn-register",
+    "webauthn-register-passwordless",
+    "VERIFY_PROFILE",
+    "idp_link",
+}
+
+
+def test_a_provider_disables_every_required_action(brokered: list[dict[str, Any]]) -> None:
+    actions = _realm(brokered)["requiredActions"]
+    assert {action["alias"] for action in actions} == _REQUIRED_ACTIONS
+    assert all(action["providerId"] == action["alias"] for action in actions)
+    assert not [action for action in actions if action["enabled"] or action["defaultAction"]]
+
+
+def test_a_provider_needs_a_realm_without_verification_mail() -> None:
+    result = _run("--values", str(_PROVIDER), "--set", "keycloak.verifyEmail=true")
+    assert result.returncode != 0
+    assert "keycloak.verifyEmail must be false" in result.stderr
+
+
+def test_the_console_carries_the_administrators_role_by_an_explicit_scope_mapping(
+    brokered: list[dict[str, Any]],
+) -> None:
+    realm = _realm(brokered)
+    (console,) = [c for c in realm["clients"] if c["clientId"] == "heartwood-console"]
+    assert console["fullScopeAllowed"] is False
+    assert realm["scopeMappings"] == [{"client": "heartwood-console", "roles": [_ROLE]}]
+
+
+def test_the_realm_and_the_control_service_share_the_longest_sign_in() -> None:
+    objects = _render("--values", str(_PROVIDER), "--set", "keycloak.sessionMaxSeconds=7200")
+    assert _realm(objects)["ssoSessionMaxLifespan"] == 7200
+    assert _control(objects)["identity_provider"]["role_lifetime_seconds"] == 7200
+    # Without a provider the realm keeps Keycloak's default.
+    assert "ssoSessionMaxLifespan" not in _realm(_render())
+
+
+@pytest.mark.parametrize(
+    ("domains", "matching", "other"),
+    [
+        ([], ["a@example.test", "b@elsewhere.test"], ["", "\n"]),
+        (
+            ["example.test", "dept.example.test"],
+            ["a@example.test", "A@Dept.Example.Test"],
+            ["a@exampleXtest", "a@sub.example.test", "a@example.test.evil", "@example.test"],
+        ),
+    ],
+)
+def test_only_addresses_in_the_named_domains_reach_the_control_service(
+    domains: list[str], matching: list[str], other: list[str]
+) -> None:
+    objects = _render(
+        "--values",
+        str(_PROVIDER),
+        "--set-json",
+        f"keycloak.identityProvider.emailDomains={json.dumps(domains)}",
+    )
+    (note,) = [
+        m for m in _realm(objects)["identityProviderMappers"] if m["name"] == "provider email"
+    ]
+    (claim,) = json.loads(note["config"]["claims"])
+    assert claim["key"] == "email"
+    # Keycloak matches the whole value with Java's String.matches; these patterns read the
+    # same in Python.
+    pattern = re.compile(claim["value"])
+    assert all(pattern.fullmatch(address) for address in matching)
+    assert not any(pattern.fullmatch(address) for address in other)
+
+
+def test_a_provider_without_any_administrator_is_refused() -> None:
+    result = _run(
+        "--values",
+        str(_PROVIDER),
+        "--set-json",
+        "keycloak.identityProvider.administrators.values=[]",
+        "--set-json",
+        "keycloak.identityProvider.administratorGroups.values=[]",
+        "--set-json",
+        "control.administrators=[]",
+    )
+    assert result.returncode != 0
+    assert "keycloak.identityProvider needs an administrator" in result.stderr
+    # Named in control.administrators alone suffices.
+    assert (
+        _run(
+            "--values",
+            str(_PROVIDER),
+            "--set-json",
+            "keycloak.identityProvider.administrators.values=[]",
+            "--set-json",
+            "keycloak.identityProvider.administratorGroups.values=[]",
+            "--set-json",
+            'control.administrators=["6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001"]',
+        ).returncode
+        == 0
+    )
 
 
 def test_the_provider_signs_in_with_pkce_and_its_secret_from_the_vault(
@@ -168,8 +284,13 @@ def test_the_provider_signs_in_with_pkce_and_its_secret_from_the_vault(
     assert config["defaultScope"] == "openid profile email entitlements"
     assert config["syncMode"] == "FORCE"
     assert config["disableUserInfo"] == "false"
-    # Keycloak forwards no max_age, whose auth_time check would refuse a fresh sign-in.
-    assert config["passMaxAge"] == "false"
+    # Keycloak takes the sign-in time from the provider, forwards a fresh sign-in's
+    # max_age and refuses an answer whose auth_time is older or absent.
+    assert config["passMaxAge"] == "true"
+    console = json.loads(
+        _named(brokered, "ConfigMap", "heartwood-console")["data"]["configuration.json"]
+    )
+    assert console["fresh_sign_in_max_age"] == 60
 
     pod = _keycloak(brokered)
     env = {variable["name"]: variable.get("value") for variable in pod["containers"][0]["env"]}
@@ -182,6 +303,10 @@ def test_the_provider_signs_in_with_pkce_and_its_secret_from_the_vault(
     }
     (mount,) = [m for m in pod["containers"][0]["volumeMounts"] if m["name"] == "vault"]
     assert mount == {"name": "vault", "mountPath": "/opt/keycloak/vault", "readOnly": True}
+    # Keycloak trusts the platform CA in addition to its default authorities.
+    assert env["KC_TRUSTSTORE_PATHS"] == "/opt/keycloak/conf/platform-ca/ca.crt"
+    (ca,) = [volume for volume in pod["volumes"] if volume["name"] == "platform-ca"]
+    assert ca["configMap"] == {"name": "platform-ca"}
     # The chart renders no Secret of the provider; the operator creates it.
     assert not [
         item
@@ -229,6 +354,7 @@ def test_the_provider_grants_the_administrator_role_at_each_sign_in(
     assert _control(brokered)["identity_provider"] == {
         "administrator_role": _ROLE,
         "email_claim": "provider_email",
+        "role_lifetime_seconds": 36000,
     }
     note = mappers["provider email"]
     assert note["identityProviderMapper"] == "oidc-user-session-note-idp-mapper"
@@ -249,8 +375,10 @@ def test_the_public_route_adds_the_broker_paths_of_a_sign_in_alone(
 ) -> None:
     without = _routed(_render("--set", "keycloak.url=https://id.dev.example.test"))
     added = [match for match in _routed(brokered) if match not in without]
+    # The browser reaches each of them with GET alone: the redirector's redirect to the
+    # provider, the provider's answer in the query and Keycloak's own redirect.
     assert added == [
-        {"path": {"type": "Exact", "value": f"/realms/heartwood/broker/{path}"}}
+        {"path": {"type": "Exact", "value": f"/realms/heartwood/broker/{path}"}, "method": "GET"}
         for path in ("example/login", "example/endpoint", "after-first-broker-login")
     ]
     assert len(_routed(brokered)) == len(without) + len(added)
@@ -272,9 +400,30 @@ def test_the_public_route_adds_the_broker_paths_of_a_sign_in_alone(
         (("--set-json", 'keycloak.identityProvider.scopes=["profile"]'), "must include openid"),
         (("--set", "keycloak.identityProvider.alias=Example"), "alias"),
         (("--set", "keycloak.identityProvider.issuer=http://login.example.test"), "issuer"),
+        # Keycloak replaces ${...} in the realm file with its environment at import.
+        (
+            ("--set", "keycloak.identityProvider.clientId=${HEARTWOOD_CONSOLE_CLIENT_SECRET}"),
+            "clientId",
+        ),
+        (("--set", "keycloak.identityProvider.displayName=${HOME}"), "displayName"),
+        (
+            ("--set-json", 'keycloak.identityProvider.administratorGroups.values=["${HOME}"]'),
+            "administratorGroups",
+        ),
     ],
 )
 def test_an_incomplete_provider_is_refused(extra: tuple[str, ...], message: str) -> None:
     result = _run("--values", str(_PROVIDER), *extra)
     assert result.returncode != 0
     assert message in result.stderr
+
+
+def test_the_cluster_test_values_install_a_synthetic_institution() -> None:
+    values = (
+        Path(__file__).resolve().parents[2] / "tests" / "cluster" / "values-identity-provider.yaml"
+    )
+    objects = _render("--values", str(values))
+    (provider,) = _realm(objects)["identityProviders"]
+    assert provider["alias"] == "synthetic"
+    assert provider["config"]["issuer"].endswith("/realms/synthetic-institution")
+    assert _control(objects)["identity_provider"]["administrator_role"] == _ROLE

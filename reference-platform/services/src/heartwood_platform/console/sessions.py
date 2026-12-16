@@ -95,13 +95,18 @@ class Sessions:
         origin: str,
         control_audience: str,
         maximum: int = 1000,
+        fresh_max_age: int = 0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Keep at most ``maximum`` sessions of the console at ``origin``.
 
-        A new session beyond the bound ends the least recently used one.
+        A new session beyond the bound ends the least recently used one. ``fresh_max_age``
+        is the max_age of a fresh sign-in, in seconds: 0 for Keycloak's own password form,
+        and a short time when Keycloak forwards it to an identity provider, which has to
+        report a password entry within it.
         """
         self._keycloak = keycloak
+        self._fresh_max_age = fresh_max_age
         self._redirect_uri = f"{origin}{CALLBACK_PATH}"
         self._control_audience = control_audience
         self._maximum = maximum
@@ -140,9 +145,9 @@ class Sessions:
             "code_challenge_method": "S256",
         }
         if fresh:
-            # Keycloak forwards prompt to an identity provider that it delegates sign-in
-            # to, which then asks for the password too; it forwards no max_age.
-            parameters["max_age"] = "0"
+            # Keycloak forwards both to an identity provider that it delegates sign-in to,
+            # and refuses the provider's answer when its auth_time is older than max_age.
+            parameters["max_age"] = str(self._fresh_max_age)
             parameters["prompt"] = "login"
         return self._keycloak.authorization_url(parameters), sealed.decode()
 

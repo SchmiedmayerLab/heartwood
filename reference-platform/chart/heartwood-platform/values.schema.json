@@ -312,32 +312,32 @@
             "displayName": {
               "type": "string",
               "maxLength": 255,
-              "pattern": "^[^\\p{Cc}\\p{Cf}\\p{Cs}]*$"
+              "pattern": "^[^\\p{Cc}\\p{Cf}\\p{Cs}${}]*$"
             },
             "issuer": {
               "type": "string",
-              "pattern": "^(https://[^\\s/?#]+(/[^\\s?#]*)?)?$"
+              "pattern": "^(https://[^\\s/?#${}]+(/[^\\s?#${}]*)?)?$"
             },
             "authorizationUrl": {
               "type": "string",
-              "pattern": "^(https://[^\\s/?#]+(/[^\\s?#]*)?)?$"
+              "pattern": "^(https://[^\\s/?#${}]+(/[^\\s?#${}]*)?)?$"
             },
             "tokenUrl": {
               "type": "string",
-              "pattern": "^(https://[^\\s/?#]+(/[^\\s?#]*)?)?$"
+              "pattern": "^(https://[^\\s/?#${}]+(/[^\\s?#${}]*)?)?$"
             },
             "userInfoUrl": {
               "type": "string",
-              "pattern": "^(https://[^\\s/?#]+(/[^\\s?#]*)?)?$"
+              "pattern": "^(https://[^\\s/?#${}]+(/[^\\s?#${}]*)?)?$"
             },
             "jwksUrl": {
               "type": "string",
-              "pattern": "^(https://[^\\s/?#]+(/[^\\s?#]*)?)?$"
+              "pattern": "^(https://[^\\s/?#${}]+(/[^\\s?#${}]*)?)?$"
             },
             "clientId": {
               "type": "string",
               "maxLength": 255,
-              "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}]*$"
+              "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}]*$"
             },
             "clientSecretName": {
               "type": "string",
@@ -348,7 +348,7 @@
               "uniqueItems": true,
               "items": {
                 "type": "string",
-                "pattern": "^[\\x21\\x23-\\x5b\\x5d-\\x7e]+$"
+                "pattern": "^[\\x21\\x23\\x25-\\x5b\\x5d-\\x7a\\x7c\\x7e]+$"
               }
             },
             "administrators": {
@@ -363,7 +363,7 @@
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 255,
-                  "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}]+$"
+                  "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}]+$"
                 },
                 "values": {
                   "type": "array",
@@ -372,7 +372,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 255,
-                    "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}]([^\\p{Cc}\\p{Cf}\\p{Cs}]*[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}])?$"
+                    "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}]([^\\p{Cc}\\p{Cf}\\p{Cs}${}]*[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}])?$"
                   }
                 }
               }
@@ -389,7 +389,7 @@
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 255,
-                  "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}]+$"
+                  "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}]+$"
                 },
                 "values": {
                   "type": "array",
@@ -398,12 +398,25 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 255,
-                    "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}]([^\\p{Cc}\\p{Cf}\\p{Cs}]*[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}])?$"
+                    "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}]([^\\p{Cc}\\p{Cf}\\p{Cs}${}]*[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}])?$"
                   }
                 }
               }
+            },
+            "emailDomains": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+              }
             }
           }
+        },
+        "sessionMaxSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 2592000
         }
       }
     },

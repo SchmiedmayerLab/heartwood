@@ -65,6 +65,20 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "heartwood.labels" . | nindent 4 }}
+{{- /*
+Keycloak imports the realm only when it does not exist, so an identity provider set,
+changed or removed on an installation whose realm was imported would not reach Keycloak
+while the control service already follows the new values. The realm file of the previous
+installation names the provider it was imported with.
+*/}}
+{{- with lookup "v1" "ConfigMap" .Release.Namespace "keycloak-realm" }}
+{{- $imported := (index (index .data "heartwood-realm.json" | fromJson) "identityProviders") | default list }}
+{{- $previous := "" }}
+{{- range $imported }}{{ $previous = .alias }}{{ end }}
+{{- if ne $previous $.Values.keycloak.identityProvider.alias }}
+{{- fail (printf "the Keycloak realm was imported with the identity provider %q and these values name %q; Keycloak keeps an imported realm, so changing the identity provider needs a new Keycloak database: delete the PostgreSQL volume claim and the ConfigMap keycloak-realm, or uninstall, before installing again" $previous $.Values.keycloak.identityProvider.alias) }}
+{{- end }}
+{{- end }}
 data:
   heartwood-realm.json: |
     {{- include "heartwood.realm" . | nindent 4 }}
@@ -181,6 +195,11 @@ spec:
               value: file
             - name: KC_VAULT_DIR
               value: /opt/keycloak/vault
+            # Keycloak also trusts the platform CA for its calls to the provider, so a
+            # provider in the cluster, such as the synthetic one of the cluster tests,
+            # can serve a certificate of the platform CA.
+            - name: KC_TRUSTSTORE_PATHS
+              value: /opt/keycloak/conf/platform-ca/ca.crt
             {{- end }}
           ports:
             - name: https
@@ -218,6 +237,9 @@ spec:
             - name: vault
               mountPath: /opt/keycloak/vault
               readOnly: true
+            - name: platform-ca
+              mountPath: /opt/keycloak/conf/platform-ca
+              readOnly: true
             {{- end }}
       volumes:
         - name: realm
@@ -238,6 +260,9 @@ spec:
             items:
               - key: client-secret
                 path: heartwood_identity-provider-client-secret
+        - name: platform-ca
+          configMap:
+            name: platform-ca
         {{- end }}
         {{- end }}
 ---
@@ -337,8 +362,9 @@ spec:
 # sign-in and sign-out, the device sign-in of the command line and the discovery of the
 # clients use, in the realm heartwood: the OpenID Connect endpoints, the login forms and
 # their actions, the device verification page, the discovery document and the theme
-# files, and with an identity provider the three broker paths of a sign-in there: the
-# redirect to the provider, the provider's redirect back and the end of a first sign-in.
+# files, and with an identity provider the three broker paths of a sign-in there, for
+# GET alone: the redirect to the provider, the provider's redirect back and the end of a
+# first sign-in.
 # The administration console, the admin API, the realm master, the account console,
 # client registration and the broker's other paths stay unreachable from outside the
 # cluster.
@@ -379,12 +405,15 @@ spec:
         - path:
             type: Exact
             value: /realms/heartwood/broker/{{ . }}/login
+          method: GET
         - path:
             type: Exact
             value: /realms/heartwood/broker/{{ . }}/endpoint
+          method: GET
         - path:
             type: Exact
             value: /realms/heartwood/broker/after-first-broker-login
+          method: GET
         {{- end }}
       backendRefs:
         - group: ""

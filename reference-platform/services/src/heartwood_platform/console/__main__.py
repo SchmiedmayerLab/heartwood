@@ -63,6 +63,10 @@ class Settings(_Settings):
     # The built console page: console.html, its assets and its icon.
     static_directory: Path
     maximum_sessions: int = Field(default=1000, ge=1, le=100_000)
+    # The max_age of a fresh sign-in: 0 for Keycloak's own password form, and a short
+    # time within which an identity provider that Keycloak delegates sign-in to must
+    # report a password entry.
+    fresh_sign_in_max_age: int = Field(default=0, ge=0, le=900)
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
@@ -115,6 +119,7 @@ def build(settings: Settings) -> ASGIApp:
         origin=settings.origin,
         control_audience=settings.control.audience,
         maximum=settings.maximum_sessions,
+        fresh_max_age=settings.fresh_sign_in_max_age,
     )
     control = httpx.Client(
         base_url=settings.control.url, verify=verify, timeout=60.0, follow_redirects=False

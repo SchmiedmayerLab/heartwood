@@ -16,7 +16,12 @@ and no role.
 {{- $keycloak := dict "url" "https://keycloak:8443" "issuer" (include "heartwood.issuer" .) "realm" "heartwood" "client_id" "heartwood-console" "client_secret_file" "/etc/heartwood-console/keycloak/client-secret" "command_line_client" "heartwood-cli" -}}
 {{- $control := dict "url" "https://heartwood-control:8443" "audience" "heartwood-control" -}}
 {{- $tls := dict "certificate_file" "/etc/heartwood-console/tls/tls.crt" "key_file" "/etc/heartwood-console/tls/tls.key" -}}
-{{- dict "origin" (printf "https://%s" (include "heartwood.consoleHost" .)) "keycloak" $keycloak "control" $control "ca_file" "/etc/heartwood-console/platform-ca/ca.crt" "tls" $tls "static_directory" "/opt/heartwood-platform/console" | toPrettyJson -}}
+{{- $configuration := dict "origin" (printf "https://%s" (include "heartwood.consoleHost" .)) "keycloak" $keycloak "control" $control "ca_file" "/etc/heartwood-console/platform-ca/ca.crt" "tls" $tls "static_directory" "/opt/heartwood-platform/console" -}}
+{{- /* Keycloak forwards a fresh sign-in's max_age to the identity provider and refuses an answer whose auth_time is older. */ -}}
+{{- if .Values.keycloak.identityProvider.alias -}}
+{{- $_ := set $configuration "fresh_sign_in_max_age" (include "heartwood.freshSignInSeconds" . | int) -}}
+{{- end -}}
+{{- $configuration | toPrettyJson -}}
 {{- end }}
 {{- $gateways := .Values.control.gateways -}}
 {{- $parent := $gateways.gateway -}}
