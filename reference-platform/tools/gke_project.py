@@ -661,7 +661,10 @@ class Setup:
             needed = list(CALLER_LIMIT_ROLES) if limit else []
             if survey.account_grants and not held.intersection(CALLER_ACCOUNT_ROLES):
                 needed.append(CALLER_ACCOUNT_ROLES[0])
-            if options.dns_zone is not None and not held.intersection(CALLER_ZONE_ROLES):
+            zone_grant_missing = options.dns_zone is not None and not _holds(
+                survey.zone_policy or {}, Grant(operator, DNS_ROLE)
+            )
+            if zone_grant_missing and not held.intersection(CALLER_ZONE_ROLES):
                 needed.append(CALLER_ZONE_ROLES[0])
             grants.extend(Grant(survey.member, role) for role in needed)
         survey.project_grants = [grant for grant in grants if not _holds(survey.policy, grant)]

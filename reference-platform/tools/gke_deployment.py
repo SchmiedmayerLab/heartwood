@@ -760,8 +760,8 @@ class Deployment:
             for item in inventory(options.project, self.gcloud).clusters
             if item.get("name") == cluster
         ]
-        # A cluster that is being created or deleted, or whose creation failed, holds no
-        # volume and no load balancer, and its API cannot serve the steps in the cluster.
+        # The API of a cluster that is being created or deleted, or that failed, cannot serve
+        # the steps in the cluster; the inventory at the end names what such a cluster leaves.
         status = str(running[0].get("status", "RUNNING")) if running else ""
         if running and status in ("PROVISIONING", "STOPPING", "ERROR"):
             self.out(f"The cluster {cluster} is {status}; the steps in the cluster are skipped.")

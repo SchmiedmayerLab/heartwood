@@ -1162,3 +1162,12 @@ def test_an_owner_or_security_admin_receives_no_dns_role() -> None:
         project = FakeProject(roles=(role,))
         assert _setup(project, dns_zone="heartwood", budget=None) == 0
         assert "roles/dns.admin" not in _granted(project, _CALLER)
+
+
+def test_a_caller_receives_no_dns_role_when_the_zone_grant_is_in_place() -> None:
+    project = FakeProject()
+    project.zones["heartwood"]["bindings"] = [{"role": "roles/dns.admin", "members": [_OPERATOR]}]
+
+    assert _setup(project, dns_zone="heartwood") == 0
+
+    assert "roles/dns.admin" not in _granted(project, _CALLER)
