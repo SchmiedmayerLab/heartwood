@@ -13,9 +13,8 @@ SPDX-License-Identifier: MIT
 This OpenTofu configuration defines the Google Kubernetes Engine (GKE) cluster for the reference platform.
 It holds every cloud-specific setting of that deployment.
 
-This configuration has not been applied to a Google Cloud project.
 Continuous integration checks it offline with `tofu fmt -check`, `tofu validate` and `tofu test`, which contact no cloud provider.
-The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool and the absence of service account keys.
+The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool, pod process limit and the absence of service account keys.
 `../../tools/gke_project.py` prepares a project for this configuration and reports its cost.
 Its tests and the tests of the spend limit function in `spend-limit/` run against simulated Google Cloud interfaces.
 
@@ -27,21 +26,22 @@ Its tests and the tests of the spend limit function in `spend-limit/` run agains
 | Network | Dedicated VPC network and subnet with secondary ranges for pods and services |
 | Network policy | Dataplane V2 (`ADVANCED_DATAPATH`), which enforces Kubernetes NetworkPolicy |
 | Workload identity | Workload Identity pool `PROJECT.svc.id.goog`; node pools expose the GKE metadata server to pods |
-| System node pool | `e2-standard-4` nodes, autoscaled from one to three |
-| GPU node pool | `g2-standard-8` spot nodes with one NVIDIA L4 GPU each, autoscaled from zero to one; GKE installs the driver; the pool taints its nodes with `nvidia.com/gpu=present:NoSchedule`; the worker and the executor of a GPU task both run on one node of the pool, because they share the task's ReadWriteOnce workspace claim. An executor that does not fit on its worker's node waits there, and the autoscaler cannot help, because a new node does not satisfy the affinity. With `gpu_node_count_max` above 1, the worker of a second GPU task can land on a node whose GPU is in use, and its executor then waits for that GPU |
+| System node pool | `e2-standard-4` nodes, autoscaled from one to three; the pool is created without nodes and receives its first node from the autoscaler within a few minutes |
+| GPU node pool | `g2-standard-8` spot nodes with one NVIDIA L4 GPU each, autoscaled from zero to one; GKE installs the driver; the pool taints its nodes with `nvidia.com/gpu=present:NoSchedule`; the worker and the executor of a GPU task both run on one node of the pool, because they share the task's ReadWriteOnce workspace claim. An executor that does not fit on its worker's node waits there, and the autoscaler cannot help, because a new node does not satisfy the affinity. With `gpu_node_count_max` above 1, the worker of a second GPU task can land on a node whose GPU is in use, and its executor then waits for that GPU. Spot L4 capacity in a single zone can be unavailable |
+| Pod process limit | The kubelet of both node pools limits each pod to `pod_pids_limit` processes, 4096 by default |
 | Node identity | Dedicated service account with the role `roles/container.defaultNodeServiceAccount` only |
 | Access | Nodes have public addresses; the control plane endpoint accepts authenticated requests from any address |
 | APIs | Compute Engine and Kubernetes Engine, left enabled on removal |
 
 The configuration creates no service account keys.
-Variables in `variables.tf` set the project, region, zone, cluster name, machine types and autoscaler bounds.
+Variables in `variables.tf` set the project, region, zone, cluster name, machine types, autoscaler bounds and pod process limit.
 The chart values for this cluster are in `../../chart/heartwood-platform/values-gke.yaml`.
 
 ## Prerequisites
 
 - OpenTofu 1.13 or later, the Google Cloud CLI (`gcloud`), Python 3.12 or later, and OpenSSL.
 - An existing Google Cloud project that is linked to a billing account, with quota for one spot NVIDIA L4 GPU in the chosen region.
-- A `gcloud` sign-in with Owner, or with Editor and Project IAM Admin, on that project. No role on the billing account is needed.
+- A `gcloud` sign-in of your own account with Owner, or with Editor and Project IAM Admin, on that project, without service account impersonation. No role on the billing account is needed.
 - Application default credentials from the same sign-in for OpenTofu: `gcloud auth application-default login`.
 
 ## Project Setup
@@ -59,14 +59,34 @@ The command shows the signed-in account, its roles, the billing account, the VMs
 It then:
 
 - enables the APIs that the configuration, the state bucket and the spend limit need;
-- creates the service account `heartwood-operator` and grants it `roles/container.admin`, `roles/compute.admin`, `roles/iam.serviceAccountAdmin`, `roles/iam.serviceAccountUser`, `roles/resourcemanager.projectIamAdmin`, `roles/serviceusage.serviceUsageAdmin`, `roles/logging.viewer`, `roles/dns.admin` and `roles/storage.admin` on the project, or `roles/owner` with `--owner`, and with the spend limit `roles/pubsub.publisher`, which lets it publish a test notification;
+- creates the operator service account `heartwood-operator` with the roles below;
 - creates the state bucket `gs://PROJECT-heartwood-state` in `us-central1` with object versioning, uniform bucket-level access and public access prevention;
-- sets up the spend limit described below;
-- shows the GPU and CPU quota of `us-central1`.
+- sets up the spend limit described below.
 
-When the signed-in account is not Owner, the command also grants it `roles/pubsub.admin` and `roles/run.admin` on the project, because connecting the budget to its topic and deploying the function set access policies, which Editor may not.
+The command lists every account, grant and resource it will add before it asks.
 It grants only the roles that are missing, enables only the APIs that are disabled, and creates only what does not exist, so a repeated run changes nothing that is in place.
 `--yes` skips the question.
+The command stops before any change when `gcloud` impersonates a service account, through `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` or the `auth/impersonate_service_account` property, because it runs as your own account.
+
+### Grants
+
+| Member | Role | Scope |
+|---|---|---|
+| `heartwood-operator` | `roles/container.admin`, `roles/compute.admin`, `roles/iam.serviceAccountAdmin`, `roles/iam.serviceAccountUser`, `roles/serviceusage.serviceUsageAdmin`, `roles/logging.viewer`, `roles/storage.objectAdmin` | Project |
+| `heartwood-operator` | `roles/resourcemanager.projectIamAdmin`, with a condition that allows granting and revoking only `roles/container.defaultNodeServiceAccount` | Project |
+| `heartwood-operator` | `roles/pubsub.publisher`, to publish a test notification, with the spend limit only | Project |
+| Signed-in account | `roles/iam.serviceAccountTokenCreator`, without `--encrypt-to` | `heartwood-operator` |
+| Signed-in account | `roles/pubsub.admin` and `roles/run.admin` with the spend limit, and `roles/iam.serviceAccountAdmin` for the bindings on service accounts, when it is not Owner | Project |
+| `heartwood-spend-limit` | `roles/container.clusterAdmin`, `roles/compute.instanceAdmin.v1`, `roles/run.invoker` | Project |
+| `heartwood-spend-limit-build` | `roles/cloudbuild.builds.builder` | Project |
+| Pub/Sub service agent of the project | `roles/iam.serviceAccountTokenCreator`, which projects created before April 2021 need for push deliveries | `heartwood-spend-limit` |
+
+The operator can create and change clusters, node pools, VMs, networks, disks and load balancers, create service accounts and act as them, enable APIs, read logs, and read and write objects in the project's buckets, which includes the OpenTofu state.
+It can grant and revoke only the GKE node role on the project.
+It cannot grant other project roles, create or delete buckets, change DNS zones, or change billing.
+
+The command reads only direct bindings of the signed-in account.
+An account that is Owner through a group, a folder or the organization still receives the three roles of its row, which add no access that Owner lacks.
 The command ends with a line that states whether the spend limit is active, and exits with a non-zero status when a requested spend limit is not active.
 
 ### Operator Credentials
@@ -109,7 +129,8 @@ openssl smime -decrypt -binary -inform PEM -in heartwood-gke-credentials.pem \
 OpenTofu reads the key from `GOOGLE_APPLICATION_CREDENTIALS=heartwood-gke-credentials.json`, and `gcloud auth activate-service-account --key-file=heartwood-gke-credentials.json` signs `gcloud` in with it.
 
 A service account key grants the service account's roles to whoever holds the file until the key is deleted.
-Keep it out of repositories and delete it with `--new-key` or in the console when it is no longer needed.
+Keep the certificate, the private transfer key and the decrypted key outside the repository checkout, and delete the service account key with `--new-key` or in the console when it is no longer needed.
+The command checks the output directory before it creates a key, and deletes a new key again when the encryption or the copy fails.
 
 ### Spend Limit
 
@@ -122,13 +143,21 @@ The command therefore connects a monthly budget to a function that suspends the 
 - The budget publishes its notifications to the Pub/Sub topic `heartwood-spend-limit`, which triggers the Cloud Run function `heartwood-spend-limit` in `us-central1`, deployed from `spend-limit/`.
 - Once a notification reports a cost at or above the budget amount, the function disables autoscaling on every GKE node pool, resizes it to zero and stops every other running VM.
   It skips Autopilot clusters, and VMs with a local SSD, whose data stopping would discard, and reports them in its log.
-  Clusters with node auto-provisioning can add nodes again.
-  A node pool or VM that was not suspended makes the invocation fail, so Pub/Sub delivers the notification again; a notification older than 30 minutes is ignored.
+  In a cluster with node auto-provisioning, the limit has no lasting effect, because GKE can create node pools again.
+  A VM in a managed instance group outside GKE is started again by its group.
+- GKE runs one operation at a time on a cluster, so the function first waits for the cluster's running operations.
+  A resize to zero that is still running counts as in progress.
+  A node pool or VM that was neither suspended nor in progress makes the invocation fail, so Pub/Sub delivers the notification again.
+  A notification older than 30 minutes is ignored.
 
 Cost data reaches the budget with a delay of several hours or more, so the suspension follows the limit with that delay and the cost at that time can exceed the amount.
 Clusters, persistent disks, reserved addresses, load balancers and Kubernetes objects are kept, and their cost continues after a suspension: the cluster management fee, the disks, the addresses and the forwarding rules.
 Data on the nodes themselves is lost with the nodes.
-To continue in a month in which the limit was reached, run the setup again with a higher `--budget` and scale the node pools up.
+After a suspension, autoscaling of the node pools stays disabled until `tofu apply` or a manual change enables it again.
+
+To continue in a month in which the limit was reached, run the setup again with a higher `--budget`.
+A notification that was sent before the budget was raised can still suspend the project for up to 30 minutes after it was sent, so wait that long before you resume.
+Then run `tofu apply`, which restores the autoscaling bounds of the node pools.
 
 `--no-budget` sets up no budget, topic or function and leaves an existing spend limit as it is.
 
