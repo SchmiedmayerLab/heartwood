@@ -147,7 +147,7 @@ tokens.
 {{- end -}}
 {{- end -}}
 {{- $alias := $values.alias -}}
-{{- $config := dict "syncMode" "FORCE" "clientAuthMethod" "client_secret_basic" "clientSecret" "${vault.identity-provider-client-secret}" "pkceEnabled" "true" "pkceMethod" "S256" "validateSignature" "true" "useJwksUrl" "true" "disableUserInfo" "false" "backchannelSupported" "false" "passMaxAge" "true" "filteredByClaim" "true" "claimFilterName" "auth_time" "claimFilterValue" "[0-9]+" "loginHint" "false" "acceptsPromptNoneForwardFromClient" "false" "defaultScope" (join " " $values.scopes) -}}
+{{- $config := dict "syncMode" "FORCE" "clientAuthMethod" "client_secret_basic" "clientSecret" "${vault.identity-provider-client-secret}" "pkceEnabled" "true" "pkceMethod" "S256" "validateSignature" "true" "useJwksUrl" "true" "disableUserInfo" "false" "backchannelSupported" "false" "passMaxAge" "true" "filteredByClaim" "true" "claimFilterName" "auth_time" "claimFilterValue" "[0-9]{1,10}" "loginHint" "false" "acceptsPromptNoneForwardFromClient" "false" "defaultScope" (join " " $values.scopes) -}}
 {{- range $name := list "issuer" "authorizationUrl" "tokenUrl" "userInfoUrl" "jwksUrl" "clientId" -}}
 {{- $_ := set $config $name (required (printf "keycloak.identityProvider.%s is required with keycloak.identityProvider.alias" $name) (index $values $name)) -}}
 {{- end -}}
@@ -196,14 +196,12 @@ adds it after them.
 
 {{- /*
 Refuse a realm file whose identity provider settings differ from those of the installed
-realm file, the argument installed, which Keycloak imported and keeps. Arguments: context
-and installed.
+realm file, which Keycloak imported and keeps. Arguments: context; installed, the
+installed realm file; installedChart, the chart label of its ConfigMap, or empty.
 */ -}}
 {{- define "heartwood.importedRealm" -}}
 {{- $installed := .installed | default "{}" | fromJson -}}
 {{- $rendered := include "heartwood.realm" .context | fromJson -}}
-{{- $before := dict -}}
-{{- $after := dict -}}
 {{- $differing := list -}}
 {{- range $key := list "identityProviders" "identityProviderMappers" "authenticationFlows" "authenticatorConfig" "browserFlow" "requiredActions" "roles" "scopeMappings" "ssoSessionMaxLifespan" -}}
 {{- if ne (get $installed $key | toJson) (get $rendered $key | toJson) -}}
@@ -216,6 +214,6 @@ and installed.
 {{- if and .installedChart (ne .installedChart $chart) -}}
 {{- $cause = printf " The installed realm file comes from the chart %s and this one is %s, whose realm file may differ without a change of the values." .installedChart $chart -}}
 {{- end -}}
-{{- fail (printf "the realm file differs from the one that Keycloak imported, which Keycloak keeps, in %s: keycloak.identityProvider or keycloak.sessionMaxSeconds changed.%s To change the provider's settings, apply the change through Keycloak's admin API, delete the ConfigMap keycloak-realm and upgrade. To add or remove the identity provider, install anew: uninstall, delete the release's volume claims, which hold Keycloak's, LiteLLM's and the control service's data, and install again." (join ", " $differing) $cause) -}}
+{{- fail (printf "the realm file differs from the one that Keycloak imported, which Keycloak keeps, in %s: the values or the chart changed.%s To change the provider's settings, apply the change through Keycloak's admin API, delete the ConfigMap keycloak-realm and upgrade. To add or remove the identity provider, install anew: uninstall, delete the release's volume claims, which hold Keycloak's, LiteLLM's and the control service's data, and install again." (join ", " $differing) $cause) -}}
 {{- end -}}
 {{- end }}

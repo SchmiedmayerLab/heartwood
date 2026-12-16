@@ -364,12 +364,8 @@ spec:
 # sign-in and sign-out, the device sign-in of the command line and the discovery of the
 # clients use, in the realm heartwood: the OpenID Connect endpoints, the login forms and
 # their actions, the device verification page, the discovery document and the theme
-# files, and with an identity provider the three broker paths of a sign-in there, for
-# GET alone: the redirect to the provider, the provider's redirect back and the end of a
-# first sign-in.
-# The administration console, the admin API, the realm master, the account console,
-# client registration and the broker's other paths stay unreachable from outside the
-# cluster.
+# files. The administration console, the admin API, the realm master, the account
+# console and client registration stay unreachable from outside the cluster.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -404,6 +400,9 @@ spec:
             type: PathPrefix
             value: /resources
         {{- with $.Values.keycloak.identityProvider.alias }}
+        # The broker paths of a sign-in through the identity provider, for GET alone: the
+        # redirect to the provider, the provider's redirect back and the end of a first
+        # sign-in. The broker's other paths stay unreachable from outside the cluster.
         - path:
             type: Exact
             value: /realms/heartwood/broker/{{ . }}/login

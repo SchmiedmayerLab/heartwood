@@ -290,7 +290,7 @@ def test_the_provider_signs_in_with_pkce_and_its_secret_from_the_vault(
     # identity token has no auth_time, whatever the authorization request carried.
     assert config["passMaxAge"] == "true"
     assert (config["filteredByClaim"], config["claimFilterName"]) == ("true", "auth_time")
-    assert config["claimFilterValue"] == "[0-9]+"
+    assert config["claimFilterValue"] == "[0-9]{1,10}"
     # A fresh sign-in's max_age is the control service's recent sign-in bound.
     console = json.loads(
         _named(brokered, "ConfigMap", "heartwood-console")["data"]["configuration.json"]

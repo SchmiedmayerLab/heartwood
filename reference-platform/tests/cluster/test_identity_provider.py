@@ -215,6 +215,8 @@ def institution(
             }
         ],
     }
+    # A run that stopped before its cleanup leaves the realm and the accounts behind.
+    _remove(cluster, pod, administrator, accounts)
     status, answer = request(
         cluster, pod, "POST", f"{KEYCLOAK}/admin/realms", administrator(), realm
     )
@@ -222,21 +224,28 @@ def institution(
     try:
         yield accounts
     finally:
-        heartwood = f"{KEYCLOAK}/admin/realms/heartwood/users"
-        for name in accounts.passwords:
-            status, found = request(
-                cluster, pod, "GET", f"{heartwood}?username={name}&exact=true", administrator()
-            )
-            assert status == 200, found
-            for user in found:
-                status, answer = request(
-                    cluster, pod, "DELETE", f"{heartwood}/{user['id']}", administrator()
-                )
-                assert status == 204, answer
-        status, answer = request(
-            cluster, pod, "DELETE", f"{KEYCLOAK}/admin/realms/{INSTITUTION}", administrator()
+        _remove(cluster, pod, administrator, accounts)
+
+
+def _remove(
+    cluster: Cluster, pod: str, administrator: Callable[[], str], accounts: Institution
+) -> None:
+    """Delete the synthetic realm and the accounts that its sign-ins created, if present."""
+    heartwood = f"{KEYCLOAK}/admin/realms/heartwood/users"
+    for name in accounts.passwords:
+        status, found = request(
+            cluster, pod, "GET", f"{heartwood}?username={name}&exact=true", administrator()
         )
-        assert status == 204, answer
+        assert status == 200, found
+        for user in found:
+            status, answer = request(
+                cluster, pod, "DELETE", f"{heartwood}/{user['id']}", administrator()
+            )
+            assert status == 204, answer
+    status, answer = request(
+        cluster, pod, "DELETE", f"{KEYCLOAK}/admin/realms/{INSTITUTION}", administrator()
+    )
+    assert status in {204, 404}, answer
 
 
 @dataclass
@@ -537,6 +546,85 @@ def test_a_password_or_profile_action_shows_no_form(
     assert asked.browsed.pages == []
     assert not [url for _, url in asked.browsed.visited if "required-action" in url]
     assert parse_qs(urlsplit(asked.browsed.last).query)["kc_action_status"] == ["error"]
+
+
+def _drop_cookies_of_the_platform_realm(cluster: Cluster, pod: str, jar: str) -> None:
+    """Remove the realm heartwood's cookies from a jar, keeping the institution's session."""
+    result = cluster.kubectl("exec", f"--namespace={SESSIONS}", pod, "--", "cat", jar)
+    assert result.returncode == 0, result.stderr
+    kept = [
+        line
+        for line in result.stdout.splitlines()
+        if not (len(line.split("\t")) == 7 and line.split("\t")[2].startswith("/realms/heartwood"))
+    ]
+    written = cluster.kubectl(
+        "exec",
+        "--stdin",
+        f"--namespace={SESSIONS}",
+        pod,
+        "--",
+        "sh",
+        "-c",
+        f"cat > {jar}",
+        text_input="\n".join(kept) + "\n",
+    )
+    assert written.returncode == 0, written.stderr
+
+
+def test_a_new_keycloak_session_keeps_the_providers_authentication_time(
+    cluster: Cluster, pod: str, provider: Provider, institution: Institution
+) -> None:
+    first = _sign_in(cluster, pod, provider, institution, "newcomer")
+    try:
+        assert first.tokens is not None, first.browsed.visited
+        before = claims(_control_token(cluster, pod, first.tokens["access_token"]))
+        time.sleep(2)
+        # A new Keycloak session that the institution's live session signs in without a
+        # password, and without max_age or prompt.
+        _drop_cookies_of_the_platform_realm(cluster, pod, first.jar)
+        again = _sign_in(cluster, pod, provider, institution, "newcomer", jar=first.jar)
+    finally:
+        _forget(cluster, pod, first.jar)
+    assert again.tokens is not None, again.browsed.visited
+    after = claims(_control_token(cluster, pod, again.tokens["access_token"]))
+    assert after["auth_time"] == before["auth_time"]
+    assert after["iat"] > before["iat"]
+
+
+def test_an_answer_without_an_authentication_time_is_refused(
+    cluster: Cluster,
+    pod: str,
+    provider: Provider,
+    institution: Institution,
+    administrator: Callable[[], str],
+) -> None:
+    realm = f"{KEYCLOAK}/admin/realms/{INSTITUTION}"
+    status, clients = request(
+        cluster,
+        pod,
+        "GET",
+        f"{realm}/clients?clientId={provider.config['clientId']}",
+        administrator(),
+    )
+    assert status == 200, clients
+    (client,) = clients
+    status, scopes = request(cluster, pod, "GET", f"{realm}/client-scopes", administrator())
+    assert status == 200, scopes
+    (basic,) = [scope for scope in scopes if scope["name"] == "basic"]
+    # The scope basic puts auth_time into the synthetic realm's identity tokens.
+    default = f"{realm}/clients/{client['id']}/default-client-scopes/{basic['id']}"
+    status, answer = request(cluster, pod, "DELETE", default, administrator())
+    assert status == 204, answer
+    try:
+        refused = _sign_in(cluster, pod, provider, institution, "newcomer")
+        _forget(cluster, pod, refused.jar)
+    finally:
+        status, answer = request(cluster, pod, "PUT", default, administrator())
+        assert status == 204, answer
+    assert refused.tokens is None
+    assert refused.browsed.visited[-1][1].endswith(
+        f"/realms/heartwood/broker/{provider.alias}/endpoint"
+    )
 
 
 def test_a_fresh_sign_in_asks_the_provider_for_the_password_again(
