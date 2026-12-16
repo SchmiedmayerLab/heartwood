@@ -100,6 +100,12 @@ class HostedGatewaySettings(_Settings):
     data_url: str | None = Field(default=None, pattern=r"^https://[^/\s]+$")
     # The job service's HTTPS origin, whose job tools researchers may enable.
     jobs_url: str | None = Field(default=None, pattern=r"^https://[^/\s]+$")
+    # The HTTPS base URL at which gateways reach Keycloak's discovery document, tokens and
+    # keys when it differs from the issuer, such as the in-cluster address of a Keycloak
+    # whose issuer is public. Browsers still go to the issuer.
+    provider_url: str | None = Field(
+        default=None, max_length=2048, pattern=r"^https://[^/\s?#@]+(/[^\s?#]*)?$"
+    )
     worker: HostedWorkerSettings
     model_route: ModelRouteSettings
     # How often each gateway asks Keycloak whether the browser sign-ins in use still hold.
@@ -355,6 +361,11 @@ class HostedGateway:
                     "identity",
                     {
                         "issuer": self._issuer,
+                        **(
+                            {"provider_url": settings.provider_url}
+                            if settings.provider_url is not None
+                            else {}
+                        ),
                         "client_id": client_id,
                         "client_secret_file": f"{_DEPLOYMENT}/client-secret",
                         "actor_key_file": f"{_DEPLOYMENT}/actor-key",
