@@ -415,7 +415,7 @@ def test_a_repeated_operation_identifier_returns_the_existing_task(
 def test_urls_expire_shortly_after_the_task_needs_them(jobs: tuple[Jobs, TestClient]) -> None:
     service, client = jobs
     service.observe(client, "create_task", task())
-    assert service.objects.expiries == [("input", _DEADLINE + 300), ("output", _DEADLINE + 900)]
+    assert service.objects.expiries == [("input", _DEADLINE + 360), ("output", _DEADLINE + 960)]
 
 
 @pytest.mark.parametrize(
@@ -722,7 +722,7 @@ def test_failures_are_explained_without_passing_on_executor_logs(
     elif "download" in logs[0]:
         assert "input could not be downloaded" in text
     elif "scheduling timed out" in logs[0]:
-        assert "No node of the cluster could take the task's worker" in text
+        assert "The task's worker could not be scheduled on any node" in text
     else:
         assert "worker of the task was lost" in text
 

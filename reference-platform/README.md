@@ -915,7 +915,7 @@ Its inputs are project objects by DRS identifier `<dataset>.<file>`, read below 
 An identifier `<dataset>.<file>` names the object `datasets/<dataset>/<file>` of the project's bucket, where the data service stores the catalog's objects.
 The service holds one object store account for each project and gives the executor only presigned URLs for single objects.
 It checks that each input exists before it submits the task.
-An input URL expires 300 seconds after the start deadline, and an output URL 300 seconds after the start deadline plus the task's run time limit.
+An input URL expires 360 seconds after the start deadline, and an output URL 360 seconds after the start deadline plus the task's run time limit, which covers the service's wait for the executor's report of an unscheduled task and its next refresh.
 Task tags may not start with an underscore, which Funnel reads as instructions, or with `heartwood`; the service tags each task with `heartwood-operation` and its operation identifier.
 
 An operation belongs to the researcher who sent it: another member of the project can neither observe nor cancel it.
@@ -944,12 +944,12 @@ A proposal whose description or data scope is longer than 8192 characters is ref
 A reported state never moves back to an earlier one.
 A task starts when its Funnel worker runs, and `jobs.startDeadlineSeconds`, 600 by default, bounds the wait for it, including the time to add a node to an autoscaled pool.
 The worker pod requests no GPU, so on a new GPU node it starts once the node is ready; the executor, which requests the GPU, then waits for the node's GPU driver and device plugin, and that wait counts against the task's run time limit.
-The Funnel server fails a task whose worker pod no node has taken for that long, measured from the pod's condition `PodScheduled=False`, with its `Kubernetes.Timeout` and the system log `worker pod scheduling timed out`, and the service reports it as a task whose worker no node of the cluster could take before the start deadline.
+The Funnel server fails a task whose worker pod no node has taken for that long, measured from the pod's condition `PodScheduled=False`, with its `Kubernetes.Timeout` and the system log `worker pod scheduling timed out`, and the service reports that the task's worker could not be scheduled on any node before the start deadline, which also covers other causes of an unschedulable worker pod, such as a node selector that matches no pool, an untolerated taint or a workspace claim that cannot be bound.
 The Funnel server checks only the worker's pod; the worker reports the task as running once it dispatches the executor, so an executor that never gets a GPU keeps the task running until the service cancels it at the run time limit, with that limit as the reason.
 The service waits 60 seconds beyond the deadline for that report, two reconcile periods of the Funnel server, and then cancels a task that has not started for another reason, reporting that it did not start within the deadline plus those 60 seconds.
 It also cancels a task that runs longer than its run time limit, and reports each cancelled task as failed with the reason.
 The cluster autoscaler's events, such as `NotTriggerScaleUp` or `FailedScaleUp`, do not reach the report, because neither the job service nor the Funnel server may read events.
-A failure carries a fixed explanation: an exit code, a task that ran out of memory, a task killed with exit code 137 without an out-of-memory report, as when its pod is deleted or evicted, an input that could not be downloaded, an output that was not written, an image that could not be pulled, a task whose worker no node could take, or a lost worker.
+A failure carries a fixed explanation: an exit code, a task that ran out of memory, a task killed with exit code 137 without an out-of-memory report, as when its pod is deleted or evicted, an input that could not be downloaded, an output that was not written, an image that could not be pulled, a task whose worker could not be scheduled, or a lost worker.
 System logs and task output are not passed on, because system logs contain presigned URLs.
 
 The service reserves a project's compute budget through the `JobBudgets` interface, for the task's hard limits at submission, and settles the reservation by its holder, `job/<project>/<operation>`, with the task's run time when the task ends.
@@ -1199,7 +1199,8 @@ At its start LiteLLM charges every request that a stopped proxy left open the sa
 This relies on the single LiteLLM replica that the chart runs and replaces only after it stopped; two overlapping proxies would charge each other's running requests their worst case, which over-charges and never charges twice.
 `inference.requestTimeoutSeconds`, 600 by default, bounds each worker request from its admission to the last byte of its response; LiteLLM ends a request that reaches it, and also uses the value as the timeout of its model calls.
 `inference.connectTimeoutSeconds`, 5 by default, bounds each attempt of LiteLLM to establish a connection, including its TLS handshake, apart from the request timeout.
-An attempt that reaches it fails as a refused connection does, with HTTP 500 from LiteLLM, so a model backend whose network drops connection attempts fails within seconds; an established connection keeps the request timeout for the answer.
+An attempt that reaches it fails as a refused connection does, with HTTP 500 from LiteLLM; LiteLLM's router makes up to three attempts by default, with a short wait between them, so a request to a model backend whose network drops connection attempts fails after about three times the bound instead of three times the request timeout.
+An established connection keeps the request timeout for the answer.
 The platform's LiteLLM image applies the bound in LiteLLM's aiohttp transport, so it bounds every call through that transport, not only those to model backends, and a wait for a pooled connection that reaches its limit fails the same way.
 The transport carries the calls of the LiteLLM providers `openai`, `hosted_vllm`, `anthropic`, `bedrock`, `vertex_ai` and `gemini`, and the chart and the proxy at its start refuse a model of another provider, such as `aiohttp_openai`, which opens its own connections; each model names its provider as the prefix of its `model` parameter.
 The proxy also refuses to start without the value or with another transport.
@@ -1727,7 +1728,7 @@ It removes the realm and the accounts afterwards, also those that an interrupted
 
 `test_job_service.py::test_a_task_that_no_node_takes_is_reported_as_such` runs on an installation of its own with `tests/cluster/values-unschedulable-task.yaml` after the fixtures and the cluster's values, on kind or GKE.
 The file adds a label that no node carries to `gpu.nodeSelector` and sets `jobs.startDeadlineSeconds` to 30 seconds.
-The test submits a GPU task, whose worker pod no node can take, and expects the task to fail as one whose worker no node of the cluster could take.
+The test submits a GPU task, whose worker pod no node can take, and expects the task to fail as one whose worker could not be scheduled on any node.
 On any other installation it skips, and the other tests of `test_job_service.py` need GPU nodes, so run only this test there:
 
 ```bash

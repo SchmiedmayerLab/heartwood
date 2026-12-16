@@ -294,7 +294,7 @@ The [platform job operations](../operate/platform-contract.md#platform-job-opera
 The worker calls its model through the OpenShell supervisor, which replaces a placeholder with the session's LiteLLM key and sends the request to LiteLLM.
 The key lists the route's models and only the routes `/v1/chat/completions` and `/v1/models`, has a budget, and allows one request at a time.
 LiteLLM verifies in-cluster model runtimes against the platform CA and sends each runtime its API key, which the synthetic model and `llama-server` require.
-LiteLLM bounds the connection to a model backend apart from the time a model may take to answer, so an unreachable backend fails a request within seconds and with the same error whether the cluster network refuses the connection or drops it.
+LiteLLM bounds each attempt to connect to a model backend apart from the time a model may take to answer, so a request to an unreachable backend fails after its router's attempts of at most that bound each, with the same error whether the cluster network refuses the connection or drops it.
 The gateway lists models with a separate discovery key that may only list them.
 
 ### Estimates and Budgets

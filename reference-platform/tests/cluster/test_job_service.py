@@ -515,7 +515,7 @@ def test_a_task_that_no_node_takes_is_reported_as_such(
     failed = researcher.wait("other", operation, {"completed", "failed", "cancelled"}, 300)
     assert failed["status"] == "failed", failed
     assert any(
-        item.startswith("No node of the cluster could take the task's worker")
+        item.startswith("The task's worker could not be scheduled on any node")
         for item in failed["limitations"]
     ), failed
     assert not any("did not start within" in item for item in failed["limitations"]), failed

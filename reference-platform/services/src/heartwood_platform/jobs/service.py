@@ -74,12 +74,13 @@ OPERATION_TAG = "heartwood-operation"
 # Seconds after which a submission whose creation reply was lost and whose task cannot be
 # found counts as not accepted.
 SUBMISSION_GRACE_SECONDS = 120
-# Seconds that a presigned URL stays valid beyond the latest moment the task needs it.
-URL_MARGIN_SECONDS = 300
 # Seconds that the service waits beyond the start deadline for the executor's own report
 # that no node took the task's worker pod, two reconcile periods of the Funnel server,
 # before it cancels the task as not started.
 SCHEDULING_REPORT_SECONDS = 60
+# Seconds that a presigned URL stays valid beyond the start deadline: the wait for the
+# executor's report and up to 300 seconds until the service's next refresh cancels the task.
+URL_MARGIN_SECONDS = 300 + SCHEDULING_REPORT_SECONDS
 # The executor's system log of a task whose worker pod no node took within the start
 # deadline, the Funnel server's Kubernetes.Timeout.
 _UNSCHEDULED = "worker pod scheduling timed out"
@@ -311,8 +312,8 @@ def _outcome(view: TesTaskView) -> str | None:
             return "The worker of the task was lost."
         if _UNSCHEDULED in system:
             return (
-                "No node of the cluster could take the task's worker before the start "
-                "deadline, as when an autoscaled node pool added no node in time."
+                "The task's worker could not be scheduled on any node before the start "
+                "deadline, as when no node with the requested resources became available."
             )
         return "The executor reported a system error."
     if view.state == "PREEMPTED":
