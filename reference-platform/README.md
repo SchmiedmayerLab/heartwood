@@ -1420,7 +1420,10 @@ uv run python ../tests/cluster/run_stage.py platform --cluster-context "${contex
   --staging-image "${worker}" --output ../../test-results/gke/platform
 ```
 
-The stages are `platform`, `hosted`, `end-to-end`, `gateways` and `worker`, with the files of the workflow's stages, and `hosted-local-route`, the hosted stage's last step, which needs the local model route first:
+The stages `platform`, `hosted`, `end-to-end` and `gateways` run the test files of the workflow's stages.
+`worker` runs the two hosted worker tests that the workflow's worker stage runs to observe published images; the rest of that stage, [Worker Qualification](#worker-qualification), needs a kind cluster.
+Each stage writes to its own `--output` directory, because the reports are named after their files.
+`hosted-local-route` is the hosted stage's last step, which needs the local model route first:
 
 ```bash
 helm --kube-context "${context}" --namespace heartwood-platform upgrade heartwood-platform \
@@ -1440,6 +1443,7 @@ The hosted failure cases stop the local runtime, withdraw a session's model acce
 
 Some tests and steps run only on kind:
 
-- `test_gateway_lifetimes.py::test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_dispatch` stops the Funnel server and the job service with SIGSTOP from the kind node through `docker exec`. On GKE that needs a privileged pod, a debug container on the node or a login to the node, and the tests of a deployed platform use none of these; the test is skipped there with this reason.
+- `test_gateway_lifetimes.py::test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_dispatch` stops the Funnel server and the job service with SIGSTOP from the kind node through `docker exec`.
+  On GKE that needs a privileged pod, a debug container on the node or a login to the node, and the tests of a deployed platform use none of these; the test is skipped there with this reason.
 - The observation of published images, which `PUBLISHED_IMAGE_RECORD` enables, reads the image manifests from the content store of each kind node through `docker exec`.
 - [Worker Qualification](#worker-qualification) builds its images and pushes them to the kind cluster's registry.

@@ -12,7 +12,10 @@ status is non-zero when a file fails, collects no test or reaches its time limit
 --wrapper names a program that runs each pytest process, for example one that supplies
 fresh cluster credentials. The stages are those of the Kubernetes Qualification workflow;
 hosted-local-route is the hosted stage's last step, which needs the platform upgraded to
-the local model route first.
+the local model route first. The worker stage runs the two hosted worker tests that the
+workflow's worker stage runs to observe published images; the managed worker qualification
+of deploy/qualify-kubernetes-worker.py, the rest of that stage, needs a kind cluster. Units
+are named after their files, so each stage writes to its own output directory.
 
 Usage: python ../tests/cluster/run_stage.py STAGE --cluster-context CONTEXT --output DIRECTORY
 [--cluster-profile gke] [--staging-image IMAGE] [--time-limit SECONDS] [--wrapper PROGRAM]
@@ -29,6 +32,8 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from kube import PROFILES
 
 _TESTS = Path(__file__).resolve().parent
 _SERVICES = _TESTS.parents[1] / "services"
@@ -124,6 +129,17 @@ def command(unit: Unit, options: argparse.Namespace, output: Path) -> list[str]:
     return arguments
 
 
+def _stop(process: subprocess.Popen[bytes]) -> None:
+    """Interrupt a pytest process, which then tears down its fixtures and writes its report."""
+    for name, seconds in ((signal.SIGINT, 120), (signal.SIGTERM, 30), (signal.SIGKILL, None)):
+        os.killpg(process.pid, name)
+        try:
+            process.wait(timeout=seconds)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def run(unit: Unit, options: argparse.Namespace, output: Path) -> tuple[str, int]:
     """Run one unit within the time limit; return its outcome and its duration."""
     started = time.monotonic()
@@ -138,14 +154,13 @@ def run(unit: Unit, options: argparse.Namespace, output: Path) -> tuple[str, int
         try:
             code = process.wait(timeout=options.time_limit)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+            _stop(process)
             log.write(f"\nTIME LIMIT of {options.time_limit} seconds reached\n")
             return "time limit", round(time.monotonic() - started)
+        finally:
+            # Also when the runner itself is interrupted, so no test keeps changing the cluster.
+            if process.poll() is None:
+                _stop(process)
     # pytest exits with 0 when every test passed or was skipped, and 5 when it collected none.
     outcome = {0: "passed", 5: "no tests"}.get(code, f"failed ({code})")
     return outcome, round(time.monotonic() - started)
@@ -155,7 +170,7 @@ def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run one stage of the cluster tests.")
     parser.add_argument("stage", choices=STAGES)
     parser.add_argument("--cluster-context", required=True)
-    parser.add_argument("--cluster-profile", choices=("kind", "gke"), default="kind")
+    parser.add_argument("--cluster-profile", choices=PROFILES, default="kind")
     parser.add_argument("--staging-image", help="an image of sessions.stagingImages")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--time-limit", type=int, default=3600, help="seconds per file")

@@ -17,7 +17,7 @@ from kube import Cluster, require_refusal, without_node_topology
 from test_hosted_gateways import changed_annotation_values
 from test_hosted_worker import synthetic_models
 from test_job_service import GpuNodes, other_selector
-from test_local_model import unreachable_runtime_seconds
+from test_local_model import _stopped_runtime_seconds, unreachable_runtime_seconds
 
 _KIND = Cluster("kind-heartwood")
 _GKE = Cluster("gke_project_zone_cluster", "gke")
@@ -72,6 +72,13 @@ def test_a_stopped_runtime_may_take_each_attempt_of_the_router() -> None:
     assert unreachable_runtime_seconds({"litellm_settings": {"request_timeout": 45}}) == 165
     configured = {"litellm_settings": {"request_timeout": 45, "num_retries": 0}}
     assert unreachable_runtime_seconds(configured) == 75
+
+
+def test_a_stopped_runtime_refuses_at_once_on_kind() -> None:
+    cluster = Mock(spec=Cluster)
+    cluster.on_kind = True
+    assert _stopped_runtime_seconds(cluster) == 60
+    cluster.kubectl.assert_not_called()
 
 
 def test_failure_cases_need_exactly_the_fixture_models() -> None:

@@ -19,7 +19,7 @@ set -euo pipefail
 
 context="${1:?kubectl context is required}"
 action="${2:-}"
-if [[ -n "${action}" && "${action}" != --remove ]]; then
+if [[ $# -gt 2 || (-n "${action}" && "${action}" != --remove) ]]; then
   echo "Usage: resolve-test-hosts.sh CONTEXT [--remove]" >&2
   exit 2
 fi
@@ -38,7 +38,8 @@ fi
 
 if [[ "${action}" == --remove ]]; then
   if [[ -n "${current}" ]]; then
-    "${kubectl[@]}" --namespace kube-system delete configmap kube-dns
+    "${kubectl[@]}" --namespace kube-system patch configmap kube-dns --type json \
+      --patch '[{"op": "remove", "path": "/data/stubDomains"}]'
   fi
   "${kubectl[@]}" delete namespace "${namespace}" --ignore-not-found
   exit 0
@@ -56,6 +57,7 @@ if [[ ! "${address}" =~ ^[0-9a-f.:]+$ ]]; then
 fi
 
 # CoreDNS listens on an unprivileged port as a non-root user; its Service answers on 53.
+# A session host has only an A record; other names of the zone do not exist.
 "${kubectl[@]}" apply --filename - <<MANIFEST
 apiVersion: v1
 kind: Namespace
@@ -78,6 +80,11 @@ data:
             fallthrough
         }
         template IN AAAA heartwood.test {
+            match "^[a-z0-9]{1,40}[.]sessions[.]heartwood[.]test[.]$"
+            rcode NOERROR
+            fallthrough
+        }
+        template ANY ANY heartwood.test {
             match "^[a-z0-9]{1,40}[.]sessions[.]heartwood[.]test[.]$"
             rcode NOERROR
             fallthrough
@@ -118,11 +125,17 @@ spec:
           ports:
             - {containerPort: 5353, protocol: UDP}
             - {containerPort: 5353, protocol: TCP}
+          readinessProbe:
+            tcpSocket:
+              port: 5353
+          # The CoreDNS binary carries the file capability NET_BIND_SERVICE, without which
+          # it does not start, also on an unprivileged port.
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
+              add: [NET_BIND_SERVICE]
           volumeMounts:
             - {name: corefile, mountPath: /etc/coredns, readOnly: true}
       volumes:

@@ -320,7 +320,10 @@ def gpu_selector(cluster: Cluster) -> dict[str, str]:
         "get", "--namespace=hw-jobs-other", "configmap", "funnel-worker-config", "--output=json"
     )
     assert result.returncode == 0, result.stderr
-    return installed_gpu_selector(yaml.safe_load(json.loads(result.stdout)["data"]["worker.yaml"]))
+    worker = yaml.safe_load(json.loads(result.stdout)["data"]["worker.yaml"])
+    selector = installed_gpu_selector(worker)
+    assert selector, "the installed values select no GPU nodes"
+    return selector
 
 
 @pytest.fixture(scope="module")
@@ -328,7 +331,6 @@ def gpu_nodes(cluster: Cluster, gpu_selector: dict[str, str]) -> GpuNodes:
     """The GPU nodes that the installed gpu.nodeSelector selects."""
     selector = gpu_selector
     if not cluster.on_kind:
-        assert selector, "the installed values select no GPU nodes"
         return GpuNodes(cluster, selector, None, 900)
     assert selector == _KIND_GPU_SELECTOR, selector
     result = cluster.kubectl("get", "nodes", f"--selector={_SIMULATED_GPU}=true", "--output=json")

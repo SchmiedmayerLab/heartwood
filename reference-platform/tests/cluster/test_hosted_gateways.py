@@ -389,6 +389,7 @@ _ANNOTATED = "without annotations and changes none"
 _ANNOTATIONS = {"metadata.example/annotation": "x"}
 # GKE's webhook that parses the NEG annotation of a Service, and refuses a malformed value
 # before the platform's policy.
+_NEG = "cloud.google.com/neg"
 _NEG_WEBHOOK = 'admission webhook "neg-annotation.common-webhooks.networking.gke.io"'
 
 
@@ -721,7 +722,7 @@ def test_a_service_may_carry_exactly_the_annotations_the_cluster_adds(gateway: S
         for changed in changed_annotation_values(value):
             document = annotated(service, {**configured, key: changed})
             # Only the malformed value may meet GKE's webhook first.
-            earlier = _NEG_WEBHOOK if changed == "changed" else None
+            earlier = _NEG_WEBHOOK if (key, changed) == (_NEG, "changed") else None
             _refused(cluster, document, _ANNOTATED, earlier)
     # Routes carry no annotations, also not those configured for Services.
     route = _json(cluster, f"--namespace={SESSIONS}", _ROUTES, gateway.name)
