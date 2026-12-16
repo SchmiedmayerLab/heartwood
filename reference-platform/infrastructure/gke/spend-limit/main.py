@@ -21,12 +21,13 @@ with node auto-provisioning are suspended and reported in the log, because GKE c
 create node pools in them again.
 
 GKE runs one operation at a time on a cluster, and a notification is delivered again
-while a node pool or VM was not suspended. Before it changes a cluster, the function
-therefore waits for the cluster's running operations and reads the cluster again. A pool
-without autoscaling whose instance groups have a target size of zero needs no change. An
-operation that still runs blocks the other pools. The function then waits until the
-instance groups of every pool hold no instance; a pool that still holds one at the
-deadline counts as not suspended, so the next delivery checks it again.
+while a node pool or VM was not suspended. The function therefore first suspends the
+clusters that run no operation, then waits for the others with the time left, and reads
+each cluster again before it changes it. A pool without autoscaling whose instance groups
+have a target size of zero needs no change; the other pools of a cluster whose operation
+still runs at the deadline are not suspended. The function then waits until the instance
+groups of every pool hold no instance; a pool that still holds one at the deadline counts
+as not suspended, so the next delivery checks it again.
 
 `reference-platform/tools/gke_project.py setup` deploys this directory as a Cloud Run
 function.
@@ -36,6 +37,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import functools
 import json
 import os
 import time
@@ -73,10 +75,10 @@ def _wait(
     operation: container_v1.Operation,
     deadline: float,
 ) -> bool:
-    """Wait for an operation; return whether it finished before the deadline."""
+    """Wait for a GKE operation; return whether it finished before the deadline."""
     name = f"projects/{PROJECT}/locations/{location}/operations/{operation.name}"
     while True:
-        current = clusters.get_operation(name=name)
+        current = clusters.get_operation(name=name, timeout=_timeout(deadline))
         if current.status == container_v1.Operation.Status.DONE:
             if current.error.code or current.error.message:
                 raise RuntimeError(f"operation {operation.name} failed: {current.error.message}")
@@ -86,34 +88,54 @@ def _wait(
         time.sleep(5)
 
 
+def _wait_zonal(
+    operations: compute_v1.ZoneOperationsClient, zone: str, name: str, deadline: float
+) -> None:
+    """Wait for a zonal Compute Engine operation; raise when it failed or still runs."""
+    while True:
+        current = operations.get(
+            project=PROJECT, zone=zone, operation=name, timeout=_timeout(deadline), retry=None
+        )
+        if current.status == compute_v1.Operation.Status.DONE:
+            if current.error.errors:
+                raise RuntimeError(f"operation {name} failed: {current.error.errors[0].message}")
+            return
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"operation {name} is still running")
+        time.sleep(5)
+
+
+def _timeout(deadline: float) -> float:
+    """Return the seconds left until the deadline, at least one.
+
+    Compute Engine calls also pass `retry=None`, because the library retries some errors
+    for up to 600 seconds regardless of the timeout; the waits here retry instead.
+    """
+    return max(deadline - time.monotonic(), 1)
+
+
 def _targets(operation: container_v1.Operation, cluster: container_v1.Cluster) -> bool:
     marker = f"/clusters/{cluster.name}"
     return operation.target_link.endswith(marker) or f"{marker}/" in operation.target_link
 
 
-def _running_operations(
+def _is_busy(
     clusters: container_v1.ClusterManagerClient, cluster: container_v1.Cluster, deadline: float
-) -> list[container_v1.Operation]:
-    """Wait until the cluster runs no operation; return those still running at the deadline.
+) -> bool:
+    """Return whether the cluster runs an operation.
 
     GKE runs one operation at a time on a cluster. A retried notification can arrive while
     the change that an earlier delivery started is still running.
     """
-    parent = f"projects/{PROJECT}/locations/{cluster.location}"
-    announced = False
-    while True:
-        running = [
-            operation
-            for operation in clusters.list_operations(parent=parent).operations
-            if operation.status != container_v1.Operation.Status.DONE
-            and _targets(operation, cluster)
-        ]
-        if not running or time.monotonic() > deadline:
-            return running
-        if not announced:
-            print(f"Cluster {cluster.name} has a running operation; waiting for it.")
-            announced = True
-        time.sleep(5)
+    listed = clusters.list_operations(
+        parent=f"projects/{PROJECT}/locations/{cluster.location}", timeout=_timeout(deadline)
+    )
+    if listed.missing_zones:
+        raise RuntimeError(f"the operations of {', '.join(listed.missing_zones)} are missing")
+    return any(
+        operation.status != container_v1.Operation.Status.DONE and _targets(operation, cluster)
+        for operation in listed.operations
+    )
 
 
 def _groups(pool: container_v1.NodePool) -> list[tuple[str, str]]:
@@ -123,11 +145,6 @@ def _groups(pool: container_v1.NodePool) -> list[tuple[str, str]]:
         parts = url.split("/")
         groups.append((parts[parts.index("zones") + 1], parts[-1]))
     return groups
-
-
-def _timeout(deadline: float) -> float:
-    """Return the seconds left until the deadline, at least one."""
-    return max(deadline - time.monotonic(), 1)
 
 
 def _is_at_zero(
@@ -142,7 +159,11 @@ def _is_at_zero(
         return False
     for zone, name in _groups(pool):
         group = managers.get(
-            project=PROJECT, zone=zone, instance_group_manager=name, timeout=_timeout(deadline)
+            project=PROJECT,
+            zone=zone,
+            instance_group_manager=name,
+            timeout=_timeout(deadline),
+            retry=None,
         )
         # A group without a reported target size counts as not at zero.
         if "target_size" not in group or group.target_size != 0:
@@ -155,19 +176,28 @@ def _has_instances(
 ) -> bool:
     for zone, name in _groups(pool):
         listed = managers.list_managed_instances(
-            project=PROJECT, zone=zone, instance_group_manager=name, timeout=_timeout(deadline)
+            project=PROJECT,
+            zone=zone,
+            instance_group_manager=name,
+            timeout=_timeout(deadline),
+            retry=None,
         )
         if any(True for _ in listed):
             return True
     return False
 
 
+class _Clients:
+    """The clients of one invocation."""
+
+    def __init__(self) -> None:
+        self.clusters = container_v1.ClusterManagerClient()
+        self.managers = compute_v1.InstanceGroupManagersClient()
+        self.operations = compute_v1.ZoneOperationsClient()
+
+
 def _suspend_pool(
-    clusters: container_v1.ClusterManagerClient,
-    managers: compute_v1.InstanceGroupManagersClient,
-    cluster: container_v1.Cluster,
-    pool: container_v1.NodePool,
-    deadline: float,
+    clients: _Clients, cluster: container_v1.Cluster, pool: container_v1.NodePool, deadline: float
 ) -> None:
     """Disable autoscaling and set the target size of the pool's instance groups to zero."""
     label = f"{cluster.name}/{pool.name}"
@@ -182,24 +212,67 @@ def _suspend_pool(
             f"projects/{PROJECT}/locations/{cluster.location}"
             f"/clusters/{cluster.name}/nodePools/{pool.name}"
         )
-        operation = clusters.set_node_pool_autoscaling(
-            request={"name": name, "autoscaling": {"enabled": False}}
+        operation = clients.clusters.set_node_pool_autoscaling(
+            request={"name": name, "autoscaling": {"enabled": False}}, timeout=_timeout(deadline)
         )
-        if not _wait(clusters, cluster.location, operation, deadline):
+        if not _wait(clients.clusters, cluster.location, operation, deadline):
             raise TimeoutError(f"operation {operation.name} is still running")
     for zone, group in _groups(pool):
-        resize = managers.resize(
+        resize = clients.managers.resize_unary(
             project=PROJECT,
             zone=zone,
             instance_group_manager=group,
             size=0,
             timeout=_timeout(deadline),
+            retry=None,
         )
-        # The operation is done once the deletions are scheduled; it raises on an error.
-        resize.result(timeout=_timeout(deadline))
-    if not _is_at_zero(managers, pool, deadline):
+        # The operation is done once the deletions are scheduled.
+        _wait_zonal(clients.operations, zone, resize.name, deadline)
+    if not _is_at_zero(clients.managers, pool, deadline):
         raise RuntimeError("an instance group does not have a target size of zero")
     print(f"Node pool {label}: the target size of its instance groups is zero.")
+
+
+def _suspend_cluster(
+    clients: _Clients,
+    cluster: container_v1.Cluster,
+    busy: bool,
+    emptying: dict[tuple[str, str, str], container_v1.NodePool],
+    deadline: float,
+) -> list[str]:
+    """Suspend the pools of a cluster; return those not suspended.
+
+    The cluster is read again, so a change made since the listing, such as autoscaling that
+    was enabled again, is seen. While the cluster runs an operation, only pools that need no
+    change are left as they are; the others are not suspended.
+    """
+    failures = []
+    cluster = clients.clusters.get_cluster(
+        name=f"projects/{PROJECT}/locations/{cluster.location}/clusters/{cluster.name}",
+        timeout=_timeout(deadline),
+    )
+    for pool in cluster.node_pools:
+        label = f"{cluster.name}/{pool.name}"
+        key = (cluster.location, cluster.name, pool.name)
+        try:
+            at_zero = not pool.autoscaling.enabled and _is_at_zero(clients.managers, pool, deadline)
+        except Exception as error:  # Resize the pool again.
+            print(f"Node pool {label}: the instance group size could not be read: {error}")
+            at_zero = False
+        if at_zero:
+            print(f"Node pool {label} is already at zero.")
+            emptying[key] = pool
+        elif busy:
+            print(f"Node pool {label} was not suspended: the cluster runs another operation.")
+            failures.append(label)
+        else:
+            try:
+                _suspend_pool(clients, cluster, pool, deadline)
+                emptying[key] = pool
+            except Exception as error:  # Keep going; the retry picks up what failed.
+                print(f"Node pool {label} was not suspended: {error}")
+                failures.append(label)
+    return failures
 
 
 def _wait_for_removal(
@@ -244,59 +317,63 @@ def _wait_for_removal(
 
 
 def _suspend_clusters(deadline: float) -> list[str]:
+    """Suspend the clusters without a running operation, then the others once they are idle.
+
+    A cluster that runs an operation is waited for only after every other cluster was
+    suspended, so one busy cluster does not delay the others.
+    """
     failures = []
     # The pools whose instances have to be gone, keyed by location, cluster and pool.
     emptying: dict[tuple[str, str, str], container_v1.NodePool] = {}
-    clusters = container_v1.ClusterManagerClient()
-    managers = compute_v1.InstanceGroupManagersClient()
-    listed = clusters.list_clusters(parent=f"projects/{PROJECT}/locations/-")
+    clients = _Clients()
+    listed = clients.clusters.list_clusters(
+        parent=f"projects/{PROJECT}/locations/-", timeout=_timeout(deadline)
+    )
+    if listed.missing_zones:
+        print(f"The clusters of {', '.join(listed.missing_zones)} could not be listed.")
+        failures.append("cluster listing")
+    waiting = []
     for cluster in listed.clusters:
         if cluster.autopilot.enabled:
             print(f"Cluster {cluster.name} is an Autopilot cluster and was NOT suspended.")
             continue
         if cluster.autoscaling.enable_node_autoprovisioning:
             print(f"Cluster {cluster.name} uses node auto-provisioning and may add nodes again.")
-        running = _running_operations(clusters, cluster, deadline)
-        # Read the cluster again, so a change made during the wait, such as autoscaling that
-        # was enabled again, is seen.
-        cluster = clusters.get_cluster(
-            name=f"projects/{PROJECT}/locations/{cluster.location}/clusters/{cluster.name}"
-        )
-        for pool in cluster.node_pools:
-            label = f"{cluster.name}/{pool.name}"
-            key = (cluster.location, cluster.name, pool.name)
+        waiting.append(cluster)
+    first = True
+    while waiting:
+        for cluster in list(waiting):
             try:
-                at_zero = not pool.autoscaling.enabled and _is_at_zero(managers, pool, deadline)
-            except Exception as error:  # Resize the pool again.
-                print(f"Node pool {label}: the instance group size could not be read: {error}")
-                at_zero = False
-            if at_zero:
-                print(f"Node pool {label} is already at zero.")
-                emptying[key] = pool
-                continue
-            if running:
-                print(f"Node pool {label} was not suspended: the cluster runs another operation.")
-                failures.append(label)
-                continue
-            try:
-                _suspend_pool(clusters, managers, cluster, pool, deadline)
-                emptying[key] = pool
-            except Exception as error:  # Keep going; the retry picks up what failed.
-                print(f"Node pool {label} was not suspended: {error}")
-                failures.append(label)
-    return failures + _wait_for_removal(managers, emptying, deadline)
+                busy = _is_busy(clients.clusters, cluster, deadline)
+                if busy and time.monotonic() <= deadline:
+                    if first:
+                        print(f"Cluster {cluster.name} has a running operation; waiting for it.")
+                    continue
+                failures += _suspend_cluster(clients, cluster, busy, emptying, deadline)
+            except Exception as error:  # Keep going with the other clusters.
+                print(f"Cluster {cluster.name} was not suspended: {error}")
+                failures.append(cluster.name)
+            waiting.remove(cluster)
+        first = False
+        if waiting:
+            time.sleep(5)
+    return failures + _wait_for_removal(clients.managers, emptying, deadline)
 
 
-# A VM in these states is started or running and is stopped.
-_STARTED = ("PROVISIONING", "STAGING", "RUNNING")
+# A VM in these states is started, or can start again on its own, and is stopped.
+_STARTED = ("PROVISIONING", "STAGING", "RUNNING", "REPAIRING")
 
 
-def _stop_instances(deadline: float) -> tuple[list[str], list[tuple[str, Any]]]:
-    """Request a stop of every started VM; return the failures and the stop operations."""
+def _stop_instances(stops: list[tuple[str, str, str]], deadline: float) -> list[str]:
+    """Request a stop of every started VM; add each zone, VM and operation to `stops`.
+
+    The stops requested before a listing fails stay in `stops`, so they are waited for.
+    """
     failures = []
-    stops = []
     instances = compute_v1.InstancesClient()
-    for zone, scoped in instances.aggregated_list(project=PROJECT):
+    listed = instances.aggregated_list(project=PROJECT, timeout=_timeout(deadline), retry=None)
+    for scope, scoped in listed:
+        zone = scope.rsplit("/", 1)[-1]
         for instance in scoped.instances:
             # GKE nodes go away with their node pool.
             if instance.status not in _STARTED or "goog-gke-node" in instance.labels:
@@ -306,27 +383,28 @@ def _stop_instances(deadline: float) -> tuple[list[str], list[tuple[str, Any]]]:
                 print(f"VM {instance.name} has a local SSD and was NOT stopped.")
                 continue
             try:
-                operation = instances.stop(
+                operation = instances.stop_unary(
                     project=PROJECT,
-                    zone=zone.rsplit("/", 1)[-1],
+                    zone=zone,
                     instance=instance.name,
                     timeout=_timeout(deadline),
+                    retry=None,
                 )
                 print(f"Stopping VM {instance.name}.")
-                stops.append((instance.name, operation))
+                stops.append((zone, instance.name, operation.name))
             except Exception as error:
                 print(f"VM {instance.name} was not stopped: {error}")
                 failures.append(instance.name)
-    return failures, stops
+    return failures
 
 
-def _wait_for_stops(stops: list[tuple[str, Any]], deadline: float) -> list[str]:
+def _wait_for_stops(stops: list[tuple[str, str, str]], deadline: float) -> list[str]:
     """Wait for the stop operations; return the VMs whose stop failed or still runs."""
     failures = []
-    for name, operation in stops:
+    operations = compute_v1.ZoneOperationsClient()
+    for zone, name, operation in stops:
         try:
-            # Raises when the stop failed or is still running at the deadline.
-            operation.result(timeout=_timeout(deadline))
+            _wait_zonal(operations, zone, operation, deadline)
             print(f"VM {name} stopped.")
         except Exception as error:
             print(f"VM {name} was not stopped: {error}")
@@ -358,20 +436,15 @@ def enforce_limit(cloud_event: CloudEvent) -> None:
     print(f"Budget reached; suspending compute in {PROJECT}.")
     deadline = time.monotonic() + DEADLINE_SECONDS
     failures: list[str] = []
-    stops: list[tuple[str, Any]] = []
+    stops: list[tuple[str, str, str]] = []
     # A failed listing must not skip the other half. The stops are waited for after the
     # node pools, so a slow stop does not use up the time of the clusters.
-    try:
-        failed, stops = _stop_instances(deadline)
-        failures += failed
-    except Exception as error:
-        print(f"Listing failed: {error}")
-        failures.append("listing")
-    try:
-        failures += _suspend_clusters(deadline)
-    except Exception as error:
-        print(f"Listing failed: {error}")
-        failures.append("listing")
+    for suspend in (functools.partial(_stop_instances, stops), _suspend_clusters):
+        try:
+            failures += suspend(deadline)
+        except Exception as error:
+            print(f"Listing failed: {error}")
+            failures.append("listing")
     failures += _wait_for_stops(stops, deadline)
     if failures:
         # Raising makes the trigger deliver the notification again.

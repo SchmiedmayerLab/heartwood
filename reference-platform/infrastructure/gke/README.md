@@ -154,11 +154,12 @@ The command therefore connects a monthly budget to a function that suspends the 
   It skips Autopilot clusters, and VMs with a local SSD, whose data stopping would discard, and reports them in its log.
   In a cluster with node auto-provisioning, the limit has no lasting effect, because GKE can create node pools again.
   A VM in a managed instance group outside GKE is started again by its group.
-- GKE runs one operation at a time on a cluster, so the function first waits for the cluster's running operations.
+- GKE runs one operation at a time on a cluster, so the function first suspends the clusters that run no operation and then waits for the others.
   A node pool without autoscaling whose instance groups have a target size of zero needs no change.
+  A cluster operation that still runs when the invocation ends leaves the other node pools of that cluster unsuspended until a later delivery.
 - The function then waits until the instance groups of every node pool hold no instance and the stopped VMs have stopped.
   A node pool that still holds an instance when the invocation ends, or whose target size was raised again in that time, counts as not suspended.
-  A node pool or VM that was not suspended makes the invocation fail, so Pub/Sub delivers the notification again and the next delivery checks the pools again.
+  A node pool or VM that was not suspended, or a listing that misses a zone, makes the invocation fail, so Pub/Sub delivers the notification again and the next delivery checks the pools again.
   A notification older than 30 minutes is ignored.
 
 Cost data reaches the budget with a delay of several hours or more, so the suspension follows the limit with that delay and the cost at that time can exceed the amount.
