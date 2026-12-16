@@ -149,12 +149,15 @@ The command therefore connects a monthly budget to a function that suspends the 
   It sends emails at 25, 50, 80 and 100 percent of the amount and at a forecast of 100 percent to the signed-in account or the address given with `--alert-email`; the billing account's administrators are not notified.
   The command creates or updates only this budget; other budgets of the billing account stay as they are.
 - The budget publishes its notifications to the Pub/Sub topic `heartwood-spend-limit`, which triggers the Cloud Run function `heartwood-spend-limit` in `us-central1`, deployed from `spend-limit/`.
-- Once a notification reports a cost at or above the budget amount, the function disables autoscaling on every GKE node pool, resizes it to zero and stops every other running VM.
+- Once a notification reports a cost at or above the budget amount, the function disables autoscaling on every GKE node pool, resizes its managed instance groups to zero and stops every other running VM.
+  It resizes the instance groups through Compute Engine, because a GKE resize of a node pool to zero has replaced the pool's node instead of removing it.
   It skips Autopilot clusters, and VMs with a local SSD, whose data stopping would discard, and reports them in its log.
   In a cluster with node auto-provisioning, the limit has no lasting effect, because GKE can create node pools again.
   A VM in a managed instance group outside GKE is started again by its group.
 - GKE runs one operation at a time on a cluster, so the function first waits for the cluster's running operations.
-  A resize to zero that is still running counts as in progress.
+  A node pool without autoscaling whose instance groups have a target size of zero is left as it is.
+- After the resize, the function waits until the instance groups of each resized pool hold no instance.
+  A pool whose instances are still being removed when the invocation ends counts as in progress; a pool whose target size was raised again in that time counts as not suspended.
   A node pool or VM that was neither suspended nor in progress makes the invocation fail, so Pub/Sub delivers the notification again.
   A notification older than 30 minutes is ignored.
 
