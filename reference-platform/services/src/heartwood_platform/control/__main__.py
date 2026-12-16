@@ -30,7 +30,7 @@ from starlette.applications import Starlette
 from heartwood_platform.common.kubernetes import Kubernetes, in_cluster_client
 from heartwood_platform.common.serving import TlsSettings, access_without_query, serve
 from heartwood_platform.common.subjects import Subject
-from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
+from heartwood_platform.common.tokens import BrokeredSignIn, ResearcherTokens, ServiceTokens
 from heartwood_platform.control.administration import Administration
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
@@ -85,6 +85,21 @@ class KeycloakSettings(_Settings):
     realm: str
     client_id: str
     client_secret_file: Path
+
+
+class IdentityProviderSettings(_Settings):
+    """The claims of a realm in which people sign in at an institution's identity provider.
+
+    Without these settings the realm has local accounts: a console token's email counts
+    with its ``email_verified`` claim, and only ``administrators`` hold that role.
+    """
+
+    # The realm role that the provider's claims grant at each sign-in and that grants the
+    # administrator role, named in a console token's realm_access.roles.
+    administrator_role: str = Field(min_length=1)
+    # The claim of a console token with the email address the provider released at the
+    # sign-in, which counts as verified.
+    email_claim: str = Field(min_length=1)
 
 
 _LONGEST_SESSION_SECONDS = 27 * 86_400
@@ -303,6 +318,9 @@ class Settings(_Settings):
     registry_mode: Literal["managed", "values"] = "managed"
     # Subjects that the operator grants the administrator role, in both modes.
     administrators: frozenset[Subject] = frozenset()
+    # With an institution's identity provider, the realm role that also grants the
+    # administrator role and the claim of the provider's email address.
+    identity_provider: IdentityProviderSettings | None = None
     # The client of the platform console, whose tokens name the person and no project.
     console_client: str
     # How long before a decision on a request, or a change that only the administrator
@@ -419,15 +437,20 @@ def load_registry(
     ledger: Ledger,
     projects: tuple[ProjectSettings, ...],
     administrators: frozenset[str],
+    *,
+    administrator_role: bool = False,
 ) -> frozenset[str]:
     """Apply the chart values at start: administrators always, projects as the mode says.
 
     In the values mode the projects, members, owners and budgets replace the registry's at
     every start; in the managed mode they seed it once. The configured project identifiers
-    stay reserved for the chart in either mode.
+    stay reserved for the chart in either mode. Without ``administrator_role``, no realm
+    role grants the administrator role, so the administrators it granted are forgotten.
     """
     configured_projects = frozenset(project.id for project in projects)
     registry.set_administrators(administrators)
+    if not administrator_role:
+        registry.clear_administrator_roles()
     if not registry.needs_seed():
         return configured_projects
     registry.synchronize(
@@ -467,8 +490,13 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
     journal = Journal(settings.database)
     # A changed or removed journal entry stops the service before it serves.
     journal.verify()
+    provider = settings.identity_provider
     configured_projects = load_registry(
-        registry, ledger, settings.projects, settings.administrators
+        registry,
+        ledger,
+        settings.projects,
+        settings.administrators,
+        administrator_role=provider is not None,
     )
     client = httpx.Client(
         base_url=settings.keycloak.url,
@@ -621,6 +649,9 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             settings.audience,
             keys,
             console_client=settings.console_client,
+            brokered=BrokeredSignIn(provider.administrator_role, provider.email_claim)
+            if provider is not None
+            else None,
         ),
         settings.synthetic_prices,
         ledger,
@@ -651,6 +682,11 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             gateways,
         ),
         requests=requests,
+        administrator_roles=(
+            lambda subject, holds: registry.record_administrator_role(subject, holds=holds)
+        )
+        if provider is not None
+        else None,
     )
     culler = GatewayCuller(
         gateways,

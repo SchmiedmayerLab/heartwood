@@ -32,7 +32,7 @@ from fakes import (
     TokenReviews,
 )
 from heartwood_platform.common.kubernetes import Kubernetes
-from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
+from heartwood_platform.common.tokens import BrokeredSignIn, ResearcherTokens, ServiceTokens
 from heartwood_platform.control.__main__ import (
     ProjectSettings,
     SessionLimitSettings,
@@ -164,6 +164,7 @@ class Platform:
         limits: Callable[[str], SessionLimits] | None = None,
         chart_projects: tuple[ProjectSettings, ...] | None = None,
         administrators: frozenset[str] = frozenset(),
+        brokered: BrokeredSignIn | None = None,
     ) -> None:
         self.key = SigningKey()
         self.keycloak = FakeKeycloak()
@@ -301,7 +302,11 @@ class Platform:
             create_app(
                 launches,
                 ResearcherTokens(
-                    ISSUER, AUDIENCE, self.key.key_set, console_client="heartwood-console"
+                    ISSUER,
+                    AUDIENCE,
+                    self.key.key_set,
+                    console_client="heartwood-console",
+                    brokered=brokered,
                 ),
                 prices,
                 self.ledger,
@@ -321,6 +326,13 @@ class Platform:
                     pods,
                     clock=lambda: _NOW,
                 ),
+                administrator_roles=(
+                    lambda subject, holds: self.registry.record_administrator_role(
+                        subject, holds=holds
+                    )
+                )
+                if brokered is not None
+                else None,
             )
         )
 

@@ -7,7 +7,9 @@
 """The project registry: projects, their members and roles, and the sessions of researchers.
 
 A member of a project is a researcher or an owner of it. Administrators are a platform
-role that the operator grants by subject in the chart values. In the managed mode the
+role that the operator grants by subject in the chart values, or that the identity
+provider's claims grant at each sign-in through a realm role, which the registry records
+from the person's console tokens. In the managed mode the
 chart values seed projects and members once, and later changes are platform operations;
 in the values mode the chart values replace them at every start.
 """
@@ -49,6 +51,10 @@ CREATE TABLE IF NOT EXISTS member (
     PRIMARY KEY (project_id, subject)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS administrator (
+    subject TEXT PRIMARY KEY
+) STRICT;
+-- The subjects whose latest console token named the realm role of the administrators.
+CREATE TABLE IF NOT EXISTS role_administrator (
     subject TEXT PRIMARY KEY
 ) STRICT;
 CREATE TABLE IF NOT EXISTS registry_seed (
@@ -124,9 +130,11 @@ class RegistryState:
         self.managed = managed
 
     def is_administrator(self, subject: str) -> bool:
-        """Return whether the operator granted a subject the administrator role."""
+        """Return whether a subject holds the administrator role by the values or a realm role."""
         row = self.connection.execute(
-            "SELECT 1 FROM administrator WHERE subject = ?", (subject,)
+            "SELECT 1 FROM administrator WHERE subject = ?"
+            " UNION SELECT 1 FROM role_administrator WHERE subject = ?",
+            (subject, subject),
         ).fetchone()
         return row is not None
 
@@ -134,7 +142,10 @@ class RegistryState:
         """Return the subjects that hold the administrator role."""
         return [
             row[0]
-            for row in self.connection.execute("SELECT subject FROM administrator ORDER BY 1")
+            for row in self.connection.execute(
+                "SELECT subject FROM administrator UNION SELECT subject FROM role_administrator"
+                " ORDER BY 1"
+            )
         ]
 
     def owners(self, project: str) -> list[str]:
@@ -350,6 +361,36 @@ class Registry:
             connection.executemany(
                 "INSERT INTO administrator VALUES (?)", [(subject,) for subject in named]
             )
+
+    def record_administrator_role(self, subject: str, *, holds: bool) -> None:
+        """Record whether a subject's latest console token named the administrators' realm role.
+
+        The identity provider's claims set the realm role at each sign-in, so the record
+        follows the person's sign-ins. A subject that the values name keeps the
+        administrator role either way.
+        """
+        with self._transaction() as connection:
+            recorded = (
+                connection.execute(
+                    "SELECT 1 FROM role_administrator WHERE subject = ?", (subject,)
+                ).fetchone()
+                is not None
+            )
+            if recorded == holds:
+                return
+            _advance_revision(connection)
+            if holds:
+                connection.execute("INSERT INTO role_administrator VALUES (?)", (subject,))
+            else:
+                connection.execute("DELETE FROM role_administrator WHERE subject = ?", (subject,))
+
+    def clear_administrator_roles(self) -> None:
+        """Forget every administrator that a realm role granted, for a realm without that role."""
+        with self._transaction() as connection:
+            if connection.execute("SELECT 1 FROM role_administrator").fetchone() is None:
+                return
+            _advance_revision(connection)
+            connection.execute("DELETE FROM role_administrator")
 
     def subjects(self) -> list[str]:
         """Return every subject that is a member of a project or holds a session."""
