@@ -173,6 +173,15 @@ spec:
                   name: keycloak-researchers
                   key: {{ $researcher.username }}
             {{- end }}
+            {{- with .Values.keycloak.identityProvider.alias }}
+            # The realm names the identity provider's client secret in the vault, whose
+            # file Keycloak reads at each use, so the secret is in no realm file and no
+            # database row.
+            - name: KC_VAULT
+              value: file
+            - name: KC_VAULT_DIR
+              value: /opt/keycloak/vault
+            {{- end }}
           ports:
             - name: https
               containerPort: 8443
@@ -205,6 +214,11 @@ spec:
             - name: tls
               mountPath: /opt/keycloak/conf/tls
               readOnly: true
+            {{- if .Values.keycloak.identityProvider.alias }}
+            - name: vault
+              mountPath: /opt/keycloak/vault
+              readOnly: true
+            {{- end }}
       volumes:
         - name: realm
           configMap:
@@ -213,6 +227,19 @@ spec:
           secret:
             secretName: keycloak-tls
             defaultMode: 0440
+        {{- with .Values.keycloak.identityProvider }}
+        {{- if .alias }}
+        # The operator's Secret with the identity provider's client secret, under the
+        # file name of the vault key identity-provider-client-secret in the realm heartwood.
+        - name: vault
+          secret:
+            secretName: {{ .clientSecretName }}
+            defaultMode: 0440
+            items:
+              - key: client-secret
+                path: heartwood_identity-provider-client-secret
+        {{- end }}
+        {{- end }}
 ---
 # Disables the temporary administrator that Keycloak creates at its first start.
 # The realm import needs no administrator, and the account stays disabled across restarts.
@@ -310,8 +337,11 @@ spec:
 # sign-in and sign-out, the device sign-in of the command line and the discovery of the
 # clients use, in the realm heartwood: the OpenID Connect endpoints, the login forms and
 # their actions, the device verification page, the discovery document and the theme
-# files. The administration console, the admin API, the realm master, the account
-# console and client registration stay unreachable from outside the cluster.
+# files, and with an identity provider the three broker paths of a sign-in there: the
+# redirect to the provider, the provider's redirect back and the end of a first sign-in.
+# The administration console, the admin API, the realm master, the account console,
+# client registration and the broker's other paths stay unreachable from outside the
+# cluster.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -345,6 +375,17 @@ spec:
         - path:
             type: PathPrefix
             value: /resources
+        {{- with $.Values.keycloak.identityProvider.alias }}
+        - path:
+            type: Exact
+            value: /realms/heartwood/broker/{{ . }}/login
+        - path:
+            type: Exact
+            value: /realms/heartwood/broker/{{ . }}/endpoint
+        - path:
+            type: Exact
+            value: /realms/heartwood/broker/after-first-broker-login
+        {{- end }}
       backendRefs:
         - group: ""
           kind: Service

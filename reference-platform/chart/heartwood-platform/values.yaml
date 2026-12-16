@@ -420,6 +420,42 @@ keycloak:
   # Whether the realm verifies email addresses, which needs an SMTP server configured in
   # the realm. Changes after initial import must also be applied to the realm.
   verifyEmail: false
+  # One OpenID Connect identity provider, such as an institution's sign-in service, to
+  # which Keycloak delegates every sign-in. With an alias, the realm has no local
+  # accounts and no password form, researchers must be empty, and the sign-in page goes
+  # to the provider; without one, the realm keeps the local accounts of researchers.
+  # Keycloak imports these values with the realm at its first start only. The provider
+  # registers the redirect URI
+  # https://<host of keycloak.url>/realms/heartwood/broker/<alias>/endpoint.
+  identityProvider:
+    # Name of the provider in the realm and in its redirect URI.
+    alias: ""
+    # Name of the provider on Keycloak's pages, such as its error pages.
+    displayName: ""
+    # The provider's issuer and endpoints, from its discovery document.
+    issuer: ""
+    authorizationUrl: ""
+    tokenUrl: ""
+    userInfoUrl: ""
+    jwksUrl: ""
+    # The client of the platform at the provider. The client authenticates with
+    # client_secret_basic and PKCE (S256).
+    clientId: ""
+    # A Secret in the release namespace, created by the operator, that holds the client
+    # secret under the key client-secret. Keycloak reads it from a file at each use.
+    clientSecretName: ""
+    scopes: [openid, profile, email]
+    # People who hold the administrator role from their first sign-in, named by a claim
+    # of the provider that the provider assigns and a person cannot change, such as sub.
+    # A dot in a claim name names a nested claim.
+    administrators:
+      claim: sub
+      values: []
+    # Groups whose members hold the administrator role, named in a claim that lists a
+    # person's groups. The role follows the membership at each sign-in.
+    administratorGroups:
+      claim: groups
+      values: []
 
 versitygw:
   storage: 5Gi

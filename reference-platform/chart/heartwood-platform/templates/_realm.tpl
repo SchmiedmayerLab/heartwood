@@ -27,9 +27,15 @@ release, and the default scope lists below repeat that release's defaults.
 */ -}}
 {{- define "heartwood.realm" -}}
 {{- $scopes := .Files.Get "files/keycloak-client-scopes.json" | fromJsonArray -}}
+{{- $provider := include "heartwood.identityProvider" . | fromJson -}}
 {{- $services := list "control" "data" "jobs" -}}
 {{- range $service := $services -}}
-{{- $scopes = append $scopes (include "heartwood.audienceScope" (dict "name" (printf "svc-%s" $service) "audience" (printf "heartwood-%s" $service)) | fromJson) -}}
+{{- $scope := include "heartwood.audienceScope" (dict "name" (printf "svc-%s" $service) "audience" (printf "heartwood-%s" $service)) | fromJson -}}
+{{- /* The control service's tokens carry the email address that the identity provider released at the sign-in. */ -}}
+{{- if and $provider (eq $service "control") -}}
+{{- $_ := set $scope "protocolMappers" (append $scope.protocolMappers $provider.emailMapper) -}}
+{{- end -}}
+{{- $scopes = append $scopes $scope -}}
 {{- end -}}
 {{- /* The command line client's tokens for the platform console, which the console exchanges for the control service. */ -}}
 {{- $scopes = append $scopes (include "heartwood.audienceScope" (dict "name" "svc-console" "audience" "heartwood-console" "consent" "Act as you in the Heartwood console") | fromJson) -}}
@@ -75,5 +81,69 @@ minute. A successful sign-in or twelve hours without a failure reset the count. 
 lockout is temporary, so failures from someone else cannot disable an account for good.
 */ -}}
 {{- $bruteForce := dict "bruteForceProtected" true "permanentLockout" false "maxTemporaryLockouts" 0 "bruteForceStrategy" "MULTIPLE" "failureFactor" 5 "waitIncrementSeconds" 60 "maxFailureWaitSeconds" 900 "maxDeltaTimeSeconds" 43200 "quickLoginCheckMilliSeconds" 1000 "minimumQuickLoginWaitSeconds" 60 -}}
-{{- merge (dict "realm" "heartwood" "enabled" true "verifyEmail" .Values.keycloak.verifyEmail "clientScopes" $scopes "defaultDefaultClientScopes" (list "role_list" "saml_organization" "AuthnContextClassRef" "profile" "email" "roles" "web-origins" "acr" "basic") "defaultOptionalClientScopes" (list "offline_access" "address" "phone" "microprofile-jwt" "organization") "clients" $clients "users" $users) $bruteForce | toPrettyJson -}}
+{{- $realm := merge (dict "realm" "heartwood" "enabled" true "verifyEmail" .Values.keycloak.verifyEmail "clientScopes" $scopes "defaultDefaultClientScopes" (list "role_list" "saml_organization" "AuthnContextClassRef" "profile" "email" "roles" "web-origins" "acr" "basic") "defaultOptionalClientScopes" (list "offline_access" "address" "phone" "microprofile-jwt" "organization") "clients" $clients "users" $users) $bruteForce -}}
+{{- if $provider -}}
+{{- $realm = merge $realm (omit $provider "emailMapper") -}}
+{{- end -}}
+{{- $realm | toPrettyJson -}}
+{{- end }}
+
+{{- /*
+The realm role that grants the administrator role of the control service, which the
+identity provider's claims give at each sign-in.
+*/ -}}
+{{- define "heartwood.administratorRole" -}}heartwood-administrator{{- end }}
+
+{{- /* The claim of the control service's tokens with the email address that the identity provider released. */ -}}
+{{- define "heartwood.providerEmailClaim" -}}provider_email{{- end }}
+
+{{- /*
+The parts of the realm with which Keycloak delegates every sign-in to one OpenID Connect
+identity provider, as JSON, or the empty object without keycloak.identityProvider.alias.
+
+The browser flow keeps a live Keycloak session and otherwise sends the browser to the
+provider; it has no password form, so a failed redirect ends the sign-in. A first sign-in
+creates the account from the provider's claims, shows a profile form only for a required
+value that the provider did not release, and ends with an error when another account has
+the same user name or email address, without linking to it. The provider's claims set the
+names and the email address at each sign-in, and its mappers set the administrators' realm
+role and the session note with the email address it released. The client secret stays in
+Keycloak's file vault: the realm names it, and Keycloak reads the file at each use.
+emailMapper is the protocol mapper that puts that address into the control service's
+tokens.
+*/ -}}
+{{- define "heartwood.identityProvider" -}}
+{{- $values := .Values.keycloak.identityProvider -}}
+{{- if not $values.alias -}}
+{{- dict | toJson -}}
+{{- else -}}
+{{- if .Values.researchers -}}
+{{- fail "researchers must be empty with keycloak.identityProvider.alias: the realm has no local accounts" -}}
+{{- end -}}
+{{- $alias := $values.alias -}}
+{{- $config := dict "syncMode" "FORCE" "clientAuthMethod" "client_secret_basic" "clientSecret" "${vault.identity-provider-client-secret}" "pkceEnabled" "true" "pkceMethod" "S256" "validateSignature" "true" "useJwksUrl" "true" "disableUserInfo" "false" "backchannelSupported" "false" "passMaxAge" "false" "loginHint" "false" "acceptsPromptNoneForwardFromClient" "false" "defaultScope" (join " " $values.scopes) -}}
+{{- range $name := list "issuer" "authorizationUrl" "tokenUrl" "userInfoUrl" "jwksUrl" "clientId" -}}
+{{- $_ := set $config $name (required (printf "keycloak.identityProvider.%s is required with keycloak.identityProvider.alias" $name) (index $values $name)) -}}
+{{- end -}}
+{{- if not (has "openid" $values.scopes) -}}
+{{- fail "keycloak.identityProvider.scopes must include openid" -}}
+{{- end -}}
+{{- $_ := required "keycloak.identityProvider.clientSecretName must name the operator's Secret with the client secret" $values.clientSecretName -}}
+{{- $provider := dict "alias" $alias "displayName" ($values.displayName | default $alias) "providerId" "oidc" "enabled" true "trustEmail" true "storeToken" false "addReadTokenRoleOnCreate" false "linkOnly" false "hideOnLogin" true "firstBrokerLoginFlowAlias" "heartwood first broker login" "config" $config -}}
+{{- $role := include "heartwood.administratorRole" . -}}
+{{- /* The email address the provider released, as a note of the Keycloak session. */ -}}
+{{- $mappers := list (dict "name" "provider email" "identityProviderAlias" $alias "identityProviderMapper" "oidc-user-session-note-idp-mapper" "config" (dict "syncMode" "FORCE" "claims" (list (dict "key" "email" "value" ".+") | toJson) "are.claim.values.regex" "true")) -}}
+{{- range $index, $value := $values.administrators.values -}}
+{{- $mappers = append $mappers (dict "name" (printf "administrator %d" $index) "identityProviderAlias" $alias "identityProviderMapper" "oidc-role-idp-mapper" "config" (dict "syncMode" "FORCE" "claim" $values.administrators.claim "claim.value" $value "role" $role)) -}}
+{{- end -}}
+{{- range $index, $value := $values.administratorGroups.values -}}
+{{- $mappers = append $mappers (dict "name" (printf "administrator group %d" $index) "identityProviderAlias" $alias "identityProviderMapper" "oidc-role-idp-mapper" "config" (dict "syncMode" "FORCE" "claim" $values.administratorGroups.claim "claim.value" $value "role" $role)) -}}
+{{- end -}}
+{{- $execution := dict "authenticatorFlow" false "userSetupAllowed" false -}}
+{{- $browser := dict "alias" "heartwood browser" "description" "A live Keycloak session, or the identity provider" "providerId" "basic-flow" "topLevel" true "builtIn" false "authenticationExecutions" (list (merge (dict "authenticator" "auth-cookie" "requirement" "ALTERNATIVE" "priority" 10) $execution) (merge (dict "authenticator" "identity-provider-redirector" "authenticatorConfig" "heartwood identity provider" "requirement" "ALTERNATIVE" "priority" 20) $execution)) -}}
+{{- $firstSignIn := dict "alias" "heartwood first broker login" "description" "An account from the identity provider's claims, without linking to another account" "providerId" "basic-flow" "topLevel" true "builtIn" false "authenticationExecutions" (list (merge (dict "authenticator" "idp-review-profile" "authenticatorConfig" "heartwood review profile" "requirement" "REQUIRED" "priority" 10) $execution) (merge (dict "authenticator" "idp-create-user-if-unique" "authenticatorConfig" "heartwood create user" "requirement" "REQUIRED" "priority" 20) $execution)) -}}
+{{- $configs := list (dict "alias" "heartwood identity provider" "config" (dict "defaultProvider" $alias)) (dict "alias" "heartwood review profile" "config" (dict "update.profile.on.first.login" "missing")) (dict "alias" "heartwood create user" "config" (dict "require.password.update.after.registration" "false")) -}}
+{{- $emailMapper := dict "name" "provider email" "protocol" "openid-connect" "protocolMapper" "oidc-usersessionmodel-note-mapper" "consentRequired" false "config" (dict "user.session.note" "email" "claim.name" (include "heartwood.providerEmailClaim" .) "jsonType.label" "String" "access.token.claim" "true" "id.token.claim" "false" "userinfo.token.claim" "false" "introspection.token.claim" "true") -}}
+{{- dict "identityProviders" (list $provider) "identityProviderMappers" $mappers "roles" (dict "realm" (list (dict "name" $role "description" "The administrator role of the Heartwood control service"))) "authenticationFlows" (list $browser $firstSignIn) "authenticatorConfig" $configs "browserFlow" "heartwood browser" "emailMapper" $emailMapper | toJson -}}
+{{- end -}}
 {{- end }}
