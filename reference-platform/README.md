@@ -260,7 +260,7 @@ Exhausting the session's inference reservation stops no gateway; the session's k
 #### Access From Outside the Cluster
 
 With the defaults, Keycloak's address is its in-cluster name and the listener certificate comes from the platform CA, so only clients in the cluster that trust that CA sign in.
-For people outside the cluster, the operator chooses three host names and sets:
+For people outside the cluster, the operator chooses three host names and sets these values, the last one with `control.gateways.gateway.create`:
 
 | Value | Content |
 |---|---|
@@ -272,19 +272,31 @@ For people outside the cluster, the operator chooses three host names and sets:
 The DNS records of `console.host`, Keycloak's host and `*.<sessionDomain>` name the external address of the Gateway.
 The operator provides the certificate Secret and replaces it before it expires.
 
-With `keycloak.url` and `gateway.create`, the chart adds to its Gateway a listener `keycloak` for Keycloak's host, which accepts routes from the release namespace only, and an HTTPRoute `keycloak` for the path prefixes `/realms/heartwood` and `/resources` to the Keycloak Service.
-These cover the browser sign-in and sign-out, the device sign-in of the command line and the discovery documents of the clients.
-The administration console under `/admin`, the admin REST API and the realm `master` have no route, so they stay reachable only inside the cluster.
+With `keycloak.url` and `gateway.create`, the chart adds to its Gateway a listener `keycloak` for Keycloak's host, which accepts routes from the release namespace only, and an HTTPRoute `keycloak` to the Keycloak Service for these path prefixes:
+
+| Path prefix | Use |
+|---|---|
+| `/realms/heartwood/protocol/openid-connect` | Authorization, token, keys, sign-out and device authorization endpoints |
+| `/realms/heartwood/login-actions` | The login forms and their actions |
+| `/realms/heartwood/device` | The verification page of a device sign-in |
+| `/realms/heartwood/.well-known` | The discovery document |
+| `/resources` | The theme files of the login pages |
+
+The administration console under `/admin`, the admin REST API, the realm `master`, the account console and client registration have no route, so they stay reachable only inside the cluster.
+The token endpoint is reachable from outside, as the device sign-in of the command line needs it.
 The BackendTLSPolicy `keycloak` verifies Keycloak's serving certificate for `keycloak.heartwood-platform.svc.cluster.local` against the platform CA, and Keycloak's network policy admits the pods of `control.gateways.dataPlane` on port 8443.
 The chart sets no proxy header option on Keycloak, so Keycloak trusts no `Forwarded` or `X-Forwarded-*` header and takes the addresses it issues from `keycloak.url` in `KC_HOSTNAME`.
-The chart refuses to render a Keycloak host inside the session domain, where the wildcard listener and session routes would claim it, one that equals `console.host`, and a `keycloak.url` with a port.
-When the operator provides the Gateway, the operator also routes Keycloak's host.
+The chart refuses a `keycloak.url` whose host is not a lowercase DNS name.
+With `gateway.create`, it also refuses a Keycloak host inside the session domain, where the wildcard listener and session routes would claim it, one that equals `console.host`, and a `keycloak.url` with a port.
+When the operator provides the Gateway, the chart writes `provider_url` but no listener, route, BackendTLSPolicy or network policy rule for Keycloak.
+The operator then adds a listener for Keycloak's host, a route limited to the path prefixes above, a BackendTLSPolicy against the ConfigMap `platform-ca` with the host name `keycloak.heartwood-platform.svc.cluster.local`, and a NetworkPolicy that admits the data plane to Keycloak on port 8443.
 
 Researcher identifiers and the actors of gateway records derive from the issuer, so changing `keycloak.url` on an existing installation separates later records from earlier ones of the same person; set it before the first installation.
 
 When the console and the session hosts share a registrable domain, as in the example, they belong to the same site, and `SameSite=Strict` does not keep a session page's requests from carrying the console's cookie.
 The console and the gateways set `__Host-` cookies, which have no `Domain` attribute, so a session host can neither set nor overwrite the console's cookies.
 Every state-changing console request with the session cookie needs an `Origin` exactly equal to the console's origin, a JSON body and the session's CSRF token, as [Console Requests](../documentation/operate/security.md#console-requests) on the security page describes.
+Keycloak's host is in the same site as the session hosts when it shares their registrable domain as well; session hosts under a registrable domain of their own put the console and Keycloak on another site.
 
 #### Session States
 

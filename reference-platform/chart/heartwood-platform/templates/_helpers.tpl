@@ -90,6 +90,9 @@ not the console's host.
 
 {{- /* The Secret of the certificate that every listener of the chart's Gateway presents. */ -}}
 {{- define "heartwood.listenerCertificate" -}}
+{{- if eq .Values.control.gateways.gateway.certificateSecret "heartwood-sessions-tls" -}}
+{{- fail "control.gateways.gateway.certificateSecret names heartwood-sessions-tls, the Secret of the generated certificate; name a Secret of your own" -}}
+{{- end -}}
 {{- .Values.control.gateways.gateway.certificateSecret | default "heartwood-sessions-tls" -}}
 {{- end }}
 

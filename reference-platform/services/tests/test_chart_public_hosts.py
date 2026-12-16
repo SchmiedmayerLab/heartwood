@@ -116,7 +116,9 @@ def test_a_public_issuer_is_served_by_the_gateway_on_the_sign_in_paths_alone() -
     (rule,) = route["rules"]
     # The realm master and the administration console under /admin are not routed.
     assert rule["matches"] == [
-        {"path": {"type": "PathPrefix", "value": "/realms/heartwood"}},
+        {"path": {"type": "PathPrefix", "value": f"/realms/heartwood/{prefix}"}}
+        for prefix in ("protocol/openid-connect", "login-actions", "device", ".well-known")
+    ] + [
         {"path": {"type": "PathPrefix", "value": "/resources"}},
     ]
     assert rule["backendRefs"] == [
@@ -188,10 +190,15 @@ def test_an_operator_certificate_replaces_the_generated_one_on_every_listener() 
         ("keycloak.url=https://sessions.dev.example.test", "inside control.gateways.sessionDomain"),
         ("keycloak.url=https://console.dev.example.test", "the console's host"),
         ("keycloak.url=https://id.dev.example.test:8443", "names a port"),
+        ("keycloak.url=https://ID.dev.example.test", "keycloak/url"),
+        ("keycloak.url=https://id.dev.example.test.", "keycloak/url"),
+        ("keycloak.url=https://*.dev.example.test", "keycloak/url"),
+        ("keycloak.url=https://user@id.dev.example.test", "keycloak/url"),
         ("control.gateways.gateway.certificateSecret=Public_TLS", "certificateSecret"),
+        ("control.gateways.gateway.certificateSecret=heartwood-sessions-tls", "of your own"),
     ],
 )
-def test_a_public_keycloak_host_that_collides_fails_the_rendering(
+def test_a_public_keycloak_host_that_collides_or_is_malformed_fails_the_rendering(
     setting: str, message: str
 ) -> None:
     result = _run("values-kind.yaml", *_PUBLIC, "--set", setting)

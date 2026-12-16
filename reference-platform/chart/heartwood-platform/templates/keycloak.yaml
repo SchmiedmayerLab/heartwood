@@ -308,9 +308,10 @@ spec:
 ---
 # Keycloak's public host on the chart's Gateway. The route forwards only what a browser
 # sign-in and sign-out, the device sign-in of the command line and the discovery of the
-# clients use: the realm heartwood under /realms/heartwood and the theme files under
-# /resources. The administration console, the admin API and the realm master stay
-# unreachable from outside the cluster.
+# clients use, in the realm heartwood: the OpenID Connect endpoints, the login forms and
+# their actions, the device verification page, the discovery document and the theme
+# files. The administration console, the admin API, the realm master, the account
+# console and client registration stay unreachable from outside the cluster.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -331,7 +332,16 @@ spec:
     - matches:
         - path:
             type: PathPrefix
-            value: /realms/heartwood
+            value: /realms/heartwood/protocol/openid-connect
+        - path:
+            type: PathPrefix
+            value: /realms/heartwood/login-actions
+        - path:
+            type: PathPrefix
+            value: /realms/heartwood/device
+        - path:
+            type: PathPrefix
+            value: /realms/heartwood/.well-known
         - path:
             type: PathPrefix
             value: /resources
