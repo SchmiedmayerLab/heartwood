@@ -553,3 +553,25 @@ def test_schema_refuses_gpu_tolerations() -> None:
     )
     assert result.returncode != 0
     assert "tolerations" in result.stderr
+
+
+def test_the_unschedulable_task_installation_selects_no_node_with_a_short_deadline() -> None:
+    cluster = Path(__file__).resolve().parents[2] / "tests" / "cluster"
+    output = subprocess.run(
+        [
+            *_TEMPLATE,
+            "--values",
+            str(cluster / "values-fixtures.yaml"),
+            "--values",
+            str(_CHART / "values-kind.yaml"),
+            "--values",
+            str(cluster / "values-unschedulable-task.yaml"),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    objects = [item for item in yaml.safe_load_all(output) if item is not None]
+    kubernetes = _server_config(objects, "other")["Kubernetes"]
+    assert kubernetes["Timeout"] == {"duration": "30s"}
+    assert kubernetes["NodeSelector"]["heartwood.platform/no-such-node"] == "true"

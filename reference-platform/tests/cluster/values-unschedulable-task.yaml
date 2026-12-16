@@ -1,0 +1,17 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+# An installation on which no node can take a GPU task's worker, for
+# test_job_service.py::test_a_task_that_no_node_takes_is_reported_as_such. Pass this file
+# after values-fixtures.yaml and the cluster's values, on an installation of its own; the
+# other tests of test_job_service.py need GPU nodes and fail on it. The selector adds a
+# label that no node carries to gpu.nodeSelector, and the short start deadline lets the
+# Funnel server report the unscheduled worker pod within about a minute.
+gpu:
+  nodeSelector:
+    heartwood.platform/no-such-node: "true"
+jobs:
+  startDeadlineSeconds: 30

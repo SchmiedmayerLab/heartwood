@@ -486,6 +486,41 @@ def test_a_gpu_task_completes(researcher: Researcher, gpu_nodes: GpuNodes) -> No
     assert completed["status"] == "completed", completed
 
 
+# The start deadline of the installation of values-unschedulable-task.yaml.
+_UNSCHEDULABLE_DEADLINE = 30
+
+
+def _start_deadline(cluster: Cluster) -> int:
+    """jobs.startDeadlineSeconds of the installed values."""
+    result = cluster.kubectl(
+        "get", "--namespace=heartwood-platform", "configmap", "heartwood-jobs", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    configuration = json.loads(json.loads(result.stdout)["data"]["configuration.json"])
+    return int(configuration["start_deadline_seconds"])
+
+
+def test_a_task_that_no_node_takes_is_reported_as_such(
+    cluster: Cluster, researcher: Researcher
+) -> None:
+    # Runs alone, on the installation of values-unschedulable-task.yaml, whose GPU node
+    # selector matches no node.
+    if _start_deadline(cluster) != _UNSCHEDULABLE_DEADLINE:
+        pytest.skip("needs the installation of values-unschedulable-task.yaml")
+    operation = str(uuid.uuid4())
+    submitted = researcher.observe("other", "create_task", _gpu_task(operation, ["true"]))
+    assert submitted["status"] in {"queued", "running"}, submitted
+    # The Funnel server reports the worker pod within one reconcile period of 30 seconds
+    # after the deadline; the job service would cancel the task 60 seconds after it.
+    failed = researcher.wait("other", operation, {"completed", "failed", "cancelled"}, 300)
+    assert failed["status"] == "failed", failed
+    assert any(
+        item.startswith("No node of the cluster could take the task's worker")
+        for item in failed["limitations"]
+    ), failed
+    assert not any("did not start within" in item for item in failed["limitations"]), failed
+
+
 def test_the_service_refuses_more_gpus_than_the_project_limit(researcher: Researcher) -> None:
     # test_the_service_refuses_other_projects_gpus_and_reserved_tags shows that project demo,
     # without the GPU entitlement, is refused any GPU.

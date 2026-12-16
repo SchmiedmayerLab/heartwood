@@ -311,8 +311,8 @@ def _outcome(view: TesTaskView) -> str | None:
             return "The worker of the task was lost."
         if _UNSCHEDULED in system:
             return (
-                "No node of the cluster could take the task before its start deadline, "
-                "as when no node with the requested resources became available."
+                "No node of the cluster could take the task's worker before the start "
+                "deadline, as when an autoscaled node pool added no node in time."
             )
         return "The executor reported a system error."
     if view.state == "PREEMPTED":
@@ -881,9 +881,9 @@ class JobService:
         if record.started_at is None:
             # The executor reports a task that no node took, so the service waits for that
             # report before it cancels a task that did not start for another reason.
-            deadline = self._settings.start_deadline_seconds
-            if now - record.created_at > timedelta(seconds=deadline + SCHEDULING_REPORT_SECONDS):
-                failure = f"The task did not start within {deadline} seconds."
+            waited = self._settings.start_deadline_seconds + SCHEDULING_REPORT_SECONDS
+            if now - record.created_at > timedelta(seconds=waited):
+                failure = f"The task did not start within {waited} seconds."
         elif now - record.started_at > timedelta(seconds=record.max_runtime_seconds):
             failure = (
                 f"The task exceeded its run time limit of {record.max_runtime_seconds} seconds."

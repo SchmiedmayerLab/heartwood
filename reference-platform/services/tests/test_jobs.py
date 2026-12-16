@@ -578,7 +578,8 @@ def test_a_task_that_does_not_start_in_time_is_cancelled_and_failed(
     observed = service.observe(client, "get_task", status)
 
     assert observed.status == "failed"
-    assert observed.limitations[0] == f"The task did not start within {_DEADLINE} seconds."
+    waited = _DEADLINE + SCHEDULING_REPORT_SECONDS
+    assert observed.limitations[0] == f"The task did not start within {waited} seconds."
     assert service.executors["demo"].cancelled == ["task-0000"]
     balance = service.control.ledger.balances("demo")[0]
     assert balance.reserved == balance.spent == 0
@@ -721,7 +722,7 @@ def test_failures_are_explained_without_passing_on_executor_logs(
     elif "download" in logs[0]:
         assert "input could not be downloaded" in text
     elif "scheduling timed out" in logs[0]:
-        assert "No node of the cluster could take the task before its start deadline" in text
+        assert "No node of the cluster could take the task's worker" in text
     else:
         assert "worker of the task was lost" in text
 

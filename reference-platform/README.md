@@ -943,11 +943,13 @@ A proposal whose description or data scope is longer than 8192 characters is ref
 
 A reported state never moves back to an earlier one.
 A task starts when its Funnel worker runs, and `jobs.startDeadlineSeconds`, 600 by default, bounds the wait for it, including the time to add a node to an autoscaled pool.
-The Funnel server fails a task whose worker pod no node has taken for that long, measured from the pod's condition `PodScheduled=False`, with its `Kubernetes.Timeout` and the system log `worker pod scheduling timed out`, and the service reports it as a task that no node of the cluster could take before its start deadline.
-The service waits 60 seconds beyond the deadline for that report, two reconcile periods of the Funnel server, and then cancels a task that has not started for another reason.
+The worker pod requests no GPU, so on a new GPU node it starts once the node is ready; the executor, which requests the GPU, then waits for the node's GPU driver and device plugin, and that wait counts against the task's run time limit.
+The Funnel server fails a task whose worker pod no node has taken for that long, measured from the pod's condition `PodScheduled=False`, with its `Kubernetes.Timeout` and the system log `worker pod scheduling timed out`, and the service reports it as a task whose worker no node of the cluster could take before the start deadline.
+The Funnel server checks only the worker's pod; the worker reports the task as running once it dispatches the executor, so an executor that never gets a GPU keeps the task running until the service cancels it at the run time limit, with that limit as the reason.
+The service waits 60 seconds beyond the deadline for that report, two reconcile periods of the Funnel server, and then cancels a task that has not started for another reason, reporting that it did not start within the deadline plus those 60 seconds.
 It also cancels a task that runs longer than its run time limit, and reports each cancelled task as failed with the reason.
 The cluster autoscaler's events, such as `NotTriggerScaleUp` or `FailedScaleUp`, do not reach the report, because neither the job service nor the Funnel server may read events.
-A failure carries a fixed explanation: an exit code, a task that ran out of memory, a task killed with exit code 137 without an out-of-memory report, as when its pod is deleted or evicted, an input that could not be downloaded, an output that was not written, an image that could not be pulled, a task that no node could take, or a lost worker.
+A failure carries a fixed explanation: an exit code, a task that ran out of memory, a task killed with exit code 137 without an out-of-memory report, as when its pod is deleted or evicted, an input that could not be downloaded, an output that was not written, an image that could not be pulled, a task whose worker no node could take, or a lost worker.
 System logs and task output are not passed on, because system logs contain presigned URLs.
 
 The service reserves a project's compute budget through the `JobBudgets` interface, for the task's hard limits at submission, and settles the reservation by its holder, `job/<project>/<operation>`, with the task's run time when the task ends.
@@ -1702,7 +1704,7 @@ The GKE profile differs from the kind profile where the cluster does:
 - GKE's own admission refuses a Service with an external address, and its webhook for the annotation `cloud.google.com/neg` refuses a malformed value of it, before the platform's policies decide; the tests accept either refusal on GKE and only the platform's on kind, and also send a well-formed other value of that annotation, which only the platform refuses.
 - The API server adds the node's topology labels to a pod when it binds it, which the label rules of the staging and gateway pod policies refuse in an update; the platform creates, reads and deletes these pods and never updates them, so the admission tests send updates and copies of a pod with the labels the pod was created with.
 - A project data volume on a Persistent Disk has `lost+found` at its root, which the worker's read-only mount shows beside the datasets.
-- GPU tasks run on the nodes of the installed `gpu.nodeSelector`, the NVIDIA L4 node pool, which scales from zero; a GPU task must start within `jobs.startDeadlineSeconds`, which includes adding a node and installing its GPU driver, and fails as a task that no node could take when no node becomes available.
+- GPU tasks run on the nodes of the installed `gpu.nodeSelector`, the NVIDIA L4 node pool, which scales from zero; a GPU task's worker must start within `jobs.startDeadlineSeconds`, which includes adding a node, and the executor's wait for the GPU driver counts against the task's run time limit.
 
 The hosted failure cases stop the local runtime, withdraw a session's model access and interrupt model requests, so on either cluster they require an installation that serves only the synthetic fixture models.
 
@@ -1720,3 +1722,16 @@ The file names a synthetic institution as the provider and describes the Secret 
 The stage runs by hand on that installation, and its last test runs `helm upgrade` on the release, which the chart refuses.
 The test creates the institution as the realm `synthetic-institution` of the platform's own Keycloak, signs a named administrator, a group member and a person without a project in through it, and checks the administrator role and `provider_email` in the control service's tokens, the loss of the role after leaving the group, that the person without a project sees none, that the password and profile actions show no form, a fresh sign-in at the provider, the command line's device sign-in, that an answer without `auth_time` is refused, the refusal of an upgrade that changes the provider and, with a `keycloak.url`, that the public route serves the sign-in.
 It removes the realm and the accounts afterwards, also those that an interrupted run left behind, and on an installation without a provider it skips every test.
+
+### Unschedulable Task Installation
+
+`test_job_service.py::test_a_task_that_no_node_takes_is_reported_as_such` runs on an installation of its own with `tests/cluster/values-unschedulable-task.yaml` after the fixtures and the cluster's values, on kind or GKE.
+The file adds a label that no node carries to `gpu.nodeSelector` and sets `jobs.startDeadlineSeconds` to 30 seconds.
+The test submits a GPU task, whose worker pod no node can take, and expects the task to fail as one whose worker no node of the cluster could take.
+On any other installation it skips, and the other tests of `test_job_service.py` need GPU nodes, so run only this test there:
+
+```bash
+uv run pytest -c pyproject.toml --rootdir=.. \
+  "../tests/cluster/test_job_service.py::test_a_task_that_no_node_takes_is_reported_as_such" \
+  --cluster-context "${context}" --cluster-profile gke
+```
