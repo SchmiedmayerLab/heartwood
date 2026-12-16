@@ -129,6 +129,11 @@ tokens.
 {{- define "heartwood.identityProvider" -}}
 {{- $values := .Values.keycloak.identityProvider -}}
 {{- if not $values.alias -}}
+{{- range $key := list "displayName" "issuer" "authorizationUrl" "tokenUrl" "userInfoUrl" "jwksUrl" "clientId" "clientSecretName" -}}
+{{- if index $values $key -}}
+{{- fail (printf "keycloak.identityProvider.%s is set without keycloak.identityProvider.alias, which turns the identity provider on" $key) -}}
+{{- end -}}
+{{- end -}}
 {{- dict | toJson -}}
 {{- else -}}
 {{- if .Values.researchers -}}
@@ -190,5 +195,24 @@ adds it after them.
 {{- end -}}
 {{- $emailMapper := dict "name" "provider email" "protocol" "openid-connect" "protocolMapper" "oidc-usersessionmodel-note-mapper" "consentRequired" false "config" (dict "user.session.note" "email" "claim.name" (include "heartwood.providerEmailClaim" .) "jsonType.label" "String" "access.token.claim" "true" "id.token.claim" "false" "userinfo.token.claim" "false" "introspection.token.claim" "true") -}}
 {{- dict "identityProviders" (list $provider) "identityProviderMappers" $mappers "roles" (dict "realm" (list (dict "name" $role "description" "The administrator role of the Heartwood control service"))) "scopeMappings" (list (dict "client" "heartwood-console" "roles" (list $role))) "authenticationFlows" (list $browser $firstSignIn) "authenticatorConfig" $configs "browserFlow" "heartwood browser" "requiredActions" $actions "ssoSessionMaxLifespan" (int .Values.keycloak.sessionMaxSeconds) "emailMapper" $emailMapper | toJson -}}
+{{- end -}}
+{{- end }}
+
+{{- /*
+Refuse a realm file whose identity provider settings differ from those of the installed
+realm file, the argument installed, which Keycloak imported and keeps. Arguments: context
+and installed.
+*/ -}}
+{{- define "heartwood.importedRealm" -}}
+{{- $installed := .installed | default "{}" | fromJson -}}
+{{- $rendered := include "heartwood.realm" .context | fromJson -}}
+{{- $before := dict -}}
+{{- $after := dict -}}
+{{- range $key := list "identityProviders" "identityProviderMappers" "authenticationFlows" "authenticatorConfig" "browserFlow" "requiredActions" "roles" "scopeMappings" "ssoSessionMaxLifespan" -}}
+{{- $_ := set $before $key (get $installed $key) -}}
+{{- $_ := set $after $key (get $rendered $key) -}}
+{{- end -}}
+{{- if ne (toJson $before) (toJson $after) -}}
+{{- fail "keycloak.identityProvider or keycloak.sessionMaxSeconds differ from the realm that Keycloak imported, which Keycloak keeps. To change the provider's settings, apply the change through Keycloak's admin API, delete the ConfigMap keycloak-realm and upgrade. To add or remove the identity provider, install anew: uninstall, delete the release's volume claims, which hold Keycloak's, LiteLLM's and the control service's data, and install again." -}}
 {{- end -}}
 {{- end }}

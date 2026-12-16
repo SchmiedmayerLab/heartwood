@@ -66,18 +66,15 @@ metadata:
   labels:
     {{- include "heartwood.labels" . | nindent 4 }}
 {{- /*
-Keycloak imports the realm only when it does not exist, so an identity provider set,
-changed or removed on an installation whose realm was imported would not reach Keycloak
-while the control service already follows the new values. The realm file of the previous
-installation names the provider it was imported with.
+Keycloak imports the realm only when it does not exist, so a change of the identity
+provider's settings in the realm file would not reach Keycloak while the control service
+and the console already follow the new values. The realm file of the installed release
+holds the settings Keycloak imported; an upgrade that changes them is refused. A
+ConfigMap that the operator deleted, after applying a change through the admin API, is
+not compared.
 */}}
 {{- with lookup "v1" "ConfigMap" .Release.Namespace "keycloak-realm" }}
-{{- $imported := (index (index .data "heartwood-realm.json" | fromJson) "identityProviders") | default list }}
-{{- $previous := "" }}
-{{- range $imported }}{{ $previous = .alias }}{{ end }}
-{{- if ne $previous $.Values.keycloak.identityProvider.alias }}
-{{- fail (printf "the Keycloak realm was imported with the identity provider %q and these values name %q; Keycloak keeps an imported realm, so changing the identity provider needs a new Keycloak database: delete the PostgreSQL volume claim and the ConfigMap keycloak-realm, or uninstall, before installing again" $previous $.Values.keycloak.identityProvider.alias) }}
-{{- end }}
+{{- include "heartwood.importedRealm" (dict "context" $ "installed" (get (.data | default dict) "heartwood-realm.json")) }}
 {{- end }}
 data:
   heartwood-realm.json: |

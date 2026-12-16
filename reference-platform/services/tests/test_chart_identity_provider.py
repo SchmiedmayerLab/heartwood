@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -105,7 +106,7 @@ def test_without_a_provider_the_realm_keeps_local_accounts_and_password_sign_in(
     console = json.loads(
         _named(objects, "ConfigMap", "heartwood-console")["data"]["configuration.json"]
     )
-    assert "fresh_sign_in_max_age" not in console
+    assert "identity_provider" not in console
     pod = _keycloak(objects)
     names = {variable["name"] for variable in pod["containers"][0]["env"]}
     assert not names & {"KC_VAULT", "KC_VAULT_DIR", "KC_TRUSTSTORE_PATHS"}
@@ -290,7 +291,7 @@ def test_the_provider_signs_in_with_pkce_and_its_secret_from_the_vault(
     console = json.loads(
         _named(brokered, "ConfigMap", "heartwood-console")["data"]["configuration.json"]
     )
-    assert console["fresh_sign_in_max_age"] == 60
+    assert console["identity_provider"] == {"fresh_max_age": 60, "max_age": 36000}
 
     pod = _keycloak(brokered)
     env = {variable["name"]: variable.get("value") for variable in pod["containers"][0]["env"]}
@@ -427,3 +428,67 @@ def test_the_cluster_test_values_install_a_synthetic_institution() -> None:
     assert provider["alias"] == "synthetic"
     assert provider["config"]["issuer"].endswith("/realms/synthetic-institution")
     assert _control(objects)["identity_provider"]["administrator_role"] == _ROLE
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("issuer", "https://login.example.test"),
+        ("clientId", "heartwood"),
+        ("clientSecretName", "sign-in"),
+    ],
+)
+def test_provider_values_without_an_alias_are_refused(name: str, value: str) -> None:
+    result = _run("--set", f"keycloak.identityProvider.{name}={value}")
+    assert result.returncode != 0
+    assert f"keycloak.identityProvider.{name} is set without" in result.stderr
+
+
+def _against_installed(
+    tmp_path: Path, installed: str, *extra: str
+) -> subprocess.CompletedProcess[str]:
+    """Render the realm check of an upgrade against an installed realm file.
+
+    Without a cluster, Helm's lookup finds no ConfigMap, so a copy of the chart calls the
+    check with the installed realm file directly.
+    """
+    chart = tmp_path / "heartwood-platform"
+    shutil.copytree(_CHART, chart)
+    (chart / "installed-realm.json").write_text(installed, encoding="utf-8")
+    (chart / "templates" / "installed-check.yaml").write_text(
+        '{{- include "heartwood.importedRealm" (dict "context" . '
+        '"installed" (.Files.Get "installed-realm.json")) }}\n',
+        encoding="utf-8",
+    )
+    command = [str(chart) if part == str(_CHART) else part for part in _TEMPLATE]
+    return subprocess.run(
+        [*command, "--values", str(_CHART / "values-kind.yaml"), *extra],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_an_upgrade_that_changes_the_imported_provider_is_refused(tmp_path: Path) -> None:
+    local = json.dumps(_realm(_render()))
+    brokered = json.dumps(_realm(_render("--values", str(_PROVIDER))))
+    # The same settings, and a realm without a provider, pass.
+    assert _against_installed(tmp_path / "a", local).returncode == 0
+    assert _against_installed(tmp_path / "b", brokered, "--values", str(_PROVIDER)).returncode == 0
+    for directory, installed, extra in (
+        ("c", local, ("--values", str(_PROVIDER))),
+        ("d", brokered, ()),
+        (
+            "e",
+            brokered,
+            (
+                "--values",
+                str(_PROVIDER),
+                "--set-json",
+                'keycloak.identityProvider.emailDomains=["example.test"]',
+            ),
+        ),
+        ("f", brokered, ("--values", str(_PROVIDER), "--set", "keycloak.sessionMaxSeconds=7200")),
+    ):
+        result = _against_installed(tmp_path / directory, installed, *extra)
+        assert result.returncode != 0, directory
+        assert "differ from the realm that Keycloak imported" in result.stderr

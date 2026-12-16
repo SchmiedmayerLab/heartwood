@@ -23,7 +23,7 @@ from heartwood_platform.common.serving import TlsSettings, access_without_query,
 from heartwood_platform.common.tokens import ResearcherTokens
 from heartwood_platform.console.app import create_app
 from heartwood_platform.console.oidc import Keycloak
-from heartwood_platform.console.sessions import Sessions
+from heartwood_platform.console.sessions import BrokeredMaxAge, Sessions
 
 
 class _Settings(BaseModel):
@@ -41,6 +41,13 @@ class KeycloakSettings(_Settings):
     client_secret_file: Path
     # The command line client, whose tokens for the console's audience the console accepts.
     command_line_client: str
+
+
+class IdentityProviderSettings(_Settings):
+    """The max_age of the console's sign-ins through an identity provider."""
+
+    fresh_max_age: int = Field(ge=1, le=900)
+    max_age: int = Field(ge=60, le=2_592_000)
 
 
 class ControlSettings(_Settings):
@@ -63,10 +70,9 @@ class Settings(_Settings):
     # The built console page: console.html, its assets and its icon.
     static_directory: Path
     maximum_sessions: int = Field(default=1000, ge=1, le=100_000)
-    # The max_age of a fresh sign-in: 0 for Keycloak's own password form, and a short
-    # time within which an identity provider that Keycloak delegates sign-in to must
-    # report a password entry.
-    fresh_sign_in_max_age: int = Field(default=0, ge=0, le=900)
+    # With an identity provider, the max_age of a fresh sign-in, within which the provider
+    # must report a password entry, and of any other sign-in, the realm's session maximum.
+    identity_provider: IdentityProviderSettings | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
@@ -119,7 +125,11 @@ def build(settings: Settings) -> ASGIApp:
         origin=settings.origin,
         control_audience=settings.control.audience,
         maximum=settings.maximum_sessions,
-        fresh_max_age=settings.fresh_sign_in_max_age,
+        brokered=BrokeredMaxAge(
+            settings.identity_provider.fresh_max_age, settings.identity_provider.max_age
+        )
+        if settings.identity_provider is not None
+        else None,
     )
     control = httpx.Client(
         base_url=settings.control.url, verify=verify, timeout=60.0, follow_redirects=False
