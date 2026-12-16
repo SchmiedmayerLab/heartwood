@@ -54,7 +54,7 @@ release, and the default scope lists below repeat that release's defaults.
 Keycloak creates the built-in client admin-cli of a new realm with the password grant
 unless the realm file lists it, and creates the other built-in clients either way, none
 of them with that grant. The platform signs nobody in with a password grant in this
-realm, so the file lists admin-cli as Keycloak creates it, without the grant.
+realm, so the file lists admin-cli with the settings Keycloak gives it, without the grant.
 */ -}}
 {{- $clients = append $clients (dict "clientId" "admin-cli" "name" "${client_admin-cli}" "enabled" true "publicClient" true "fullScopeAllowed" true "standardFlowEnabled" false "directAccessGrantsEnabled" false "alwaysDisplayInConsole" false "protocol" "openid-connect" "attributes" (dict "client.use.lightweight.access.token.enabled" "true")) -}}
 {{- $serviceAccount := dict "username" "service-account-heartwood-control" "enabled" true "serviceAccountClientId" "heartwood-control" "clientRoles" (dict "realm-management" (list "manage-clients")) -}}
