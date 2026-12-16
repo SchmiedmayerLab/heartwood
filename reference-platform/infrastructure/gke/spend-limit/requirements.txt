@@ -4,6 +4,8 @@
 #
 # SPDX-License-Identifier: MIT
 
-functions-framework==3.*
-google-cloud-container==2.*
-google-cloud-compute==1.*
+# Direct dependencies of the function, pinned to exact releases; the build of the
+# function resolves their own dependencies.
+functions-framework==3.10.3
+google-cloud-container==2.67.0
+google-cloud-compute==1.59.0
