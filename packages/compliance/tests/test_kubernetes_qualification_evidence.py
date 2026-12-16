@@ -261,8 +261,10 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
     # The platform stage runs every module that another stage does not.
     assert platform[0] == "../tests/cluster"
     assert all(item.startswith("--ignore=" + prefix) for item in platform[1:])
-    assert ignored == set(named)
-    assert set(named) <= modules
+    # The identity provider stage needs its own installation and runs outside the workflow.
+    manual = {"test_identity_provider.py"}
+    assert ignored == set(named) | manual
+    assert set(named) | manual <= modules
     assert len(named) == len(set(named))
     steps = {step["name"]: step for step in job["steps"]}
     create = steps["Create the kind cluster with Calico, Agent Sandbox and Envoy Gateway"]
