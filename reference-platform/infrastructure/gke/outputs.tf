@@ -23,3 +23,18 @@ output "gpu_node_pool" {
   description = "Name of the spot NVIDIA L4 node pool."
   value       = google_container_node_pool.gpu.name
 }
+
+output "pod_address_range" {
+  description = "Address range of the cluster's pods, from which the Gateway data plane connects."
+  value       = one([for range in google_compute_subnetwork.platform.secondary_ip_range : range.ip_cidr_range if range.range_name == "pods"])
+}
+
+output "gateway_address" {
+  description = "Reserved external address of the Gateway data plane's load balancer."
+  value       = google_compute_address.gateway.address
+}
+
+output "pod_pids_limit" {
+  description = "Maximum number of processes in one pod that the kubelet of every node enforces."
+  value       = var.pod_pids_limit
+}

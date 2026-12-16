@@ -109,6 +109,19 @@ run "cluster" {
   }
 
   assert {
+    condition     = output.pod_address_range == "10.20.0.0/16"
+    error_message = "The pod address range output must name the secondary range of the pods."
+  }
+
+  assert {
+    condition = (
+      google_compute_address.gateway.address_type == "EXTERNAL"
+      && google_compute_address.gateway.region == "us-central1"
+    )
+    error_message = "The Gateway data plane must have a reserved external address in the cluster's region."
+  }
+
+  assert {
     condition     = length(google_container_node_pool.system.node_config[0].taint) == 0
     error_message = "The system pool must not taint its nodes."
   }

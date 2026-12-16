@@ -203,3 +203,13 @@ resource "google_container_node_pool" "gpu" {
     }
   }
 }
+
+# The external address of the Gateway data plane's load balancer, reserved so that it
+# stays the same when the load balancer is created again.
+resource "google_compute_address" "gateway" {
+  name         = "${var.cluster_name}-gateway"
+  region       = var.region
+  address_type = "EXTERNAL"
+
+  depends_on = [google_project_service.required]
+}
