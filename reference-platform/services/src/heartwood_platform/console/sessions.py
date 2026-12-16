@@ -115,7 +115,8 @@ class Sessions:
     def begin(self, *, fresh: bool, replacing: str = "") -> tuple[str, str]:
         """Start a sign-in; return the authorization URL and the sealed transaction.
 
-        A ``fresh`` sign-in asks Keycloak for the password even within a live session.
+        A ``fresh`` sign-in asks Keycloak for the password even within a live session, and
+        through Keycloak an identity provider that it delegates sign-in to.
         ``replacing`` is the cookie value of the browser's session, if any, which the new
         session replaces. It is taken here, because the start is a navigation from the
         console that carries the ``SameSite=Strict`` cookie; the callback, a navigation
@@ -139,7 +140,10 @@ class Sessions:
             "code_challenge_method": "S256",
         }
         if fresh:
+            # Keycloak forwards prompt to an identity provider that it delegates sign-in
+            # to, which then asks for the password too; it forwards no max_age.
             parameters["max_age"] = "0"
+            parameters["prompt"] = "login"
         return self._keycloak.authorization_url(parameters), sealed.decode()
 
     def complete(self, query: Mapping[str, str], transaction: str) -> tuple[str, Session]:

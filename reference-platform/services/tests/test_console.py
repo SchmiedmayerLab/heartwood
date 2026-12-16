@@ -308,6 +308,7 @@ def test_the_sign_in_sets_a_short_lived_lax_transaction_cookie_for_the_console_h
     assert query["scope"] == ["openid"]
     assert query["response_type"] == ["code"]
     assert "max_age" not in query
+    assert "prompt" not in query
     assert {"state", "nonce", "code_challenge"} <= set(query)
     cookie = _set_cookies(started)[SIGN_IN_COOKIE]
     attributes = [item.strip() for item in cookie.split(";")[1:]]
@@ -319,7 +320,9 @@ def test_a_fresh_sign_in_asks_for_the_password_and_other_values_are_refused(
     console: Console,
 ) -> None:
     started = console.client.get("/oauth/sign-in", params={"fresh": "1"})
-    assert parse_qs(urlsplit(started.headers["location"]).query)["max_age"] == ["0"]
+    query = parse_qs(urlsplit(started.headers["location"]).query)
+    assert query["max_age"] == ["0"]
+    assert query["prompt"] == ["login"]
     assert console.client.get("/oauth/sign-in", params={"fresh": "yes"}).status_code == 400
 
 
