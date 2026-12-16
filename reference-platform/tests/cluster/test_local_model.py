@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import socket
 import subprocess
 import time
@@ -159,30 +160,43 @@ def test_a_key_reaches_the_local_model_through_litellm(proxy: Proxy) -> None:
 
 # The retries of LiteLLM's router when litellm_settings has no num_retries.
 _LITELLM_RETRIES = 2
+# Time for LiteLLM's own work and the router's waits between attempts.
+_LITELLM_MARGIN = 20
 
 
-def unreachable_runtime_seconds(configuration: dict[str, Any]) -> int:
+def unreachable_runtime_seconds(configuration: dict[str, Any], environment: dict[str, str]) -> int:
     """How long LiteLLM may take to fail a request to a runtime that it cannot reach.
 
-    A Service without endpoints refuses connections on kind, so the request fails at once.
-    Where the cluster's data plane does not refuse them, each attempt lasts LiteLLM's
-    request_timeout, the bound of inference.requestTimeoutSeconds, and the router retries.
+    A Service without endpoints refuses connections on kind and drops them on GKE. Either
+    way an attempt ends within the connect bound of inference.connectTimeoutSeconds, which
+    LiteLLM's container receives, and the router retries.
     """
-    settings = configuration["litellm_settings"]
-    attempts = int(settings.get("num_retries", _LITELLM_RETRIES)) + 1
-    return int(settings["request_timeout"]) * attempts + 30
+    attempts = int(configuration["litellm_settings"].get("num_retries", _LITELLM_RETRIES)) + 1
+    bound = float(environment["HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS"])
+    seconds = math.ceil(bound * attempts) + _LITELLM_MARGIN
+    # The bound is meaningful only below the request timeout of a single attempt.
+    assert seconds < int(configuration["litellm_settings"]["request_timeout"]), seconds
+    return seconds
 
 
 def _stopped_runtime_seconds(cluster: Cluster) -> int:
-    """The time limit of a request to the stopped runtime."""
-    if cluster.on_kind:
-        return 60
+    """The time limit of a request to the stopped runtime, from the installed settings."""
     result = cluster.kubectl(
         "get", f"--namespace={PLATFORM}", "configmap", "litellm", "--output=json"
     )
     assert result.returncode == 0, result.stderr
     configuration = yaml.safe_load(json.loads(result.stdout)["data"]["config.yaml"])
-    return unreachable_runtime_seconds(configuration)
+    result = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "deployment", "litellm", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    (container,) = [
+        item
+        for item in json.loads(result.stdout)["spec"]["template"]["spec"]["containers"]
+        if item["name"] == "litellm"
+    ]
+    environment = {item["name"]: item["value"] for item in container["env"] if "value" in item}
+    return unreachable_runtime_seconds(configuration, environment)
 
 
 def _scale(cluster: Cluster, replicas: int) -> None:
@@ -295,9 +309,13 @@ def test_a_stopped_or_squatted_runtime_fails_the_request_and_receives_no_prompt(
     key = proxy.generate([LOCAL], WORKER_ROUTES, 1.0)
     try:
         _scale(cluster, 0)
+        # LiteLLM fails the request as it fails a refused connection, whether the cluster
+        # refuses the connection or drops it, within the connect bound of each attempt.
         stopped = _stopped_runtime_seconds(cluster)
+        started = time.monotonic()
         status, answer = proxy.chat(key, LOCAL, max_tokens=8, max_time=stopped)
         assert status >= 500, answer
+        assert time.monotonic() - started < stopped
         with TemporaryDirectory(prefix="squatter-") as name:
             cluster.apply(_squatter(cluster, probe_image, Path(name)))
         ready = cluster.kubectl(

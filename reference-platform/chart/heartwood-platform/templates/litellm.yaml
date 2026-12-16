@@ -173,6 +173,9 @@ spec:
             # The platform's bound on one worker request; the proxy refuses to start without it.
             - name: HEARTWOOD_WORKER_REQUEST_TIMEOUT_SECONDS
               value: {{ .Values.inference.requestTimeoutSeconds | quote }}
+            # The bound on connecting to a model backend; the proxy refuses to start without it.
+            - name: HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS
+              value: {{ .Values.inference.connectTimeoutSeconds | quote }}
             {{- range $index, $model := .Values.inference.models }}
             {{- with $model.apiKeySecret }}
             - name: HW_MODEL_KEY_{{ $index }}

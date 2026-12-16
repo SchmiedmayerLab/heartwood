@@ -1192,6 +1192,9 @@ A database that stalls for more than 30 seconds after a response can turn a comp
 At its start LiteLLM charges every request that a stopped proxy left open the same way.
 This relies on the single LiteLLM replica that the chart runs and replaces only after it stopped; two overlapping proxies would charge each other's running requests their worst case, which over-charges and never charges twice.
 `inference.requestTimeoutSeconds`, 600 by default, bounds each worker request from its admission to the last byte of its response; LiteLLM ends a request that reaches it, and also uses the value as the timeout of its model calls.
+`inference.connectTimeoutSeconds`, 5 by default, bounds each attempt to connect to a model backend, including its TLS handshake, apart from the request timeout.
+An attempt that reaches it fails as a refused connection does, with HTTP 500 from LiteLLM, so a backend whose network drops connection attempts fails within seconds; an established connection keeps the request timeout for the answer.
+The platform's LiteLLM image applies this bound in LiteLLM's aiohttp transport, which carries every model call, and the proxy refuses to start without the value or with another transport.
 The control service waits up to `inference.settleWaitSeconds` for the outcomes. If one is still unresolved, the session remains closed to new launches, the reservation stays held, and a repeated deletion settles it once the outcome is recorded.
 The recorded amount can exceed the key's budget by up to one request.
 The settled reservation records the estimated part of the amount, and `get_budgets` states it with the project's spent amount.
@@ -1693,7 +1696,6 @@ The GKE profile differs from the kind profile where the cluster does:
 - GKE's own admission refuses a Service with an external address, and its webhook for the annotation `cloud.google.com/neg` refuses a malformed value of it, before the platform's policies decide; the tests accept either refusal on GKE and only the platform's on kind, and also send a well-formed other value of that annotation, which only the platform refuses.
 - The API server adds the node's topology labels to a pod when it binds it, which the label rules of the staging and gateway pod policies refuse in an update; the platform creates, reads and deletes these pods and never updates them, so the admission tests send updates and copies of a pod with the labels the pod was created with.
 - A project data volume on a Persistent Disk has `lost+found` at its root, which the worker's read-only mount shows beside the datasets.
-- A connection to a Service without endpoints is not refused, so a request to a stopped local model runtime lasts until LiteLLM's request timeout for each of its attempts; the test bounds it by the installed timeout.
 - GPU tasks run on the nodes of the installed `gpu.nodeSelector`, the NVIDIA L4 node pool, which scales from zero; a GPU task must start within `jobs.startDeadlineSeconds`, which includes adding a node.
 
 The hosted failure cases stop the local runtime, withdraw a session's model access and interrupt model requests, so on either cluster they require an installation that serves only the synthetic fixture models.

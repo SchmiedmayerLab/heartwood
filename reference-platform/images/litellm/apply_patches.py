@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Apply the platform's request-accounting changes to the pinned proxy image."""
+"""Apply the platform's accounting and model-connection changes to the pinned proxy image."""
 
 import sysconfig
 from pathlib import Path
@@ -354,6 +354,34 @@ def patch_worker_calls(proxy: Path) -> None:
 """,
     )
     write_source(writer, source)
+
+
+def patch_model_connections(transports: Path) -> None:
+    """Bound each connection to a model backend apart from the request timeout.
+
+    An attempt that reaches the bound established no connection, so nothing reached the
+    backend: it fails as a refused connection fails, with a connection error.
+    """
+    transport = transports / "aiohttp_transport.py"
+    source = replace_once(
+        transport.read_text(encoding="utf-8"),
+        "from litellm.types.llms.base import LiteLLMBaseModel\n",
+        "from litellm.types.llms.base import LiteLLMBaseModel\n"
+        "from litellm.llms.custom_httpx.heartwood_model_connections import bounded_connect\n",
+    )
+    source = replace_once(
+        source,
+        "                sock_connect=timeout.connect,\n",
+        "                sock_connect=bounded_connect(timeout.connect),\n",
+    )
+    source = replace_once(
+        source,
+        "    except Exception as exc:\n        mapped_exc: type[Exception] | None = None\n",
+        "    except aiohttp.ConnectionTimeoutError as exc:\n"
+        "        raise httpx.ConnectError(str(exc)) from exc\n"
+        "    except Exception as exc:\n        mapped_exc: type[Exception] | None = None\n",
+    )
+    write_source(transport, source)
 
 
 def patch_success_dispatch(core: Path) -> None:
@@ -902,8 +930,14 @@ def apply(package: Path, inputs: Path) -> None:
         source,
         _STARTUP,
         """
+    from litellm.llms.custom_httpx.heartwood_model_connections import connect_timeout
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.proxy.heartwood_request_accounting import install
 
+    connect_timeout()
+    # Only the aiohttp transport bounds connections to model backends.
+    if not AsyncHTTPHandler.should_use_aiohttp_transport():
+        raise RuntimeError("The platform proxy requires LiteLLM's aiohttp transport")
     if prisma_client is None:
         raise RuntimeError("The platform proxy requires an accounting database")
     await install(prisma_client.writer_db)
@@ -987,8 +1021,13 @@ app.include_router(drain_routes(
     patch_worker_calls(proxy)
     patch_success_dispatch(package / "litellm_core_utils")
     patch_cost_callbacks(proxy)
+    patch_model_connections(package / "llms" / "custom_httpx")
     for module in ("request_accounting", "proxy_routes"):
         copyfile(inputs / f"{module}.py", proxy / f"heartwood_{module}.py")
+    copyfile(
+        inputs / "model_connections.py",
+        package / "llms" / "custom_httpx" / "heartwood_model_connections.py",
+    )
 
 
 if __name__ == "__main__":

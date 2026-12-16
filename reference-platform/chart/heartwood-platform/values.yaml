@@ -384,6 +384,11 @@ inference:
   # that reaches it is ended and, without usage from the model, charged the largest
   # cost of one request to its model.
   requestTimeoutSeconds: 600
+  # The longest time LiteLLM waits for a connection to a model backend, including its TLS
+  # handshake, before it fails the attempt as it fails a refused connection. A backend whose
+  # network drops connection attempts then fails within this bound instead of the request
+  # timeout; an established connection keeps requestTimeoutSeconds for the answer.
+  connectTimeoutSeconds: 5
   # A deterministic model for tests, served by the platform services image.
   syntheticModel:
     enabled: false

@@ -1030,6 +1030,32 @@ def test_one_value_bounds_worker_requests_and_litellm_model_calls() -> None:
     assert refused.returncode != 0
 
 
+def test_a_separate_value_bounds_connections_to_model_backends() -> None:
+    def bound(*arguments: str) -> object:
+        output = subprocess.run(
+            [*_TEMPLATE, "--values", str(_CHART / "values-gke.yaml"), *arguments],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        objects = [item for item in yaml.safe_load_all(output) if item is not None]
+        deployment = _named(objects, "Deployment", "litellm")["spec"]["template"]["spec"]
+        (container,) = deployment["containers"]
+        environment = {item["name"]: item.get("value") for item in container["env"]}
+        # LiteLLM's own settings keep the request timeout for its model calls.
+        assert _litellm(objects)["litellm_settings"]["request_timeout"] == 600
+        return environment["HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS"]
+
+    assert bound() == "5"
+    assert bound("--set", "inference.connectTimeoutSeconds=12") == "12"
+    refused = subprocess.run(
+        [*_TEMPLATE, "--set", "inference.connectTimeoutSeconds=0"],
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+
+
 def test_litellm_forwards_no_client_headers_to_models() -> None:
     # The proxy passes a caller's headers, such as anthropic-beta, to a model only when
     # forwarding is enabled for all models or for a model group.

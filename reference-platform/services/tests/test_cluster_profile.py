@@ -68,17 +68,43 @@ def test_a_configured_annotation_of_flags_gets_a_well_formed_other_value() -> No
     assert changed_annotation_values("{}") == ["changed"]
 
 
-def test_a_stopped_runtime_may_take_each_attempt_of_the_router() -> None:
-    assert unreachable_runtime_seconds({"litellm_settings": {"request_timeout": 45}}) == 165
+def test_a_stopped_runtime_takes_at_most_the_connect_bound_of_each_attempt() -> None:
+    environment = {"HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS": "5"}
+    settings = {"litellm_settings": {"request_timeout": 45}}
+    assert unreachable_runtime_seconds(settings, environment) == 35
     configured = {"litellm_settings": {"request_timeout": 45, "num_retries": 0}}
-    assert unreachable_runtime_seconds(configured) == 75
+    assert unreachable_runtime_seconds(configured, environment) == 25
+    # A connect bound that does not end an attempt before the request timeout bounds nothing.
+    with pytest.raises(AssertionError):
+        unreachable_runtime_seconds(settings, {"HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS": "10"})
 
 
-def test_a_stopped_runtime_refuses_at_once_on_kind() -> None:
-    cluster = Mock(spec=Cluster)
-    cluster.on_kind = True
-    assert _stopped_runtime_seconds(cluster) == 60
-    cluster.kubectl.assert_not_called()
+def test_a_stopped_runtime_has_the_same_limit_on_every_cluster() -> None:
+    configuration = {"data": {"config.yaml": "litellm_settings:\n  request_timeout: 45\n"}}
+    deployment = {
+        "spec": {
+            "template": {
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "litellm",
+                            "env": [
+                                {"name": "HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS", "value": "5"},
+                                {"name": "LITELLM_MASTER_KEY", "valueFrom": {}},
+                            ],
+                        }
+                    ]
+                }
+            }
+        }
+    }
+    for profile in ("kind", "gke"):
+        cluster = Mock(spec=Cluster)
+        cluster.on_kind = profile == "kind"
+        cluster.kubectl.side_effect = [
+            CompletedProcess([], 0, json.dumps(item), "") for item in (configuration, deployment)
+        ]
+        assert _stopped_runtime_seconds(cluster) == 35
 
 
 def test_failure_cases_need_exactly_the_fixture_models() -> None:
