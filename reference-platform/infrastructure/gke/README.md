@@ -149,16 +149,16 @@ The command therefore connects a monthly budget to a function that suspends the 
   It sends emails at 25, 50, 80 and 100 percent of the amount and at a forecast of 100 percent to the signed-in account or the address given with `--alert-email`; the billing account's administrators are not notified.
   The command creates or updates only this budget; other budgets of the billing account stay as they are.
 - The budget publishes its notifications to the Pub/Sub topic `heartwood-spend-limit`, which triggers the Cloud Run function `heartwood-spend-limit` in `us-central1`, deployed from `spend-limit/`.
-- Once a notification reports a cost at or above the budget amount, the function disables autoscaling on every GKE node pool, resizes its managed instance groups to zero and stops every other running VM.
-  It resizes the instance groups through Compute Engine, because a GKE resize of a node pool to zero has replaced the pool's node instead of removing it.
+- Once a notification reports a cost at or above the budget amount, the function disables autoscaling on every GKE node pool, resizes its managed instance groups to zero and stops every other started VM.
+  It resizes the instance groups through Compute Engine.
   It skips Autopilot clusters, and VMs with a local SSD, whose data stopping would discard, and reports them in its log.
   In a cluster with node auto-provisioning, the limit has no lasting effect, because GKE can create node pools again.
   A VM in a managed instance group outside GKE is started again by its group.
 - GKE runs one operation at a time on a cluster, so the function first waits for the cluster's running operations.
-  A node pool without autoscaling whose instance groups have a target size of zero is left as it is.
-- After the resize, the function waits until the instance groups of each resized pool hold no instance.
-  A pool whose instances are still being removed when the invocation ends counts as in progress; a pool whose target size was raised again in that time counts as not suspended.
-  A node pool or VM that was neither suspended nor in progress makes the invocation fail, so Pub/Sub delivers the notification again.
+  A node pool without autoscaling whose instance groups have a target size of zero needs no change.
+- The function then waits until the instance groups of every node pool hold no instance and the stopped VMs have stopped.
+  A node pool that still holds an instance when the invocation ends, or whose target size was raised again in that time, counts as not suspended.
+  A node pool or VM that was not suspended makes the invocation fail, so Pub/Sub delivers the notification again and the next delivery checks the pools again.
   A notification older than 30 minutes is ignored.
 
 Cost data reaches the budget with a delay of several hours or more, so the suspension follows the limit with that delay and the cost at that time can exceed the amount.
@@ -168,7 +168,18 @@ After a suspension, autoscaling of the node pools stays disabled until `tofu app
 
 To continue in a month in which the limit was reached, run the setup again with a higher `--budget`.
 A notification that was sent before the budget was raised can still suspend the project for up to 30 minutes after it was sent, so wait that long before you resume.
-Then run `tofu apply`, which restores the autoscaling bounds of the node pools.
+Then resume in two steps:
+
+1. Run `tofu apply`, which enables autoscaling of the node pools again with their bounds.
+2. Resize the instance group of the `system` node pool to one node:
+
+   ```bash
+   gcloud container node-pools describe system --cluster CLUSTER --zone ZONE --project PROJECT \
+     --format='value(instanceGroupUrls)'
+   gcloud compute instance-groups managed resize GROUP --size 1 --zone ZONE --project PROJECT
+   ```
+
+   `GROUP` is the last part of the URL that the first command prints.
 
 `--no-budget` sets up no budget, topic or function and leaves an existing spend limit as it is.
 

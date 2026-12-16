@@ -87,21 +87,23 @@ class Groups:
     def __init__(self, world: World) -> None:
         self.world = world
 
-    def _check(self, project: str, zone: str, name: str) -> None:
+    def _check(self, project: str, zone: str, name: str, timeout: float) -> None:
         assert project == "synthetic-project"
         assert zone == self.world.group_zones.get(name, "us-central1-a")
+        assert timeout >= 1
 
-    def get(self, project: str, zone: str, instance_group_manager: str) -> Group:
-        self._check(project, zone, instance_group_manager)
+    def get(self, project: str, zone: str, instance_group_manager: str, timeout: float) -> Group:
+        self._check(project, zone, instance_group_manager, timeout)
         self.world.group_reads += 1
-        if self.world.group_reads in self.world.failing_reads:
+        reads, fail_from = self.world.group_reads, self.world.reads_fail_from
+        if reads in self.world.failing_reads or (fail_from is not None and reads >= fail_from):
             raise RuntimeError("compute unavailable")
         return Group(self.world.group_sizes[instance_group_manager])
 
     def resize(
-        self, project: str, zone: str, instance_group_manager: str, size: int
+        self, project: str, zone: str, instance_group_manager: str, size: int, timeout: float
     ) -> SimpleNamespace:
-        self._check(project, zone, instance_group_manager)
+        self._check(project, zone, instance_group_manager, timeout)
         self.world.calls.append(("resize", zone, instance_group_manager, size))
         if instance_group_manager not in self.world.sizes_not_taken:
             self.world.group_sizes[instance_group_manager] = size
@@ -114,15 +116,15 @@ class Groups:
         return SimpleNamespace(result=result)
 
     def list_managed_instances(
-        self, project: str, zone: str, instance_group_manager: str
+        self, project: str, zone: str, instance_group_manager: str, timeout: float
     ) -> list[SimpleNamespace]:
-        self._check(project, zone, instance_group_manager)
+        self._check(project, zone, instance_group_manager, timeout)
         listings = self.world.instance_listings
         listings[instance_group_manager] = listings.get(instance_group_manager, 0) + 1
         if instance_group_manager == self.world.raised_during_wait:
             # Something sets the target size again while the instances are removed.
             self.world.group_sizes[instance_group_manager] = 1
-        remain = self.world.instances_remain_for
+        remain = self.world.instances_remain.get(instance_group_manager, 0)
         if remain is None or listings[instance_group_manager] <= remain:
             return [SimpleNamespace(name=f"{instance_group_manager}-node")]
         return []
@@ -140,9 +142,17 @@ class Instances:
             raise RuntimeError("compute unavailable")
         return self.world.instances
 
-    def stop(self, project: str, zone: str, instance: str) -> None:
+    def stop(self, project: str, zone: str, instance: str, timeout: float) -> SimpleNamespace:
         assert project == "synthetic-project"
+        assert timeout >= 1
         self.world.calls.append(("stop", zone, instance))
+
+        def result(timeout: float) -> None:
+            assert timeout >= 1
+            if instance in self.world.failing_stops:
+                raise RuntimeError("operation failed: resource not ready")
+
+        return SimpleNamespace(result=result)
 
 
 class World:
@@ -155,16 +165,20 @@ class World:
         self.autoscaling_error = False
         self.cluster_listing_error = False
         self.instance_listing_error = False
+        # VMs whose stop operation fails after the request was accepted.
+        self.failing_stops: set[str] = set()
         # The numbers, counted from one, of the reads of a group size that fail.
         self.failing_reads: set[int] = set()
+        # The number of the read from which every read of a group size fails.
+        self.reads_fail_from: int | None = None
         self.group_reads = 0
         self.resize_error = False
         # Groups whose target size stays as it is after a resize.
         self.sizes_not_taken: set[str] = set()
         # A group whose target size is raised during the wait for the removal.
         self.raised_during_wait: str | None = None
-        # Listings of each group that still show an instance; None keeps it forever.
-        self.instances_remain_for: int | None = 0
+        # Listings of a group that still show an instance, none by default; None keeps it.
+        self.instances_remain: dict[str, int | None] = {}
         self.instance_listings: dict[str, int] = {}
         # The zone of each group outside us-central1-a.
         self.group_zones: dict[str, str] = {}
@@ -337,6 +351,39 @@ def test_every_instance_group_of_a_pool_is_resized(function: ModuleType, world: 
     assert world.instance_listings == {"gpu-a": 1, "gpu-b": 1}
 
 
+def test_starting_vms_are_stopped(function: ModuleType, world: World) -> None:
+    world.instances = [
+        (
+            "zones/us-central1-a",
+            SimpleNamespace(
+                instances=[
+                    _instance("provisioning", status="PROVISIONING"),
+                    _instance("staging", status="STAGING"),
+                    _instance("stopping", status="STOPPING"),
+                ]
+            ),
+        )
+    ]
+
+    function.enforce_limit(_event())
+
+    stopped = [call[2] for call in world.calls if call[0] == "stop"]
+    assert stopped == ["provisioning", "staging"]
+
+
+def test_a_stop_that_fails_after_the_request_fails(
+    function: ModuleType, world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.failing_stops = {"vm"}
+
+    with pytest.raises(RuntimeError, match=r"not suspended: vm$"):
+        function.enforce_limit(_event())
+
+    # The node pools are suspended before the stops are waited for.
+    assert world.kinds().count("resize") == 2
+    assert "VM vm was not stopped: operation failed" in capsys.readouterr().out
+
+
 def test_a_vm_with_local_ssd_a_node_and_a_stopped_vm_are_left(
     function: ModuleType, world: World
 ) -> None:
@@ -397,12 +444,15 @@ def test_a_failed_resize_fails_the_pool(function: ModuleType, world: World) -> N
 
 
 def test_a_target_size_that_stays_above_zero_fails_the_pool(
-    function: ModuleType, world: World
+    function: ModuleType, world: World, capsys: pytest.CaptureFixture[str]
 ) -> None:
     world.sizes_not_taken = {"gpu-group"}
 
     with pytest.raises(RuntimeError, match=r"not suspended: c/gpu$"):
         function.enforce_limit(_event())
+
+    message = "Node pool c/gpu was not suspended: an instance group does not have a target size"
+    assert message in capsys.readouterr().out
 
     assert ("resize", "us-central1-a", "gpu-group", 0) in world.calls
     assert "gpu-group" not in world.instance_listings
@@ -412,16 +462,16 @@ def test_a_target_size_raised_during_the_removal_fails_the_pool(
     function: ModuleType, world: World
 ) -> None:
     world.raised_during_wait = "gpu-group"
-    world.instances_remain_for = 1
+    world.instances_remain = {"gpu-group": 1}
 
     with pytest.raises(RuntimeError, match=r"not suspended: c/gpu$"):
         function.enforce_limit(_event())
 
-    assert world.instance_listings == {"system-group": 2, "gpu-group": 1}
+    assert world.instance_listings == {"system-group": 1, "gpu-group": 1}
 
 
 def test_the_function_waits_until_no_instance_remains(function: ModuleType, world: World) -> None:
-    world.instances_remain_for = 3
+    world.instances_remain = {"system-group": 3, "gpu-group": 3}
 
     function.enforce_limit(_event())
 
@@ -429,15 +479,50 @@ def test_the_function_waits_until_no_instance_remains(function: ModuleType, worl
     assert world.clock < function.DEADLINE_SECONDS
 
 
-def test_instances_still_present_at_the_deadline_are_in_progress(
+def test_instances_still_present_at_the_deadline_fail(
     function: ModuleType, world: World, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    world.instances_remain_for = None
+    world.instances_remain = {"system-group": None, "gpu-group": None}
 
-    function.enforce_limit(_event())
+    with pytest.raises(RuntimeError, match=r"not suspended: c/system, c/gpu$"):
+        function.enforce_limit(_event())
 
     assert world.clock > function.DEADLINE_SECONDS
-    assert "Node pool c/gpu: its instances are still being removed." in capsys.readouterr().out
+    assert "Node pool c/gpu was not suspended: it still has an instance." in (
+        capsys.readouterr().out
+    )
+
+
+def test_an_instance_left_in_the_second_group_fails_the_pool(
+    function: ModuleType, world: World
+) -> None:
+    other = _GROUPS.replace("us-central1-a", "us-central1-b")
+    groups = [f"{_GROUPS}/instanceGroupManagers/gpu-a", f"{other}/instanceGroupManagers/gpu-b"]
+    world.clusters = [_cluster("c", [_pool("gpu", autoscaled=False, groups=groups)])]
+    world.group_sizes = {"gpu-a": 1, "gpu-b": 1}
+    world.group_zones = {"gpu-b": "us-central1-b"}
+    world.instances_remain = {"gpu-b": None}
+
+    with pytest.raises(RuntimeError, match=r"not suspended: c/gpu$"):
+        function.enforce_limit(_event())
+
+    assert world.instance_listings["gpu-a"] > 1
+    assert world.instance_listings["gpu-b"] == world.instance_listings["gpu-a"]
+
+
+def test_groups_unreadable_until_the_deadline_fail_the_pool(
+    function: ModuleType, world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.clusters = [_cluster("c", [_pool("gpu", autoscaled=False)])]
+    # The reads before and after the resize succeed; every read in the wait fails.
+    world.reads_fail_from = 3
+
+    with pytest.raises(RuntimeError, match=r"not suspended: c/gpu$"):
+        function.enforce_limit(_event())
+
+    assert world.clock > function.DEADLINE_SECONDS
+    output = capsys.readouterr().out
+    assert "Node pool c/gpu was not suspended: its instance groups could not be read." in output
 
 
 def test_a_pool_without_an_instance_group_fails(function: ModuleType, world: World) -> None:
@@ -558,8 +643,22 @@ def test_a_pool_at_zero_without_autoscaling_is_left_alone(
     function.enforce_limit(_event())
 
     assert world.kinds() == ["stop", "list"]
-    assert world.instance_listings == {}
+    # A pool at zero is still checked for instances.
+    assert world.instance_listings == {"system-group": 1, "gpu-group": 1}
     assert "Node pool c/system is already at zero." in capsys.readouterr().out
+
+
+def test_a_pool_at_zero_that_still_has_an_instance_fails(
+    function: ModuleType, world: World
+) -> None:
+    world.clusters = [_cluster("c", [_pool("gpu", autoscaled=False)])]
+    world.group_sizes = {"gpu-group": 0}
+    world.instances_remain = {"gpu-group": None}
+
+    with pytest.raises(RuntimeError, match=r"not suspended: c/gpu$"):
+        function.enforce_limit(_event())
+
+    assert "resize" not in world.kinds()
 
 
 def test_a_pool_at_zero_with_autoscaling_enabled_again_is_suspended(
