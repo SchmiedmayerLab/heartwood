@@ -271,6 +271,15 @@ def _basename(url: str) -> str:
     return url.rsplit("/", 1)[-1]
 
 
+def _key_id(path: Path) -> str | None:
+    """Return the ID of a service account key file, reading no other field."""
+    try:
+        key_id = json.loads(path.read_text(encoding="utf-8")).get("private_key_id")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return key_id if isinstance(key_id, str) and re.fullmatch(r"[0-9a-f]+", key_id) else None
+
+
 def _account_email(name: str, project: str) -> str:
     return f"{name}@{project}.iam.gserviceaccount.com"
 
@@ -911,6 +920,19 @@ class Setup:
             )
             self.out(f"Deleted the key {key}.")
 
+    def _delete_new_key(self, key_id: str | None) -> str:
+        """Delete the key that this run created; return what happened to it."""
+        if key_id is None:
+            return (
+                f"The ID of the new key could not be read; delete the newest key of "
+                f"{self.operator} by hand."
+            )
+        try:
+            self._delete_keys([key_id])
+        except SetupError as error:
+            return f"The new key {key_id} remains and must be deleted: {error}"
+        return f"The new key {key_id} was deleted again."
+
     def encrypted_key(self, survey: Survey) -> None:
         """Write one new key, encrypted to the certificate; the plain key never stays."""
         options, gcloud = self.options, self.gcloud
@@ -921,7 +943,6 @@ class Setup:
             )
             self.out("Run again with --new-key to replace it.")
             return
-        before = set(self._keys())
         with TemporaryDirectory() as work:
             plain, encrypted = Path(work) / "key.json", Path(work) / "key.pem"
             result = gcloud.call(
@@ -938,6 +959,7 @@ class Setup:
                     f"Key creation failed: {result.stderr.strip()}\n"
                     "An organization policy may forbid service account keys."
                 )
+            key_id = _key_id(plain)
             try:
                 sealed = gcloud.run(
                     [
@@ -961,8 +983,7 @@ class Setup:
                 options.output.chmod(0o644)
             except (SetupError, OSError) as error:
                 # The key exists only in the temporary directory, so it is deleted again.
-                self._delete_keys(sorted(set(self._keys()) - before))
-                raise SetupError(f"{error}\nThe new key was deleted again.") from None
+                raise SetupError(f"{error}\n{self._delete_new_key(key_id)}") from None
         self.out(f"Wrote the encrypted key to {options.output.resolve()}.")
         self.out("Only the holder of the certificate's private key can decrypt it.")
         self._delete_keys(survey.keys)

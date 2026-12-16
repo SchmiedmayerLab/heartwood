@@ -98,6 +98,7 @@ class FakeProject:
         self.budget_failures = 0
         self.channel_fails = False
         self.encryption_fails = False
+        self.key_delete_fails = False
         self.overrides: dict[str, Any] = {}
         self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
 
@@ -211,12 +212,16 @@ class FakeProject:
             return self._ok("\n".join(self.keys))
         if action == "create":
             path = Path(arguments[4])
-            path.write_text("plain key", encoding="utf-8")
+            key_id = f"{len(self.writes) + 1:040x}"
+            key = {"type": "service_account", "private_key_id": key_id, "private_key": "plain key"}
+            path.write_text(json.dumps(key), encoding="utf-8")
             self.plain_keys.append(path)
-            self.keys.append(f"key-{len(self.writes)}")
+            self.keys.append(key_id)
             self._write("create key")
             return self._ok()
         assert action == "delete"
+        if self.key_delete_fails:
+            return self._fail("PERMISSION_DENIED")
         self.keys.remove(arguments[4])
         self._write("delete key", arguments[4])
         return self._ok()
@@ -266,7 +271,9 @@ class FakeProject:
         self._write("encrypt")
         if self.encryption_fails:
             return self._fail("unable to load certificate")
-        assert Path(arguments[8]).read_text(encoding="utf-8") == "plain key"
+        assert (
+            json.loads(Path(arguments[8]).read_text(encoding="utf-8"))["private_key"] == "plain key"
+        )
         Path(arguments[10]).write_text("encrypted key", encoding="utf-8")
         return self._ok()
 
@@ -741,6 +748,9 @@ def test_a_failed_encryption_deletes_the_new_key_and_removes_the_plain_key(
     assert project.keys == []
     order = [entry[0] for entry in project.writes if "key" in entry[0] or entry[0] == "encrypt"]
     assert order == ["create key", "encrypt", "delete key"]
+    deleted = [entry[1] for entry in project.writes if entry[0] == "delete key"]
+    assert any(line.endswith(f"The new key {deleted[0]} was deleted again.") for line in lines)
+    assert any("unable to load certificate" in line for line in lines)
     # The spend limit was set up before the key, so the last line still reports it.
     assert lines[-1] == "The spend limit of 1000 USD per month is active."
 
@@ -1004,3 +1014,23 @@ def test_the_cost_check_prints_totals_and_the_latest_cost_line() -> None:
     assert "Not estimated and not included: 1 resource." in lines
     assert lines[-1] == "Spend limit function, 2026-12-16T10:00:00Z: Cost 12.5, budget 1000.0."
     assert project.writes == []
+
+
+def test_a_new_key_that_cannot_be_deleted_is_reported_with_the_original_error(
+    tmp_path: Path,
+) -> None:
+    project = FakeProject()
+    project.encryption_fails = True
+    project.key_delete_fails = True
+    lines: list[str] = []
+
+    status = _setup(
+        project, lines, encrypt_to=tmp_path / "recipient.pem", output=tmp_path / "k.pem"
+    )
+
+    assert status == 1
+    assert len(project.keys) == 1
+    message = next(line for line in lines if "unable to load certificate" in line)
+    assert f"The new key {project.keys[0]} remains and must be deleted" in message
+    assert not any(line.startswith("Deleted the key") for line in lines)
+    assert not project.plain_keys[0].parent.exists()
