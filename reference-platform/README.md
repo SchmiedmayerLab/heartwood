@@ -198,6 +198,7 @@ The chart configures it from these values:
 | `control.gateways.gateway.listener` | The listener of the Gateway that every route names |
 | `control.gateways.dataPlane.namespace`, `dataPlane.podLabels` | The pods of the Gateway data plane, which alone reach a gateway's web port |
 | `control.gateways.trustedProxySources` | The addresses of the data plane, from which a gateway accepts proxy headers |
+| `control.gateways.clusterServiceAnnotations` | The annotations that the cluster adds to every new Service; admission accepts a new Service of the control service only without annotations or with exactly these |
 | `control.gateways.resources`, `storage` | The resources of a gateway container and the size and StorageClass of its volume claim |
 | `control.gateways.limits`, `sweepSeconds` | The idle shutdown below |
 

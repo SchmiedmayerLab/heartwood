@@ -213,6 +213,7 @@ def test_the_admission_policies_pin_the_session_routes(objects: list[dict[str, A
     ]
     assert "request.operation == 'CREATE'" in annotations
     assert "object.metadata.?annotations == oldObject.metadata.?annotations" in annotations
+    assert "!has(object.metadata.annotations))" in annotations
     pods = _named(objects, "ValidatingAdmissionPolicy", "heartwood-control-gateways")
     (condition,) = pods["spec"]["matchConditions"]
     assert condition["expression"].endswith(":heartwood-control'")
@@ -220,6 +221,23 @@ def test_the_admission_policies_pin_the_session_routes(objects: list[dict[str, A
     assert "'HOME'" in pod_text
     scope = _named(objects, "ValidatingAdmissionPolicy", "heartwood-control-scope")
     assert "'httproutes'" in json.dumps(scope["spec"]["validations"])
+
+
+def test_a_new_service_may_carry_the_annotations_the_cluster_adds() -> None:
+    # GKE adds an annotation to every new Service, which the rule would otherwise refuse.
+    routes = _named(
+        _render("values-gke.yaml"), "ValidatingAdmissionPolicy", "heartwood-session-routes"
+    )
+    (annotations,) = [
+        validation["expression"]
+        for validation in routes["spec"]["validations"]
+        if "annotations" in validation["expression"]
+    ]
+    assert (
+        "(!has(object.metadata.annotations) || (variables.resource == 'services'"
+        ' && object.metadata.annotations == {"cloud.google.com/neg":"{\\"ingress\\":true}"}))'
+    ) in annotations
+    assert "object.metadata.?annotations == oldObject.metadata.?annotations" in annotations
 
 
 def test_a_project_carries_its_session_limits() -> None:
