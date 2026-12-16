@@ -38,6 +38,12 @@ from the token prices of the model's runtime profile in syntheticPrices.
 {{- fail (printf "syntheticPrices has no inference runtime profile %s with input and output token prices" $model.name) -}}
 {{- end -}}
 {{- $parameters := deepCopy ($model.litellmParams | default dict) -}}
+{{- /* The providers whose calls the proxy's connect bound covers; the proxy checks the same list at its start. */ -}}
+{{- $covered := list "openai" "hosted_vllm" "anthropic" "bedrock" "vertex_ai" "gemini" -}}
+{{- $provider := $parameters.custom_llm_provider | default (regexFind "^[^/]+/" (toString $parameters.model) | trimSuffix "/") -}}
+{{- if not (has $provider $covered) -}}
+{{- fail (printf "inference.models %s must name its LiteLLM provider as a model prefix, one of %s, whose calls the connect bound covers" $model.name (join ", " $covered)) -}}
+{{- end -}}
 {{- if $model.apiKeySecret -}}
 {{- $_ := set $parameters "api_key" (printf "os.environ/HW_MODEL_KEY_%d" $index) -}}
 {{- end -}}

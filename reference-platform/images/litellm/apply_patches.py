@@ -357,17 +357,22 @@ def patch_worker_calls(proxy: Path) -> None:
 
 
 def patch_model_connections(transports: Path) -> None:
-    """Bound each connection to a model backend apart from the request timeout.
+    """Bound each connection of the aiohttp transport apart from the request timeout.
 
     An attempt that reaches the bound established no connection, so nothing reached the
-    backend: it fails as a refused connection fails, with a connection error.
+    backend: it fails as a refused connection fails, with a connection error. aiohttp also
+    reports a wait for a pooled connection that reaches the call's pool timeout as a
+    connection timeout, which then fails the same way.
     """
     transport = transports / "aiohttp_transport.py"
     source = replace_once(
         transport.read_text(encoding="utf-8"),
         "from litellm.types.llms.base import LiteLLMBaseModel\n",
         "from litellm.types.llms.base import LiteLLMBaseModel\n"
-        "from litellm.llms.custom_httpx.heartwood_model_connections import bounded_connect\n",
+        "from litellm.llms.custom_httpx.heartwood_model_connections import (\n"
+        "    ConnectionNotEstablishedError,\n"
+        "    bounded_connect,\n"
+        ")\n",
     )
     source = replace_once(
         source,
@@ -378,7 +383,7 @@ def patch_model_connections(transports: Path) -> None:
         source,
         "    except Exception as exc:\n        mapped_exc: type[Exception] | None = None\n",
         "    except aiohttp.ConnectionTimeoutError as exc:\n"
-        "        raise httpx.ConnectError(str(exc)) from exc\n"
+        "        raise ConnectionNotEstablishedError(str(exc)) from exc\n"
         "    except Exception as exc:\n        mapped_exc: type[Exception] | None = None\n",
     )
     write_source(transport, source)
@@ -930,14 +935,26 @@ def apply(package: Path, inputs: Path) -> None:
         source,
         _STARTUP,
         """
-    from litellm.llms.custom_httpx.heartwood_model_connections import connect_timeout
+    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+    from litellm.llms.custom_httpx.heartwood_model_connections import (
+        connect_timeout,
+        require_covered,
+    )
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
     from litellm.proxy.heartwood_request_accounting import install
 
     connect_timeout()
-    # Only the aiohttp transport bounds connections to model backends.
+    # Only the aiohttp transport bounds connections, and only some providers use it.
     if not AsyncHTTPHandler.should_use_aiohttp_transport():
         raise RuntimeError("The platform proxy requires LiteLLM's aiohttp transport")
+    require_covered(
+        llm_model_list or [],
+        lambda parameters: get_llm_provider(
+            model=str(parameters.get("model")),
+            custom_llm_provider=parameters.get("custom_llm_provider"),
+            api_base=parameters.get("api_base"),
+        )[1],
+    )
     if prisma_client is None:
         raise RuntimeError("The platform proxy requires an accounting database")
     await install(prisma_client.writer_db)

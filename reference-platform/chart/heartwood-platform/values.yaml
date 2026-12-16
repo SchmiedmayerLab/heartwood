@@ -349,7 +349,9 @@ inference:
   # maxInputTokens and maxOutputTokens bound one request; the largest cost of one
   # request is the headroom that each session's key budget leaves to its reservation.
   # litellmParams are the model's LiteLLM parameters, such as model and api_base, and
-  # apiKeySecret names a Secret key that LiteLLM sends as the model's API key.
+  # apiKeySecret names a Secret key that LiteLLM sends as the model's API key. model
+  # starts with its LiteLLM provider, one of openai, hosted_vllm, anthropic, bedrock,
+  # vertex_ai and gemini, whose calls connectTimeoutSeconds bounds.
   # environment adds variables from Secrets to the LiteLLM container, for parameters
   # that read os.environ/NAME, such as the credentials of a hosted model.
   models: []
@@ -384,10 +386,12 @@ inference:
   # that reaches it is ended and, without usage from the model, charged the largest
   # cost of one request to its model.
   requestTimeoutSeconds: 600
-  # The longest time LiteLLM waits for a connection to a model backend, including its TLS
-  # handshake, before it fails the attempt as it fails a refused connection. A backend whose
-  # network drops connection attempts then fails within this bound instead of the request
-  # timeout; an established connection keeps requestTimeoutSeconds for the answer.
+  # The longest time LiteLLM waits to establish a connection, including its TLS handshake,
+  # before it fails the attempt as it fails a refused connection, once per attempt of its
+  # router. A model backend whose network drops connection attempts then fails within
+  # this bound instead of the request timeout; an established connection keeps
+  # requestTimeoutSeconds for the answer. It bounds every call of LiteLLM's aiohttp
+  # transport, not only those to model backends.
   connectTimeoutSeconds: 5
   # A deterministic model for tests, served by the platform services image.
   syntheticModel:

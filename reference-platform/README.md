@@ -1196,9 +1196,11 @@ A database that stalls for more than 30 seconds after a response can turn a comp
 At its start LiteLLM charges every request that a stopped proxy left open the same way.
 This relies on the single LiteLLM replica that the chart runs and replaces only after it stopped; two overlapping proxies would charge each other's running requests their worst case, which over-charges and never charges twice.
 `inference.requestTimeoutSeconds`, 600 by default, bounds each worker request from its admission to the last byte of its response; LiteLLM ends a request that reaches it, and also uses the value as the timeout of its model calls.
-`inference.connectTimeoutSeconds`, 5 by default, bounds each attempt to connect to a model backend, including its TLS handshake, apart from the request timeout.
-An attempt that reaches it fails as a refused connection does, with HTTP 500 from LiteLLM, so a backend whose network drops connection attempts fails within seconds; an established connection keeps the request timeout for the answer.
-The platform's LiteLLM image applies this bound in LiteLLM's aiohttp transport, which carries every model call, and the proxy refuses to start without the value or with another transport.
+`inference.connectTimeoutSeconds`, 5 by default, bounds each attempt of LiteLLM to establish a connection, including its TLS handshake, apart from the request timeout.
+An attempt that reaches it fails as a refused connection does, with HTTP 500 from LiteLLM, so a model backend whose network drops connection attempts fails within seconds; an established connection keeps the request timeout for the answer.
+The platform's LiteLLM image applies the bound in LiteLLM's aiohttp transport, so it bounds every call through that transport, not only those to model backends, and a wait for a pooled connection that reaches its limit fails the same way.
+The transport carries the calls of the LiteLLM providers `openai`, `hosted_vllm`, `anthropic`, `bedrock`, `vertex_ai` and `gemini`, and the chart and the proxy at its start refuse a model of another provider, such as `aiohttp_openai`, which opens its own connections; each model names its provider as the prefix of its `model` parameter.
+The proxy also refuses to start without the value or with another transport.
 The control service waits up to `inference.settleWaitSeconds` for the outcomes. If one is still unresolved, the session remains closed to new launches, the reservation stays held, and a repeated deletion settles it once the outcome is recorded.
 The recorded amount can exceed the key's budget by up to one request.
 The settled reservation records the estimated part of the amount, and `get_budgets` states it with the project's spent amount.

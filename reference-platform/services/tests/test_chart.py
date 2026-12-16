@@ -20,9 +20,11 @@ import pytest
 import yaml
 from fakes import SYNTHETIC_PRICES
 from heartwood_platform.control.__main__ import Settings
+from test_model_connections import connections
 
 _CHART = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
 _DIGEST = re.compile(r"^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$")
+
 _TEMPLATE = ["helm", "template", "heartwood-platform", str(_CHART)]
 _TEMPLATE += ["--namespace", "heartwood-platform"]
 # The platform services image has no default.
@@ -1361,3 +1363,24 @@ def test_realm_email_verification_is_independent_of_invitation_settings(verify: 
     )
     assert realm["verifyEmail"] is verify
     assert configuration["invitations"] == {"lifetime_hours": 72}
+
+
+def test_litellm_models_use_only_providers_that_the_connect_bound_covers() -> None:
+    def render(*arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [*_TEMPLATE, "--values", str(_CHART / "values-kind.yaml"), *arguments],
+            capture_output=True,
+            text=True,
+        )
+
+    model = "inference.models[0].litellmParams.model"
+    for provider in connections.COVERED_PROVIDERS:
+        assert render("--set", f"{model}={provider}/synthetic-coder").returncode == 0, provider
+    for refused in (
+        ("--set", f"{model}=aiohttp_openai/synthetic-coder"),
+        ("--set", f"{model}=synthetic-coder"),
+        ("--set", "inference.models[0].litellmParams.custom_llm_provider=aiohttp_openai"),
+    ):
+        result = render(*refused)
+        assert result.returncode != 0
+        assert "whose calls the connect bound covers" in result.stderr

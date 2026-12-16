@@ -9,9 +9,11 @@
 from __future__ import annotations
 
 import importlib.util
+from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
 
+import httpx
 import pytest
 
 _OVERLAY = Path(__file__).parents[2] / "images" / "litellm"
@@ -52,3 +54,41 @@ def test_the_proxy_refuses_a_missing_or_invalid_bound(
         connections.connect_timeout()
     with pytest.raises(RuntimeError, match="must be a positive number"):
         connections.bounded_connect(600.0)
+
+
+def test_an_unestablished_connection_is_a_network_error_that_is_neither_retried_nor_a_timeout() -> (
+    None
+):
+    # LiteLLM's AsyncHTTPHandler retries an httpx.ConnectError once, and reports an
+    # httpx.TimeoutException as a timeout.
+    error = connections.ConnectionNotEstablishedError("Connection timeout to host")
+    assert isinstance(error, httpx.NetworkError)
+    assert not isinstance(error, (httpx.ConnectError, httpx.TimeoutException))
+
+
+def _deployment(name: str, model: str) -> dict[str, object]:
+    return {"model_name": name, "litellm_params": {"model": model}}
+
+
+def _prefix(parameters: Mapping[str, object]) -> str:
+    return str(parameters["model"]).split("/", 1)[0]
+
+
+def test_the_proxy_starts_only_with_models_whose_calls_the_bound_covers() -> None:
+    connections.require_covered(
+        [_deployment(provider, f"{provider}/model") for provider in connections.COVERED_PROVIDERS],
+        _prefix,
+    )
+    with pytest.raises(RuntimeError, match=r"refusing fast, other$"):
+        connections.require_covered(
+            [
+                _deployment("synthetic", "openai/synthetic"),
+                _deployment("other", "ollama/model"),
+                _deployment("fast", "aiohttp_openai/model"),
+            ],
+            _prefix,
+        )
+    with pytest.raises(RuntimeError, match="refusing broken"):
+        connections.require_covered([{"model_name": "broken"}], _prefix)
+    with pytest.raises(RuntimeError, match="requires the model list"):
+        connections.require_covered([], _prefix)
