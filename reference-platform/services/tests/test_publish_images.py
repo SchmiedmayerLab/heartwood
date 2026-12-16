@@ -23,6 +23,7 @@ _TOOLS = Path(__file__).resolve().parents[2] / "tools"
 _CHART = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
 _COMMIT = "0123456789abcdef0123456789abcdef01234567"
 _REGISTRY = "ghcr.io/example-owner"
+_BRANCH = "refs/heads/branch-image-publishing"
 
 
 def _load() -> ModuleType:
@@ -211,6 +212,7 @@ def test_values_refuse_an_incomplete_or_malformed_record(
         record=_write(tmp_path / "record.json", record),
         output=tmp_path / "values.yaml",
         repository="example-owner/heartwood",
+        source_ref=publish_images.MAIN,
     )
 
     with pytest.raises(publish_images.RecordError):
@@ -223,20 +225,27 @@ def test_values_are_written_only_after_every_attestation_verifies(tmp_path: Path
         record=_write(tmp_path / "record.json", _record()),
         output=tmp_path / "values.yaml",
         repository="example-owner/heartwood",
+        source_ref=publish_images.MAIN,
     )
-    verified: list[tuple[str, str, str]] = []
+    verified: list[tuple[str, str, str, str]] = []
 
-    def verify(subject: str, repository: str, commit: str) -> None:
-        verified.append((subject, repository, commit))
+    def verify(subject: str, repository: str, commit: str, ref: str) -> None:
+        verified.append((subject, repository, commit, ref))
         if subject.startswith(f"oci://{_REGISTRY}/heartwood-litellm@"):
             raise subprocess.CalledProcessError(1, "gh")
 
     with pytest.raises(subprocess.CalledProcessError):
         publish_images.pin(arguments, verify)
     assert not arguments.output.exists()
+    main = publish_images.MAIN
     assert verified[:2] == [
-        (str(arguments.record), "example-owner/heartwood", _COMMIT),
-        (f"oci://{_REGISTRY}/heartwood-worker@{_digest(1)}", "example-owner/heartwood", _COMMIT),
+        (str(arguments.record), "example-owner/heartwood", _COMMIT, main),
+        (
+            f"oci://{_REGISTRY}/heartwood-worker@{_digest(1)}",
+            "example-owner/heartwood",
+            _COMMIT,
+            main,
+        ),
     ]
 
 
@@ -246,9 +255,10 @@ def test_verification_binds_the_workflow_branch_and_commit(
     commands: list[list[str]] = []
     monkeypatch.setattr(publish_images, "_run", commands.append)
 
-    publish_images.verify_attestation(
-        "oci://ghcr.io/o/heartwood-worker@" + _digest(1), "o/heartwood", _COMMIT
-    )
+    for ref in (publish_images.MAIN, _BRANCH):
+        publish_images.verify_attestation(
+            "oci://ghcr.io/o/heartwood-worker@" + _digest(1), "o/heartwood", _COMMIT, ref
+        )
 
     assert commands == [
         [
@@ -261,11 +271,110 @@ def test_verification_binds_the_workflow_branch_and_commit(
             "--signer-workflow",
             "o/heartwood/.github/workflows/native-qualification.yml",
             "--source-ref",
-            "refs/heads/main",
+            ref,
             "--source-digest",
             _COMMIT,
         ]
+        for ref in (publish_images.MAIN, _BRANCH)
     ]
+
+
+@pytest.mark.parametrize("ref", [publish_images.MAIN, _BRANCH])
+def test_a_record_names_the_branch_of_images_from_another_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ref: str
+) -> None:
+    built = tmp_path / "built.json"
+    built.write_text(
+        json.dumps({"commit": _COMMIT, "worker_interpreter": _record()["worker_interpreter"]})
+    )
+    monkeypatch.setattr(publish_images, "push", lambda *_: _record()["images"])
+    arguments = argparse.Namespace(
+        build=built, registry=_REGISTRY, output=tmp_path / "record.json", source_ref=ref
+    )
+
+    publish_images.publish(arguments)
+
+    expected = _record() | ({} if ref == publish_images.MAIN else {"source_ref": ref})
+    assert json.loads(arguments.output.read_text(encoding="utf-8")) == expected
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/../main", "refs/tags/v1.0.0", "main", "refs/heads/"])
+def test_images_are_published_only_from_a_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ref: str
+) -> None:
+    built = _write(tmp_path / "built.json", {"commit": _COMMIT, "worker_interpreter": "/python"})
+    monkeypatch.setattr(publish_images, "push", lambda *_: pytest.fail("pushed"))
+    arguments = argparse.Namespace(
+        build=built, registry=_REGISTRY, output=tmp_path / "record.json", source_ref=ref
+    )
+
+    with pytest.raises(publish_images.RecordError, match="is not the ref of a branch"):
+        publish_images.publish(arguments)
+    assert not arguments.output.exists()
+
+
+@pytest.mark.parametrize(
+    ("recorded", "accepted"),
+    [
+        # A consumer that names no branch, such as a release, accepts only main.
+        (_BRANCH, publish_images.MAIN),
+        (None, _BRANCH),
+        ("refs/heads/other-branch", _BRANCH),
+        (publish_images.MAIN, publish_images.MAIN),
+    ],
+)
+def test_a_record_is_accepted_only_from_the_named_branch(
+    tmp_path: Path, recorded: str | None, accepted: str
+) -> None:
+    record = _record() | ({} if recorded is None else {"source_ref": recorded})
+    path = _write(tmp_path / "record.json", record)
+
+    with pytest.raises(publish_images.RecordError):
+        publish_images.read_record(path, accepted)
+    arguments = argparse.Namespace(
+        record=path,
+        output=tmp_path / "values.yaml",
+        repository="example-owner/heartwood",
+        source_ref=accepted,
+    )
+    with pytest.raises(publish_images.RecordError):
+        publish_images.pin(arguments, lambda *_: pytest.fail("verified"))
+    assert not arguments.output.exists()
+
+
+def test_the_chart_values_never_pin_branch_images(tmp_path: Path) -> None:
+    arguments = argparse.Namespace(
+        record=_write(tmp_path / "record.json", _record() | {"source_ref": _BRANCH}),
+        output=publish_images.VALUES,
+        repository="example-owner/heartwood",
+        source_ref=_BRANCH,
+    )
+    before = publish_images.VALUES.read_bytes() if publish_images.VALUES.exists() else None
+
+    with pytest.raises(publish_images.RecordError, match="outside the chart"):
+        publish_images.pin(arguments, lambda *_: pytest.fail("verified"))
+    after = publish_images.VALUES.read_bytes() if publish_images.VALUES.exists() else None
+    assert after == before
+
+
+def test_branch_images_are_verified_against_the_branch_and_marked(tmp_path: Path) -> None:
+    record = _record() | {"source_ref": _BRANCH}
+    arguments = argparse.Namespace(
+        record=_write(tmp_path / "record.json", record),
+        output=tmp_path / "values.yaml",
+        repository="example-owner/heartwood",
+        source_ref=_BRANCH,
+    )
+    refs: set[str] = set()
+
+    publish_images.pin(arguments, lambda *verified: refs.add(verified[3]))
+
+    assert publish_images.read_record(arguments.record, _BRANCH) == record
+    assert refs == {_BRANCH}
+    written = arguments.output.read_text(encoding="utf-8")
+    assert f"# The images were published from {_BRANCH} for tests of that branch." in written
+    assert written.endswith(publish_images.values(_record()).partition("\nimages:")[2])
+    assert "published from" not in publish_images.values(_record())
 
 
 def test_the_chart_runs_the_pinned_images(tmp_path: Path) -> None:
@@ -273,6 +382,7 @@ def test_the_chart_runs_the_pinned_images(tmp_path: Path) -> None:
         record=_write(tmp_path / "record.json", _record()),
         output=tmp_path / "values-published.yaml",
         repository="example-owner/heartwood",
+        source_ref=publish_images.MAIN,
     )
     publish_images.pin(arguments, lambda *_: None)
     pinned = yaml.safe_load(arguments.output.read_text(encoding="utf-8"))

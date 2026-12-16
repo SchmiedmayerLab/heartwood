@@ -58,10 +58,11 @@ Release checks each stage’s observations against the signed publication record
 The publication job holds `packages: write` and no signing permission; a separate job, which checks out and runs no repository code, attests each pushed digest and the record of the digests with `attestations: write` and `id-token: write`.
 A commit whose images were published only in part stays unpublished, because the job does not replace the tags that exist; the next commit publishes its own images.
 A manual run of a commit whose images were published fails for the same reason.
+A manual run on another branch with the input `publish_branch_images` publishes the images of that branch's commit after approval in the `branch-images` environment; it attests no native qualification evidence or stage receipts, and its publication record names the branch.
 
 Pull-request jobs that build and run candidate code hold no signing or package-write permission; the Python job holds an identity token only to upload coverage to Codecov.
 Multi-platform manifests, moving tags, and evidence attestation run only on the main branch.
-Registry writes run on the main branch, except that the manual Terra GPU Qualification Candidate workflow pushes a `candidate-sha-<commit>-terra-gpu-nvidia` image from the branch it is started on.
+Registry writes run on the main branch, except that the manual Terra GPU Qualification Candidate workflow pushes a `candidate-sha-<commit>-terra-gpu-nvidia` image from the branch it is started on, and an approved manual Native Qualification run on another branch publishes that commit's platform images.
 Release creation requires `Release Candidate Ready`, the `Analyze (python)` and `Analyze (javascript-typescript)` code-scanning checks, and the attested Native Qualification evidence for the exact commit.
 
 ## Capable-Model Acceptance
