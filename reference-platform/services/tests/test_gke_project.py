@@ -100,6 +100,8 @@ class FakeProject:
         self.encryption_fails = False
         self.key_delete_fails = False
         self.overrides: dict[str, Any] = {}
+        self.zones: dict[str, dict[str, Any]] = {"heartwood": {"etag": "BwZ1", "bindings": []}}
+        self.zone_conflicts = 0
         self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
 
     # gcloud and openssl
@@ -155,6 +157,11 @@ class FakeProject:
                 self._json(self.function) if self.function else self._fail("NOT_FOUND")
             ),
             "functions deploy heartwood-spend-limit": self._deploy,
+            "dns managed-zones get-iam-policy": lambda a: (
+                self._json(self.zones[a[3]]) if a[3] in self.zones else self._fail("NOT_FOUND")
+            ),
+            "dns managed-zones set-iam-policy": self._set_zone_policy,
+            "projects remove-iam-policy-binding": self._unbind_project,
         }
 
     @staticmethod
@@ -194,6 +201,29 @@ class FakeProject:
     def _bind_project(self, arguments: list[str]) -> Any:  # noqa: ANN401
         assert self.policy is not None
         self._write("project binding", *self._add(self.policy, arguments))
+        return self._ok()
+
+    def _set_zone_policy(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        zone = arguments[3]
+        policy = json.loads(Path(_flag(arguments, "policy-file")).read_text())
+        if self.zone_conflicts or policy.get("etag") != self.zones[zone]["etag"]:
+            self.zone_conflicts = max(self.zone_conflicts - 1, 0)
+            # Another change replaced the policy in the meantime.
+            self.zones[zone]["etag"] += "x"
+            return self._fail("ABORTED: concurrent policy changes")
+        policy["etag"] = self.zones[zone]["etag"] + "n"
+        self.zones[zone] = policy
+        self._write("zone policy", zone, json.dumps(policy["bindings"], sort_keys=True))
+        return self._ok()
+
+    def _unbind_project(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        assert self.policy is not None
+        assert "--all" in arguments
+        member, role = _flag(arguments, "member"), _flag(arguments, "role")
+        for binding in self.policy["bindings"]:
+            if binding["role"] == role and member in binding["members"]:
+                binding["members"].remove(member)
+        self._write("project removal", member, role)
         return self._ok()
 
     def _bind_account(self, arguments: list[str]) -> Any:  # noqa: ANN401
@@ -1034,3 +1064,110 @@ def test_a_new_key_that_cannot_be_deleted_is_reported_with_the_original_error(
     assert f"The new key {project.keys[0]} remains and must be deleted" in message
     assert not any(line.startswith("Deleted the key") for line in lines)
     assert not project.plain_keys[0].parent.exists()
+
+
+def test_a_dns_zone_is_granted_to_the_operator_on_that_zone_only() -> None:
+    project = FakeProject()
+    project.zones["heartwood"]["bindings"] = [
+        {"role": "roles/dns.reader", "members": ["user:other@example.org"]}
+    ]
+    lines: list[str] = []
+
+    assert _setup(project, lines, dns_zone="heartwood") == 0
+
+    assert f"  - grant roles/dns.admin to {_OPERATOR} on the managed zone heartwood" in lines
+    bindings = project.zones["heartwood"]["bindings"]
+    assert {"role": "roles/dns.admin", "members": [_OPERATOR]} in bindings
+    assert {"role": "roles/dns.reader", "members": ["user:other@example.org"]} in bindings
+    assert "roles/dns.admin" not in _granted(project, _OPERATOR)
+    assert not [entry for entry in project.writes if entry[0] == "project removal"]
+
+    project.writes.clear()
+    assert _setup(project, dns_zone="heartwood") == 0
+    assert project.writes == []
+
+
+def test_a_project_dns_role_of_the_operator_is_replaced_by_the_zone_grant() -> None:
+    project = FakeProject()
+    assert project.policy is not None
+    project.policy["bindings"].append({"role": "roles/dns.admin", "members": [_OPERATOR]})
+    lines: list[str] = []
+
+    assert _setup(project, lines, dns_zone="heartwood") == 0
+
+    removal = (
+        f"  - remove roles/dns.admin of {_OPERATOR} on the project, which the zone grant replaces"
+    )
+    assert removal in lines
+    kinds = [entry[0] for entry in project.writes]
+    assert kinds.index("zone policy") < kinds.index("project removal")
+    assert ("project removal", _OPERATOR, "roles/dns.admin") in project.writes
+
+
+def test_without_a_dns_zone_a_project_dns_role_stays() -> None:
+    project = FakeProject()
+    assert project.policy is not None
+    project.policy["bindings"].append({"role": "roles/dns.admin", "members": [_OPERATOR]})
+
+    assert _setup(project) == 0
+
+    assert not [entry for entry in project.writes if entry[0] in ("project removal", "zone policy")]
+
+
+def test_a_concurrent_zone_policy_change_is_read_again_and_kept() -> None:
+    project = FakeProject()
+    project.zone_conflicts = 1
+
+    assert _setup(project, dns_zone="heartwood") == 0
+
+    assert {"role": "roles/dns.admin", "members": [_OPERATOR]} in project.zones["heartwood"][
+        "bindings"
+    ]
+    assert 10 in project.sleeps
+
+
+def test_a_missing_dns_zone_stops_before_any_change() -> None:
+    project = FakeProject()
+    lines: list[str] = []
+
+    assert _setup(project, lines, dns_zone="missing") == 1
+
+    assert project.writes == []
+    assert "Nothing changed; the spend limit was not checked." in lines
+
+
+def test_a_malformed_dns_zone_is_refused() -> None:
+    with pytest.raises(SystemExit):
+        gke_project.parse(["setup", "--project", _PROJECT, "--dns-zone", "Heart_wood"])
+
+
+def test_a_caller_without_a_zone_policy_role_receives_dns_admin_with_a_dns_zone() -> None:
+    project = FakeProject()
+    lines: list[str] = []
+
+    assert _setup(project, lines, dns_zone="heartwood") == 0
+
+    assert "roles/dns.admin" in _granted(project, _CALLER)
+    kinds = [entry[0] for entry in project.writes]
+    first_caller = next(
+        index
+        for index, entry in enumerate(project.writes)
+        if entry[0] == "project binding" and entry[1] == _CALLER and entry[2] == "roles/dns.admin"
+    )
+    assert first_caller < kinds.index("zone policy")
+
+
+def test_an_owner_or_security_admin_receives_no_dns_role() -> None:
+    for role in ("roles/owner", "roles/iam.securityAdmin"):
+        project = FakeProject(roles=(role,))
+        assert _setup(project, dns_zone="heartwood", budget=None) == 0
+        assert "roles/dns.admin" not in _granted(project, _CALLER)
+
+
+def test_a_caller_receives_no_dns_role_when_the_zone_grant_is_in_place() -> None:
+    project = FakeProject()
+    project.zones["heartwood"]["bindings"] = [{"role": "roles/dns.admin", "members": [_OPERATOR]}]
+
+    assert _setup(project, dns_zone="heartwood") == 0
+
+    assert "roles/dns.admin" not in _granted(project, _CALLER)

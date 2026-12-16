@@ -203,3 +203,56 @@ resource "google_container_node_pool" "gpu" {
     }
   }
 }
+
+# The external address of the Gateway data plane's load balancer, reserved so that it
+# stays the same when the load balancer is created again.
+resource "google_compute_address" "gateway" {
+  name         = "${var.cluster_name}-gateway"
+  region       = var.region
+  address_type = "EXTERNAL"
+
+  depends_on = [google_project_service.required]
+}
+
+# With a Cloud DNS zone, the console answers at the platform's name, sign-in at id.
+# below it, and each session at a host below sessions., all at the Gateway address.
+resource "google_dns_record_set" "platform" {
+  for_each = var.dns_zone == "" ? toset([]) : toset(["", "id.", "*.sessions."])
+
+  managed_zone = var.dns_zone
+  name         = "${each.key}${var.dns_name}."
+  type         = "A"
+  ttl          = 300
+  rrdatas      = [google_compute_address.gateway.address]
+}
+
+# cert-manager answers the DNS-01 challenges of the platform's certificate in the zone as
+# this service account, through Workload Identity, with DNS administration of that zone
+# only. No narrower predefined role covers the record changes, so the account can also
+# change the zone's IAM policy. No service account key is created.
+resource "google_service_account" "dns01" {
+  count = var.dns_zone == "" ? 0 : 1
+
+  account_id   = "${var.cluster_name}-dns01"
+  display_name = "DNS-01 challenges of ${var.cluster_name}"
+
+  depends_on = [google_project_service.required]
+}
+
+resource "google_dns_managed_zone_iam_member" "dns01" {
+  count = var.dns_zone == "" ? 0 : 1
+
+  managed_zone = var.dns_zone
+  role         = "roles/dns.admin"
+  member       = google_service_account.dns01[0].member
+}
+
+# The Kubernetes service account cert-manager/cert-manager acts as the service account.
+# The cluster's Workload Identity pool exists once the cluster does.
+resource "google_service_account_iam_member" "dns01" {
+  count = var.dns_zone == "" ? 0 : 1
+
+  service_account_id = google_service_account.dns01[0].name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "serviceAccount:${google_container_cluster.platform.workload_identity_config[0].workload_pool}[cert-manager/cert-manager]"
+}

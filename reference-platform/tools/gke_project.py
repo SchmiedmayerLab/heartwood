@@ -16,7 +16,9 @@ limit: a monthly budget with alert emails, whose notifications reach a function 
 project that scales every GKE node pool to zero and stops every other VM once the cost
 reaches the budget. It shows the signed-in account, the project and every change it will
 make, and asks before it changes anything. A repeated run changes only what is missing or
-differs. The last line states whether the spend limit is active.
+differs. The last line states whether the spend limit is active. With ``--dns-zone``,
+the operator receives ``roles/dns.admin`` on that one Cloud DNS managed zone, and a
+binding of that role for the operator on the project is removed.
 
 ``cost`` lists the clusters, VMs, disks, addresses and forwarding rules of a project with
 an estimated cost per hour from list prices, and the latest cost that the spend limit
@@ -29,7 +31,7 @@ work without a role on the billing account. The access token for those requests 
 into the request header.
 
 Usage: gke_project.py setup --project ID [--budget USD | --no-budget] [--alert-email ADDRESS]
-           [--encrypt-to CERTIFICATE [--output FILE] [--new-key]] [--yes]
+           [--encrypt-to CERTIFICATE [--output FILE] [--new-key]] [--dns-zone ZONE] [--yes]
        gke_project.py cost --project ID
 """
 
@@ -117,7 +119,15 @@ LIMIT_APIS = (
 CALLER_LIMIT_ROLES = ("roles/pubsub.admin", "roles/run.admin")
 # Bindings on a service account need iam.serviceAccounts.setIamPolicy.
 CALLER_ACCOUNT_ROLES = ("roles/iam.serviceAccountAdmin", "roles/iam.securityAdmin")
+# The operator creates the platform's records in one managed zone and lets the DNS-01
+# service account of the OpenTofu configuration administer that zone. Cloud DNS accepts
+# this role on a managed zone, and it holds the zone's change, record set and IAM policy
+# permissions.
+DNS_ROLE = "roles/dns.admin"
+# Setting a managed zone's IAM policy needs dns.managedZones.setIamPolicy.
+CALLER_ZONE_ROLES = (DNS_ROLE, "roles/iam.securityAdmin")
 THRESHOLDS = (0.25, 0.5, 0.8, 1.0)
+_ZONE = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 _PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 _COST_LINE = re.compile(r"Cost [0-9.eE+-]+, budget [0-9.eE+-]+\.")
 
@@ -126,6 +136,7 @@ _COST_LINE = re.compile(r"Cost [0-9.eE+-]+, budget [0-9.eE+-]+\.")
 # reported as not estimated.
 MACHINE_PRICES = {
     ("e2-standard-4", False): 0.134012,
+    ("t2d-standard-8", False): 0.337968,
     ("g2-standard-8", False): 0.853624312,
     ("g2-standard-8", True): 0.510832,
 }
@@ -350,6 +361,7 @@ class Options:
     output: Path = OUTPUT
     new_key: bool = False
     yes: bool = False
+    dns_zone: str | None = None
 
 
 @dataclass
@@ -371,11 +383,16 @@ class Survey:
     topic: bool
     bucket: dict[str, Any] | None
     keys: list[str]
+    # The IAM policy of the managed zone of --dns-zone.
+    zone_policy: dict[str, Any] | None = None
     apis: list[str] = field(default_factory=list)
     new_accounts: list[str] = field(default_factory=list)
     project_grants: list[Grant] = field(default_factory=list)
     # Bindings on a service account, by the account's name.
     account_grants: list[tuple[str, Grant]] = field(default_factory=list)
+    zone_grants: list[Grant] = field(default_factory=list)
+    # Project roles of the operator that a zone-level grant replaces.
+    project_removals: list[Grant] = field(default_factory=list)
 
 
 def _function_hash(arguments: list[str]) -> str:
@@ -565,6 +582,19 @@ class Setup:
         keys: list[str] = []
         if options.encrypt_to is not None and OPERATOR in accounts:
             keys = self._keys()
+        zone_policy = None
+        if options.dns_zone is not None:
+            # Fails when the zone does not exist in the project.
+            zone_policy = (
+                gcloud.json(
+                    "dns",
+                    "managed-zones",
+                    "get-iam-policy",
+                    options.dns_zone,
+                    f"--project={project}",
+                )
+                or {}
+            )
         survey = Survey(
             account=account,
             member=member,
@@ -581,6 +611,7 @@ class Setup:
             topic=topic,
             bucket=bucket,
             keys=keys,
+            zone_policy=zone_policy,
         )
         self._plan(survey)
         return survey
@@ -630,8 +661,22 @@ class Setup:
             needed = list(CALLER_LIMIT_ROLES) if limit else []
             if survey.account_grants and not held.intersection(CALLER_ACCOUNT_ROLES):
                 needed.append(CALLER_ACCOUNT_ROLES[0])
+            zone_grant_missing = options.dns_zone is not None and not _holds(
+                survey.zone_policy or {}, Grant(operator, DNS_ROLE)
+            )
+            if zone_grant_missing and not held.intersection(CALLER_ZONE_ROLES):
+                needed.append(CALLER_ZONE_ROLES[0])
             grants.extend(Grant(survey.member, role) for role in needed)
         survey.project_grants = [grant for grant in grants if not _holds(survey.policy, grant)]
+        if options.dns_zone is not None:
+            dns = Grant(operator, DNS_ROLE)
+            survey.zone_grants = [] if _holds(survey.zone_policy or {}, dns) else [dns]
+            survey.project_removals = [
+                dns
+                for binding in survey.policy.get("bindings", [])
+                if binding.get("role") == DNS_ROLE
+                and operator.lower() in {item.lower() for item in binding.get("members", [])}
+            ][:1]
 
     def show(self, survey: Survey) -> None:
         """Print the project and every change the setup will make."""
@@ -673,6 +718,14 @@ class Setup:
         changes.extend(
             f"grant {grant.describe()} on {_account_email(name, self.project)}"
             for name, grant in survey.account_grants
+        )
+        changes.extend(
+            f"grant {grant.describe()} on the managed zone {options.dns_zone}"
+            for grant in survey.zone_grants
+        )
+        changes.extend(
+            f"remove {grant.role} of {grant.member} on the project, which the zone grant replaces"
+            for grant in survey.project_removals
         )
         if survey.bucket is None:
             changes.append(f"create the state bucket {self.bucket} in {REGION}")
@@ -721,6 +774,52 @@ class Setup:
         )
         self.out(f"Granted {grant.describe()} on {email}.")
 
+    def _grant_on_zone(self, grant: Grant) -> None:
+        """Add a binding to the managed zone's IAM policy, read with its etag just before."""
+        zone = self.options.dns_zone
+        assert zone is not None
+        location = f"--project={self.project}"
+        for attempt in range(6):
+            if attempt:
+                self.gcloud.sleep(10)
+            policy = self.gcloud.json("dns", "managed-zones", "get-iam-policy", zone, location)
+            policy = policy or {}
+            if _holds(policy, grant):
+                break
+            bindings = policy.setdefault("bindings", [])
+            binding = next(
+                (
+                    item
+                    for item in bindings
+                    if item.get("role") == grant.role and not item.get("condition")
+                ),
+                None,
+            )
+            if binding is None:
+                bindings.append({"role": grant.role, "members": [grant.member]})
+            else:
+                binding.setdefault("members", []).append(grant.member)
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / "policy.json"
+                path.write_text(json.dumps(policy))
+                # The etag of the policy makes a concurrent change fail instead of being
+                # overwritten; the next attempt reads the policy again.
+                result = self.gcloud.call(
+                    "dns",
+                    "managed-zones",
+                    "set-iam-policy",
+                    zone,
+                    f"--policy-file={path}",
+                    location,
+                )
+            if result.returncode == 0:
+                break
+        else:
+            raise SetupError(
+                f"gcloud dns managed-zones set-iam-policy failed: {result.stderr.strip()}"
+            )
+        self.out(f"Granted {grant.describe()} on the managed zone {zone}.")
+
     def _create_account(self, name: str) -> None:
         self.gcloud.output(
             "iam",
@@ -750,6 +849,19 @@ class Setup:
         for name, grant in survey.account_grants:
             if name == OPERATOR:
                 self._grant_on_account(name, grant)
+        for grant in survey.zone_grants:
+            self._grant_on_zone(grant)
+        # The project binding goes only after the zone grant is in place.
+        for grant in survey.project_removals:
+            self.gcloud.output(
+                "projects",
+                "remove-iam-policy-binding",
+                self.project,
+                f"--member={grant.member}",
+                f"--role={grant.role}",
+                "--all",
+            )
+            self.out(f"Removed {grant.role} of {grant.member} on the project.")
         if survey.bucket is None:
             self.gcloud.output(
                 "storage",
@@ -1186,8 +1298,19 @@ def latest_cost(gcloud: Gcloud, project: str) -> str | None:
     return None
 
 
-def cost(project: str, gcloud: Gcloud, out: Callable[[str], None] = print) -> int:
-    """Print the project's resources with their estimated cost; change nothing."""
+@dataclass(frozen=True)
+class Inventory:
+    """The billable resources of a project, as gcloud lists them."""
+
+    clusters: list[dict[str, Any]]
+    instances: list[dict[str, Any]]
+    disks: list[dict[str, Any]]
+    addresses: list[dict[str, Any]]
+    rules: list[dict[str, Any]]
+
+
+def inventory(project: str, gcloud: Gcloud) -> Inventory:
+    """List the clusters, VMs, disks, addresses and forwarding rules of a project."""
     enabled = set(
         gcloud.output(
             "services", "list", "--enabled", f"--project={project}", "--format=value(config.name)"
@@ -1202,14 +1325,38 @@ def cost(project: str, gcloud: Gcloud, out: Callable[[str], None] = print) -> in
         if "compute.googleapis.com" in enabled:
             found = gcloud.json("compute", kind, "list", f"--project={project}") or []
         listed[kind] = found
-    items = estimate(
+    return Inventory(
         clusters,
         listed["instances"],
         listed["disks"],
         listed["addresses"],
         listed["forwarding-rules"],
     )
+
+
+def cost(
+    project: str,
+    gcloud: Gcloud,
+    out: Callable[[str], None] = print,
+    found: Inventory | None = None,
+) -> int:
+    """Print the project's resources with their estimated cost; change nothing."""
+    if found is None:
+        found = inventory(project, gcloud)
+    items = estimate(found.clusters, found.instances, found.disks, found.addresses, found.rules)
     out(f"Resources in {project} with their estimated cost in USD per hour:")
+    report(items, out)
+    line = latest_cost(gcloud, project)
+    out(
+        f"Spend limit function, {line}"
+        if line
+        else "No cost line of the spend limit function was readable."
+    )
+    return 0
+
+
+def report(items: list[Item], out: Callable[[str], None] = print) -> float:
+    """Print resources with their estimated cost and the total; return the hourly total."""
     if not items:
         out("  none")
     for item in items:
@@ -1227,25 +1374,27 @@ def cost(project: str, gcloud: Gcloud, out: Callable[[str], None] = print) -> in
         f"These figures are estimates from {REGION} list prices, without discounts, credits, "
         "the GKE free tier, network traffic and taxes."
     )
-    line = latest_cost(gcloud, project)
-    out(
-        f"Spend limit function, {line}"
-        if line
-        else "No cost line of the spend limit function was readable."
-    )
-    return 0
+    return total
 
 
-def _ask(prompt: str) -> str | None:
+def ask(prompt: str) -> str | None:
+    """Ask a question on the terminal; return None when there is no input."""
     try:
         return input(prompt)
     except EOFError:
         return None
 
 
-def _project(value: str) -> str:
+def project_id(value: str) -> str:
+    """Return a Google Cloud project ID, or fail the argument."""
     if not _PROJECT.fullmatch(value):
         raise argparse.ArgumentTypeError(f"{value!r} is not a project ID")
+    return value
+
+
+def _dns_zone(value: str) -> str:
+    if not _ZONE.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a Cloud DNS zone name")
     return value
 
 
@@ -1260,13 +1409,18 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser("setup", help=Setup.run.__doc__)
-    setup.add_argument("--project", required=True, type=_project)
+    setup.add_argument("--project", required=True, type=project_id)
     budget = setup.add_mutually_exclusive_group()
     budget.add_argument(
         "--budget", type=_budget, default=1000, help="monthly spend limit in USD (default 1000)"
     )
     budget.add_argument("--no-budget", action="store_true", help="set up no budget or limit")
     setup.add_argument("--alert-email", help="address of the alert emails (default: you)")
+    setup.add_argument(
+        "--dns-zone",
+        type=_dns_zone,
+        help="Cloud DNS managed zone of the platform's records, administered by the operator",
+    )
     setup.add_argument(
         "--encrypt-to",
         type=Path,
@@ -1279,7 +1433,7 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
     )
     setup.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     checked = commands.add_parser("cost", help=cost.__doc__)
-    checked.add_argument("--project", required=True, type=_project)
+    checked.add_argument("--project", required=True, type=project_id)
     arguments = parser.parse_args(None if argv is None else list(argv))
     if (
         arguments.command == "setup"
@@ -1301,13 +1455,14 @@ def main(argv: Iterable[str] | None = None) -> int:
             project=arguments.project,
             budget=None if arguments.no_budget else arguments.budget,
             alert_email=arguments.alert_email,
+            dns_zone=arguments.dns_zone,
             encrypt_to=arguments.encrypt_to,
             output=arguments.output,
             new_key=arguments.new_key,
             yes=arguments.yes,
         )
         api = google_api(arguments.project, gcloud)
-        return Setup(options, gcloud, api, _ask).run()
+        return Setup(options, gcloud, api, ask).run()
     except SetupError as error:
         print(f"gke_project: {error}", file=sys.stderr)
         return 1

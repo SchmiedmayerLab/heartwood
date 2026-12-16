@@ -5,16 +5,16 @@
 #
 # SPDX-License-Identifier: MIT
 
-# Creates a kind cluster with Calico and the Agent Sandbox controller from pinned,
-# hash-verified upstream manifests, and a local registry NAME-registry.internal for images that
-# are built for the cluster. Every kubectl call names the cluster's context, and kind
-# writes to the kubeconfig that KUBECONFIG selects.
+# Creates a kind cluster with Calico from a pinned, hash-verified upstream manifest, the
+# prerequisites that install-prerequisites.sh installs, and a local registry
+# NAME-registry.internal for images that are built for the cluster. Every kubectl call
+# names the cluster's context, and kind writes to the kubeconfig that KUBECONFIG selects.
 # With --gpu-node, the cluster has a second node NAME-worker that stands in for a GPU
 # node: it carries the label heartwood.platform/simulated-gpu=true and the taint
 # nvidia.com/gpu=present:NoSchedule, and advertises one nvidia.com/gpu, but has no GPU.
 # The control plane node then carries no taint, so every other workload runs there.
-# The cluster also runs Envoy Gateway from its pinned release manifest, with the
-# GatewayClass heartwood, whose data plane Service heartwood-sessions-gateway in
+# The prerequisites are the Agent Sandbox controller and Envoy Gateway with the
+# GatewayClass heartwood, whose ClusterIP data plane Service heartwood-sessions-gateway in
 # envoy-gateway-system receives the session hosts <session>.sessions.heartwood.test and
 # the console host console.sessions.heartwood.test.
 # Usage: create-cluster.sh NAME [--gpu-node]
@@ -39,47 +39,18 @@ context="kind-${name}"
 node_image="kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
 calico_url="https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml"
 calico_sha256="3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495"
-agent_sandbox_url="https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.3/sandbox.yaml"
-agent_sandbox_sha256="725fafdabe6aac202a89dc57f1cfe0e2e92f3164c8c2bd343fffca52f7039d96"
-envoy_gateway_url="https://github.com/envoyproxy/gateway/releases/download/v1.10.0/install.yaml"
-envoy_gateway_sha256="f87f4d59b983aa760da52a2a0002c612028106fe69beefdf3d30cfb03905944e"
-# The controller image that the manifest names by tag, and the data plane image that
-# Envoy Gateway v1.10.0 deploys by default, each pinned by the digest of its index.
-envoy_gateway_image="docker.io/envoyproxy/gateway:v1.10.0@sha256:c2243d43518bed91d3ed8c2db849a4b7a14ac9b96eb019f2ab104bb1ca8572b1"
-envoy_proxy_image="docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded"
 registry_image="registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c"
 registry="${name}-registry.internal"
+# shellcheck source=SCRIPTDIR/prerequisites.sh
+source "${cluster_dir}/prerequisites.sh"
 
 downloads="$(mktemp -d)"
 trap 'rm -rf "${downloads}"' EXIT
 
-fetch() {
-  local file="${downloads}/$1" expected="$3" actual
-  curl --fail --silent --show-error --location --retry 3 --output "${file}" "$2"
-  actual="$(openssl dgst -sha256 -r "${file}" | cut -d ' ' -f 1)"
-  if [[ "${actual}" != "${expected}" ]]; then
-    echo "SHA-256 mismatch for $2: ${actual}" >&2
-    exit 1
-  fi
-}
-
-fetch calico.yaml "${calico_url}" "${calico_sha256}"
-fetch agent-sandbox.yaml "${agent_sandbox_url}" "${agent_sandbox_sha256}"
-fetch envoy-gateway.yaml "${envoy_gateway_url}" "${envoy_gateway_sha256}"
-# The manifest also names envoyproxy/ratelimit by tag, which Envoy Gateway deploys only
-# for a Gateway with rate limits; the chart's Gateway has none.
-# The verified manifest names the controller image by tag three times: in its
-# Deployment, in its certificate Job and as the shutdown manager of the data plane pods.
-manifest="${downloads}/envoy-gateway.yaml"
-if [[ "$(grep -c '^ *image: envoyproxy/gateway:v1.10.0$' "${manifest}")" != 3 ]]; then
-  echo "The Envoy Gateway manifest does not name its controller image as expected" >&2
-  exit 1
-fi
-sed -i.tag "s|^\( *image: \)envoyproxy/gateway:v1.10.0$|\1${envoy_gateway_image}|" "${manifest}"
-if grep -q 'envoyproxy/gateway:v1.10.0$' "${manifest}"; then
-  echo "The Envoy Gateway manifest still names its controller image by tag" >&2
-  exit 1
-fi
+fetch "${downloads}" calico.yaml "${calico_url}" "${calico_sha256}"
+# Fails before the cluster exists when a prerequisite manifest does not verify;
+# install-prerequisites.sh downloads and verifies them again.
+fetch_prerequisites "${downloads}"
 
 config="${cluster_dir}/kind-config.yaml"
 if [[ "${gpu_node}" == true ]]; then
@@ -151,40 +122,6 @@ rule = r"rewrite stop name regex ^([a-z0-9]{1,40}[.]sessions[.]heartwood[.]test)
 print(json.dumps({"data": {"Corefile": core.replace(root, root + "\n    " + rule)}}))
 ' | "${dns[@]}" patch configmap coredns --type merge --patch-file /dev/stdin
 
-kubectl --context "${context}" apply --filename "${downloads}/agent-sandbox.yaml"
-kubectl --context "${context}" --namespace agent-sandbox-system rollout status deployment --timeout 240s
-
-# The manifest carries the Gateway API CRDs, which exceed the size of the annotation
-# that client-side apply writes.
-kubectl --context "${context}" apply --server-side --filename "${downloads}/envoy-gateway.yaml"
-kubectl --context "${context}" --namespace envoy-gateway-system rollout status deployment/envoy-gateway --timeout 300s
-kubectl --context "${context}" apply --filename - <<EOF
-apiVersion: gateway.envoyproxy.io/v1alpha1
-kind: EnvoyProxy
-metadata:
-  name: heartwood
-  namespace: envoy-gateway-system
-spec:
-  provider:
-    type: Kubernetes
-    kubernetes:
-      envoyDeployment:
-        container:
-          image: ${envoy_proxy_image}
-      envoyService:
-        name: heartwood-sessions-gateway
-        type: ClusterIP
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: GatewayClass
-metadata:
-  name: heartwood
-spec:
-  controllerName: gateway.envoyproxy.io/gatewayclass-controller
-  parametersRef:
-    group: gateway.envoyproxy.io
-    kind: EnvoyProxy
-    name: heartwood
-    namespace: envoy-gateway-system
-EOF
-kubectl --context "${context}" wait --for condition=Accepted gatewayclass/heartwood --timeout 120s
+# Agent Sandbox, Envoy Gateway and the GatewayClass heartwood with a ClusterIP data plane,
+# from the pinned sources that every cluster of the platform uses.
+bash "${cluster_dir}/install-prerequisites.sh" "${context}"

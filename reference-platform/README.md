@@ -19,14 +19,14 @@ It is kept apart from the Heartwood application packages under `packages/`.
 | Path | Content |
 |---|---|
 | `chart/heartwood-platform/` | Helm chart of the platform; `values-kind.yaml` and `values-gke.yaml` hold the cluster-specific values |
-| `cluster/` | kind cluster fixture: configuration, creation and deletion scripts, the network policy controls and the chart installation script |
+| `cluster/` | The kind cluster fixture with its configuration, creation and deletion scripts and chart installation script, and for any cluster the [cluster prerequisites](#cluster-prerequisites), the node requirement check and the network policy controls |
 | `images/funnel/` | Build of the Funnel image: `funnel.json` with the pinned source and its recorded patches, the patches and the `Dockerfile` |
 | `images/litellm/` | Docker build context for the platform proxy, based on the pinned non-root LiteLLM release |
 | `infrastructure/gke/` | OpenTofu configuration of the GKE cluster and the spend limit function of its project; see its [README](infrastructure/gke/README.md) |
 | `services/` | Python project `heartwood-reference-platform` with its own `pyproject.toml` and `uv.lock`; package `heartwood_platform` in `src/`, service and chart template tests in `tests/`, and the `Dockerfile` of the platform services image |
 | `tests/cluster/` | Tests that run against a cluster with the chart installed |
 | `tests/gateway/` | Tests that run a Heartwood gateway against the platform services in one process, in the application workspace |
-| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, `publish_images.py`, which publishes the platform images and pins them in chart values, and `gke_project.py`, which prepares a Google Cloud project for the GKE configuration and reports its cost |
+| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, `publish_images.py`, which publishes the platform images and pins them in chart values, `gke_project.py`, which prepares a Google Cloud project for the GKE configuration and reports its cost, and `gke_deployment.py`, which deploys the platform on GKE and removes it |
 
 ## Separation Rules
 
@@ -1365,7 +1365,7 @@ python3 reference-platform/tools/prepare_funnel.py "${TMPDIR:-/tmp}/funnel-conte
 ## Checks
 
 The [Reference Platform workflow](../.github/workflows/reference-platform.yml) runs the cloud boundary check, the offline OpenTofu checks, the platform service checks, the chart template tests, the OpenShell render comparison, and the Funnel build with the tests of its patched packages.
-The OpenTofu checks include `tofu test`, which plans the GKE configuration against a mock provider and checks its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool taint and the absence of service account keys.
+The OpenTofu checks include `tofu test`, which plans the GKE configuration against a mock provider and checks its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool taint, Gateway address, DNS records, DNS-01 identity and the absence of service account keys.
 The workflow also renders the chart with `values-gke.yaml`, stand-in Gateway and console values and a project with the GPU entitlement, and validates the objects with kubeconform in strict mode against the JSON schemas of the Kubernetes 1.36 API, the control plane version of the GKE configuration.
 Those schemas have no Gateway API kinds, so kubeconform skips the console's HTTPRoute and BackendTLSPolicy, and the chart tests check their shape.
 To run the same checks locally, with Helm and OpenSSL installed:
@@ -1430,7 +1430,7 @@ The block runs the modules of the workflow's platform stage.
 The modules that it leaves out, as the workflow's hosted, end-to-end and gateways stages run them, use Heartwood gateways that serve researchers, which require an OpenShell gateway with the recorded patches, so they run with the images of [Worker Qualification](#worker-qualification).
 `test_hosted_worker.py` and `test_end_to_end.py` also need the worker image in `control.worker.image` and its interpreter in `control.modelRoute.binaries`.
 
-`create-cluster.sh` installs Calico and the Agent Sandbox controller from pinned manifests whose SHA-256 digests it verifies.
+`create-cluster.sh` installs Calico from a pinned manifest whose SHA-256 digest it verifies, and the cluster prerequisites with `install-prerequisites.sh`.
 It also starts a registry on the kind network.
 The nodes reach it as `<name>-registry.internal`, a host name with a dot, which the worker deployment requires of an image repository.
 `push-image.sh` pushes a local image to that registry and prints the reference by digest under which the cluster pulls it.
@@ -1440,7 +1440,7 @@ It has no GPU, so an executor container runs there as on any other node.
 The control plane node then carries no taint, so every other workload runs there.
 The local volumes of the cluster are bound to one node, so a worker and an executor of one task on different nodes cannot both start.
 The platform stage of the Kubernetes qualification creates its cluster with this option.
-`create-cluster.sh` also installs Envoy Gateway v1.10.0 from its pinned release manifest, with the controller and data plane images pinned by digest and the Gateway API resources, and the GatewayClass `heartwood`, whose data plane Service `heartwood-sessions-gateway` in `envoy-gateway-system` receives the session hosts `<session>.sessions.heartwood.test` and the console host `console.sessions.heartwood.test` through the cluster's DNS.
+On kind, the data plane Service `heartwood-sessions-gateway` in `envoy-gateway-system` is of type `ClusterIP` and receives the session hosts `<session>.sessions.heartwood.test` and the console host `console.sessions.heartwood.test` through the cluster's DNS.
 `values-kind.yaml` lets the control service run the session gateways behind the chart's Gateway, with the console at `console.sessions.heartwood.test`, and sets `control.recentSignInSeconds` to 60.
 Its projects demo, other and small keep the long session limits of `control.gateways.limits`, so the checks of a running gateway finish before any stop; in project idle, idle gateways and gateways with only old reviews stop after two minutes, and in project brief a session reaches its maximum duration after seven minutes.
 The third researcher is a member of project demo only, and the fourth researcher, `researcher-four`, is a member of no project.
@@ -1455,7 +1455,7 @@ It also exercises a registry-only project created and funded through the console
 `test_gateway_lifetimes.py` keeps a server-sent event stream and a WebSocket open through the route, runs a synthetic agent turn without browser traffic over several idle limits, and checks the idle, review-limit and maximum-duration stops; `HEARTWOOD_CONNECTION_SECONDS` and `HEARTWOOD_TURN_SECONDS` set how long the streams stay open and the turn runs, and the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) sets both.
 It also checks that a session key whose budget ends stops model calls while the researcher can still decide an open review, review an outside operation, release its result and export the audit log.
 For the stop of a gateway while the job service holds an approved submission, the test stops the project's Funnel server and then the job service with SIGSTOP through `docker exec` on the kind node; the next launch records the operation as `unknown` before the next agent turn, and once the job service continues, the gateway observes the completed task without submitting it again.
-`network-policy-controls.sh` runs a reachable-connection control and two blocked-connection controls, one denied by an ingress policy and one by an egress policy.
+`network-policy-controls.sh` runs in the context `kind-<name>`, or in the context given with `--context`, a reachable-connection control and two blocked-connection controls, one denied by an ingress policy and one by an egress policy.
 A blocked control passes only after three consecutive connection timeouts.
 The reachable control then runs again, and after the policies are deleted both blocked pods must connect.
 The script writes `network-policy-controls.json` and exits with an error unless every control has its expected result.
@@ -1489,6 +1489,35 @@ The tests check the batch job's result in the project's bucket and that the prop
 The second researcher is refused the first researcher's sessions, the dataset of project other and the first researcher's jobs, and the tokens of a demo session reach neither the dataset nor the jobs of project other.
 The session's audit export verifies with the application's verifier and names the researcher by the keyed actor, never by subject or user name, and deleting the session settles its inference reservation.
 A console sign-out ends the researcher's gateway sign-ins within the gateways' check interval.
+
+### Cluster Prerequisites
+
+Every cluster of the platform, kind and GKE alike, runs the same prerequisites from one list of pinned sources in `cluster/prerequisites.sh`.
+Each manifest is downloaded from its release and verified against its SHA-256 digest, and each image that a manifest names by tag is pinned by the digest of its multi-platform index.
+
+| Prerequisite | Version | Namespace | Installed |
+|---|---|---|---|
+| Agent Sandbox controller | v1.0.3 | `agent-sandbox-system` | Always |
+| Envoy Gateway with the Gateway API resources | v1.10.0, data plane Envoy v1.40.2 | `envoy-gateway-system` | Always |
+| cert-manager | v1.21.3 | `cert-manager` | With `--dns01` |
+
+```bash
+bash reference-platform/cluster/install-prerequisites.sh CONTEXT [--load-balancer ADDRESS] [--dns01 PROJECT ZONE ACCOUNT]
+bash reference-platform/cluster/remove-prerequisites.sh CONTEXT
+bash reference-platform/cluster/check-node-requirements.sh CONTEXT PIDS
+```
+
+`install-prerequisites.sh` also creates the GatewayClass `heartwood` with the EnvoyProxy `heartwood`, which names the data plane Service `heartwood-sessions-gateway`.
+That Service is of type `ClusterIP`, or with `--load-balancer` of type `LoadBalancer` at the given reserved address.
+With `--dns01`, the script installs cert-manager, lets its controller act as the Google service account `ACCOUNT` through Workload Identity, and creates the ClusterIssuers `letsencrypt` and `letsencrypt-staging`, which answer DNS-01 challenges in the Cloud DNS zone `ZONE` of the project `PROJECT`.
+A repeated run applies the same objects again: objects in place stay as they are, and the certificate Job of Envoy Gateway, which deletes itself after it ran, runs again.
+
+`remove-prerequisites.sh` deletes the Gateways of the GatewayClass `heartwood` and every Service of type `LoadBalancer` in `envoy-gateway-system`, and waits until each Service is gone, which the cloud provider allows only after it has deleted the load balancer.
+It then deletes the prerequisites with every object of their resource types, so the cluster's network can be removed afterwards.
+An object whose controller no longer runs, for example on a cluster whose node pools are at zero, can keep its finalizer; the script reports it after a time limit and leaves it to the removal of the cluster.
+
+`check-node-requirements.sh` checks on a ready node without taints that the kubelet limits each pod to `PIDS` processes, that the node reports support for `supplementalGroupsPolicy`, that a pod with `hostUsers: false` runs in a user namespace whose root is not the node's root, and that a pod with `supplementalGroupsPolicy: Strict` has only the groups of its security context.
+It exits with an error unless every requirement holds.
 
 ### Worker Qualification
 
@@ -1614,7 +1643,9 @@ Delete the cluster with `bash reference-platform/cluster/delete-cluster.sh heart
 The cluster tests take `--cluster-profile gke` for a GKE cluster of [`infrastructure/gke/`](infrastructure/gke/README.md).
 The default profile is `kind`, which the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) uses.
 The tests need a freshly installed platform for each stage, because they change the platform's state: a second end-to-end run on the same installation fails, for example, because the data catalog is already configured.
-The installation combines the test fixtures with the cluster's values and the [published image values](#published-image-values), and trusts the proxy headers of the GKE configuration's pod range:
+The installation combines the test fixtures with the cluster's values and the [published image values](#published-image-values), and trusts the proxy headers of the GKE configuration's pod range.
+[`gke_deployment.py deploy`](infrastructure/gke/README.md#deploy) installs it with `--values reference-platform/tests/cluster/values-fixtures.yaml` and sets the pod range from the OpenTofu outputs.
+A fresh installation for a later stage replaces the release by hand after its removal:
 
 ```bash
 context="$(kubectl config current-context)"

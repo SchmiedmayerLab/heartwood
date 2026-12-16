@@ -51,6 +51,9 @@ SPDX-License-Identifier: MIT
 **Carina**
 : Stanford's research-computing platform using project storage and Slurm-managed compute.
 
+**cert-manager**
+: A Kubernetes controller that requests and renews certificates, here from Let's Encrypt, and stores them in Secrets.
+
 **ChatGPT subscription connection**
 : Account-based access to supported Codex models through OpenHands, separate from OpenAI API billing and API keys.
 
@@ -89,6 +92,9 @@ SPDX-License-Identifier: MIT
 
 **Device-code sign-in**
 : An OAuth flow in which one interface displays a short-lived code that the user enters on a separate provider sign-in page.
+
+**DNS-01 challenge**
+: A certificate challenge in which a certificate authority, such as Let's Encrypt, checks control of a domain through a TXT record in its DNS zone; a wildcard certificate needs it.
 
 **Docker**
 : Container software; the managed worker's reference driver launches sandboxes through a local Docker socket.
@@ -374,6 +380,9 @@ SPDX-License-Identifier: MIT
 
 **Worker attempt**
 : One gateway-issued launch of a managed worker, journaled with its identity, image, and policy before the sandbox is created and moved through `prepared`, `active`, `fenced`, and `revoked`.
+
+**Workload Identity**
+: The GKE mechanism through which a Kubernetes service account acts as a Google service account without a key.
 
 **Workload prediction**
 : One revision of a research plan's elements, such as exploration, batch, and inference work, with their quantities, runtime profiles, assumptions, and uncertainty, which a platform prices into an estimate.

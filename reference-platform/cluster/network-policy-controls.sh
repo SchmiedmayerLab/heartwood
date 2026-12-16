@@ -11,20 +11,29 @@
 # control then runs again, and after the policies are deleted both blocked pods must
 # connect, which shows that the blocks came from the policies.
 # The script writes network-policy-controls.json to OUTPUT and exits non-zero unless
-# every control has its expected result.
-# Usage: network-policy-controls.sh NAME OUTPUT
+# every control has its expected result. NAME names the cluster in that record. The
+# controls run in the kubeconfig context kind-NAME, or in the context given with
+# --context, such as the context of a GKE cluster.
+# Usage: network-policy-controls.sh NAME OUTPUT [--context CONTEXT]
 
 set -euo pipefail
 
 name="${1:?cluster name is required}"
 output="${2:?output directory is required}"
-cluster_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 context="kind-${name}"
+if (($# > 2)); then
+  if [[ $# != 4 || "$3" != --context || -z "$4" ]]; then
+    echo "Usage: network-policy-controls.sh NAME OUTPUT [--context CONTEXT]" >&2
+    exit 2
+  fi
+  context="$4"
+fi
+cluster_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 namespace="hw-network-controls"
 attempts=20
 # Consecutive timed-out connections that count as blocked, so one lost packet on a
-# cluster that does not enforce policy cannot pass as a block. Calico drops denied
-# packets, so only a timeout counts; any other failure is inconclusive.
+# cluster that does not enforce policy cannot pass as a block. Calico and GKE Dataplane
+# V2 drop denied packets, so only a timeout counts; any other failure is inconclusive.
 blocked_after=3
 
 cluster() { kubectl --context "${context}" "$@"; }
@@ -100,11 +109,21 @@ cluster --namespace "${namespace}" delete networkpolicy --all --wait
 control "policies removed" reachable outsider
 control "policies removed" reachable egress-denied
 
+# The image of the network plugin's agent: calico-node on kind, anetd for GKE
+# Dataplane V2.
+cni=unknown
+for agent in calico-node anetd; do
+  if image="$(cluster --namespace kube-system get daemonset "${agent}" \
+    --output 'jsonpath={.spec.template.spec.containers[0].image}' 2>/dev/null)"; then
+    cni="${image}"
+    break
+  fi
+done
+
 printf '%s\n' "${results[@]}" | jq --slurp \
   --arg cluster "${name}" \
   --arg kubernetes "$(cluster version --output json | jq --raw-output .serverVersion.gitVersion)" \
-  --arg cni "$(cluster --namespace kube-system get daemonset calico-node \
-    --output 'jsonpath={.spec.template.spec.containers[0].image}')" \
+  --arg cni "${cni}" \
   --argjson passed "${passed}" \
   '{cluster: $cluster, kubernetes: $kubernetes, cni: $cni, passed: $passed, controls: .}' \
   >"${output}/network-policy-controls.json"
