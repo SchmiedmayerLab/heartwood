@@ -70,7 +70,7 @@ The platform is for synthetic and open data only, as [Permitted Data](#permitted
 | Job service | With `projects`, one StatefulSet that serves HTTPS on port 8443, with the MCP tools of batch tasks, see [Job Service](#job-service) |
 | Job executors | With `jobs.executor` set to `funnel`, one Funnel server from `images.funnel` for each project in `hw-jobs-<project>`, see [Job Executors](#job-executors) |
 | versitygw | S3-compatible object store that serves HTTPS on port 7070, with one bucket `hw-project-<id>` for each entry in `projects` |
-| Platform certificate authority | Secret `platform-ca` with the key, ConfigMap `platform-ca` with the certificate, which the control service copies into each session namespace and each gateway Secret, and the Secrets `keycloak-tls`, `heartwood-control-tls`, `heartwood-data-tls`, `versitygw-tls`, `litellm-tls`, `heartwood-jobs-tls`, `synthetic-model-tls`, `llama-server-tls` and `heartwood-console-tls` with the serving certificates of those services, with `control.gateways.gateway.create` the Secret `heartwood-sessions-tls` with the certificate of the session hosts and the console host, and the Secret `funnel-server-tls` of each project's Funnel server |
+| Platform certificate authority | Secret `platform-ca` with the key, ConfigMap `platform-ca` with the certificate, which the control service copies into each session namespace and each gateway Secret, and the Secrets `keycloak-tls`, `heartwood-control-tls`, `heartwood-data-tls`, `versitygw-tls`, `litellm-tls`, `heartwood-jobs-tls`, `synthetic-model-tls`, `llama-server-tls` and `heartwood-console-tls` with the serving certificates of those services, with `control.gateways.gateway.create` and without `control.gateways.gateway.certificateSecret` the Secret `heartwood-sessions-tls` with the certificate of the session hosts, the console host and the host of a public `keycloak.url`, and the Secret `funnel-server-tls` of each project's Funnel server |
 | Session roles | Six fixed ClusterRoles for session namespaces, the ServiceAccount and rights of the control service, and the ServiceAccount `heartwood-operator`, which identifies platform operators at the control service and has no Kubernetes rights |
 | Admission policies | `heartwood-control-scope`, `heartwood-staging-shape`, `heartwood-staging-names`, `heartwood-session-services`, `heartwood-control-gateways`, `heartwood-session-routes`, `heartwood-project-data-copy` and `heartwood-funnel-worker-jobs` |
 | OpenShell objects | `files/openshell-session.json`, the objects of one session namespace |
@@ -103,7 +103,9 @@ Keycloak reads its certificate files again every minute, so it serves a new cert
 After a new CA, the control and data services and running gateways need a restart once Keycloak and the control service serve the new certificates.
 versitygw reads its certificate at start, so it needs a restart after its certificate is replaced.
 The copies of the CA certificate in session namespaces and gateway Secrets are rewritten at the next launch of each session.
-A `keycloak.url` with another host name needs a certificate for that name, which the chart does not create.
+A `keycloak.url` with another host name needs a listener certificate for that name, which [Access From Outside the Cluster](#access-from-outside-the-cluster) describes.
+With a `keycloak.url`, the control service writes `provider_url` with Keycloak's in-cluster address `https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/heartwood` into each gateway's `[identity]` table, so a gateway reads discovery, tokens and keys there with the platform CA and sends the browser to the public issuer.
+The other platform services call Keycloak at its in-cluster address in any case and compare only the issuer.
 
 ### Keycloak Realm
 
@@ -196,14 +198,16 @@ The chart configures it from these values:
 | `control.gateways.gateway.name`, `gateway.namespace` | The Gateway to which the routes attach; with `create`, in the release namespace |
 | `control.gateways.gateway.className` | The GatewayClass of the chart's Gateway |
 | `control.gateways.gateway.listener` | The listener of the Gateway that every route names |
+| `control.gateways.gateway.certificateSecret` | A `kubernetes.io/tls` Secret in the release namespace that every listener of the chart's Gateway presents; empty selects the generated `heartwood-sessions-tls` |
 | `control.gateways.dataPlane.namespace`, `dataPlane.podLabels` | The pods of the Gateway data plane, which alone reach a gateway's web port |
 | `control.gateways.trustedProxySources` | The addresses of the data plane, from which a gateway accepts proxy headers |
 | `control.gateways.clusterServiceAnnotations` | The annotations that the cluster adds to every new Service; admission accepts a new Service of the control service only without annotations or with exactly these |
 | `control.gateways.resources`, `storage` | The resources of a gateway container and the size and StorageClass of its volume claim |
 | `control.gateways.limits`, `sweepSeconds` | The idle shutdown below |
 
-With `gateway.create`, the chart's Gateway serves HTTPS on port 443 for `*.<sessionDomain>` with a certificate of the platform CA in the Secret `heartwood-sessions-tls` and accepts routes from `heartwood-sessions` only.
-The certificate is valid for 825 days and kept on upgrades while the CA and the domain stay; deleting the Secret and upgrading the chart issues a new one.
+With `gateway.create`, the chart's Gateway serves HTTPS on port 443 for `*.<sessionDomain>` and accepts routes from `heartwood-sessions` only.
+Its listeners present the certificate in the Secret `gateway.certificateSecret`, or else one that the chart generates from the platform CA in the Secret `heartwood-sessions-tls`.
+The generated certificate is valid for 825 days and kept on upgrades while the CA and the host names stay; deleting the Secret and upgrading the chart issues a new one.
 
 `session.launch` prepares the session, as [Session Namespaces](#session-namespaces) describes, and then creates five objects in `heartwood-sessions`, each named after the session:
 
@@ -252,6 +256,35 @@ A gateway whose pod failed or exited is stopped at the next check.
 Each stop is journaled as `session.stop` with the actor and channel `platform`, the `session`, and the rule (`idle`, `review-limit`, `maximum-duration` or `pod-failed`) as reason, and it keeps the volume claim, the namespace and the OpenShell gateway.
 A stop that fails is tried again after 15 minutes.
 Exhausting the session's inference reservation stops no gateway; the session's key budget stops its model calls.
+
+#### Access From Outside the Cluster
+
+With the defaults, Keycloak's address is its in-cluster name and the listener certificate comes from the platform CA, so only clients in the cluster that trust that CA sign in.
+For people outside the cluster, the operator chooses three host names and sets:
+
+| Value | Content |
+|---|---|
+| `console.host` | The console's host, such as `console.dev.example.org` |
+| `control.gateways.sessionDomain` | The domain of the session hosts, such as `sessions.dev.example.org` |
+| `keycloak.url` | `https://` and Keycloak's host, such as `https://id.dev.example.org`, outside the session domain and other than the console's host |
+| `control.gateways.gateway.certificateSecret` | A Secret with a publicly trusted certificate for `*.<sessionDomain>`, `console.host` and Keycloak's host |
+
+The DNS records of `console.host`, Keycloak's host and `*.<sessionDomain>` name the external address of the Gateway.
+The operator provides the certificate Secret and replaces it before it expires.
+
+With `keycloak.url` and `gateway.create`, the chart adds to its Gateway a listener `keycloak` for Keycloak's host, which accepts routes from the release namespace only, and an HTTPRoute `keycloak` for the path prefixes `/realms/heartwood` and `/resources` to the Keycloak Service.
+These cover the browser sign-in and sign-out, the device sign-in of the command line and the discovery documents of the clients.
+The administration console under `/admin`, the admin REST API and the realm `master` have no route, so they stay reachable only inside the cluster.
+The BackendTLSPolicy `keycloak` verifies Keycloak's serving certificate for `keycloak.heartwood-platform.svc.cluster.local` against the platform CA, and Keycloak's network policy admits the pods of `control.gateways.dataPlane` on port 8443.
+The chart sets no proxy header option on Keycloak, so Keycloak trusts no `Forwarded` or `X-Forwarded-*` header and takes the addresses it issues from `keycloak.url` in `KC_HOSTNAME`.
+The chart refuses to render a Keycloak host inside the session domain, where the wildcard listener and session routes would claim it, one that equals `console.host`, and a `keycloak.url` with a port.
+When the operator provides the Gateway, the operator also routes Keycloak's host.
+
+Researcher identifiers and the actors of gateway records derive from the issuer, so changing `keycloak.url` on an existing installation separates later records from earlier ones of the same person; set it before the first installation.
+
+When the console and the session hosts share a registrable domain, as in the example, they belong to the same site, and `SameSite=Strict` does not keep a session page's requests from carrying the console's cookie.
+The console and the gateways set `__Host-` cookies, which have no `Domain` attribute, so a session host can neither set nor overwrite the console's cookies.
+Every state-changing console request with the session cookie needs an `Origin` exactly equal to the console's origin, a JSON body and the session's CSRF token, as [Console Requests](../documentation/operate/security.md#console-requests) on the security page describes.
 
 #### Session States
 
@@ -469,7 +502,7 @@ Every price applies to every project, because `SkuPriceEligibility` must be `{"I
 
 The chart runs the platform console from the platform services image, on the host `console.host`, behind the Gateway of `control.gateways`.
 `console.host` has no default, and the chart does not render without it.
-Its HTTPRoute attaches to the Gateway's listener `console.listener`; when the chart creates the Gateway, it adds that listener for the host, with a certificate of the platform CA that also names the session hosts.
+Its HTTPRoute attaches to the Gateway's listener `console.listener`; when the chart creates the Gateway, it adds that listener for the host, with the certificate of the session hosts' listener.
 The route allows a request 90 seconds, longer than the 60 seconds that the console waits for the control service, because a session launch or deletion takes longer than the data plane's default timeout.
 The data plane verifies the console's serving certificate against the platform CA, as for the session gateways.
 The console is one replica and keeps its sessions in memory, so a restart signs everyone out.
