@@ -119,6 +119,11 @@ resource "google_container_node_pool" "system" {
       mode = "GKE_METADATA"
     }
 
+    # The kubelet limits the processes of each pod; GKE sets no limit by default.
+    kubelet_config {
+      pod_pids_limit = var.pod_pids_limit
+    }
+
     shielded_instance_config {
       enable_secure_boot          = true
       enable_integrity_monitoring = true
@@ -172,6 +177,11 @@ resource "google_container_node_pool" "gpu" {
 
     workload_metadata_config {
       mode = "GKE_METADATA"
+    }
+
+    # The kubelet limits the processes of each pod; GKE sets no limit by default.
+    kubelet_config {
+      pod_pids_limit = var.pod_pids_limit
     }
 
     shielded_instance_config {

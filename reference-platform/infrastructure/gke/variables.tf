@@ -55,3 +55,14 @@ variable "gpu_node_count_max" {
   type        = number
   default     = 1
 }
+
+variable "pod_pids_limit" {
+  description = "Maximum number of processes in one pod, which the kubelet enforces on every node."
+  type        = number
+  default     = 4096
+
+  validation {
+    condition     = var.pod_pids_limit >= 1024 && var.pod_pids_limit <= 4194304 && floor(var.pod_pids_limit) == var.pod_pids_limit
+    error_message = "pod_pids_limit must be a whole number from 1024 to 4194304, the range GKE accepts."
+  }
+}
