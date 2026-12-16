@@ -148,6 +148,7 @@ Without an alias, the realm keeps the local accounts of `researchers`, as [Keycl
 | `clientSecretName` | The Secret in `heartwood-platform` with the client secret under the key `client-secret`, which the operator creates |
 | `scopes` | The scopes Keycloak requests, including `openid` and the scopes that release the email address, the names and the group claim |
 | `emailDomains` | The domains of the email addresses that the platform takes from the provider; empty takes any address |
+| `inCluster` | Whether the provider runs in the cluster with a certificate of the platform CA, `false` by default |
 | `administrators.claim`, `administrators.values` | A claim that the provider assigns and a person cannot change, `sub` by default, and the values that name people who hold the administrator role from their first sign-in |
 | `administratorGroups.claim`, `administratorGroups.values` | The claim that lists a person's groups, `groups` by default, and the groups whose members hold the administrator role |
 | `keycloak.sessionMaxSeconds` | The longest a Keycloak sign-in lasts, 36000 by default, the realm's SSO session maximum |
@@ -156,7 +157,7 @@ A dot in a claim name names a nested claim.
 The group claim is a JSON array of group names or a string with a single group; a string that lists several groups, separated by spaces, matches none of them.
 The chart refuses a provider without any administrator: `administrators.values`, `administratorGroups.values` and `control.administrators` cannot all be empty.
 The schema refuses `$`, `{` and `}` in these values, and the chart refuses `${` in any of them, because Keycloak replaces such placeholders with its environment when it imports the realm.
-It refuses provider settings without an `alias` too, which would otherwise leave the local accounts in place without an error.
+It refuses provider settings without an `alias` too, including `administrators.values`, `administratorGroups.values`, `emailDomains` and `inCluster`, which would otherwise leave the local accounts in place without an error.
 A deployment's values look like this, with a public `keycloak.url` as [Access From Outside the Cluster](#access-from-outside-the-cluster) describes:
 
 ```yaml
@@ -191,7 +192,7 @@ The platform is registered at the provider as a [relying party](../documentation
 - The authorization code flow with PKCE (S256), and client authentication with `client_secret_basic`.
 - The scopes of `scopes`, so that the provider releases `email`, the names (`given_name` and `family_name`), and the group claim for the groups of `administratorGroups`.
 - The claims in the identity token or at the userinfo endpoint; Keycloak reads both.
-- `auth_time` in every identity token, which OpenID Connect requires when the request carries `max_age`, as every console sign-in does.
+- `auth_time` in every identity token, without which Keycloak refuses the sign-in.
 - No refresh token grant and no logout settings, which Keycloak does not use.
 
 The provider's `sub` identifies a person's account in the realm, so a subject that changes, such as a pairwise subject after a change of the redirect URI's host, gives the person a new account.
@@ -208,7 +209,8 @@ unset secret
 Keycloak reads the secret from its file vault (`KC_VAULT=file`) at each use, so the secret is in no chart value, Helm release, ConfigMap, realm file or Keycloak database row.
 The Keycloak pod mounts the Secret and does not start without it.
 A replaced value takes effect once the kubelet updates the volume, within about a minute, without a restart.
-With a provider, Keycloak trusts the platform CA in addition to its default authorities for its calls to the provider, so a provider in the cluster, such as the synthetic one of the [cluster tests](#identity-provider-stage), can serve a certificate of the platform CA.
+A provider uses a publicly trusted certificate.
+With `inCluster: true`, for a provider in the cluster such as the synthetic one of the [cluster tests](#identity-provider-stage), Keycloak also trusts the platform CA and may call its own Service.
 
 #### Sign-In Through the Provider
 
@@ -219,8 +221,9 @@ Keycloak calls the provider's token, userinfo and key endpoints from its pod, so
 
 A person's first sign-in creates an account from the provider's claims, with the user name from `preferred_username`, or else the email address or the subject, and shows no form, also when the provider releases no email address or name.
 When another account has the same user name or email address, the sign-in ends on a Keycloak page that says that a user with that email address already exists and suggests linking it in the account management, which the platform does not offer; the operator then finds the account that the provider gave the same address.
-At each sign-in, Keycloak takes the names and the email address from the provider again.
+At each sign-in, Keycloak takes the names and the email address from the provider again; when the provider's address of a person changes to one that another account holds, that person's sign-in ends with an error until the other account changes.
 Every required action of the realm is disabled, so no account sets a password, a second factor, a profile value or an email address in Keycloak, also not through `kc_action` in an authorization request.
+Password attempts happen at the provider, which throttles them; Keycloak's brute-force detection covers the password form of a local account that [Restoring Access](#restoring-access) creates.
 
 The public route serves three paths of Keycloak's broker, each for `GET` alone, which a sign-in needs together: `/realms/heartwood/broker/<alias>/login`, to which the browser flow redirects before Keycloak sends the browser on to the provider; `/realms/heartwood/broker/<alias>/endpoint`, the redirect URI at which the provider returns its answer in the query; and `/realms/heartwood/broker/after-first-broker-login`, at which a first sign-in ends after it created the account.
 The redirect URI alone does not complete a sign-in.
@@ -236,11 +239,9 @@ The address is a note of the Keycloak session, set when the session reaches the 
 #### Fresh Sign-In
 
 Keycloak takes a person's sign-in time from the `auth_time` of the provider's identity token, so the control service's [recent sign-in bound](#platform-operations) counts the last password entry at the provider.
-Every console sign-in sends `max_age`, which Keycloak forwards to the provider, and Keycloak refuses the provider's answer when its `auth_time` is absent or older than `max_age`.
-A regular sign-in sends `keycloak.sessionMaxSeconds`, which any live provider session meets, so it only requires the provider to state `auth_time`.
-A fresh sign-in sends `prompt=login` and `max_age=60`, so an administrator change or a decision needs a new password entry at the provider, and a provider that ignores `prompt=login` and `max_age` ends the fresh sign-in with an error instead of passing an old one.
-The command line's device sign-in and the session gateways send no `max_age`: when the provider's identity token of such a sign-in carries no `auth_time`, Keycloak takes the time of that sign-in, and a decision through the command line then counts as recent without a password entry at the provider.
-A provider whose identity tokens always carry `auth_time` closes this.
+The provider's settings filter on that claim: Keycloak refuses every answer whose identity token carries no `auth_time`, for the console, the command line's device sign-in and the session gateways alike, whatever the authorization request carried.
+A fresh console sign-in sends `prompt=login` and a `max_age` of `control.recentSignInSeconds`, which Keycloak forwards to the provider, and Keycloak refuses the provider's answer when its `auth_time` is older.
+An administrator change or a decision therefore needs a password entry at the provider within the bound: a provider that ignores `prompt=login` and `max_age` ends the fresh sign-in with an error, and a browser that removes them from the request gets the old `auth_time`, which the control service refuses.
 
 #### Sign-Out
 
@@ -282,13 +283,17 @@ The chart therefore compares the provider's settings, the flows, the required ac
 A change of the provider's settings, its mappers or `keycloak.sessionMaxSeconds` is applied through the admin API, as in [Restoring Access](#restoring-access); the operator then deletes the ConfigMap `keycloak-realm` and upgrades with the new values, which the chart then does not compare.
 Adding or removing the identity provider needs a new installation: uninstall, delete the release's volume claims, which hold the data of Keycloak, LiteLLM and the control service, and install again.
 The control service's registry names members and `control.administrators` by subjects of the old realm, and the project clients that it created in Keycloak are gone with the old database, so the new installation starts without them.
-The control service cannot tell which realm Keycloak imported, so the chart's check is the only one, and it compares nothing when the ConfigMap is missing, such as after `helm uninstall` with kept volume claims.
+The control service cannot tell which realm Keycloak imported, so the chart's check is the only one.
+It compares nothing when the ConfigMap is missing, such as after `helm uninstall` with kept volume claims, and tools that render the chart without a cluster connection, such as `helm template`, never run it.
+A first installation that failed leaves the ConfigMap behind, also when Keycloak never imported the realm; to continue with other provider values, delete the ConfigMap `keycloak-realm`, and the PostgreSQL volume claim when Keycloak did start, and install again.
+The refusal names the realm file's settings that differ, and a chart of another version than the installed realm file's can differ without a change of the values.
 
 #### Restoring Access
 
 When the provider's settings are wrong, such as a changed endpoint, or the provider is unavailable, nobody can sign in, and Keycloak's log names the broker's error.
 An expired client secret is replaced in the operator's Secret, as above.
-For any other change, the operator creates a temporary administrator client in the realm `master` with a generated secret and calls Keycloak's admin API through a port forward, because the public route serves neither `/admin` nor the realm `master`:
+For any other change, the operator creates a temporary administrator client in the realm `master` with a generated secret and calls Keycloak's admin API through a port forward, because the public route serves neither `/admin` nor the realm `master`.
+The secret lives only in this shell; a new shell repeats the first block with another client ID, and the cleanup deletes every temporary client:
 
 ```bash
 secret="$(openssl rand -hex 32)"
@@ -348,8 +353,6 @@ kill %1
 rm platform-ca.crt
 ```
 
-These requests ran against Keycloak 26.8.2 in a container with PostgreSQL, over HTTP and without the port forward and the CA file: the temporary client, the provider and mapper reads, the removal of a role mapping and the sign-out of a person, the built-in flow with a local account and its password sign-in, a pause longer than the client's token lifetime, and the cleanup, after which the password form was gone.
-The procedure has not run on a cluster.
 
 ### Control Service
 
@@ -753,7 +756,7 @@ The console is one replica and keeps its sessions in memory, so a restart signs 
 Its ServiceAccount has no role and no token, and the pod mounts only the client secret of `heartwood-console` and its serving certificate: the console holds no Kubernetes, identity-administration or inference credential.
 
 The console signs people in as the confidential client `heartwood-console` with the authorization code flow and PKCE.
-`/oauth/sign-in` starts a sign-in, and `/oauth/sign-in?fresh=1` starts one that asks for the password within a live Keycloak session, with `max_age=0`; with an [identity provider](#fresh-sign-in), every sign-in sends a `max_age` that Keycloak forwards to the provider, and a fresh one `max_age=60` and `prompt=login`.
+`/oauth/sign-in` starts a sign-in, and `/oauth/sign-in?fresh=1` starts one that asks for the password within a live Keycloak session, with `max_age=0`; with an [identity provider](#fresh-sign-in), with `prompt=login` and a `max_age` of `control.recentSignInSeconds`, which Keycloak forwards to the provider.
 The page at `/` loads without the session cookie and asks `GET /api/session` for the signed-in person and the session's CSRF token.
 `POST /api/sign-out` ends the console session and the Keycloak session.
 Once signed in, the page shows the person's projects and sessions from `GET /api/projects` as [system views](../documentation/architecture/views.md#platform-console), with the session state and the startup progress, a link to a running session, and launch, stop and delete, each after a review of its effects and the exact operation.
