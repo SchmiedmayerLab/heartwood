@@ -1,0 +1,453 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""Sign-in through an identity provider, with a synthetic institution in the same Keycloak.
+
+The installation names the provider of values-identity-provider.yaml. The test creates
+that provider as the realm synthetic-institution of the platform's Keycloak, through the
+admin API with a temporary administrator client that ``kc.sh bootstrap-admin`` creates in
+the realm master, and removes the realm, the accounts that the sign-ins created and the
+client afterwards. The browser is curl with a cookie jar in a probe pod; it reaches the
+realm heartwood at the issuer, through the Gateway when keycloak.url is set, and the
+synthetic realm at Keycloak's in-cluster address. On an installation without a provider
+every test is skipped.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import json
+import re
+import secrets
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+
+import pytest
+from identity import (
+    CONTROL,
+    KEYCLOAK,
+    PLATFORM,
+    SESSIONS,
+    claims,
+    console_redirect,
+    curl,
+    exchange,
+    issuer,
+    probe,
+    request,
+    secret,
+    token_request,
+)
+from kube import Cluster
+
+INSTITUTION = "synthetic-institution"
+ROLE = "heartwood-administrator"
+DOMAIN = "institution.example"
+
+
+@dataclass(frozen=True)
+class Provider:
+    """The identity provider that the installed realm names, and the platform's issuer."""
+
+    alias: str
+    config: dict[str, str]
+    issuer: str
+
+    @property
+    def keycloak(self) -> str:
+        """Keycloak's address as the browser reaches the realm heartwood."""
+        return self.issuer.removesuffix("/realms/heartwood")
+
+
+@dataclass
+class Institution:
+    """The synthetic institution's accounts: user name to password."""
+
+    passwords: dict[str, str] = field(default_factory=dict)
+
+
+def _realm_file(cluster: Cluster) -> dict[str, Any]:
+    result = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "configmap", "keycloak-realm", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    realm: dict[str, Any] = json.loads(json.loads(result.stdout)["data"]["heartwood-realm.json"])
+    return realm
+
+
+def _client_secret_name(cluster: Cluster) -> str:
+    """The operator's Secret with the provider's client secret, which Keycloak mounts."""
+    result = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "deployment", "keycloak", "--output=json"
+    )
+    assert result.returncode == 0, result.stderr
+    volumes = json.loads(result.stdout)["spec"]["template"]["spec"]["volumes"]
+    (vault,) = [volume for volume in volumes if volume["name"] == "vault"]
+    name = vault["secret"]["secretName"]
+    assert isinstance(name, str)
+    return name
+
+
+@pytest.fixture(scope="module")
+def provider(cluster: Cluster) -> Provider:
+    providers = _realm_file(cluster).get("identityProviders") or []
+    if not providers:
+        pytest.skip("the installation has no identity provider")
+    (found,) = providers
+    return Provider(found["alias"], found["config"], issuer(cluster))
+
+
+@pytest.fixture(scope="module")
+def pod(cluster: Cluster, probe_image: str, provider: Provider) -> Iterator[str]:  # noqa: ARG001
+    # provider comes first, so an installation without one starts no probe pod.
+    with probe(cluster, "hw-identity-provider-probe", probe_image) as name:
+        yield name
+
+
+@pytest.fixture(scope="module")
+def administrator(cluster: Cluster, pod: str) -> Iterator[Callable[[], str]]:
+    """A temporary administrator client of the realm master; yields a token source."""
+    client_id = f"hw-test-admin-{secrets.token_hex(4)}"
+    client_secret = secrets.token_hex(32)
+
+    def token() -> str:
+        status, issued = token_request(
+            cluster,
+            pod,
+            {"grant_type": "client_credentials"},
+            basic=(client_id, client_secret),
+            realm_endpoint=f"{KEYCLOAK}/realms/master/protocol/openid-connect/token",
+        )
+        assert status == 200, issued.get("error")
+        value = issued["access_token"]
+        assert isinstance(value, str)
+        return value
+
+    created = cluster.kubectl(
+        "exec",
+        "--stdin",
+        f"--namespace={PLATFORM}",
+        "deployment/keycloak",
+        "--",
+        "sh",
+        "-c",
+        "read -r SECRET && export SECRET JAVA_OPTS_KC_HEAP=-Xmx256m KC_HTTP_MANAGEMENT_PORT=9001"
+        " && /opt/keycloak/bin/kc.sh bootstrap-admin service"
+        f" --client-id {client_id} --client-secret:env SECRET --no-prompt",
+        text_input=f"{client_secret}\n",
+    )
+    assert created.returncode == 0, (created.stdout + created.stderr)[-500:]
+    try:
+        yield token
+    finally:
+        clients = f"{KEYCLOAK}/admin/realms/master/clients"
+        status, found = request(cluster, pod, "GET", f"{clients}?clientId={client_id}", token())
+        assert status == 200, found
+        (client,) = found
+        status, answer = request(cluster, pod, "DELETE", f"{clients}/{client['id']}", token())
+        assert status == 204, answer
+
+
+@pytest.fixture(scope="module")
+def institution(
+    cluster: Cluster, pod: str, provider: Provider, administrator: Callable[[], str]
+) -> Iterator[Institution]:
+    """The synthetic realm with a named administrator, a group member and a newcomer."""
+    accounts = Institution(
+        {
+            name: secrets.token_urlsafe(18)
+            for name in ("institution-admin", "group-admin", "newcomer")
+        }
+    )
+    client_secret = secret(cluster, PLATFORM, _client_secret_name(cluster), "client-secret")
+    users = [
+        {
+            "username": name,
+            "enabled": True,
+            "email": f"{name}@{DOMAIN}",
+            "emailVerified": True,
+            "firstName": "Synthetic",
+            "lastName": "Person",
+            "credentials": [{"type": "password", "value": password, "temporary": False}],
+            "groups": ["/heartwood-admins"] if name == "group-admin" else [],
+        }
+        for name, password in accounts.passwords.items()
+    ]
+    groups_claim = {
+        "name": "groups",
+        "protocol": "openid-connect",
+        "protocolMapper": "oidc-group-membership-mapper",
+        "config": {
+            "claim.name": "groups",
+            "full.path": "false",
+            "userinfo.token.claim": "true",
+            "id.token.claim": "false",
+            "access.token.claim": "false",
+        },
+    }
+    realm = {
+        "realm": INSTITUTION,
+        "enabled": True,
+        "groups": [{"name": "heartwood-admins"}],
+        "users": users,
+        "clients": [
+            {
+                "clientId": provider.config["clientId"],
+                "secret": client_secret,
+                "publicClient": False,
+                "standardFlowEnabled": True,
+                "directAccessGrantsEnabled": False,
+                "redirectUris": [
+                    f"{provider.keycloak}/realms/heartwood/broker/{provider.alias}/endpoint"
+                ],
+                "attributes": {"pkce.code.challenge.method": "S256"},
+                "protocolMappers": [groups_claim],
+            }
+        ],
+    }
+    status, answer = request(
+        cluster, pod, "POST", f"{KEYCLOAK}/admin/realms", administrator(), realm
+    )
+    assert status == 201, answer
+    try:
+        yield accounts
+    finally:
+        heartwood = f"{KEYCLOAK}/admin/realms/heartwood/users"
+        for name in accounts.passwords:
+            status, found = request(
+                cluster, pod, "GET", f"{heartwood}?username={name}&exact=true", administrator()
+            )
+            assert status == 200, found
+            for user in found:
+                status, answer = request(
+                    cluster, pod, "DELETE", f"{heartwood}/{user['id']}", administrator()
+                )
+                assert status == 204, answer
+        status, answer = request(
+            cluster, pod, "DELETE", f"{KEYCLOAK}/admin/realms/{INSTITUTION}", administrator()
+        )
+        assert status == 204, answer
+
+
+@dataclass
+class SignIn:
+    """A browser's sign-in at the console client: the pages it visited and its tokens."""
+
+    visited: list[tuple[int, str]]
+    tokens: dict[str, Any] | None
+    pages: list[str]
+    jar: str
+
+
+def _sign_in(
+    cluster: Cluster,
+    pod: str,
+    provider: Provider,
+    institution: Institution,
+    username: str,
+    *,
+    jar: str | None = None,
+    extra: dict[str, str] | None = None,
+) -> SignIn:
+    """Sign in at the console client through the provider, as a browser would.
+
+    The browser follows each redirect itself, enters the password at the institution's
+    form, and stops at the console's redirect URI, whose code the console's client redeems.
+    """
+    jar = jar or f"/scratch/{secrets.token_hex(8)}.cookies"
+    redirect_uri = console_redirect(cluster)
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+    query = {
+        "response_type": "code",
+        "client_id": "heartwood-console",
+        "redirect_uri": redirect_uri,
+        "scope": "openid",
+        "state": secrets.token_urlsafe(16),
+        "code_challenge": challenge.rstrip(b"=").decode(),
+        "code_challenge_method": "S256",
+        **(extra or {}),
+    }
+    url = f"{provider.issuer}/protocol/openid-connect/auth?{urlencode(query)}"
+    visited: list[tuple[int, str]] = []
+    pages: list[str] = []
+    form: dict[str, str] | None = None
+    for _ in range(20):
+        if url.startswith(redirect_uri):
+            break
+        arguments = [
+            "--cookie",
+            jar,
+            "--cookie-jar",
+            jar,
+            "--write-out",
+            "\n%{http_code} %{redirect_url}",
+        ]
+        output = curl(
+            cluster,
+            pod,
+            *arguments,
+            *(["--data", "@-"] if form is not None else []),
+            url,
+            text_input=urlencode(form) if form is not None else "",
+        )
+        form = None
+        body, _, last = output.rpartition("\n")
+        status_text, _, location = last.partition(" ")
+        visited.append((int(status_text), url.partition("?")[0]))
+        if location:
+            url = urljoin(url, location)
+            continue
+        pages.append(body)
+        login = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', body)
+        if login is None or f"/realms/{INSTITUTION}/" not in url:
+            return SignIn(visited, None, pages, jar)
+        url = html.unescape(login.group(1))
+        form = {"username": username, "password": institution.passwords[username]}
+    else:
+        raise AssertionError("the sign-in did not reach the console's redirect URI")
+    code = parse_qs(urlsplit(url).query)["code"][0]
+    client_secret = secret(cluster, PLATFORM, "heartwood-console-keycloak", "client-secret")
+    status, tokens = token_request(
+        cluster,
+        pod,
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": "heartwood-console",
+            "client_secret": client_secret,
+            "code_verifier": verifier,
+        },
+    )
+    assert status == 200, tokens.get("error")
+    return SignIn(visited, tokens, pages, jar)
+
+
+def _control_token(cluster: Cluster, pod: str, signed_in: SignIn) -> str:
+    """Exchange the console's token for the control service, as the console does."""
+    assert signed_in.tokens is not None
+    status, answer = exchange(
+        cluster,
+        pod,
+        client_id="heartwood-console",
+        client_secret=secret(cluster, PLATFORM, "heartwood-console-keycloak", "client-secret"),
+        subject_token=signed_in.tokens["access_token"],
+        service="control",
+        audience="heartwood-control",
+    )
+    assert status == 200, answer.get("error_description")
+    token = answer["access_token"]
+    assert isinstance(token, str)
+    return token
+
+
+def _forget(cluster: Cluster, pod: str, jar: str) -> None:
+    cluster.kubectl("exec", f"--namespace={SESSIONS}", pod, "--", "rm", "-f", jar)
+
+
+def test_keycloak_imported_the_provider_and_disabled_every_other_sign_in(
+    cluster: Cluster, pod: str, provider: Provider, administrator: Callable[[], str]
+) -> None:
+    realm = f"{KEYCLOAK}/admin/realms/heartwood"
+    status, found = request(
+        cluster,
+        pod,
+        "GET",
+        f"{realm}/identity-provider/instances/{provider.alias}",
+        administrator(),
+    )
+    assert status == 200, found
+    assert found["config"]["issuer"] == f"{provider.keycloak}/realms/{INSTITUTION}", (
+        "values-identity-provider.yaml names the synthetic realm under Keycloak's issuer"
+    )
+    status, settings = request(cluster, pod, "GET", realm, administrator())
+    assert status == 200, settings
+    assert settings["browserFlow"] == "heartwood browser"
+    status, actions = request(
+        cluster, pod, "GET", f"{realm}/authentication/required-actions", administrator()
+    )
+    assert status == 200, actions
+    assert actions
+    assert not [action["alias"] for action in actions if action["enabled"]]
+
+
+def test_the_provider_grants_the_role_and_releases_the_address(
+    cluster: Cluster, pod: str, provider: Provider, institution: Institution
+) -> None:
+    for name, holds in (("institution-admin", True), ("group-admin", True), ("newcomer", False)):
+        signed_in = _sign_in(cluster, pod, provider, institution, name)
+        _forget(cluster, pod, signed_in.jar)
+        found = claims(_control_token(cluster, pod, signed_in))
+        assert found["iss"] == provider.issuer
+        assert found["provider_email"] == f"{name}@{DOMAIN}"
+        assert (ROLE in (found.get("realm_access") or {}).get("roles", [])) is holds, name
+
+
+def test_a_person_without_a_project_sees_none_and_holds_no_role(
+    cluster: Cluster, pod: str, provider: Provider, institution: Institution
+) -> None:
+    signed_in = _sign_in(cluster, pod, provider, institution, "newcomer")
+    _forget(cluster, pod, signed_in.jar)
+    token = _control_token(cluster, pod, signed_in)
+    status, answer = request(cluster, pod, "GET", f"{CONTROL}/v1/projects", token)
+    assert status == 200, answer
+    assert answer["projects"] == []
+    status, answer = request(cluster, pod, "GET", f"{CONTROL}/v1/requests", token)
+    assert (status, answer) == (200, {"requests": []})
+    assert request(cluster, pod, "GET", f"{CONTROL}/v1/journal", token)[0] == 403
+
+
+@pytest.mark.parametrize("action", ["UPDATE_PASSWORD", "UPDATE_PROFILE", "UPDATE_EMAIL"])
+def test_a_password_or_profile_action_shows_no_form(
+    cluster: Cluster, pod: str, provider: Provider, institution: Institution, action: str
+) -> None:
+    first = _sign_in(cluster, pod, provider, institution, "newcomer")
+    try:
+        # Within the live Keycloak session, the action would show its form at once.
+        asked = _sign_in(
+            cluster,
+            pod,
+            provider,
+            institution,
+            "newcomer",
+            jar=first.jar,
+            extra={"kc_action": action},
+        )
+    finally:
+        _forget(cluster, pod, first.jar)
+    assert asked.tokens is not None
+    for page in asked.pages:
+        assert "password-new" not in page
+        assert 'name="email"' not in page
+
+
+def test_the_route_serves_the_broker_paths_of_a_sign_in(
+    cluster: Cluster, pod: str, provider: Provider, institution: Institution
+) -> None:
+    if urlsplit(provider.keycloak).hostname == urlsplit(KEYCLOAK).hostname:
+        pytest.skip("the installation has no keycloak.url, so no route serves Keycloak")
+    signed_in = _sign_in(cluster, pod, provider, institution, "newcomer")
+    _forget(cluster, pod, signed_in.jar)
+    broker = f"{provider.keycloak}/realms/heartwood/broker/"
+    paths = {url.removeprefix(broker) for _, url in signed_in.visited if url.startswith(broker)}
+    assert paths >= {f"{provider.alias}/login", f"{provider.alias}/endpoint"}
+    assert signed_in.tokens is not None
+    # The broker's other paths have no route.
+    status = curl(
+        cluster,
+        pod,
+        "--output",
+        "/dev/null",
+        "--write-out",
+        "%{http_code}",
+        f"{broker}{provider.alias}/token",
+    )
+    assert status == "404"

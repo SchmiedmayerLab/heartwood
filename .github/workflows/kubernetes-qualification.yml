@@ -186,6 +186,7 @@ jobs:
         --ignore=../tests/cluster/test_console_sessions.py
         --ignore=../tests/cluster/test_platform_commands.py
         --ignore=../tests/cluster/test_console_requests.py
+        --ignore=../tests/cluster/test_identity_provider.py
       HOSTED_TESTS: >-
         ../tests/cluster/test_hosted_recovery.py
         ../tests/cluster/test_hosted_worker.py
