@@ -6,9 +6,10 @@
 
 """Check the connect bound in the patched proxy image, so a changed LiteLLM fails the build.
 
-The aiohttp transport must take each attempt's connect timeouts from the bound, and report
-an attempt that reaches it as ConnectionNotEstablishedError, which LiteLLM's
-AsyncHTTPHandler does not retry and which is no timeout.
+The aiohttp transport must take a call's connect limit from the bound, and report a call
+that reaches it as ConnectionNotEstablishedError, which LiteLLM's AsyncHTTPHandler does not
+retry and which is no timeout. The proxy's start check, with LiteLLM's own provider and
+Vertex AI route resolution, must accept the measured models and refuse the others.
 """
 
 import asyncio
@@ -16,11 +17,25 @@ import os
 
 import aiohttp
 import httpx
+from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.custom_httpx import aiohttp_transport
 from litellm.llms.custom_httpx.heartwood_model_connections import (
     CONNECT_TIMEOUT_VARIABLE,
     ConnectionNotEstablishedError,
+    litellm_provider,
+    require_covered,
 )
+from litellm.llms.vertex_ai.common_utils import get_vertex_ai_model_route
+
+_ACCEPTED = (
+    "openai/synthetic-coder",
+    "vertex_ai/gemini-2.5-pro",
+    "vertex_ai/claude-3-5-sonnet@20240620",
+    "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+)
+# A legacy Vertex AI model and a numeric endpoint without api_base use Google's SDK over
+# gRPC; aiohttp_openai opens its own connections.
+_REFUSED = ("vertex_ai/chat-bison", "vertex_ai/1234567890", "aiohttp_openai/x")
 
 
 class _Session:
@@ -54,14 +69,31 @@ async def _check() -> None:
     else:
         raise AssertionError("a connect timeout is not reported as ConnectionNotEstablishedError")
     assert session.timeout is not None
-    assert session.timeout.sock_connect == 5, session.timeout
-    # The connect limit covers the name resolution and every address of the host.
+    # The connect limit covers the name resolution, every address of the host and the TLS
+    # handshake, and the wait for a free connection.
     assert session.timeout.connect == 5, session.timeout
     assert session.timeout.sock_read == 600, session.timeout
     retried_or_timeout = (httpx.ConnectError, httpx.TimeoutException)
     assert not issubclass(ConnectionNotEstablishedError, retried_or_timeout)
 
 
+def _check_models() -> None:
+    def provider(parameters: object) -> str:
+        assert isinstance(parameters, dict)
+        return litellm_provider(parameters, get_llm_provider, get_vertex_ai_model_route)
+
+    require_covered(
+        [{"model_name": m, "litellm_params": {"model": m}} for m in _ACCEPTED], provider
+    )
+    for model in _REFUSED:
+        try:
+            require_covered([{"model_name": model, "litellm_params": {"model": model}}], provider)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"the start check accepts {model}")
+
+
 if __name__ == "__main__":
     asyncio.run(_check())
+    _check_models()
     print("The connect bound of the proxy's aiohttp transport is in place.")

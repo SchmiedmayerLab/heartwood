@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Mapping
+from enum import Enum
 from pathlib import Path
 from types import ModuleType
 
@@ -94,31 +95,37 @@ def test_the_proxy_starts_only_with_models_whose_calls_the_bound_covers() -> Non
         connections.require_covered([], _prefix)
 
 
-def test_only_the_vertex_ai_routes_served_over_http_are_covered() -> None:
-    def provider(model: str) -> str:
-        provider, _, name = model.partition("/")
-        routes = {"gemini-2.5-pro": "gemini", "claude-3-5-sonnet@20240620": "partner_models"}
-        covered = connections.covered_vertex_provider(
-            provider, lambda: routes.get(name, "non_gemini")
-        )
-        assert isinstance(covered, str)
-        return covered
+class _Route(Enum):
+    """Stand-in for the Vertex AI routes of LiteLLM's get_vertex_ai_model_route."""
 
-    def deployment(model: str) -> dict[str, object]:
-        return _deployment(model, model)
+    GEMINI = "gemini"
+    PARTNER_MODELS = "partner_models"
+    NON_GEMINI = "non_gemini"
+
+
+def test_only_the_vertex_ai_routes_served_over_http_are_covered() -> None:
+    routes = {"gemini-2.5-pro": "gemini", "claude-3-5-sonnet@20240620": "partner_models"}
+
+    def get_llm_provider(**parameters: object) -> tuple[str, str, None, None]:
+        provider, _, model = str(parameters["model"]).partition("/")
+        return model, provider, None, None
+
+    def route(model: str, _: Mapping[str, object]) -> Enum:
+        return _Route(routes.get(model, "non_gemini"))
+
+    def provider(parameters: Mapping[str, object]) -> str:
+        resolved = connections.litellm_provider(parameters, get_llm_provider, route)
+        assert isinstance(resolved, str)
+        return resolved
 
     connections.require_covered(
         [
-            deployment("vertex_ai/gemini-2.5-pro"),
-            deployment("vertex_ai/claude-3-5-sonnet@20240620"),
+            _deployment("gemini", "vertex_ai/gemini-2.5-pro"),
+            _deployment("claude", "vertex_ai/claude-3-5-sonnet@20240620"),
+            _deployment("synthetic", "openai/chat-bison"),
         ],
-        lambda parameters: provider(str(parameters["model"])),
+        provider,
     )
     # A legacy model, such as chat-bison, calls the vertexai SDK over gRPC.
-    refusal = r"refusing vertex_ai/chat-bison \(vertex_ai \(non_gemini\)\)"
-    with pytest.raises(RuntimeError, match=refusal):
-        connections.require_covered(
-            [deployment("vertex_ai/chat-bison")],
-            lambda parameters: provider(str(parameters["model"])),
-        )
-    assert connections.covered_vertex_provider("openai", lambda: "non_gemini") == "openai"
+    with pytest.raises(RuntimeError, match=r"refusing legacy \(vertex_ai \(non_gemini\)\)$"):
+        connections.require_covered([_deployment("legacy", "vertex_ai/chat-bison")], provider)

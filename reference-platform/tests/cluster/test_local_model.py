@@ -173,10 +173,9 @@ def unreachable_runtime_seconds(configuration: dict[str, Any], environment: dict
     """
     attempts = int(configuration["litellm_settings"].get("num_retries", _LITELLM_RETRIES)) + 1
     bound = float(environment["HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS"])
-    seconds = math.ceil(bound * attempts) + _LITELLM_MARGIN
     # The bound is meaningful only below the request timeout of a single attempt.
-    assert seconds < int(configuration["litellm_settings"]["request_timeout"]), seconds
-    return seconds
+    assert bound < float(configuration["litellm_settings"]["request_timeout"]), bound
+    return math.ceil(bound * attempts) + _LITELLM_MARGIN
 
 
 def _stopped_runtime_seconds(cluster: Cluster) -> int:

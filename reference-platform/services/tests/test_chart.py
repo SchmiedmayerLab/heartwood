@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import re
 import subprocess
@@ -20,11 +21,9 @@ import pytest
 import yaml
 from fakes import SYNTHETIC_PRICES
 from heartwood_platform.control.__main__ import Settings
-from test_model_connections import connections
 
 _CHART = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
 _DIGEST = re.compile(r"^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$")
-
 _TEMPLATE = ["helm", "template", "heartwood-platform", str(_CHART)]
 _TEMPLATE += ["--namespace", "heartwood-platform"]
 # The platform services image has no default.
@@ -1048,7 +1047,7 @@ def test_a_separate_value_bounds_connections_to_model_backends() -> None:
         assert _litellm(objects)["litellm_settings"]["request_timeout"] == 600
         return environment["HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS"]
 
-    assert bound() == "5"
+    assert bound() == "10"
     assert bound("--set", "inference.connectTimeoutSeconds=12") == "12"
     refused = subprocess.run(
         [*_TEMPLATE, "--set", "inference.connectTimeoutSeconds=0"],
@@ -1373,6 +1372,13 @@ def test_litellm_models_use_only_providers_that_the_connect_bound_covers() -> No
             text=True,
         )
 
+    spec = importlib.util.spec_from_file_location(
+        "model_connections", _CHART.parents[1] / "images" / "litellm" / "model_connections.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    connections = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(connections)
     model = "inference.models[0].litellmParams.model"
     for provider in connections.COVERED_PROVIDERS:
         assert render("--set", f"{model}={provider}/synthetic-coder").returncode == 0, provider

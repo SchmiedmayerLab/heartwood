@@ -9,19 +9,23 @@
 LiteLLM gives a model call one timeout for connecting and for each read, the request
 timeout. A backend whose network drops connection attempts instead of refusing them
 would hold the call for that whole time. The proxy's aiohttp transport, which carries
-the outbound calls of the providers in ``COVERED_PROVIDERS``, bounds each connection
-attempt by ``HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS`` and reports an attempt that reaches
-the bound as ``ConnectionNotEstablishedError``. Reads keep the request timeout.
+the outbound calls of the providers in ``COVERED_PROVIDERS``, bounds how long one call
+may take to obtain a connection by ``HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS`` and
+reports a call that reaches the bound as ``ConnectionNotEstablishedError``. Reads keep
+the request timeout.
 
-The bound applies to every call through that transport, not only to model backends.
-A call that waits for a pooled connection until the call's own pool timeout ends the
-same way, because aiohttp reports both as a connection timeout.
+The bound is aiohttp's connect limit, which covers the name resolution, every address of
+the host and the TLS handshake, and also the wait for a free connection of LiteLLM's pool,
+500 per host and 1000 in all. A call that waits longer than the bound for a free
+connection fails the same way, as a failed request. The bound applies to every call
+through the transport, not only to model backends.
 """
 
 from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterable, Mapping
+from enum import Enum
 from math import isfinite, nan
 
 import httpx
@@ -63,7 +67,7 @@ def connect_timeout() -> float:
 
 
 def bounded_connect(requested: float | None) -> float:
-    """Return the time a connection attempt may take: the call's own limit, at most the bound."""
+    """Return the time a call may take to obtain a connection: its own limit, at most the bound."""
     bound = connect_timeout()
     return bound if requested is None else min(requested, bound)
 
@@ -96,9 +100,22 @@ def require_covered(
         )
 
 
-def covered_vertex_provider(provider: str, route: Callable[[], str]) -> str:
-    """Return the provider, naming a Vertex AI route outside the covered ones."""
+def litellm_provider(
+    parameters: Mapping[str, object],
+    get_llm_provider: Callable[..., tuple[str, str, str | None, str | None]],
+    get_vertex_ai_model_route: Callable[[str, Mapping[str, object]], Enum],
+) -> str:
+    """Return a deployment's provider as LiteLLM's functions resolve it.
+
+    A Vertex AI model on a route outside ``COVERED_VERTEX_ROUTES`` is named with its route,
+    which ``require_covered`` then refuses.
+    """
+    model, provider, _, _ = get_llm_provider(
+        model=str(parameters.get("model")),
+        custom_llm_provider=parameters.get("custom_llm_provider"),
+        api_base=parameters.get("api_base"),
+    )
     if provider != "vertex_ai":
         return provider
-    name = route()
-    return provider if name in COVERED_VERTEX_ROUTES else f"vertex_ai ({name})"
+    route = str(get_vertex_ai_model_route(model, parameters).value)
+    return provider if route in COVERED_VERTEX_ROUTES else f"vertex_ai ({route})"

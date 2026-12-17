@@ -389,15 +389,17 @@ inference:
   # that reaches it is ended and, without usage from the model, charged the largest
   # cost of one request to its model.
   requestTimeoutSeconds: 600
-  # The longest time LiteLLM waits to establish a connection, including its TLS handshake,
-  # before it fails the attempt as it fails a refused connection, once per attempt of its
-  # router. A model backend whose network drops connection attempts then fails within
+  # The longest time one call of LiteLLM may take to obtain a connection, once per attempt
+  # of its router, before it fails as a refused connection fails. It covers the name
+  # resolution, with a 5-second timeout per query in the image, every address of the host,
+  # the TLS handshake, and the wait for a free connection of LiteLLM's pool of 500 per host
+  # and 1000 in all; a call that waits longer for a free connection fails as a failed
+  # request. A model backend whose network drops connection attempts then fails within
   # this bound instead of the request timeout; an established connection keeps
   # requestTimeoutSeconds for the answer. It bounds every call of LiteLLM's aiohttp
-  # transport, not only those to model backends, including the name resolution and every
-  # address of the host; the credential exchanges of vertex_ai and bedrock keep the
-  # timeouts of their libraries.
-  connectTimeoutSeconds: 5
+  # transport, not only those to model backends; the credential exchanges of vertex_ai and
+  # bedrock keep the timeouts of their libraries.
+  connectTimeoutSeconds: 10
   # A deterministic model for tests, served by the platform services image.
   syntheticModel:
     enabled: false

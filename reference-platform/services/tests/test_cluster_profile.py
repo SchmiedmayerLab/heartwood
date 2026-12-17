@@ -79,7 +79,7 @@ def test_a_stopped_runtime_takes_at_most_the_connect_bound_of_each_attempt() -> 
     assert unreachable_runtime_seconds(configured, environment) == 25
     # A connect bound that does not end an attempt before the request timeout bounds nothing.
     with pytest.raises(AssertionError):
-        unreachable_runtime_seconds(settings, {"HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS": "10"})
+        unreachable_runtime_seconds(settings, {"HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS": "45"})
 
 
 def test_a_stopped_runtime_has_the_same_limit_on_every_cluster() -> None:
