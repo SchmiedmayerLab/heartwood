@@ -12,7 +12,10 @@ that the chart was installed with. --cluster-profile names the kind of cluster: 
 default, or gke. Tests marked kind_only are skipped on other clusters with their reason.
 --suspend-command and --resume-command name the programs that remove every node of a
 cluster other than kind and add nodes again, for test_suspend_resume.py; on kind the test
-stops and starts the node containers itself.
+stops and starts the node containers itself. --restore-phase selects the seed or the
+verify phase of test_restore.py, and --restore-record names the file that the seed phase
+writes and the verify phase reads; --restore-stores-only limits the verify phase to the
+checks that hold for a backup taken at another time than the record.
 """
 
 from __future__ import annotations
@@ -63,6 +66,22 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--resume-command",
         default="",
         help="a command line that adds the cluster's nodes again (not on kind)",
+    )
+    parser.addoption(
+        "--restore-phase",
+        choices=("", "seed", "verify"),
+        default="",
+        help="the phase of the restore test: seed before the backup, verify after the restore",
+    )
+    parser.addoption(
+        "--restore-record",
+        default="",
+        help="the file that the seed phase of the restore test writes and its verify phase reads",
+    )
+    parser.addoption(
+        "--restore-stores-only",
+        action="store_true",
+        help="verify only what holds for a backup taken at another time than the record",
     )
 
 
