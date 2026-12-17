@@ -1384,7 +1384,35 @@ def test_a_command_waits_for_the_reconciliation_of_an_earlier_attempt(
         successor.stop()
 
 
-def test_an_audit_export_waits_for_a_revoked_workers_close(
+def test_a_command_to_an_unrecoverable_session_waits_for_an_unobserved_revocation(
+    tmp_path: Path,
+) -> None:
+    gateway = configured_gateway(tmp_path, Platform())
+    backend = gateway._service("session-worker").backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    backend._worker_context()
+    backend._event_sink((BackendErrorEvent(error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN),))
+    _end_without_revocation(gateway)
+    reconciler = Reconciler()
+    reconciler.fail = True
+    successor = _successor(gateway, reconciler)
+    try:
+        assert successor.reconcile_workers() == {"session-worker": "worker-revocation"}
+        projection = successor.session_projection(session_id="session-worker")
+        assert projection.lifecycle.status == SessionLifecycle.ERROR
+        assert not projection.lifecycle.can_steer
+        journal = FileSessionStore(successor.sessions_root, "session-worker").replay_events()
+        # Until the revocation is observed, the session records no command.
+        with pytest.raises(SessionRecoveryError, match="control plane answers"):
+            _chat(successor, "chat-before-revocation")
+        after = FileSessionStore(successor.sessions_root, "session-worker").replay_events()
+        assert after == journal
+    finally:
+        successor.stop()
+
+
+def test_an_audit_export_is_refused_while_a_revoked_worker_closes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _open_worker_only(monkeypatch)
@@ -1413,7 +1441,8 @@ def test_an_audit_export_waits_for_a_revoked_workers_close(
         # A command retires the revoked worker's service, whose close outlasts the command.
         with pytest.raises(SessionRecoveryError, match="still closing its earlier worker"):
             _chat(gateway, "chat-after-revocation")
-        # The closing service still holds the session's records, so the export waits.
+        # The closing service still holds the session's records, so the export is refused
+        # as retryable.
         with pytest.raises(SessionRecoveryError, match="still closing its earlier worker"):
             gateway.handle(export)
         release.set()

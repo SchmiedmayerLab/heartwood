@@ -1040,7 +1040,8 @@ class SessionGateway:
                 return self._handle_stored_command(command)
         if starting_workflow:
             # A workflow start runs no turn: it records a workflow in a session without other
-            # history, or its refusal, once it has passed the checks of any other command.
+            # history, or its refusal. It first replaces a revoked worker's service, and a
+            # session that cannot continue refuses it, as for the commands below.
             for attempt in range(_COMMAND_ATTEMPTS):
                 self._await_release(command.session_id)
                 with self._state_lock, self.config_store.locked():
@@ -1051,7 +1052,9 @@ class SessionGateway:
                         if attempt + 1 < _COMMAND_ATTEMPTS:
                             continue
                         raise
-                    return stored or self._handle_stored_command(command, starting_workflow=True)
+                    if stored is not None:
+                        return stored
+                    return self._handle_stored_command(command, starting_workflow=True)
         with (
             self._session_commands(command.session_id),
             self.config_store.model_activity(session_id=command.session_id),
@@ -3084,12 +3087,12 @@ class SessionGateway:
     def _worker_revoked(self, session_id: str) -> bool:
         """Return whether the session's cached service holds only a revoked worker attempt.
 
-        Such a service refuses every command, so the next command other than an audit
-        export replaces it before the gateway checks whether the session can continue, and
-        the new service may admit a replacement worker; a read alone does not. When the
-        revoked worker left a run, a pause or a review open, or the session recorded an
-        unrecoverable outcome, a service without a backend records a command that would act
-        on the session; a refusal names that work.
+        Such a service refuses every command that would act on the session, so the next
+        command other than an audit export replaces it before the gateway checks whether the
+        session can continue, and the new service may admit a replacement worker; a read
+        alone does not. When the revoked worker left a run, a pause or a review open, or the
+        session recorded an unrecoverable outcome, a service without a backend records a
+        command that would act on the session; a refusal names that work.
         """
         service = self._services.get(session_id)
         worker = None if service is None else self._worker_sessions.get(id(service))
