@@ -553,9 +553,15 @@ def test_the_approved_command_does_not_run_again(suspension: Suspension) -> None
         "created_at": datetime.now(UTC).isoformat(),
         "payload": {"target_type": "action-set", "target_id": suspension.group},
     }
-    status, answer = server.api(
-        "POST", f"/sessions/{server.conversation}/commands", body, max_time=120
-    )
+
+    def answered() -> tuple[int, Any] | None:
+        # The gateway answers 409, retryable, while it still revokes the earlier worker.
+        status, answer = server.api(
+            "POST", f"/sessions/{server.conversation}/commands", body, max_time=120
+        )
+        return None if status == 409 else (status, answer)
+
+    status, answer = poll("the answer to the second approval", answered, timeout=300)
     assert status == 200, answer
     events = server.events()
     # The journal records the command and its refusal, which names why no worker takes over.
