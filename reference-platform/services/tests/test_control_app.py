@@ -51,7 +51,7 @@ from heartwood_platform.control.invitations import InvitationPolicy, Invitations
 from heartwood_platform.control.journal import Journal
 from heartwood_platform.control.keycloak import Keycloak
 from heartwood_platform.control.launch import LaunchService, session_holder
-from heartwood_platform.control.litellm import LiteLLM, Spend
+from heartwood_platform.control.litellm import InferenceGatewayError, LiteLLM, Spend
 from heartwood_platform.control.openshell import OpenShellProviders, ProviderRoute
 from heartwood_platform.control.operations import Operations
 from heartwood_platform.control.prices import PriceSheet
@@ -1236,6 +1236,36 @@ def test_mount_recovery_and_replacement_use_distinct_session_claims(tmp_path: Pa
     assert replacement["namespace"] != namespace
     assert replacement["project_data"]["claim_uid"] != launch["project_data"]["claim_uid"]
     assert replacement["project_data"]["content_sha256"] == new.version
+
+
+def test_a_start_goes_on_when_a_revoked_session_without_access_cannot_be_settled(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = platform.launch(_BOB, "demo")
+    assert platform.kubernetes.kind("Pod", "heartwood-sessions")
+    platform.registry.synchronize([Project("demo", "grant-demo", "policy-1", frozenset({_ALICE}))])
+    settle = platform.inference.settle
+
+    def unavailable(_: str) -> Spend:
+        raise InferenceGatewayError("the proxy answered /heartwood/keys/drain with 503")
+
+    monkeypatch.setattr(platform.inference, "settle", unavailable)
+    # The start does not fail: the gateway and the namespace are gone.
+    platform.launches.reconcile_grants()
+    assert f"/api/v1/namespaces/{launch['namespace']}" not in platform.kubernetes.objects
+    assert not platform.kubernetes.kind("Pod", "heartwood-sessions")
+    # The session stays marked with its reservation, and nobody can launch it.
+    assert platform.registry.session_ids() == [launch["session"]]
+    assert platform.ledger.held(session_holder(launch["session"])) is not None
+    platform.registry.synchronize(
+        [Project("demo", "grant-demo", "policy-1", frozenset({_ALICE, _BOB}))]
+    )
+    assert platform.operate(_BOB, "session.launch", "demo").status_code == 503
+
+    monkeypatch.setattr(platform.inference, "settle", settle)
+    platform.launches.reconcile_grants()
+    assert platform.registry.session_ids() == []
+    assert platform.ledger.held(session_holder(launch["session"])) is None
 
 
 def test_dataset_revocation_retires_namespace_before_binding_cleanup_and_retries(

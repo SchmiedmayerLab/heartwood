@@ -406,6 +406,8 @@ A decision is first checked for who may decide.
 A refused operation answers HTTP 403 with the reason, an operation on a researcher, project or session that does not exist HTTP 404, a `project.create` of an existing project HTTP 409, and an invalid operation HTTP 422.
 An operation that is carried out answers the confirmed `proposal_sha256` and the `sequence` and `outcome` of its newest journal entry; `session.launch` adds the `session` and its `origin`, and `member.remove` adds `revoked`.
 When the revocation fails, `revoked` is `false` and the outcome `failed`; the next start completes it, and so does a repeated `member.remove` of the former member by an owner or an administrator.
+A start fails while the gateway or the namespace of a session marked for revocation cannot be removed.
+Once both are gone, a start goes on when the session cannot be settled or cleaned up, as while the proxy or Keycloak is still starting, and the session stays marked with its reservation.
 `POST /v1/operations/proposals` returns the typed `operation`, its `effects`, a `proposal_sha256` and a `valid_until` time. Session offers in the project and administration documents also carry the digest.
 It applies the same authorization, recent sign-in and registry checks as the operation, and retains the review for confirmation. Control checks the caller, interface, operation, effects and reviewed state before consuming the digest in the transaction that records the decision. An expired, changed or already used review requires a new proposal.
 

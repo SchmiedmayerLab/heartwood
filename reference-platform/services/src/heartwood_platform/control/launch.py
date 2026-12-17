@@ -37,6 +37,8 @@ from heartwood_platform.control.registry import NotAMemberError, Project, Regist
 from heartwood_platform.control.sessions import ProvisionedSession, SessionError
 
 _LOGGER = logging.getLogger(__name__)
+# What a platform component raises when it does not answer as expected.
+_COMPONENT_ERRORS = (httpx.HTTPError, SessionError, InferenceGatewayError, ProviderError)
 
 
 class ProjectClients(Protocol):
@@ -301,20 +303,33 @@ class LaunchService:
     def reconcile_grants(self) -> None:
         """Revoke the sessions of former members and of replaced datasets at startup.
 
-        This also completes a revocation that failed when a member was removed.
+        This also completes a revocation that failed when a member was removed. A session
+        whose access could not be removed fails the start. Once its gateway and namespace
+        are gone, a failure to settle or to clean up, as while the proxy or the identity
+        provider is still starting, is logged, and the session stays marked for the next
+        start or a repeated removal of the member.
         """
         failures: list[Exception] = []
         for subject, project, selection, member, retiring in self._registry.session_grants():
             if retiring or not member or selection != self._dataset_selection(project):
-                try:
-                    self.delete(subject, project, revoke=True)
-                except (
-                    httpx.HTTPError,
-                    SessionError,
-                    InferenceGatewayError,
-                    ProviderError,
-                ) as error:
-                    failures.append(error)
+                with self.serialized(subject, project):
+                    session = self._registry.session(subject, project)
+                    if session is None:
+                        continue
+                    try:
+                        self._end_access(session)
+                    except _COMPONENT_ERRORS as error:
+                        failures.append(error)
+                        continue
+                    try:
+                        self._close(session, namespace_removed=True)
+                    except _COMPONENT_ERRORS as error:
+                        _LOGGER.warning(
+                            "the access of the revoked session %s is removed; closing it"
+                            " failed and is retried at the next start: %s",
+                            session.id,
+                            type(error).__name__,
+                        )
         if failures:
             raise ExceptionGroup("could not retire all revoked sessions", failures)
 
@@ -494,7 +509,7 @@ class LaunchService:
                     continue
                 try:
                     self._prepare(found, listed.subject, project)
-                except (httpx.HTTPError, SessionError, InferenceGatewayError, ProviderError):
+                except _COMPONENT_ERRORS:
                     rotation.failed.append(session.id)
                     continue
             rotation.rewritten.append(session.id)
@@ -530,24 +545,37 @@ class LaunchService:
             session = self._registry.session(subject, project)
             if session is None:
                 return
-            # The gateway stops first, so it serves nothing of a session being deleted.
-            self._gateways.remove(session.id, reviewed=reviewed)
-            self._launched.pop(session.id, None)
             if revoke:
-                self._registry.mark_retiring(session.id)
-                # Expired access must end even if later accounting or identity cleanup fails.
-                self._sessions.remove(session.id)
-            # Settled first, so a deletion that fails afterwards keeps the record of
-            # what the session incurred, and a repeated deletion completes the rest.
-            incurred = (
-                Spend(Decimal(0)) if self._inference is None else self._inference.settle(session.id)
-            )
-            self._ledger.settle(
-                session_holder(session.id), incurred.amount, estimated=incurred.estimated
-            )
-            if not revoke:
-                self._sessions.remove(session.id)
-            self._clients.remove_redirect_uri(project, self._redirect_uri(session))
-            self._registry.delete_session(subject, project)
-            if self._inference is not None:
-                self._inference.forget(session.id)
+                self._end_access(session, reviewed)
+            else:
+                self._stop_gateway(session, reviewed)
+            self._close(session, namespace_removed=revoke)
+
+    def _stop_gateway(self, session: Session, reviewed: ReviewedGateway | None) -> None:
+        # The gateway stops first, so it serves nothing of a session being deleted.
+        self._gateways.remove(session.id, reviewed=reviewed)
+        self._launched.pop(session.id, None)
+
+    def _end_access(self, session: Session, reviewed: ReviewedGateway | None = None) -> None:
+        """Stop a revoked session's gateway, mark the session and delete its namespace."""
+        self._stop_gateway(session, reviewed)
+        self._registry.mark_retiring(session.id)
+        # Expired access must end even if later accounting or identity cleanup fails.
+        self._sessions.remove(session.id)
+
+    def _close(self, session: Session, *, namespace_removed: bool) -> None:
+        """Settle a session whose gateway is gone and remove what is left of it."""
+        # Settled first, so a deletion that fails afterwards keeps the record of
+        # what the session incurred, and a repeated deletion completes the rest.
+        incurred = (
+            Spend(Decimal(0)) if self._inference is None else self._inference.settle(session.id)
+        )
+        self._ledger.settle(
+            session_holder(session.id), incurred.amount, estimated=incurred.estimated
+        )
+        if not namespace_removed:
+            self._sessions.remove(session.id)
+        self._clients.remove_redirect_uri(session.project, self._redirect_uri(session))
+        self._registry.delete_session(session.subject, session.project)
+        if self._inference is not None:
+            self._inference.forget(session.id)
