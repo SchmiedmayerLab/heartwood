@@ -1717,7 +1717,7 @@ The command may still run in the worker's terminal session, and the agent contin
 export KUBECONFIG="${TMPDIR:-/tmp}/heartwood-route-kubeconfig"
 python3 reference-platform/tools/qualify_managed_route.py platform --cluster heartwood-route \
   --work "$(mktemp -d)/build"
-python3 reference-platform/tools/qualify_managed_route.py run --cluster heartwood-route \
+python3 reference-platform/tools/qualify_managed_route.py run --context kind-heartwood-route \
   --base-url https://synthetic-model.heartwood-platform.svc.cluster.local:8443/v1 \
   --model-id synthetic-coder --input-price 0.50 --output-price 1.50 \
   --max-input-tokens 32768 --max-output-tokens 1024 --project-budget 20 \
@@ -1727,7 +1727,7 @@ python3 reference-platform/tools/qualify_managed_route.py run --cluster heartwoo
 A run with a capable model reads its key from the Keychain:
 
 ```bash
-python3 reference-platform/tools/qualify_managed_route.py run --cluster heartwood-route \
+python3 reference-platform/tools/qualify_managed_route.py run --context kind-heartwood-route \
   --base-url https://provider.example/v1 --model-id MODEL \
   --input-price 3 --output-price 15 --max-input-tokens 200000 --max-output-tokens 16384 \
   --project-budget 50 --keychain-service SERVICE --keychain-account ACCOUNT \
