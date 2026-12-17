@@ -283,7 +283,7 @@ class BackupCloud(FakeCloud):
             (kind, name): {"replicas": 1, "annotations": {}}
             for kind, name in platform_backup.WRITERS
         }
-        self.gateways = 2
+        self.gateway_pods = 2
         self.interrupt_uninstall = False
         self.rendered = (
             "kind: Secret\nmetadata:\n  annotations:\n"
@@ -448,7 +448,7 @@ class BackupCloud(FakeCloud):
         if words[:2] == ["delete", "pods"]:
             assert namespace == _SESSIONS
             assert "--selector=heartwood.platform/role=hosted-gateway" in words
-            self.gateways = 0
+            self.gateway_pods = 0
             return _ok()
         if words[:2] == ["delete", "secrets"]:
             assert "--selector=owner=helm,name=heartwood-platform" in words
@@ -617,7 +617,7 @@ def test_the_writers_stop_in_order_and_start_again_after_an_interruption() -> No
     del cloud.workloads[("statefulset", "heartwood-jobs")]
     platform_backup.stop_writers(kubectl, lambda _: None)
     assert cloud.running_writers() == []
-    assert cloud.gateways == 0
+    assert cloud.gateway_pods == 0
     scaled = [call[6] for call in cloud.calls if "scale" in call]
     assert scaled[:2] == ["heartwood-console", "heartwood-control"]
     assert scaled[-1] == "postgresql"
@@ -814,6 +814,7 @@ def test_a_deployment_with_backups_creates_the_plan_and_shows_its_cost(tmp_path:
         "project_id": _PROJECT,
         "dns_zone": "",
         "dns_name": "",
+        "control_plane_allowlist": "[]",
         "backup_enabled": "true",
         "backup_cron_schedule": "7 3 * * *",
         "backup_retain_days": "14",
@@ -903,7 +904,7 @@ def test_a_backup_stops_the_writers_checks_the_backup_and_starts_them_again(
     assert set(deployed.api.contents[name]["secrets"]) >= set(platform_backup.REQUIRED_SECRETS)
     # Everything runs again, and the health check follows the start.
     assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
-    assert deployed.gateways == 0
+    assert deployed.gateway_pods == 0
     started = max(i for i, call in enumerate(deployed.calls) if "--replicas=1" in call)
     assert started < deployed.index("--for=condition=Available")
 

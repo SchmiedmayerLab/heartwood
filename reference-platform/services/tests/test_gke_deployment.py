@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import signal
 import socket
 import ssl
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -27,6 +29,11 @@ _CLUSTER = "heartwood-reference"
 _LOCATION = "us-central1-a"
 _CONTEXT = f"gke_{_PROJECT}_{_LOCATION}_{_CLUSTER}"
 _ADDRESS = "203.0.113.7"
+_REGISTRY = "ghcr.io/example-owner"
+_DIGEST = "sha256:" + "0" * 64
+_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+_HOLD = ("heartwood-platform", "heartwood-update-hold")
+_MARKER = ("heartwood-deployment", "heartwood-deployment")
 _ACCOUNT = f"{_CLUSTER}-dns01@{_PROJECT}.iam.gserviceaccount.com"
 
 
@@ -56,6 +63,7 @@ def _load(name: str) -> ModuleType:
 gke_project = sys.modules.get("gke_project") or _load("gke_project")
 gke_deployment = _load("gke_deployment")
 Result = gke_project.Result
+_NOW = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 
 
 def _ok(stdout: str = "") -> Any:  # noqa: ANN401
@@ -94,8 +102,26 @@ class FakeCloud:
         self.handshake_failures = 0
         self.handshake_error: OSError | None = None
         self.release_values: dict[str, Any] = {
-            "console": {"host": "console.sessions.heartwood.test"}
+            "console": {"host": "console.sessions.heartwood.test"},
+            "images": {"platformServices": f"{_REGISTRY}/heartwood-platform-services@{_DIGEST}"},
+            "deployment": {"commit": _COMMIT},
         }
+        # ConfigMaps by namespace and name, with the version of each write.
+        self.config_maps: dict[tuple[str, str], dict[str, Any]] = {}
+        self.versions = 0
+        # Gateway pods by name, each with the listings after which the control service has
+        # stopped it while the update hold exists; None keeps a gateway that runs work.
+        self.gateways: dict[str, int | None] = {}
+        # The objects of the namespace of rollout Jobs, by kind and name.
+        self.deployment_objects: dict[tuple[str, str], dict[str, Any]] = {}
+        # A rollout runs in the cluster and names no context.
+        self.in_cluster = False
+        # The requests that the API server still admits after an admission policy was created.
+        self.unenforced_requests = 0
+        # Whether the control service, which stops the gateways, has a ready replica.
+        self.control_ready = True
+        # The revisions to which Helm rolled the release back.
+        self.rollbacks: list[int] = []
         # Each node pool's autoscaling and its one instance group's target size and
         # instances; the system pool runs one node.
         self.pools: dict[str, dict[str, Any]] = {
@@ -373,10 +399,106 @@ class FakeCloud:
 
     # kubectl, helm and the cluster scripts.
 
+    def _config_map(self, verb: str, document: dict[str, Any]) -> Any:  # noqa: ANN401
+        metadata = document["metadata"]
+        key = (metadata["namespace"], metadata["name"])
+        existing = self.config_maps.get(key)
+        if verb == "create" and existing is not None:
+            return _fail(f'configmaps "{key[1]}" already exists')
+        if verb == "replace" and (
+            existing is None
+            or existing["metadata"]["resourceVersion"] != metadata.get("resourceVersion")
+        ):
+            return _fail("the object has been modified")
+        self.versions += 1
+        document["metadata"]["resourceVersion"] = str(self.versions)
+        if verb == "apply" and existing is not None and "rollout" in existing["data"]:
+            # An apply keeps a key that a patch added and no apply named.
+            document["data"] = {"rollout": existing["data"]["rollout"], **document["data"]}
+        self.config_maps[key] = document
+        return _ok()
+
+    def _manifest(self, verb: str, rest: list[str]) -> Any:  # noqa: ANN401
+        document = json.loads(Path(_flag(rest, "filename")).read_text())
+        if document["kind"] == "ConfigMap":
+            return self._config_map(verb, document)
+        assert document["kind"] == "List"
+        kinds = [item["kind"] for item in document["items"]]
+        if verb == "apply" and kinds == ["Namespace", "Certificate"]:
+            self.certificate = document["items"][1]
+            self.namespaces.add("heartwood-platform")
+            return _ok()
+        assert kinds[0] in ("Namespace", "ServiceAccount")
+        assert document["items"][0]["metadata"].get("namespace", "heartwood-deployment") == (
+            "heartwood-deployment"
+        )
+        if verb == "delete":
+            assert rest[-2:] == ["--ignore-not-found", "--wait=false"]
+            # The ConfigMap with the deployed commit goes with its namespace.
+            removed = bool(self.deployment_objects)
+            self.deployment_objects = {}
+            self.config_maps.pop(_MARKER, None)
+            return _ok('namespace "heartwood-deployment" deleted\n' if removed else "")
+        assert verb == "apply"
+        self.deployment_objects.update(
+            {(item["kind"], item["metadata"]["name"]): item for item in document["items"]}
+        )
+        return _ok()
+
     def _kubectl(self, arguments: list[str]) -> Any:  # noqa: ANN401
-        assert arguments[:2] == ["--context", _CONTEXT]
-        rest = arguments[2:]
+        if self.in_cluster:
+            assert "--context" not in arguments
+            rest = arguments
+        else:
+            assert arguments[:2] == ["--context", _CONTEXT]
+            rest = arguments[2:]
         joined = " ".join(rest)
+        if rest[:2] == ["create", "--dry-run=server"]:
+            # A Job of another shape, which the admission policy refuses once the API
+            # server enforces it, some requests after the policy was created.
+            probe = json.loads(Path(_flag(rest, "filename")).read_text())
+            assert (probe["kind"], probe["metadata"]["namespace"]) == (
+                "Job",
+                "heartwood-deployment",
+            )
+            binding = ("ValidatingAdmissionPolicyBinding", "heartwood-rollout-jobs")
+            if binding in self.deployment_objects and self.unenforced_requests <= 0:
+                return _fail("ValidatingAdmissionPolicy 'heartwood-rollout-jobs' denied request")
+            self.unenforced_requests -= 1
+            return _ok("job.batch/heartwood-rollout-probe created (server dry run)")
+        if rest[0] in ("create", "replace", "apply") or (
+            rest[0] == "delete" and rest[1].startswith("--filename=")
+        ):
+            return self._manifest(rest[0], rest)
+        if rest[1:3] == ["get", "configmap"]:
+            assert rest[4:] == ["--ignore-not-found", "--output=json"]
+            found = self.config_maps.get((_flag(rest, "namespace"), rest[3]))
+            return _ok(json.dumps(found) if found else "")
+        if rest[1:3] == ["patch", "configmap"]:
+            assert rest[4] == "--type=merge"
+            found = self.config_maps.get((_flag(rest, "namespace"), rest[3]))
+            if found is None:
+                return _fail("configmaps not found")
+            found["data"].update(json.loads(_flag(rest, "patch"))["data"])
+            return _ok()
+        if rest[1:3] == ["delete", "configmap"]:
+            self.config_maps.pop((_flag(rest, "namespace"), rest[3]), None)
+            return _ok()
+        if rest[:2] == ["get", "pods"]:
+            # The gateways are counted wherever the chart's sessions namespace is.
+            assert rest[2:4] == [
+                "--all-namespaces",
+                "--selector=heartwood.platform/role=hosted-gateway",
+            ]
+            if ("heartwood-platform", "heartwood-update-hold") in self.config_maps:
+                for name, listings in list(self.gateways.items()):
+                    if listings is None:
+                        continue
+                    if listings <= 1:
+                        del self.gateways[name]
+                    else:
+                        self.gateways[name] = listings - 1
+            return _ok(" ".join(self.gateways))
         if "get service heartwood-sessions-gateway" in joined:
             return _ok(_ADDRESS if self.balancer else "")
         if rest[:2] == ["get", "namespaces"]:
@@ -387,6 +509,11 @@ class FakeCloud:
             count = sum(pool["instances"] for pool in self.pools.values())
             nodes = [{"status": {"conditions": [ready]}} for _ in range(count)]
             return _ok(json.dumps({"items": nodes}))
+        if (
+            rest[1:4] == ["get", "statefulset", "heartwood-control"]
+            and "--output=jsonpath={.status.readyReplicas}" in rest
+        ):
+            return _ok("1" if self.control_ready else "")
         if "get statefulsets" in joined:
             return _ok("heartwood-control heartwood-data postgresql")
         if rest[1] == "get" and rest[2] in ("deployment", "statefulset"):
@@ -403,11 +530,6 @@ class FakeCloud:
             if not self.namespaces & {"heartwood-platform", "heartwood-sessions"}:
                 self.volumes = 0
             return _ok()
-        if rest[0] == "apply":
-            manifest = json.loads(Path(_flag(rest, "filename")).read_text())
-            self.certificate = manifest["items"][1]
-            self.namespaces.add("heartwood-platform")
-            return _ok()
         if "wait" in rest:
             return _ok()
         raise AssertionError(f"unexpected kubectl {arguments}")
@@ -417,41 +539,91 @@ class FakeCloud:
             # The render before the question needs no cluster.
             assert "--kube-context" not in arguments
             return _ok("kind: Synthetic\n")
+        if self.in_cluster:
+            assert "--kube-context" not in arguments
+            arguments = ["--kube-context", _CONTEXT, *arguments]
         assert arguments[:2] == ["--kube-context", _CONTEXT]
         assert arguments[-2:] == ["--namespace", "heartwood-platform"]
         command = arguments[2]
         if command == "history":
             if not self.release:
                 return _fail("release: not found")
-            return _ok(json.dumps(self.release[-1:]))
+            history = [
+                {key: value for key, value in entry.items() if key != "values"}
+                | {"revision": number}
+                for number, entry in enumerate(self.release, start=1)
+            ]
+            return _ok(json.dumps(history[-1:] if "--max=1" in arguments else history))
         if command == "get":
-            assert arguments[3:6] == ["values", "heartwood-platform", "--all"]
-            return _ok(json.dumps(self.release_values))
+            # The values of the last revision, whatever its status, or of the one named.
+            assert arguments[3:5] == ["values", "heartwood-platform"]
+            assert arguments[-4:-2] == ["--all", "--output=json"]
+            revision = len(self.release)
+            if arguments[5].startswith("--revision="):
+                revision = int(arguments[5].removeprefix("--revision="))
+            return _ok(json.dumps(self._values_of(revision)))
         if command == "status":
             return _ok() if self.release else _fail("release: not found")
         if command == "upgrade":
+            # The gateways are stopped, under the update hold, before a release changes.
+            if self.release and self.release[-1]["status"] not in ("pending-install",):
+                assert ("heartwood-platform", "heartwood-update-hold") in self.config_maps
+                assert not self.gateways
             self.values = [
                 Path(arguments[i + 1]).read_text()
                 for i, item in enumerate(arguments)
                 if item == "--values"
             ]
             description = _flag(arguments, "description")
+            entry: dict[str, Any] = {"description": description}
+            if "--reset-then-reuse-values" in arguments:
+                # A rollout keeps the values of the deployed revision and names its commit.
+                (pins,) = self.values
+                entry["values"] = self._values_of(self._deployed()) | {
+                    "deployment": yaml.safe_load(pins)["deployment"]
+                }
             if self.interrupt_helm:
                 status = "pending-upgrade" if self.release else "pending-install"
-                self.release.append({"status": status, "description": description})
+                self.release.append({**entry, "status": status})
                 raise KeyboardInterrupt
-            self.release.append({"status": "deployed", "description": description})
+            self._deploy_revision(entry)
             self.namespaces |= {"heartwood-platform", "heartwood-sessions", "hw-s-session"}
             self.volumes = 3
             self.balancer = True
             return _ok()
         if command == "rollback":
-            self.release.append({"status": "deployed", "description": "rolled back"})
+            # Without a revision, Helm returns to the revision before the last one.
+            target = int(arguments[4]) if arguments[4].isdigit() else len(self.release) - 1
+            entry = {"description": "rolled back"}
+            if "values" in self.release[target - 1]:
+                entry["values"] = self.release[target - 1]["values"]
+            self.rollbacks.append(target)
+            self._deploy_revision(entry)
             return _ok()
         if command == "uninstall":
             self.release = []
             return _ok()
         raise AssertionError(f"unexpected helm {arguments}")
+
+    def _deployed(self) -> int:
+        """The number of the last revision that Helm deployed."""
+        return max(
+            number
+            for number, entry in enumerate(self.release, start=1)
+            if entry["status"] == "deployed"
+        )
+
+    def _values_of(self, revision: int) -> dict[str, Any]:
+        """The values of a revision; one that a deployment installed has the release's."""
+        values: dict[str, Any] = self.release[revision - 1].get("values", self.release_values)
+        return values
+
+    def _deploy_revision(self, entry: dict[str, Any]) -> None:
+        """Add a deployed revision, which supersedes the one deployed before."""
+        for earlier in self.release:
+            if earlier["status"] == "deployed":
+                earlier["status"] = "superseded"
+        self.release.append({**entry, "status": "deployed"})
 
     def _bash(self, arguments: list[str]) -> Any:  # noqa: ANN401
         script = Path(arguments[0]).name
@@ -495,6 +667,8 @@ def _run(
         dns_name=getattr(arguments, "dns_name", ""),
         staging_certificate=getattr(arguments, "staging_certificate", False),
         state_prefix=arguments.state_prefix,
+        control_plane_allowlist=tuple(getattr(arguments, "control_plane_allowlist", [])),
+        continuous_deployment=getattr(arguments, "continuous_deployment", False),
     )
     lines: list[str] = []
     prompt = Prompt(answer)
@@ -506,6 +680,7 @@ def _run(
         out=lines.append,
         sleep=lambda _: None,
         handshake=cloud.handshake,
+        now=lambda: _NOW,
     )
     status = getattr(deployment, command)()
     return status, lines, prompt
@@ -589,7 +764,13 @@ def test_a_changed_value_file_upgrades_the_release_after_asking(tmp_path: Path) 
     prompt = Prompt("y")
     lines: list[str] = []
     deployment = gke_deployment.Deployment(
-        options, cloud, cloud, ask=prompt, out=lines.append, handshake=cloud.handshake
+        options,
+        cloud,
+        cloud,
+        ask=prompt,
+        out=lines.append,
+        sleep=lambda _: None,
+        handshake=cloud.handshake,
     )
     assert deployment.deploy() == 0
     assert len(prompt.questions) == 1
@@ -648,7 +829,12 @@ def test_an_interrupted_upgrade_is_rolled_back_and_upgraded_again(tmp_path: Path
         values=(tmp_path / "deployment.yaml",),
     )
     deployment = gke_deployment.Deployment(
-        options, cloud, cloud, out=lambda _: None, handshake=cloud.handshake
+        options,
+        cloud,
+        cloud,
+        out=lambda _: None,
+        sleep=lambda _: None,
+        handshake=cloud.handshake,
     )
     with pytest.raises(KeyboardInterrupt):
         deployment.deploy()
@@ -658,6 +844,40 @@ def test_an_interrupted_upgrade_is_rolled_back_and_upgraded_again(tmp_path: Path
     assert deployment.deploy() == 0
     assert _helm_steps(cloud) == ["rollback", "upgrade"]
     assert cloud.release[-1]["status"] == "deployed"
+
+
+def test_a_deployment_rolls_an_interrupted_rollback_back_to_the_deployed_revision(
+    tmp_path: Path,
+) -> None:
+    # A terminated rollout leaves its failed upgrade and the rollback that Helm started.
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    deployed = len(cloud.release)
+    cloud.release.append({"status": "failed", "description": "gke-rollout"})
+    cloud.release.append({"status": "pending-rollback", "description": "Rollback to 1"})
+    cloud.calls.clear()
+    status, _, _ = _run(cloud, tmp_path, "deploy")
+    assert status == 0
+    assert _helm_steps(cloud) == ["rollback", "upgrade"]
+    # The revision before the last one is the failed upgrade.
+    assert cloud.rollbacks == [deployed]
+
+
+def test_a_deployment_rolls_a_pending_release_without_a_deployed_revision_back(
+    tmp_path: Path,
+) -> None:
+    # A first installation that failed, and an upgrade that was interrupted after it.
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    cloud.release[-1]["status"] = "failed"
+    cloud.release.append({"status": "pending-upgrade", "description": ""})
+    cloud.calls.clear()
+    status, _, _ = _run(cloud, tmp_path, "deploy")
+    assert status == 0
+    assert _helm_steps(cloud) == ["rollback", "upgrade"]
+    # Helm returns to the revision before the last one.
+    assert "rollback heartwood-platform --wait" in " ".join(cloud.commands("helm"))
+    assert cloud.rollbacks == [1]
 
 
 def test_a_release_left_uninstalling_by_a_removal_is_uninstalled_first(tmp_path: Path) -> None:
@@ -1398,3 +1618,1009 @@ def test_an_instance_group_without_a_target_size_fails_the_command(
     cloud.sizes_reported = False
     with pytest.raises(gke_project.SetupError, match="reports no target size"):
         _run(cloud, tmp_path, command)
+
+
+# The update hold around an upgrade.
+
+
+def _upgrade(cloud: FakeCloud, tmp_path: Path, *extra: str) -> tuple[int, list[str]]:
+    """Deploy again with a changed values file, which upgrades the installed release."""
+    values = tmp_path / "deployment.yaml"
+    count = len(cloud.release)
+    cloud.calls.clear()
+    images = tmp_path / "images.yaml"
+    arguments = gke_deployment.parse(
+        ["deploy", "--project", _PROJECT, "--images", str(images), "--yes", *extra]
+    )
+    values.write_text(f"projects: [{{id: demo-{count}}}]\n")
+    options = gke_deployment.Options(
+        project=_PROJECT,
+        yes=True,
+        images=images,
+        values=(values,),
+        control_plane_allowlist=tuple(arguments.control_plane_allowlist),
+        continuous_deployment=arguments.continuous_deployment,
+    )
+    lines: list[str] = []
+    deployment = gke_deployment.Deployment(
+        options,
+        cloud,
+        cloud,
+        out=lines.append,
+        sleep=lambda seconds: cloud.calls.append(["sleep", str(seconds)]),
+        handshake=cloud.handshake,
+        now=lambda: _NOW,
+    )
+    return deployment.deploy(), lines
+
+
+def test_a_first_installation_takes_no_hold(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    kubectl = cloud.commands("kubectl")
+    # The run looks for a hold of another deployment and takes none of its own.
+    assert any("get configmap heartwood-update-hold" in call for call in kubectl)
+    assert not any("create --filename" in call for call in kubectl)
+    assert not any("get pods" in call for call in kubectl)
+
+
+def test_an_upgrade_holds_the_platform_until_the_gateways_stopped(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.gateways = {"hw-gw-a": 1, "hw-gw-b": 3}
+    status, lines = _upgrade(cloud, tmp_path)
+    assert status == 0
+    # The fake release refuses an upgrade without the hold or with a gateway left.
+    assert cloud.release[-1]["status"] == "deployed"
+    assert cloud.gateways == {}
+    assert _HOLD not in cloud.config_maps
+    create = cloud.index("create --filename")
+    upgrade = cloud.index("upgrade --install")
+    release = cloud.index("delete configmap heartwood-update-hold")
+    listings = [i for i, call in enumerate(cloud.calls) if "get pods" in " ".join(call)]
+    assert len(listings) == 3
+    assert create < listings[0] < listings[-1] < upgrade < release
+    # Each listing follows a pause, so a launch from before the hold has its pod.
+    assert cloud.calls[listings[0] - 1] == ["sleep", "10"]
+    assert any(line.startswith("Took the update hold") for line in lines)
+    assert "Released the update hold heartwood-update-hold." in lines
+
+
+def test_the_hold_names_its_holder_and_expiry(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    seen: list[dict[str, Any]] = []
+    listed = cloud._kubectl
+
+    def observe(arguments: list[str]) -> Any:  # noqa: ANN401
+        if "get pods" in " ".join(arguments) and _HOLD in cloud.config_maps:
+            seen.append(cloud.config_maps[_HOLD]["data"])
+        return listed(arguments)
+
+    cloud._kubectl = observe  # type: ignore[method-assign]
+    assert _upgrade(cloud, tmp_path)[0] == 0
+    assert seen[0] == {
+        "holder": "deploy, started 2026-12-16T12:00:00+00:00",
+        "expires_at": (_NOW + timedelta(hours=2)).isoformat(),
+    }
+
+
+def test_a_gateway_that_runs_work_fails_the_upgrade_before_the_release_changes(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.gateways = {"hw-gw-busy": None}
+    revisions = len(cloud.release)
+    with pytest.raises(gke_project.SetupError, match=r"1 session gateway\(s\) still ran work"):
+        _upgrade(cloud, tmp_path)
+    assert len(cloud.release) == revisions
+    # 180 checks, 10 seconds apart, and the hold is released for the sessions.
+    assert cloud.calls.count(["sleep", "10"]) == 180
+    assert _HOLD not in cloud.config_maps
+
+
+def test_a_hold_of_another_deployment_stops_a_deployment_before_it_changes_the_cluster(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.config_maps[_HOLD] = {
+        "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+        "data": {
+            "holder": "rollout of 0123",
+            "expires_at": (_NOW + timedelta(minutes=5)).isoformat(),
+        },
+    }
+    # Also a run that would not change the release stops, before the prerequisites.
+    with pytest.raises(gke_project.SetupError, match="holds the platform"):
+        _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    assert cloud.commands("bash") == []
+    assert cloud.deployment_objects == {}
+
+
+def test_a_hold_of_another_deployment_stops_the_upgrade(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    other = {
+        "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+        "data": {
+            "holder": "rollout of 0123",
+            "expires_at": (_NOW + timedelta(minutes=5)).isoformat(),
+        },
+    }
+    cloud.config_maps[_HOLD] = other
+    revisions = len(cloud.release)
+    with pytest.raises(gke_project.SetupError, match=r"rollout of 0123.*holds the platform"):
+        _upgrade(cloud, tmp_path)
+    assert len(cloud.release) == revisions
+    # The other deployment's hold stays.
+    assert cloud.config_maps[_HOLD] is other
+    assert not any("get pods" in call for call in cloud.commands("kubectl"))
+
+
+@pytest.mark.parametrize(
+    "data", [{}, {"expires_at": "soon"}, {"expires_at": "2026-12-16T11:00:00"}]
+)
+def test_a_hold_without_a_readable_expiry_stops_the_upgrade(
+    tmp_path: Path, data: dict[str, str]
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.config_maps[_HOLD] = {
+        "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+        "data": data,
+    }
+    with pytest.raises(gke_project.SetupError, match="until it is deleted"):
+        _upgrade(cloud, tmp_path)
+
+
+def test_an_expired_hold_is_replaced_at_the_version_that_was_read(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.config_maps[_HOLD] = {
+        "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+        "data": {"holder": "deploy", "expires_at": (_NOW - timedelta(seconds=1)).isoformat()},
+    }
+    assert _upgrade(cloud, tmp_path)[0] == 0
+    kubectl = cloud.commands("kubectl")
+    assert any("replace --filename" in call for call in kubectl)
+    assert not any("create --filename" in call for call in kubectl)
+    assert _HOLD not in cloud.config_maps
+
+
+def test_an_expired_hold_that_another_deployment_took_meanwhile_stops_the_upgrade(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.config_maps[_HOLD] = {
+        "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+        "data": {"holder": "deploy", "expires_at": (_NOW - timedelta(seconds=1)).isoformat()},
+    }
+    read = cloud._kubectl
+
+    def taken(arguments: list[str]) -> Any:  # noqa: ANN401
+        result = read(arguments)
+        if "get configmap heartwood-update-hold" in " ".join(arguments):
+            # Another deployment replaces the expired hold after this one read it.
+            metadata = cloud.config_maps[_HOLD]["metadata"]
+            metadata["resourceVersion"] = str(int(metadata["resourceVersion"]) + 1)
+        return result
+
+    cloud._kubectl = taken  # type: ignore[method-assign]
+    revisions = len(cloud.release)
+    with pytest.raises(gke_project.SetupError, match="could not be taken"):
+        _upgrade(cloud, tmp_path)
+    assert len(cloud.release) == revisions
+    assert _HOLD in cloud.config_maps
+
+
+def test_a_failed_upgrade_releases_the_hold(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.failures["upgrade --install"] = _fail("timed out")
+    with pytest.raises(gke_project.SetupError, match="helm --kube-context"):
+        _upgrade(cloud, tmp_path)
+    assert _HOLD not in cloud.config_maps
+
+
+def test_a_hold_that_cannot_be_released_is_reported_and_left_to_its_expiry(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.failures["delete configmap heartwood-update-hold"] = _fail("forbidden")
+    status, lines = _upgrade(cloud, tmp_path)
+    assert status == 0
+    assert any("could not be released and ends 120 minutes after" in line for line in lines)
+
+
+# The control plane allowlist and the credentials.
+
+
+def test_the_allowlist_reaches_opentofu_and_the_commands_use_the_dns_endpoint(
+    tmp_path: Path,
+) -> None:
+    cloud = FakeCloud()
+    _run(
+        cloud,
+        tmp_path,
+        "deploy",
+        "--control-plane-allowlist",
+        "203.0.113.0/24",
+        "--control-plane-allowlist",
+        "198.51.100.7/32",
+    )
+    assert json.loads(cloud.variables["control_plane_allowlist"]) == [
+        "203.0.113.0/24",
+        "198.51.100.7/32",
+    ]
+    credentials = cloud.calls[cloud.index("get-credentials")]
+    assert credentials[-1] == "--dns-endpoint"
+    # Without the option the address accepts no range.
+    other = FakeCloud()
+    _run(other, tmp_path, "deploy")
+    assert json.loads(other.variables["control_plane_allowlist"]) == []
+
+
+@pytest.mark.parametrize("value", ["203.0.113.7", "203.0.113.7/24", "2001:db8::/32", "office"])
+def test_an_allowlist_entry_is_an_ipv4_range(value: str, tmp_path: Path) -> None:
+    images = tmp_path / "images.yaml"
+    images.write_text("images: {}\n")
+    with pytest.raises(SystemExit):
+        gke_deployment.parse(
+            [
+                "deploy",
+                "--project",
+                _PROJECT,
+                "--images",
+                str(images),
+                "--control-plane-allowlist",
+                value,
+            ]
+        )
+
+
+# Continuous deployment.
+
+
+def test_continuous_deployment_installs_the_rollout_rights_and_records_the_commit(
+    tmp_path: Path,
+) -> None:
+    cloud = FakeCloud()
+    status, lines, _ = _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    assert status == 0
+    objects = cloud.deployment_objects
+    function = f"heartwood-deployment-function@{_PROJECT}.iam.gserviceaccount.com"
+    assert (
+        objects["Namespace", "heartwood-deployment"]["metadata"]["labels"][
+            "pod-security.kubernetes.io/enforce"
+        ]
+        == "restricted"
+    )
+    binding = objects["RoleBinding", "heartwood-deployment-function"]
+    assert binding["metadata"]["namespace"] == "heartwood-deployment"
+    assert binding["subjects"] == [
+        {"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": function}
+    ]
+    rules = objects["Role", "heartwood-deployment-function"]["rules"]
+    assert rules == [
+        {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create"]},
+        {
+            "apiGroups": ["batch"],
+            "resources": ["jobs"],
+            "resourceNames": ["heartwood-rollout"],
+            "verbs": ["get", "delete"],
+        },
+        {
+            "apiGroups": [""],
+            "resources": ["configmaps"],
+            "resourceNames": ["heartwood-deployment"],
+            "verbs": ["get"],
+        },
+    ]
+    admin = objects["ClusterRoleBinding", "heartwood-deployer"]
+    assert admin["roleRef"]["name"] == "cluster-admin"
+    assert admin["subjects"] == [
+        {
+            "kind": "ServiceAccount",
+            "name": "heartwood-deployer",
+            "namespace": "heartwood-deployment",
+        }
+    ]
+    # Both policies deny, apply to the namespace alone and name the published image.
+    image = f"{_REGISTRY}/heartwood-deployment@sha256:"
+    for name in ("heartwood-rollout-jobs", "heartwood-rollout-pods"):
+        policy = objects["ValidatingAdmissionPolicy", name]["spec"]
+        assert policy["failurePolicy"] == "Fail"
+        assert any(f"startsWith('{image}')" in item["expression"] for item in policy["validations"])
+        bound = objects["ValidatingAdmissionPolicyBinding", name]["spec"]
+        assert bound["policyName"] == name
+        assert bound["validationActions"] == ["Deny"]
+        assert bound["matchResources"]["namespaceSelector"]["matchLabels"] == {
+            "kubernetes.io/metadata.name": "heartwood-deployment"
+        }
+    assert cloud.config_maps[_MARKER]["data"] == {
+        "commit": _COMMIT,
+        "fingerprint": gke_deployment.cluster_fingerprint(),
+    }
+    assert f"Deployed commit: {_COMMIT}" in lines
+    # The record of the commit follows the release at once, before the health checks.
+    assert cloud.index("upgrade --install") < cloud.index("apply --filename") < cloud.index("tls")
+    # A container of the Job or of a pod runs nothing but the image's own command.
+    for name in ("heartwood-rollout-jobs", "heartwood-rollout-pods"):
+        rules = " ".join(
+            item["expression"]
+            for item in objects["ValidatingAdmissionPolicy", name]["spec"]["validations"]
+        )
+        for field in ("command", "args", "lifecycle", "livenessProbe", "readinessProbe"):
+            assert f"!has(c.{field})" in rules, (name, field)
+        assert "!has(c.startupProbe)" in rules
+    pods = objects["ValidatingAdmissionPolicy", "heartwood-rollout-pods"]["spec"]
+    assert "!has(object.spec.ephemeralContainers)" in pods["validations"][0]["expression"]
+
+
+def test_an_upgrade_records_its_commit_before_it_releases_the_hold(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    cloud.release_values["deployment"] = {"commit": "c" * 40}
+    # The health check fails after the upgrade; the record still names the release's commit.
+    cloud.failures["--for=condition=Available"] = _fail("timed out")
+    with pytest.raises(gke_project.SetupError):
+        _upgrade(cloud, tmp_path, "--continuous-deployment")
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == "c" * 40
+    marker = max(
+        i
+        for i, call in enumerate(cloud.calls)
+        if "apply-heartwood-deployment.json" in " ".join(call)
+    )
+    assert cloud.index("upgrade --install") < marker
+    assert marker < cloud.index("delete configmap heartwood-update-hold")
+
+
+def test_the_function_receives_its_rights_only_once_admission_refuses_other_jobs(
+    tmp_path: Path,
+) -> None:
+    cloud = FakeCloud()
+    cloud.unenforced_requests = 3
+    status, _, _ = _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    assert status == 0
+    probes = [i for i, call in enumerate(cloud.calls) if "--dry-run=server" in call]
+    assert len(probes) == 4
+    # The policies precede the probes, and the rights follow the refusal.
+    assert ("RoleBinding", "heartwood-deployment-function") in cloud.deployment_objects
+    lists = [i for i, call in enumerate(cloud.calls) if any("apply-objects" in a for a in call)]
+    assert len(lists) == 2
+    assert lists[0] < probes[0] < probes[-1] < lists[1]
+
+
+def test_policies_that_do_not_take_effect_leave_the_function_without_rights(
+    tmp_path: Path,
+) -> None:
+    cloud = FakeCloud()
+    cloud.unenforced_requests = 1000
+    with pytest.raises(gke_project.SetupError, match="received no rights"):
+        _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    kinds = {kind for kind, _ in cloud.deployment_objects}
+    assert kinds == {"Namespace", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"}
+    assert _MARKER not in cloud.config_maps
+
+
+def test_a_deployment_without_the_option_removes_the_rollout_rights(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    assert cloud.deployment_objects
+    status, lines = _upgrade(cloud, tmp_path)
+    assert status == 0
+    assert cloud.deployment_objects == {}
+    assert _MARKER not in cloud.config_maps
+    assert any(line.startswith("Removed the namespace heartwood-deployment") for line in lines)
+    # A run that finds nothing to remove says nothing about it.
+    status, lines = _upgrade(cloud, tmp_path)
+    assert not any(line.startswith("Removed the namespace") for line in lines)
+
+
+def test_a_release_without_a_commit_records_none_and_says_so(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.release_values["deployment"] = {"commit": ""}
+    status, lines, _ = _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    assert status == 0
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == ""
+    assert any("names no commit in deployment.commit" in line for line in lines)
+
+
+def test_continuous_deployment_needs_the_published_services_image(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.release_values["images"] = {
+        "platformServices": f"registry.example.test/services@{_DIGEST}"
+    }
+    with pytest.raises(gke_project.SetupError, match="needs the published images"):
+        _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    assert cloud.deployment_objects == {}
+
+
+def test_the_deployment_image_holds_everything_the_fingerprint_and_the_rollout_read() -> None:
+    root = _TOOLS.parents[1]
+    dockerfile = (_TOOLS.parent / "images/deployment/Dockerfile").read_text(encoding="utf-8")
+    copied = [
+        word
+        for line in dockerfile.replace("\\\n", " ").splitlines()
+        if line.startswith("COPY reference-platform")
+        for word in line.split()[1:-1]
+    ]
+
+    def in_image(path: Path) -> bool:
+        relative = path.relative_to(root)
+        return any(
+            relative.match(source) or source in map(str, relative.parents) for source in copied
+        )
+
+    sources = [
+        gke_deployment.CLUSTER_SCRIPTS / "prerequisites.sh",
+        gke_deployment.CLUSTER_SCRIPTS / "install-prerequisites.sh",
+        gke_deployment.CHART / "values-gke.yaml",
+        gke_deployment.CHART / "Chart.yaml",
+        *sorted(gke_deployment.INFRASTRUCTURE.glob("*.tf")),
+        *(
+            _TOOLS / name
+            for name in (
+                "gke_deployment.py",
+                "gke_project.py",
+                "gke_backup.py",
+                "platform_backup.py",
+                "publish_images.py",
+            )
+        ),
+    ]
+    assert len(sources) >= 13
+    for path in sources:
+        assert in_image(path), path
+    assert 'CMD ["rollout"]' in dockerfile
+
+
+def test_the_fingerprint_follows_the_files_a_rollout_leaves_as_they_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = gke_deployment.cluster_fingerprint()
+    assert before == gke_deployment.cluster_fingerprint()
+    for name in ("CLUSTER_SCRIPTS", "INFRASTRUCTURE", "CHART"):
+        source = getattr(gke_deployment, name)
+        copy = tmp_path / source.relative_to(gke_deployment.ROOT)
+        copy.mkdir(parents=True)
+        for path in source.iterdir():
+            if path.is_file():
+                (copy / path.name).write_bytes(path.read_bytes())
+        monkeypatch.setattr(gke_deployment, name, copy)
+    monkeypatch.setattr(gke_deployment, "ROOT", tmp_path)
+    assert gke_deployment.cluster_fingerprint() == before
+    for path in ("cluster/install-prerequisites.sh", "infrastructure/gke/main.tf"):
+        changed = tmp_path / "reference-platform" / path
+        changed.write_bytes(changed.read_bytes() + b"\n")
+        after = gke_deployment.cluster_fingerprint()
+        assert after != before
+        before = after
+    values = tmp_path / "reference-platform/chart/heartwood-platform/values-gke.yaml"
+    values.write_bytes(values.read_bytes() + b"\n")
+    assert gke_deployment.cluster_fingerprint() != before
+    # A file of the chart that every rollout installs is not part of it.
+    before = gke_deployment.cluster_fingerprint()
+    chart = tmp_path / "reference-platform/chart/heartwood-platform/values.yaml"
+    chart.write_bytes(chart.read_bytes() + b"\n")
+    assert gke_deployment.cluster_fingerprint() == before
+
+
+# The rollout in the cluster.
+
+
+def _record() -> dict[str, Any]:
+    publish = sys.modules["publish_images"]
+    return {
+        "commit": "f" * 40,
+        "images": {
+            name: {
+                "repository": f"{_REGISTRY}/heartwood-{name}",
+                "tag": "sha-" + "f" * 40,
+                "digest": "sha256:" + f"{index + 1:x}" * 64,
+            }
+            for index, name in enumerate(publish.IMAGES)
+        },
+        "worker_interpreter": "/opt/heartwood/python/bin/python3.12",
+    }
+
+
+def _installed(tmp_path: Path) -> FakeCloud:
+    """A cluster that deploy installed with continuous deployment, seen from inside."""
+    cloud = FakeCloud()
+    status, _, _ = _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    assert status == 0
+    cloud.calls.clear()
+    cloud.in_cluster = True
+    return cloud
+
+
+def _roll_out(
+    cloud: FakeCloud, record: dict[str, Any] | str | None = None, over: str = _COMMIT
+) -> tuple[Any, list[str]]:
+    text = record if isinstance(record, str) else json.dumps(record or _record())
+    lines: list[str] = []
+    deployment = gke_deployment.Deployment(
+        gke_deployment.Options(project="", record=text, over=over),
+        cloud,
+        cloud,
+        out=lines.append,
+        sleep=lambda seconds: cloud.calls.append(["sleep", str(seconds)]),
+        now=lambda: _NOW,
+    )
+    return deployment, lines
+
+
+def _rollout_outcome(cloud: FakeCloud) -> dict[str, str]:
+    outcome: dict[str, str] = json.loads(cloud.config_maps[_MARKER]["data"]["rollout"])
+    return outcome
+
+
+def test_a_rollout_upgrades_the_release_with_the_last_values_and_the_records_pins(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    cloud.gateways = {"hw-gw-a": 2}
+    deployment, lines = _roll_out(cloud)
+    assert deployment.rollout() == 0
+    upgrade = cloud.calls[cloud.index("upgrade heartwood-platform")]
+    assert upgrade[:4] == ["helm", "upgrade", "heartwood-platform", str(gke_deployment.CHART)]
+    assert upgrade[4:6] == ["--reset-then-reuse-values", "--values"]
+    assert upgrade[7:] == [
+        "--wait",
+        "--timeout=20m",
+        "--rollback-on-failure",
+        "--description=gke-rollout " + "f" * 40,
+        "--namespace",
+        "heartwood-platform",
+    ]
+    # One values file: the pins and the commit of the record.
+    (pinned,) = cloud.values
+    values = yaml.safe_load(pinned)
+    services = _record()["images"]["platform-services"]
+    assert values["images"]["platformServices"] == (
+        f"{services['repository']}@{services['digest']}"
+    )
+    assert values["deployment"] == {"commit": "f" * 40}
+    order = [
+        "create --filename",
+        "get pods",
+        "upgrade heartwood-platform",
+        "--for=condition=Available",
+        "gateway/heartwood-sessions",
+        "delete configmap heartwood-update-hold",
+    ]
+    positions = [cloud.index(step) for step in order]
+    assert positions == sorted(positions)
+    assert _HOLD not in cloud.config_maps
+    assert cloud.config_maps[_MARKER]["data"] == {
+        "commit": "f" * 40,
+        "fingerprint": gke_deployment.cluster_fingerprint(),
+        "rollout": json.dumps({"commit": "f" * 40, "outcome": "succeeded", "reason": ""}),
+    }
+    assert lines[-1] == "The platform runs commit " + "f" * 40 + "."
+    # The rollout runs no tool of the operator's machine.
+    assert {call[0] for call in cloud.calls} == {"kubectl", "helm", "sleep"}
+
+
+def test_a_rollout_refuses_a_cluster_without_an_installed_release(tmp_path: Path) -> None:
+    cloud = _installed(tmp_path)
+    cloud.release = []
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="no installed release"):
+        deployment.rollout()
+    assert not any("upgrade" in call for call in cloud.commands("helm"))
+    # Without a release there is nothing to hold.
+    assert not any("create --filename" in call for call in cloud.commands("kubectl"))
+    assert _rollout_outcome(cloud)["outcome"] == "failed"
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == _COMMIT
+
+
+@pytest.mark.parametrize("status", ["pending-install", "uninstalling"])
+def test_a_rollout_leaves_an_unfinished_first_installation_to_the_operator(
+    tmp_path: Path, status: str
+) -> None:
+    cloud = _installed(tmp_path)
+    cloud.release[-1]["status"] = status
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="no installed release"):
+        deployment.rollout()
+    assert _helm_steps_in_cluster(cloud) == []
+
+
+def _helm_steps_in_cluster(cloud: FakeCloud) -> list[str]:
+    steps = [call.split()[0] for call in cloud.commands("helm")]
+    return [step for step in steps if step not in ("history", "get")]
+
+
+def test_a_rollout_refuses_a_cluster_whose_prerequisites_differ(tmp_path: Path) -> None:
+    cloud = _installed(tmp_path)
+    cloud.config_maps[_MARKER]["data"]["fingerprint"] = "sha256:" + "0" * 64
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="run deploy with this commit"):
+        deployment.rollout()
+    assert _helm_steps_in_cluster(cloud) == []
+    assert _HOLD not in cloud.config_maps
+    outcome = _rollout_outcome(cloud)
+    assert outcome["commit"] == "f" * 40
+    assert "differ from the ones that gke_deployment.py deploy installed" in outcome["reason"]
+    # The installed record stays as deploy wrote it.
+    assert cloud.config_maps[_MARKER]["data"]["fingerprint"] == "sha256:" + "0" * 64
+
+
+def test_a_rollout_refuses_a_cluster_without_the_record_of_a_deployment(tmp_path: Path) -> None:
+    cloud = _installed(tmp_path)
+    del cloud.config_maps[_MARKER]
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="with a record of its deployment"):
+        deployment.rollout()
+    assert _MARKER not in cloud.config_maps
+    assert _HOLD not in cloud.config_maps
+
+
+def test_a_rollout_refuses_when_the_deployed_commit_changed_since_the_comparison(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    # A deployment of a newer commit ended after the function compared the commits.
+    cloud.config_maps[_MARKER]["data"]["commit"] = "e" * 40
+    cloud.release_values["deployment"] = {"commit": "e" * 40}
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="request the rollout again"):
+        deployment.rollout()
+    assert _helm_steps_in_cluster(cloud) == []
+    assert _HOLD not in cloud.config_maps
+    # The record keeps the commit that is deployed.
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == "e" * 40
+    assert "is " + "e" * 40 + " and no longer " + _COMMIT in _rollout_outcome(cloud)["reason"]
+    # The comparison is read under the hold, after a deployment that held before ended.
+    order = [
+        cloud.index("create --filename"),
+        cloud.index("delete configmap heartwood-update-hold"),
+    ]
+    reads = [
+        i
+        for i, call in enumerate(cloud.calls)
+        if "get configmap heartwood-deployment" in " ".join(call)
+    ]
+    assert any(order[0] < read < order[1] for read in reads)
+
+
+def test_a_rollout_corrects_a_record_that_names_another_commit_than_the_release_runs(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    # A deployment wrote the record without the hold, after a rollout had installed a
+    # newer commit: the record is behind the release.
+    cloud.release_values["deployment"] = {"commit": "e" * 40}
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="request the rollout again"):
+        deployment.rollout()
+    assert _helm_steps_in_cluster(cloud) == []
+    # The next request is compared with the commit that runs.
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == "e" * 40
+    deployment, _ = _roll_out(cloud, over="e" * 40)
+    assert deployment.rollout() == 0
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == "f" * 40
+
+
+def test_the_outcome_of_a_rollout_leaves_the_recorded_commit_as_it_is(tmp_path: Path) -> None:
+    cloud = _installed(tmp_path)
+    hold = {
+        "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+        "data": {"holder": "deploy", "expires_at": (_NOW + timedelta(minutes=80)).isoformat()},
+    }
+    cloud.config_maps[_HOLD] = hold
+    read = cloud._kubectl
+
+    def deployed_meanwhile(arguments: list[str]) -> Any:  # noqa: ANN401
+        result = read(arguments)
+        if "get configmap heartwood-update-hold" in " ".join(arguments):
+            # The deployment that holds the platform records its commit now.
+            cloud.config_maps[_MARKER]["data"]["commit"] = "e" * 40
+        return result
+
+    cloud._kubectl = deployed_meanwhile  # type: ignore[method-assign]
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="holds the platform"):
+        deployment.rollout()
+    # The refused rollout recorded its outcome and did not write the commit it read before.
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == "e" * 40
+    assert _rollout_outcome(cloud)["outcome"] == "failed"
+
+
+def test_a_rollout_needs_the_commit_that_the_function_compared(tmp_path: Path) -> None:
+    cloud = _installed(tmp_path)
+    deployment, _ = _roll_out(cloud, over="")
+    with pytest.raises(gke_project.SetupError, match="HEARTWOOD_ROLLOUT_OVER holds no commit"):
+        deployment.rollout()
+    assert cloud.calls == []
+
+
+def test_a_rollout_refuses_images_of_another_registry_than_the_installed_release(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    record = _record()
+    record["images"]["platform-services"]["repository"] = (
+        "registry.example.test/other/heartwood-platform-services"
+    )
+    deployment, _ = _roll_out(cloud, record)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="platform-services are not from"):
+        deployment.rollout()
+    assert _helm_steps_in_cluster(cloud) == []
+    assert _HOLD not in cloud.config_maps
+    assert f"not from {_REGISTRY}" in _rollout_outcome(cloud)["reason"]
+    # A release that runs other images than published ones names no registry to compare.
+    cloud.release_values["images"] = {
+        "platformServices": f"registry.example.test/services@{_DIGEST}"
+    }
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="are not from"):
+        deployment.rollout()
+
+
+def test_a_rollout_fails_at_once_when_gateways_run_and_the_control_service_is_not_ready(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    cloud.gateways = {"hw-gw-a": None, "hw-gw-b": None}
+    cloud.control_ready = False
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="no ready replica"):
+        deployment.rollout()
+    assert cloud.calls.count(["sleep", "10"]) == 1
+    assert _helm_steps_in_cluster(cloud) == []
+    assert _HOLD not in cloud.config_maps
+    reason = _rollout_outcome(cloud)["reason"]
+    assert "nothing stops the 2 session gateway(s)" in reason
+    # Without a gateway the rollout repairs a platform whose control service is down.
+    cloud.gateways = {}
+    deployment, _ = _roll_out(cloud)
+    assert deployment.rollout() == 0
+
+
+def test_a_rollout_stops_before_helm_when_a_gateway_still_runs_work(tmp_path: Path) -> None:
+    cloud = _installed(tmp_path)
+    cloud.gateways = {"hw-gw-busy": None}
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="still ran work after 30 minutes"):
+        deployment.rollout()
+    assert _helm_steps_in_cluster(cloud) == []
+    assert cloud.calls.count(["sleep", "10"]) == 180
+    assert _HOLD not in cloud.config_maps
+    assert "the release was not changed" in _rollout_outcome(cloud)["reason"]
+
+
+def test_a_rollout_refuses_while_another_deployment_holds_the_platform(tmp_path: Path) -> None:
+    cloud = _installed(tmp_path)
+    hold = {
+        "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+        "data": {
+            "holder": "deploy, started 2026-12-16T11:50:00+00:00",
+            "expires_at": (_NOW + timedelta(minutes=80)).isoformat(),
+        },
+    }
+    cloud.config_maps[_HOLD] = hold
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="holds the platform"):
+        deployment.rollout()
+    assert _helm_steps_in_cluster(cloud) == []
+    assert cloud.config_maps[_HOLD] is hold
+
+
+def _unfinished(cloud: FakeCloud, status: str) -> None:
+    """Leave the revision of an upgrade to another commit that did not finish."""
+    values = cloud.release_values | {"deployment": {"commit": "c" * 40}}
+    cloud.release.append({"status": status, "description": "gke-rollout", "values": values})
+
+
+@pytest.mark.parametrize(
+    "unfinished",
+    [
+        # An interrupted upgrade.
+        ("pending-upgrade",),
+        # A terminated rollout: its failed upgrade and the rollback that Helm started. The
+        # revision before the last one, Helm's default, is the failed upgrade.
+        ("failed", "pending-rollback"),
+    ],
+)
+def test_a_rollout_rolls_a_pending_release_back_after_the_gateways_stopped(
+    tmp_path: Path, unfinished: tuple[str, ...]
+) -> None:
+    cloud = _installed(tmp_path)
+    deployed = len(cloud.release)
+    for status in unfinished:
+        _unfinished(cloud, status)
+    cloud.gateways = {"hw-gw-a": 1}
+    recorded: list[str] = []
+    upgrade = cloud._helm
+
+    def observed(arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[0] in ("rollback", "upgrade"):
+            recorded.append(cloud.config_maps[_MARKER]["data"]["commit"])
+        return upgrade(arguments)
+
+    cloud._helm = observed  # type: ignore[method-assign]
+    # The function compared the request with the commit that the last deployed revision
+    # runs; Helm did not deploy the commit of the unfinished upgrade.
+    deployment, _ = _roll_out(cloud)
+    assert deployment.rollout() == 0
+    assert _helm_steps_in_cluster(cloud) == ["rollback", "upgrade"]
+    assert cloud.rollbacks == [deployed]
+    assert cloud.index("get pods") < cloud.index("rollback heartwood-platform")
+    # The record names the new commit only once Helm upgraded the release, whose values
+    # are the deployed revision's.
+    assert recorded == [_COMMIT, _COMMIT]
+    assert cloud.release[-1]["values"] == cloud.release_values | {
+        "deployment": {"commit": "f" * 40}
+    }
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == "f" * 40
+
+
+def test_a_rollout_leaves_a_release_whose_removal_started_meanwhile(tmp_path: Path) -> None:
+    cloud = _installed(tmp_path)
+    upgrade = cloud._helm
+
+    def removed(arguments: list[str]) -> Any:  # noqa: ANN401
+        answer = upgrade(arguments)
+        if arguments[0] == "get":
+            # A removal starts after the rollout read the release under the hold.
+            cloud.release[-1]["status"] = "uninstalling"
+        return answer
+
+    cloud._helm = removed  # type: ignore[method-assign]
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="release is uninstalling"):
+        deployment.rollout()
+    assert _helm_steps_in_cluster(cloud) == []
+    assert _HOLD not in cloud.config_maps
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == _COMMIT
+    assert "uninstalling" in _rollout_outcome(cloud)["reason"]
+
+
+def test_a_rollout_fails_when_the_history_of_the_release_cannot_be_read(tmp_path: Path) -> None:
+    cloud = _installed(tmp_path)
+    cloud.failures["history heartwood-platform --output=json"] = _fail("connection refused")
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.SetupError, match="connection refused") as raised:
+        deployment.rollout()
+    # An unreadable history is no refusal of the release, so no reason is recorded.
+    assert not isinstance(raised.value, gke_deployment.RolloutRefusedError)
+    assert _rollout_outcome(cloud)["reason"].startswith("The rollout failed")
+    assert _helm_steps_in_cluster(cloud) == []
+    assert _HOLD not in cloud.config_maps
+
+
+def test_a_rollout_upgrades_over_a_failed_upgrade_without_recording_its_commit(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    _unfinished(cloud, "failed")
+    deployment, _ = _roll_out(cloud)
+    assert deployment.rollout() == 0
+    assert _helm_steps_in_cluster(cloud) == ["upgrade"]
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == "f" * 40
+    # The request for the commit whose upgrade failed is carried out as well.
+    again = _installed(tmp_path)
+    _unfinished(again, "failed")
+    record = _record()
+    record["commit"] = "c" * 40
+    for image in record["images"].values():
+        image["tag"] = "sha-" + "c" * 40
+    deployment, _ = _roll_out(again, record)
+    assert deployment.rollout() == 0
+    assert again.config_maps[_MARKER]["data"]["commit"] == "c" * 40
+
+
+def test_a_rollout_refuses_a_release_without_a_deployed_revision(tmp_path: Path) -> None:
+    cloud = _installed(tmp_path)
+    for entry in cloud.release:
+        entry["status"] = "failed"
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="no deployed revision"):
+        deployment.rollout()
+    assert _helm_steps_in_cluster(cloud) == []
+    assert _HOLD not in cloud.config_maps
+
+
+def test_a_rollout_whose_checks_fail_after_the_upgrade_records_the_commit_the_release_runs(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    cloud.failures["--for=condition=Available"] = _fail("timed out")
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_project.SetupError):
+        deployment.rollout()
+    # Helm upgraded the release, so a commit between the two is older than what runs.
+    data = cloud.config_maps[_MARKER]["data"]
+    assert data["commit"] == "f" * 40
+    assert _rollout_outcome(cloud)["outcome"] == "failed"
+    assert _HOLD not in cloud.config_maps
+
+
+def test_a_terminated_rollout_releases_the_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = _installed(tmp_path)
+    handlers: list[Any] = []
+    upgrade = cloud._helm
+
+    def terminated(arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[0] == "upgrade":
+            # Kubernetes sends SIGTERM while Helm runs; the handler ends the rollout.
+            handlers.append(signal.getsignal(signal.SIGTERM))
+            handlers[0](signal.SIGTERM, None)
+        return upgrade(arguments)
+
+    cloud._helm = terminated  # type: ignore[method-assign]
+    monkeypatch.setenv("HEARTWOOD_ROLLOUT_RECORD", json.dumps(_record()))
+    monkeypatch.setenv("HEARTWOOD_ROLLOUT_OVER", _COMMIT)
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as ended:
+        gke_deployment.main(["rollout"], run=cloud, stream=cloud, sleep=lambda _: None)
+    assert ended.value.code == 143
+    assert _HOLD not in cloud.config_maps
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == _COMMIT
+    assert _rollout_outcome(cloud)["outcome"] == "failed"
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_a_terminated_command_is_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    stopped: list[str] = []
+
+    class Process:
+        def wait(self) -> int:
+            raise SystemExit(143)
+
+        def terminate(self) -> None:
+            stopped.append("terminated")
+
+    monkeypatch.setattr(gke_deployment.subprocess, "Popen", lambda *_, **__: Process())
+    with pytest.raises(SystemExit):
+        gke_deployment.stream_command(["helm", "upgrade"])
+    assert stopped == ["terminated"]
+
+
+def test_a_failed_upgrade_releases_the_hold_and_records_no_detail_of_the_command(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    cloud.failures["upgrade heartwood-platform"] = _fail("secret-looking output of helm")
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_project.SetupError):
+        deployment.rollout()
+    assert _HOLD not in cloud.config_maps
+    data = cloud.config_maps[_MARKER]["data"]
+    assert data["commit"] == _COMMIT
+    assert _rollout_outcome(cloud) == {
+        "commit": "f" * 40,
+        "outcome": "failed",
+        "reason": "The rollout failed; the log of the Job has the detail.",
+    }
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        "",
+        "{",
+        json.dumps({"commit": "f" * 40}),
+        json.dumps({**_record(), "source_ref": "refs/heads/x"}),
+    ],
+)
+def test_a_rollout_needs_a_record_of_images_published_from_main(
+    tmp_path: Path, record: str
+) -> None:
+    cloud = _installed(tmp_path)
+    deployment, _ = _roll_out(cloud, record)
+    with pytest.raises(gke_project.SetupError, match="holds no record of published images"):
+        deployment.rollout()
+    assert cloud.calls == []
+
+
+def test_main_runs_a_rollout_with_the_record_of_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud = _installed(tmp_path)
+    monkeypatch.setenv("HEARTWOOD_ROLLOUT_RECORD", json.dumps(_record()))
+    monkeypatch.setenv("HEARTWOOD_ROLLOUT_OVER", _COMMIT)
+    assert gke_deployment.main(["rollout"], run=cloud, stream=cloud, sleep=lambda _: None) == 0
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == "f" * 40
+    monkeypatch.delenv("HEARTWOOD_ROLLOUT_RECORD")
+    assert gke_deployment.main(["rollout"], run=cloud, stream=cloud, sleep=lambda _: None) == 1
+    assert "holds no record of published images" in capsys.readouterr().err

@@ -92,6 +92,17 @@ variable "pod_pids_limit" {
   }
 }
 
+variable "control_plane_allowlist" {
+  description = "IPv4 address ranges that may connect to the address of the Kubernetes API, such as 203.0.113.0/24. The cluster's nodes are always allowed. Empty allows no other address; the DNS-based endpoint stays reachable with IAM."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for range in var.control_plane_allowlist : can(cidrhost(range, 0)) && can(regex("^[0-9.]+/[0-9]+$", range))])
+    error_message = "control_plane_allowlist must hold IPv4 address ranges in CIDR notation."
+  }
+}
+
 variable "dns_zone" {
   description = "Name of the Cloud DNS zone in the project that holds the platform's records and answers its certificate's DNS-01 challenges. Empty creates no records, service account or certificate."
   type        = string

@@ -129,6 +129,14 @@ jobs:
       - name: Build the LiteLLM proxy image
         if: ${{ !inputs.published-images }}
         run: docker build --tag heartwood-litellm:candidate reference-platform/images/litellm
+      # No stage runs the deployment image, which upgrades a release on GKE. The build and
+      # the start of its command are checked here, before a commit of main publishes it.
+      - name: Build the deployment image
+        if: ${{ !inputs.published-images }}
+        run: |
+          docker build --file reference-platform/images/deployment/Dockerfile \
+            --tag heartwood-deployment:candidate .
+          docker run --rm heartwood-deployment:candidate rollout --help
       - name: Save the images
         if: ${{ !inputs.published-images }}
         run: |

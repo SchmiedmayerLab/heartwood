@@ -20,8 +20,8 @@ the commit in ``deployment.commit``, which the console reports.
 
 A record of images published from main has no ``source_ref`` field. A record of images
 published from another branch names that branch's ref in ``source_ref``. ``push`` and
-``values`` take the ref with ``--source-ref``, which defaults to main, and ``values`` and
-``read_record`` accept a record only from the ref they are given.
+``values`` take the ref with ``--source-ref``, which defaults to main, and ``values``,
+``read_record`` and ``parse_record`` accept a record only from the ref they are given.
 
 Usage: publish_images.py build --commit COMMIT --wheels DIRECTORY
            --gateway-artifacts DIRECTORY --output BUILD
@@ -313,8 +313,13 @@ def read_record(path: Path, ref: str = MAIN) -> dict[str, Any]:
     A record from main has no source_ref field, so a record from another branch is
     accepted only by a call that names that branch.
     """
+    return parse_record(path.read_text(encoding="utf-8"), ref)
+
+
+def parse_record(text: str | bytes, ref: str = MAIN) -> dict[str, Any]:
+    """Check the text of a record as read_record checks a record file, and return the record."""
     ref = source_ref(ref)
-    record = json.loads(path.read_text(encoding="utf-8"))
+    record = json.loads(text)
     required = {"commit", "images", "worker_interpreter"}
     if not isinstance(record, dict) or not required <= set(record) <= {*required, "source_ref"}:
         raise RecordError(

@@ -100,8 +100,29 @@ resource "google_container_cluster" "platform" {
   # below. GKE resolves the minor version to a patch that the release channel offers.
   min_master_version = var.kubernetes_version
 
-  # Nodes have public addresses to pull images from GHCR without Cloud NAT, and the
-  # control plane endpoint accepts authenticated requests from any address.
+  # Nodes have public addresses to pull images from GHCR without Cloud NAT. The control
+  # plane's address accepts connections only from the cluster's nodes and from the ranges
+  # of control_plane_allowlist, without the addresses of other Google Cloud customers.
+  master_authorized_networks_config {
+    gcp_public_cidrs_access_enabled = false
+
+    dynamic "cidr_blocks" {
+      for_each = var.control_plane_allowlist
+
+      content {
+        cidr_block = cidr_blocks.value
+      }
+    }
+  }
+
+  # The DNS-based endpoint accepts a request from any address only with a Google Cloud
+  # credential that holds container.clusters.connect on the cluster, before Kubernetes
+  # authorizes it. The deployment tools and the deployment function use it.
+  control_plane_endpoints_config {
+    dns_endpoint_config {
+      allow_external_traffic = true
+    }
+  }
 
   # The documented removal procedure deletes the cluster with `tofu destroy`.
   deletion_protection = false

@@ -74,6 +74,8 @@ ACCOUNT_NAMES = {
     LIMIT_BUILD: "Heartwood spend limit build",
 }
 SOURCE_LABEL = "heartwood-source"
+# The service account of the deployment function, which starts rollouts in the cluster.
+DEPLOYMENT_FUNCTION = "heartwood-deployment-function"
 OUTPUT = Path("heartwood-gke-credentials.pem")
 TOKEN_CREATOR = "roles/iam.serviceAccountTokenCreator"
 OPERATOR_ROLES = (
