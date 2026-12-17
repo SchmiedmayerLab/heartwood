@@ -1512,8 +1512,10 @@ def test_an_interrupted_session_records_its_refusal_while_the_revoked_workers_cl
     assert worker._plan is not None
     failing = Event()
     failing.set()
+    releases: list[bool] = []
 
     def release_preparation() -> None:
+        releases.append(True)
         if failing.is_set():
             raise RuntimeError("synthetic native client shutdown failure")
 
@@ -1526,7 +1528,8 @@ def test_an_interrupted_session_records_its_refusal_while_the_revoked_workers_cl
         assert _settles(service, "revoked")
         for index in range(3):
             # Every close fails, so the cached service keeps the session's records and
-            # records each refusal; no command is answered as retryable forever.
+            # records each refusal; no command is answered as retryable forever, and the
+            # close is not retried for it.
             command_id = f"pause-while-close-fails-{index}"
             gateway.handle(
                 SessionCommand(
@@ -1546,10 +1549,66 @@ def test_an_interrupted_session_records_its_refusal_while_the_revoked_workers_cl
                 "the revoked worker's run did not settle; continue in a new session"
             )
         assert platform.calls.count("launch") == 1
+        assert len(releases) == 1
     finally:
         failing.clear()
         gateway.stop()
     assert worker.wait_closed(0)
+
+
+def test_an_interrupted_session_replaces_a_service_that_closed_before_its_close_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _open_worker_only(monkeypatch)
+    gateway = configured_gateway(tmp_path, Platform())
+    service = gateway._service("session-worker")
+    backend = service.backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    lease = backend._worker_context().workspace.attempt
+    worker = gateway._worker_sessions[id(service)]
+    backend._event_sink(
+        (BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING, source_event_id="running"),)
+    )
+    release_writer = service.store.release_writer
+    failures: list[bool] = []
+
+    def failing_release_writer() -> None:
+        release_writer()
+        if not failures:
+            failures.append(True)
+            raise RuntimeError("synthetic failure after the service closed")
+
+    monkeypatch.setattr(service.store, "release_writer", failing_release_writer)
+
+    def pause(command_id: str) -> None:
+        gateway.handle(
+            SessionCommand(
+                command_id=command_id,
+                session_id="session-worker",
+                kind=CommandKind.PAUSE,
+                created_at="2026-01-01T00:00:00Z",
+                payload={},
+            )
+        )
+
+    try:
+        lease.fence()
+        assert _settles(service, "revoked")
+        # The close fails after the service closed, so that service records nothing more.
+        with pytest.raises(SessionRecoveryError, match="still closing its earlier worker"):
+            pause("pause-during-failed-close")
+        assert failures
+        assert service.closed
+        assert not worker.close_failed
+        # The next command replaces it, and a service without a backend records the refusal.
+        pause("pause-after-failed-close")
+        assert gateway._services.get("session-worker") is not service
+        outcome = gateway.session_projection(session_id="session-worker").last_command_outcome
+        assert outcome is not None
+        assert (outcome.command_id, outcome.status) == ("pause-after-failed-close", "rejected")
+    finally:
+        gateway.stop()
 
 
 def test_an_audit_export_waits_a_bounded_time_for_a_revoked_worker_to_close(

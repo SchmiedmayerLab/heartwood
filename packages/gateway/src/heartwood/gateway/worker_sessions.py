@@ -313,9 +313,11 @@ class ManagedWorkerSession:
 
     @property
     def close_failed(self) -> bool:
-        """Return whether a requested close ended without closing the session.
+        """Return whether a requested close ended without closing the session's service.
 
-        The session then stays owned until another close succeeds.
+        The service then still owns the session's records and can record commands until
+        another close succeeds. A close that failed after the service itself closed does not
+        count, since that service records nothing more.
         """
         with self._revocation_lock:
             return (
@@ -323,6 +325,7 @@ class ManagedWorkerSession:
                 and self._close_settled.is_set()
                 and self._closer is None
                 and not self._closed.is_set()
+                and not self._service.closed
             )
 
     def wait_closed(self, timeout: float | None = None) -> bool:
