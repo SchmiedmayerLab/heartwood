@@ -72,6 +72,14 @@ run "cluster" {
 
   assert {
     condition = (
+      google_container_node_pool.gpu.name == "gpu-l4-spot"
+      && google_container_node_pool.gpu.node_locations == toset(["us-central1-a"])
+    )
+    error_message = "By default the GPU pool is the spot pool in the cluster's zone."
+  }
+
+  assert {
+    condition = (
       google_container_node_pool.gpu.node_config[0].guest_accelerator[0].type == "nvidia-l4"
       && google_container_node_pool.gpu.node_config[0].guest_accelerator[0].count == 1
     )
@@ -263,6 +271,60 @@ run "pod_pids_limit_range" {
   }
 
   expect_failures = [var.pod_pids_limit]
+}
+
+run "gpu_on_demand_in_zones" {
+  command = plan
+
+  variables {
+    gpu_provisioning = "on-demand"
+    gpu_zones        = ["us-central1-b", "us-central1-c"]
+  }
+
+  assert {
+    condition = (
+      !google_container_node_pool.gpu.node_config[0].spot
+      && google_container_node_pool.gpu.name == "gpu-l4-on-demand"
+      && google_container_node_pool.gpu.location == "us-central1-a"
+      && google_container_node_pool.gpu.node_locations == toset(["us-central1-b", "us-central1-c"])
+    )
+    error_message = "An on-demand GPU pool must add nodes in the given zones of the region."
+  }
+
+  assert {
+    condition     = google_container_node_pool.gpu.autoscaling[0].min_node_count == 0 && google_container_node_pool.gpu.autoscaling[0].max_node_count == 1
+    error_message = "The GPU pool must scale from zero to the bound in each zone."
+  }
+}
+
+run "gpu_provisioning_unknown" {
+  command = plan
+
+  variables {
+    gpu_provisioning = "preemptible"
+  }
+
+  expect_failures = [var.gpu_provisioning]
+}
+
+run "gpu_zone_of_another_region" {
+  command = plan
+
+  variables {
+    gpu_zones = ["us-east1-b"]
+  }
+
+  expect_failures = [var.gpu_zones]
+}
+
+run "gpu_zone_repeated" {
+  command = plan
+
+  variables {
+    gpu_zones = ["us-central1-b", "us-central1-b"]
+  }
+
+  expect_failures = [var.gpu_zones]
 }
 
 run "dns_zone" {

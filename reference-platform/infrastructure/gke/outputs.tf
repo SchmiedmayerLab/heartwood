@@ -20,7 +20,7 @@ output "workload_pool" {
 }
 
 output "gpu_node_pool" {
-  description = "Name of the spot NVIDIA L4 node pool."
+  description = "Name of the NVIDIA L4 node pool."
   value       = google_container_node_pool.gpu.name
 }
 

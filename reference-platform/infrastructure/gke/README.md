@@ -17,7 +17,7 @@ It holds every cloud-specific setting of that deployment.
 ## Deploy
 
 > [!WARNING]
-> The deployment creates billable resources: the cluster with its management fee, the system node and its disks, the reserved address, the load balancer and, while a GPU task runs, a spot NVIDIA L4 node.
+> The deployment creates billable resources: the cluster with its management fee, the system node and its disks, the reserved address, the load balancer and, while a GPU task runs, an NVIDIA L4 node.
 > Remove the deployment when it is not in use.
 
 In a project that [Project Setup](#project-setup) prepared, from the repository root:
@@ -83,6 +83,29 @@ For repeated test deployments, `--staging-certificate` requests the certificate 
 A later deployment without `--dns-zone` removes the records and the DNS-01 service account, and leaves cert-manager, its ClusterIssuers and the Certificate `heartwood-public` in the cluster until the removal.
 
 Without a DNS zone, the console host and the session domain come from `--values`, the listeners present certificates of the platform CA, and the operator points those names at the printed address.
+
+### GPU Nodes
+
+The GPU node pool adds spot nodes in the cluster's zone by default.
+The OpenTofu variable `gpu_provisioning` selects `spot` or `on-demand` nodes, and `gpu_zones` lists the zones of the region in which the pool may add nodes.
+`gpu_node_count_max` bounds the pool's nodes in each of its zones.
+The deployment tool passes its environment to OpenTofu, so each `deploy` sets these variables as `TF_VAR_` environment variables:
+
+```bash
+TF_VAR_gpu_provisioning=on-demand TF_VAR_gpu_zones='["us-central1-a","us-central1-b"]' \
+  python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
+  --images values-published.yaml --values deployment.yaml
+```
+
+A `deploy` without them plans the default pool again.
+A change of the provisioning model replaces the pool, `gpu-l4-spot` or `gpu-l4-on-demand`, which has no node while no GPU task runs.
+`gpu.nodeSelector` in `values-gke.yaml` selects the pool's nodes by their accelerator label, so GPU tasks run on the pool with either provisioning model.
+
+Each GPU task runs in one zone.
+Its workspace claim uses the StorageClass `standard-rwo`, which creates the Persistent Disk once the first pod that uses the claim is scheduled, in the zone of that pod's node.
+That pod is the task's worker, and the task's executor runs on the worker's node because of its required pod affinity.
+Different tasks can run in different zones.
+The worker's Job does not retry, so a worker that a spot preemption stops ends its task instead of starting again in another zone.
 
 ## Suspend and Resume
 
@@ -261,7 +284,7 @@ The Compute Engine and Kubernetes Engine APIs stay enabled, because other resour
 
 - OpenTofu 1.13 or later, the Google Cloud CLI (`gcloud`) with `gke-gcloud-auth-plugin`, Python 3.12 or later, and OpenSSL.
 - For the deploy and remove commands also kubectl, Helm, bash, curl and jq.
-- An existing Google Cloud project that is linked to a billing account, with quota for one spot NVIDIA L4 GPU in the chosen region.
+- An existing Google Cloud project that is linked to a billing account, with quota for one NVIDIA L4 GPU in the chosen region, spot by default or on-demand, as [GPU Nodes](#gpu-nodes) describes.
 - For the project setup, a `gcloud` sign-in of your own account with Owner, or with Editor and Project IAM Admin, on that project, without service account impersonation. No role on the billing account is needed.
 - For the deploy and remove commands, the credentials that [Credentials](#credentials) describes.
 
@@ -402,7 +425,7 @@ A notification is accepted for 30 minutes after it was sent and its invocation c
 | DNS | kube-dns without NodeLocal DNSCache; the platform's network policies allow DNS to the pods labelled `k8s-app=kube-dns`, and with the cache a pod under an egress policy cannot resolve names |
 | Workload identity | Workload Identity pool `PROJECT.svc.id.goog`; node pools expose the GKE metadata server to pods |
 | System node pool | `t2d-standard-8` nodes. Their cores start a worker within the gateway's 30-second limit for its first check, which `e2-standard-4` nodes did not. A batch task's executor has to fit on the node of its worker, which a four-core node that also runs the platform did not allow. The pool is autoscaled from one to three; the pool is created without nodes and receives its first node from the autoscaler within a few minutes |
-| GPU node pool | `g2-standard-8` spot nodes with one NVIDIA L4 GPU each, autoscaled from zero to one; GKE installs the driver, and on the Ubuntu image with Secure Boot GKE installed it and `nvidia-smi` reported an NVIDIA L4; the pool taints its nodes with `nvidia.com/gpu=present:NoSchedule`; the worker and the executor of a GPU task both run on one node of the pool, because they share the task's ReadWriteOnce workspace claim. An executor that does not fit on its worker's node waits there, and the autoscaler cannot help, because a new node does not satisfy the affinity. With `gpu_node_count_max` above 1, the worker of a second GPU task can land on a node whose GPU is in use, and its executor then waits for that GPU. Spot capacity is per zone: an attempt to create a spot L4 node in the cluster's zone has failed because the zone had no capacity, and the pool then stays without a node until capacity returns |
+| GPU node pool | `g2-standard-8` nodes with one NVIDIA L4 GPU each, spot by default or on-demand, in the cluster's zone by default or in the zones of `gpu_zones`, autoscaled from zero to one in each zone, as [GPU Nodes](#gpu-nodes) describes; GKE installs the driver, and on the Ubuntu image with Secure Boot GKE installed it and `nvidia-smi` reported an NVIDIA L4; the pool taints its nodes with `nvidia.com/gpu=present:NoSchedule`; the worker and the executor of a GPU task both run on one node of the pool, because they share the task's ReadWriteOnce workspace claim. An executor that does not fit on its worker's node waits there, and the autoscaler cannot help, because a new node does not satisfy the affinity. With `gpu_node_count_max` above 1, the worker of a second GPU task can land on a node whose GPU is in use, and its executor then waits for that GPU. Spot capacity is per zone: an attempt to create a spot L4 node in the cluster's zone has failed because the zone had no capacity, and the pool then stays without a node until capacity returns |
 | Pod process limit | The kubelet of both node pools limits each pod to `pod_pids_limit` processes, 4096 by default |
 | Gateway address | Reserved regional external address `CLUSTER-gateway`, which the load balancer of the Envoy Gateway data plane uses; `install-prerequisites.sh --load-balancer` gives it to the data plane Service |
 | DNS records | With `dns_zone`, A records in that Cloud DNS zone for `dns_name`, `id.<dns_name>` and `*.sessions.<dns_name>`, each with the Gateway address |

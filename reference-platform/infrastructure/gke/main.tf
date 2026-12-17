@@ -5,8 +5,8 @@
 # SPDX-License-Identifier: MIT
 
 # Zonal GKE Standard cluster for the reference platform: Dataplane V2 enforces
-# NetworkPolicy, Workload Identity replaces node credentials for workloads, and a
-# spot NVIDIA L4 node pool scales from zero for GPU jobs.
+# NetworkPolicy, Workload Identity replaces node credentials for workloads, and an
+# NVIDIA L4 node pool of spot or on-demand nodes scales from zero for GPU jobs.
 
 resource "google_project_service" "required" {
   for_each = toset(["compute.googleapis.com", "container.googleapis.com"])
@@ -156,9 +156,13 @@ resource "google_container_node_pool" "system" {
 }
 
 resource "google_container_node_pool" "gpu" {
-  name     = "gpu-l4-spot"
+  name     = "gpu-l4-${var.gpu_provisioning}"
   cluster  = google_container_cluster.platform.id
   location = var.zone
+  # The pool may add nodes in other zones of the region. A GPU task's workspace claim is
+  # provisioned in the zone of the node that its worker is scheduled to, and the task's
+  # executor runs on that node.
+  node_locations = length(var.gpu_zones) > 0 ? var.gpu_zones : [var.zone]
 
   # Nodes start only after their service account holds the node role.
   depends_on = [google_project_iam_member.nodes]
@@ -180,7 +184,7 @@ resource "google_container_node_pool" "gpu" {
     machine_type = var.gpu_machine_type
     # The sandbox needs Landlock, which the kernel of Container-Optimized OS does not have.
     image_type      = "UBUNTU_CONTAINERD"
-    spot            = true
+    spot            = var.gpu_provisioning == "spot"
     service_account = google_service_account.nodes.email
     oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
 

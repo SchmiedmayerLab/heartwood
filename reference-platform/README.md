@@ -1000,7 +1000,7 @@ The network policies and the admission policy select pods by the role labels `he
 For each task, the server creates the worker Job from `files/funnel/worker-job.yaml`, the workspace claim `<task>-workspace` and the Secret `funnel-worker-credential-<task>`, which only that worker Job mounts.
 The worker creates the executor Job from `files/funnel/executor-job.yaml`: the task image as the only container, as `funnel-executor` without a token, with `hostUsers: false`, the task's CPU and memory as requests and limits, and the workspace claim.
 Funnel sets the executor container's `nvidia.com/gpu` request and limit to the GPU count admitted by the job service.
-For a positive count in a GPU-entitled project, the worker and executor templates add the toleration for `nvidia.com/gpu=present:NoSchedule` and the node selector `gpu.nodeSelector`, which `values-gke.yaml` sets to the labels of the spot NVIDIA L4 node pool.
+For a positive count in a GPU-entitled project, the worker and executor templates add the toleration for `nvidia.com/gpu=present:NoSchedule` and the node selector `gpu.nodeSelector`, which `values-gke.yaml` sets to the accelerator label of the NVIDIA L4 node pool.
 Funnel passes the validated GPU count to both templates.
 CPU tasks receive no GPU toleration and no node selector.
 The worker and the executor of a task share its ReadWriteOnce workspace claim, so the executor template requires the node of the task's worker pod through a pod affinity on its role and task labels.
