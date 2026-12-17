@@ -27,16 +27,16 @@ volumes and waits until every persistent volume is gone, removes the prerequisit
 the load balancer, and destroys the OpenTofu resources. An inventory of the project then
 shows that no cluster, VM, disk, address or forwarding rule of the deployment is left.
 
-``suspend`` shows the project's resources with their cost and asks before it removes every
-node of the cluster: it disables autoscaling of every node pool, then resizes the pools'
-managed instance groups to zero through Compute Engine, as the spend limit function resizes
-them, waits until the groups
-hold no instance, and ends with an inventory that shows no VM of the cluster. The
-cluster, its volumes and its Kubernetes objects stay. ``resume`` shows the cost of the
-running deployment and asks before it enables autoscaling of each node pool again with
-the bounds of the OpenTofu state. It waits for a ready node, resizes the instance groups
-of the pools with a lower bound above zero to that bound when no node joins in time, and
-waits until the platform is healthy, as ``deploy`` does.
+``suspend`` shows the project's resources with their cost and asks before it removes
+every node of the cluster: it disables autoscaling of every node pool, then resizes the
+pools' managed instance groups to zero through Compute Engine, as the spend limit
+function resizes them, waits until the groups hold no instance, and ends with an
+inventory that shows no VM of the cluster. The cluster, its volumes and its Kubernetes
+objects stay. ``resume`` shows the cost of the running deployment and asks before it
+enables autoscaling of each node pool again with the bounds of the OpenTofu state. It
+waits for a ready node, resizes the instance groups of the pools with a lower bound above
+zero to that bound when no node joins in time, and waits until the platform is healthy,
+as ``deploy`` does.
 
 Every command can be run again after an interruption and continue from the state they
 find. They run ``tofu``, ``gcloud``, ``kubectl``, ``helm`` and ``bash`` with the

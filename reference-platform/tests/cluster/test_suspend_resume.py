@@ -580,7 +580,8 @@ def test_the_approved_command_does_not_run_again(suspension: Suspension) -> None
         status, answer = server.api(
             "POST", f"/sessions/{server.conversation}/commands", body, max_time=120
         )
-        return None if status == 409 else (status, answer)
+        retryable = status == 409 and "retry" in json.dumps(answer)
+        return None if retryable else (status, answer)
 
     status, answer = poll("the answer to the second approval", answered, timeout=300)
     assert status == 200, answer
