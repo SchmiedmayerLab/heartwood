@@ -717,7 +717,7 @@ class _SessionReduction:
     worker_attempts: set[str] = field(default_factory=set)
     worker_revoked: bool = False
     worker_interrupted: bool = False
-    """The current worker was revoked during a run, which no worker can continue."""
+    """The current worker was revoked with a run, pause or review that no worker can continue."""
     # Cumulative usage reported by the current worker, and the sum left by replaced ones.
     attempt_usage: dict[str, ProjectionUsage] = field(default_factory=dict)
     replaced_usage: dict[str, ProjectionUsage] = field(default_factory=dict)
@@ -740,12 +740,10 @@ def _reduce_session(
         if reduce_event is not None:
             reduce_event(reduction, event)
     activity = reduction.session.activity()
-    # A replacement worker starts a new conversation, so the run of a revoked worker ends
-    # there: it reads as an error, and its unfinished actions have an unknown outcome.
-    reduction.worker_interrupted = (
-        reduction.worker_revoked
-        and _run_lifecycle(activity, recoverable=reduction.recoverable) == SessionLifecycle.RUNNING
-    )
+    # A replacement worker starts a new conversation, so a run, pause or review that a
+    # revoked worker left open ends there: it reads as an error, and its unfinished actions
+    # have an unknown outcome.
+    reduction.worker_interrupted = reduction.worker_revoked and not activity.settled
     lifecycle_error_recoverable = reduction.recoverable
     run_status = _run_lifecycle(activity, recoverable=lifecycle_error_recoverable)
     _settle_actions(reduction, activity, run_status)

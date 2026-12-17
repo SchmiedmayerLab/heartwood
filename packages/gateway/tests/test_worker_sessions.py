@@ -49,7 +49,11 @@ from heartwood.gateway._openhands_sdk import (
     OpenHandsSdkError,
     WorkerConversationContext,
 )
-from heartwood.gateway._session_projection import SessionProjection, project_session
+from heartwood.gateway._session_projection import (
+    SessionLifecycle,
+    SessionProjection,
+    project_session,
+)
 from heartwood.gateway._worker_events import AdmittedWorkerWorkspace
 from heartwood.gateway.worker_sessions import WorkerSessionPlan, WorkerSessionRequest
 from heartwood.schemas import PolicyProfile
@@ -1274,6 +1278,22 @@ def test_revoked_worker_with_open_work_reports_why_no_replacement_starts(
         refused = gateway.session_projection(session_id="session-worker")
         assert refused.researcher_notice is not None
         assert expected in refused.researcher_notice.detail
+        # No worker continues the revoked worker's work, and nothing offers to continue it.
+        assert refused.lifecycle.status == SessionLifecycle.ERROR
+        assert refused.available_commands == ()
+        assert refused.pending_approval is None
+        gateway.handle(
+            SessionCommand(
+                command_id=f"chat-after-revocation-{left}",
+                session_id="session-worker",
+                kind=CommandKind.CHAT,
+                created_at="2026-01-01T00:00:00Z",
+                payload={"prompt": "Continue."},
+            )
+        )
+        assert platform.calls.count("launch") == 1
+        events = service.store.read_events()
+        assert not [event for event in events if event.kind == EventKind.ACTION_DISPATCH_STARTED]
     finally:
         gateway.stop()
 
