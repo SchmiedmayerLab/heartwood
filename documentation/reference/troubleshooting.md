@@ -434,7 +434,7 @@ A session whose earlier worker was revoked shows "A new worker replaced the earl
 The replacement does not remember the earlier conversation and starts with an empty sandbox workspace; restate the context it needs.
 The earlier worker's unfinished tasks are shown as superseded, and its model usage is listed as "Earlier Workers" and included in the session total.
 A session is refused instead while its earlier worker left an unsettled run, an unended pause, an action awaiting review, an unrecoverable outcome, or a non-terminal outside operation or result release; the session shows "New Worker Unavailable" with the reason.
-When the earlier worker left a run, a pause or a review open, the session's status also reads "Session Recovery Required", its unfinished actions show an unknown outcome, and it accepts no command other than the withdrawal of a retained outside approval.
+When the earlier worker left a run, a pause or a review open, the session's status also reads "Session Recovery Required", the actions it had started show an unknown outcome, an action that still awaited review can no longer be decided, and it accepts no command other than the withdrawal of a retained outside approval.
 Review the session's Activity & audit, check in the project whether an action with an unknown outcome took effect before you ask for it again, withdraw a retained outside approval you no longer want, and continue in a new session.
 
 ## Action Review Mode

@@ -1137,7 +1137,11 @@ class SessionGateway:
             ):
                 # A session that cannot continue is never given a worker: a refusal, and the
                 # withdrawal it still admits, which sends nothing, are recorded by its cached
-                # service or by a service without a backend.
+                # service or by a service without a backend. An earlier worker's service that
+                # is still closing holds the session's records, so the command waits for it.
+                self._settle_releases_locked()
+                if command.session_id in self._releasing:
+                    raise _SessionReleasingError(command.session_id)
                 return self._handle_stored_command(
                     command,
                     unavailable_reason=_unrecoverable_refusal(
@@ -3043,10 +3047,11 @@ class SessionGateway:
     def _worker_revoked(self, session_id: str) -> bool:
         """Return whether the session's cached service holds only a revoked worker attempt.
 
-        Such a service refuses every command, so the next command replaces it before any
-        other check, and the new service may admit a replacement worker; a read alone does
-        not. When the revoked worker left work that no replacement can continue, the command
-        is refused for that reason by a service without a backend.
+        Such a service refuses every command, so the next command replaces it before the
+        gateway checks whether the session can continue, and the new service may admit a
+        replacement worker; a read alone does not. When the revoked worker left a run, a
+        pause or a review open, or the session recorded an unrecoverable outcome, a service
+        without a backend records the command, and its refusal names that work.
         """
         service = self._services.get(session_id)
         worker = None if service is None else self._worker_sessions.get(id(service))

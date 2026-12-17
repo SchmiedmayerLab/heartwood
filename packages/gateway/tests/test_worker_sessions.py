@@ -1224,6 +1224,55 @@ def test_revoked_worker_is_replaced_by_the_next_command_without_a_restart(
     assert platform.calls.count("revoke") == 2
 
 
+def test_a_command_to_an_interrupted_session_waits_for_the_revoked_worker_to_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _open_worker_only(monkeypatch)
+    monkeypatch.setattr("heartwood.gateway._gateway._RELEASE_WAIT_SECONDS", 0.2)
+    platform = Platform()
+    gateway = configured_gateway(tmp_path, platform)
+    service = gateway._service("session-worker")
+    backend = service.backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    lease = backend._worker_context().workspace.attempt
+    worker = gateway._worker_sessions[id(service)]
+    assert worker._plan is not None
+    release = Event()
+    worker._plan = replace(worker._plan, release_preparation=lambda: release.wait(10) and None)
+    backend._event_sink(
+        (BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING, source_event_id="running"),)
+    )
+    pause = SessionCommand(
+        command_id="pause-after-revocation",
+        session_id="session-worker",
+        kind=CommandKind.PAUSE,
+        created_at="2026-01-01T00:00:00Z",
+        payload={},
+    )
+    try:
+        lease.fence()
+        assert _settles(service, "revoked")
+        # The revoked worker's service still holds the session's records while it closes,
+        # so the command is refused as retryable instead of opening them a second time.
+        with pytest.raises(SessionRecoveryError, match="still closing its earlier worker"):
+            gateway.handle(pause)
+        assert bool(service.store.owns_writer)
+        release.set()
+        assert worker.wait_closed(10)
+        gateway.handle(pause)
+        assert backend._closed
+        outcome = gateway.session_projection(session_id="session-worker").last_command_outcome
+        assert outcome is not None
+        assert (outcome.command_id, outcome.status) == ("pause-after-revocation", "rejected")
+        assert outcome.message == (
+            "the revoked worker's run did not settle; continue in a new session"
+        )
+    finally:
+        release.set()
+        gateway.stop()
+
+
 @pytest.mark.parametrize("left", ["run", "review"])
 def test_revoked_worker_with_open_work_reports_why_no_replacement_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: str
