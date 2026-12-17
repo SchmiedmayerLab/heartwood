@@ -900,6 +900,13 @@ class Deployment:
         )
         return group
 
+    def _target_size(self, zone: str, name: str) -> int:
+        """Return the target size of an instance group; one without it fails the command."""
+        group = self._group(zone, name)
+        if "targetSize" not in group:
+            raise SetupError(f"The instance group {name} reports no target size")
+        return int(group["targetSize"])
+
     def _resize(self, zone: str, name: str, size: int) -> None:
         self._streamed(
             "gcloud",
@@ -937,7 +944,7 @@ class Deployment:
             if attempt:
                 self.sleep(10)
             for zone, name in list(remaining):
-                if int(self._group(zone, name).get("targetSize", 0)) != 0:
+                if self._target_size(zone, name) != 0:
                     raise SetupError(f"The target size of the instance group {name} was raised")
                 instances = self.gcloud.json(
                     "compute",
@@ -971,7 +978,7 @@ class Deployment:
             pool
             for pool in pools
             if (pool.get("autoscaling") or {}).get("enabled")
-            or any(int(self._group(*group).get("targetSize", 0)) for group in _groups(pool))
+            or any(self._target_size(*group) for group in _groups(pool))
         ]
         show_cost(options.project, self.gcloud, self.out)
         self.out("")
@@ -1105,7 +1112,7 @@ class Deployment:
         if not self._has_node(context, NODE_WAIT_ATTEMPTS):
             for pool, (low, _) in bounds.items():
                 for zone, group in _groups(pools[pool]):
-                    if low and int(self._group(zone, group).get("targetSize", 0)) < low:
+                    if low and self._target_size(zone, group) < low:
                         self.out(f"No node joined; the instance group {group} is resized to {low}.")
                         self._resize(zone, group, low)
             if not self._has_node(context, NODE_WAIT_ATTEMPTS):

@@ -106,8 +106,11 @@ class FakeCloud:
         # is enabled, and the instance listings that still show a removed instance.
         self.autoscaler_adds = True
         self.removal_listings = 0
-        # A pool whose target size something raises again after a resize to zero.
+        # A pool whose target size something raises again after a resize to zero, whether
+        # a resized group's instances join the cluster, and whether groups report a size.
         self.raised_pool = ""
+        self.nodes_join = True
+        self.sizes_reported = True
 
     def handshake(self, address: str, host: str, verify: bool) -> str:
         """Answer a TLS handshake with the data plane once its load balancer exists."""
@@ -276,12 +279,15 @@ class FakeCloud:
         assert _flag(arguments, "project") == _PROJECT
         (pool,) = [item for key, item in self.pools.items() if _group_name(key) == name]
         if verb == "describe":
-            return _ok(json.dumps({"name": name, "targetSize": pool["target"]}))
+            group = {"name": name, "targetSize": pool["target"]}
+            if not self.sizes_reported:
+                del group["targetSize"]
+            return _ok(json.dumps(group))
         if verb == "resize":
             pool["target"] = int(_flag(arguments, "size"))
             if _group_name(self.raised_pool) == name:
                 pool["target"] = 1
-            if pool["target"] or not self.removal_listings:
+            if (pool["target"] or not self.removal_listings) and self.nodes_join:
                 pool["instances"] = pool["target"]
             return _ok()
         if verb == "list-instances":
@@ -1316,3 +1322,26 @@ def test_main_runs_the_suspension_without_a_question_with_yes(tmp_path: Path) ->
     )
     assert status == 0
     assert all(pool["instances"] == 0 for pool in cloud.pools.values())
+
+
+def test_a_resumption_without_a_node_after_the_resize_fails(tmp_path: Path) -> None:
+    cloud = _suspended(tmp_path)
+    cloud.autoscaler_adds = False
+    cloud.nodes_join = False
+    with pytest.raises(
+        gke_project.SetupError, match=f"No node of the cluster {_CLUSTER} became ready"
+    ):
+        _run(cloud, tmp_path, "resume")
+    # The platform's health is not checked without a node.
+    assert not [call for call in cloud.commands("kubectl") if "rollout status" in call]
+
+
+@pytest.mark.parametrize("command", ["suspend", "resume"])
+def test_an_instance_group_without_a_target_size_fails_the_command(
+    tmp_path: Path, command: str
+) -> None:
+    cloud = _suspended(tmp_path) if command == "resume" else _deployed(tmp_path)
+    cloud.autoscaler_adds = False
+    cloud.sizes_reported = False
+    with pytest.raises(gke_project.SetupError, match="reports no target size"):
+        _run(cloud, tmp_path, command)
