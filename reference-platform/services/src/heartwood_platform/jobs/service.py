@@ -272,11 +272,20 @@ def _attempt_times(previous: AttemptTimes, view: TesTaskView, now: datetime) -> 
 
 
 def _run_seconds(record: Operation) -> int:
-    """Sum attempt durations, closing only the last open attempt at termination or loss."""
+    """Sum attempt durations, closing only the last open attempt at termination or loss.
+
+    The executor reported no end of an open attempt, so it ends when the service observed
+    the termination or the loss, and no later than the task's start plus its run time
+    limit. The observation of a lost task can lie long after the task stopped, as when the
+    records are restored into a new cluster.
+    """
     elapsed = timedelta()
     for index, (start, end) in enumerate(record.attempts):
         if end is None and index == len(record.attempts) - 1:
             end = record.ended_at
+            if end is not None and record.started_at is not None:
+                limit = timedelta(seconds=record.max_runtime_seconds)
+                end = min(end, record.started_at + limit)
         if start is not None and end is not None and end > start:
             elapsed += end - start
     return math.ceil(elapsed.total_seconds())

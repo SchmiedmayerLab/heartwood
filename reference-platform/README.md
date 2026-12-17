@@ -956,7 +956,7 @@ The service reserves a project's compute budget through the `JobBudgets` interfa
 The job service authenticates with its service account and reserves the full compute price of the task's run time limit before it submits the task to the executor.
 Settlement sums the durations of individual TES attempts, excluding gaps between retries, and rounds the total up once to whole seconds.
 The service saves attempt timestamps on each observation. A running observation supplies a missing start, and a later executor timestamp supersedes it.
-A queued cancellation without a start incurs zero. If the task disappears, the service uses the time it observed the loss to close the last open attempt.
+A queued cancellation without a start incurs zero. If the task disappears, the service uses the time it observed the loss to close the last open attempt, and no later time than the task's start plus its run time limit.
 The ledger charges those seconds at the unit price and seconds per pricing unit saved at admission, rounds the charge up to six decimal places, and releases the unused reservation.
 The ledger records its denomination, including whether it is a currency or allocation unit. Restarting it requires a price sheet in that same denomination.
 Repeated requests for the same operation preserve its original reservation or settlement.

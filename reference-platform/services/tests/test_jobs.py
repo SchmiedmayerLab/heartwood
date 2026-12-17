@@ -1296,3 +1296,54 @@ def test_loss_after_restart_settles_only_observed_attempt_intervals(tmp_path: Pa
             assert balance.spent == Decimal("0.006")
             assert balance.revision == held.revision + 1
             restarted.now += timedelta(seconds=60)
+
+
+def test_a_task_lost_long_after_it_stopped_is_charged_to_its_run_time_limit_at_most(
+    tmp_path: Path,
+) -> None:
+    jobs = Jobs(tmp_path)
+    args = {"project_id": "demo", "operation_id": "op-1"}
+    with TestClient(jobs.app) as client:
+        jobs.observe(client, "create_task", task())
+        jobs.now = _START + timedelta(seconds=30)
+        jobs.executors["demo"].advance(
+            "task-0000",
+            "RUNNING",
+            TesTaskLog(start_time=(_START + timedelta(seconds=20)).isoformat()),
+        )
+        assert jobs.observe(client, "get_task", args).status == "running"
+    # The records are restored into a new cluster days later, whose executor has no task.
+    restored = Jobs(tmp_path)
+    restored.now = _START + timedelta(days=3)
+    restored.service.reconcile("demo")
+    with TestClient(restored.app) as client:
+        observed = restored.observe(client, "get_task", args)
+    assert observed.status == "failed"
+    assert "The executor no longer has the task." in observed.limitations
+    assert any("0.18 USD for 600 seconds of run time" in item for item in observed.limitations)
+    balance = restored.control.ledger.balances("demo")[0]
+    assert (balance.reserved, balance.spent) == (Decimal(0), Decimal("0.18"))
+
+
+def test_a_lost_retry_is_charged_within_the_run_time_limit_of_the_task(tmp_path: Path) -> None:
+    jobs = Jobs(tmp_path)
+    args = {"project_id": "demo", "operation_id": "op-1"}
+    with TestClient(jobs.app) as client:
+        jobs.observe(client, "create_task", task())
+        jobs.now = _START + timedelta(seconds=400)
+        jobs.executors["demo"].advance(
+            "task-0000",
+            "RUNNING",
+            TesTaskLog(
+                start_time=_START.isoformat(),
+                end_time=(_START + timedelta(seconds=300)).isoformat(),
+            ),
+            TesTaskLog(start_time=(_START + timedelta(seconds=350)).isoformat()),
+        )
+        assert jobs.observe(client, "get_task", args).status == "running"
+        del jobs.executors["demo"].tasks["task-0000"]
+        jobs.now = _START + timedelta(days=3)
+        observed = jobs.observe(client, "get_task", args)
+    # 300 seconds of the first attempt, and the second from 350 to the limit at 600.
+    assert any("for 550 seconds of run time" in item for item in observed.limitations)
+
