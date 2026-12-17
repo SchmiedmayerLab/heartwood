@@ -61,6 +61,7 @@ from heartwood_platform.control.registry import NotAMemberError, Project, Regist
 from heartwood_platform.control.requests import RequestLimits, Requests
 from heartwood_platform.control.researchers import read_key, researcher_id
 from heartwood_platform.control.sessions import ProvisionedSession, Sessions, SessionSettings
+from heartwood_platform.control.update_hold import UpdateHold
 from httpx2 import Response
 from starlette.testclient import TestClient
 from test_gateway_certificates import issuer_directory, synthetic_authority
@@ -267,6 +268,9 @@ class Platform:
             ),
             gateways=pods,
             limits=project_limits,
+            update_hold=UpdateHold(
+                Kubernetes(self.kubernetes.client()), "heartwood-platform", clock=lambda: _NOW
+            ).held,
         )
         self.journal = Journal(directory / "control.sqlite3")
         # The time of platform requests, invitations and session projections.
@@ -605,9 +609,17 @@ def test_deletion_before_key_creation_blocks_reservation_and_provisioning_on_rel
     assert response.status_code == 503
     assert "the session is being deleted" in response.text
     assert platform.ledger.held(holder) is None
-    # The proposal and its confirmation each observe the gateway incarnation.
+    # The proposal and its confirmation each observe the gateway incarnation, and the
+    # launch reads the update hold before it prepares anything; it ends before the
+    # second reading.
     pod = f"/api/v1/namespaces/heartwood-sessions/pods/hw-gw-{session}"
-    assert platform.kubernetes.calls == [*kubernetes_calls, ("GET", pod), ("GET", pod)]
+    hold = "/api/v1/namespaces/heartwood-platform/configmaps/heartwood-update-hold"
+    assert platform.kubernetes.calls == [
+        *kubernetes_calls,
+        ("GET", pod),
+        ("GET", pod),
+        ("GET", hold),
+    ]
 
 
 def test_keycloak_failure_is_reported_as_an_unavailable_component(

@@ -859,8 +859,11 @@ def activity_listener_openapi(*, api_version: str | None = None) -> dict[str, An
             "/platform/drain": {
                 "post": {
                     "operationId": "post_platform_drain",
-                    "summary": "Close command and model transfer admission if the gateway is idle",
+                    "summary": "Close command and model transfer admission if nothing runs",
                     "description": (
+                        "An idle request drains a gateway that is idle under the project's "
+                        "limits, and an update request one in which no work runs that a "
+                        "stop would end. "
                         "The check and the close are one step. A session command or the "
                         "start of a model download, import or bundle transfer that arrives "
                         "meanwhile waits for the answer; after drained it is refused with "

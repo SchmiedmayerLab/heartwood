@@ -191,6 +191,7 @@ The control service checks each running gateway's [activity report](../operate/p
 Before a stop it asks the gateway to drain, and a `busy` answer defers an idle stop; at the maximum duration the gateway stops after a bounded drain grace whatever it answers.
 The gateway's manifest names the end of the maximum duration, so the researcher's interfaces show a notice before it.
 Each stop is a `session.stop` journal entry with the platform as actor.
+While a deployment holds the platform for an update, the control service launches no session and stops each gateway in which no command, agent turn, outside submission or model transfer runs; the session's volume stays, and the researcher launches the session again after the update.
 After a restart the control service applies the Services and routes of running gateways again and leaves their pods running.
 
 ### Token Exchange

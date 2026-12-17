@@ -1,0 +1,57 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+"""The update hold, with which a deployment announces an update of the platform.
+
+A deployment creates the ConfigMap ``heartwood-update-hold`` in the control service's
+namespace before it changes the release, and deletes it afterwards. Its ``expires_at``
+bounds the hold, so a deployment that stopped without deleting it holds nothing back
+for longer. While the hold is in force, the control service launches no session, and
+stops each gateway that answers a drain for an update, with the session's volume kept.
+
+A ConfigMap whose ``expires_at`` cannot be read is in force until it is deleted. A hold
+that cannot be read from the Kubernetes API fails the launch or the sweep that asked.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime
+
+from heartwood_platform.common.kubernetes import Kubernetes
+
+_LOGGER = logging.getLogger(__name__)
+
+NAME = "heartwood-update-hold"
+
+
+class UpdateHold:
+    """Reads whether a deployment holds the platform for an update."""
+
+    def __init__(
+        self,
+        kubernetes: Kubernetes,
+        namespace: str,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        """Read the hold of the control service's ``namespace``."""
+        self._kubernetes = kubernetes
+        self._namespace = namespace
+        self._clock = clock
+
+    def held(self) -> bool:
+        """Return whether the hold exists and has not expired."""
+        hold = self._kubernetes.get("ConfigMap", NAME, self._namespace)
+        if hold is None:
+            return False
+        try:
+            expires = datetime.fromisoformat(hold["data"]["expires_at"])
+            return self._clock() < expires
+        except (KeyError, TypeError, ValueError):
+            # A time without an offset cannot be compared and counts as unreadable.
+            _LOGGER.warning("the update hold names no expiry and stays in force until deleted")
+            return True

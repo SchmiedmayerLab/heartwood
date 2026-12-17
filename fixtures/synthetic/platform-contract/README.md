@@ -71,7 +71,7 @@ A control service test checks that it matches what the reference platform builds
 ## Activity and Drain
 
 `gateway-activity.idle.json` is an activity report of a gateway idle for 90 minutes, and `gateway-activity.review.json` one whose only activity is a review open for 29 hours.
-`gateway-drain-request.json` carries a one-hour idle limit and a one-day review limit; `gateway-drain.drained.json` and `gateway-drain.busy.json` are the two kinds of answer.
+`gateway-drain-request.json` is an idle drain with a one-hour idle limit and a one-day review limit, and `gateway-drain-request.update.json` is a drain for a platform update; `gateway-drain.drained.json` and `gateway-drain.busy.json` are the two kinds of answer.
 A gateway test produces the idle report and the drained answer from a gateway with a fixed clock, and the schema tests validate every example.
 
 ```bash

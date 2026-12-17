@@ -14,7 +14,10 @@ its activity listener over mutual TLS and asks the gateway to drain before it st
   answers ``drained``; ``busy`` keeps it running;
 - a gateway that reached the project's maximum session duration is asked to drain and
   stopped once it answers ``drained`` or the drain grace has passed, whatever it reports;
-- a gateway whose pod failed or exited is stopped at once.
+- a gateway whose pod failed or exited is stopped at once;
+- while a deployment holds the platform for an update, a gateway is stopped after it
+  answers ``drained`` to a drain for an update, which only work that a stop would end
+  keeps busy, and a gateway whose container never started is stopped at once.
 
 A gateway whose listener does not answer is not stopped for idleness, and neither is one
 launched within the idle limit; the maximum duration still applies, also to a pod that
@@ -44,7 +47,7 @@ from heartwood_platform.control.registry import Session
 
 _LOGGER = logging.getLogger(__name__)
 
-StopReason = Literal["idle", "review-limit", "maximum-duration", "pod-failed"]
+StopReason = Literal["idle", "review-limit", "maximum-duration", "pod-failed", "update"]
 # How long the culler waits before it tries a failed stop of a gateway again, so a stop
 # that keeps failing adds two journal entries at this rate.
 RETRY_AFTER = timedelta(minutes=15)
@@ -119,6 +122,7 @@ class PlatformStops(Protocol):
 def _drain_request(idle_seconds: int, review_seconds: int | None) -> GatewayDrainRequest:
     return GatewayDrainRequest(
         schema_version="heartwood.gateway-drain-request.v1",
+        purpose="idle",
         idle_limit_seconds=idle_seconds,
         review_limit_seconds=review_seconds,
     )
@@ -152,10 +156,12 @@ class GatewayCuller:
         stops: PlatformStops,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         launched: Callable[[str], datetime | None] = lambda _session: None,
+        update_hold: Callable[[], bool] = lambda: False,
     ) -> None:
         """Cull the gateways of ``sessions`` under each project's ``limits``.
 
         ``launched`` returns when a session was last launched, which counts as activity.
+        ``update_hold`` returns whether a deployment holds the platform for an update.
         """
         self._gateways = gateways
         self._activity = activity
@@ -164,6 +170,7 @@ class GatewayCuller:
         self._stops = stops
         self._clock = clock
         self._launched = launched
+        self._update_hold = update_hold
         # The pod UID and the time of the last failed stop of each session's gateway.
         self._failed: dict[str, tuple[str, datetime]] = {}
 
@@ -173,6 +180,8 @@ class GatewayCuller:
         # it, so a pod listed here without a session has none.
         gateways = self._gateways.gateways()
         sessions = {session.id: session for session in self._sessions()}
+        # Read once, so every gateway of a sweep is judged under the same hold.
+        held = self._update_hold()
         stopped: list[tuple[str, StopReason]] = []
         now = self._clock()
         # Records of gateways that are gone or were replaced no longer hold anything back.
@@ -200,11 +209,14 @@ class GatewayCuller:
                     )
                     self._gateways.stop(running.session)
                     continue
-                reason = (
-                    "pod-failed"
-                    if running.finished
-                    else self._reason(running, self._limits(session.project))
-                )
+                reason: StopReason | None
+                if running.finished:
+                    reason = "pod-failed"
+                else:
+                    # A gateway that work keeps through an update still ends by its limits.
+                    reason = (self._update_reason(running) if held else None) or self._reason(
+                        running, self._limits(session.project)
+                    )
                 if reason is None:
                     continue
                 if not self._stops.platform_stop(
@@ -226,6 +238,31 @@ class GatewayCuller:
     def _current(self, running: RunningGateway) -> bool:
         """Return whether the judged pod still runs, so a drain reaches no replacement."""
         return self._gateways.pod_uid(running.session) == running.uid
+
+    def _update_reason(self, running: RunningGateway) -> StopReason | None:
+        """Return ``update`` for a gateway in which no work runs that a stop would end."""
+        session = running.session
+        # Nothing ran in a pod whose gateway container never started. The pod is read
+        # again, because the listing of this sweep can be older than the container's start.
+        if not running.started and not self._gateways.has_started(running):
+            return "update"
+        try:
+            if not self._current(running):
+                return None
+            answer = self._activity.drain(
+                session,
+                GatewayDrainRequest(
+                    schema_version="heartwood.gateway-drain-request.v1", purpose="update"
+                ),
+            )
+        except ActivityUnavailableError as error:
+            _LOGGER.warning(
+                "the gateway of session %s did not answer a drain for an update: %s",
+                session,
+                error,
+            )
+            return None
+        return "update" if answer.status == "drained" else None
 
     def _reason(self, running: RunningGateway, limits: SessionLimits) -> StopReason | None:
         session = running.session

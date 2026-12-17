@@ -954,19 +954,27 @@ class SessionGateway:
 
     @gateway_operation
     def drain(self, request: GatewayDrainRequest, *, reopen_after: float) -> GatewayDrainResult:
-        """Close session command admission if the gateway is idle under the project's limits.
+        """Close session command admission if nothing keeps the gateway busy for the request.
 
-        The check and the close are one step: a command either runs before it, and the
-        answer is ``busy``, or waits for it and is refused after ``drained``. Admission
-        reopens after ``reopen_after`` seconds unless the gateway stops first.
+        An ``idle`` request drains a gateway that is idle under the project's limits, and
+        an ``update`` request one in which no work runs that a stop would end. The check
+        and the close are one step: a command either runs before it, and the answer is
+        ``busy``, or waits for it and is refused after ``drained``. Admission reopens
+        after ``reopen_after`` seconds unless the gateway stops first.
         """
-        status, reasons, reopens = self._operations.drain(
-            lambda: self._activity_state().busy_reasons(
+
+        def busy() -> tuple[DrainReason, ...]:
+            state = self._activity_state()
+            if request.purpose == "update":
+                return state.update_reasons()
+            # The request's own check requires the idle limit of an idle drain.
+            assert request.idle_limit_seconds is not None
+            return state.busy_reasons(
                 idle_limit_seconds=request.idle_limit_seconds,
                 review_limit_seconds=request.review_limit_seconds,
-            ),
-            reopen_after=reopen_after,
-        )
+            )
+
+        status, reasons, reopens = self._operations.drain(busy, reopen_after=reopen_after)
         return GatewayDrainResult(
             status=cast(Literal["drained", "busy"], status),
             reasons=cast(tuple[DrainReason, ...], reasons),

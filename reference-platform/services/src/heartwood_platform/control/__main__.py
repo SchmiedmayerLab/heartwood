@@ -74,6 +74,7 @@ from heartwood_platform.control.registry import Project, Registry
 from heartwood_platform.control.requests import RequestLimits, Requests
 from heartwood_platform.control.researchers import read_key, researcher_id
 from heartwood_platform.control.sessions import ApiServerAddress, Sessions, SessionSettings
+from heartwood_platform.control.update_hold import UpdateHold
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -621,6 +622,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
     issuer = settings.keycloak.issuer
     # The launch writes the end that the culler enforces, from the same limits.
     limits = project_limits(configured, settings.projects)
+    update_hold = UpdateHold(kubernetes, namespaces.control_namespace)
     launches = LaunchService(
         registry,
         keycloak,
@@ -639,6 +641,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         ),
         gateways=gateways,
         limits=limits,
+        update_hold=update_hold.held,
     )
     launches.reconcile_grants()
     # Running gateways keep their pods across a restart of the control service.
@@ -732,6 +735,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         limits,
         operations,
         launched=launches.launched_at,
+        update_hold=update_hold.held,
     )
     return application, culler
 

@@ -45,7 +45,11 @@ from heartwood_platform.control.invitations import (
     OpenInvitation,
 )
 from heartwood_platform.control.journal import Channel, Journal, Outcome
-from heartwood_platform.control.launch import LaunchService, NoSessionError
+from heartwood_platform.control.launch import (
+    LaunchService,
+    NoSessionError,
+    PlatformUpdatingError,
+)
 from heartwood_platform.control.litellm import InferenceGatewayError
 from heartwood_platform.control.openshell import ProviderError
 from heartwood_platform.control.proposals import (
@@ -895,6 +899,9 @@ class Operations:
         except NotAMemberError:
             complete("refused", "not a member of the project")
             raise OperationRefusedError(403, "not a member of the project") from None
+        except PlatformUpdatingError as error:
+            complete("refused", str(error))
+            raise OperationRefusedError(503, str(error)) from None
         except BaseException:
             complete("failed")
             raise

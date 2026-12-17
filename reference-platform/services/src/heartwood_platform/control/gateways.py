@@ -115,6 +115,23 @@ class RunningGateway:
     # The pod failed or exited and serves nothing until the next launch replaces it.
     finished: bool = False
     terminating: bool = False
+    # The gateway container started at some time, so work can have run in it.
+    started: bool = True
+
+
+def _started(pod: dict[str, Any]) -> bool:
+    """Return whether a pod's gateway container runs or ran at some time."""
+    for status in pod.get("status", {}).get("containerStatuses", []):
+        if status.get("name") != "gateway":
+            continue
+        state = status.get("state", {})
+        return bool(
+            "running" in state
+            or "terminated" in state
+            or status.get("lastState")
+            or status.get("restartCount")
+        )
+    return False
 
 
 def claim_name(session: str) -> str:
@@ -401,13 +418,17 @@ class GatewayPods:
                 raise SessionError("the previous gateway pod of the session is still stopping")
             self._sleep(1.0)
 
-    def start(self, session: str) -> None:
-        """Create what is missing of a session's gateway and leave a running pod as it is."""
+    def start(self, session: str) -> bool:
+        """Create what is missing of a session's gateway and leave a running pod as it is.
+
+        Return whether this call created the pod.
+        """
         kubernetes = self._kubernetes
         kubernetes.create(self.claim(session))
         self._replace_finished(session)
-        kubernetes.create(self.pod(session))
+        created = kubernetes.create(self.pod(session))
         self.restore(session)
+        return created
 
     def restore(self, session: str) -> None:
         """Apply the Service, backend TLS and route of a gateway, without touching its pod."""
@@ -424,6 +445,15 @@ class GatewayPods:
         """Return the UID of the active gateway pod, if present."""
         pod = ReviewedGateway.from_pod(self.pod_object(session))
         return None if pod.terminating else pod.uid
+
+    def has_started(self, gateway: RunningGateway) -> bool:
+        """Return whether a listed gateway pod has started its container by now.
+
+        A pod that is gone or was replaced counts as started, so nothing is decided for
+        it without asking the gateway that runs now.
+        """
+        pod = self.pod_object(gateway.session)
+        return pod is None or pod["metadata"]["uid"] != gateway.uid or _started(pod)
 
     def started_at(self, session: str) -> datetime | None:
         """Return when the cluster created a session's pod, if a launch would keep it."""
@@ -486,6 +516,7 @@ class GatewayPods:
                     datetime.fromisoformat(metadata["creationTimestamp"]),
                     finished=pod.get("status", {}).get("phase") in _FINISHED,
                     terminating=terminating,
+                    started=_started(pod),
                 )
             )
         return running

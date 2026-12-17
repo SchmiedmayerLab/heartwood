@@ -487,9 +487,24 @@ A launch counts as activity, so a gateway launched within the idle limit is not 
 The service keeps the time of each launch in memory, so a restart forgets it, and it keeps the time of a failed stop for the pod it concerns.
 A gateway whose listener does not answer is not stopped for idleness, and the maximum duration still applies, also to a pod that never becomes ready, such as one whose image cannot be pulled.
 A gateway whose pod failed or exited is stopped at the next check.
-Each stop is journaled as `session.stop` with the actor and channel `platform`, the `session`, and the rule (`idle`, `review-limit`, `maximum-duration` or `pod-failed`) as reason, and it keeps the volume claim, the namespace and the OpenShell gateway.
+Each stop is journaled as `session.stop` with the actor and channel `platform`, the `session`, and the rule (`idle`, `review-limit`, `maximum-duration`, `pod-failed` or `update`) as reason, and it keeps the volume claim, the namespace and the OpenShell gateway.
 A stop that fails is tried again after 15 minutes.
 Exhausting the session's inference reservation stops no gateway; the session's key budget stops its model calls.
+
+#### Update Hold
+
+A deployment that changes the release announces it with the ConfigMap `heartwood-update-hold` in `heartwood-platform`, whose `expires_at` holds the time at which the hold ends when the deployment does not delete it first.
+The control service reads the ConfigMap before a launch prepares its session, again after the launch created the gateway's pod, and at each check of the gateways; its Role `heartwood-control-update-hold` allows reading this one ConfigMap.
+While the hold is in force:
+
+- a launch is refused with HTTP 503 and journaled as `refused`, and the console shows the refusal; a launch that the hold overtakes stops the gateway that it created and leaves the session as after a stop, so a deployment that counts the gateways ten seconds after it took the hold misses none;
+- at each check, the service asks every running gateway to drain for the update, with the `purpose` `update` of the [drain request](../documentation/operate/platform-contract.md#activity-and-drain), and stops a gateway that answers `drained` with the reason `update`;
+- a gateway whose container has not started, as the service reads its pod at that moment, is stopped without a drain, because nothing ran in it;
+- a gateway that answers `busy`, because a command, an agent turn, the submission of an outside operation or a model transfer runs, keeps running and is asked again at the next check; its limits still apply.
+
+An open review, an open event stream and recent activity do not keep a gateway through an update, because a stop ends no work of theirs: reviews stay in the session journal.
+The stop keeps the session's volume, so the researcher launches the session again after the update and continues on it.
+A hold whose `expires_at` is missing or cannot be read stays in force until the ConfigMap is deleted, and a hold that the service cannot read from the Kubernetes API fails the launch or the check that asked.
 
 #### Access From Outside the Cluster
 
