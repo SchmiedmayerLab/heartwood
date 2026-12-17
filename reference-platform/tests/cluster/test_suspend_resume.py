@@ -9,14 +9,17 @@
 The second researcher's session in project demo runs an agent turn whose approved command
 is still running, and a batch job of the same session runs in its executor. The state of
 every store is recorded, every node of the cluster is removed and nodes are added again.
-On kind the nodes are the node containers, which are stopped and started; elsewhere the
-programs of --suspend-command and --resume-command remove and add the nodes.
+On kind the nodes are the node containers, which are stopped and started, and the pods
+that ran before in the platform, session and job namespaces are then deleted, so every pod
+starts anew as on the new nodes of a cloud provider; elsewhere the programs of
+--suspend-command and --resume-command remove and add the nodes.
 Once the platform is ready again, the stores hold the same rows apart from the job's final
 state, its settled reservation with its budget's revision, the journal entries of the
 platform's own stops, and the claims of the interrupted worker attempt and of the ended
-task. Sign-in works. The session keeps its journal and home volume and shows the
-interrupted turn, the approved action is not dispatched again, and the researcher
-continues in a new conversation and stops the session. The job ends as failed with its
+task. Sign-in works. The session reads as stopped, and its next launch revokes the worker
+that the removal ended. It keeps its journal and home volume and shows the interrupted
+turn, the approved action is not dispatched again, and the researcher continues in a new
+conversation and stops the session. The job ends as failed with its
 reservation settled.
 """
 
@@ -203,6 +206,43 @@ def _docker(*arguments: str) -> str:
     return result.stdout
 
 
+def _namespaced_pods(cluster: Cluster) -> dict[str, tuple[str, str]]:
+    """The pods of the platform, session and job namespaces by UID, with namespace and name."""
+    items = json.loads(_kubectl(cluster, "get", "pods", "--all-namespaces", "--output=json"))
+    return {
+        item["metadata"]["uid"]: (item["metadata"]["namespace"], item["metadata"]["name"])
+        for item in items["items"]
+        if item["metadata"]["namespace"] in (PLATFORM, SESSIONS)
+        or item["metadata"]["namespace"].startswith(("hw-s-", "hw-jobs-"))
+    }
+
+
+def _delete_pods(cluster: Cluster, earlier: dict[str, tuple[str, str]]) -> None:
+    """Delete the pods that ran before the nodes were removed, as new nodes run none of them.
+
+    Their controllers create them again; a pod without one, such as a gateway, is gone.
+    """
+    poll(
+        "the API server answering",
+        lambda: cluster.kubectl("get", "--raw=/readyz").returncode == 0,
+        timeout=600,
+    )
+    namespaces: dict[str, list[str]] = {}
+    for uid, (namespace, name) in _namespaced_pods(cluster).items():
+        if uid in earlier:
+            namespaces.setdefault(namespace, []).append(name)
+    for namespace, names in namespaces.items():
+        _kubectl(
+            cluster,
+            "delete",
+            "pods",
+            f"--namespace={namespace}",
+            "--ignore-not-found",
+            "--wait=false",
+            *names,
+        )
+
+
 def _run(command: str) -> None:
     result = subprocess.run(shlex.split(command), stdin=subprocess.DEVNULL, timeout=3600)
     assert result.returncode == 0, f"{command} exited with {result.returncode}"
@@ -214,17 +254,20 @@ def _nodes_removed(cluster: Cluster, options: pytest.Config) -> Iterator[None]:
 
     On kind the node containers stop, the control plane last, and start again, the control
     plane first. Their file systems and the local volumes on them stay, as a cloud
-    provider's persistent disks do.
+    provider's persistent disks do. The pods that ran before are then deleted, since a
+    node container that starts again would otherwise restart them in place.
     """
     if cluster.on_kind:
         nodes = _kind_nodes(cluster)
+        earlier = _namespaced_pods(cluster)
         try:
-            _docker("stop", "--timeout=30", *nodes)
+            _docker("stop", "-t", "30", *nodes)
             running = _docker("inspect", "--format={{.State.Running}}", *nodes).split()
             assert running == ["false"] * len(nodes)
             yield
         finally:
             _docker("start", *reversed(nodes))
+        _delete_pods(cluster, earlier)
         return
     try:
         _run(options.getoption("--suspend-command"))
@@ -466,15 +509,21 @@ def test_the_session_shows_the_interrupted_turn_on_its_journal_and_home_volume(
     server = suspension.server
     home = f"{SESSIONS}/hw-home-{server.session}"
     assert _claims(server.browser.cluster)[home] == suspension.claims[home]
+    # The gateway's pod is gone with its node, so the session reads as stopped.
+    poll("the session reading as stopped", lambda: _session_state(server) == "stopped")
     session = server.session
     server.start()
     assert server.session == session
-    events, projection = server.snapshot()
+
+    def revoked() -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+        events, projection = server.snapshot()
+        attempts = events_of(events, "worker_attempt.recorded")
+        return (events, projection) if attempts[-1]["payload"]["phase"] == "revoked" else None
+
+    # The new gateway revokes the worker that ran the turn, and the turn reads as interrupted.
+    events, projection = poll("the revocation of the earlier worker", revoked, timeout=300)
     # The journal holds every event from before the removal, in order.
     assert events[: len(suspension.events)] == suspension.events
-    # The gateway revoked the worker that ran the turn, and the turn reads as interrupted.
-    phases = [event["payload"]["phase"] for event in events_of(events, "worker_attempt.recorded")]
-    assert phases[-1] == "revoked"
     assert projection["lifecycle"]["status"] == "error"
     assert projection["researcherNotice"]["code"] == "worker-replacement-unavailable"
     (action,) = [item for item in projection["actions"] if item["groupId"] == suspension.group]
@@ -499,8 +548,12 @@ def test_the_approved_command_does_not_run_again(suspension: Suspension) -> None
     for kind in ("approval.recorded", "action_dispatch.started"):
         assert len(events_of(events, kind)) == 1, kind
     assert not events_of(events, "tool.execution.recorded")
-    # No worker runs for the interrupted conversation.
-    assert not _worker_pods(cluster, server.session)
+    # No worker runs for the interrupted conversation once its revocation removed the pods.
+    poll(
+        "the removal of the interrupted worker's pods",
+        lambda: not _worker_pods(cluster, server.session),
+        timeout=300,
+    )
 
 
 def test_the_researcher_continues_in_a_new_conversation(suspension: Suspension) -> None:
