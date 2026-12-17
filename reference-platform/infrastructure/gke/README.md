@@ -150,8 +150,9 @@ After a restore from a scheduled backup, the platform settles such operations as
 | A session whose worker key the model proxy does not have | The control service counts the key's whole budget as estimated spending; the session launches with nothing left to spend, or is deleted |
 | A session that is marked for revocation | The control service removes its access at its start, and settles it then or at the next start |
 | A member without a Keycloak user, or a user without membership | The person signs in as a new user or is not a member; an administrator invites them again |
-| A catalog record without its object | The copy of that project's data fails at a launch, so the project's sessions do not start until the record and the object store agree again |
-| An object without a catalog record | The object is not listed |
+| An object store without an object of the data catalog | The catalog is part of the chart values, and the installation of the chart that follows the restore writes every catalog object into the store again |
+| An object store with an object that the catalog does not name | The object is not listed and not copied; a batch task of the project that names its identifier still reads it |
+| An object store without all objects of a mounted dataset version | The chart does not write mounted versions; sessions mount what the store holds, so publish and verify the version again before sessions launch |
 
 The cost check and `deploy` warn when no backup succeeded since the last two scheduled times, when the schedule is paused and when the plan is deactivated.
 

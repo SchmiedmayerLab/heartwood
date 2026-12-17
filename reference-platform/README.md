@@ -888,6 +888,8 @@ At each launch the control service fills the session's project data volume with 
    It downloads each object over HTTPS, verifies its size and checksum, and writes it to `<dataset>/<file>`, readable by every user.
 4. It deletes the Job and the Secret when the Job ends; a Job that a restart of the control service left behind is deleted with its Secret ten minutes after it ended.
    A failed Job is run again with a new plan and new URLs, up to three times, and then the launch fails.
+   A copy fails when the object store does not hold an object of the catalog, so no volume is completed without it: the launch of a session that needs a new copy is refused, and a session that holds a complete volume of the same content launches without a copy.
+   The Job `heartwood-data-bootstrap` writes every catalog object again at each installation and upgrade of the chart, after which the refused launch completes.
 5. After a successful copy it adds the labels with which the OpenShell driver attaches the claim to the sandboxes of the workspace `research`, and deletes the session's claims of earlier content.
 
 A launch with an unchanged catalog reuses the filled claim.
@@ -1164,6 +1166,8 @@ The chart is installed afterwards.
 It finds every restored Secret and keeps its value, so the generated credentials match the restored databases, and the stateful sets take the restored claims by name.
 The chart refuses the installation when its issuer differs from the one that the Secret `heartwood-researcher-ids` records, because the researcher identifiers follow from the issuer, and when its realm file differs from the restored one in the settings that Keycloak imported.
 PostgreSQL starts on the restored data directory, so its image must be the one that the Secret `postgresql` records; a deployment tool compares it before the installation.
+The data catalog is part of the chart values, and the Job `heartwood-data-bootstrap` writes every catalog object into the project buckets at each installation and upgrade, so a restored object store that lacks one receives it.
+The chart does not write the versions of [mounted datasets](#permitted-data), which a session mounts as the store holds them; after a restore, publish and verify a version again when the backup may not hold all of it.
 
 The control service then loads the registry and the ledger from its database, applies the projects of the values as at an upgrade, and finds no gateway to keep.
 Every session reads as `stopped`.
