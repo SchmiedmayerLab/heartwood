@@ -111,6 +111,8 @@ class FakeCloud:
         self.raised_pool = ""
         self.nodes_join = True
         self.sizes_reported = True
+        # A pool that reports no instance group, while its instances still run.
+        self.ungrouped_pool = ""
 
     def handshake(self, address: str, host: str, verify: bool) -> str:
         """Answer a TLS handshake with the data plane once its load balancer exists."""
@@ -318,9 +320,9 @@ class FakeCloud:
                         }
                         if pool["enabled"]
                         else {},
-                        "instanceGroupUrls": [
-                            f"{prefix}/instanceGroupManagers/{_group_name(name)}"
-                        ],
+                        "instanceGroupUrls": []
+                        if name == self.ungrouped_pool
+                        else [f"{prefix}/instanceGroupManagers/{_group_name(name)}"],
                     }
                     for name, pool in self.pools.items()
                 ],
@@ -1187,10 +1189,12 @@ def test_suspension_resizes_every_pool_to_zero_and_finds_no_node(tmp_path: Path)
         assert any(f"resize {_group_name(pool)} --size=0" in call for call in gcloud)
         assert f"  {pool}" in lines
         assert cloud.pools[pool]["target"] == 0
-    # Autoscaling is off before the group is resized, so the autoscaler cannot add a node.
-    assert cloud.index("--node-pool=system --no-enable-autoscaling") < cloud.index(
-        f"resize {_group_name('system')}"
-    )
+    # Autoscaling of every pool is off before any group is resized, so the autoscaler
+    # cannot add a node to a pool for the pods of another.
+    disabled = [i for i, call in enumerate(cloud.calls) if "--no-enable-autoscaling" in call]
+    resized = [i for i, call in enumerate(cloud.calls) if "resize" in call]
+    assert len(disabled) == len(resized) == 2
+    assert max(disabled) < min(resized)
     assert lines[-1] == f"No node of the cluster {_CLUSTER} is left."
     # The cluster and its volumes stay.
     assert not cloud.commands("helm")
@@ -1240,6 +1244,36 @@ def test_a_target_size_raised_again_fails_the_suspension(tmp_path: Path) -> None
         _run(cloud, tmp_path, "suspend")
 
 
+def test_a_node_of_a_pool_without_an_instance_group_fails_the_suspension(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.ungrouped_pool = "system"
+    status, lines, _ = _run(cloud, tmp_path, "suspend")
+    assert status == 1
+    assert lines[-1] == f"These nodes of the cluster are left: gke-{_CLUSTER}-system-0"
+
+
+def test_a_suspension_interrupted_before_the_resize_resizes_on_the_next_run(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    # The earlier run disabled autoscaling of every pool and stopped before the resize.
+    for pool in cloud.pools.values():
+        pool["enabled"] = False
+    status, lines, prompt = _run(cloud, tmp_path, "suspend")
+    assert status == 0
+    assert prompt.questions == ["Suspend the cluster's nodes? [y/N] "]
+    gcloud = cloud.commands("gcloud")
+    assert not [call for call in gcloud if " update " in call]
+    assert [call for call in gcloud if "resize" in call] == [
+        f"compute instance-groups managed resize {_group_name('system')} --size=0 "
+        f"--zone={_LOCATION} --project={_PROJECT}"
+    ]
+    assert "  system" in lines
+    assert lines[-1] == f"No node of the cluster {_CLUSTER} is left."
+
+
 def _suspended(tmp_path: Path) -> FakeCloud:
     cloud = _deployed(tmp_path)
     assert _run(cloud, tmp_path, "suspend")[0] == 0
@@ -1284,6 +1318,21 @@ def test_resumption_resizes_the_system_group_when_no_node_joins(tmp_path: Path) 
     ]
     assert len(node_checks) == gke_deployment.NODE_WAIT_ATTEMPTS + 1
     assert f"No node joined; the instance group {_group_name('system')} is resized to 1." in lines
+
+
+def test_resumption_restores_the_state_bounds_of_a_pool_with_other_bounds(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.pools["system"]["bounds"] = (2, 5)
+    status, lines, prompt = _run(cloud, tmp_path, "resume")
+    assert status == 0
+    assert prompt.questions == ["Resume the cluster's nodes? [y/N] "]
+    updates = [call for call in cloud.commands("gcloud") if " update " in call]
+    assert len(updates) == 1
+    assert "--node-pool=system --enable-autoscaling --min-nodes=1 --max-nodes=3" in updates[0]
+    assert "  system: from 1 to 3 nodes" in lines
+    assert cloud.pools["system"]["bounds"] == (1, 3)
 
 
 def test_a_declined_resumption_changes_nothing(tmp_path: Path) -> None:

@@ -28,7 +28,7 @@ the load balancer, and destroys the OpenTofu resources. An inventory of the proj
 shows that no cluster, VM, disk, address or forwarding rule of the deployment is left.
 
 ``suspend`` shows the project's resources with their cost and asks before it removes every
-node of the cluster: it disables autoscaling of each node pool and resizes the pool's
+node of the cluster: it disables autoscaling of every node pool, then resizes the pools'
 managed instance groups to zero, as the spend limit function does, waits until the groups
 hold no instance, and ends with an inventory that shows no VM of the cluster. The
 cluster, its volumes and its Kubernetes objects stay. ``resume`` shows the cost of the
@@ -965,9 +965,9 @@ class Deployment:
     def suspend(self) -> int:
         """Show the cost, confirm, scale every node pool to zero and check that no node is left.
 
-        Each pool's autoscaling is disabled and its instance groups are resized to zero, as
-        the spend limit function does; GKE's own resize of a pool to zero has replaced the
-        pool's node instead of removing it.
+        Autoscaling of every pool is disabled first, then the pools' instance groups are
+        resized to zero through Compute Engine, as the spend limit function resizes them;
+        GKE's own resize of a pool to zero has replaced the pool's node instead of removing it.
         """
         options = self.options
         self.init()
@@ -997,9 +997,12 @@ class Deployment:
             stopped = self._confirm("Suspend the cluster's nodes? [y/N] ")
             if stopped is not None:
                 return stopped
+            # Autoscaling of every pool is off before any group is resized, so the
+            # autoscaler cannot add a node to one pool for the pods of another.
             for pool in running:
                 if (pool.get("autoscaling") or {}).get("enabled"):
                     self._autoscaling(name, location, pool["name"], "--no-enable-autoscaling")
+            for pool in running:
                 for zone, group in _groups(pool):
                     self._resize(zone, group, 0)
         else:
