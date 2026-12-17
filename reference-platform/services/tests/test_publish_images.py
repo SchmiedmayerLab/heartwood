@@ -431,3 +431,19 @@ def test_the_chart_runs_the_pinned_images(tmp_path: Path) -> None:
     for name in ("hosted-gateway", "sandbox-gateway", "worker"):
         image = _record()["images"][name]
         assert f"{image['repository']}@{image['digest']}" in output, name
+    # The console reports the commit of the pinned images.
+    assert pinned["deployment"] == {"commit": _COMMIT}
+    (console,) = [
+        json.loads(item["data"]["configuration.json"])
+        for item in yaml.safe_load_all(output)
+        if item is not None
+        and item["kind"] == "ConfigMap"
+        and item["metadata"]["name"] == "heartwood-console"
+    ]
+    assert console["deployment"] == {"commit": _COMMIT, "preview": False}
+
+
+def test_a_commit_of_digits_alone_stays_a_string_in_the_values() -> None:
+    record = _record()
+    record["commit"] = "1" * 40
+    assert yaml.safe_load(publish_images.values(record))["deployment"]["commit"] == "1" * 40

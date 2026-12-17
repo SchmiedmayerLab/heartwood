@@ -1457,6 +1457,24 @@
           "type": "object"
         }
       }
+    },
+    "deployment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "preview"
+      ],
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40})?$",
+          "description": "The commit whose published images the installation runs, or empty."
+        },
+        "preview": {
+          "type": "boolean"
+        }
+      }
     }
   }
 }

@@ -66,7 +66,47 @@ const readJson = async (
   }
 };
 
+/** What the console reports about the installation without a sign-in. */
+interface Deployment {
+  commit: string | null;
+  preview: boolean;
+}
+
+/** Ask once for the installation's commit and whether it is a development preview. */
+const useDeployment = (): Deployment | null => {
+  const [deployment, setDeployment] = useState<Deployment | null>(null);
+  useEffect(() => {
+    const subscription = { active: true };
+    void (async () => {
+      try {
+        const response = await fetch("/api/deployment", {
+          headers: { Accept: "application/json" },
+        });
+        const body = await readJson(response);
+        if (subscription.active && response.ok)
+          setDeployment({
+            commit:
+              (
+                typeof body.commit === "string" &&
+                /^[0-9a-f]{40}$/.test(body.commit)
+              ) ?
+                body.commit
+              : null,
+            preview: body.preview === true,
+          });
+      } catch {
+        // Without an answer the page shows nothing about the installation.
+      }
+    })();
+    return () => {
+      subscription.active = false;
+    };
+  }, []);
+  return deployment;
+};
+
 export const ConsoleEntry = () => {
+  const deployment = useDeployment();
   const [state, setState] = useState<ConsoleState>({ kind: "loading" });
   const [signingOut, setSigningOut] = useState(false);
   // After a sign-out, focus moves to the heading of the page's new state.
@@ -201,6 +241,22 @@ export const ConsoleEntry = () => {
         <HeartwoodMark size={28} />
         <h1>Heartwood Console</h1>
       </header>
+      {deployment?.preview === true && (
+        <p className="console-entry-notice" role="note">
+          Development preview. This installation holds synthetic and open data
+          only and is updated without notice.
+          {deployment.commit !== null && (
+            <>
+              {" "}
+              It runs commit{" "}
+              <code title={deployment.commit}>
+                {deployment.commit.slice(0, 12)}
+              </code>
+              .
+            </>
+          )}
+        </p>
+      )}
       {state.kind === "loading" && (
         <p className="console-entry-text" role="status">
           Checking your sign-in.

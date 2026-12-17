@@ -217,6 +217,16 @@ console:
     limits:
       memory: 256Mi
 
+# What the console reports about the installation at GET /api/deployment, without a
+# sign-in.
+deployment:
+  # The commit whose published images the installation runs.
+  # reference-platform/tools/publish_images.py values writes it next to the image pins.
+  commit: ""
+  # The console shows that the installation is a development preview, for an
+  # installation that follows a branch and holds synthetic and open data.
+  preview: false
+
 # Synthetic prices of the control service's estimates, for development and tests.
 # They are not the prices of any provider.
 # skuPrices are rows of the FOCUS SKU Price dataset, with its column names. Every

@@ -762,6 +762,8 @@ The console signs people in as the confidential client `heartwood-console` with 
 `/oauth/sign-in` starts a sign-in, and `/oauth/sign-in?fresh=1` starts one that asks for the password within a live Keycloak session, with `max_age=0`; with an [identity provider](#fresh-sign-in), with `prompt=login` and a `max_age` of `control.recentSignInSeconds`, which Keycloak forwards to the provider.
 The page at `/` loads without the session cookie and asks `GET /api/session` for the signed-in person and the session's CSRF token.
 `POST /api/sign-out` ends the console session and the Keycloak session.
+`GET /api/deployment` answers without a sign-in with `commit`, the commit of the installation's published images from `deployment.commit`, or `null` when the value is empty, and `preview` from `deployment.preview`.
+With `deployment.preview`, the page states above its content that the installation is a development preview, with the first twelve characters of the commit.
 Once signed in, the page shows the person's projects and sessions from `GET /api/projects` as [system views](../documentation/architecture/views.md#platform-console), with the session state and the startup progress, a link to a running session, and launch, stop and delete, each after a review of its effects and the exact operation.
 Below them, the page lists the requests that wait for the person's decision from `GET /api/requests`, each with its effects, its requester, where it came from (the agent of a session with the session and the operation identifier, the console or the command line) and its times; Approve and Deny open the same review with the requested change and the exact decision, and an approved invitation request shows its code once.
 Project Administration lists the members, roles and budgets of each project visible to the signed-in person.
@@ -1402,6 +1404,7 @@ uv run python ../tools/render_openshell.py --check  # compares it with a fresh r
 ### Published Image Values
 
 `tools/publish_images.py values` writes `chart/heartwood-platform/values-published.yaml`, which pins the [published images](../documentation/operate/platform-requirements.md#published-images) of one main-branch commit by digest: `images.platformServices`, `images.openshellGateway`, `images.hostedGateway`, `images.modelRuntime`, `images.funnel`, `images.litellm`, `control.worker.image`, `sessions.stagingImages` and the worker's interpreter in `control.modelRoute.binaries`.
+It also names the commit in `deployment.commit`, which the [platform console](#platform-console) reports.
 Pass it after the cluster's values file, for example `--values values-gke.yaml --values values-published.yaml`.
 The file is written and changed only in a reviewed change after a Native Qualification run on the main branch published the images, within the 90 days for which the run keeps its record:
 
@@ -1731,7 +1734,7 @@ It needs Python 3.12 or later and the tools of [Local Cluster](#local-cluster).
 `platform` builds the images of a clean checkout, creates the kind cluster, installs the chart as [Worker Qualification](#worker-qualification) does, and records the commit and the installed image references in the ConfigMap `managed-route-build`; `--gateway-artifacts` reuses a gateway build, and `--uv` names the uv executable of the version that `deploy/build-worker-candidate.py` requires.
 It reuses a cluster on which the chart is installed.
 On another cluster, such as a GKE cluster installed with [published image values](#published-image-values), `record --context CONTEXT --published-images RECORD` writes `managed-route-build` instead.
-It requires a clean checkout of the record's commit, verifies the record with `publish_images.py` for the branch of `--source-ref`, `refs/heads/main` by default, including its attestation, and refuses an installation whose images or worker interpreter differ from the record's pins, whose staging images are not the record's worker image alone, or that sets a non-empty `images.openshellRepository` or another image.
+It requires a clean checkout of the record's commit, verifies the record with `publish_images.py` for the branch of `--source-ref`, `refs/heads/main` by default, including its attestation, and refuses an installation whose images or worker interpreter differ from the record's pins, whose `deployment.commit` is not the record's commit, whose staging images are not the record's worker image alone, or that sets a non-empty `images.openshellRepository` or another image.
 `run` selects the cluster by its `--context`, requires a clean checkout of the commit that `managed-route-build` names and refuses a cluster whose installed image references differ from the recorded ones; it reads the Keychain only after these checks.
 
 `run` adds an OpenAI-compatible model to `inference.models` under the name `--route-model`, with the API base URL `--base-url`, the provider's model identifier `--model-id`, the request limits `--max-input-tokens` and `--max-output-tokens`, and token prices `--input-price` and `--output-price` in USD per million tokens, and makes it the worker's model.

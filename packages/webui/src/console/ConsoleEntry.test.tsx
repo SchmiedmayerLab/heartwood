@@ -39,8 +39,15 @@ const noAdministration = {
   projects: [],
 };
 
+// What the installation reports about itself; a test sets it before it renders the page.
+const installation: { deployment: unknown } = {
+  deployment: { commit: null, preview: false },
+};
+
 const mockFetch = (...answers: Array<Response | Error>) => {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    if (requestPath(input) === "/api/deployment")
+      return Promise.resolve(answer(200, installation.deployment));
     if (requestPath(input) === "/api/projects")
       return Promise.resolve(answer(200, noProjects));
     if (
@@ -59,6 +66,7 @@ const mockFetch = (...answers: Array<Response | Error>) => {
 };
 
 afterEach(() => {
+  installation.deployment = { commit: null, preview: false };
   vi.unstubAllGlobals();
   window.history.replaceState(null, "", "/");
 });
@@ -69,6 +77,43 @@ describe("ConsoleEntry", () => {
     render(<ConsoleEntry />);
     const link = await screen.findByRole("link", { name: "Sign in" });
     expect(link).toHaveAttribute("href", "/oauth/sign-in");
+  });
+
+  it("shows a development preview with its commit, also without a sign-in", async () => {
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    installation.deployment = { commit, preview: true };
+    mockFetch(answer(401, { error: "not signed in" }));
+    render(<ConsoleEntry />);
+    const note = await screen.findByRole("note");
+    expect(note).toHaveTextContent("Development preview.");
+    expect(note).toHaveTextContent("It runs commit 0123456789ab.");
+    expect(screen.getByTitle(commit)).toBeVisible();
+  });
+
+  it("shows no preview note for another installation or a malformed answer", async () => {
+    installation.deployment = {
+      commit: "0123456789abcdef0123456789abcdef01234567",
+      preview: false,
+    };
+    mockFetch(answer(401, {}));
+    const first = render(<ConsoleEntry />);
+    await screen.findByRole("link", { name: "Sign in" });
+    expect(screen.queryByRole("note")).toBeNull();
+    first.unmount();
+    installation.deployment = { commit: "main", preview: "true" };
+    mockFetch(answer(401, {}));
+    render(<ConsoleEntry />);
+    await screen.findByRole("link", { name: "Sign in" });
+    expect(screen.queryByRole("note")).toBeNull();
+  });
+
+  it("shows a preview without a commit when the installation names none", async () => {
+    installation.deployment = { commit: null, preview: true };
+    mockFetch(answer(401, {}));
+    render(<ConsoleEntry />);
+    const note = await screen.findByRole("note");
+    expect(note).toHaveTextContent("Development preview.");
+    expect(note).not.toHaveTextContent("It runs commit");
   });
 
   it("shows the outcome of a failed sign-in and clears it from the address", async () => {

@@ -57,6 +57,15 @@ class ControlSettings(_Settings):
     audience: str
 
 
+class DeploymentSettings(_Settings):
+    """What the console reports about the installation without a sign-in."""
+
+    # The commit whose published images the installation runs; empty when it is not known.
+    commit: str = Field(default="", pattern=r"^([0-9a-f]{40})?$")
+    # The installation is a development preview, which the page shows.
+    preview: bool = False
+
+
 class Settings(_Settings):
     """The configuration file of the console."""
 
@@ -73,6 +82,7 @@ class Settings(_Settings):
     # With an identity provider, the max_age of a fresh sign-in, within which the provider
     # must report a password entry.
     identity_provider: IdentityProviderSettings | None = None
+    deployment: DeploymentSettings = DeploymentSettings()
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
@@ -139,6 +149,8 @@ def build(settings: Settings) -> ASGIApp:
         origin=settings.origin,
         end_session_url=keycloak.end_session_url(f"{settings.origin}/"),
         static_directory=settings.static_directory,
+        commit=settings.deployment.commit or None,
+        preview=settings.deployment.preview,
     )
 
 

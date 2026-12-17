@@ -7,7 +7,9 @@
 """The HTTP interface of the platform console.
 
 Documents and static assets load without the session cookie and carry no data; the page
-asks ``GET /api/session`` for the sign-in. The session cookie is ``SameSite=Strict``, and
+asks ``GET /api/session`` for the sign-in. ``GET /api/deployment`` answers without a
+sign-in with the commit that the installation runs and whether it is a development
+preview. The session cookie is ``SameSite=Strict``, and
 every state-changing request with it also needs the console's ``Origin``, a JSON body and
 the session's CSRF token, because pages of sibling hosts on the same site still send
 such a cookie. The command line client sends a bearer token whose audience is only the
@@ -132,6 +134,8 @@ def create_app(
     origin: str,
     end_session_url: str,
     static_directory: Path,
+    commit: str | None = None,
+    preview: bool = False,
 ) -> ASGIApp:
     """Build the console for ``origin``, forwarding the console API to ``control``.
 
@@ -139,6 +143,8 @@ def create_app(
     returns a ``ConsoleUser`` only for the command line client. ``end_session_url`` is
     Keycloak's end-session request, to which a browser goes when the console holds no
     session to end. ``static_directory`` holds the built console page and its assets.
+    ``commit`` is the commit whose published images the installation runs, and ``preview``
+    whether the installation is a development preview; both are public.
     """
     fresh_sign_in_url = f"{origin}{SIGN_IN_PATH}?fresh=1"
 
@@ -156,6 +162,9 @@ def create_app(
 
     def health(_: Request) -> Response:
         return json_response({"status": "ok"})
+
+    def deployment(_: Request) -> Response:
+        return json_response({"commit": commit, "preview": preview})
 
     def document(_: Request) -> Response:
         return FileResponse(static_directory / _DOCUMENT, headers={"cache-control": "no-cache"})
@@ -406,6 +415,7 @@ def create_app(
             Mount("/assets", StaticFiles(directory=static_directory / "assets", check_dir=False)),
             Route(SIGN_IN_PATH, sign_in),
             Route(CALLBACK_PATH, callback),
+            Route("/api/deployment", deployment),
             Route("/api/session", session_state),
             Route("/api/sign-out", sign_out, methods=["POST"]),
             Route("/api/projects", api("GET", lambda _: "/v1/projects")),

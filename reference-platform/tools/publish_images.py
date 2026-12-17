@@ -14,7 +14,8 @@ It needs no registry credential.
 ``push`` pushes each image to ``REGISTRY/heartwood-<name>:sha-<commit>``, refuses to
 replace a tag that already exists, and writes a record with the digest of each push.
 ``values`` verifies the attestations of a record and of each image in it with
-``gh attestation verify`` and writes chart values that pin the images by digest.
+``gh attestation verify`` and writes chart values that pin the images by digest and name
+the commit in ``deployment.commit``, which the console reports.
 
 A record of images published from main has no ``source_ref`` field. A record of images
 published from another branch names that branch's ref in ``source_ref``. ``push`` and
@@ -355,7 +356,11 @@ def verify_attestation(subject: str, repository: str, commit: str, ref: str) -> 
 
 
 def chart_pins(record: dict[str, Any]) -> dict[str, str]:
-    """Return the chart value of each image of a record, by the value's dotted name."""
+    """Return each chart value that a record sets, by the value's dotted name.
+
+    The values pin each image of the chart by digest and name the record's commit in
+    deployment.commit.
+    """
     pinned = {
         name: f"{image['repository']}@{image['digest']}" for name, image in record["images"].items()
     }
@@ -367,11 +372,12 @@ def chart_pins(record: dict[str, Any]) -> dict[str, str]:
         "images.funnel": pinned["funnel"],
         "images.litellm": pinned["litellm"],
         "control.worker.image": pinned["worker"],
+        "deployment.commit": record["commit"],
     }
 
 
 def values(record: dict[str, Any]) -> str:
-    """Return chart values that pin every image of a record by digest."""
+    """Return chart values that pin every image of a record by digest and name its commit."""
     pins = chart_pins(record)
     header = _HEADER.format(commit=record["commit"])
     if "source_ref" in record:
@@ -393,6 +399,9 @@ def values(record: dict[str, Any]) -> str:
             "sessions:",
             "  stagingImages:",
             f"    - {pins['control.worker.image']}",
+            "deployment:",
+            # Quoted, because a commit of digits alone would be read as a number.
+            f"  commit: {json.dumps(pins['deployment.commit'])}",
             "",
         ]
     )

@@ -402,6 +402,7 @@ A request that carries both the session cookie and an `Authorization` header is 
 The command line client sends a bearer token whose `aud` is exactly `heartwood-console`, as a string or a one-element list, whose authorized party is `heartwood-cli` and whose `typ` is `Bearer`.
 A token that also names a project's client or `account` is refused, so a token that a gateway accepts never reaches the console, and the reverse.
 The console exchanges the session's access token, or the bearer token, for a token of the control service with the scope `svc-control`, and the control service authorizes every call.
+`GET /api/deployment` needs no sign-in and answers with the commit of the installation's published images and whether the installation is a development preview, and with nothing about a person or a project.
 Every response carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Strict-Transport-Security: max-age=31536000`; API and sign-in answers carry `Cache-Control: no-store`.
 
 ### Console Projects and Sessions
