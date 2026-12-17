@@ -286,7 +286,7 @@ While a revoked session is refused for one of these reasons, the shared projecti
 When the revoked worker left a run, a pause or a review open, no worker can continue it: the projection shows the session as failed, the actions the turn had started with an unknown outcome, an action that still awaited review without offering its review, and no command other than the withdrawal of a retained outside approval, and the gateway no longer reports the turn as running in its activity.
 A gateway without a worker configuration refuses commands for a revoked session instead of running it locally; the session stays readable.
 Once the journal records the revocation of the attempt a session's service launched, whichever path recorded it, a running gateway replaces that service at the session's next command other than an audit export, before it checks whether the session can continue, so the command can admit a replacement without a restart or configuration change.
-When the revoked worker left a run, a pause or a review open, or the session recorded an unrecoverable outcome, a service without a backend records a command that would act on the session, such as a message, a review decision or a workflow command; a refusal names that work as the reason.
+When the revoked worker left a run, a pause or a review open, or the session recorded an unrecoverable outcome, a service without a backend records a command that would act on the session, such as a message, a review decision or a workflow command, or the revoked worker's own service does once its close has failed; a refusal names that work as the reason.
 A read alone does not replace or close the service or start a worker.
 The revoked attempt's backend is closed with its service, and events that arrive from it after fencing are discarded.
 
@@ -321,7 +321,7 @@ A model setting change takes a project activity lock and is refused while it con
 An admitted setting or Skill change saves under the gateway state lock and reports it at once; the services it replaces are detached, and no control-plane call runs under that lock.
 Until the close finishes, the session stays owned, a read returns its journal, and a command waits at most 10 seconds and is otherwise refused as retryable.
 While the attempt's revocation is not observed, the close retries it with the same backoff as a prompt revocation, so the session stays fenced and refused until the control plane answers and needs no reset or stop.
-A close that fails after revocation was recorded, such as in native client shutdown, caches the service again, and its next command replaces it.
+A close that fails after revocation was recorded, such as in native client shutdown, caches the service again, and its next command replaces it, unless the session cannot continue: that service then records the command's refusal and stays until a later close succeeds.
 The gateway stop gives each close one more attempt and waits at most 30 seconds for each; a close that still fails leaves the session owned, and a later stop or the next gateway start retries it.
 A local session's commands keep the gateway state and configuration locks.
 A worker session's commands release those locks, so other sessions can continue and a Skill change can replace the worker.
