@@ -53,6 +53,7 @@ from heartwood.core_adapter import (
 from heartwood.core_adapter.action_review import effective_review_mode, is_tightening
 from heartwood.core_adapter.checkpoint_evidence import SessionCheckpointEvidence
 from heartwood.core_adapter.external_actions import ExternalActionAdapter
+from heartwood.core_adapter.session_activity import worker_replacement_blocker
 from heartwood.core_adapter.worker_attempts import (
     WorkerAttemptError,
     WorkerControlPlaneError,
@@ -1120,11 +1121,16 @@ class SessionGateway:
         deployment_refusal = (
             self._deployment_change_refusal() if command_kind in _DISPATCH_COMMANDS else None
         )
+        if self._worker_revoked(command.session_id):
+            # Only a command replaces a revoked worker's service; a read keeps it. It is
+            # replaced first, so a session the revoked worker left unable to continue
+            # records its refusal without that service, whose backend this closes.
+            self._retire_service_locked(command.session_id)
         if command_kind in _UNRECOVERABLE_CHECKED_COMMANDS:
-            persisted_projection = project_session(
-                FileSessionStore(self.sessions_root, command.session_id).replay_events(),
-                session_id=command.session_id,
-            )
+            persisted_events = FileSessionStore(
+                self.sessions_root, command.session_id
+            ).replay_events()
+            persisted_projection = project_session(persisted_events, session_id=command.session_id)
             if (
                 persisted_projection.lifecycle.status == SessionLifecycle.ERROR
                 and not persisted_projection.lifecycle.can_steer
@@ -1134,14 +1140,11 @@ class SessionGateway:
                 # service or by a service without a backend.
                 return self._handle_stored_command(
                     command,
-                    unavailable_reason=command_unavailable_reason(
-                        persisted_projection, command_kind
+                    unavailable_reason=_unrecoverable_refusal(
+                        persisted_events, persisted_projection, command_kind
                     ),
                     unrecoverable=True,
                 )
-        if self._worker_revoked(command.session_id):
-            # Only a command replaces a revoked worker's service; a read keeps it.
-            self._retire_service_locked(command.session_id)
         service = self._service(command.session_id)
         all_events = self._reconciled_session_events(
             session_id=command.session_id, service=service, reconciled=reconciled
@@ -3040,8 +3043,10 @@ class SessionGateway:
     def _worker_revoked(self, session_id: str) -> bool:
         """Return whether the session's cached service holds only a revoked worker attempt.
 
-        Such a service refuses every command, so the next command replaces it and the new
-        service may admit a replacement worker; a read alone does not.
+        Such a service refuses every command, so the next command replaces it before any
+        other check, and the new service may admit a replacement worker; a read alone does
+        not. When the revoked worker left work that no replacement can continue, the command
+        is refused for that reason by a service without a backend.
         """
         service = self._services.get(session_id)
         worker = None if service is None else self._worker_sessions.get(id(service))
@@ -4294,6 +4299,26 @@ def _starts_streaming_text(event: SessionEvent) -> bool:
         str(event.kind) == EventKind.AGENT_LIFECYCLE_UPDATED.value
         and event.payload.get("status") == "running"
     )
+
+
+def _unrecoverable_refusal(
+    events: tuple[SessionEvent, ...], projection: SessionProjection, command_kind: str
+) -> str | None:
+    """Return why a session that cannot continue refuses a command, if it does.
+
+    A session whose revoked worker left work that no replacement can continue is refused
+    for that reason, as the service refuses a command such a worker's retained work blocks.
+    """
+    reason = command_unavailable_reason(projection, command_kind)
+    if reason is None:
+        return None
+    attempt = current_worker_attempt(events)
+    blocker = (
+        worker_replacement_blocker(events)
+        if attempt is not None and attempt.phase == "revoked"
+        else None
+    )
+    return reason if blocker is None else f"{blocker}; continue in a new session"
 
 
 def _review_mode_unavailable_reason(

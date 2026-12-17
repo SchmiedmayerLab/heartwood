@@ -285,7 +285,8 @@ Replacement is refused while the journal holds work only the revoked worker's co
 While a revoked session is refused for one of these reasons, the shared projection carries the reason as a researcher notice, which the terminal, browser, and notebook present.
 When the revoked worker left a run, a pause or a review open, no worker can continue it: the projection shows the session as failed, the turn's unfinished actions with an unknown outcome and no command other than the withdrawal of a retained outside approval, and the gateway no longer reports the turn as running in its activity.
 A gateway without a worker configuration refuses commands for a revoked session instead of running it locally; the session stays readable.
-Once the journal records the revocation of the attempt a session's service launched, whichever path recorded it, a running gateway replaces that service at the session's next command, so the command can admit a replacement without a restart or configuration change.
+Once the journal records the revocation of the attempt a session's service launched, whichever path recorded it, a running gateway replaces that service at the session's next command, before any other check, so the command can admit a replacement without a restart or configuration change.
+When the journal still holds work only the revoked worker's conversation could finish, a service without a backend records that command, and a refusal names that work as its reason.
 A read alone does not replace or close the service or start a worker.
 The revoked attempt's backend is closed with its service, and events that arrive from it after fencing are discarded.
 

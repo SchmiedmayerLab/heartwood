@@ -1251,7 +1251,11 @@ def test_revoked_worker_with_open_work_reports_why_no_replacement_starts(
     try:
         lease.fence()
         assert _settles(service, "revoked")
-        expected = "run did not settle" if left == "run" else "still awaits review"
+        expected = (
+            "the revoked worker's run did not settle"
+            if left == "run"
+            else "an action proposed by the revoked worker still awaits review"
+        )
         projection = gateway.session_projection(session_id="session-worker")
         # A read neither replaces nor closes the revoked worker's service.
         assert gateway._services["session-worker"] is service
@@ -1273,11 +1277,20 @@ def test_revoked_worker_with_open_work_reports_why_no_replacement_starts(
             )
         )
         assert platform.calls.count("launch") == 1
+        # The command replaces the revoked worker's service and closes its backend, and the
+        # refusal names the work that keeps a replacement from starting.
+        assert gateway._services.get("session-worker") is not service
+        assert not service.store.owns_writer
+        assert backend._closed
         record = _retained(gateway)
         assert (record.phase, record.intent) == ("revoked", lease.intent)
         refused = gateway.session_projection(session_id="session-worker")
         assert refused.researcher_notice is not None
         assert expected in refused.researcher_notice.detail
+        outcome = refused.last_command_outcome
+        assert outcome is not None
+        assert (outcome.command_id, outcome.status) == (f"{command}-after-revocation", "rejected")
+        assert outcome.message == f"{expected}; continue in a new session"
         # No worker continues the revoked worker's work, and nothing offers to continue it.
         assert refused.lifecycle.status == SessionLifecycle.ERROR
         assert refused.available_commands == ()
