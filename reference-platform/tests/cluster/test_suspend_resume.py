@@ -543,8 +543,21 @@ def test_the_approved_command_does_not_run_again(suspension: Suspension) -> None
         "created_at": datetime.now(UTC).isoformat(),
         "payload": {"target_type": "action-set", "target_id": suspension.group},
     }
-    server.api("POST", f"/sessions/{server.conversation}/commands", body, max_time=120)
+    status, answer = server.api(
+        "POST", f"/sessions/{server.conversation}/commands", body, max_time=120
+    )
+    assert status == 200, answer
     events = server.events()
+    # The journal records the command and its refusal, which names why no worker takes over.
+    (received,) = [
+        index
+        for index, event in enumerate(events)
+        if event["kind"] == "command.received"
+        and event["payload"]["command_id"] == body["command_id"]
+    ]
+    refusal = events[received + 1]
+    assert (refusal["kind"], refusal["payload"]["command"]) == ("error.recorded", "approve")
+    assert refusal["payload"]["reason"].endswith("; continue in a new session"), refusal
     for kind in ("approval.recorded", "action_dispatch.started"):
         assert len(events_of(events, kind)) == 1, kind
     assert not events_of(events, "tool.execution.recorded")
