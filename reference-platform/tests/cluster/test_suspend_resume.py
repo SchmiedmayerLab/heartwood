@@ -317,7 +317,7 @@ def _start_work(server: Server) -> tuple[str, str, str]:
     server.command("chat", {"prompt": f"Wait. synthetic:script {json.dumps([call])}"})
     group = server.wait(lambda events: pending_group(events[before:]))
     server.command("approve", {"target_type": "action-set", "target_id": group})
-    server.wait(lambda events: events_of(events, "action_dispatch.started"))
+    server.wait(lambda events: events_of(events[before:], "action_dispatch.started"))
     poll(
         "the running approved command",
         lambda: _activity_from_control(cluster, server.name)["running_turns"] == 1,

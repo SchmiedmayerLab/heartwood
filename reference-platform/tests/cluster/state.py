@@ -116,7 +116,8 @@ print(json.dumps(found))
 """
 )
 
-# Each query returns the key and the text of each row; the row text is digested here.
+# Each query returns the key and the text of each row, or a digest of a row whose text can
+# hold a line break; the text is digested here.
 _POSTGRES = {
     "keycloak/users": (
         "keycloak",
@@ -128,14 +129,18 @@ _POSTGRES = {
         "SELECT id, concat_ws('|', id, realm_id, client_id, enabled, secret, protocol) FROM client",
     ),
     "keycloak/realms": ("keycloak", "SELECT id, concat_ws('|', id, name, enabled) FROM realm"),
-    "keycloak/credentials": ("keycloak", "SELECT entry.id, entry::text FROM credential AS entry"),
+    "keycloak/credentials": (
+        "keycloak",
+        "SELECT entry.id, md5(entry::text) FROM credential AS entry",
+    ),
     "keycloak/role-mappings": (
         "keycloak",
-        "SELECT entry.user_id || '|' || entry.role_id, entry::text FROM user_role_mapping AS entry",
+        "SELECT entry.user_id || '|' || entry.role_id, md5(entry::text) "
+        "FROM user_role_mapping AS entry",
     ),
     "keycloak/group-memberships": (
         "keycloak",
-        "SELECT entry.user_id || '|' || entry.group_id, entry::text "
+        "SELECT entry.user_id || '|' || entry.group_id, md5(entry::text) "
         "FROM user_group_membership AS entry",
     ),
     "keycloak/keys": (
