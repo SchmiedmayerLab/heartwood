@@ -1047,7 +1047,35 @@ def test_only_jobs_can_access_job_budgets(platform: Platform, token: str) -> Non
         assert (
             platform.client.request(method, endpoint, json=body, headers=headers).status_code == 401
         )
+    assert platform.client.get(path[: -len("/op")], headers=headers).status_code == 401
     assert platform.ledger.balances("demo")[0].revision == 1
+
+
+def test_jobs_list_the_held_job_reservations_of_one_project(platform: Platform) -> None:
+    headers = {"Authorization": "Bearer jobs-token"}
+    body = {"runtime_profile_ref": "synthetic-batch-small", "seconds": 60}
+    platform.ledger.synchronize(
+        [
+            Allocation("demo", "compute", Decimal(1)),
+            Allocation("demo", "inference", Decimal(5)),
+            Allocation("demo-2", "compute", Decimal(1)),
+        ]
+    )
+    platform.launch(_BOB, "demo")
+    for project, operation in (("demo", "first"), ("demo", "second"), ("demo-2", "other")):
+        path = f"/v1/projects/{project}/job-reservations/{operation}"
+        assert platform.client.put(path, json=body, headers=headers).status_code == 200
+    settlement = "/v1/projects/demo/job-reservations/first/settlement"
+    assert platform.client.post(settlement, json=body, headers=headers).status_code == 200
+
+    def held(project: str) -> object:
+        path = f"/v1/projects/{project}/job-reservations"
+        return platform.client.get(path, headers=headers).json()
+
+    # Neither a settled job, a session nor a project whose name starts alike is listed.
+    assert held("demo") == {"operations": ["second"]}
+    assert held("demo-2") == {"operations": ["other"]}
+    assert held("empty") == {"operations": []}
 
 
 def test_job_accounting_replays_at_the_original_rate(platform: Platform) -> None:

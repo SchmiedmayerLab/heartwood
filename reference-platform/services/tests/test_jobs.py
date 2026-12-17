@@ -1347,3 +1347,100 @@ def test_a_lost_retry_is_charged_within_the_run_time_limit_of_the_task(tmp_path:
     # 300 seconds of the first attempt, and the second from 350 to the limit at 600.
     assert any("for 550 seconds of run time" in item for item in observed.limitations)
 
+
+def test_asking_about_an_operation_the_records_lack_releases_its_reservation(
+    jobs: tuple[Jobs, TestClient],
+) -> None:
+    service, client = jobs
+    # The ledger is from a later time than the records: it holds the reservation of a
+    # submission that the records do not have.
+    service.budgets.reserve("demo", "lost", JobUsage("synthetic-batch-small", 600))
+    assert service.control.ledger.balances("demo")[0].reserved == Decimal("0.18")
+
+    observed = service.observe(client, "get_task", {"project_id": "demo", "operation_id": "lost"})
+
+    assert observed.status == "failed"
+    assert observed.limitations == ("The service never received this operation.",)
+    balance = service.control.ledger.balances("demo")[0]
+    assert (balance.reserved, balance.spent) == (Decimal(0), Decimal(0))
+    assert "not received" in service.error(client, "create_task", task("lost"))
+    assert service.executors["demo"].tasks == {}
+
+
+def test_an_unknown_operation_is_not_failed_for_good_while_the_ledger_is_unavailable(
+    jobs: tuple[Jobs, TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, client = jobs
+    settle = service.budgets.settle
+
+    def unavailable(*_: object) -> JobSettlement:
+        raise httpx.ConnectError("no route")
+
+    monkeypatch.setattr(service.budgets, "settle", unavailable)
+    arguments = {"project_id": "demo", "operation_id": "late"}
+    assert "unavailable" in service.error(client, "get_task", arguments)
+    monkeypatch.setattr(service.budgets, "settle", settle)
+    # Nothing was recorded, so the operation can still arrive.
+    assert service.observe(client, "create_task", task("late")).status == "queued"
+
+
+def test_reconciliation_releases_a_reservation_that_no_record_holds(tmp_path: Path) -> None:
+    jobs = Jobs(tmp_path)
+    jobs.budgets.reserve("demo", "lost", JobUsage("synthetic-batch-small", 600))
+    with TestClient(jobs.app) as client:
+        jobs.observe(client, "create_task", task("open"))
+        assert jobs.control.ledger.balances("demo")[0].reserved == Decimal("0.36")
+
+        jobs.service.reconcile("demo")
+
+        # The open submission keeps its reservation, and the other one is released and
+        # cannot be submitted afterwards.
+        assert jobs.budgets.held("demo") == ["open"]
+        balance = jobs.control.ledger.balances("demo")[0]
+        assert (balance.reserved, balance.spent) == (Decimal("0.18"), Decimal(0))
+        assert jobs.observe(client, "create_task", task("lost")).status == "denied"
+    assert jobs.executors["demo"].tasks.keys() == {"task-0000"}
+
+
+def test_reconciliation_settles_again_when_the_ledger_is_older_than_a_settled_record(
+    tmp_path: Path,
+) -> None:
+    jobs = Jobs(tmp_path)
+    args = {"project_id": "demo", "operation_id": "op-1"}
+    with TestClient(jobs.app) as client:
+        jobs.observe(client, "create_task", task())
+        # The ledger's backup is from this time, with the reservation held.
+        backup = (tmp_path / "control.sqlite3").read_bytes()
+        jobs.executors["demo"].advance(
+            "task-0000",
+            "COMPLETE",
+            TesTaskLog(
+                start_time=_START.isoformat(), end_time=(_START + timedelta(seconds=25)).isoformat()
+            ),
+        )
+        settled = jobs.observe(client, "get_task", args)
+    assert jobs.control.ledger.balances("demo")[0].spent == Decimal("0.0075")
+    (tmp_path / "control.sqlite3").write_bytes(backup)
+    restored = Jobs(tmp_path)
+    assert restored.control.ledger.balances("demo")[0].reserved == Decimal("0.18")
+
+    for _ in range(2):
+        restored.service.reconcile("demo")
+        balance = restored.control.ledger.balances("demo")[0]
+        assert (balance.reserved, balance.spent) == (Decimal(0), Decimal("0.0075"))
+    with TestClient(restored.app) as client:
+        assert restored.observe(client, "get_task", args).limitations == settled.limitations
+
+
+def test_reconciliation_goes_on_when_the_held_reservations_cannot_be_listed(
+    jobs: tuple[Jobs, TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, client = jobs
+    service.observe(client, "create_task", task())
+
+    def unavailable(_: str) -> list[str]:
+        raise httpx.ConnectError("no route")
+
+    monkeypatch.setattr(service.budgets, "held", unavailable)
+    assert service.service.reconcile("demo") == []
+    assert service.control.ledger.balances("demo")[0].reserved == Decimal("0.18")

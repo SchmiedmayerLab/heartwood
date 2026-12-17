@@ -306,6 +306,16 @@ class Ledger:
         with self._transaction(write=False) as connection:
             return _reservation(connection, holder)
 
+    def held_by(self, prefix: str) -> list[str]:
+        """Return the holders of held reservations whose names start with a prefix."""
+        with self._transaction(write=False) as connection:
+            rows = connection.execute(
+                "SELECT holder FROM reservation WHERE state = 'held'"
+                " AND substr(holder, 1, ?) = ? ORDER BY created_at, holder",
+                (len(prefix), prefix),
+            ).fetchall()
+        return [row[0] for row in rows]
+
     def reserve(
         self,
         project: str,

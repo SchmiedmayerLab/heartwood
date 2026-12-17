@@ -681,6 +681,10 @@ class JobService:
         with self._locks[caller.project]:
             record = self._records.get(caller.project, operation_id)
             if record is None:
+                # The ledger can hold a reservation that these records do not know, as
+                # when it was restored from a later backup than they were. The identifier
+                # is failed for good only once the ledger has ended it.
+                self._budgets.settle(caller.project, operation_id, self._usage(0, 0))
                 record = Operation(
                     project=caller.project,
                     operation_id=operation_id,
@@ -936,7 +940,9 @@ class JobService:
         no record and is cancelled. The listing runs without the project's lock, and each
         task and record is then handled under it, so calls of the project wait for one
         step at most. One task or record that fails is logged and the others are still
-        reconciled. Return the identifiers of the cancelled tasks.
+        reconciled. A reservation that the ledger still holds for an operation without a
+        record or with a settled one is settled again. Return the identifiers of the
+        cancelled tasks.
         """
         cancelled: list[str] = []
         executor = self._executors[project]
@@ -989,7 +995,43 @@ class JobService:
                         self._refresh(record)
             except Exception:
                 _LOGGER.exception("refreshing %s of %s failed", listed.operation_id, project)
+        self._release_ended(project)
         return cancelled
+
+    def _release_ended(self, project: str) -> None:
+        """Settle the held reservations of operations that these records do not keep open.
+
+        A submission is recorded before it reserves and marked settled after the ledger
+        settled it, so the ledger holds such a reservation only when it and the records
+        come from different times, as after a restore from a backup that was taken while
+        the platform ran. An operation without a record never ran as far as these records
+        know and is settled at no run time, which also refuses a later submission of it.
+        A settled operation is settled again with its recorded run time.
+        """
+        try:
+            held = self._budgets.held(project)
+        except httpx.HTTPError:
+            _LOGGER.warning("could not list the held reservations of %s", project)
+            return
+        for operation_id in held:
+            try:
+                with self._locks[project]:
+                    record = self._records.get(project, operation_id)
+                    if record is not None and not record.settled:
+                        continue
+                    _LOGGER.warning(
+                        "settling the reservation of %s of %s, which no open operation holds",
+                        operation_id,
+                        project,
+                    )
+                    usage = (
+                        self._usage(0, 0)
+                        if record is None
+                        else self._usage(record.gpu_count, _run_seconds(record))
+                    )
+                    self._budgets.settle(project, operation_id, usage)
+            except Exception:
+                _LOGGER.exception("settling %s of %s failed", operation_id, project)
 
     # Observations.
 

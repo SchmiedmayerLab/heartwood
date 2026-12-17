@@ -711,6 +711,7 @@ A Heartwood gateway reaches its MCP endpoint as the planning service of its `[pl
 | `POST /v1/projects/{project}/membership` | Platform service | `{"member": true}` or `{"member": false}` for the subject that the JSON body names, `{"subject": ...}`, for the data service |
 | `POST /v1/projects/{project}/launch-context` | Platform service | The launch context identifier of the session of the researcher whose subject the JSON body names, `{"subject": ...}`, for the data service and the job service; HTTP 403 for a non-member and 404 without a session |
 | `POST /v1/projects/{project}/job-quotes` | Job service | Price of a runtime profile and run time limit in seconds |
+| `GET /v1/projects/{project}/job-reservations` | Job service | The operations of the project whose reservations are held |
 | `PUT /v1/projects/{project}/job-reservations/{operation}` | Job service | Hold the full price of the limit or refuse admission |
 | `POST /v1/projects/{project}/job-reservations/{operation}/settlement` | Job service | Charge observed seconds and release the hold. Zero seconds releases an unused reservation. |
 | `/mcp`, MCP over streamable HTTP | Heartwood gateway | The read-only tools `get_budgets` and `estimate_workload`, and the [request tools](#request-tools) |
@@ -960,6 +961,9 @@ A queued cancellation without a start incurs zero. If the task disappears, the s
 The ledger charges those seconds at the unit price and seconds per pricing unit saved at admission, rounds the charge up to six decimal places, and releases the unused reservation.
 The ledger records its denomination, including whether it is a currency or allocation unit. Restarting it requires a price sheet in that same denomination.
 Repeated requests for the same operation preserve its original reservation or settlement.
+The job service settles an identifier in the ledger before it reports it as never received.
+At each reconciliation it reads the project's held reservations and settles those of operations that it has no record of, at no run time, and those of operations that it recorded as settled, with their recorded run time.
+The ledger and the job records differ in this way only when they come from different times, as after a restore from a backup that was taken while the platform ran.
 
 An incompatible jobs database or a ledger without a recorded denomination stops startup.
 To retain access to existing work, use the compatible service version to finish active jobs and settle outstanding reservations.
