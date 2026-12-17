@@ -1117,6 +1117,35 @@ The control service logs which operator account rotated which project.
 
 Attempt keys are generated for each worker attempt, so a new attempt never reuses the key of an earlier one.
 
+### Suspension
+
+Every node of the cluster can be removed while the cluster, its persistent volumes and its Kubernetes objects stay, for example to stop the cost of compute between uses.
+On GKE, [`gke_deployment.py suspend` and `resume`](infrastructure/gke/README.md#suspend-and-resume) remove the nodes and add them again, and the [spend limit](infrastructure/gke/README.md#spend-limit) removes them when the project's budget is reached.
+When nodes return, the platform's services start on their volumes, and the control service applies the Service and route of every running gateway again.
+
+What the volumes hold stays:
+
+| Store | Content |
+|---|---|
+| Control service database | Projects, members, administrators, allocations, reservations and the spent budgets they make up, invitations, requests, session model keys and the operation journal |
+| Data and job service databases | Catalog operations, and job records with their settlement |
+| PostgreSQL | The Keycloak realm with its users, clients and signing keys, and the LiteLLM virtual keys with their spend |
+| Object store | The project buckets with their datasets, results and object metadata |
+| Session home volumes | Each session's journal, audit log, OpenHands state and research files |
+
+What runs and what the nodes hold themselves is lost:
+
+- an agent turn in progress, and the workspace of the session's worker, which lives in the worker's container;
+- a batch or GPU task in progress;
+- memory volumes, such as the sign-ins of the gateways, which the researcher repeats;
+- the weights of the [local model](#local-model), which `llama-server` downloads again at its start.
+
+A gateway pod has no controller, so a gateway whose node is removed is gone and its session reads as `stopped`, and a gateway on a node that returns, as the nodes of the kind cluster do, starts again on it.
+At its next start the gateway revokes the worker that the removal ended, and the conversation whose turn was running shows the session as failed, the approved actions of the turn with an unknown outcome, and the notice that a new worker cannot take over; it never sends such an action again.
+The researcher continues in a new conversation of the same session, which starts a new worker, or stops or deletes the session.
+A task whose pods were lost ends as `failed` with a system error once its Funnel server runs again, or at the latest at its run time limit, and the job service settles its reservation for the run time that Funnel recorded.
+`tests/cluster/test_suspend_resume.py` checks this behavior; on GKE it removes and adds the nodes with the deployment tool's commands, as [Cluster Tests on GKE](#cluster-tests-on-gke) describes.
+
 ### Model Route
 
 Workers reach models only through LiteLLM, which the chart installs with `images.litellm`, the platform proxy image pinned by digest.
@@ -1438,12 +1467,12 @@ bash reference-platform/cluster/install-chart.sh heartwood --set "images.platfor
   --ignore ../tests/cluster/test_end_to_end.py --ignore ../tests/cluster/test_hosted_gateways.py \
   --ignore ../tests/cluster/test_gateway_lifetimes.py --ignore ../tests/cluster/test_console_sign_in.py \
   --ignore ../tests/cluster/test_console_sessions.py --ignore ../tests/cluster/test_platform_commands.py \
-  --ignore ../tests/cluster/test_console_requests.py)
+  --ignore ../tests/cluster/test_console_requests.py --ignore ../tests/cluster/test_suspend_resume.py)
 bash reference-platform/cluster/delete-cluster.sh heartwood
 ```
 
 The block runs the modules of the workflow's platform stage.
-The modules that it leaves out, as the workflow's hosted, end-to-end and gateways stages run them, use Heartwood gateways that serve researchers, which require an OpenShell gateway with the recorded patches, so they run with the images of [Worker Qualification](#worker-qualification).
+The modules that it leaves out, as the workflow's hosted, end-to-end, gateways and suspend stages run them, use Heartwood gateways that serve researchers, which require an OpenShell gateway with the recorded patches, so they run with the images of [Worker Qualification](#worker-qualification).
 `test_hosted_worker.py` and `test_end_to_end.py` also need the worker image in `control.worker.image` and its interpreter in `control.modelRoute.binaries`.
 
 `create-cluster.sh` installs Calico from a pinned manifest whose SHA-256 digest it verifies, and the cluster prerequisites with `install-prerequisites.sh`.
@@ -1505,6 +1534,13 @@ The tests check the batch job's result in the project's bucket and that the prop
 The second researcher is refused the first researcher's sessions, the dataset of project other and the first researcher's jobs, and the tokens of a demo session reach neither the dataset nor the jobs of project other.
 The session's audit export verifies with the application's verifier and names the researcher by the keyed actor, never by subject or user name, and deleting the session settles its inference reservation.
 A console sign-out ends the researcher's gateway sign-ins within the gateways' check interval.
+`test_suspend_resume.py` runs in the workflow's suspend stage on a cluster of its own, because it removes every node.
+The second researcher's session in project demo runs an agent turn whose approved command is still running, and a batch job of the session runs in its executor.
+The test records the state of every store with `tests/cluster/state.py`, stops every node container of the kind cluster and starts them again, and waits until every pod of the platform reports that it is ready again.
+It then checks that the stores hold the same rows apart from the job's final state, its settled reservation and its budget's revision, the journal entries of the platform's own stops and the claims of the interrupted worker attempt, and that the console sign-in works.
+The session keeps its journal and home volume, shows the interrupted turn with an unknown outcome of the approved action, does not dispatch that action again also when it is approved again, continues in a new conversation with a new worker, and stops; the job ends as failed with its reservation settled.
+A stopped kind node keeps its file system with the local volumes, as a Persistent Disk keeps a volume on GKE.
+Unlike on GKE, the control plane stops with the node, the same node returns with the pods that were bound to it, which start again in place when their restart policy allows it, and the node's own storage keeps its content apart from memory volumes, so the test cannot show the loss of node-local data that GKE removes with the node.
 
 ### Cluster Prerequisites
 
@@ -1692,10 +1728,20 @@ uv run python ../tests/cluster/run_stage.py platform --cluster-context "${contex
   --staging-image "${worker}" --output ../../test-results/gke/platform
 ```
 
-The stages `platform`, `hosted`, `end-to-end` and `gateways` run the test files of the workflow's stages.
+The stages `platform`, `hosted`, `end-to-end`, `gateways` and `suspend` run the test files of the workflow's stages.
 `identity-provider` runs the sign-in through a synthetic identity provider, as [Identity Provider Stage](#identity-provider-stage) describes.
 `worker` runs the two hosted worker tests that the workflow's worker stage runs to observe published images; the rest of that stage, [Worker Qualification](#worker-qualification), needs a kind cluster.
 Give each stage its own `--output` directory, because the reports are named after their files and `summary.txt` is written for each run.
+`suspend` removes every node of the cluster and adds nodes again, so it needs an installation of its own.
+Off kind, `--suspend-command` and `--resume-command` name the command lines that do this, which run from `reference-platform/services`; on GKE they are the commands of the deployment tool, with `--yes` and the deployment's `--state-prefix`:
+
+```bash
+uv run python ../tests/cluster/run_stage.py suspend --cluster-context "${context}" --cluster-profile gke \
+  --staging-image "${worker}" --output ../../test-results/gke/suspend --time-limit 7200 \
+  --suspend-command "python3 ../tools/gke_deployment.py suspend --project PROJECT --yes" \
+  --resume-command "python3 ../tools/gke_deployment.py resume --project PROJECT --yes"
+```
+
 `hosted-local-route` is the hosted stage's last step, which needs the local model route first:
 
 ```bash

@@ -10,6 +10,9 @@ The tests need an installed chart. They run only with --cluster-context, which n
 the kubectl context of that cluster. --staging-image names one of the sessions.stagingImages
 that the chart was installed with. --cluster-profile names the kind of cluster: kind, the
 default, or gke. Tests marked kind_only are skipped on other clusters with their reason.
+--suspend-command and --resume-command name the programs that remove every node of a
+cluster other than kind and add nodes again, for test_suspend_resume.py; on kind the test
+stops and starts the node containers itself.
 """
 
 from __future__ import annotations
@@ -50,6 +53,16 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         choices=PROFILES,
         default="kind",
         help="the kind of cluster: kind or gke (default: kind)",
+    )
+    parser.addoption(
+        "--suspend-command",
+        default="",
+        help="a command line that removes every node of the cluster (not on kind)",
+    )
+    parser.addoption(
+        "--resume-command",
+        default="",
+        help="a command line that adds the cluster's nodes again (not on kind)",
     )
 
 

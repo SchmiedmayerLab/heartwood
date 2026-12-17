@@ -243,7 +243,7 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
     job = _workflow("kubernetes-qualification.yml")["jobs"]["cluster"]
     stages = {
         stage: job["env"][stage.upper().replace("-", "_") + "_TESTS"].split()
-        for stage in ("platform", "hosted", "end-to-end", "gateways")
+        for stage in ("platform", "hosted", "end-to-end", "gateways", "suspend")
     }
     modules = {path.name for path in (_ROOT / "reference-platform/tests/cluster").glob("test_*.py")}
     prefix = "../tests/cluster/"
@@ -251,7 +251,7 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
     ignored = {item.removeprefix("--ignore=" + prefix) for item in platform[1:]}
     named = [
         item.removeprefix(prefix)
-        for stage in ("hosted", "end-to-end", "gateways")
+        for stage in ("hosted", "end-to-end", "gateways", "suspend")
         for item in stages[stage]
     ]
 
