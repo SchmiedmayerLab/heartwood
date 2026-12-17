@@ -1048,13 +1048,14 @@ class SessionGateway:
                     try:
                         self._ensure_session_locked(command.session_id)
                         stored = self._admit_stored_locked(command)
+                        if stored is not None:
+                            return stored
+                        self._require_records_free_locked(command.session_id)
+                        return self._handle_stored_command(command, starting_workflow=True)
                     except _SessionReleasingError:
                         if attempt + 1 < _COMMAND_ATTEMPTS:
                             continue
                         raise
-                    if stored is not None:
-                        return stored
-                    return self._handle_stored_command(command, starting_workflow=True)
         with (
             self._session_commands(command.session_id),
             self.config_store.model_activity(session_id=command.session_id),
@@ -1249,11 +1250,12 @@ class SessionGateway:
         trusted records, which a withdrawal and an expiry it records require.
         """
         self._ensure_session_locked(command.session_id)
+        # A service whose deferred close failed is cached again here and records the command.
+        self._refuse_while_held_locked(command.session_id)
         service = self._services.get(command.session_id)
         storage_service = service is None
         close_service = False
         if service is None:
-            self._refuse_while_held_locked(command.session_id)
             service = self._storage_service(command.session_id, checkpoint_evidence=unrecoverable)
             if self._worker_plan_factory is not None:
                 # This gateway launches workers, so a revoked one does not refuse the command.

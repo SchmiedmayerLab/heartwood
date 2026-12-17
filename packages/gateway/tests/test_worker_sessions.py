@@ -1412,6 +1412,91 @@ def test_a_command_to_an_unrecoverable_session_waits_for_an_unobserved_revocatio
         successor.stop()
 
 
+def test_an_audit_export_after_a_failed_close_is_recorded_by_the_cached_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _open_worker_only(monkeypatch)
+    monkeypatch.setattr("heartwood.gateway._gateway._RELEASE_WAIT_SECONDS", 0.2)
+    gateway = configured_gateway(tmp_path, Platform())
+    service = gateway._service("session-worker")
+    backend = service.backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    lease = backend._worker_context().workspace.attempt
+    worker = gateway._worker_sessions[id(service)]
+    assert worker._plan is not None
+    release = Event()
+    released: list[bool] = []
+
+    def fail_release() -> None:
+        # The first release fails once it may continue; the close at the end succeeds.
+        release.wait(10)
+        released.append(True)
+        if len(released) == 1:
+            raise RuntimeError("synthetic native client shutdown failure")
+
+    worker._plan = replace(worker._plan, release_preparation=fail_release)
+    try:
+        lease.fence()
+        assert _settles(service, "revoked")
+        with pytest.raises(SessionRecoveryError, match="still closing its earlier worker"):
+            _chat(gateway, "chat-after-revocation")
+        release.set()
+        deadline = monotonic() + 10
+        while worker.closing and monotonic() < deadline:
+            sleep(0.01)
+        assert not worker.wait_closed(0)
+        # The failed close leaves the service owned, so it records the export itself.
+        result = gateway.handle(
+            SessionCommand(
+                command_id="export-after-failed-close",
+                session_id="session-worker",
+                kind=CommandKind.AUDIT_EXPORT,
+                created_at="2026-01-01T00:00:00Z",
+                payload={},
+            )
+        )
+        assert EventKind.AUDIT_EXPORT_RECORDED in [event.kind for event in result.events]
+        assert gateway._services["session-worker"] is service
+    finally:
+        release.set()
+        gateway.stop()
+
+
+def test_a_workflow_start_waits_for_an_unobserved_revocation(tmp_path: Path) -> None:
+    gateway = configured_gateway(tmp_path, Platform())
+    backend = gateway._service("session-worker").backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    backend._worker_context()
+    _end_without_revocation(gateway)
+    reconciler = Reconciler()
+    reconciler.fail = True
+    successor = _successor(gateway, reconciler)
+    try:
+        assert successor.reconcile_workers() == {"session-worker": "worker-revocation"}
+        journal = FileSessionStore(successor.sessions_root, "session-worker").replay_events()
+        with pytest.raises(SessionRecoveryError, match="control plane answers"):
+            successor.handle(
+                SessionCommand(
+                    command_id="workflow-before-revocation",
+                    session_id="session-worker",
+                    kind=CommandKind.WORKFLOW,
+                    created_at="2026-01-01T00:00:00Z",
+                    payload={
+                        "action": "start",
+                        "workflow_id": "dataset-readiness",
+                        "inputs": {"dataset": "cohort"},
+                        "output_directory": "results",
+                    },
+                )
+            )
+        after = FileSessionStore(successor.sessions_root, "session-worker").replay_events()
+        assert after == journal
+    finally:
+        successor.stop()
+
+
 def test_an_audit_export_is_refused_while_a_revoked_worker_closes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
