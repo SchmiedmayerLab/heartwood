@@ -8,19 +8,18 @@
 
 The second researcher's session in project demo runs an agent turn whose approved command
 is still running, and a batch job of the same session runs in its executor. The state of
-every store is recorded, every node of the cluster is removed and nodes are added again.
-On kind the nodes are the node containers, which are stopped and started, and the pods
-that ran before in the platform, session and job namespaces are then deleted, so every pod
-starts anew as on the new nodes of a cloud provider; elsewhere the programs of
---suspend-command and --resume-command remove and add the nodes.
-Once the platform is ready again, the stores hold the same rows apart from the job's final
-state, its settled reservation with its budget's revision, the journal entries of the
-platform's own stops, and the claims of the interrupted worker attempt and of the ended
-task. Sign-in works. The session reads as stopped, and its next launch revokes the worker
-that the removal ended. It keeps its journal and home volume and shows the interrupted
-turn, the approved action is not dispatched again, and the researcher continues in a new
-conversation and stops the session. The job ends as failed with its
-reservation settled.
+every store is recorded, every node of the cluster is removed and nodes are added again. On
+kind the nodes are the node containers, which are stopped and started, and the pods that
+ran before in the platform, session and job namespaces are then deleted, so these start
+anew as on the new nodes of a cloud provider; elsewhere the programs of --suspend-command
+and --resume-command remove and add the nodes. Once the platform is ready again, the stores
+hold the same rows apart from the job's final state, its settled reservation with its
+budget's revision, the journal entries of the platform's own stops, and the claims of the
+interrupted worker attempt and of the ended task. Sign-in works. The session reads as
+stopped, and once it is launched again, the worker that the removal ended is revoked. It
+keeps its journal and home volume and shows the interrupted turn, the approved action is
+not dispatched again, and the researcher continues in a new conversation and stops the
+session. The job ends as failed with its reservation settled.
 """
 
 from __future__ import annotations
@@ -217,6 +216,14 @@ def _namespaced_pods(cluster: Cluster) -> dict[str, tuple[str, str]]:
     }
 
 
+def _listed_pods(cluster: Cluster) -> dict[str, tuple[str, str]] | None:
+    """The pods of ``_namespaced_pods``, or None while the API server does not list them."""
+    try:
+        return _namespaced_pods(cluster) or None
+    except AssertionError:
+        return None
+
+
 def _delete_pods(cluster: Cluster, earlier: dict[str, tuple[str, str]]) -> None:
     """Delete the pods that ran before the nodes were removed, as new nodes run none of them.
 
@@ -224,11 +231,12 @@ def _delete_pods(cluster: Cluster, earlier: dict[str, tuple[str, str]]) -> None:
     """
     poll(
         "the API server answering",
-        lambda: cluster.kubectl("get", "--raw=/readyz").returncode == 0,
+        lambda: cluster.kubectl("get", "--raw=/readyz", "--request-timeout=10s").returncode == 0,
         timeout=600,
     )
+    current = poll("the pod listing", partial(_listed_pods, cluster), timeout=300)
     namespaces: dict[str, list[str]] = {}
-    for uid, (namespace, name) in _namespaced_pods(cluster).items():
+    for uid, (namespace, name) in current.items():
         if uid in earlier:
             namespaces.setdefault(namespace, []).append(name)
     for namespace, names in namespaces.items():
@@ -557,7 +565,9 @@ def test_the_approved_command_does_not_run_again(suspension: Suspension) -> None
     ]
     refusal = events[received + 1]
     assert (refusal["kind"], refusal["payload"]["command"]) == ("error.recorded", "approve")
-    assert refusal["payload"]["reason"].endswith("; continue in a new session"), refusal
+    assert refusal["payload"]["reason"] == (
+        "the revoked worker's run did not settle; continue in a new session"
+    ), refusal
     for kind in ("approval.recorded", "action_dispatch.started"):
         assert len(events_of(events, kind)) == 1, kind
     assert not events_of(events, "tool.execution.recorded")

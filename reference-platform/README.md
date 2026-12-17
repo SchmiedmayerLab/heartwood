@@ -1537,12 +1537,12 @@ The session's audit export verifies with the application's verifier and names th
 A console sign-out ends the researcher's gateway sign-ins within the gateways' check interval.
 `test_suspend_resume.py` runs in the workflow's suspend stage on a cluster of its own, because it removes every node.
 The second researcher's session in project demo runs an agent turn whose approved command is still running, and a batch job of the session runs in its executor.
-The test records the state of every store with `tests/cluster/state.py`, stops every node container of the kind cluster and starts them again, deletes the pods that ran before in the platform, session and job namespaces, so every pod starts anew as on new nodes, and waits until every pod of the platform reports that it is ready again.
+The test records the state of every store with `tests/cluster/state.py`, stops every node container of the kind cluster and starts them again, deletes the pods that ran before in the platform, session and job namespaces, so these start anew as on new nodes, and waits until every pod of the platform reports that it is ready again.
 It then checks that the stores hold the same rows apart from the job's final state, its settled reservation and its budget's revision, the journal entries of the platform's own stops and the claims of the interrupted worker attempt and of the ended task, and that the console sign-in works.
-The session reads as stopped, and its next launch revokes the worker that the removal ended.
+The session reads as stopped, and once it is launched again, the worker that the removal ended is revoked.
 It keeps its journal and home volume, shows the interrupted turn with an unknown outcome of the approved action, refuses a second approval of that action without dispatching it, continues in a new conversation with a new worker, and stops; the job ends as failed with its reservation settled.
 A stopped kind node keeps its file system with the local volumes, as a Persistent Disk keeps a volume on GKE.
-Unlike on GKE, the control plane stops with the node, the same node returns, and the node's own storage keeps its content apart from memory volumes, so the test cannot show the loss of node-local data that GKE removes with the node.
+Unlike on GKE, the control plane stops with the node, the same node returns, the pods of the other namespaces, such as the data plane and the cluster's DNS, start again in place, and the node's own storage keeps its content apart from memory volumes, so the test cannot show the loss of node-local data that GKE removes with the node.
 
 ### Cluster Prerequisites
 

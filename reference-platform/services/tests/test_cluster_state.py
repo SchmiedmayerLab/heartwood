@@ -145,8 +145,9 @@ def test_the_object_reader_fails_on_an_unreadable_directory_other_than_lost_and_
         (root / "lost+found").chmod(0o700)
 
 
-def test_keycloak_rows_that_can_hold_a_secret_are_digested_in_the_database() -> None:
-    # Each such query selects the row's key and a digest PostgreSQL computes of the rest.
+def test_keycloak_rows_are_digested_in_the_database() -> None:
+    # Clients hold their secrets and key providers their keys, and the other rows can hold
+    # a line break; each query selects the row's key and a digest PostgreSQL computes.
     for part in (
         "keycloak/clients",
         "keycloak/keys",
