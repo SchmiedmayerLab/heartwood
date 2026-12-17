@@ -70,7 +70,8 @@ Release creation requires `Release Candidate Ready`, the `Analyze (python)` and 
 
 The cluster tests take a cluster profile, `kind` by default or `gke`, which selects what differs between the two clusters; CI runs the `kind` profile.
 On GKE, the tests accept the refusal of GKE's own admission for a request that the platform's policy also refuses, where GKE answers first, select the GPU nodes by the installed `gpu.nodeSelector`, and allow for the `lost+found` directory of a Persistent Disk volume and for a Service without endpoints that does not refuse connections.
-A test that stops processes from a kind node, the observation of published images from the kind nodes' content stores, and the managed worker qualification run only on kind.
+A test that stops processes from a kind node and the observation of published images from the kind nodes' content stores run only on kind.
+The managed worker and managed route qualifications select a cluster by its kubectl context; on a cluster other than kind they use images from a registry that the cluster pulls from, as the sections below describe.
 On GKE, the suspend stage removes and adds the nodes with the commands that `--suspend-command` and `--resume-command` name, the deployment tool's `suspend` and `resume`.
 The restore stage runs there as two stages, `restore-seed` and `restore-verify`, between which the deployment tool backs the platform up with Backup for GKE, removes the cluster and restores the backup into a new one.
 The kind stage establishes what the chart and the services do with restored state; only the GKE run establishes that Backup for GKE restores it.
@@ -340,7 +341,7 @@ Unattested evidence shows internal consistency, not origin.
 
 ### Kubernetes Driver Qualification
 
-`deploy/qualify-kubernetes-worker.py` runs the managed worker on the OpenShell Kubernetes driver of the kind cluster that the Kubernetes qualification workflow creates.
+`deploy/qualify-kubernetes-worker.py` runs the managed worker on the OpenShell Kubernetes driver of the kind cluster that the Kubernetes qualification workflow creates, or of a cluster that an operator names by its kubectl context.
 The workflow builds the worker and runtime images with the script the Docker qualification uses, and packages the gateway from the same verified build artifacts.
 It pushes the worker, gateway and controller images to the cluster's registry and copies the supervisor and sandbox runtime images of the OpenShell release there under their digests, and the cluster pulls each by digest.
 It also builds the symbolic link workspace and replacement worker images of the Docker qualification from the worker image and pushes them there.
@@ -394,9 +395,16 @@ A run passes under the conditions of the Docker run that apply to it, and only w
 The evidence of this run is retained with the workflow run and is not attested.
 It describes one kind cluster with one node; it does not transfer to another cluster, network plugin or node image.
 
+On another cluster, such as GKE, an operator runs the same cases as an attended run with a run identifier of their own.
+The fixture images are pushed to a registry that the cluster pulls from, the supervisor and sandbox runtime images keep the chart's upstream references, and the node image inventory is read from the registry by digest, because the operator has no access to the nodes.
+That inventory shows the manifests and image configuration that the pinned references resolve to for Linux amd64, not what a node pulled; the gateway checks each running container's image identifier against it at admission.
+On GKE the boundary case also records the workload's pod values, every route probe and a metadata connection from the controller outside the worker, and the run writes the session receipt that the GKE collector reads.
+Such a run describes that cluster, its network plugin and its node image at that time.
+Release creation accepts GKE evidence only from `.github/workflows/gke-qualification.yml` on main.
+
 ### Capable Model Behind the Managed Route
 
-`reference-platform/tools/qualify_managed_route.py` runs one coding task with an OpenAI-compatible model behind the reference platform's LiteLLM route on a kind cluster, in a session that the control service launches for a synthetic researcher with a console token.
+`reference-platform/tools/qualify_managed_route.py` runs one coding task with an OpenAI-compatible model behind the reference platform's LiteLLM route on a kind cluster, or on another cluster installed from verified published images, in a session that the control service launches for a synthetic researcher with a console token.
 It approves each proposed action set, verifies the task's output file in the worker, stops and launches the session again and compares the events that the restarted gateway replays with the original, verifies the audit export, and checks that the settled spending covers the session's reported usage at the declared prices.
 The session reservation and the project allocation bound the platform's recorded spending; a spending limit on the provider's key bounds the provider's charges.
 Its record holds the commit, the deployed image references, digests, counts, usage and spending, and no prompt, model output or credential.

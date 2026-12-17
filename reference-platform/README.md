@@ -1623,7 +1623,7 @@ It exits with an error unless every requirement holds.
 
 `deploy/qualify-kubernetes-worker.py` runs the managed worker on the OpenShell Kubernetes driver in a session that the control service provisions.
 It needs the candidate wheels and the gateway build of `deploy/build-worker-candidate.py`, Python 3.12 or later, and the tools above.
-The commands below replace the chart installation and the cluster tests of the previous block.
+The commands below replace the chart installation and the cluster tests of the previous block on kind; [Worker Qualification on Other Clusters](#worker-qualification-on-other-clusters) covers a cluster such as GKE.
 
 ```bash
 bash images/worker/build-candidate-images.sh test-results/worker-candidate "$(git rev-parse HEAD)"
@@ -1674,10 +1674,48 @@ helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
   ../tests/cluster/test_end_to_end.py --cluster-context kind-heartwood --staging-image "${worker}")
 ```
 
-`images` verifies the gateway build, packages the gateway image, builds the controller image and pushes both with the worker image to the cluster's registry.
+`images` verifies the gateway build, packages the gateway image, builds the controller image and pushes both with the worker image to the registry of the kind cluster that `--cluster` names.
 It also copies the supervisor and sandbox runtime images of the OpenShell release to the cluster's registry under their digests, so the cluster pulls every image of a worker from there, and builds and pushes the symbolic link workspace and replacement worker images of the Docker qualification.
-`run` launches a session through `session.launch` with a console token of its researcher, starts the controller pod with that session's gateway ServiceAccount, runs the cases and removes the session.
+It builds every image for `linux/amd64`, also on a host of another architecture.
+`run` selects the cluster by its `--context`, launches a session through `session.launch` with a console token of its researcher, starts the controller pod with that session's gateway ServiceAccount, runs the cases and removes the session.
+The cluster record names the image of the network plugin that runs in `kube-system`: Calico (`calico-node`), Dataplane V2 (`anetd`) or Cilium.
 [Kubernetes Driver Qualification](../documentation/architecture/testing.md#kubernetes-driver-qualification) lists the cases and the evidence.
+
+#### Worker Qualification on Other Clusters
+
+On a cluster without the kind registry, such as a GKE cluster of [`infrastructure/gke/`](infrastructure/gke/README.md), `images --registry REGISTRY` pushes the built images below the registry path `REGISTRY` with Docker's credentials, and the cluster's nodes must be able to pull from it.
+The registry's manifest chain of each pushed tag must name the local image.
+The supervisor and sandbox runtime images keep the chart's upstream references, which must equal those of the verified gateway build, so `images.openshellRepository` stays empty.
+
+`tools/oci_identity.py --from-registry` writes the node image inventory of `control.worker.runtimeImages` without access to the nodes.
+It reads each image's manifest chain from the registry by digest, keeps each manifest only when its bytes match its digest, and gives every node of the cluster the same entries.
+The inventory shows which manifests and image configuration the pinned references resolve to for Linux amd64; it does not show what a node has pulled, which the node mode on kind reads from each node's content store.
+At admission the gateway checks each running container's image identifier against the chain of its node's entry, so a worker on a node that joined after the inventory was written is refused until the inventory is written again.
+
+`run --run-id ID` runs the cases as the attended run `ID`, a positive integer that the operator chooses and records.
+The controller gets `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT=1`, the checkout's commit as `GITHUB_SHA`, and the output directory `/qualification/output/ID.1`, and the suite loads `gke_session_receipt`, which writes `session-receipt.json` there when the cases end.
+On a GKE server, `run` requires `--run-id` and `--runtime-manifests`, because the boundary case then records the pod values, the route probes and the metadata control from outside the worker.
+
+```bash
+output=test-results/kubernetes-qualification/worker
+python3 deploy/qualify-kubernetes-worker.py images --registry REGISTRY \
+  --published-gateway SANDBOX_GATEWAY --worker-image WORKER --runtime-image RUNTIME \
+  --gateway-artifacts test-results/gateway-candidate --output "${output}"
+python3 reference-platform/tools/oci_identity.py --context CONTEXT --from-registry \
+  --images "${output}/images.json" --output "${output}/runtime-manifests.json"
+jq '{control:{worker:{runtimeImages:.}}}' "${output}/runtime-manifests.json" > "${output}/admission-values.json"
+helm --kube-context CONTEXT --namespace heartwood-platform upgrade heartwood-platform \
+  reference-platform/chart/heartwood-platform --reuse-values --values "${output}/admission-values.json" \
+  --set-json "sessions.stagingImages=$(jq --compact-output \
+    '[.image_references.worker, .image_references.replacement_worker]' "${output}/images.json")" \
+  --wait --timeout 12m
+python3 deploy/qualify-kubernetes-worker.py run --context CONTEXT --run-id ID \
+  --runtime-manifests "${output}/runtime-manifests.json" --output "${output}"
+```
+
+The conflict case's admission webhook is served by the controller pod.
+On kind the API server runs on the controller pod's node, from which Calico admits connections.
+GKE's control plane reaches pods through the `konnectivity-agent` pods of `kube-system`, so the controller's ingress policy admits pods with the label `k8s-app=konnectivity-agent` in `kube-system` to the webhook port, and to no other port, while the run lasts.
 
 ### Managed Route Qualification
 
@@ -1685,9 +1723,12 @@ It also copies the supervisor and sandbox runtime images of the OpenShell releas
 It needs Python 3.12 or later and the tools of [Local Cluster](#local-cluster).
 `platform` builds the images of a clean checkout, creates the kind cluster, installs the chart as [Worker Qualification](#worker-qualification) does, and records the commit and the installed image references in the ConfigMap `managed-route-build`; `--gateway-artifacts` reuses a gateway build, and `--uv` names the uv executable of the version that `deploy/build-worker-candidate.py` requires.
 It reuses a cluster on which the chart is installed.
-`run` requires a clean checkout of the commit that `managed-route-build` names and refuses a cluster whose installed image references differ from the recorded ones; it reads the Keychain only after these checks.
+On another cluster, such as a GKE cluster installed with [published image values](#published-image-values), `record --context CONTEXT --published-images RECORD` writes `managed-route-build` instead.
+It requires a clean checkout of the record's commit, verifies the record with `publish_images.py` for the branch of `--source-ref`, `refs/heads/main` by default, including its attestation, and refuses an installation whose images, worker interpreter or staging images do not pin the record's images.
+`run` selects the cluster by its `--context`, requires a clean checkout of the commit that `managed-route-build` names and refuses a cluster whose installed image references differ from the recorded ones; it reads the Keychain only after these checks.
 
 `run` adds an OpenAI-compatible model to `inference.models` under the name `--route-model`, with the API base URL `--base-url`, the provider's model identifier `--model-id`, the request limits `--max-input-tokens` and `--max-output-tokens`, and token prices `--input-price` and `--output-price` in USD per million tokens, and makes it the worker's model.
+On kind it installs the chart again with the kind values and these values; on a cluster without kind nodes it upgrades the release with `helm upgrade --reuse-values`, so the cluster's own values stay in place.
 LiteLLM does not enforce the declared request limits, so they must not be lower than the limits the model itself enforces.
 It then launches a session of project demo with `session.launch` and a console token of the first synthetic researcher, signs in at the session host and sends the task.
 It approves each action set that the worker proposes until the turn ends or `--task-timeout` passes, reads the digest of the task's output file in the worker, stops and launches the session again and compares the replayed events with the original, and verifies the audit export with the gateway's verifier.
@@ -1711,7 +1752,7 @@ It holds no prompt, model output or credential.
 Amounts are rounded to 1e-9 USD, and the spending checks treat amounts within that tolerance as equal, because the proxy records spending as binary floating point.
 An exit code of -1 means the OpenHands terminal tool returned before it saw the command end: after 30 seconds without new terminal output, when the command's explicit timeout passed, or when it could not read the exit status.
 The command may still run in the worker's terminal session, and the agent continues with its next step.
-`--task synthetic-route` runs the procedure against the synthetic model of `values-kind.yaml`, whose fixed command writes the file that this task expects.
+`--task synthetic-route` runs the procedure against the synthetic model of `values-kind.yaml` and of the test fixtures, whose fixed command writes the file that this task expects.
 
 ```bash
 export KUBECONFIG="${TMPDIR:-/tmp}/heartwood-route-kubeconfig"
@@ -1735,8 +1776,21 @@ python3 reference-platform/tools/qualify_managed_route.py run --context kind-hea
 ```
 
 The model, its prices and the limits stay installed after the run, so the cluster serves this qualification only.
-An earlier route model keeps its reference to the deleted Secret, so use one `--route-model` per cluster; a run with another route model needs a new cluster.
-Delete the cluster with `bash reference-platform/cluster/delete-cluster.sh heartwood-route`.
+An earlier route model keeps its reference to the deleted Secret, so use one `--route-model` per cluster; a run with another route model needs a new cluster or, off kind, a fresh installation.
+Delete the kind cluster with `bash reference-platform/cluster/delete-cluster.sh heartwood-route`.
+
+On a GKE cluster with the test fixtures of [Cluster Tests on GKE](#cluster-tests-on-gke), installed from the published images of the checkout's commit, the build record comes from the record of those images:
+
+```bash
+context="$(kubectl config current-context)"
+python3 reference-platform/tools/qualify_managed_route.py record --context "${context}" \
+  --published-images published-images.json
+python3 reference-platform/tools/qualify_managed_route.py run --context "${context}" \
+  --base-url https://synthetic-model.heartwood-platform.svc.cluster.local:8443/v1 \
+  --model-id synthetic-coder --input-price 0.50 --output-price 1.50 \
+  --max-input-tokens 32768 --max-output-tokens 1024 --project-budget 20 \
+  --task synthetic-route --api-key-secret synthetic-model/api-key --output "$(mktemp -d)/route"
+```
 
 ## Cluster Tests on GKE
 
@@ -1779,7 +1833,7 @@ uv run python ../tests/cluster/run_stage.py platform --cluster-context "${contex
 The stages `platform`, `hosted`, `end-to-end`, `gateways` and `suspend` run the test files of the workflow's stages.
 `restore-seed` and `restore-verify` run the two phases of the workflow's restore stage, as [Restore on GKE](#restore-on-gke) describes.
 `identity-provider` runs the sign-in through a synthetic identity provider, as [Identity Provider Stage](#identity-provider-stage) describes.
-`worker` runs the two hosted worker tests that the workflow's worker stage runs to observe published images; the rest of that stage, [Worker Qualification](#worker-qualification), needs a kind cluster.
+`worker` runs the two hosted worker tests that the workflow's worker stage runs to observe published images; the rest of that stage runs as [Worker Qualification on Other Clusters](#worker-qualification-on-other-clusters) describes.
 Give each stage its own `--output` directory, because the reports are named after their files and `summary.txt` is written for each run.
 `suspend` removes every node of the cluster and adds nodes again, so it needs an installation of its own.
 Off kind, `--suspend-command` and `--resume-command` name the command lines that do this, which run from `reference-platform/services`; on GKE they are the commands of the deployment tool, with `--yes` and the deployment's `--state-prefix`:
@@ -1813,7 +1867,6 @@ Some tests and steps run only on kind:
 - `test_gateway_lifetimes.py::test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_dispatch` stops the Funnel server and the job service with SIGSTOP from the kind node through `docker exec`.
   On GKE that needs a privileged pod, a debug container on the node or a login to the node, and the tests of a deployed platform use none of these; the test is skipped there with this reason.
 - The observation of published images, which `PUBLISHED_IMAGE_RECORD` enables, reads the image manifests from the content store of each kind node through `docker exec`.
-- [Worker Qualification](#worker-qualification) builds its images and pushes them to the kind cluster's registry.
 
 ### Restore on GKE
 
