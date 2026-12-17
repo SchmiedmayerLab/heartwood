@@ -150,7 +150,7 @@ def test_a_run_that_verified_its_images_names_the_published_commit(tmp_path: Pat
     )
     # The run failed in a later job; the verification of its images is what counts.
     assert status == 0
-    assert _outputs(outputs) == {"verified": "true", "commit": _COMMIT}
+    assert _outputs(outputs) == {"verified": "true", "commit": _COMMIT, "run": _RUN}
 
 
 @pytest.mark.parametrize(
@@ -180,7 +180,7 @@ def test_a_run_without_verified_images_fails_or_is_skipped(
         runner=github,
     )
     assert status == 0
-    assert _outputs(outputs) == {"verified": "false", "commit": ""}
+    assert _outputs(outputs) == {"verified": "false", "commit": "", "run": _RUN}
 
 
 @pytest.mark.parametrize(
@@ -745,7 +745,29 @@ def test_a_manual_run_checks_the_request_unless_asked_to_deploy() -> None:
     # PyYAML reads the key "on" as true.
     inputs = workflow[True]["workflow_dispatch"]["inputs"]
     assert inputs["dry_run"]["default"] is True
-    assert workflow["jobs"]["dev"]["with"]["dry_run"] == "${{ inputs.dry_run }}"
+    assert workflow["jobs"]["dev"]["with"]["dry_run"] == (
+        "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}"
+    )
+
+
+def test_every_native_qualification_run_on_main_is_followed_by_a_deployment() -> None:
+    workflow = _workflow("continuous-deployment.yml")
+    assert workflow[True]["workflow_run"] == {
+        "workflows": [_workflow("native-qualification.yml")["name"]],
+        "types": ["completed"],
+        "branches": ["main"],
+    }
+    published, dev = workflow["jobs"]["published"], workflow["jobs"]["dev"]
+    (step,) = [step for step in published["steps"] if "run" in step]
+    assert step["env"]["COMMIT"] == "${{ inputs.commit || github.event.workflow_run.head_sha }}"
+    assert step["env"]["RUN"] == "${{ inputs.run || github.event.workflow_run.id }}"
+    # Only a run that follows the qualification passes an unpublished commit over, and
+    # the deployment follows the verification, not the conclusion of the run.
+    assert step["env"]["AUTOMATIC"] == "${{ github.event_name == 'workflow_run' }}"
+    assert "--skip-unpublished" in step["run"]
+    assert "conclusion" not in json.dumps(workflow)
+    assert dev["with"]["run"] == "${{ needs.published.outputs.run }}"
+    assert dev["with"]["allow_superseded"] == "${{ github.event_name == 'workflow_run' }}"
 
 
 def _load_tool(name: str) -> ModuleType:

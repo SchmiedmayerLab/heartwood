@@ -411,7 +411,12 @@ def main(
                 raise DeploymentError(
                     f"Run {arguments.run} did not publish and verify the images of its commit"
                 )
-            _output(environ, verified=str(commit is not None).lower(), commit=commit or "")
+            _output(
+                environ,
+                verified=str(commit is not None).lower(),
+                commit=commit or "",
+                run=arguments.run,
+            )
         elif arguments.command == "select":
             select(arguments.repository, arguments.run, arguments.commit, arguments.output, runner)
         elif arguments.command == "request":

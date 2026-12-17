@@ -206,7 +206,8 @@ The hold is also the lock between two deployments, because its creation fails wh
 The operator's `gke_deployment.py deploy` and the rollout Job of continuous deployment follow the same steps; `reference-platform/infrastructure/gke/README.md` describes both.
 The rollout Job runs Helm inside the cluster from the published deployment image of the commit, so the chart's lookups keep the generated credentials and the platform CA, and it changes only the image pins and the commit of the release's values.
 
-On GKE, a deployment function in the cluster's project starts the rollout Job.
+On GKE, a workflow that follows the publishing workflow deploys each commit of `main` whose published images were verified to the development environment, without a manual step.
+A deployment function in the cluster's project starts the rollout Job.
 It accepts a commit only with the commit's record of published images and an attestation that Sigstore verifies for the publishing workflow on `main`, only with the record's digests, and only when the commit is ahead of the deployed one and no rollout runs.
 The function's access policy names only the deployment identity, and a workload identity pool lets only the deployment workflow of the repository in the environment's GitHub environment act as that identity ([workload identity federation](../reference/glossary.md)), so no stored credential and no connection from GitHub to the Kubernetes API is needed.
 The workflow's job sends the request, asks the function until the rollout ended, and then asks the console, which reports the commit it runs at `GET /api/deployment` without a sign-in.
