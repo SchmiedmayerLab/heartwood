@@ -240,15 +240,17 @@ def _delete_pods(cluster: Cluster, earlier: dict[str, tuple[str, str]]) -> None:
         if uid in earlier:
             namespaces.setdefault(namespace, []).append(name)
     for namespace, names in namespaces.items():
-        _kubectl(
-            cluster,
-            "delete",
-            "pods",
-            f"--namespace={namespace}",
-            "--ignore-not-found",
-            "--wait=false",
-            *names,
+        poll(
+            f"the deletion of the earlier pods of {namespace}",
+            partial(_deleted, cluster, namespace, names),
+            timeout=300,
         )
+
+
+def _deleted(cluster: Cluster, namespace: str, names: list[str]) -> bool:
+    """Ask for the deletion of pods without waiting for it; whether the request succeeded."""
+    arguments = ("delete", "pods", f"--namespace={namespace}", "--ignore-not-found")
+    return cluster.kubectl(*arguments, "--wait=false", *names).returncode == 0
 
 
 def _run(command: str) -> None:

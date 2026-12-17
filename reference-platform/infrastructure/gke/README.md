@@ -96,7 +96,7 @@ python3 reference-platform/tools/gke_deployment.py resume --project PROJECT
 
 `suspend` removes every node of the cluster and keeps the cluster, the disks of the platform's volumes, the reserved address, the load balancer and every Kubernetes object.
 It shows the project's resources with their estimated cost and the node pools it changes, and asks before it changes anything.
-It then disables autoscaling of every node pool, so the autoscaler cannot add a node to one pool while another is resized, and resizes the pools' managed instance groups to zero through Compute Engine, as the [spend limit](#spend-limit) function does, because GKE's own resize of a node pool to zero has replaced the pool's node instead of removing it.
+It then disables autoscaling of every node pool, so the autoscaler cannot add a node to one pool while another is resized, and resizes the pools' managed instance groups to zero through Compute Engine, as the [spend limit](#spend-limit) function resizes them, because GKE's own resize of a node pool to zero has replaced the pool's node instead of removing it.
 It waits until the instance groups hold no instance, and fails when the target size of a group was raised again meanwhile.
 It ends with an inventory of the project, each resource with its estimated cost, and exits with a non-zero status when a VM of the cluster is left.
 The cost of what stays continues: the cluster management fee, the disks, the address and the forwarding rule.

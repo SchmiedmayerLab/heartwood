@@ -29,7 +29,8 @@ shows that no cluster, VM, disk, address or forwarding rule of the deployment is
 
 ``suspend`` shows the project's resources with their cost and asks before it removes every
 node of the cluster: it disables autoscaling of every node pool, then resizes the pools'
-managed instance groups to zero, as the spend limit function does, waits until the groups
+managed instance groups to zero through Compute Engine, as the spend limit function resizes
+them, waits until the groups
 hold no instance, and ends with an inventory that shows no VM of the cluster. The
 cluster, its volumes and its Kubernetes objects stay. ``resume`` shows the cost of the
 running deployment and asks before it enables autoscaling of each node pool again with

@@ -98,7 +98,8 @@ def _check_models() -> None:
 
 
 def _check_python_path() -> None:
-    # An opt-in rule would let LITELLM_RUST move chat completions to Rust as well.
+    # An opt-in rule would let LITELLM_RUST move chat completions to Rust as well. A catalog
+    # without a chat rule fails too, since its rules then no longer describe the pin's routes.
     chat = [rule for rule in RULES if rule.route is Route.CHAT_COMPLETIONS]
     assert chat, "the Rust bridge catalog holds no rule for chat completions"
     assert all(rule.rollout is Rollout.PYTHON_ONLY for rule in chat), chat
