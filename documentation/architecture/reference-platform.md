@@ -209,6 +209,8 @@ The rollout Job runs Helm inside the cluster from the published deployment image
 On GKE, a deployment function in the cluster's project starts the rollout Job.
 It accepts a commit only with the commit's record of published images and an attestation that Sigstore verifies for the publishing workflow on `main`, only with the record's digests, and only when the commit is ahead of the deployed one and no rollout runs.
 The function's access policy names only the deployment identity, and a workload identity pool lets only the deployment workflow of the repository in the environment's GitHub environment act as that identity ([workload identity federation](../reference/glossary.md)), so no stored credential and no connection from GitHub to the Kubernetes API is needed.
+The workflow's job sends the request, asks the function until the rollout ended, and then asks the console, which reports the commit it runs at `GET /api/deployment` without a sign-in.
+The protection rules of the GitHub environment decide who and what may deploy; the workflow and the function check only what is deployed.
 
 ### Token Exchange
 

@@ -134,6 +134,46 @@ The worker's Job does not retry, so a worker that a spot preemption stops ends i
 
 ## Continuous Deployment
 
+A commit of `main` whose images the Native Qualification workflow published reaches an environment's cluster in three steps, each of which decides one thing:
+
+```mermaid
+flowchart LR
+    Job["GitHub Actions job<br/>in the GitHub environment"] -->|"identity token,<br/>record and attestation"| Function["Deployment function<br/>in the project"]
+    Function -->|"creates through the<br/>DNS-based endpoint"| Rollout["Rollout Job<br/>in the cluster"]
+    Rollout -->|"helm upgrade"| Release["Release<br/>heartwood-platform"]
+```
+
+GitHub decides who and what may deploy, with the protection rules of the environment.
+The [deployment function](#deployment-function) decides whether the commit is deployed: only a published and attested commit that is ahead of the deployed one.
+The [rollout](#rollout) in the cluster upgrades the release.
+The job holds no cloud secret and never connects to the Kubernetes API.
+
+### Deployment Workflow
+
+[`platform-deployment.yml`](../../../.github/workflows/platform-deployment.yml) is a reusable workflow that deploys one commit to one environment.
+Its job runs in the GitHub environment of that name, with the steps of [`platform_deployment.py`](../../tools/platform_deployment.py).
+It downloads the commit's verified record of published images from the Native Qualification run and the record's attestation, and obtains an identity token of the deployment identity for the function through workload identity federation; no key is stored and no credential file is written.
+It sends the request to the function, as a validation in a dry run, and asks the function until the rollout ended; a failed rollout fails the job with its reason.
+It then asks the console for the commit it runs and for whether it presents itself as a development preview, as the environment should, and checks that the console and the sign-in at the identity provider answer.
+One deployment of an environment runs at a time.
+
+[`continuous-deployment.yml`](../../../.github/workflows/continuous-deployment.yml) starts it for `dev`.
+A manual run takes a commit of `main`, the Native Qualification run that published and verified its images, and `dry_run`, which is on by default and checks the request without starting a rollout.
+
+The GitHub environment needs these settings, which the workflow does not create:
+
+| Setting | Value |
+|---|---|
+| Deployment branches | For `dev`, the branch `main` only |
+| Variables `WORKLOAD_IDENTITY_PROVIDER`, `DEPLOYMENT_SERVICE_ACCOUNT`, `DEPLOYMENT_FUNCTION_URL` | As `gke_project.py setup --deployment` prints them |
+| Variable `CONSOLE_URL` | The console's address, `https://NAME` of `--dns-name` |
+| Secrets | None |
+
+The deployment of `dev` sets the chart value `deployment.preview` to `true` in a file of `deploy --values`, so the console states that the installation is a development preview; a rollout keeps the value, and the workflow's check fails without it.
+The check needs the [public host names](#public-host-names), because it reaches the console and the identity provider from outside the cluster.
+
+Google Cloud accepts the job's token only under the [provider's condition](#deployments-from-github): from this workflow file on the environment's ref, in a job that GitHub admitted to the environment.
+
 ### Rollout
 
 A rollout upgrades the release from inside the cluster to the images of one published commit.

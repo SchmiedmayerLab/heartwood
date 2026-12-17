@@ -1,0 +1,148 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+# Deploys the published images of one commit to one environment of the reference platform.
+# The job runs in the GitHub environment of that name, whose protection rules decide who
+# and what may deploy. It holds no cloud secret: Google Cloud accepts the job's GitHub
+# token only from this workflow in that environment, and the identity it receives may
+# only invoke the environment's deployment function. The function decides whether the
+# commit is deployed and starts the rollout in the cluster; the job never connects to
+# the Kubernetes API.
+name: Platform Deployment
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub environment, and environment of the deployment function.
+        required: true
+        type: string
+      commit:
+        description: Full commit on main whose images the Native Qualification workflow published.
+        required: true
+        type: string
+      run:
+        description: Native Qualification run that published and verified the images of the commit.
+        required: true
+        type: string
+      dry_run:
+        description: Check the request without starting a rollout.
+        type: boolean
+        default: false
+      allow_superseded:
+        description: End without an error when a newer commit is deployed.
+        type: boolean
+        default: false
+      preview:
+        description: The console of the environment presents itself as a development preview.
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    # One deployment of an environment runs at a time; of several that wait, the newest stays.
+    concurrency:
+      group: platform-deployment-${{ inputs.environment }}
+      cancel-in-progress: false
+    timeout-minutes: 130
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+      id-token: write
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      ENVIRONMENT: ${{ inputs.environment }}
+      COMMIT: ${{ inputs.commit }}
+      FUNCTION_URL: ${{ vars.DEPLOYMENT_FUNCTION_URL }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Download the verified record of the commit and its attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+        run: >-
+          python3 reference-platform/tools/platform_deployment.py select
+          --repository "${GITHUB_REPOSITORY}" --run "${RUN}" --commit "${COMMIT}"
+          --output "${RUNNER_TEMP}/published"
+      # Workload identity federation: the job's GitHub token is exchanged for an identity
+      # token of the deployment identity, for the function alone. No key is stored, and
+      # no credential file is written.
+      - name: Obtain an identity token for the deployment function
+        id: identity
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.DEPLOYMENT_SERVICE_ACCOUNT }}
+          token_format: id_token
+          id_token_audience: ${{ vars.DEPLOYMENT_FUNCTION_URL }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Ask the deployment function for the rollout
+        id: request
+        env:
+          DEPLOYMENT_ID_TOKEN: ${{ steps.identity.outputs.id_token }}
+          # The function compares the commit with the deployed one at GitHub.
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ALLOW_SUPERSEDED: ${{ inputs.allow_superseded }}
+        run: |
+          options=()
+          if [[ "${DRY_RUN}" == true ]]; then options+=(--validate-only); fi
+          if [[ "${ALLOW_SUPERSEDED}" == true ]]; then options+=(--allow-superseded); fi
+          python3 reference-platform/tools/platform_deployment.py request \
+            --function-url "${FUNCTION_URL}" --environment "${ENVIRONMENT}" --commit "${COMMIT}" \
+            --directory "${RUNNER_TEMP}/published" "${options[@]}"
+      - name: Wait for the rollout
+        id: rollout
+        if: steps.request.outputs.outcome == 'started'
+        env:
+          DEPLOYMENT_ID_TOKEN: ${{ steps.identity.outputs.id_token }}
+        run: >-
+          python3 reference-platform/tools/platform_deployment.py wait
+          --function-url "${FUNCTION_URL}" --commit "${COMMIT}" --timeout 3300
+      # An identity token lasts an hour. A rollout that waits for session gateways and
+      # then rolls a failed upgrade back takes longer, so the wait continues with a new one.
+      # The two waits cover 110 minutes of the two hours that a rollout Job may run.
+      - name: Obtain a second identity token
+        id: second-identity
+        if: steps.rollout.outputs.state == 'running'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.DEPLOYMENT_SERVICE_ACCOUNT }}
+          token_format: id_token
+          id_token_audience: ${{ vars.DEPLOYMENT_FUNCTION_URL }}
+          id_token_include_email: true
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Wait for the rollout to end
+        if: steps.rollout.outputs.state == 'running'
+        env:
+          DEPLOYMENT_ID_TOKEN: ${{ steps.second-identity.outputs.id_token }}
+        run: >-
+          python3 reference-platform/tools/platform_deployment.py wait
+          --function-url "${FUNCTION_URL}" --commit "${COMMIT}" --timeout 3300 --final
+      - name: Check that the console runs the commit and the sign-in answers
+        if: steps.request.outputs.outcome == 'started' || steps.request.outputs.outcome == 'deployed'
+        env:
+          CONSOLE_URL: ${{ vars.CONSOLE_URL }}
+          PREVIEW: ${{ inputs.preview }}
+        run: |
+          options=()
+          if [[ "${PREVIEW}" == true ]]; then options+=(--preview); fi
+          python3 reference-platform/tools/platform_deployment.py check \
+            --console-url "${CONSOLE_URL}" --commit "${COMMIT}" "${options[@]}"
