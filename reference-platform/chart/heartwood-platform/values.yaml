@@ -398,7 +398,8 @@ inference:
   # this bound instead of the request timeout; an established connection keeps
   # requestTimeoutSeconds for the answer. It bounds every call of LiteLLM's aiohttp
   # transport, not only those to model backends; the credential exchanges of vertex_ai and
-  # bedrock keep the timeouts of their libraries.
+  # bedrock keep the timeouts of their libraries. The chart refuses a value that is not
+  # below requestTimeoutSeconds.
   connectTimeoutSeconds: 10
   # A deterministic model for tests, served by the platform services image.
   syntheticModel:

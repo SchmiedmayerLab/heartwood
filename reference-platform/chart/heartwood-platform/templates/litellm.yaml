@@ -56,6 +56,9 @@ from the token prices of the model's runtime profile in syntheticPrices.
 {{- regexReplaceAll "(_cost_per_token): [\"']([0-9.]+)[\"']" (dict "model_list" $models "general_settings" $general "litellm_settings" $settings | toYaml) "${1}: ${2}" -}}
 {{- end -}}
 {{- $image := required "images.litellm must name the platform LiteLLM image by digest" .Values.images.litellm -}}
+{{- if ge (int .Values.inference.connectTimeoutSeconds) (int .Values.inference.requestTimeoutSeconds) -}}
+{{- fail "inference.connectTimeoutSeconds must be below inference.requestTimeoutSeconds, which bounds the whole call" -}}
+{{- end -}}
 apiVersion: v1
 kind: Secret
 metadata:

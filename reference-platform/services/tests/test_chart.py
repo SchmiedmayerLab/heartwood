@@ -1049,12 +1049,30 @@ def test_a_separate_value_bounds_connections_to_model_backends() -> None:
 
     assert bound() == "10"
     assert bound("--set", "inference.connectTimeoutSeconds=12") == "12"
+    assert bound("--set", "inference.connectTimeoutSeconds=599") == "599"
     refused = subprocess.run(
         [*_TEMPLATE, "--set", "inference.connectTimeoutSeconds=0"],
         capture_output=True,
         text=True,
     )
     assert refused.returncode != 0
+    # The connect bound must be below the request timeout, which bounds the whole call.
+    for connect, request in ((45, 45), (60, 45)):
+        refused = subprocess.run(
+            [
+                *_TEMPLATE,
+                "--values",
+                str(_CHART / "values-kind.yaml"),
+                "--set",
+                f"inference.connectTimeoutSeconds={connect}",
+                "--set",
+                f"inference.requestTimeoutSeconds={request}",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert refused.returncode != 0
+        assert "connectTimeoutSeconds must be below" in refused.stderr
 
 
 def test_litellm_forwards_no_client_headers_to_models() -> None:

@@ -9,7 +9,9 @@
 The aiohttp transport must take a call's connect limit from the bound, and report a call
 that reaches it as ConnectionNotEstablishedError, which LiteLLM's AsyncHTTPHandler does not
 retry and which is no timeout. The proxy's start check, with LiteLLM's own provider and
-Vertex AI route resolution, must accept the measured models and refuse the others.
+Vertex AI route resolution, must accept the measured models and refuse the others. Chat
+completions must stay on LiteLLM's Python path, which the patched transport serves: every
+rule of LiteLLM's Rust bridge catalog for them must be Python only.
 """
 
 import asyncio
@@ -26,6 +28,8 @@ from litellm.llms.custom_httpx.heartwood_model_connections import (
     require_covered,
 )
 from litellm.llms.vertex_ai.common_utils import get_vertex_ai_model_route
+from litellm.rust_bridge.catalog import RULES, Route
+from litellm.rust_bridge.configuration import Rollout
 
 _ACCEPTED = (
     "openai/synthetic-coder",
@@ -93,7 +97,15 @@ def _check_models() -> None:
         raise AssertionError(f"the start check accepts {model}")
 
 
+def _check_python_path() -> None:
+    # An opt-in rule would let LITELLM_RUST move chat completions to Rust as well.
+    chat = [rule for rule in RULES if rule.route is Route.CHAT_COMPLETIONS]
+    assert chat, "the Rust bridge catalog holds no rule for chat completions"
+    assert all(rule.rollout is Rollout.PYTHON_ONLY for rule in chat), chat
+
+
 if __name__ == "__main__":
     asyncio.run(_check())
     _check_models()
+    _check_python_path()
     print("The connect bound of the proxy's aiohttp transport is in place.")
