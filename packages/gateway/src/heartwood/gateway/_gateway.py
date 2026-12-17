@@ -1035,9 +1035,29 @@ class SessionGateway:
         starting_workflow = (
             command_kind == CommandKind.WORKFLOW.value and command.payload.get("action") == "start"
         )
-        if command_kind == CommandKind.AUDIT_EXPORT.value or starting_workflow:
+        if command_kind == CommandKind.AUDIT_EXPORT.value:
             with self._state_lock, self.config_store.locked():
-                return self._handle_stored_command(command, starting_workflow=starting_workflow)
+                return self._handle_stored_command(command)
+        if starting_workflow:
+            # A workflow start only records the workflow, after the checks of any command.
+            replaced = False
+            for attempt in range(_COMMAND_ATTEMPTS):
+                self._await_release(command.session_id)
+                with self._state_lock, self.config_store.locked():
+                    try:
+                        self._ensure_session_locked(command.session_id)
+                        replaced = replaced or self._worker_revoked(command.session_id)
+                        stored = self._admit_stored_locked(command)
+                        if stored is None and replaced:
+                            # The service that replaces a revoked worker's records the start.
+                            self._service(command.session_id)
+                        elif stored is None:
+                            self._require_records_free_locked(command.session_id)
+                    except _SessionReleasingError:
+                        if attempt + 1 < _COMMAND_ATTEMPTS:
+                            continue
+                        raise
+                    return stored or self._handle_stored_command(command, starting_workflow=True)
         with (
             self._session_commands(command.session_id),
             self.config_store.model_activity(session_id=command.session_id),
@@ -1121,34 +1141,9 @@ class SessionGateway:
         deployment_refusal = (
             self._deployment_change_refusal() if command_kind in _DISPATCH_COMMANDS else None
         )
-        if self._worker_revoked(command.session_id):
-            # Only a command replaces a revoked worker's service; a read keeps it. It is
-            # replaced first, so a session the revoked worker left unable to continue
-            # records its refusal without that service, whose backend this closes.
-            self._retire_service_locked(command.session_id)
-        if command_kind in _UNRECOVERABLE_CHECKED_COMMANDS:
-            persisted_events = FileSessionStore(
-                self.sessions_root, command.session_id
-            ).replay_events()
-            persisted_projection = project_session(persisted_events, session_id=command.session_id)
-            if (
-                persisted_projection.lifecycle.status == SessionLifecycle.ERROR
-                and not persisted_projection.lifecycle.can_steer
-            ):
-                # A session that cannot continue is never given a worker: a refusal, and the
-                # withdrawal it still admits, which sends nothing, are recorded by its cached
-                # service or by a service without a backend. An earlier worker's service that
-                # is still closing holds the session's records, so the command waits for it.
-                self._settle_releases_locked()
-                if command.session_id in self._releasing:
-                    raise _SessionReleasingError(command.session_id)
-                return self._handle_stored_command(
-                    command,
-                    unavailable_reason=_unrecoverable_refusal(
-                        persisted_events, persisted_projection, command_kind
-                    ),
-                    unrecoverable=True,
-                )
+        stored = self._admit_stored_locked(command)
+        if stored is not None:
+            return stored
         service = self._service(command.session_id)
         all_events = self._reconciled_session_events(
             session_id=command.session_id, service=service, reconciled=reconciled
@@ -1171,6 +1166,53 @@ class SessionGateway:
         # A first read skipped under the lock is the service's own to perform.
         state_reconciled = service is reconciled or self._read_under_lock(service)
         return service, unavailable_reason, state_reconciled, streaming
+
+    def _admit_stored_locked(self, command: SessionCommand) -> SessionResult | None:
+        """Replace a revoked worker's service, and record a command the session cannot run.
+
+        Only a command replaces a revoked worker's service; a read keeps it. It is replaced
+        first, so a session the revoked worker left unable to continue records its refusal
+        without that service, whose backend this closes. Returns the recorded result of a
+        command that a session which cannot continue refuses, or the withdrawal it admits.
+        """
+        if self._worker_revoked(command.session_id):
+            self._retire_service_locked(command.session_id)
+        command_kind = str(command.kind)
+        if command_kind not in _UNRECOVERABLE_CHECKED_COMMANDS:
+            return None
+        persisted_events = FileSessionStore(self.sessions_root, command.session_id).replay_events()
+        persisted_projection = project_session(persisted_events, session_id=command.session_id)
+        if (
+            persisted_projection.lifecycle.status != SessionLifecycle.ERROR
+            or persisted_projection.lifecycle.can_steer
+        ):
+            return None
+        # A session that cannot continue is never given a worker: a refusal, and the
+        # withdrawal it still admits, which sends nothing, are recorded by its cached service
+        # or by a service without a backend, once no other owner holds the session's records.
+        self._require_records_free_locked(command.session_id)
+        return self._handle_stored_command(
+            command,
+            unavailable_reason=_unrecoverable_refusal(
+                persisted_events, persisted_projection, command_kind
+            ),
+            unrecoverable=True,
+        )
+
+    def _require_records_free_locked(self, session_id: str) -> None:
+        """Refuse, as retryable, while an earlier worker's owner still holds the records."""
+        if session_id in self._reconciling:
+            raise SessionRecoveryError(
+                f"session {session_id} is revoking a worker an earlier gateway left; retry shortly"
+            )
+        if session_id in self._unreconciled:
+            raise SessionRecoveryError(
+                f"session {session_id} waits for revocation of a worker an earlier gateway left; "
+                "retry once the sandbox control plane answers"
+            )
+        self._settle_releases_locked()
+        if session_id in self._releasing:
+            raise _SessionReleasingError(session_id)
 
     def _ensure_session_locked(self, session_id: str) -> None:
         self._project_activity.initialize()
@@ -3002,18 +3044,7 @@ class SessionGateway:
 
     @_serialized_state
     def _service(self, session_id: str) -> SessionService:
-        if session_id in self._reconciling:
-            raise SessionRecoveryError(
-                f"session {session_id} is revoking a worker an earlier gateway left; retry shortly"
-            )
-        if session_id in self._unreconciled:
-            raise SessionRecoveryError(
-                f"session {session_id} waits for revocation of a worker an earlier gateway left; "
-                "retry once the sandbox control plane answers"
-            )
-        self._settle_releases_locked()
-        if session_id in self._releasing:
-            raise _SessionReleasingError(session_id)
+        self._require_records_free_locked(session_id)
         configuration = self._service_configuration(session_id)
         service = self._services.get(session_id)
         if service is not None and self._service_configurations.get(session_id) != configuration:
@@ -3047,11 +3078,12 @@ class SessionGateway:
     def _worker_revoked(self, session_id: str) -> bool:
         """Return whether the session's cached service holds only a revoked worker attempt.
 
-        Such a service refuses every command, so the next command replaces it before the
-        gateway checks whether the session can continue, and the new service may admit a
-        replacement worker; a read alone does not. When the revoked worker left a run, a
-        pause or a review open, or the session recorded an unrecoverable outcome, a service
-        without a backend records the command, and its refusal names that work.
+        Such a service refuses every command, so the next command other than an audit
+        export replaces it before the gateway checks whether the session can continue, and
+        the new service may admit a replacement worker; a read alone does not. When the
+        revoked worker left a run, a pause or a review open, or the session recorded an
+        unrecoverable outcome, a service without a backend records the command; a refusal
+        names that work.
         """
         service = self._services.get(session_id)
         worker = None if service is None else self._worker_sessions.get(id(service))

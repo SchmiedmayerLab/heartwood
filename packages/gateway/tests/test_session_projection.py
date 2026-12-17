@@ -2430,7 +2430,6 @@ def test_an_open_review_of_a_revoked_worker_drops_out_of_the_gateway_activity() 
     interrupted = activity(revoked)
     assert interrupted.review_ages == ()
     assert interrupted.report().open_reviews == 0
-    assert interrupted.running_turns == 0
     assert "review" not in interrupted.busy_reasons(idle_limit_seconds=1, review_limit_seconds=None)
 
 

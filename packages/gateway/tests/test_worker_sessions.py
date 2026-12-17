@@ -21,6 +21,8 @@ from pydantic import AnyHttpUrl, SecretStr
 
 from heartwood.core_adapter import (
     BackendConfirmationRequestEvent,
+    BackendErrorCode,
+    BackendErrorEvent,
     BackendLifecycle,
     BackendLifecycleEvent,
     FileSessionStore,
@@ -1222,6 +1224,106 @@ def test_revoked_worker_is_replaced_by_the_next_command_without_a_restart(
     finally:
         gateway.stop()
     assert platform.calls.count("revoke") == 2
+
+
+@pytest.mark.parametrize("left", ["run", "nothing"])
+def test_a_workflow_start_replaces_a_revoked_workers_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: str
+) -> None:
+    _open_worker_only(monkeypatch)
+    platform = Platform()
+    gateway = configured_gateway(tmp_path, platform)
+    service = gateway._service("session-worker")
+    backend = service.backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    lease = backend._worker_context().workspace.attempt
+    backend._event_sink(
+        (
+            BackendLifecycleEvent(
+                lifecycle=BackendLifecycle.RUNNING if left == "run" else BackendLifecycle.IDLE,
+                source_event_id="lifecycle",
+            ),
+        )
+    )
+    start = SessionCommand(
+        command_id="workflow-after-revocation",
+        session_id="session-worker",
+        kind=CommandKind.WORKFLOW,
+        created_at="2026-01-01T00:00:00Z",
+        payload={"action": "start", "workflow_id": "synthetic-missing"},
+    )
+    try:
+        lease.fence()
+        assert _settles(service, "revoked")
+        gateway.handle(start)
+        # The workflow start replaces the revoked worker's service and closes its backend.
+        assert gateway._services.get("session-worker") is not service
+        assert not service.store.owns_writer
+        assert backend._closed
+        outcome = gateway.session_projection(session_id="session-worker").last_command_outcome
+        assert outcome is not None
+        assert (outcome.command_id, outcome.status) == ("workflow-after-revocation", "rejected")
+        if left == "run":
+            # No worker continues the revoked worker's run, and the refusal says why.
+            assert platform.calls.count("launch") == 1
+            assert outcome.message == (
+                "the revoked worker's run did not settle; continue in a new session"
+            )
+        else:
+            # A replacement worker is admitted, and the start is checked as any start is.
+            assert platform.calls.count("launch") == 2
+            assert outcome.message == "Invalid workflow command"
+    finally:
+        gateway.stop()
+
+
+def test_a_command_to_an_unrecoverable_session_waits_for_its_reconciliation(
+    tmp_path: Path,
+) -> None:
+    gateway = configured_gateway(tmp_path, Platform())
+    backend = gateway._service("session-worker").backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    backend._worker_context()
+    backend._event_sink((BackendErrorEvent(error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN),))
+    _end_without_revocation(gateway)
+    started, release = Event(), Event()
+    reconciler = Reconciler()
+
+    def slow(record: WorkerAttemptRecord) -> WorkerRevocationEvidence:
+        started.set()
+        assert release.wait(timeout=10)
+        return reconciler(record)
+
+    relaunch = Platform()
+    successor = SessionGateway(
+        project=gateway.project,
+        worker_plan_factory=relaunch.prepare,
+        worker_reconciler=slow,
+        env={},
+    )
+    relaunch.gateway = successor
+    thread = Thread(target=successor.reconcile_workers)
+    thread.start()
+    try:
+        assert started.wait(timeout=10)
+        projection = successor.session_projection(session_id="session-worker")
+        assert projection.lifecycle.status == SessionLifecycle.ERROR
+        assert not projection.lifecycle.can_steer
+        # The reconciliation holds the session's records, so the refusal waits for it.
+        with pytest.raises(SessionRecoveryError, match="retry shortly"):
+            _chat(successor, "chat-during-reconciliation")
+        release.set()
+        thread.join(timeout=10)
+        _chat(successor, "chat-after-reconciliation")
+        outcome = successor.session_projection(session_id="session-worker").last_command_outcome
+        assert outcome is not None
+        assert (outcome.command_id, outcome.status) == ("chat-after-reconciliation", "rejected")
+    finally:
+        release.set()
+        thread.join(timeout=10)
+        successor.stop()
 
 
 def test_a_command_to_an_interrupted_session_waits_for_the_revoked_worker_to_close(
