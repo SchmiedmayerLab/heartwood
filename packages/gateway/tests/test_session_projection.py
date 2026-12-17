@@ -2375,6 +2375,29 @@ def test_revoked_worker_with_an_unsettled_run_reports_the_replacement_blocker() 
     )
 
 
+def test_a_pause_of_a_revoked_worker_cannot_be_resumed() -> None:
+    events = (
+        _attempt_event(0, "attempt-1", "active"),
+        _event(1, EventKind.AGENT_LIFECYCLE_UPDATED, {"status": "running"}),
+        _command(2, "pause"),
+        _event(3, EventKind.SESSION_PAUSED, {"command_id": "command-2"}),
+        _attempt_event(4, "attempt-1", "fenced"),
+    )
+    assert project_session(events, session_id="session-1").available_commands == (
+        "chat",
+        "resume",
+    )
+    projection = project_session(
+        (*events, _attempt_event(5, "attempt-1", "revoked")), session_id="session-1"
+    )
+    assert projection.lifecycle.status == SessionLifecycle.ERROR
+    assert (projection.lifecycle.can_pause, projection.lifecycle.can_resume) == (False, False)
+    assert projection.available_commands == ()
+    notice = projection.researcher_notice
+    assert notice is not None
+    assert notice.code == "worker-replacement-unavailable"
+
+
 def test_a_revoked_worker_without_a_run_leaves_the_session_ready() -> None:
     events = (
         _attempt_event(0, "attempt-1", "active"),
