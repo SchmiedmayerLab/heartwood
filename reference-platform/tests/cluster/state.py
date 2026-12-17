@@ -97,7 +97,11 @@ def attributes(path, digest):
         if attribute.startswith("user."):
             value = os.getxattr(path, attribute, follow_symlinks=False)
             digest.update(b"\\0" + attribute.encode() + b"\\0" + value)
-for directory, directories, names in os.walk(root):
+def refuse(error):
+    # Only the file system's own lost+found, which holds no object, may stay unread.
+    if error.filename != os.path.join(root, "lost+found"):
+        raise error
+for directory, directories, names in os.walk(root, onerror=refuse):
     for name in directories:
         # Buckets and directory objects keep their metadata on the directory.
         path = os.path.join(directory, name)
@@ -117,7 +121,8 @@ print(json.dumps(found))
 )
 
 # Each query returns the key and the text of each row, or a digest of a row whose text can
-# hold a line break; the text is digested here.
+# hold a line break or a secret, so no client secret or key material leaves the database;
+# the text is digested here.
 _POSTGRES = {
     "keycloak/users": (
         "keycloak",
@@ -126,7 +131,8 @@ _POSTGRES = {
     ),
     "keycloak/clients": (
         "keycloak",
-        "SELECT id, concat_ws('|', id, realm_id, client_id, enabled, secret, protocol) FROM client",
+        "SELECT id, md5(concat_ws('|', id, realm_id, client_id, enabled, secret, protocol)) "
+        "FROM client",
     ),
     "keycloak/realms": ("keycloak", "SELECT id, concat_ws('|', id, name, enabled) FROM realm"),
     "keycloak/credentials": (
@@ -145,9 +151,10 @@ _POSTGRES = {
     ),
     "keycloak/keys": (
         "keycloak",
-        "SELECT component.id, concat_ws('|', component.id, component.parent_id, "
+        "SELECT component.id, md5(concat_ws('|', component.id, component.parent_id, "
         "component.provider_id, string_agg(config.name || '=' || coalesce(config.value, ''), '|' "
-        "ORDER BY config.name, config.value)) FROM component LEFT JOIN component_config AS config "
+        "ORDER BY config.name, config.value))) FROM component "
+        "LEFT JOIN component_config AS config "
         "ON config.component_id = component.id "
         "WHERE component.provider_type = 'org.keycloak.keys.KeyProvider' GROUP BY component.id",
     ),

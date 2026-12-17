@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -121,6 +123,47 @@ def test_the_object_reader_digests_content_and_user_attributes(tmp_path: Path) -
     # The metadata of a bucket is an attribute of its directory.
     _set_attribute(item.parents[1], "user.policy", "{}")
     assert _read(state.OBJECT_READER, root)[bucket] != first[bucket]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="extended attributes are read on Linux")
+@pytest.mark.skipif(sys.platform == "linux" and os.geteuid() == 0, reason="root reads any mode")
+def test_the_object_reader_fails_on_an_unreadable_directory_other_than_lost_and_found(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "data"
+    (root / "lost+found").mkdir(parents=True)
+    (root / "lost+found").chmod(0)
+    bucket = root / "buckets" / "project-demo"
+    bucket.mkdir(parents=True)
+    try:
+        assert state.row_key("buckets/project-demo/") in _read(state.OBJECT_READER, root)
+        bucket.chmod(0)
+        with pytest.raises(subprocess.CalledProcessError):
+            _read(state.OBJECT_READER, root)
+    finally:
+        bucket.chmod(0o700)
+        (root / "lost+found").chmod(0o700)
+
+
+def test_keycloak_rows_that_can_hold_a_secret_are_digested_in_the_database() -> None:
+    # Each such query selects the row's key and a digest PostgreSQL computes of the rest.
+    for part in (
+        "keycloak/clients",
+        "keycloak/keys",
+        "keycloak/credentials",
+        "keycloak/role-mappings",
+        "keycloak/group-memberships",
+    ):
+        query = state._POSTGRES[part][1]
+        found = re.match(r"SELECT [\w.]+(?: \|\| '\|' \|\| [\w.]+)?, md5\(", query)
+        assert found is not None, part
+        # The digest's parenthesis closes where the selected columns end.
+        depth = 1
+        end = found.end()
+        while depth:
+            depth += {"(": 1, ")": -1}.get(query[end], 0)
+            end += 1
+        assert query[end:].startswith(" FROM "), part
 
 
 @dataclass(frozen=True)
