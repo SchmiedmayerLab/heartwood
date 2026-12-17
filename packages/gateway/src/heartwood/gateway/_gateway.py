@@ -1039,20 +1039,14 @@ class SessionGateway:
             with self._state_lock, self.config_store.locked():
                 return self._handle_stored_command(command)
         if starting_workflow:
-            # A workflow start only records the workflow, after the checks of any command.
-            replaced = False
+            # A workflow start runs no turn: it records a workflow in a session without other
+            # history, or its refusal, once it has passed the checks of any other command.
             for attempt in range(_COMMAND_ATTEMPTS):
                 self._await_release(command.session_id)
                 with self._state_lock, self.config_store.locked():
                     try:
                         self._ensure_session_locked(command.session_id)
-                        replaced = replaced or self._worker_revoked(command.session_id)
                         stored = self._admit_stored_locked(command)
-                        if stored is None and replaced:
-                            # The service that replaces a revoked worker's records the start.
-                            self._service(command.session_id)
-                        elif stored is None:
-                            self._require_records_free_locked(command.session_id)
                     except _SessionReleasingError:
                         if attempt + 1 < _COMMAND_ATTEMPTS:
                             continue
@@ -1200,15 +1194,23 @@ class SessionGateway:
         )
 
     def _require_records_free_locked(self, session_id: str) -> None:
-        """Refuse, as retryable, while an earlier worker's owner still holds the records."""
-        if session_id in self._reconciling:
-            raise SessionRecoveryError(
-                f"session {session_id} is revoking a worker an earlier gateway left; retry shortly"
-            )
+        """Refuse, as retryable, while an earlier worker's revocation is not yet observed.
+
+        Until then a reconciliation or a closing service holds the session's records, or
+        the session waits for the sandbox control plane to answer.
+        """
         if session_id in self._unreconciled:
             raise SessionRecoveryError(
                 f"session {session_id} waits for revocation of a worker an earlier gateway left; "
                 "retry once the sandbox control plane answers"
+            )
+        self._refuse_while_held_locked(session_id)
+
+    def _refuse_while_held_locked(self, session_id: str) -> None:
+        """Refuse, as retryable, while a reconciliation or a closing service holds the records."""
+        if session_id in self._reconciling:
+            raise SessionRecoveryError(
+                f"session {session_id} is revoking a worker an earlier gateway left; retry shortly"
             )
         self._settle_releases_locked()
         if session_id in self._releasing:
@@ -1248,7 +1250,11 @@ class SessionGateway:
         storage_service = service is None
         close_service = False
         if service is None:
+            self._refuse_while_held_locked(command.session_id)
             service = self._storage_service(command.session_id, checkpoint_evidence=unrecoverable)
+            if self._worker_plan_factory is not None:
+                # This gateway launches workers, so a revoked one does not refuse the command.
+                service.admit_worker_replacement()
         try:
             # Earlier durable events are published before the command's own.
             self._publish_committed_events(
@@ -3082,8 +3088,8 @@ class SessionGateway:
         export replaces it before the gateway checks whether the session can continue, and
         the new service may admit a replacement worker; a read alone does not. When the
         revoked worker left a run, a pause or a review open, or the session recorded an
-        unrecoverable outcome, a service without a backend records the command; a refusal
-        names that work.
+        unrecoverable outcome, a service without a backend records a command that would act
+        on the session; a refusal names that work.
         """
         service = self._services.get(session_id)
         worker = None if service is None else self._worker_sessions.get(id(service))
