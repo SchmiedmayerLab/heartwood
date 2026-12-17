@@ -389,6 +389,10 @@ class FakeCloud:
             return _ok(json.dumps({"items": nodes}))
         if "get statefulsets" in joined:
             return _ok("heartwood-control heartwood-data postgresql")
+        if rest[1] == "get" and rest[2] in ("deployment", "statefulset"):
+            # A writer by name, which no backup left stopped.
+            assert "--ignore-not-found" in rest
+            return _ok()
         if "rollout status" in joined:
             return _ok()
         if rest[:2] == ["get", "persistentvolumes"]:

@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Deploy, suspend, resume and remove the reference platform on GKE, each with one command.
+"""Deploy, back up, suspend, resume and remove the reference platform on GKE.
 
 ``deploy`` runs in a project that ``gke_project.py setup`` prepared. It initializes the
 OpenTofu configuration in ``infrastructure/gke`` with the state bucket
@@ -21,22 +21,45 @@ deployments and stateful sets are ready, completes a TLS handshake with the cons
 at the reserved address, and prints its addresses. A run whose plan, chart,
 prerequisites and values are unchanged asks nothing and reports no changes.
 
+With ``--backup``, the deployment has a backup plan of Backup for GKE, which takes
+scheduled backups of the namespaces ``heartwood-platform`` and ``heartwood-sessions``
+while the platform runs. The option is given on every run of such a deployment; a run
+that would delete the plan stops. A plan that an earlier removal kept is taken into the
+OpenTofu state, so a new cluster continues it. ``backup`` asks, stops the platform's
+writers, takes a backup under the plan, checks that it holds the Secrets and every volume,
+and starts the platform again.
+
+``deploy --restore BACKUP`` restores a backup of the deployment's plan into a new cluster.
+It reads the backup and refuses one that failed or lacks Secrets, volumes or a namespace,
+creates the cluster at the Kubernetes minor version of the backup's cluster, refuses a
+cluster that already holds the platform, and restores the volume claims, the Secrets and
+the realm file before it installs the chart, which must be the chart, issuer and
+PostgreSQL image of the backup. Once the platform is healthy it deletes the restore plan.
+A run that was interrupted is given again with the same arguments; it never uninstalls
+the release. A later run leaves ``--restore`` out.
+
 ``remove`` shows the project's resources with their cost and asks before it deletes
 anything. It then uninstalls the chart, deletes the platform's namespaces with their
 volumes and waits until every persistent volume is gone, removes the prerequisites with
 the load balancer, and destroys the OpenTofu resources. An inventory of the project then
 shows that no cluster, VM, disk, address or forwarding rule of the deployment is left.
+While the deployment's backup plan holds backups, ``remove`` needs ``--keep-backups`` or
+``--delete-backups``. With ``--delete-backups`` it deletes the backups and the plan, and
+the inventory also shows that none is left. With ``--keep-backups`` it first takes a
+backup with the platform stopped, when the cluster can, pauses the plan's schedule and
+keeps the plan and its backups, and reports what they cost and when each expires.
 
 ``suspend`` shows the project's resources with their cost and asks before it removes
 every node of the cluster: it disables autoscaling of every node pool, then resizes the
 pools' managed instance groups to zero through Compute Engine, as the spend limit
 function resizes them, waits until the groups hold no instance, and ends with an
 inventory that shows no VM of the cluster. The cluster, its volumes and its Kubernetes
-objects stay. ``resume`` shows the cost of the running deployment and asks before it
+objects stay, and the schedule of a backup plan is paused, because a cluster without nodes
+takes no backup. ``resume`` shows the cost of the running deployment and asks before it
 enables autoscaling of each node pool again with the bounds of the OpenTofu state. It
 waits for a ready node, resizes the instance groups of the pools with a lower bound above
-zero to that bound when no node joins in time, and waits until the platform is healthy,
-as ``deploy`` does.
+zero to that bound when no node joins in time, waits until the platform is healthy, as
+``deploy`` does, and continues the schedule of a backup plan.
 
 Every command can be run again after an interruption and continue from the state they
 find. They run ``tofu``, ``gcloud``, ``kubectl``, ``helm`` and ``bash`` with the
@@ -47,8 +70,11 @@ that ``KUBECONFIG`` selects.
 
 Usage: gke_deployment.py deploy --project ID --images VALUES [--values FILE]...
            [--dns-zone ZONE --dns-name NAME [--staging-certificate]]
+           [--backup [--backup-schedule CRON] [--backup-retain-days DAYS]
+           [--restore BACKUP]] [--state-prefix PREFIX] [--yes]
+       gke_deployment.py backup --project ID [--state-prefix PREFIX] [--yes]
+       gke_deployment.py remove --project ID [--keep-backups | --delete-backups]
            [--state-prefix PREFIX] [--yes]
-       gke_deployment.py remove --project ID [--state-prefix PREFIX] [--yes]
        gke_deployment.py suspend --project ID [--state-prefix PREFIX] [--yes]
        gke_deployment.py resume --project ID [--state-prefix PREFIX] [--yes]
 """
@@ -71,7 +97,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+import platform_backup
+from gke_backup import BackupService, unusable, version_refusal
 from gke_project import (
+    BACKUP_NAMESPACE_PER_MONTH,
+    BACKUP_STORAGE_PER_GB_MONTH,
+    HOURS_PER_MONTH,
     REGION,
     Api,
     Gcloud,
@@ -94,9 +125,15 @@ ROOT = Path(__file__).resolve().parents[2]
 INFRASTRUCTURE = ROOT / "reference-platform/infrastructure/gke"
 CLUSTER_SCRIPTS = ROOT / "reference-platform/cluster"
 CHART = ROOT / "reference-platform/chart/heartwood-platform"
-RELEASE = "heartwood-platform"
-NAMESPACE = "heartwood-platform"
+RELEASE = platform_backup.RELEASE
+NAMESPACE = platform_backup.PLATFORM
 GATEWAY = "heartwood-sessions"
+# The backup plan of the OpenTofu configuration in its state.
+PLAN_RESOURCE = "google_gke_backup_backup_plan.platform[0]"
+# The restores of one backup that a deployment creates before it gives up, and the
+# checks, 10 seconds apart, for the restored claims to be bound after each.
+RESTORE_ATTEMPTS = 3
+RESTORE_CHECKS = 12
 DATA_PLANE = "envoy-gateway-system"
 DATA_PLANE_SERVICE = "heartwood-sessions-gateway"
 CERTIFICATE = "heartwood-public"
@@ -160,6 +197,33 @@ def tls_handshake(address: str, host: str, verify: bool) -> str:
         return tls.version() or "TLS"
 
 
+def _minor_version(backup: dict[str, Any]) -> str:
+    """Return the Kubernetes minor version of a backup's cluster, such as 1.36."""
+    version = str(backup["clusterMetadata"]["gkeVersion"]).removeprefix("v")
+    return ".".join(version.split(".")[:2])
+
+
+def _chart_version() -> str:
+    """Return the chart's name and version, as its objects carry them in helm.sh/chart."""
+    text = (CHART / "Chart.yaml").read_text(encoding="utf-8")
+    name = re.search(r"^name: *(\S+)$", text, re.MULTILINE)
+    version = re.search(r"^version: *(\S+)$", text, re.MULTILINE)
+    if name is None or version is None:
+        raise SetupError(f"{CHART / 'Chart.yaml'} names no chart or version")
+    return f"{name[1]}-{version[1]}"
+
+
+def _recorded(rendered: str) -> dict[str, str]:
+    """Return what the rendered chart records in the annotations that a restore compares."""
+    found = {}
+    for _, annotation in platform_backup.RECORDED:
+        pattern = rf'^\s*{re.escape(annotation)}: "?([^"\n]*?)"?\s*$'
+        values = set(re.findall(pattern, rendered, re.MULTILINE))
+        if len(values) == 1:
+            found[annotation] = values.pop()
+    return found
+
+
 @dataclass(frozen=True)
 class Options:
     """The command line of one run."""
@@ -174,6 +238,16 @@ class Options:
     # The object prefix of the OpenTofu state in the state bucket; empty keeps the state at
     # the bucket's root.
     state_prefix: str = ""
+    # The backup plan of Backup for GKE, with its cron schedule in UTC and the days after
+    # which a backup is deleted.
+    backup: bool = False
+    backup_schedule: str = ""
+    backup_retain_days: int = 0
+    # The backup of the plan that a deployment into a new cluster restores.
+    restore: str = ""
+    # What a removal does with the backups of the plan.
+    keep_backups: bool = False
+    delete_backups: bool = False
 
 
 @dataclass
@@ -191,12 +265,14 @@ class Deployment:
     api: Api | None = None
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     gcloud: Gcloud = field(init=False)
+    backups: BackupService = field(init=False)
 
     def __post_init__(self) -> None:
         """Use the captured runner for gcloud and its account for Backup for GKE."""
         self.gcloud = Gcloud(self.run, self.sleep)
         if self.api is None:
             self.api = google_api(self.options.project, self.gcloud)
+        self.backups = BackupService(self.options.project, self.api, self.sleep)
 
     # Commands.
 
@@ -217,15 +293,26 @@ class Deployment:
     def _tofu(self, *arguments: str) -> list[str]:
         return ["tofu", f"-chdir={INFRASTRUCTURE}", *arguments]
 
-    def _variables(self) -> list[str]:
-        return [
-            "-var",
-            f"project_id={self.options.project}",
-            "-var",
-            f"dns_zone={self.options.dns_zone}",
-            "-var",
-            f"dns_name={self.options.dns_name}",
-        ]
+    def _variables(self, kubernetes_version: str = "") -> list[str]:
+        options = self.options
+        variables = {
+            "project_id": options.project,
+            "dns_zone": options.dns_zone,
+            "dns_name": options.dns_name,
+        }
+        if options.backup:
+            variables["backup_enabled"] = "true"
+        if options.backup_schedule:
+            variables["backup_cron_schedule"] = options.backup_schedule
+        if options.backup_retain_days:
+            variables["backup_retain_days"] = str(options.backup_retain_days)
+        if kubernetes_version:
+            variables["kubernetes_version"] = kubernetes_version
+        return [item for name, value in variables.items() for item in ("-var", f"{name}={value}")]
+
+    def _cluster_kubectl(self, context: str) -> platform_backup.Kubectl:
+        """Return kubectl for the cluster, as the stop and start of the writers call it."""
+        return lambda *arguments: self._captured(*self._kubectl(context, *arguments))
 
     def _show_cost(self, found: Inventory | None = None) -> None:
         assert self.api is not None
@@ -327,6 +414,7 @@ class Deployment:
         from zero, such as a GPU node while a GPU task runs.
         """
         resources = plan.get("planned_values", {}).get("root_module", {}).get("resources", [])
+        protected: list[Item] = []
         clusters: list[dict[str, Any]] = []
         instances: list[dict[str, Any]] = []
         disks: list[dict[str, Any]] = []
@@ -339,6 +427,16 @@ class Deployment:
             if kind == "google_container_cluster":
                 clusters.append(
                     {"name": values.get("name", ""), "location": values.get("location", "")}
+                )
+            elif kind == "google_gke_backup_backup_plan":
+                # The fee counts the namespaces of the plan's latest backup.
+                count = len(platform_backup.STATE_NAMESPACES)
+                protected.append(
+                    Item(
+                        f"Backup for GKE, {count} namespaces; each GiB of stored backups adds "
+                        f"{BACKUP_STORAGE_PER_GB_MONTH:g} USD per month",
+                        count * BACKUP_NAMESPACE_PER_MONTH / HOURS_PER_MONTH,
+                    )
                 )
             elif kind == "google_compute_address":
                 # The load balancer uses the address.
@@ -368,7 +466,7 @@ class Deployment:
         # The load balancer of the Gateway data plane has one forwarding rule.
         rules = [{"name": "Gateway load balancer", "region": REGION}] if addresses else []
         return (
-            estimate(clusters, instances, disks, addresses, rules),
+            [*estimate(clusters, instances, disks, addresses, rules), *protected],
             estimate([], extra_instances, extra_disks, [], []),
         )
 
@@ -380,8 +478,35 @@ class Deployment:
         return history[-1] if history else None
 
     def _recover(self, context: str, release: dict[str, Any] | None) -> None:
-        """Finish a release operation that an interrupted run left pending."""
+        """Finish a release operation that an interrupted run left pending.
+
+        A restoring run never uninstalls or rolls back: an uninstallation would delete the
+        restored Secrets and the namespace of the gateways with the restored home volumes.
+        It deletes Helm's records of the unfinished release instead, and the installation
+        that follows takes the objects of the interrupted one into the release.
+        """
         status = (release or {}).get("status", "")
+        if self.options.restore:
+            if status == "uninstalling":
+                raise SetupError(
+                    "The release is being uninstalled, which deletes restored state. Remove "
+                    "the deployment and restore the backup into a new cluster."
+                )
+            if status.startswith("pending-"):
+                self.out(
+                    f"The release is {status}; its records are deleted and the chart is "
+                    "installed over the restored state again."
+                )
+                self._streamed(
+                    *self._kubectl(
+                        context,
+                        f"--namespace={NAMESPACE}",
+                        "delete",
+                        "secrets",
+                        f"--selector=owner=helm,name={RELEASE}",
+                    )
+                )
+            return
         if status in ("pending-install", "uninstalling"):
             self.out(f"The release is {status}; it is uninstalled before it is installed again.")
             self._streamed(*self._helm(context, "uninstall", RELEASE, "--wait", "--timeout=15m"))
@@ -426,11 +551,12 @@ class Deployment:
             and release.get("description") == self._fingerprint(files, generated)
         )
 
-    def _preflight(self, files: list[Path], outputs: dict[str, Any] | None, work: Path) -> None:
+    def _preflight(self, files: list[Path], outputs: dict[str, Any] | None, work: Path) -> str:
         """Render the chart with the deployment's values before anything is created.
 
         Before the first apply, a stand-in pod range takes the place of the OpenTofu
-        output, and a stand-in API server address the place of the cluster's.
+        output, and a stand-in API server address the place of the cluster's. Returns the
+        rendered manifests.
         """
         values = work / "preflight-values.json"
         facts = outputs or {"pod_address_range": "10.20.0.0/16"}
@@ -444,6 +570,7 @@ class Deployment:
             raise SetupError(
                 f"The chart does not render with these values: {result.stderr.strip()}"
             )
+        return result.stdout
 
     def _check_tls(self, context: str, address: str) -> None:
         """Complete a TLS handshake with the console host at the reserved address."""
@@ -513,8 +640,10 @@ class Deployment:
 
         Health: the platform's deployments and stateful sets, the certificate that the
         Gateway's listeners present, and the Gateway with its load balancer at the
-        reserved address.
+        reserved address. Writers that an interrupted backup left stopped are started
+        first, because a workload without replicas counts as available.
         """
+        platform_backup.start_writers(self._cluster_kubectl(context))
         self._streamed(
             *self._kubectl(
                 context,
@@ -573,6 +702,11 @@ class Deployment:
         """Show the cost, confirm, and run every step of the deployment."""
         options = self.options
         self.init()
+        # A backup that cannot be restored stops the run before anything changes.
+        backup = self._restorable() if options.restore else None
+        version = _minor_version(backup) if backup else ""
+        if options.backup:
+            self._adopt_plan(version)
         with TemporaryDirectory(prefix="heartwood-gke-") as directory:
             work = Path(directory)
             plan_file = work / "plan"
@@ -583,13 +717,14 @@ class Deployment:
                     "-lock-timeout=120s",
                     "-detailed-exitcode",
                     f"-out={plan_file}",
-                    *self._variables(),
+                    *self._variables(version),
                 )
             )
             if plan.returncode not in (0, 2):
                 raise SetupError(f"tofu plan failed with status {plan.returncode}")
             infrastructure_changes = plan.returncode == 2
             shown = json.loads(self._captured(*self._tofu("show", "-json", str(plan_file))))
+            self._refuse_plan_deletion(shown)
 
             generated = work / "cluster-values.json"
             images = [options.images] if options.images else []
@@ -603,7 +738,9 @@ class Deployment:
                 release_changes = self._release_changes(context, files, outputs, generated)
 
             # The pod range of a state from an earlier run, or a stand-in before the first.
-            self._preflight(files, outputs if "pod_address_range" in outputs else None, work)
+            rendered = self._preflight(
+                files, outputs if "pod_address_range" in outputs else None, work
+            )
             self._show_cost()
             running, scaled = self.planned(shown)
             self.out("")
@@ -629,6 +766,13 @@ class Deployment:
                 self.out(f"  {actions} {change.get('address', '')}")
             action = "install or upgrade" if release_changes else "unchanged"
             self.out(f"Helm release {RELEASE}: {action}.")
+            if backup:
+                self.out(
+                    f"Restore: the volume claims, the Secrets and the realm file of the backup "
+                    f"{backup['name'].rsplit('/', 1)[-1]}, completed {backup.get('completeTime')}, "
+                    "are restored before the chart is installed. Changes after that time and "
+                    "turns and tasks that ran then are not restored."
+                )
             if infrastructure_changes or release_changes:
                 stopped = self._confirm("Create or change these resources? [y/N] ")
                 if stopped is not None:
@@ -660,6 +804,10 @@ class Deployment:
                 context,
                 str(outputs["pod_pids_limit"]),
             )
+            if backup:
+                self._restore(context, outputs, backup, rendered)
+            elif options.backup:
+                self._refuse_unfinished_restore(context, outputs)
             if options.dns_name:
                 manifest = work / "certificate.json"
                 manifest.write_text(
@@ -697,6 +845,8 @@ class Deployment:
                 self._streamed(*self._helm(context, *arguments))
 
             self._check_health(context, outputs["gateway_address"])
+            if options.backup:
+                self._continue_backups(outputs)
         address = outputs["gateway_address"]
         self.out("")
         self.out(f"The platform is healthy. Kubernetes context: {context}")
@@ -711,11 +861,355 @@ class Deployment:
                 "The console host and the session hosts of the chart values resolve to this "
                 "address once DNS records name it."
             )
-        if not (infrastructure_changes or release_changes):
+        if backup:
+            self.out(
+                "The restore is complete. Sessions read as stopped and are launched again; a "
+                "turn or task that ran at the backup reads as interrupted or failed. Repeat "
+                "the removals of members, the deletions of users and the rotations of secrets "
+                "and keys made after the backup. Later runs of deploy leave --restore out."
+            )
+        elif not (infrastructure_changes or release_changes):
             self.out(
                 "No changes: the infrastructure, the release and the prerequisites are as "
                 "configured."
             )
+        return 0
+
+    # Backup and restore.
+
+    def _backup_plan(self, cluster: str, found: Inventory) -> dict[str, Any] | None:
+        """Return the deployment's backup plan with its backups, from the project's inventory."""
+        name = self.backups.plan_name(cluster)
+        return next((plan for plan in found.plans if plan.get("name") == name), None)
+
+    def _adopt_plan(self, kubernetes_version: str) -> None:
+        """Take a backup plan that an earlier removal kept into the OpenTofu state.
+
+        The plan is named after the cluster, so the configuration would otherwise try to
+        create a plan that exists.
+        """
+        name = self.backups.plan_name(CLUSTER)
+        # Before the first apply there is no state to list, and the command fails.
+        listed = self.run(self._tofu("state", "list"))
+        if listed.returncode == 0 and PLAN_RESOURCE in listed.stdout.split():
+            return
+        if self.backups.plan(name) is None:
+            return
+        self.out(f"The backup plan {name} exists and is taken into the OpenTofu state.")
+        self._streamed(
+            *self._tofu(
+                "import",
+                "-input=false",
+                "-lock-timeout=120s",
+                *self._variables(kubernetes_version),
+                PLAN_RESOURCE,
+                name,
+            )
+        )
+
+    def _refuse_plan_deletion(self, shown: dict[str, Any]) -> None:
+        """Stop a run whose OpenTofu plan would delete the backup plan."""
+        for change in shown.get("resource_changes", []):
+            actions = change.get("change", {}).get("actions") or []
+            if change.get("type") == "google_gke_backup_backup_plan" and "delete" in actions:
+                raise SetupError(
+                    "This run would delete the deployment's backup plan, because --backup is "
+                    "not given or a setting of the plan that cannot change differs. Give "
+                    "--backup as on the earlier runs. To end the backups, remove the "
+                    "deployment with remove --keep-backups or remove --delete-backups."
+                )
+
+    def _restorable(self) -> dict[str, Any]:
+        """Return the backup of --restore; one that cannot restore the platform fails."""
+        plan = self.backups.plan_name(CLUSTER)
+        backup = self.backups.backup(plan, self.backups.backup_name(CLUSTER, self.options.restore))
+        reasons = unusable(backup)
+        if not reasons:
+            held = self.backups.volume_claims(backup["name"])
+            reasons = [
+                f"it holds no volume of {namespace}/{name}"
+                for namespace, name in platform_backup.REQUIRED_CLAIMS
+                if (namespace, name) not in held
+            ]
+        if reasons:
+            raise SetupError(
+                f"The backup {backup['name']} cannot be restored: {'; '.join(reasons)}."
+            )
+        return backup
+
+    def _claims(self, context: str) -> dict[tuple[str, str], str]:
+        """Return the phase of each volume claim of the namespaces of the platform's state."""
+        found = {}
+        for namespace in platform_backup.STATE_NAMESPACES:
+            items = json.loads(
+                self._captured(
+                    *self._kubectl(
+                        context,
+                        f"--namespace={namespace}",
+                        "get",
+                        "persistentvolumeclaims",
+                        "--output=json",
+                    )
+                )
+            ).get("items", [])
+            for item in items:
+                # A claim of a namespace that is being deleted is gone for every purpose.
+                if item["metadata"].get("deletionTimestamp"):
+                    continue
+                phase = str((item.get("status") or {}).get("phase", ""))
+                found[(namespace, str(item["metadata"]["name"]))] = phase
+        return found
+
+    def _restored_objects(self, context: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Return the Secrets of the platform's namespace by name, and the realm file."""
+        listed = json.loads(
+            self._captured(
+                *self._kubectl(
+                    context, f"--namespace={NAMESPACE}", "get", "secrets", "--output=json"
+                )
+            )
+        ).get("items", [])
+        realm = self._captured(
+            *self._kubectl(
+                context,
+                f"--namespace={NAMESPACE}",
+                "get",
+                "configmap",
+                platform_backup.REALM,
+                "--ignore-not-found",
+                "--output=json",
+            )
+        )
+        secrets = {str(item["metadata"]["name"]): item for item in listed}
+        return secrets, (json.loads(realm) if realm.strip() else None)
+
+    def _restore(
+        self, context: str, outputs: dict[str, Any], backup: dict[str, Any], rendered: str
+    ) -> None:
+        """Bring the state of a backup into the new cluster, before the chart is installed.
+
+        A cluster that holds a release or a volume claim of the platform is refused unless
+        the restore plan shows that this run continues a restore of the same backup; the
+        restore itself would merge into what exists. Once the release is deployed, the
+        restore is complete and nothing is restored again, so a session that a researcher
+        deleted since does not return.
+        """
+        cluster = str(outputs["cluster_name"])
+        location = str(outputs["cluster_location"])
+        name = self.backups.restore_plan_name(cluster)
+        plan = self.backups.restore_plan(name)
+        restores = (plan or {}).get("restores") or []
+        if others := sorted({str(item.get("backup")) for item in restores} - {backup["name"]}):
+            raise SetupError(
+                f"The restore plan {name} holds a restore of {', '.join(others)}. Remove the "
+                "deployment and restore one backup into a new cluster."
+            )
+        release = self._release(context)
+        if not restores and (release is not None or self._claims(context)):
+            raise SetupError(
+                f"The cluster {cluster} already holds the platform or volume claims of it. A "
+                "backup is restored into a new cluster: remove the deployment first, or run "
+                "deploy without --restore to keep what the cluster holds."
+            )
+        if (release or {}).get("status") == "deployed":
+            return
+        described = self.gcloud.json(
+            "container",
+            "clusters",
+            "describe",
+            cluster,
+            f"--location={location}",
+            f"--project={self.options.project}",
+        )
+        if refusal := version_refusal(backup, described.get("currentMasterVersion")):
+            raise SetupError(f"The backup cannot be restored into this cluster: {refusal}.")
+        # Both namespaces exist before the restore, the one of the gateways as the chart
+        # takes it into the release.
+        namespaces = {
+            "apiVersion": "v1",
+            "kind": "List",
+            "items": platform_backup.state_namespaces(),
+        }
+        self._apply(context, namespaces)
+        # The plan's schedule waits until the platform runs, so no scheduled backup is
+        # taken of a cluster that holds only a part of the state. A plan that a removal
+        # kept is paused already, and the OpenTofu configuration leaves the pause alone.
+        if kept := self.backups.plan(self.backups.plan_name(cluster)):
+            self.backups.set_paused(kept, True)
+        if plan is None:
+            path = f"projects/{self.options.project}/locations/{location}/clusters/{cluster}"
+            self.backups.create_restore_plan(name, self.backups.plan_name(cluster), path)
+        expected = self.backups.volume_claims(backup["name"])
+        for item in restores:
+            if item.get("state") not in ("SUCCEEDED", "FAILED"):
+                self.backups.completed_restore(name, str(item["name"]))
+        restores = (self.backups.restore_plan(name) or {}).get("restores") or []
+        # Only a restore that succeeded shows that the cluster holds all of the backup.
+        succeeded = any(item.get("state") == "SUCCEEDED" for item in restores)
+        missing = self._missing(context, expected) if succeeded else ["the backup's state"]
+        identifier = backup["name"].rsplit("/", 1)[-1][:40]
+        attempt = len(restores)
+        while missing:
+            if attempt >= RESTORE_ATTEMPTS:
+                raise SetupError(
+                    f"After {attempt} restores of {backup['name']} the cluster lacks: "
+                    f"{', '.join(missing)}."
+                )
+            attempt += 1
+            self.out(f"Restoring {backup['name']} into {cluster}, restore {attempt}.")
+            # Each restore merges into the namespaces and skips what exists.
+            self.backups.create_restore(name, f"{identifier}-restore-{attempt}", backup["name"])
+            # A restored claim can take a moment to be bound to its volume.
+            for check in range(RESTORE_CHECKS):
+                if check:
+                    self.sleep(10)
+                missing = self._missing(context, expected)
+                if not missing:
+                    break
+        secrets, realm = self._restored_objects(context)
+        chart = _chart_version()
+        if reasons := platform_backup.incompatibilities(secrets, realm, chart, _recorded(rendered)):
+            raise SetupError(
+                "The restored state does not fit this installation: " + "; ".join(reasons) + "."
+            )
+
+    def _apply(self, context: str, manifest: dict[str, Any]) -> None:
+        with TemporaryDirectory(prefix="heartwood-gke-") as directory:
+            path = Path(directory) / "manifest.json"
+            path.write_text(json.dumps(manifest))
+            self._streamed(*self._kubectl(context, "apply", f"--filename={path}"))
+
+    def _missing(self, context: str, expected: set[tuple[str, str]]) -> list[str]:
+        """Name what the cluster lacks of a backup: bound claims, Secrets and the realm file."""
+        claims = self._claims(context)
+        missing = [
+            f"the bound volume claim {namespace}/{name}"
+            for namespace, name in sorted(expected)
+            if claims.get((namespace, name)) != "Bound"
+        ]
+        secrets, realm = self._restored_objects(context)
+        missing += [
+            f"the Secret {name}" for name in platform_backup.REQUIRED_SECRETS if name not in secrets
+        ]
+        if realm is None:
+            missing.append(f"the ConfigMap {platform_backup.REALM}")
+        return missing
+
+    def _refuse_unfinished_restore(self, context: str, outputs: dict[str, Any]) -> None:
+        """Stop a run without --restore while a restore into the cluster is unfinished.
+
+        Such a run would install the chart over a part of the backup's state, or uninstall
+        an unfinished release with the restored state. A restore plan next to a deployed
+        release is what a restoring run left before it could delete it.
+        """
+        name = self.backups.restore_plan_name(str(outputs["cluster_name"]))
+        if self.backups.restore_plan(name) is None:
+            return
+        if (self._release(context) or {}).get("status") == "deployed":
+            return
+        raise SetupError(
+            "A restore into this cluster is unfinished. Run deploy again with --restore and "
+            "the backup, which installs the chart over the restored state."
+        )
+
+    def _continue_backups(self, outputs: dict[str, Any]) -> None:
+        """Once the platform is healthy, delete a restore plan and continue the schedule.
+
+        The restore plan and its restores are records of a restore that is complete now.
+        The schedule was paused by a suspension, a restore or a removal that kept the plan.
+        """
+        cluster = str(outputs["cluster_name"])
+        name = self.backups.restore_plan_name(cluster)
+        if self.backups.restore_plan(name) is not None:
+            self.backups.delete_restore_plan(name)
+        if kept := self.backups.plan(self.backups.plan_name(cluster)):
+            self.backups.set_paused(kept, False)
+
+    def _stopped_backup(
+        self, context: str, plan: dict[str, Any], prefix: str, restart: bool
+    ) -> dict[str, Any]:
+        """Stop the platform's writers and take a backup that holds every volume.
+
+        The platform starts again afterwards unless a removal follows, and also when the
+        backup fails.
+        """
+        kubectl = self._cluster_kubectl(context)
+        if not set(platform_backup.REQUIRED_CLAIMS) <= set(self._claims(context)):
+            raise SetupError(
+                "The cluster does not hold the platform's volume claims, so there is nothing "
+                "to back up."
+            )
+        name = f"{plan['name']}/backups/{prefix}-{self.now().strftime('%Y%m%d-%H%M%S')}"
+        requested = False
+        try:
+            platform_backup.stop_writers(kubectl, self.sleep)
+            # Read once nothing creates a claim any more.
+            bound = {claim for claim, phase in self._claims(context).items() if phase == "Bound"}
+            requested = True
+            backup = self.backups.create_backup(plan["name"], name.rsplit("/", 1)[-1])
+            reasons = unusable(backup)
+            if lacking := sorted(bound - self.backups.volume_claims(name)):
+                names = ", ".join(f"{namespace}/{claim}" for namespace, claim in lacking)
+                reasons.append(f"it holds no volume of {names}")
+            if reasons:
+                raise SetupError(f"The backup {name} is not usable: {'; '.join(reasons)}.")
+        except BaseException:
+            # Also after an interrupt, so the platform is not left stopped.
+            try:
+                platform_backup.start_writers(kubectl)
+            finally:
+                if requested:
+                    # The backup may still complete, and the platform writes again meanwhile.
+                    self._discard_backup(name)
+            raise
+        if restart:
+            platform_backup.start_writers(kubectl)
+        return backup
+
+    def _discard_backup(self, name: str) -> None:
+        """Delete a backup that is not exact, or say that it stays."""
+        try:
+            self.backups.delete_backup(name)
+        except SetupError as error:
+            self.out(
+                f"The backup {name} may exist and is not exact, because the platform was "
+                f"started again; do not restore it, and delete it. Its deletion failed: {error}"
+            )
+        else:
+            self.out(f"Deleted the backup {name}, which is not exact.")
+
+    def backup(self) -> int:
+        """Stop the platform, take a backup under the deployment's plan and start it again."""
+        self.init()
+        outputs, cluster = self._cluster()
+        plan = self.backups.plan(self.backups.plan_name(str(outputs["cluster_name"])))
+        if plan is None or plan.get("deactivated"):
+            raise SetupError(
+                "The deployment has no active backup plan; deploy it with --backup first."
+            )
+        if cluster.get("status") not in (None, "RUNNING"):
+            raise SetupError(f"The cluster is {cluster.get('status')} and cannot take a backup.")
+        context = self.credentials(outputs)
+        if not self._has_node(context, 1):
+            raise SetupError("The cluster has no ready node; resume it before a backup.")
+        self.out(
+            "The backup stops the console, the control service, every session's gateway, the "
+            "job and data services, the model proxy, Keycloak, the object store and "
+            "PostgreSQL, so every store is backed up at the same state. The platform is "
+            "unavailable until the backup completed. Turns in progress end, sessions read as "
+            "stopped, and a batch task that writes results meanwhile can fail."
+        )
+        stopped = self._confirm("Stop the platform and take a backup? [y/N] ")
+        if stopped is not None:
+            return stopped
+        taken = self._stopped_backup(context, plan, "manual", restart=True)
+        self._check_health(context, outputs["gateway_address"])
+        self.out("")
+        self.out(f"Backup: {taken['name']}")
+        self.out(
+            f"Backup for GKE deletes it after {taken.get('retainExpireTime', 'its retention')}."
+        )
+        self.out(f"The platform is healthy. Kubernetes context: {context}")
         return 0
 
     # Remove.
@@ -799,8 +1293,9 @@ class Deployment:
         outputs = self.outputs()
         cluster = outputs.get("cluster_name") or CLUSTER
         address = outputs.get("gateway_address") or ""
+        before = self._inventory()
         if not self._captured(*self._tofu("state", "list")).strip() and any(
-            item.get("name") == cluster for item in self._inventory().clusters
+            item.get("name") == cluster for item in before.clusters
         ):
             self.out(
                 f"The state in {options.project}-heartwood-state"
@@ -809,28 +1304,91 @@ class Deployment:
             )
             self.out("Stopped; nothing changed.")
             return 1
-        self._show_cost()
-        self.out("")
-        self.out(
-            f"The removal deletes the cluster {cluster} with every volume of the platform and "
-            "its data, the load balancer, the address, the DNS records and the network."
-        )
-        stopped = self._confirm("Delete the deployment? [y/N] ")
-        if stopped is not None:
-            return stopped
-
+        plan = self._backup_plan(cluster, before)
+        backups = (plan or {}).get("backups") or []
+        if backups and not (options.keep_backups or options.delete_backups):
+            self.out(
+                f"The backup plan {plan['name'] if plan else ''} holds {len(backups)} "
+                f"backup{'s' if len(backups) != 1 else ''}. Give --keep-backups to keep the plan "
+                "and its backups, which keep costing money until they expire, or "
+                "--delete-backups to delete them with the deployment."
+            )
+            self.out("Stopped; nothing changed.")
+            return 1
+        if options.keep_backups and plan is None:
+            self.out("The deployment has no backup plan, so --keep-backups would keep nothing.")
+            self.out("Stopped; nothing changed.")
+            return 1
         # The listing fails rather than reporting no cluster when it cannot be read, so a
         # cluster that still holds volumes and the load balancer is never destroyed with them.
-        running = [item for item in self._inventory().clusters if item.get("name") == cluster]
+        running = [item for item in before.clusters if item.get("name") == cluster]
         # The API of a cluster that is being created or deleted, or that failed, cannot serve
         # the steps in the cluster; the inventory at the end names what such a cluster leaves.
         status = str(running[0].get("status", "RUNNING")) if running else ""
         if running and status in ("PROVISIONING", "STOPPING", "ERROR"):
             self.out(f"The cluster {cluster} is {status}; the steps in the cluster are skipped.")
             running = []
+        context = ""
         if running:
             location = str(running[0].get("location", ""))
             context = self.credentials({"cluster_name": cluster, "cluster_location": location})
+        # A final backup needs a cluster whose nodes run the agent and that still holds the
+        # platform; a removal that was interrupted after it deleted the namespaces has none.
+        final = bool(
+            options.keep_backups
+            and context
+            and self._has_node(context, 1)
+            and set(platform_backup.REQUIRED_CLAIMS) <= set(self._claims(context))
+        )
+        if options.keep_backups and not final and not backups:
+            self.out(
+                "The backup plan holds no backup and the cluster cannot take one. Resume the "
+                "cluster, or remove with --delete-backups."
+            )
+            self.out("Stopped; nothing changed.")
+            return 1
+        self._show_cost(before)
+        self.out("")
+        self.out(
+            f"The removal deletes the cluster {cluster} with every volume of the platform and "
+            "its data, the load balancer, the address, the DNS records and the network."
+        )
+        if plan is not None and options.keep_backups:
+            self.out(
+                "Before that, the platform is stopped and a final backup is taken."
+                if final
+                else "The cluster has no ready node or no longer holds the platform's volumes, "
+                "so no final backup is taken and changes since the newest backup are lost."
+            )
+            self.out(
+                f"The backup plan {plan['name']} and its backups are kept, with the schedule "
+                "paused, and keep costing money until the backups expire or are deleted."
+            )
+        elif plan is not None:
+            self.out(
+                f"It also deletes the backup plan {plan['name']} and its {len(backups)} "
+                f"backup{'s' if len(backups) != 1 else ''}; the platform's state cannot be "
+                "restored afterwards."
+            )
+        stopped = self._confirm("Delete the deployment? [y/N] ")
+        if stopped is not None:
+            return stopped
+
+        # The records of an unfinished restore go first; a backup plan may not be deleted
+        # while a restore plan names it.
+        restore_plan = self.backups.restore_plan_name(cluster)
+        if plan is not None and self.backups.restore_plan(restore_plan) is not None:
+            self.backups.delete_restore_plan(restore_plan)
+        if plan is not None and options.keep_backups:
+            if final:
+                self._stopped_backup(context, plan, "final", restart=False)
+            self.backups.set_paused(plan, True)
+            # The plan leaves the state, so the destruction below keeps it.
+            if PLAN_RESOURCE in self._captured(*self._tofu("state", "list")).split():
+                self._streamed(*self._tofu("state", "rm", "-lock-timeout=120s", PLAN_RESOURCE))
+        elif plan is not None:
+            self.backups.delete_plan(plan, self.now())
+        if context:
             if self.run(self._helm(context, "status", RELEASE)).returncode == 0:
                 self._streamed(
                     *self._helm(context, "uninstall", RELEASE, "--wait", "--timeout=15m")
@@ -868,16 +1426,44 @@ class Deployment:
         self.out("")
         self._show_cost(found)
         left = self._owned(found, cluster, address)
+        kept = [item for item in found.plans if item.get("name") == self.backups.plan_name(cluster)]
+        if not options.keep_backups:
+            for plan in kept:
+                left.append(f"Backup plan {plan['name']}")
+                left += [f"Backup {backup['name']}" for backup in plan.get("backups") or []]
         if left:
             self.out("These resources of the deployment are left and keep costing money:")
             for item in left:
                 self.out(f"  {item}")
             return 1
+        if not options.keep_backups:
+            self.out("No backup plan or backup of the deployment is left.")
         self.out(
             "No cluster, VM, disk, address or load balancer forwarding rule of the deployment "
             "is left."
         )
+        if options.keep_backups:
+            self._report_kept(kept)
         return 0
+
+    def _report_kept(self, plans: list[dict[str, Any]]) -> None:
+        """Print the plan and backups that a removal kept, their cost and their expiry."""
+        for plan in plans:
+            backups = plan.get("backups") or []
+            self.out(f"Kept: the backup plan {plan['name']} with {len(backups)} backup(s).")
+            for backup in backups:
+                size = int(backup.get("sizeBytes") or 0) / 2**30
+                self.out(
+                    f"  {backup['name'].rsplit('/', 1)[-1]}: {backup.get('state', 'unknown')}, "
+                    f"{size:.2f} GiB, deleted after {backup.get('retainExpireTime', 'unknown')}"
+                )
+            self.out("Their estimated cost in USD per hour:")
+            report(estimate([], [], [], [], [], [plan]), self.out)
+        self.out(
+            "The schedule is paused. A deployment with --backup continues the plan, and with "
+            "--restore BACKUP it restores one of the backups. To delete the plan and its "
+            "backups, run remove --delete-backups."
+        )
 
     # Suspend and resume.
 
@@ -992,7 +1578,8 @@ class Deployment:
             if (pool.get("autoscaling") or {}).get("enabled")
             or any(self._target_size(*group) for group in _groups(pool))
         ]
-        self._show_cost()
+        before = self._inventory()
+        self._show_cost(before)
         self.out("")
         if running:
             self.out(
@@ -1009,6 +1596,9 @@ class Deployment:
             stopped = self._confirm("Suspend the cluster's nodes? [y/N] ")
             if stopped is not None:
                 return stopped
+            # A cluster without nodes takes no backup, and failed backups would count.
+            if plan := self._backup_plan(name, before):
+                self.backups.set_paused(plan, True)
             # Autoscaling of every pool is off before any group is resized, so the
             # autoscaler cannot add a node to one pool for the pods of another.
             for pool in running:
@@ -1093,7 +1683,8 @@ class Deployment:
             current = (scaling.get("minNodeCount", 0), scaling.get("maxNodeCount", 0))
             if not scaling.get("enabled") or current != (low, high):
                 changes.append(pool)
-        self._show_cost()
+        before = self._inventory()
+        self._show_cost(before)
         if changes:
             running, scaled = self.planned({"planned_values": state.get("values") or {}})
             self.out("")
@@ -1132,6 +1723,8 @@ class Deployment:
             if not self._has_node(context, NODE_WAIT_ATTEMPTS):
                 raise SetupError(f"No node of the cluster {name} became ready")
         self._check_health(context, outputs["gateway_address"])
+        if plan := self._backup_plan(name, before):
+            self.backups.set_paused(plan, False)
         self.out("")
         self.out(f"The platform is healthy. Kubernetes context: {context}")
         return 0
@@ -1149,6 +1742,12 @@ def _dns_zone(value: str) -> str:
     if value and not _DNS_ZONE.fullmatch(value):
         raise argparse.ArgumentTypeError(f"{value!r} is not a Cloud DNS zone name")
     return value
+
+
+def _retain_days(value: str) -> int:
+    if not value.isdigit() or not 1 <= int(value) <= 365:
+        raise argparse.ArgumentTypeError("the retention is a whole number of days from 1 to 365")
+    return int(value)
 
 
 def _dns_name(value: str) -> str:
@@ -1186,11 +1785,40 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="request the certificate from the Let's Encrypt staging environment",
     )
+    deploy.add_argument(
+        "--backup",
+        action="store_true",
+        help="keep a backup plan of Backup for GKE; given on every run of such a deployment",
+    )
+    deploy.add_argument(
+        "--backup-schedule", default="", help="cron schedule of the backups in UTC (17 9 * * *)"
+    )
+    deploy.add_argument(
+        "--backup-retain-days",
+        default=0,
+        type=_retain_days,
+        help="days after which a backup is deleted (30)",
+    )
+    deploy.add_argument(
+        "--restore",
+        default="",
+        metavar="BACKUP",
+        help="restore this backup of the deployment's plan into the new cluster",
+    )
     deploy.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     others = [
         commands.add_parser(name, help=(getattr(Deployment, name).__doc__ or "").splitlines()[0])
-        for name in ("remove", "suspend", "resume")
+        for name in ("backup", "remove", "suspend", "resume")
     ]
+    kept = others[1].add_mutually_exclusive_group()
+    kept.add_argument(
+        "--keep-backups",
+        action="store_true",
+        help="take a final backup when the cluster can, and keep the plan and its backups",
+    )
+    kept.add_argument(
+        "--delete-backups", action="store_true", help="delete the backup plan and its backups"
+    )
     for command in others:
         command.add_argument("--project", required=True, type=project_id)
         command.add_argument("--yes", action="store_true", help="do not ask for confirmation")
@@ -1207,6 +1835,10 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
             parser.error("--dns-zone and --dns-name go together")
         if arguments.staging_certificate and not arguments.dns_zone:
             parser.error("--staging-certificate applies only with --dns-zone")
+        if not arguments.backup and (
+            arguments.backup_schedule or arguments.backup_retain_days or arguments.restore
+        ):
+            parser.error("--backup-schedule, --backup-retain-days and --restore need --backup")
         for path in (arguments.images, *arguments.values):
             if not path.is_file():
                 parser.error(f"{path} is not a file")
@@ -1233,16 +1865,24 @@ def main(
             dns_name=arguments.dns_name,
             staging_certificate=arguments.staging_certificate,
             state_prefix=arguments.state_prefix,
+            backup=arguments.backup,
+            backup_schedule=arguments.backup_schedule,
+            backup_retain_days=arguments.backup_retain_days,
+            restore=arguments.restore,
         )
     else:
         options = Options(
-            project=arguments.project, yes=arguments.yes, state_prefix=arguments.state_prefix
+            project=arguments.project,
+            yes=arguments.yes,
+            state_prefix=arguments.state_prefix,
+            keep_backups=getattr(arguments, "keep_backups", False),
+            delete_backups=getattr(arguments, "delete_backups", False),
         )
     deployment = Deployment(options, run, stream, handshake=handshake, sleep=sleep, api=api)
     try:
         command: Callable[[], int] = getattr(deployment, arguments.command)
         return command()
-    except (SetupError, OSError, ValueError) as error:
+    except (SetupError, OSError, ValueError, RuntimeError) as error:
         print(f"gke_deployment: {error}", file=sys.stderr)
         print(
             "The command can be run again; it continues from the state it finds.", file=sys.stderr
