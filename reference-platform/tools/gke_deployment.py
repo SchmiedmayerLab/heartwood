@@ -139,6 +139,7 @@ from gke_backup import BackupService, cluster_minor, unusable, version_refusal
 from gke_project import (
     BACKUP_NAMESPACE_PER_MONTH,
     BACKUP_STORAGE_PER_GB_MONTH,
+    CLUSTER,
     DEPLOYMENT_FUNCTION,
     HOURS_PER_MONTH,
     REGION,
@@ -178,8 +179,6 @@ DATA_PLANE = "envoy-gateway-system"
 DATA_PLANE_SERVICE = "heartwood-sessions-gateway"
 CERTIFICATE = "heartwood-public"
 CERTIFICATE_SECRET = "heartwood-public-tls"
-# The cluster name of the OpenTofu configuration, used when its state has no outputs.
-CLUSTER = "heartwood-reference"
 # The boot disk that GKE gives a node when the node pool sets none.
 BOOT_DISK_GB = 100
 BOOT_DISK_TYPE = "pd-balanced"

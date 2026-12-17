@@ -11,7 +11,7 @@ SPDX-License-Identifier: MIT
 # GKE Infrastructure
 
 This OpenTofu configuration defines the Google Kubernetes Engine (GKE) cluster for the reference platform.
-It holds every cloud-specific setting of that deployment.
+With the spend limit function in `spend-limit/` and the deployment function in `deployment/`, it holds every cloud-specific setting of that deployment.
 `../../tools/gke_deployment.py` deploys, backs up, suspends, resumes and removes the platform on it, each with one command, restores a backup into a new cluster, and upgrades a release from inside the cluster for [continuous deployment](#continuous-deployment).
 
 ## Deploy
@@ -177,6 +177,59 @@ The image's repository follows from `images.platformServices` of the release, wh
 A release whose values name no commit records none, and no rollout starts until a deployment with the values of `publish_images.py values`.
 `deploy` installs the images of `--images` whichever commit is deployed and records their commit, so a deployment with the values of an older commit replaces a newer one that a rollout installed.
 A deployment without `--continuous-deployment` deletes the namespace, the ClusterRoleBinding and the policies, and says so when it removed them.
+
+### Deployment Function
+
+The function `heartwood-deployment`, deployed from `deployment/` by the [project setup](#deployments-from-github), starts [rollouts](#rollout).
+Cloud Run admits a request only with an identity token of a member with an invoker role, which the function's own policy gives to the deployment identity alone.
+The function decides what is deployed.
+
+`POST /deployments` takes a JSON object:
+
+| Field | Content |
+|---|---|
+| `environment` | The environment, which has to be the function's own |
+| `commit` | The full commit to deploy |
+| `images` | The digest of each image of the commit, by image name |
+| `record` | The text of the commit's record of published images, `published-images.json` |
+| `attestations` | One to 30 Sigstore bundles of the record's attestation, as `gh attestation download` writes them |
+| `github_token` | A GitHub token that may read the repository, with which the function compares the commits; the function sends it to GitHub alone |
+| `validate_only` | `true` checks everything and starts nothing |
+
+The function starts a rollout only after every check passes:
+
+1. The record names the commit, every image under the commit's tag by digest in the repository's registry, and no source ref, as a record from `main`.
+2. The digests of the request are exactly the record's.
+3. A bundle verifies against Sigstore's public instance, with a signing certificate that names the Native Qualification workflow of the repository on `refs/heads/main` as signer, the repository by name and by identifier, that ref and the commit, and with a statement that names the digest of the record.
+4. No rollout Job runs.
+5. The cluster's ConfigMap `heartwood-deployment` records a deployed commit; the first installation is the operator's.
+6. GitHub compares the requested commit as ahead of the deployed one.
+
+It then deletes a finished Job `heartwood-rollout` by its UID and creates the Job with the deployment image of the record, the record in `HEARTWOOD_ROLLOUT_RECORD`, the deployed commit that it compared in `HEARTWOOD_ROLLOUT_OVER` and the commit as an annotation.
+The Job has one name, so of two requests at once one is refused.
+The function reads the Job before the deployed commit and deletes only the Job it read, so a rollout that ran in between is not replaced by an older commit.
+A request for the deployed commit starts nothing.
+
+| Answer | Status | Meaning |
+|---|---|---|
+| `outcome` `started` | 202 | The rollout Job was created |
+| `outcome` `deployed` | 200 | The commit is the deployed one |
+| `outcome` `valid` | 200 | With `validate_only`: every check passed |
+| `error` `invalid-request`, `environment`, `invalid-record` | 400 | The request or its record is malformed or for another environment |
+| `error` `invalid-request` | 413 | The request is larger than 1 MiB |
+| `error` `not-found`, `method-not-allowed` | 404, 405 | Another path than `/deployments`, or another method than `GET` and `POST` |
+| `error` `unverified-record` | 403 | No bundle attests the record for the commit |
+| `error` `commit-not-in-record`, `digest-not-in-record` | 409 | The commit or a digest is not the record's |
+| `error` `no-deployed-commit` | 409 | The cluster records no deployed commit |
+| `error` `older`, `diverged` | 409 | The commit is behind the deployed one, or not a descendant of it |
+| `error` `running` | 409 | A rollout runs |
+| `error` `github-unavailable`, `verification-unavailable`, `cluster-unavailable` | 502 | GitHub, Sigstore's trust root or the cluster did not answer as expected |
+
+`GET /deployments` answers with `deployed`, the deployed commit, and `rollout`, the last rollout Job with its `commit`, its `state` (`running`, `succeeded` or `failed`) and, for a rollout that refused its cluster, the `reason`.
+
+The function reads the cluster's DNS-based endpoint from the GKE API and calls the Kubernetes API there with its own access token, which Google's metadata server issues; it holds no key and no kubeconfig.
+In the cluster it may create, read and delete the Job and read the ConfigMap, as [Rollout](#rollout) lists, and the admission policies there admit only the Job of the published deployment image.
+Its log names each refusal and each started commit, and no token and no request body.
 
 ## Suspend and Resume
 
@@ -347,7 +400,7 @@ When a resource of the deployment is left, the command names it and exits with a
 Unless `--keep-backups` is given, a backup plan or backup of the deployment that is left counts as well.
 The resources of the deployment are the cluster, the VMs and boot disks of its node pools, the disks that the Persistent Disk CSI driver created for volume claims in the platform's namespaces, the address `CLUSTER-gateway`, and the forwarding rules at that address or of the Service `envoy-gateway-system/heartwood-sessions-gateway`.
 A repeated run continues where an interrupted one stopped, and skips the steps in the cluster when the project's cluster list no longer contains the cluster or lists it as provisioning, stopping or failed.
-What the project setup created stays: the operator and spend limit service accounts, the state bucket, the budget and the spend limit function.
+What the project setup created stays: the operator, spend limit and deployment service accounts, the state bucket, the budget, the spend limit function, and the workload identity pool and the deployment function of a setup with `--deployment`.
 The Compute Engine and Kubernetes Engine APIs stay enabled, because other resources in the project can depend on them.
 `--yes` skips the question.
 
@@ -379,13 +432,15 @@ It then:
 - sets up the spend limit described below;
 - grants the operator `roles/gkebackup.viewer`, with which the cost check and a removal list the backup plans and backups of the project;
 - with `--backup`, enables the Backup for GKE API and grants the operator `roles/gkebackup.admin`, which a deployment with [backups](#backup-and-restore) needs; without `--backup`, it removes that role of the operator;
-- with `--dns-zone ZONE`, grants the operator `roles/dns.admin` on that Cloud DNS managed zone, and removes a binding of that role for the operator on the project; a signed-in account that is not Owner and holds neither `roles/dns.admin` nor `roles/iam.securityAdmin` on the project receives `roles/dns.admin`, which setting the zone's IAM policy needs.
+- with `--dns-zone ZONE`, grants the operator `roles/dns.admin` on that Cloud DNS managed zone, and removes a binding of that role for the operator on the project; a signed-in account that is not Owner and holds neither `roles/dns.admin` nor `roles/iam.securityAdmin` on the project receives `roles/dns.admin`, which setting the zone's IAM policy needs;
+- with `--deployment ENVIRONMENT`, prepares [deployments from GitHub](#deployments-from-github).
 
 The command lists every account, grant and resource it will add before it asks.
 It grants only the roles that are missing, enables only the APIs that are disabled, and creates only what does not exist, so a repeated run changes nothing that is in place.
 `--yes` skips the question.
 The command stops before any change when `gcloud` impersonates a service account, through `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` or the `auth/impersonate_service_account` property, because it runs as your own account.
 The command ends with a line that states whether the spend limit is active, and exits with a non-zero status when a requested spend limit is not active.
+With `--deployment`, a further line states whether the deployment function is deployed, and the status is non-zero when it is not.
 
 ### Grants
 
@@ -401,6 +456,11 @@ The command ends with a line that states whether the spend limit is active, and 
 | `heartwood-spend-limit` | `roles/container.clusterAdmin`, `roles/compute.instanceAdmin.v1`, `roles/run.invoker` | Project |
 | `heartwood-spend-limit-build` | `roles/cloudbuild.builds.builder` | Project |
 | Pub/Sub service agent of the project | `roles/iam.serviceAccountTokenCreator`, which projects created before April 2021 need for push deliveries | `heartwood-spend-limit` |
+| Tokens of the workload identity pool `github` with the environment of `--deployment` | `roles/iam.workloadIdentityUser` | `heartwood-deployment` |
+| `heartwood-deployment` | `roles/run.invoker`, as the only member of that role in the function's own policy | The function `heartwood-deployment` |
+| `heartwood-deployment-function` | The custom role `heartwoodDeploymentFunction` with `container.clusters.get` and `container.clusters.connect` | Project |
+| `heartwood-deployment-build` | `roles/cloudbuild.builds.builder` | Project |
+| Signed-in account | `roles/iam.workloadIdentityPoolAdmin`, `roles/iam.roleAdmin` and `roles/run.admin` with `--deployment`, when it is not Owner | Project |
 
 With its own roles, the operator can create and change clusters, node pools, VMs, networks, disks and load balancers, create service accounts, enable APIs, read logs, and read and write objects in the project's buckets, which includes the OpenTofu state.
 Its own roles let it grant and revoke only the GKE node role on the project, and they do not let it grant other project roles, create or delete buckets, change DNS zones other than the zone of `--dns-zone`, or change billing.
@@ -414,6 +474,41 @@ A conditional binding of a role next to an unconditional binding of the same rol
 
 The command reads only direct bindings of the signed-in account.
 An account that is Owner through a group, a folder or the organization still receives the three roles of its row, which add no access that Owner lacks.
+
+### Deployments From GitHub
+
+`setup --deployment ENVIRONMENT` lets the deployment workflow of the repository deploy the platform to this project from the GitHub environment of that name, without a stored credential.
+The environments and the ref of the workflow runs that may deploy each are in `DEPLOYMENT_ENVIRONMENTS` of `gke_project.py`: `dev` from `refs/heads/main`.
+The command creates:
+
+- the workload identity pool `github` with the provider `heartwood` for tokens of `https://token.actions.githubusercontent.com` ([workload identity federation](../../../documentation/reference/glossary.md));
+- the service account `heartwood-deployment`, the deployment identity, which tokens of the pool with the environment may act as, and whose only role is the invoker role on the deployment function;
+- the service account `heartwood-deployment-function`, as which the [deployment function](#deployment-function) runs, with a custom role that lets it read the project's clusters and connect to their DNS-based endpoint, and no other role;
+- the service account `heartwood-deployment-build`, which builds the function;
+- the Cloud Run function `heartwood-deployment` in `us-central1`, which admits only callers with an invoker role.
+
+The provider accepts a token only under this condition, which the command shows before it asks and sets again when it differs:
+
+```text
+assertion.repository_id == '1292868982' && assertion.repository_owner_id == '286150337' && assertion.environment == 'dev' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/platform-deployment.yml@refs/heads/main'
+```
+
+The numeric identifiers name the repository and its owner also after a rename, the environment claim is present only in a job that GitHub admitted to that environment, and the workflow reference names the reusable deployment workflow on the environment's ref.
+The provider names no audience of its own, so it accepts only tokens that were requested for its resource name.
+The command removes every other member from the invoker role in the function's own policy, and stops before any change when the pool, the provider or the role is deleted or disabled or the provider names audiences or signing keys of its own.
+A member with an invoker role on the whole project can call the function as well: `heartwood-spend-limit`, whose role the spend limit grants on the project, and accounts with Owner or Editor.
+The function checks every request in the same way, whoever sends it.
+It ends with the values for the variables of the GitHub environment:
+
+| Variable | Value |
+|---|---|
+| `WORKLOAD_IDENTITY_PROVIDER` | The resource name of the provider, `projects/NUMBER/locations/global/workloadIdentityPools/github/providers/heartwood` |
+| `DEPLOYMENT_SERVICE_ACCOUNT` | `heartwood-deployment@PROJECT.iam.gserviceaccount.com` |
+| `DEPLOYMENT_FUNCTION_URL` | The address of the function |
+
+A run without `--deployment` leaves this setup as it is.
+The function runs the source of the commit from which it was set up, with that commit's list of published images.
+After a change to `deployment/` or to the checks of a record in `publish_images.py`, such as a further published image, run the setup again; until then the function refuses records of the new form with `invalid-record`.
 
 ### Operator Credentials
 
@@ -529,8 +624,9 @@ The billing reports in the Google Cloud console remain the reference for the act
 
 Continuous integration checks the configuration offline with `tofu fmt -check`, `tofu validate` and `tofu test`, which contact no cloud provider.
 The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool, pod process limit, Gateway address, DNS records, DNS-01 identity, control plane access, the backup plan and the absence of service account keys and restore plans.
-The tests of `gke_project.py`, `gke_deployment.py`, the cluster prerequisite scripts and the spend limit function in `spend-limit/` run against simulated Google Cloud, Backup for GKE, OpenTofu, Kubernetes and Helm interfaces.
+The tests of `gke_project.py`, `gke_deployment.py`, the cluster prerequisite scripts, the spend limit function in `spend-limit/` and the deployment function in `deployment/` run against simulated Google Cloud, Backup for GKE, OpenTofu, Kubernetes, Helm, GitHub and Sigstore interfaces.
 The restore stage of the cluster tests restores the platform's state into a new kind cluster with a [test tool](../../README.md#restore-stage) in place of Backup for GKE.
+[`test_rollout_admission.py`](../../tests/cluster/test_rollout_admission.py) installs the rights and admission policies of [rollouts](#rollout) on the kind cluster and sends the function's Job and Jobs of other shapes as the function's user.
 
 ## Individual Steps
 

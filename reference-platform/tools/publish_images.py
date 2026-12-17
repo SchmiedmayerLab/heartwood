@@ -43,7 +43,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[2]
+# The repository root. A copy of this file outside the repository, such as the one that the
+# deployment function carries for the checks of a record, lies less deep and builds nothing.
+_PATH = Path(__file__).resolve()
+ROOT = _PATH.parents[2] if len(_PATH.parents) > 2 else _PATH.parent
 VALUES = ROOT / "reference-platform/chart/heartwood-platform/values-published.yaml"
 WORKFLOW = ".github/workflows/native-qualification.yml"
 MAIN = "refs/heads/main"

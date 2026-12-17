@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -104,6 +105,16 @@ class FakeProject:
         self.zones: dict[str, dict[str, Any]] = {"heartwood": {"etag": "BwZ1", "bindings": []}}
         self.zone_conflicts = 0
         self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
+        # Deployments from GitHub: the pool, its provider, the custom role, the deployment
+        # function with its deployed files, and the access policy of its service.
+        self.pool: dict[str, Any] | None = None
+        self.provider: dict[str, Any] | None = None
+        self.role: dict[str, Any] | None = None
+        self.deployment_function: dict[str, Any] | None = None
+        self.deployment_files: dict[str, bytes] = {}
+        self.deployment_arguments: list[str] = []
+        self.invokers: list[str] = []
+        self.deployment_failures = 0
 
     # gcloud and openssl
 
@@ -163,7 +174,98 @@ class FakeProject:
             ),
             "dns managed-zones set-iam-policy": self._set_zone_policy,
             "projects remove-iam-policy-binding": self._unbind_project,
+            "iam workload-identity-pools describe": lambda _: (
+                self._json(self.pool) if self.pool else self._fail("NOT_FOUND")
+            ),
+            "iam workload-identity-pools create": self._create_pool,
+            "iam workload-identity-pools providers": self._providers,
+            "iam roles describe": lambda _: (
+                self._json(self.role) if self.role else self._fail("NOT_FOUND")
+            ),
+            "iam roles create": self._set_role,
+            "iam roles update": self._set_role,
+            "functions describe heartwood-deployment": lambda _: (
+                self._json(self.deployment_function)
+                if self.deployment_function
+                else self._fail("NOT_FOUND")
+            ),
+            "functions deploy heartwood-deployment": self._deploy_deployment,
+            "run services get-iam-policy": lambda _: self._json(
+                {"bindings": [{"role": "roles/run.invoker", "members": list(self.invokers)}]}
+            ),
+            "run services add-iam-policy-binding": self._invoker,
+            "run services remove-iam-policy-binding": self._invoker,
         }
+
+    def _create_pool(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        assert arguments[3:6] == ["github", "--location=global", f"--project={_PROJECT}"]
+        self.pool = {"name": "github", "state": "ACTIVE"}
+        self._write("create pool", arguments[3])
+        return self._ok()
+
+    def _providers(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        verb = arguments[3]
+        assert arguments[4:8] == [
+            "heartwood",
+            "--workload-identity-pool=github",
+            "--location=global",
+            f"--project={_PROJECT}",
+        ]
+        if verb == "describe":
+            return self._json(self.provider) if self.provider else self._fail("NOT_FOUND")
+        assert verb == ("create-oidc" if self.provider is None else "update-oidc")
+        assert not any(item.startswith("--allowed-audiences") for item in arguments)
+        mapping = dict(
+            item.split("=", 1) for item in _flag(arguments, "attribute-mapping").split(",")
+        )
+        self.provider = {
+            "state": "ACTIVE",
+            "attributeCondition": _flag(arguments, "attribute-condition"),
+            "attributeMapping": mapping,
+            "oidc": {"issuerUri": _flag(arguments, "issuer-uri")},
+        }
+        self._write(verb, self.provider["attributeCondition"])
+        return self._ok()
+
+    def _set_role(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        assert arguments[2] == ("create" if self.role is None else "update")
+        assert arguments[3] == "heartwoodDeploymentFunction"
+        assert f"--project={_PROJECT}" in arguments
+        self.role = {"includedPermissions": _flag(arguments, "permissions").split(",")}
+        self._write(f"{arguments[2]} role", *self.role["includedPermissions"])
+        return self._ok()
+
+    def _deploy_deployment(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self._write("deploy deployment")
+        if self.deployment_failures:
+            self.deployment_failures -= 1
+            return self._fail("build failed")
+        source = Path(_flag(arguments, "source"))
+        self.deployment_files = {path.name: path.read_bytes() for path in source.iterdir()}
+        self.deployment_arguments = arguments
+        label = _flag(arguments, "update-labels").split("=", 1)
+        self.deployment_function = {
+            "state": "ACTIVE",
+            "labels": {label[0]: label[1]},
+            "serviceConfig": {"uri": "https://heartwood-deployment-abc123-uc.a.run.app"},
+        }
+        return self._ok()
+
+    def _invoker(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        assert arguments[3:6] == [
+            "heartwood-deployment",
+            "--region=us-central1",
+            f"--project={_PROJECT}",
+        ]
+        assert _flag(arguments, "role") == "roles/run.invoker"
+        member = _flag(arguments, "member")
+        if arguments[2].startswith("add"):
+            self.invokers.append(member)
+            self._write("invoker", member)
+        else:
+            self.invokers.remove(member)
+            self._write("invoker removal", member)
+        return self._ok()
 
     @staticmethod
     def _ok(stdout: str = "") -> Any:  # noqa: ANN401
@@ -1386,3 +1488,231 @@ def test_the_cost_check_shows_the_plans_and_warns_about_a_stale_backup() -> None
     assert "Backup plan heartwood-reference (us-central1, 2 namespaces" in text
     assert "Total: 0.0249 USD per hour" in text
     assert "WARNING: no backup succeeded since the last two scheduled times" in text
+
+
+# Deployments from GitHub.
+
+_DEPLOYMENT_EMAIL = f"heartwood-deployment{_SUFFIX}"
+_DEPLOYMENT_FUNCTION = f"serviceAccount:heartwood-deployment-function{_SUFFIX}"
+_PRINCIPALS = (
+    f"principalSet://iam.googleapis.com/projects/{_NUMBER}/locations/global/"
+    "workloadIdentityPools/github/attribute.environment/dev"
+)
+_CONDITION = (
+    "assertion.repository_id == '1292868982' && "
+    "assertion.repository_owner_id == '286150337' && "
+    "assertion.environment == 'dev' && "
+    "assertion.ref == 'refs/heads/main' && "
+    "assertion.job_workflow_ref == "
+    "'SchmiedmayerLab/heartwood/.github/workflows/platform-deployment.yml@refs/heads/main'"
+)
+
+
+def test_the_provider_accepts_exactly_the_deployment_workflow_of_the_environment() -> None:
+    assert gke_project.provider_condition("dev") == _CONDITION
+    assert gke_project.DEPLOYMENT_ENVIRONMENTS == {"dev": "refs/heads/main"}
+    with pytest.raises(SystemExit):
+        gke_project.parse(["setup", "--project", _PROJECT, "--deployment", "prod"])
+
+
+def test_a_deployment_setup_creates_the_trust_the_identities_and_the_function() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev", budget=None) == 0
+    assert "sts.googleapis.com" in project.enabled
+    assert project.provider == {
+        "state": "ACTIVE",
+        "attributeCondition": _CONDITION,
+        "attributeMapping": {
+            "google.subject": "assertion.sub",
+            "attribute.environment": "assertion.environment",
+        },
+        "oidc": {"issuerUri": "https://token.actions.githubusercontent.com"},
+    }
+    assert project.role == {
+        "includedPermissions": ["container.clusters.connect", "container.clusters.get"]
+    }
+    for name in (
+        "heartwood-deployment",
+        "heartwood-deployment-function",
+        "heartwood-deployment-build",
+    ):
+        assert f"{name}{_SUFFIX}" in project.accounts
+    # The function's account holds the custom role and no other, and the identity that
+    # GitHub acts as holds no project role at all.
+    assert _granted(project, _DEPLOYMENT_FUNCTION) == {
+        f"projects/{_PROJECT}/roles/heartwoodDeploymentFunction"
+    }
+    assert _granted(project, f"serviceAccount:{_DEPLOYMENT_EMAIL}") == set()
+    assert _granted(project, f"serviceAccount:heartwood-deployment-build{_SUFFIX}") == {
+        "roles/cloudbuild.builds.builder"
+    }
+    assert (
+        "account binding",
+        _DEPLOYMENT_EMAIL,
+        _PRINCIPALS,
+        "roles/iam.workloadIdentityUser",
+        "",
+    ) in (project.writes)
+    assert project.invokers == [f"serviceAccount:{_DEPLOYMENT_EMAIL}"]
+    # No key is created for any account.
+    assert not any(entry[0] == "create key" for entry in project.writes)
+    arguments = project.deployment_arguments
+    assert "--trigger-http" in arguments
+    assert "--no-allow-unauthenticated" in arguments
+    assert "--entry-point=deployment" in arguments
+    assert _flag(arguments, "service-account") == f"heartwood-deployment-function{_SUFFIX}"
+    assert dict(item.split("=", 1) for item in _flag(arguments, "set-env-vars").split(",")) == {
+        "DEPLOYMENT_ENVIRONMENT": "dev",
+        "DEPLOYMENT_PROJECT": _PROJECT,
+        "DEPLOYMENT_CLUSTER_LOCATION": "us-central1-a",
+        "DEPLOYMENT_CLUSTER": "heartwood-reference",
+        "DEPLOYMENT_REPOSITORY": "SchmiedmayerLab/heartwood",
+        "DEPLOYMENT_REPOSITORY_ID": "1292868982",
+        "DEPLOYMENT_SOURCE_REF": "refs/heads/main",
+    }
+    # The function is deployed as main.py next to the record parser it imports.
+    gke = _TOOLS.parent / "infrastructure/gke"
+    assert project.deployment_files == {
+        "main.py": (gke / "deployment/function.py").read_bytes(),
+        "requirements.txt": (gke / "deployment/requirements.txt").read_bytes(),
+        "publish_images.py": (_TOOLS / "publish_images.py").read_bytes(),
+    }
+    provider = (
+        f"projects/{_NUMBER}/locations/global/workloadIdentityPools/github/providers/heartwood"
+    )
+    assert f"  WORKLOAD_IDENTITY_PROVIDER={provider}" in lines
+    assert f"  DEPLOYMENT_SERVICE_ACCOUNT={_DEPLOYMENT_EMAIL}" in lines
+    assert "  DEPLOYMENT_FUNCTION_URL=https://heartwood-deployment-abc123-uc.a.run.app" in lines
+    assert lines[-1] == "The deployment function for the environment dev is deployed."
+
+    # A second run changes nothing.
+    project.writes.clear()
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.writes == []
+
+
+def test_the_plan_names_the_condition_before_anything_changes() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, answer="n", deployment="dev", budget=None) == 0
+    assert project.writes == []
+    text = "\n".join(lines)
+    assert "create the workload identity pool github" in text
+    assert f"with the condition {_CONDITION}" in text
+    assert "create the role heartwoodDeploymentFunction with container.clusters.connect" in text
+    assert f"let only {_DEPLOYMENT_EMAIL} invoke it" in text
+    assert f"grant roles/iam.workloadIdentityUser to {_PRINCIPALS} on {_DEPLOYMENT_EMAIL}" in text
+
+
+def test_a_provider_with_another_condition_is_updated_to_the_exact_one() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.provider is not None
+    project.provider["attributeCondition"] = "assertion.repository == 'SchmiedmayerLab/heartwood'"
+    project.writes.clear()
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.writes == [("update-oidc", _CONDITION)]
+
+
+def test_a_role_with_other_permissions_is_brought_back_to_its_two() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.role is not None
+    project.role["includedPermissions"].append("container.secrets.get")
+    project.writes.clear()
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.writes == [
+        ("update role", "container.clusters.connect", "container.clusters.get")
+    ]
+
+
+def test_other_invokers_of_the_function_are_removed() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, deployment="dev", budget=None) == 0
+    project.invokers.append("allUsers")
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev", budget=None) == 0
+    assert project.invokers == [f"serviceAccount:{_DEPLOYMENT_EMAIL}"]
+    assert "Removed roles/run.invoker of allUsers on the function heartwood-deployment." in lines
+
+
+@pytest.mark.parametrize(
+    ("resource", "state", "message"),
+    [
+        ("pool", {"state": "DELETED"}, "workload identity pool github"),
+        ("provider", {"state": "DELETED"}, "provider heartwood"),
+        ("provider", {"disabled": True}, "provider heartwood"),
+        ("role", {"deleted": True}, "role heartwoodDeploymentFunction"),
+        (
+            "provider",
+            {"oidc": {"allowedAudiences": ["other"]}},
+            "allowed audiences or signing keys",
+        ),
+        ("provider", {"oidc": {"jwksJson": "{}"}}, "allowed audiences or signing keys"),
+    ],
+)
+def test_a_deleted_disabled_or_widened_trust_stops_the_setup_before_any_change(
+    resource: str, state: dict[str, Any], message: str
+) -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, deployment="dev", budget=None) == 0
+    getattr(project, resource).update(state)
+    project.writes.clear()
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev", budget=None) == 1
+    assert project.writes == []
+    assert message in lines[0]
+
+
+def test_a_function_that_does_not_deploy_fails_the_setup_and_grants_no_invoker() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    project.deployment_failures = 3
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev", budget=None) == 1
+    assert project.invokers == []
+    assert not any(line.startswith("  DEPLOYMENT_FUNCTION_URL") for line in lines)
+    assert lines[-1] == "The deployment function is NOT deployed; the command can be run again."
+    # The next run completes the setup.
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.invokers == [f"serviceAccount:{_DEPLOYMENT_EMAIL}"]
+
+
+def test_a_caller_without_owner_receives_the_roles_for_the_deployment_setup() -> None:
+    project = FakeProject()
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert _granted(project, _CALLER) >= {
+        "roles/iam.workloadIdentityPoolAdmin",
+        "roles/iam.roleAdmin",
+        "roles/run.admin",
+    }
+
+
+def test_the_spend_limit_and_the_deployment_function_are_set_up_together() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev") == 0
+    assert project.function is not None
+    assert project.deployment_function is not None
+    assert "The spend limit of 1000 USD per month is active." in lines
+    assert lines[-1] == "The deployment function for the environment dev is deployed."
+    # Without the option, a later run leaves the deployment setup as it is.
+    project.writes.clear()
+    assert _setup(project) == 0
+    assert project.writes == []
+
+
+def test_the_deployed_source_of_the_spend_limit_function_keeps_its_label() -> None:
+    arguments = gke_project._deploy_arguments(_PROJECT, Path("function"))
+    assert gke_project._function_hash(gke_project.LIMIT_FILES, arguments) == (
+        _label_of_the_files_in_their_directory(arguments)
+    )
+
+
+def _label_of_the_files_in_their_directory(arguments: list[str]) -> str:
+    digest = hashlib.sha256()
+    source = _TOOLS.parent / "infrastructure/gke/spend-limit"
+    for name in ("main.py", "requirements.txt"):
+        digest.update(name.encode() + b"\0" + (source / name).read_bytes() + b"\0")
+    digest.update("\0".join(arguments).encode())
+    return digest.hexdigest()[:32]

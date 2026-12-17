@@ -206,6 +206,10 @@ The hold is also the lock between two deployments, because its creation fails wh
 The operator's `gke_deployment.py deploy` and the rollout Job of continuous deployment follow the same steps; `reference-platform/infrastructure/gke/README.md` describes both.
 The rollout Job runs Helm inside the cluster from the published deployment image of the commit, so the chart's lookups keep the generated credentials and the platform CA, and it changes only the image pins and the commit of the release's values.
 
+On GKE, a deployment function in the cluster's project starts the rollout Job.
+It accepts a commit only with the commit's record of published images and an attestation that Sigstore verifies for the publishing workflow on `main`, only with the record's digests, and only when the commit is ahead of the deployed one and no rollout runs.
+The function's access policy names only the deployment identity, and a workload identity pool lets only the deployment workflow of the repository in the environment's GitHub environment act as that identity ([workload identity federation](../reference/glossary.md)), so no stored credential and no connection from GitHub to the Kubernetes API is needed.
+
 ### Token Exchange
 
 For platform calls the gateway requests a standard token exchange (RFC 8693) with the scope `svc-<service>` and the audience `heartwood-<service>`, for the control, data and job services, and keeps each exchanged token in memory per scope and audience until shortly before it expires.
@@ -356,6 +360,8 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Network policy | A network plugin that enforces NetworkPolicy; Calico on kind, Dataplane V2 on GKE | Worker confinement depends on enforced policies |
 | Backup and restore | The backup service of the cluster's platform backs up the volumes and Secrets of two namespaces; a restore brings back volume claims, Secrets and the realm file into a new cluster, and the chart and the control service create everything else. On GKE this is Backup for GKE, an option of the deployment | The chart stays free of a backup controller and of cloud APIs; no pod, Job or sandbox returns from a backup, so no turn or approved action runs again; session and job namespaces are created again, so the backup covers two namespaces for any number of sessions |
 | Backup consistency | Scheduled backups run while the platform runs and are consistent for each store; a backup on request stops the platform's writers first. The services settle a reservation, a worker key or a revocation that the stores of a scheduled backup disagree on | Hooks of the backup service cannot stop every writer at one moment, gateway pods have no controller for them, and a stopped backup costs a few minutes without the platform |
+| Rollout from GitHub | An IAM-protected function validates the request and starts a rollout Job in the cluster from a published image of the commit; the Job runs Helm | The chart creates its credentials and its CA with lookups at installation, which only Helm in the cluster keeps; the workflow holds no Kubernetes credential, the function holds no right beyond one Job and one ConfigMap, and the Job installs only images of the installed release's registry |
+| Update of running sessions | An update hold with a drain for the update, and a stop that keeps each session's volume | A rollout ends no command, agent turn, outside submission or model transfer, and the researcher continues on the same volume after a launch |
 | Images | Pinned by digest in the chart values; the values schema refuses a reference without one | The cluster runs exactly the qualified images, as [Published Images](../operate/platform-requirements.md#published-images) describes |
 
 ## Related Pages

@@ -57,7 +57,14 @@ python_version = "3.12"
 strict = true
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
-files = ["src", "tests", "../tools", "../tests", "../infrastructure/gke/spend-limit"]
+files = [
+    "src",
+    "tests",
+    "../tools",
+    "../tests",
+    "../infrastructure/gke/spend-limit",
+    "../infrastructure/gke/deployment",
+]
 # The gateway tests run in the application workspace, which has the gateway.
 exclude = ["^\\.\\./tests/gateway/"]
 
