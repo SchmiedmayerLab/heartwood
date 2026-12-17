@@ -2398,6 +2398,42 @@ def test_a_pause_of_a_revoked_worker_cannot_be_resumed() -> None:
     assert notice.code == "worker-replacement-unavailable"
 
 
+def test_an_open_review_of_a_revoked_worker_drops_out_of_the_gateway_activity() -> None:
+    events = (
+        _attempt_event(0, "attempt-1", "active"),
+        _event(
+            1,
+            EventKind.TOOL_CALL_PROPOSED,
+            {"tool_call_id": "call-1", "tool_name": "terminal", "risk": "medium"},
+        ),
+        _confirmation_event(2, "group-1", "call-1", "terminal"),
+        _attempt_event(3, "attempt-1", "fenced"),
+    )
+    revoked = (*events, _attempt_event(4, "attempt-1", "revoked"))
+    opened_at = datetime.fromisoformat(events[2].occurred_at).timestamp()
+
+    def activity(journal: tuple[SessionEvent, ...]) -> ActivityState:
+        return ActivityState(
+            observed_at=opened_at + 30,
+            drained=False,
+            commands=0,
+            last_command_at=None,
+            sessions=(session_signals(journal, served=True),),
+            model_transfers=0,
+            client_connections=0,
+            last_activity_at=opened_at,
+        )
+
+    assert activity(events).review_ages == (30.0,)
+    assert activity(events).report().open_reviews == 1
+    # No worker can act on the revoked worker's review, so it keeps no gateway running.
+    interrupted = activity(revoked)
+    assert interrupted.review_ages == ()
+    assert interrupted.report().open_reviews == 0
+    assert interrupted.running_turns == 0
+    assert "review" not in interrupted.busy_reasons(idle_limit_seconds=1, review_limit_seconds=None)
+
+
 def test_a_revoked_worker_without_a_run_leaves_the_session_ready() -> None:
     events = (
         _attempt_event(0, "attempt-1", "active"),
