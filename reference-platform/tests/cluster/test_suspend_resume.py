@@ -205,18 +205,27 @@ def _docker(*arguments: str) -> str:
     return result.stdout
 
 
-def _namespaced_pods(cluster: Cluster) -> dict[str, tuple[str, str]]:
-    """The pods of the platform, session and job namespaces by UID, with namespace and name."""
+# A pod of the platform, session and job namespaces: its namespace, its name and whether a
+# StatefulSet owns it, as the platform's stores are.
+_Pod = tuple[str, str, bool]
+
+
+def _namespaced_pods(cluster: Cluster) -> dict[str, _Pod]:
+    """The pods of the platform, session and job namespaces by UID."""
     items = json.loads(_kubectl(cluster, "get", "pods", "--all-namespaces", "--output=json"))
     return {
-        item["metadata"]["uid"]: (item["metadata"]["namespace"], item["metadata"]["name"])
-        for item in items["items"]
-        if item["metadata"]["namespace"] in (PLATFORM, SESSIONS)
-        or item["metadata"]["namespace"].startswith(("hw-s-", "hw-jobs-"))
+        metadata["uid"]: (
+            metadata["namespace"],
+            metadata["name"],
+            any(owner["kind"] == "StatefulSet" for owner in metadata.get("ownerReferences", [])),
+        )
+        for metadata in (item["metadata"] for item in items["items"])
+        if metadata["namespace"] in (PLATFORM, SESSIONS)
+        or metadata["namespace"].startswith(("hw-s-", "hw-jobs-"))
     }
 
 
-def _listed_pods(cluster: Cluster) -> dict[str, tuple[str, str]] | None:
+def _listed_pods(cluster: Cluster) -> dict[str, _Pod] | None:
     """The pods of ``_namespaced_pods``, or None while the API server does not list them."""
     try:
         return _namespaced_pods(cluster) or None
@@ -224,27 +233,39 @@ def _listed_pods(cluster: Cluster) -> dict[str, tuple[str, str]] | None:
         return None
 
 
-def _delete_pods(cluster: Cluster, earlier: dict[str, tuple[str, str]]) -> None:
+def _delete_pods(cluster: Cluster, earlier: dict[str, _Pod]) -> None:
     """Delete the pods that ran before the nodes were removed, as new nodes run none of them.
 
-    Their controllers create them again; a pod without one, such as a gateway, is gone.
+    Their controllers create them again; a pod without one, such as a gateway, is gone. The
+    stores go first and are gone before the other pods are deleted, so no new pod keeps a
+    connection to a store that its deletion ends, as none could on new nodes.
     """
     poll(
         "the API server answering",
         lambda: cluster.kubectl("get", "--raw=/readyz", "--request-timeout=10s").returncode == 0,
         timeout=600,
     )
-    current = poll("the pod listing", partial(_listed_pods, cluster), timeout=300)
-    namespaces: dict[str, list[str]] = {}
-    for uid, (namespace, name) in current.items():
-        if uid in earlier:
-            namespaces.setdefault(namespace, []).append(name)
-    for namespace, names in namespaces.items():
-        poll(
-            f"the deletion of the earlier pods of {namespace}",
-            partial(_deleted, cluster, namespace, names),
-            timeout=300,
-        )
+    for stores in (True, False):
+        current = poll("the pod listing", partial(_listed_pods, cluster), timeout=300)
+        namespaces: dict[str, list[str]] = {}
+        for uid, (namespace, name, stateful) in current.items():
+            if uid in earlier and stateful == stores:
+                namespaces.setdefault(namespace, []).append(name)
+        for namespace, names in namespaces.items():
+            poll(
+                f"the deletion of the earlier pods of {namespace}",
+                partial(_deleted, cluster, namespace, names),
+                timeout=300,
+            )
+        if stores:
+            poll("the end of the earlier stores", partial(_stores_ended, cluster, earlier))
+
+
+def _stores_ended(cluster: Cluster, earlier: dict[str, _Pod]) -> bool:
+    """Whether no pod of a store that ran before the nodes were removed is left."""
+    listed = _listed_pods(cluster)
+    stores = {uid for uid, (_, _, stateful) in earlier.items() if stateful}
+    return listed is not None and not stores & set(listed)
 
 
 def _deleted(cluster: Cluster, namespace: str, names: list[str]) -> bool:
