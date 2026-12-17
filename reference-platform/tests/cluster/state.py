@@ -30,6 +30,10 @@ Keys and rows are digests, so a snapshot holds no content, name or secret of the
 `row_key` computes the key of known values, and `differences` names the rows that one
 snapshot adds, removes or changes against another.
 The object store is read by a pod that mounts its claim read-only on its node.
+
+`homes` reads the home volume of each session without a gateway pod in the same way: each
+file with its content and attributes, keyed by the session's claim and the path. It is
+not part of `snapshot`, because a running gateway keeps writing to its home volume.
 """
 
 from __future__ import annotations
@@ -53,6 +57,10 @@ PYTHON = "/opt/heartwood-platform/.venv/bin/python"
 OBJECT_STORE = "versitygw-0"
 OBJECT_CLAIM = "data-versitygw-0"
 _READER = "hw-state-reader"
+SESSIONS = "heartwood-sessions"
+_HOME_PREFIX = "hw-home-"
+# The user of the gateway pods, which owns the files of the home volumes.
+_HOME_USER = 10001
 
 Snapshot = dict[str, dict[str, str]]
 
@@ -85,12 +93,13 @@ print(json.dumps(found))
 """
 )
 
-# Reads every file below a directory with its content and its user.* attributes.
+# Reads every file below a directory with its content and its user.* attributes. Further
+# arguments precede the path in the key of each row.
 OBJECT_READER = (
     _KEY
     + """
 import os, sys
-root = sys.argv[1]
+root, prefix = sys.argv[1], sys.argv[2:]
 found = {}
 def attributes(path, digest):
     for attribute in sorted(os.listxattr(path, follow_symlinks=False)):
@@ -107,7 +116,7 @@ for directory, directories, names in os.walk(root, onerror=refuse):
         path = os.path.join(directory, name)
         digest = hashlib.sha256(b"directory")
         attributes(path, digest)
-        found[key([os.path.relpath(path, root) + "/"])] = digest.hexdigest()
+        found[key([*prefix, os.path.relpath(path, root) + "/"])] = digest.hexdigest()
     for name in names:
         path = os.path.join(directory, name)
         digest = hashlib.sha256()
@@ -115,7 +124,7 @@ for directory, directories, names in os.walk(root, onerror=refuse):
             for block in iter(lambda: stream.read(1 << 20), b""):
                 digest.update(block)
         attributes(path, digest)
-        found[key([os.path.relpath(path, root)])] = digest.hexdigest()
+        found[key([*prefix, os.path.relpath(path, root)])] = digest.hexdigest()
 print(json.dumps(found))
 """
 )
@@ -222,37 +231,48 @@ def postgres_rows(cluster: Cluster) -> Snapshot:
     return found
 
 
-def _reader_pod(cluster: Cluster) -> dict[str, Any]:
-    """A pod that mounts the object store's claim read-only on the store's node."""
-    store = json.loads(
-        _run(cluster, "get", f"--namespace={PLATFORM}", "pod", OBJECT_STORE, "-o", "json")
-    )
+def _control_image(cluster: Cluster) -> str:
     control = json.loads(
         _run(cluster, "get", f"--namespace={PLATFORM}", "pod", "heartwood-control-0", "-o", "json")
     )
     (image,) = [
         item["image"] for item in control["spec"]["containers"] if item["name"] == "control"
     ]
+    return str(image)
+
+
+def _reader_pod(cluster: Cluster) -> dict[str, Any]:
+    """A pod that mounts the object store's claim read-only on the store's node."""
+    store = json.loads(
+        _run(cluster, "get", f"--namespace={PLATFORM}", "pod", OBJECT_STORE, "-o", "json")
+    )
+    # The claim is ReadWriteOnce, so the reader runs on the node that has it attached.
+    return _reader(cluster, PLATFORM, OBJECT_CLAIM, 65532, store["spec"]["nodeName"])
+
+
+def _reader(
+    cluster: Cluster, namespace: str, claim: str, user: int, node: str | None
+) -> dict[str, Any]:
+    """A pod that mounts a claim read-only as a user, on a node when one is given."""
     return {
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": {"name": _READER, "namespace": PLATFORM},
+        "metadata": {"name": _READER, "namespace": namespace},
         "spec": {
-            # The claim is ReadWriteOnce, so the reader runs on the node that has it attached.
-            "nodeName": store["spec"]["nodeName"],
+            **({"nodeName": node} if node else {}),
             "restartPolicy": "Never",
             "automountServiceAccountToken": False,
             "enableServiceLinks": False,
             "securityContext": {
                 "runAsNonRoot": True,
-                "runAsUser": 65532,
-                "runAsGroup": 65532,
+                "runAsUser": user,
+                "runAsGroup": user,
                 "seccompProfile": {"type": "RuntimeDefault"},
             },
             "containers": [
                 {
                     "name": "reader",
-                    "image": image,
+                    "image": _control_image(cluster),
                     "command": ["sleep", "3600"],
                     "securityContext": {
                         "allowPrivilegeEscalation": False,
@@ -266,7 +286,7 @@ def _reader_pod(cluster: Cluster) -> dict[str, Any]:
             "volumes": [
                 {
                     "name": "data",
-                    "persistentVolumeClaim": {"claimName": OBJECT_CLAIM, "readOnly": True},
+                    "persistentVolumeClaim": {"claimName": claim, "readOnly": True},
                 }
             ],
         },
@@ -275,29 +295,62 @@ def _reader_pod(cluster: Cluster) -> dict[str, Any]:
 
 def objects(cluster: Cluster) -> dict[str, str]:
     """Each file of the object store's volume, with its content and its attributes."""
-    _delete_reader(cluster)
-    cluster.apply(_reader_pod(cluster))
+    return _read(cluster, _reader_pod(cluster))
+
+
+def _read(cluster: Cluster, pod: dict[str, Any], *prefix: str) -> dict[str, str]:
+    """The files of the claim that a reader pod mounts, keyed by a prefix and their paths."""
+    namespace = pod["metadata"]["namespace"]
+    _delete_reader(cluster, namespace)
+    cluster.apply(pod)
     try:
         _run(
             cluster,
             "wait",
-            f"--namespace={PLATFORM}",
+            f"--namespace={namespace}",
             "--for=condition=Ready",
             f"pod/{_READER}",
             "--timeout=300s",
         )
+        program = (PYTHON, "-I", "-c", OBJECT_READER, "/data", *prefix)
         found: dict[str, str] = json.loads(
-            _exec(cluster, _READER, "reader", PYTHON, "-I", "-c", OBJECT_READER, "/data")
+            _run(
+                cluster, "exec", f"--namespace={namespace}", _READER, "-c", "reader", "--", *program
+            )
         )
         return found
     finally:
-        _delete_reader(cluster)
+        _delete_reader(cluster, namespace)
 
 
-def _delete_reader(cluster: Cluster) -> None:
+def _delete_reader(cluster: Cluster, namespace: str) -> None:
     cluster.kubectl(
-        "delete", f"--namespace={PLATFORM}", "pod", _READER, "--ignore-not-found", "--wait"
+        "delete", f"--namespace={namespace}", "pod", _READER, "--ignore-not-found", "--wait"
     )
+
+
+def homes(cluster: Cluster) -> dict[str, str]:
+    """Each file of the home volume of each session whose gateway does not run.
+
+    A row is keyed by the claim and the path. The home volume of a session with a gateway
+    pod is left out, because the gateway writes to it.
+    """
+    pods = json.loads(_run(cluster, "get", f"--namespace={SESSIONS}", "pods", "-o", "json"))
+    mounted = {
+        volume["persistentVolumeClaim"]["claimName"]
+        for pod in pods["items"]
+        for volume in pod["spec"].get("volumes", [])
+        if "persistentVolumeClaim" in volume
+    }
+    claims = json.loads(
+        _run(cluster, "get", f"--namespace={SESSIONS}", "persistentvolumeclaims", "-o", "json")
+    )
+    found: dict[str, str] = {}
+    for item in claims["items"]:
+        name = item["metadata"]["name"]
+        if name.startswith(_HOME_PREFIX) and name not in mounted:
+            found.update(_read(cluster, _reader(cluster, SESSIONS, name, _HOME_USER, None), name))
+    return found
 
 
 def claims(cluster: Cluster) -> dict[str, str]:
