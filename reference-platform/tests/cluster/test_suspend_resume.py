@@ -35,7 +35,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 
 import console
 import pytest
@@ -206,27 +206,45 @@ def _docker(*arguments: str) -> str:
     return result.stdout
 
 
-# A pod of the platform, session and job namespaces: its namespace, its name, and the kind
-# and name of its owner, "StatefulSet" for the platform's stores and "" for a pod without one.
-_Pod = tuple[str, str, str, str]
+class _Pod(NamedTuple):
+    """A pod of the platform, session and job namespaces."""
+
+    namespace: str
+    name: str
+    owner: str
+    """The kind of its owner, "StatefulSet" for the platform's stores, "" without one."""
+    owner_name: str
+    bound: bool
+    """Whether it is bound to a node, which a node's removal ends."""
+    running: bool
+    """Whether it runs and is not being deleted, so its workload brings it back."""
 
 
 def _namespaced_pods(cluster: Cluster) -> dict[str, _Pod]:
     """The pods of the platform, session and job namespaces by UID."""
     items = json.loads(_kubectl(cluster, "get", "pods", "--all-namespaces", "--output=json"))
-    return {
-        metadata["uid"]: (
+    found = {}
+    for item in items["items"]:
+        metadata = item["metadata"]
+        if not (
+            metadata["namespace"] in (PLATFORM, SESSIONS)
+            or metadata["namespace"].startswith(("hw-s-", "hw-jobs-"))
+        ):
+            continue
+        owner, owner_name = next(
+            ((owner["kind"], owner["name"]) for owner in metadata.get("ownerReferences", [])),
+            ("", ""),
+        )
+        found[metadata["uid"]] = _Pod(
             metadata["namespace"],
             metadata["name"],
-            *next(
-                ((owner["kind"], owner["name"]) for owner in metadata.get("ownerReferences", [])),
-                ("", ""),
-            ),
+            owner,
+            owner_name,
+            bound=bool(item.get("spec", {}).get("nodeName")),
+            running=item.get("status", {}).get("phase") == "Running"
+            and not metadata.get("deletionTimestamp"),
         )
-        for metadata in (item["metadata"] for item in items["items"])
-        if metadata["namespace"] in (PLATFORM, SESSIONS)
-        or metadata["namespace"].startswith(("hw-s-", "hw-jobs-"))
-    }
+    return found
 
 
 def _listed_pods(cluster: Cluster) -> dict[str, _Pod] | None:
@@ -267,10 +285,12 @@ def _delete_pods(cluster: Cluster, earlier: dict[str, _Pod]) -> None:
     for owners in ({""}, {"StatefulSet"}, None):
         current = _pod_listing(cluster)
         namespaces: dict[str, list[str]] = {}
-        for uid, (namespace, name, owner, _) in current.items():
-            selected = owner not in {"", "StatefulSet"} if owners is None else owner in owners
+        for uid, pod in current.items():
+            selected = (
+                pod.owner not in {"", "StatefulSet"} if owners is None else pod.owner in owners
+            )
             if uid in earlier and selected:
-                namespaces.setdefault(namespace, []).append(name)
+                namespaces.setdefault(pod.namespace, []).append(pod.name)
         for namespace, names in namespaces.items():
             poll(
                 f"the deletion of the earlier pods of {namespace}",
@@ -288,7 +308,7 @@ def _delete_pods(cluster: Cluster, earlier: dict[str, _Pod]) -> None:
 def _stores_ended(cluster: Cluster, earlier: dict[str, _Pod]) -> bool:
     """Whether no pod of a store that ran before the nodes were removed is left."""
     listed = _listed_pods(cluster)
-    stores = {uid for uid, (_, _, owner, _) in earlier.items() if owner == "StatefulSet"}
+    stores = {uid for uid, pod in earlier.items() if pod.owner == "StatefulSet"}
     return listed is not None and not stores & set(listed)
 
 
@@ -372,32 +392,47 @@ def _stale_pods(cluster: Cluster, since: datetime) -> list[str]:
     return stale
 
 
-def _replaced(cluster: Cluster, earlier: dict[str, _Pod]) -> bool:
-    """Whether new pods replace each earlier pod of the platform's and the jobs' workloads.
+def _unreplaced(cluster: Cluster, earlier: dict[str, _Pod]) -> list[str]:
+    """What still keeps the earlier pods from being replaced; nothing once they are.
 
-    The workloads of a stopped session are left out, since the session ends them.
+    Every earlier pod that was bound to a node must be gone, in the session's namespaces
+    too, and a new running pod must replace each earlier running pod of the platform's and
+    the jobs' workloads. The workloads of a stopped session are left out of the latter,
+    since the session ends them.
     """
     listed = _listed_pods(cluster)
-    if listed is None or set(earlier) & set(listed):
-        return False
+    if listed is None:
+        return ["the pod listing"]
+    left = [
+        f"{pod.namespace}/{pod.name} is left"
+        for uid, pod in earlier.items()
+        if pod.bound and uid in listed
+    ]
 
     def counts(pods: dict[str, _Pod]) -> Counter[tuple[str, str, str]]:
         return Counter(
-            (namespace, kind, owner)
-            for namespace, _, kind, owner in pods.values()
-            if kind in {"ReplicaSet", "StatefulSet"}
-            and (namespace == PLATFORM or namespace.startswith("hw-jobs-"))
+            (pod.namespace, pod.owner, pod.owner_name)
+            for pod in pods.values()
+            if pod.running
+            and pod.owner in {"ReplicaSet", "StatefulSet"}
+            and (pod.namespace == PLATFORM or pod.namespace.startswith("hw-jobs-"))
         )
 
     expected, found = counts(earlier), counts(listed)
-    return all(found[key] >= count for key, count in expected.items())
+    missing = [
+        f"{namespace}/{owner_name} runs {found[namespace, kind, owner_name]} of {count} pods"
+        for (namespace, kind, owner_name), count in expected.items()
+        if found[namespace, kind, owner_name] < count
+    ]
+    return left + missing
 
 
 def _wait_for_platform(cluster: Cluster, since: datetime, earlier: dict[str, _Pod]) -> None:
     """Wait until every node and every pod of the platform's workloads is ready again.
 
-    Each earlier pod of the platform's and the jobs' workloads must be gone and replaced,
-    and no pod that is being deleted counts as ready.
+    Every earlier pod of the platform, session and job namespaces that was bound to a node
+    must be gone, a new pod must replace each earlier running pod of the platform's and the
+    jobs' workloads, and no pod that is being deleted counts as ready.
     """
     poll(
         "every node becoming ready",
@@ -409,7 +444,16 @@ def _wait_for_platform(cluster: Cluster, since: datetime, earlier: dict[str, _Po
         ),
         timeout=900,
     )
-    poll("the replacement of the earlier pods", partial(_replaced, cluster, earlier), timeout=900)
+    remaining: list[list[str]] = []
+
+    def replaced() -> bool:
+        remaining.append(_unreplaced(cluster, earlier))
+        return not remaining[-1]
+
+    try:
+        poll("the replacement of the earlier pods", replaced, timeout=900)
+    except AssertionError as error:
+        raise AssertionError(f"{error}: {'; '.join(remaining[-1])}") from None
     poll("the platform's pods becoming ready", lambda: not _stale_pods(cluster, since), timeout=900)
 
 
@@ -618,8 +662,8 @@ def test_the_session_shows_the_interrupted_turn_on_its_journal_and_home_volume(
         if event["payload"]["phase"] == "revoked"
     ]
     assert datetime.fromisoformat(revocation["occurred_at"]) >= started, (
-        "the earlier gateway revoked the worker before its pod was deleted, so the launched "
-        f"gateway did not: {revocation}"
+        "the revocation was recorded before the launched gateway started, so an earlier "
+        f"gateway recorded it: {revocation}"
     )
     # The journal holds every event from before the removal, in order.
     assert events[: len(suspension.events)] == suspension.events
