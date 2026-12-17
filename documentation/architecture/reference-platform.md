@@ -169,6 +169,7 @@ Researchers receive no Kubernetes API access.
 - Helm generates the chart's credentials and the platform CA at the first installation and keeps them on upgrades; the platform CA signs the serving certificates of the platform's HTTPS services.
 - The control service creates each session's key-encryption key and model keys, and an issuing CA, created again at each start of the control service, from which it signs each gateway's certificate.
 - Keycloak generates the project client secrets, and the OpenShell certificate Job creates each session's OpenShell PKI.
+- A backup of the platform's state holds the Secrets of the platform's namespace and every volume, so it holds the credentials above except those of session namespaces; a restore brings them back, and each launch issues the credentials of a session namespace again.
 
 ## Main Flows
 
@@ -340,6 +341,8 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Databases | SQLite on a volume for each platform service, one replica; PostgreSQL only for Keycloak and LiteLLM | Reservations are single transactions without a further database service |
 | Certificates | A platform CA that Helm generates, with a name-constrained issuing CA for gateway certificates | TLS between the services, the Gateway data plane and the gateways without a certificate controller; PostgreSQL connections stay inside its network policy |
 | Network policy | A network plugin that enforces NetworkPolicy; Calico on kind, Dataplane V2 on GKE | Worker confinement depends on enforced policies |
+| Backup and restore | The backup service of the cluster's platform backs up the volumes and Secrets of two namespaces; a restore brings back volume claims, Secrets and the realm file into a new cluster, and the chart and the control service create everything else. On GKE this is Backup for GKE, an option of the deployment | The chart stays free of a backup controller and of cloud APIs; no pod, Job or sandbox returns from a backup, so no turn or approved action runs again; session and job namespaces are created again, so the backup covers two namespaces for any number of sessions |
+| Backup consistency | Scheduled backups run while the platform runs and are consistent for each store; a backup on request stops the platform's writers first. The services settle a reservation, a worker key or a revocation that the stores of a scheduled backup disagree on | Hooks of the backup service cannot stop every writer at one moment, gateway pods have no controller for them, and a stopped backup costs a few minutes without the platform |
 | Images | Pinned by digest in the chart values; the values schema refuses a reference without one | The cluster runs exactly the qualified images, as [Published Images](../operate/platform-requirements.md#published-images) describes |
 
 ## Related Pages

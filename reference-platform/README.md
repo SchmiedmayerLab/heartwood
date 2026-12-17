@@ -26,7 +26,7 @@ It is kept apart from the Heartwood application packages under `packages/`.
 | `services/` | Python project `heartwood-reference-platform` with its own `pyproject.toml` and `uv.lock`; package `heartwood_platform` in `src/`, service and chart template tests in `tests/`, and the `Dockerfile` of the platform services image |
 | `tests/cluster/` | Tests that run against a cluster with the chart installed |
 | `tests/gateway/` | Tests that run a Heartwood gateway against the platform services in one process, in the application workspace |
-| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, `publish_images.py`, which publishes the platform images and pins them in chart values, `gke_project.py`, which prepares a Google Cloud project for the GKE configuration and reports its cost, and `gke_deployment.py`, which deploys the platform on GKE and removes it |
+| `tools/` | `check_cloud_boundary.py`, the cloud boundary check, `render_openshell.py` with its values file, `prepare_funnel.py`, which prepares the Funnel build, `publish_images.py`, which publishes the platform images and pins them in chart values, `gke_project.py`, which prepares a Google Cloud project for the GKE configuration and reports its cost, `gke_deployment.py`, which deploys the platform on GKE, backs it up, restores it into a new cluster and removes it, with `gke_backup.py` for the calls of Backup for GKE, and `platform_backup.py`, which defines what a restore brings back and how the platform's writers stop |
 
 ## Separation Rules
 
@@ -965,7 +965,7 @@ The ledger records its denomination, including whether it is a currency or alloc
 Repeated requests for the same operation preserve its original reservation or settlement.
 The job service settles an identifier in the ledger before it reports it as never received.
 At each reconciliation it reads the project's held reservations and settles those of operations that it has no record of, at no run time, and those of operations that it recorded as settled, with their recorded run time.
-The ledger and the job records differ in this way only when they come from different times, as after a restore from a backup that was taken while the platform ran.
+The ledger and the job records differ in this way only when they come from different times, as after a restore from a [scheduled backup](infrastructure/gke/README.md#scheduled-backups).
 
 An incompatible jobs database or a ledger without a recorded denomination stops startup.
 To retain access to existing work, use the compatible service version to finish active jobs and settle outstanding reservations.
@@ -1151,6 +1151,36 @@ At its next start the gateway revokes the worker that the removal ended, and the
 The researcher continues in a new conversation of the same session, which starts a new worker, or stops or deletes the session.
 A task whose pods were lost ends as `failed` once its Funnel server runs again and observes the loss, or at the latest at its run time limit, and the job service settles its reservation for the run time that Funnel recorded.
 `tests/cluster/test_suspend_resume.py` checks this behavior; on kind it deletes the pods that ran before the nodes returned, so the gateway is gone as on GKE, and on GKE it removes and adds the nodes with the deployment tool's commands, as [Cluster Tests on GKE](#cluster-tests-on-gke) describes.
+
+### Restore Into a New Cluster
+
+A suspension keeps the cluster and its volumes.
+When the cluster itself is gone, the state above returns only from a backup that lies outside the cluster.
+The chart and the services hold no backup of their own: the backup service of the cluster's platform takes it, and on GKE the deployment tool uses Backup for GKE, as [Backup and Restore](infrastructure/gke/README.md#backup-and-restore) describes.
+
+A restore brings back the volume claims of `heartwood-platform` and `heartwood-sessions` with their volumes, the Secrets of `heartwood-platform` except Helm's release records and the public certificate, and the ConfigMap `keycloak-realm`, into a cluster that has the [cluster prerequisites](#cluster-prerequisites) and no release.
+`tools/platform_backup.py` holds this selection and the order in which the platform's writers stop for a backup that is exact across the stores; it contains no cloud-specific code.
+The chart is installed afterwards.
+It finds every restored Secret and keeps its value, so the generated credentials match the restored databases, and the stateful sets take the restored claims by name.
+The chart refuses the installation when its issuer differs from the one that the Secret `heartwood-researcher-ids` records, because the researcher identifiers follow from the issuer, and when its realm file differs from the restored one in the settings that Keycloak imported.
+PostgreSQL starts on the restored data directory, so its image must be the one that the Secret `postgresql` records; a deployment tool compares it before the installation.
+
+The control service then loads the registry and the ledger from its database, applies the projects of the values as at an upgrade, and finds no gateway to keep.
+Every session reads as `stopped`.
+A launch creates the session's namespace again and finds its home volume; the session's new OpenShell gateway has no provider, so the control service replaces the worker key and carries the spending of the earlier key, as [Model Route](#model-route) describes.
+The gateway then revokes the worker of a turn that ran at the backup, as after a suspension.
+The job service finds no task of a job that ran at the backup in the new executor, ends the job as `failed` and settles its reservation for the time until it observed the loss, at most the run time limit.
+
+### Restore Stage
+
+`tests/cluster/test_restore.py` checks this behavior in two phases.
+The seed phase, `--restore-phase seed`, starts a turn with a running approved command and model spending, a running batch job and a session that it stops, and writes the state of every store and of the stopped session's home volume to the file of `--restore-record`.
+The verify phase, `--restore-phase verify`, runs against the new cluster and checks the stores, the claims, the home volume, sign-in, the launch of both sessions, the worker key that carries the earlier spending, the interrupted turn whose approved action is not sent again, and the failed job with its settled reservation.
+
+On kind no backup service exists, so the restore stage of the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) copies the state with `tests/cluster/volume_copy.py` between the phases.
+The tool is test harness only and no backup of the platform.
+`save` stops the writers and writes the selected objects and the files of each selected claim to a directory, which then holds the platform's Secrets and data in the clear; `restore` puts them into a new cluster before the chart is installed, and compares the digest of every file.
+The workflow deletes the cluster with `kind delete cluster`, which keeps the cluster's registry, and `create-cluster.sh` uses that registry again.
 
 ### Model Route
 
@@ -1739,6 +1769,7 @@ uv run python ../tests/cluster/run_stage.py platform --cluster-context "${contex
 ```
 
 The stages `platform`, `hosted`, `end-to-end`, `gateways` and `suspend` run the test files of the workflow's stages.
+`restore-seed` and `restore-verify` run the two phases of the workflow's restore stage, as [Restore on GKE](#restore-on-gke) describes.
 `identity-provider` runs the sign-in through a synthetic identity provider, as [Identity Provider Stage](#identity-provider-stage) describes.
 `worker` runs the two hosted worker tests that the workflow's worker stage runs to observe published images; the rest of that stage, [Worker Qualification](#worker-qualification), needs a kind cluster.
 Give each stage its own `--output` directory, because the reports are named after their files and `summary.txt` is written for each run.
@@ -1775,6 +1806,24 @@ Some tests and steps run only on kind:
   On GKE that needs a privileged pod, a debug container on the node or a login to the node, and the tests of a deployed platform use none of these; the test is skipped there with this reason.
 - The observation of published images, which `PUBLISHED_IMAGE_RECORD` enables, reads the image manifests from the content store of each kind node through `docker exec`.
 - [Worker Qualification](#worker-qualification) builds its images and pushes them to the kind cluster's registry.
+
+### Restore on GKE
+
+On GKE, the deployment tool backs up and restores between the two phases of the [restore test](#restore-stage), on a deployment with `--backup` and the test fixtures.
+Both phases take the same `--restore-record` file, which holds digests of the stores and the events of the two test conversations:
+
+```bash
+uv run python ../tests/cluster/run_stage.py restore-seed --cluster-context "${context}" --cluster-profile gke \
+  --staging-image "${worker}" --output ../../test-results/gke/restore-seed --restore-record restore-record.json
+python3 ../tools/gke_deployment.py remove --project PROJECT --keep-backups
+python3 ../tools/gke_deployment.py deploy --project PROJECT --images IMAGES --values VALUES --backup --restore BACKUP
+bash ../tests/cluster/resolve-test-hosts.sh "${context}"
+uv run python ../tests/cluster/run_stage.py restore-verify --cluster-context "${context}" --cluster-profile gke \
+  --staging-image "${worker}" --output ../../test-results/gke/restore-verify --restore-record restore-record.json
+```
+
+`BACKUP` is the final backup that `remove --keep-backups` took and named.
+After a restore from a scheduled backup, which was taken at another time than the record, `--restore-stores-only` limits the verify phase to the checks that still hold: every store is readable, the claims have their names and are bound, and sign-in works.
 
 ### Identity Provider Stage
 
