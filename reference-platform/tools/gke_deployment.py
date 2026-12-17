@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Deploy the reference platform on GKE with one command and remove it with another.
+"""Deploy, suspend, resume and remove the reference platform on GKE, each with one command.
 
 ``deploy`` runs in a project that ``gke_project.py setup`` prepared. It initializes the
 OpenTofu configuration in ``infrastructure/gke`` with the state bucket
@@ -16,10 +16,10 @@ cluster's credentials into the kubeconfig, which selects the cluster's context, 
 the release. It then applies the plan, fetches the cluster's credentials, installs the
 cluster prerequisites, checks the node requirements, requests the platform's certificate
 when a DNS zone is given, installs or upgrades the chart with the GKE values, the image
-values and the cluster facts from the OpenTofu outputs, waits until the platform is
-healthy, completes a TLS handshake with the console host at the reserved address, and
-prints its addresses. A run whose plan, chart, prerequisites and values are unchanged
-asks nothing and reports no changes.
+values and the cluster facts from the OpenTofu outputs, waits until the platform's
+deployments and stateful sets are ready, completes a TLS handshake with the console host
+at the reserved address, and prints its addresses. A run whose plan, chart,
+prerequisites and values are unchanged asks nothing and reports no changes.
 
 ``remove`` shows the project's resources with their cost and asks before it deletes
 anything. It then uninstalls the chart, deletes the platform's namespaces with their
@@ -27,7 +27,17 @@ volumes and waits until every persistent volume is gone, removes the prerequisit
 the load balancer, and destroys the OpenTofu resources. An inventory of the project then
 shows that no cluster, VM, disk, address or forwarding rule of the deployment is left.
 
-Both commands can be run again after an interruption and continue from the state they
+``suspend`` shows the project's resources with their cost and asks before it removes every
+node of the cluster: it disables autoscaling of each node pool and resizes the pool's
+managed instance groups to zero, as the spend limit function does, waits until the groups
+hold no instance, and ends with an inventory that shows no VM of the cluster. The
+cluster, its volumes and its Kubernetes objects stay. ``resume`` shows the cost of the
+running deployment and asks before it enables autoscaling of each node pool again with
+the bounds of the OpenTofu state. It waits for a ready node, resizes the instance groups
+of the pools with a lower bound above zero to that bound when no node joins in time, and
+waits until the platform is healthy, as ``deploy`` does.
+
+Every command can be run again after an interruption and continue from the state they
 find. They run ``tofu``, ``gcloud``, ``kubectl``, ``helm`` and ``bash`` with the
 environment unchanged, so these use the credentials that it selects: a signed-in account,
 service account impersonation, or short-lived access tokens in
@@ -38,6 +48,8 @@ Usage: gke_deployment.py deploy --project ID --images VALUES [--values FILE]...
            [--dns-zone ZONE --dns-name NAME [--staging-certificate]]
            [--state-prefix PREFIX] [--yes]
        gke_deployment.py remove --project ID [--state-prefix PREFIX] [--yes]
+       gke_deployment.py suspend --project ID [--state-prefix PREFIX] [--yes]
+       gke_deployment.py resume --project ID [--state-prefix PREFIX] [--yes]
 """
 
 from __future__ import annotations
@@ -93,9 +105,21 @@ BOOT_DISK_TYPE = "pd-balanced"
 # Namespaces that hold the platform's objects and volumes: the chart's two and the ones
 # that the control service creates for sessions and project jobs.
 PLATFORM_NAMESPACES = re.compile(r"heartwood-platform|heartwood-sessions|hw-s-.+|hw-jobs-.+")
+# The checks, 10 seconds apart, for a ready node after a resumption, before and after the
+# instance groups are resized.
+NODE_WAIT_ATTEMPTS = 36
 _STATE_PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,200}")
 _DNS_ZONE = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 _DNS_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
+
+
+def _groups(pool: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return the zone and name of each managed instance group of a node pool."""
+    groups = []
+    for url in pool.get("instanceGroupUrls") or []:
+        parts = str(url).split("/")
+        groups.append((parts[parts.index("zones") + 1], parts[-1]))
+    return groups
 
 
 def stream_command(arguments: list[str]) -> Result:
@@ -467,6 +491,67 @@ class Deployment:
                 return
         raise SetupError(f"The load balancer did not receive the address {address}")
 
+    def _check_health(self, context: str, address: str) -> None:
+        """Wait until the platform is healthy and answers at the reserved address.
+
+        Health: the platform's deployments and stateful sets, the certificate that the
+        Gateway's listeners present, and the Gateway with its load balancer at the
+        reserved address.
+        """
+        self._streamed(
+            *self._kubectl(
+                context,
+                f"--namespace={NAMESPACE}",
+                "wait",
+                "--for=condition=Available",
+                "deployment",
+                "--all",
+                "--timeout=600s",
+            )
+        )
+        for name in self._captured(
+            *self._kubectl(
+                context,
+                f"--namespace={NAMESPACE}",
+                "get",
+                "statefulsets",
+                "--output=jsonpath={.items[*].metadata.name}",
+            )
+        ).split():
+            self._streamed(
+                *self._kubectl(
+                    context,
+                    f"--namespace={NAMESPACE}",
+                    "rollout",
+                    "status",
+                    f"statefulset/{name}",
+                    "--timeout=600s",
+                )
+            )
+        if self.options.dns_name:
+            self._streamed(
+                *self._kubectl(
+                    context,
+                    f"--namespace={NAMESPACE}",
+                    "wait",
+                    "--for=condition=Ready",
+                    f"certificate/{CERTIFICATE}",
+                    "--timeout=900s",
+                )
+            )
+        self._streamed(
+            *self._kubectl(
+                context,
+                f"--namespace={NAMESPACE}",
+                "wait",
+                "--for=condition=Programmed",
+                f"gateway/{GATEWAY}",
+                "--timeout=600s",
+            )
+        )
+        self._wait_for_address(context, address)
+        self._check_tls(context, address)
+
     def deploy(self) -> int:
         """Show the cost, confirm, and run every step of the deployment."""
         options = self.options
@@ -594,43 +679,7 @@ class Deployment:
                 ]
                 self._streamed(*self._helm(context, *arguments))
 
-            # Health: the platform's deployments, the certificate that the Gateway's listeners
-            # present, and the Gateway with its load balancer at the reserved address.
-            self._streamed(
-                *self._kubectl(
-                    context,
-                    f"--namespace={NAMESPACE}",
-                    "wait",
-                    "--for=condition=Available",
-                    "deployment",
-                    "--all",
-                    "--timeout=600s",
-                )
-            )
-            if options.dns_name:
-                self._streamed(
-                    *self._kubectl(
-                        context,
-                        f"--namespace={NAMESPACE}",
-                        "wait",
-                        "--for=condition=Ready",
-                        f"certificate/{CERTIFICATE}",
-                        "--timeout=900s",
-                    )
-                )
-
-            self._streamed(
-                *self._kubectl(
-                    context,
-                    f"--namespace={NAMESPACE}",
-                    "wait",
-                    "--for=condition=Programmed",
-                    f"gateway/{GATEWAY}",
-                    "--timeout=600s",
-                )
-            )
-            self._wait_for_address(context, outputs["gateway_address"])
-            self._check_tls(context, outputs["gateway_address"])
+            self._check_health(context, outputs["gateway_address"])
         address = outputs["gateway_address"]
         self.out("")
         self.out(f"The platform is healthy. Kubernetes context: {context}")
@@ -817,6 +866,255 @@ class Deployment:
         )
         return 0
 
+    # Suspend and resume.
+
+    def _cluster(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Return the OpenTofu outputs and the cluster as GKE describes it."""
+        outputs = self.outputs()
+        if "cluster_name" not in outputs:
+            prefix = self.options.state_prefix
+            raise SetupError(
+                f"The state in {self.options.project}-heartwood-state"
+                + (f" under {prefix}" if prefix else "")
+                + " holds no cluster; check --state-prefix."
+            )
+        cluster: dict[str, Any] = self.gcloud.json(
+            "container",
+            "clusters",
+            "describe",
+            outputs["cluster_name"],
+            f"--location={outputs['cluster_location']}",
+            f"--project={self.options.project}",
+        )
+        return outputs, cluster
+
+    def _group(self, zone: str, name: str) -> dict[str, Any]:
+        group: dict[str, Any] = self.gcloud.json(
+            "compute",
+            "instance-groups",
+            "managed",
+            "describe",
+            name,
+            f"--zone={zone}",
+            f"--project={self.options.project}",
+        )
+        return group
+
+    def _resize(self, zone: str, name: str, size: int) -> None:
+        self._streamed(
+            "gcloud",
+            "compute",
+            "instance-groups",
+            "managed",
+            "resize",
+            name,
+            f"--size={size}",
+            f"--zone={zone}",
+            f"--project={self.options.project}",
+        )
+
+    def _autoscaling(self, cluster: str, location: str, pool: str, *flags: str) -> None:
+        self._streamed(
+            "gcloud",
+            "container",
+            "clusters",
+            "update",
+            cluster,
+            f"--location={location}",
+            f"--node-pool={pool}",
+            *flags,
+            f"--project={self.options.project}",
+        )
+
+    def _wait_for_removal(self, pools: list[dict[str, Any]]) -> None:
+        """Wait until the instance groups of the pools hold no instance.
+
+        A group whose target size is no longer zero fails the wait, because something
+        scaled it up again.
+        """
+        remaining = [group for pool in pools for group in _groups(pool)]
+        for attempt in range(60):
+            if attempt:
+                self.sleep(10)
+            for zone, name in list(remaining):
+                if int(self._group(zone, name).get("targetSize", 0)) != 0:
+                    raise SetupError(f"The target size of the instance group {name} was raised")
+                instances = self.gcloud.json(
+                    "compute",
+                    "instance-groups",
+                    "managed",
+                    "list-instances",
+                    name,
+                    f"--zone={zone}",
+                    f"--project={self.options.project}",
+                )
+                if not instances:
+                    remaining.remove((zone, name))
+            if not remaining:
+                return
+        names = ", ".join(name for _, name in remaining)
+        raise SetupError(f"These instance groups still hold an instance: {names}")
+
+    def suspend(self) -> int:
+        """Show the cost, confirm, scale every node pool to zero and check that no node is left.
+
+        Each pool's autoscaling is disabled and its instance groups are resized to zero, as
+        the spend limit function does; GKE's own resize of a pool to zero has replaced the
+        pool's node instead of removing it.
+        """
+        options = self.options
+        self.init()
+        outputs, cluster = self._cluster()
+        name, location = outputs["cluster_name"], outputs["cluster_location"]
+        pools = cluster.get("nodePools") or []
+        running = [
+            pool
+            for pool in pools
+            if (pool.get("autoscaling") or {}).get("enabled")
+            or any(int(self._group(*group).get("targetSize", 0)) for group in _groups(pool))
+        ]
+        show_cost(options.project, self.gcloud, self.out)
+        self.out("")
+        if running:
+            self.out(
+                f"The suspension removes every node of the cluster {name}: it disables "
+                "autoscaling of these node pools and resizes their instance groups to zero."
+            )
+            for pool in running:
+                self.out(f"  {pool.get('name')}")
+            self.out(
+                "The cluster, the platform's volumes, the reserved address and the load "
+                "balancer stay and keep costing money. Turns in progress and data on the "
+                "nodes' own storage are lost."
+            )
+            stopped = self._confirm("Suspend the cluster's nodes? [y/N] ")
+            if stopped is not None:
+                return stopped
+            for pool in running:
+                if (pool.get("autoscaling") or {}).get("enabled"):
+                    self._autoscaling(name, location, pool["name"], "--no-enable-autoscaling")
+                for zone, group in _groups(pool):
+                    self._resize(zone, group, 0)
+        else:
+            self.out("Every node pool is without autoscaling and its instance groups at zero.")
+        self._wait_for_removal(pools)
+
+        found = inventory(options.project, self.gcloud)
+        self.out("")
+        show_cost(options.project, self.gcloud, self.out, found)
+        left = [
+            str(item.get("name"))
+            for item in found.instances
+            if (item.get("labels") or {}).get("goog-k8s-cluster-name") == name
+        ]
+        if left:
+            self.out(f"These nodes of the cluster are left: {', '.join(left)}")
+            return 1
+        self.out(f"No node of the cluster {name} is left.")
+        return 0
+
+    def _bounds(self, state: dict[str, Any]) -> dict[str, tuple[int, int]]:
+        """Return the autoscaling bounds of each node pool in an OpenTofu state."""
+        resources = (state.get("values") or {}).get("root_module", {}).get("resources", [])
+        bounds = {}
+        for resource in resources:
+            if resource.get("type") != "google_container_node_pool":
+                continue
+            values = resource.get("values") or {}
+            scaling = (values.get("autoscaling") or [{}])[0]
+            if "min_node_count" not in scaling or "max_node_count" not in scaling:
+                raise SetupError(
+                    f"The OpenTofu state holds no autoscaling bounds for the node pool "
+                    f"{values.get('name')}; run deploy, which applies the configuration."
+                )
+            bounds[str(values["name"])] = (
+                int(scaling["min_node_count"]),
+                int(scaling["max_node_count"]),
+            )
+        if not bounds:
+            raise SetupError("The OpenTofu state holds no node pool")
+        return bounds
+
+    def _has_node(self, context: str, attempts: int) -> bool:
+        """Wait until the cluster has a ready node; return whether one joined in time."""
+        for attempt in range(attempts):
+            if attempt:
+                self.sleep(10)
+            result = self.run(self._kubectl(context, "get", "nodes", "--output=json"))
+            if result.returncode != 0:
+                continue
+            for node in json.loads(result.stdout or "{}").get("items", []):
+                conditions = (node.get("status") or {}).get("conditions") or []
+                if any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions):
+                    return True
+        return False
+
+    def resume(self) -> int:
+        """Show the cost, confirm, enable autoscaling again and wait until the platform is healthy.
+
+        Each pool's autoscaling is enabled with the bounds of the OpenTofu state. The
+        autoscaler adds nodes for the platform's pending pods; when no node joins within
+        NODE_WAIT_ATTEMPTS checks, the instance groups of each pool with a lower bound
+        above zero are resized to that bound.
+        """
+        options = self.options
+        self.init()
+        outputs, cluster = self._cluster()
+        name, location = outputs["cluster_name"], outputs["cluster_location"]
+        state = json.loads(self._captured(*self._tofu("show", "-json")) or "{}")
+        bounds = self._bounds(state)
+        pools = {str(pool.get("name")): pool for pool in cluster.get("nodePools") or []}
+        if missing := sorted(set(bounds) - set(pools)):
+            raise SetupError(f"The cluster has no node pool {', '.join(missing)}; run deploy.")
+        changes = []
+        for pool, (low, high) in bounds.items():
+            scaling = pools[pool].get("autoscaling") or {}
+            current = (scaling.get("minNodeCount", 0), scaling.get("maxNodeCount", 0))
+            if not scaling.get("enabled") or current != (low, high):
+                changes.append(pool)
+        show_cost(options.project, self.gcloud, self.out)
+        if changes:
+            running, scaled = self.planned({"planned_values": state.get("values") or {}})
+            self.out("")
+            self.out(
+                "Estimated cost of the deployment once the platform runs, in USD per hour, "
+                "without the disks of the platform's volumes:"
+            )
+            report(running, self.out)
+            if scaled:
+                self.out("While a pool that scales from zero has a node, each node adds:")
+                report(scaled, self.out)
+            self.out("")
+            self.out(f"The resumption enables autoscaling of the node pools of {name}:")
+            for pool in changes:
+                self.out(f"  {pool}: from {bounds[pool][0]} to {bounds[pool][1]} nodes")
+            stopped = self._confirm("Resume the cluster's nodes? [y/N] ")
+            if stopped is not None:
+                return stopped
+            for pool in changes:
+                low, high = bounds[pool]
+                self._autoscaling(
+                    name,
+                    location,
+                    pool,
+                    "--enable-autoscaling",
+                    f"--min-nodes={low}",
+                    f"--max-nodes={high}",
+                )
+        context = self.credentials(outputs)
+        if not self._has_node(context, NODE_WAIT_ATTEMPTS):
+            for pool, (low, _) in bounds.items():
+                for zone, group in _groups(pools[pool]):
+                    if low and int(self._group(zone, group).get("targetSize", 0)) < low:
+                        self.out(f"No node joined; the instance group {group} is resized to {low}.")
+                        self._resize(zone, group, low)
+            if not self._has_node(context, NODE_WAIT_ATTEMPTS):
+                raise SetupError(f"No node of the cluster {name} became ready")
+        self._check_health(context, outputs["gateway_address"])
+        self.out("")
+        self.out(f"The platform is healthy. Kubernetes context: {context}")
+        return 0
+
 
 def _state_prefix(value: str) -> str:
     # argparse also passes the empty default through this function.
@@ -868,10 +1166,14 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
         help="request the certificate from the Let's Encrypt staging environment",
     )
     deploy.add_argument("--yes", action="store_true", help="do not ask for confirmation")
-    remove = commands.add_parser("remove", help=Deployment.remove.__doc__)
-    remove.add_argument("--project", required=True, type=project_id)
-    remove.add_argument("--yes", action="store_true", help="do not ask for confirmation")
-    for command in (deploy, remove):
+    others = [
+        commands.add_parser(name, help=(getattr(Deployment, name).__doc__ or "").splitlines()[0])
+        for name in ("remove", "suspend", "resume")
+    ]
+    for command in others:
+        command.add_argument("--project", required=True, type=project_id)
+        command.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    for command in (deploy, *others):
         command.add_argument(
             "--state-prefix",
             default="",
@@ -916,7 +1218,8 @@ def main(
         )
     deployment = Deployment(options, run, stream, handshake=handshake, sleep=sleep)
     try:
-        return deployment.deploy() if arguments.command == "deploy" else deployment.remove()
+        command: Callable[[], int] = getattr(deployment, arguments.command)
+        return command()
     except (SetupError, OSError, ValueError) as error:
         print(f"gke_deployment: {error}", file=sys.stderr)
         print(

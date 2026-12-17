@@ -12,7 +12,7 @@ SPDX-License-Identifier: MIT
 
 This OpenTofu configuration defines the Google Kubernetes Engine (GKE) cluster for the reference platform.
 It holds every cloud-specific setting of that deployment.
-`../../tools/gke_deployment.py` deploys the platform on it with one command and removes it with another.
+`../../tools/gke_deployment.py` deploys, suspends, resumes and removes the platform on it, each with one command.
 
 ## Deploy
 
@@ -38,7 +38,7 @@ The command:
 4. applies the plan and fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects;
 5. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
 6. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
-7. waits until the platform's deployments are available, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
+7. waits until the platform's deployments are available and its stateful sets are rolled out, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
 8. completes a TLS handshake with the console host at the reserved address, and prints the addresses.
 
 In the handshake, a certificate from Let's Encrypt must be trusted by the machine that runs the command and name the host; a certificate of the platform CA, of the Let's Encrypt staging environment or from the operator's `control.gateways.gateway.certificateSecret` is not verified, and the output says so.
@@ -83,6 +83,31 @@ For repeated test deployments, `--staging-certificate` requests the certificate 
 A later deployment without `--dns-zone` removes the records and the DNS-01 service account, and leaves cert-manager, its ClusterIssuers and the Certificate `heartwood-public` in the cluster until the removal.
 
 Without a DNS zone, the console host and the session domain come from `--values`, the listeners present certificates of the platform CA, and the operator points those names at the printed address.
+
+## Suspend and Resume
+
+> [!WARNING]
+> A suspension ends every agent turn and batch task that runs on the cluster and discards the data on the nodes' own storage.
+
+```bash
+python3 reference-platform/tools/gke_deployment.py suspend --project PROJECT
+python3 reference-platform/tools/gke_deployment.py resume --project PROJECT
+```
+
+`suspend` removes every node of the cluster and keeps the cluster, the disks of the platform's volumes, the reserved address, the load balancer and every Kubernetes object.
+It shows the project's resources with their estimated cost and the node pools it changes, and asks before it changes anything.
+It then disables autoscaling of each node pool and resizes the pool's managed instance groups to zero through Compute Engine, as the [spend limit](#spend-limit) function does, because GKE's own resize of a node pool to zero has replaced the pool's node instead of removing it.
+It waits until the instance groups hold no instance, and fails when the target size of a group was raised again meanwhile.
+It ends with an inventory of the project, each resource with its estimated cost, and exits with a non-zero status when a VM of the cluster is left.
+The cost of what stays continues: the cluster management fee, the disks, the address and the forwarding rule.
+
+`resume` shows the project's resources and the estimated cost of the running deployment, and asks before it enables autoscaling of each node pool again with the bounds of the OpenTofu state.
+The autoscaler then adds nodes for the platform's pending pods.
+When no node is ready within six minutes, the command resizes the instance groups of each pool whose lower bound is above zero, the `system` pool, to that bound.
+It waits until the platform is healthy as `deploy` does: the deployments are available, the stateful sets are rolled out, the Gateway is programmed with its load balancer at the reserved address, and a TLS handshake with the console host completes.
+[Suspension](../../README.md#suspension) describes what the platform keeps and what researchers see afterwards.
+
+Both commands take `--state-prefix` and `--yes`, and can be run again after an interruption; a cluster that is already suspended or running is checked again without a question.
 
 ## Remove
 
@@ -232,23 +257,11 @@ The command therefore connects a monthly budget to a function that suspends the 
 
 Cost data reaches the budget with a delay of several hours or more, so the suspension follows the limit with that delay and the cost at that time can exceed the amount.
 Clusters, persistent disks, reserved addresses, load balancers and Kubernetes objects are kept, and their cost continues after a suspension: the cluster management fee, the disks, the addresses and the forwarding rules.
-Data on the nodes themselves is lost with the nodes.
-After a suspension, autoscaling of the node pools stays disabled until `tofu apply` or a manual change enables it again.
+Data on the nodes themselves is lost with the nodes; [Suspension](../../README.md#suspension) describes what the platform keeps.
+After a suspension, autoscaling of the node pools stays disabled until `gke_deployment.py resume`, `tofu apply` or a manual change enables it again.
 
 To continue in a month in which the limit was reached, run the setup again with a higher `--budget`.
-A notification is accepted for 30 minutes after it was sent and its invocation can then run for up to 9 more minutes, the function's timeout, so wait 40 minutes after raising the budget before you resume.
-Then resume in two steps:
-
-1. Run `tofu apply`, which enables autoscaling of the node pools again with their bounds.
-2. Resize the instance group of the `system` node pool to one node:
-
-   ```bash
-   gcloud container node-pools describe system --cluster CLUSTER --zone ZONE --project PROJECT \
-     --format='value(instanceGroupUrls)'
-   gcloud compute instance-groups managed resize GROUP --size 1 --zone ZONE --project PROJECT
-   ```
-
-   `GROUP` is the last part of the URL that the first command prints.
+A notification is accepted for 30 minutes after it was sent and its invocation can then run for up to 9 more minutes, the function's timeout, so wait 40 minutes after raising the budget before you [resume](#suspend-and-resume) with `gke_deployment.py resume`.
 
 `--no-budget` sets up no budget, topic or function and leaves an existing spend limit as it is.
 
