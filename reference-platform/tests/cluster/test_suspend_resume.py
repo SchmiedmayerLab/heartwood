@@ -205,9 +205,9 @@ def _docker(*arguments: str) -> str:
     return result.stdout
 
 
-# A pod of the platform, session and job namespaces: its namespace, its name and whether a
-# StatefulSet owns it, as the platform's stores are.
-_Pod = tuple[str, str, bool]
+# A pod of the platform, session and job namespaces: its namespace, its name and the kind
+# of its owner, "StatefulSet" for the platform's stores and "" for a pod without one.
+_Pod = tuple[str, str, str]
 
 
 def _namespaced_pods(cluster: Cluster) -> dict[str, _Pod]:
@@ -217,7 +217,7 @@ def _namespaced_pods(cluster: Cluster) -> dict[str, _Pod]:
         metadata["uid"]: (
             metadata["namespace"],
             metadata["name"],
-            any(owner["kind"] == "StatefulSet" for owner in metadata.get("ownerReferences", [])),
+            next((owner["kind"] for owner in metadata.get("ownerReferences", [])), ""),
         )
         for metadata in (item["metadata"] for item in items["items"])
         if metadata["namespace"] in (PLATFORM, SESSIONS)
@@ -236,8 +236,9 @@ def _listed_pods(cluster: Cluster) -> dict[str, _Pod] | None:
 def _delete_pods(cluster: Cluster, earlier: dict[str, _Pod]) -> None:
     """Delete the pods that ran before the nodes were removed, as new nodes run none of them.
 
-    Their controllers create them again; a pod without one, such as a gateway, is gone. The
-    stores go first and are gone before the other pods are deleted, so no new pod keeps a
+    Their controllers create them again; a pod without one, such as a gateway, is gone. Such
+    pods go first, so no earlier gateway acts on a session again. The StatefulSet pods of the
+    stores go next and are gone before the other pods are deleted, so no new pod keeps a
     connection to a store that its deletion ends, as none could on new nodes.
     """
     poll(
@@ -245,11 +246,12 @@ def _delete_pods(cluster: Cluster, earlier: dict[str, _Pod]) -> None:
         lambda: cluster.kubectl("get", "--raw=/readyz", "--request-timeout=10s").returncode == 0,
         timeout=600,
     )
-    for stores in (True, False):
+    for owners in ({""}, {"StatefulSet"}, None):
         current = poll("the pod listing", partial(_listed_pods, cluster), timeout=300)
         namespaces: dict[str, list[str]] = {}
-        for uid, (namespace, name, stateful) in current.items():
-            if uid in earlier and stateful == stores:
+        for uid, (namespace, name, owner) in current.items():
+            selected = owner not in {"", "StatefulSet"} if owners is None else owner in owners
+            if uid in earlier and selected:
                 namespaces.setdefault(namespace, []).append(name)
         for namespace, names in namespaces.items():
             poll(
@@ -257,14 +259,18 @@ def _delete_pods(cluster: Cluster, earlier: dict[str, _Pod]) -> None:
                 partial(_deleted, cluster, namespace, names),
                 timeout=300,
             )
-        if stores:
-            poll("the end of the earlier stores", partial(_stores_ended, cluster, earlier))
+        if owners == {"StatefulSet"}:
+            poll(
+                "the end of the earlier stores",
+                partial(_stores_ended, cluster, earlier),
+                timeout=300,
+            )
 
 
 def _stores_ended(cluster: Cluster, earlier: dict[str, _Pod]) -> bool:
     """Whether no pod of a store that ran before the nodes were removed is left."""
     listed = _listed_pods(cluster)
-    stores = {uid for uid, (_, _, stateful) in earlier.items() if stateful}
+    stores = {uid for uid, (_, _, owner) in earlier.items() if owner == "StatefulSet"}
     return listed is not None and not stores & set(listed)
 
 
@@ -553,6 +559,15 @@ def test_the_session_shows_the_interrupted_turn_on_its_journal_and_home_volume(
 
     # The new gateway revokes the worker that ran the turn, and the turn reads as interrupted.
     events, projection = poll("the revocation of the earlier worker", revoked, timeout=300)
+    gateway = server.pod_object()
+    assert gateway is not None
+    started = datetime.fromisoformat(gateway["metadata"]["creationTimestamp"])
+    (revocation, *_) = [
+        event
+        for event in reversed(events_of(events, "worker_attempt.recorded"))
+        if event["payload"]["phase"] == "revoked"
+    ]
+    assert datetime.fromisoformat(revocation["occurred_at"]) >= started, revocation
     # The journal holds every event from before the removal, in order.
     assert events[: len(suspension.events)] == suspension.events
     assert projection["lifecycle"]["status"] == "error"
