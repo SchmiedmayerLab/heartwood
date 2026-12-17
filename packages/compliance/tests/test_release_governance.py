@@ -420,6 +420,7 @@ def test_dependency_updates_share_the_weekly_group_and_cooldown() -> None:
         "/images",
         "/images/platform",
         "/images/worker/candidate",
+        "/reference-platform/images/deployment",
         "/reference-platform/images/funnel",
         "/reference-platform/services",
     }

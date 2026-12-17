@@ -2751,6 +2751,7 @@ def test_gke_selects_candidate_publication_in_a_fresh_directory(
         "platform-services",
         "funnel",
         "litellm",
+        "deployment",
     )
     images = {
         name: {

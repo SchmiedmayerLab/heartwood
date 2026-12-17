@@ -175,6 +175,32 @@ def test_main_build_uses_the_proxy_dockerfile_context(
         "heartwood-litellm:publish",
         str(_TOOLS.parent / "images/litellm"),
     ] in commands
+    # The deployment image takes the chart and the tools from the repository root.
+    assert [
+        "docker",
+        "build",
+        "--file",
+        str(_TOOLS.parent / "images/deployment/Dockerfile"),
+        "--tag",
+        "heartwood-deployment:publish",
+        str(_TOOLS.parents[1]),
+    ] in commands
+
+
+def test_the_record_names_the_deployment_image_and_no_chart_value_pins_it() -> None:
+    record = _record()
+    assert "deployment" in record["images"]
+    assert record["images"]["deployment"]["digest"] not in publish_images.values(record)
+
+
+def test_the_attestation_matrix_covers_every_image_of_the_record() -> None:
+    workflow = yaml.safe_load(
+        (_TOOLS.parents[1] / ".github/workflows/native-qualification.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    subjects = workflow["jobs"]["image-attestation"]["strategy"]["matrix"]["subject"]
+    assert subjects == [*publish_images.IMAGES, "record"]
 
 
 def test_the_gateway_packaging_of_the_qualification_loads() -> None:

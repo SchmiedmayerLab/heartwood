@@ -8,8 +8,9 @@
 
 ``build`` builds the worker, runtime and hosted gateway images with
 ``images/worker/build-candidate-images.sh``, packages the sandbox gateway image from a
-verified gateway build, and builds the platform services, Funnel and LiteLLM images, each as
-``heartwood-<name>:publish``.
+verified gateway build, and builds the platform services, Funnel, LiteLLM and deployment
+images, each as ``heartwood-<name>:publish``. The deployment image runs the rollout of
+the commit's chart in a cluster; no chart value names it.
 It needs no registry credential.
 ``push`` pushes each image to ``REGISTRY/heartwood-<name>:sha-<commit>``, refuses to
 replace a tag that already exists, and writes a record with the digest of each push.
@@ -46,6 +47,8 @@ ROOT = Path(__file__).resolve().parents[2]
 VALUES = ROOT / "reference-platform/chart/heartwood-platform/values-published.yaml"
 WORKFLOW = ".github/workflows/native-qualification.yml"
 MAIN = "refs/heads/main"
+# The image of the rollout Job, which runs outside the chart's release.
+DEPLOYMENT = "deployment"
 IMAGES = (
     "worker",
     "runtime",
@@ -54,6 +57,7 @@ IMAGES = (
     "platform-services",
     "funnel",
     "litellm",
+    DEPLOYMENT,
 )
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -171,6 +175,17 @@ def build_images(wheels: Path, artifacts: Path, commit: str, work: Path) -> None
             "--tag",
             "heartwood-litellm:publish",
             str(ROOT / "reference-platform/images/litellm"),
+        ]
+    )
+    _run(
+        [
+            "docker",
+            "build",
+            "--file",
+            str(ROOT / "reference-platform/images/deployment/Dockerfile"),
+            "--tag",
+            "heartwood-deployment:publish",
+            str(ROOT),
         ]
     )
 

@@ -55,6 +55,7 @@ updates:
       - "/images"
       - "/images/platform"
       - "/images/worker/candidate"
+      - "/reference-platform/images/deployment"
       - "/reference-platform/images/funnel"
       - "/reference-platform/services"
     patterns: ["*"]

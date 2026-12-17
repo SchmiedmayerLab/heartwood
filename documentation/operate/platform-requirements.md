@@ -230,6 +230,7 @@ For each main-branch commit that passes native qualification and whose native ev
 | `ghcr.io/schmiedmayerlab/heartwood-platform-services` | The control, data and job services of the reference platform | `images.platformServices` |
 | `ghcr.io/schmiedmayerlab/heartwood-funnel` | Funnel with its recorded patches | `images.funnel` |
 | `ghcr.io/schmiedmayerlab/heartwood-litellm` | The platform inference proxy built from the pinned LiteLLM release | `images.litellm` |
+| `ghcr.io/schmiedmayerlab/heartwood-deployment` | The chart of the reference platform with Helm, kubectl and the deployment tools, which upgrades a release from inside its cluster | None |
 
 The workflow pushes each image once under the tag `sha-<commit>` and refuses to replace an existing tag.
 Registry tags can be moved by anyone with write access to the package, so a deployment names each image by digest.

@@ -21,6 +21,7 @@ It is kept apart from the Heartwood application packages under `packages/`.
 | `chart/heartwood-platform/` | Helm chart of the platform; `values-kind.yaml` and `values-gke.yaml` hold the cluster-specific values |
 | `cluster/` | The kind cluster fixture with its configuration, creation and deletion scripts and chart installation script, and for any cluster the [cluster prerequisites](#cluster-prerequisites), the node requirement check and the network policy controls |
 | `images/funnel/` | Build of the Funnel image: `funnel.json` with the pinned source and its recorded patches, the patches and the `Dockerfile` |
+| `images/deployment/` | `Dockerfile` of the deployment image, which holds the chart, Helm, kubectl and the deployment tools of one commit and upgrades a release from inside its cluster; its build context is the repository root |
 | `images/litellm/` | Docker build context for the platform proxy, based on the pinned non-root LiteLLM release |
 | `infrastructure/gke/` | OpenTofu configuration of the GKE cluster and the spend limit function of its project; see its [README](infrastructure/gke/README.md) |
 | `services/` | Python project `heartwood-reference-platform` with its own `pyproject.toml` and `uv.lock`; package `heartwood_platform` in `src/`, service and chart template tests in `tests/`, and the `Dockerfile` of the platform services image |
@@ -1420,6 +1421,7 @@ uv run python ../tools/render_openshell.py --check  # compares it with a fresh r
 
 `tools/publish_images.py values` writes `chart/heartwood-platform/values-published.yaml`, which pins the [published images](../documentation/operate/platform-requirements.md#published-images) of one main-branch commit by digest: `images.platformServices`, `images.openshellGateway`, `images.hostedGateway`, `images.modelRuntime`, `images.funnel`, `images.litellm`, `control.worker.image`, `sessions.stagingImages` and the worker's interpreter in `control.modelRoute.binaries`.
 It also names the commit in `deployment.commit`, which the [platform console](#platform-console) reports.
+The record also names the deployment image `heartwood-deployment`, which no chart value pins.
 Pass it after the cluster's values file, for example `--values values-gke.yaml --values values-published.yaml`.
 The file is written and changed only in a reviewed change after a Native Qualification run on the main branch published the images, within the 90 days for which the run keeps its record:
 
