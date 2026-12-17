@@ -12,14 +12,17 @@ a mapping from the key of a row to the digest of the row:
 - `control/TABLE`, `data/TABLE` and `jobs/TABLE`: each row of each table of the SQLite
   databases of the control, data and job services, keyed by the primary key, or by the
   row ID in a table without one;
-- `keycloak/users`, `keycloak/clients` and `keycloak/realms`: Keycloak's users, clients
-  and realms, keyed by their IDs;
+- `keycloak/users`, `keycloak/clients`, `keycloak/realms` and `keycloak/credentials`:
+  Keycloak's users, clients, realms and the users' credentials, keyed by their IDs;
+- `keycloak/role-mappings` and `keycloak/group-memberships`: each user's realm and client
+  roles and groups, keyed by the user and the role or group;
 - `keycloak/keys`: each key provider of a realm with its configuration, which holds the
   realm's signing keys, keyed by the provider's ID;
 - `litellm/keys`: each LiteLLM virtual key with its spend, budget and blocked flag,
   keyed by the key's hash;
-- `objects`: each file of the object store with its content and its `user.*` extended
-  attributes, which hold the objects' metadata, keyed by its path;
+- `objects`: each file of the object store with its content and each directory, both with
+  their `user.*` extended attributes, which hold the metadata of objects and buckets, keyed
+  by the path, which ends in `/` for a directory;
 - `claims`: each persistent volume claim with its volume and phase, keyed by its
   namespace and name.
 
@@ -89,17 +92,25 @@ OBJECT_READER = (
 import os, sys
 root = sys.argv[1]
 found = {}
-for directory, _, names in os.walk(root):
+def attributes(path, digest):
+    for attribute in sorted(os.listxattr(path, follow_symlinks=False)):
+        if attribute.startswith("user."):
+            value = os.getxattr(path, attribute, follow_symlinks=False)
+            digest.update(b"\\0" + attribute.encode() + b"\\0" + value)
+for directory, directories, names in os.walk(root):
+    for name in directories:
+        # Buckets and directory objects keep their metadata on the directory.
+        path = os.path.join(directory, name)
+        digest = hashlib.sha256(b"directory")
+        attributes(path, digest)
+        found[key([os.path.relpath(path, root) + "/"])] = digest.hexdigest()
     for name in names:
         path = os.path.join(directory, name)
         digest = hashlib.sha256()
         with open(path, "rb") as stream:
             for block in iter(lambda: stream.read(1 << 20), b""):
                 digest.update(block)
-        for attribute in sorted(os.listxattr(path, follow_symlinks=False)):
-            if attribute.startswith("user."):
-                value = os.getxattr(path, attribute, follow_symlinks=False)
-                digest.update(b"\\0" + attribute.encode() + b"\\0" + value)
+        attributes(path, digest)
         found[key([os.path.relpath(path, root)])] = digest.hexdigest()
 print(json.dumps(found))
 """
@@ -117,6 +128,16 @@ _POSTGRES = {
         "SELECT id, concat_ws('|', id, realm_id, client_id, enabled, secret, protocol) FROM client",
     ),
     "keycloak/realms": ("keycloak", "SELECT id, concat_ws('|', id, name, enabled) FROM realm"),
+    "keycloak/credentials": ("keycloak", "SELECT entry.id, entry::text FROM credential AS entry"),
+    "keycloak/role-mappings": (
+        "keycloak",
+        "SELECT entry.user_id || '|' || entry.role_id, entry::text FROM user_role_mapping AS entry",
+    ),
+    "keycloak/group-memberships": (
+        "keycloak",
+        "SELECT entry.user_id || '|' || entry.group_id, entry::text "
+        "FROM user_group_membership AS entry",
+    ),
     "keycloak/keys": (
         "keycloak",
         "SELECT component.id, concat_ws('|', component.id, component.parent_id, "

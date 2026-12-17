@@ -105,13 +105,22 @@ def test_the_object_reader_digests_content_and_user_attributes(tmp_path: Path) -
     item.write_bytes(b"a,b\n1,2\n")
     _set_attribute(item, "user.content-type", "text/csv")
     key = state.row_key("buckets/project-demo/datasets/table.csv")
+    bucket = state.row_key("buckets/project-demo/")
     first = _read(state.OBJECT_READER, root)
-    assert set(first) == {key}
+    assert set(first) == {
+        key,
+        bucket,
+        state.row_key("buckets/"),
+        state.row_key("buckets/project-demo/datasets/"),
+    }
     _set_attribute(item, "user.content-type", "text/plain")
     second = _read(state.OBJECT_READER, root)
     assert second[key] != first[key]
     item.write_bytes(b"a,b\n1,3\n")
     assert _read(state.OBJECT_READER, root)[key] not in {first[key], second[key]}
+    # The metadata of a bucket is an attribute of its directory.
+    _set_attribute(item.parents[1], "user.policy", "{}")
+    assert _read(state.OBJECT_READER, root)[bucket] != first[bucket]
 
 
 @dataclass(frozen=True)
@@ -143,6 +152,9 @@ def test_postgres_rows_are_keyed_by_their_first_column_and_digested() -> None:
         "keycloak/users",
         "keycloak/clients",
         "keycloak/realms",
+        "keycloak/credentials",
+        "keycloak/role-mappings",
+        "keycloak/group-memberships",
         "keycloak/keys",
         "litellm/keys",
     }
