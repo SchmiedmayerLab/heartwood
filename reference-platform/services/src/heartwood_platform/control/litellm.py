@@ -29,6 +29,10 @@ class InferenceGatewayError(Exception):
     """The proxy answered a key operation unexpectedly."""
 
 
+class UnknownKeyError(InferenceGatewayError):
+    """The proxy has no key with the hash."""
+
+
 def key_hash(key: str) -> str:
     """Return the hash under which the proxy stores a key."""
     return hashlib.sha256(key.encode()).hexdigest()
@@ -199,8 +203,24 @@ class LiteLLM:
             )
 
     def drain_key(self, token: str) -> Spend | None:
-        """Close admission and return the recorded spend once admitted calls are accounted for."""
-        reply = self._call("POST", "/heartwood/keys/drain", json={"key": token})
+        """Close admission and return the recorded spend once admitted calls are accounted for.
+
+        Raise :class:`UnknownKeyError` for a key that the proxy does not have.
+        """
+        response = self._client.post(
+            "/heartwood/keys/drain",
+            json={"key": token},
+            headers={"Authorization": f"Bearer {self._master_key()}"},
+        )
+        if response.status_code == httpx.codes.NOT_FOUND:
+            raise UnknownKeyError("the proxy answered /heartwood/keys/drain with 404")
+        if response.status_code != httpx.codes.OK:
+            raise InferenceGatewayError(
+                f"the proxy answered /heartwood/keys/drain with {response.status_code}"
+            )
+        reply = response.json()
+        if not isinstance(reply, dict):
+            raise InferenceGatewayError("the proxy answered the key drain without an object")
         if reply.get("drained") is False and reply.get("spend") is None:
             return None
         if reply.get("drained") is True:

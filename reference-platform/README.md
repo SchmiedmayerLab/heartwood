@@ -1244,6 +1244,8 @@ The exchange of credentials, by google-auth for `vertex_ai` and by botocore for 
 The proxy also refuses to start without the value or with another transport.
 The control service waits up to `inference.settleWaitSeconds` for the outcomes. If one is still unresolved, the session remains closed to new launches, the reservation stays held, and a repeated deletion settles it once the outcome is recorded.
 The recorded amount can exceed the key's budget by up to one request.
+A worker key that the proxy does not have cannot be measured, as when the proxy's database was restored from an earlier backup than the control service's.
+The control service fences such a key, so it cannot be created later, and records its whole budget as estimated spending; a launch then gives the session a key with nothing left to spend, and a deletion settles the reservation.
 The settled reservation records the estimated part of the amount, and `get_budgets` states it with the project's spent amount.
 
 A platform operator rotates the worker key of a session with `POST /v1/researchers/{researcher}/projects/{project}/model-key`, accepted only from `control.operatorCallers`.
