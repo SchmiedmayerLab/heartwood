@@ -1143,7 +1143,7 @@ What runs and what the nodes hold themselves is lost:
 A gateway pod has no controller, so a gateway whose node is removed is gone and its session reads as `stopped`, and a gateway on a node that returns, as the nodes of the kind cluster do, starts again on it.
 At its next start the gateway revokes the worker that the removal ended, and the conversation whose turn was running shows the session as failed, the approved actions of the turn with an unknown outcome, and the notice that a new worker cannot take over; it never sends such an action again.
 The researcher continues in a new conversation of the same session, which starts a new worker, or stops or deletes the session.
-A task whose pods were lost ends as `failed` with a system error once its Funnel server runs again, or at the latest at its run time limit, and the job service settles its reservation for the run time that Funnel recorded.
+A task whose pods were lost ends as `failed` once its Funnel server runs again and observes the loss, or at the latest at its run time limit, and the job service settles its reservation for the run time that Funnel recorded.
 `tests/cluster/test_suspend_resume.py` checks this behavior; on GKE it removes and adds the nodes with the deployment tool's commands, as [Cluster Tests on GKE](#cluster-tests-on-gke) describes.
 
 ### Model Route
@@ -1537,7 +1537,7 @@ A console sign-out ends the researcher's gateway sign-ins within the gateways' c
 `test_suspend_resume.py` runs in the workflow's suspend stage on a cluster of its own, because it removes every node.
 The second researcher's session in project demo runs an agent turn whose approved command is still running, and a batch job of the session runs in its executor.
 The test records the state of every store with `tests/cluster/state.py`, stops every node container of the kind cluster and starts them again, and waits until every pod of the platform reports that it is ready again.
-It then checks that the stores hold the same rows apart from the job's final state, its settled reservation and its budget's revision, the journal entries of the platform's own stops and the claims of the interrupted worker attempt, and that the console sign-in works.
+It then checks that the stores hold the same rows apart from the job's final state, its settled reservation and its budget's revision, the journal entries of the platform's own stops and the claims of the interrupted worker attempt and of the ended task, and that the console sign-in works.
 The session keeps its journal and home volume, shows the interrupted turn with an unknown outcome of the approved action, does not dispatch that action again also when it is approved again, continues in a new conversation with a new worker, and stops; the job ends as failed with its reservation settled.
 A stopped kind node keeps its file system with the local volumes, as a Persistent Disk keeps a volume on GKE.
 Unlike on GKE, the control plane stops with the node, the same node returns with the pods that were bound to it, which start again in place when their restart policy allows it, and the node's own storage keeps its content apart from memory volumes, so the test cannot show the loss of node-local data that GKE removes with the node.
