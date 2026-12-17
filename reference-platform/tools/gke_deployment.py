@@ -66,12 +66,14 @@ import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 from gke_project import (
     REGION,
+    Api,
     Gcloud,
     Inventory,
     Item,
@@ -79,13 +81,14 @@ from gke_project import (
     Runner,
     SetupError,
     estimate,
+    google_api,
     inventory,
     project_id,
     report,
     run_command,
 )
 from gke_project import ask as ask_input
-from gke_project import cost as show_cost
+from gke_project import cost as project_cost
 
 ROOT = Path(__file__).resolve().parents[2]
 INFRASTRUCTURE = ROOT / "reference-platform/infrastructure/gke"
@@ -184,11 +187,16 @@ class Deployment:
     out: Callable[[str], None] = print
     sleep: Callable[[float], None] = time.sleep
     handshake: Callable[[str, str, bool], str] = tls_handshake
+    # The REST caller of Backup for GKE; by default with the token of gcloud's account.
+    api: Api | None = None
+    now: Callable[[], datetime] = lambda: datetime.now(UTC)
     gcloud: Gcloud = field(init=False)
 
     def __post_init__(self) -> None:
-        """Use the captured runner for gcloud."""
+        """Use the captured runner for gcloud and its account for Backup for GKE."""
         self.gcloud = Gcloud(self.run, self.sleep)
+        if self.api is None:
+            self.api = google_api(self.options.project, self.gcloud)
 
     # Commands.
 
@@ -218,6 +226,14 @@ class Deployment:
             "-var",
             f"dns_name={self.options.dns_name}",
         ]
+
+    def _show_cost(self, found: Inventory | None = None) -> None:
+        assert self.api is not None
+        project_cost(self.options.project, self.gcloud, self.api, self.out, found, self.now)
+
+    def _inventory(self) -> Inventory:
+        assert self.api is not None
+        return inventory(self.options.project, self.gcloud, self.api)
 
     def _kubectl(self, context: str, *arguments: str) -> list[str]:
         return ["kubectl", "--context", context, *arguments]
@@ -588,7 +604,7 @@ class Deployment:
 
             # The pod range of a state from an earlier run, or a stand-in before the first.
             self._preflight(files, outputs if "pod_address_range" in outputs else None, work)
-            show_cost(options.project, self.gcloud, self.out)
+            self._show_cost()
             running, scaled = self.planned(shown)
             self.out("")
             self.out(
@@ -784,7 +800,7 @@ class Deployment:
         cluster = outputs.get("cluster_name") or CLUSTER
         address = outputs.get("gateway_address") or ""
         if not self._captured(*self._tofu("state", "list")).strip() and any(
-            item.get("name") == cluster for item in inventory(options.project, self.gcloud).clusters
+            item.get("name") == cluster for item in self._inventory().clusters
         ):
             self.out(
                 f"The state in {options.project}-heartwood-state"
@@ -793,7 +809,7 @@ class Deployment:
             )
             self.out("Stopped; nothing changed.")
             return 1
-        show_cost(options.project, self.gcloud, self.out)
+        self._show_cost()
         self.out("")
         self.out(
             f"The removal deletes the cluster {cluster} with every volume of the platform and "
@@ -805,11 +821,7 @@ class Deployment:
 
         # The listing fails rather than reporting no cluster when it cannot be read, so a
         # cluster that still holds volumes and the load balancer is never destroyed with them.
-        running = [
-            item
-            for item in inventory(options.project, self.gcloud).clusters
-            if item.get("name") == cluster
-        ]
+        running = [item for item in self._inventory().clusters if item.get("name") == cluster]
         # The API of a cluster that is being created or deleted, or that failed, cannot serve
         # the steps in the cluster; the inventory at the end names what such a cluster leaves.
         status = str(running[0].get("status", "RUNNING")) if running else ""
@@ -852,9 +864,9 @@ class Deployment:
             )
         )
 
-        found = inventory(options.project, self.gcloud)
+        found = self._inventory()
         self.out("")
-        show_cost(options.project, self.gcloud, self.out, found)
+        self._show_cost(found)
         left = self._owned(found, cluster, address)
         if left:
             self.out("These resources of the deployment are left and keep costing money:")
@@ -970,7 +982,6 @@ class Deployment:
         resized to zero through Compute Engine, as the spend limit function resizes them;
         GKE's own resize of a pool to zero has replaced the pool's node instead of removing it.
         """
-        options = self.options
         self.init()
         outputs, cluster = self._cluster()
         name, location = outputs["cluster_name"], outputs["cluster_location"]
@@ -981,7 +992,7 @@ class Deployment:
             if (pool.get("autoscaling") or {}).get("enabled")
             or any(self._target_size(*group) for group in _groups(pool))
         ]
-        show_cost(options.project, self.gcloud, self.out)
+        self._show_cost()
         self.out("")
         if running:
             self.out(
@@ -1010,9 +1021,9 @@ class Deployment:
             self.out("Every node pool is without autoscaling and its instance groups at zero.")
         self._wait_for_removal(pools)
 
-        found = inventory(options.project, self.gcloud)
+        found = self._inventory()
         self.out("")
-        show_cost(options.project, self.gcloud, self.out, found)
+        self._show_cost(found)
         left = [
             str(item.get("name"))
             for item in found.instances
@@ -1068,7 +1079,6 @@ class Deployment:
         NODE_WAIT_ATTEMPTS checks, the instance groups of each pool with a lower bound
         above zero are resized to that bound.
         """
-        options = self.options
         self.init()
         outputs, cluster = self._cluster()
         name, location = outputs["cluster_name"], outputs["cluster_location"]
@@ -1083,7 +1093,7 @@ class Deployment:
             current = (scaling.get("minNodeCount", 0), scaling.get("maxNodeCount", 0))
             if not scaling.get("enabled") or current != (low, high):
                 changes.append(pool)
-        show_cost(options.project, self.gcloud, self.out)
+        self._show_cost()
         if changes:
             running, scaled = self.planned({"planned_values": state.get("values") or {}})
             self.out("")
@@ -1209,6 +1219,7 @@ def main(
     stream: Runner = stream_command,
     handshake: Callable[[str, str, bool], str] = tls_handshake,
     sleep: Callable[[float], None] = time.sleep,
+    api: Api | None = None,
 ) -> int:
     """Run the command named on the command line."""
     arguments = parse(argv)
@@ -1227,7 +1238,7 @@ def main(
         options = Options(
             project=arguments.project, yes=arguments.yes, state_prefix=arguments.state_prefix
         )
-    deployment = Deployment(options, run, stream, handshake=handshake, sleep=sleep)
+    deployment = Deployment(options, run, stream, handshake=handshake, sleep=sleep, api=api)
     try:
         command: Callable[[], int] = getattr(deployment, arguments.command)
         return command()

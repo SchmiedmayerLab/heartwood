@@ -18,11 +18,16 @@ reaches the budget. It shows the signed-in account, the project and every change
 make, and asks before it changes anything. A repeated run changes only what is missing or
 differs. The last line states whether the spend limit is active. With ``--dns-zone``,
 the operator receives ``roles/dns.admin`` on that one Cloud DNS managed zone, and a
-binding of that role for the operator on the project is removed.
+binding of that role for the operator on the project is removed. The operator always
+receives ``roles/gkebackup.viewer``, with which the cost check and the removal list the
+backup plans and backups of Backup for GKE. With ``--backup``, the setup enables the
+Backup for GKE API and grants the operator ``roles/gkebackup.admin``, which a deployment
+with backups needs; without it, that role of the operator is removed.
 
-``cost`` lists the clusters, VMs, disks, addresses and forwarding rules of a project with
-an estimated cost per hour from list prices, and the latest cost that the spend limit
-function received. It changes nothing.
+``cost`` lists the clusters, VMs, disks, addresses, forwarding rules, backup plans and
+backups of a project with an estimated cost per hour from list prices, the state of each
+backup plan, and the latest cost that the spend limit function received. It changes
+nothing.
 
 Both commands call ``gcloud`` as the signed-in person; ``setup`` refuses to run while
 gcloud impersonates a service account. The budget and the alert email channel use their
@@ -31,7 +36,8 @@ work without a role on the billing account. The access token for those requests 
 into the request header.
 
 Usage: gke_project.py setup --project ID [--budget USD | --no-budget] [--alert-email ADDRESS]
-           [--encrypt-to CERTIFICATE [--output FILE] [--new-key]] [--dns-zone ZONE] [--yes]
+           [--encrypt-to CERTIFICATE [--output FILE] [--new-key]] [--dns-zone ZONE]
+           [--backup] [--yes]
        gke_project.py cost --project ID
 """
 
@@ -50,6 +56,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -124,6 +131,13 @@ CALLER_ACCOUNT_ROLES = ("roles/iam.serviceAccountAdmin", "roles/iam.securityAdmi
 # this role on a managed zone, and it holds the zone's change, record set and IAM policy
 # permissions.
 DNS_ROLE = "roles/dns.admin"
+# Backup for GKE: the operator always lists backup plans and backups, so that the cost
+# check and a removal can show that none is left, and manages them only for a deployment
+# with backups.
+BACKUP_SERVICE = "gkebackup.googleapis.com"
+BACKUP_API = f"https://{BACKUP_SERVICE}/v1"
+BACKUP_VIEWER = "roles/gkebackup.viewer"
+BACKUP_ADMIN = "roles/gkebackup.admin"
 # Setting a managed zone's IAM policy needs dns.managedZones.setIamPolicy.
 CALLER_ZONE_ROLES = (DNS_ROLE, "roles/iam.securityAdmin")
 THRESHOLDS = (0.25, 0.5, 0.8, 1.0)
@@ -147,6 +161,11 @@ ADDRESS_RESERVED = 0.01
 ADDRESS_IN_USE = 0.005
 FORWARDING_RULE_FIRST_FIVE = 0.025
 FORWARDING_RULE_ADDITIONAL = 0.01
+# Backup for GKE, read on December 17, 2026 from
+# https://cloud.google.com/kubernetes-engine/pricing#backup-for-gke: each namespace of a
+# plan's latest backup per month, and each GiB of stored backups per month.
+BACKUP_NAMESPACE_PER_MONTH = 9.00
+BACKUP_STORAGE_PER_GB_MONTH = 0.045
 
 
 class SetupError(Exception):
@@ -244,23 +263,29 @@ def google_api(
     tokens: list[str] = []
 
     def call(method: str, url: str, body: dict[str, Any] | None = None) -> Any:  # noqa: ANN401
-        # One token serves the whole run, which takes less than the token's lifetime.
-        if not tokens:
-            tokens.append(gcloud.output("auth", "print-access-token").strip())
-        headers = {"Authorization": f"Bearer {tokens[0]}", "x-goog-user-project": project}
-        data = None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            data = json.dumps(body).encode()
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with opener(request, timeout=60) as response:
-                return _parse(response.read().decode(), f"{method} {url}")
-        except urllib.error.HTTPError as error:
-            answer = error.read().decode(errors="replace")[:2000]
-            raise SetupError(f"{method} {url} answered {error.code}: {answer}") from None
-        except urllib.error.URLError as error:
-            raise SetupError(f"{method} {url} failed: {error.reason}") from None
+        # One token serves the calls of a run until it expires. A run that creates a
+        # cluster or waits for a removal outlives it, so a refused token is read again once.
+        for attempt in range(2):
+            if not tokens:
+                tokens.append(gcloud.output("auth", "print-access-token").strip())
+            headers = {"Authorization": f"Bearer {tokens[0]}", "x-goog-user-project": project}
+            data = None
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                data = json.dumps(body).encode()
+            request = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with opener(request, timeout=60) as response:
+                    return _parse(response.read().decode(), f"{method} {url}")
+            except urllib.error.HTTPError as error:
+                if error.code == 401 and attempt == 0:
+                    tokens.clear()
+                    continue
+                answer = error.read().decode(errors="replace")[:2000]
+                raise SetupError(f"{method} {url} answered {error.code}: {answer}") from None
+            except urllib.error.URLError as error:
+                raise SetupError(f"{method} {url} failed: {error.reason}") from None
+        raise AssertionError("unreachable")
 
     return call
 
@@ -272,6 +297,9 @@ def _list_all(api: Api, url: str, key: str) -> list[dict[str, Any]]:
     while True:
         separator = "&" if "?" in url else "?"
         page = api("GET", f"{url}{separator}pageToken={token}" if token else url, None) or {}
+        if page.get("unreachable"):
+            # A listing across locations names those it could not read.
+            raise SetupError(f"GET {url} could not read {', '.join(page['unreachable'])}")
         items.extend(page.get(key, []))
         token = page.get("nextPageToken", "")
         if not token:
@@ -362,6 +390,8 @@ class Options:
     new_key: bool = False
     yes: bool = False
     dns_zone: str | None = None
+    # Whether the operator manages backups and restores of Backup for GKE.
+    backup: bool = False
 
 
 @dataclass
@@ -393,6 +423,8 @@ class Survey:
     zone_grants: list[Grant] = field(default_factory=list)
     # Project roles of the operator that a zone-level grant replaces.
     project_removals: list[Grant] = field(default_factory=list)
+    # The operator's management of Backup for GKE, which a setup without --backup removes.
+    backup_removals: list[Grant] = field(default_factory=list)
 
 
 def _function_hash(arguments: list[str]) -> str:
@@ -631,13 +663,20 @@ class Setup:
     def _plan(self, survey: Survey) -> None:
         options, project = self.options, self.project
         limit = options.budget is not None
-        wanted = [*BASE_APIS, *(LIMIT_APIS if limit else ())]
+        backup = (BACKUP_SERVICE,) if options.backup else ()
+        wanted = [*BASE_APIS, *(LIMIT_APIS if limit else ()), *backup]
         survey.apis = [api for api in wanted if api not in survey.enabled]
         names = [OPERATOR, *((LIMIT, LIMIT_BUILD) if limit else ())]
         survey.new_accounts = [name for name in names if name not in survey.accounts]
         operator = f"serviceAccount:{self.operator}"
         grants = [Grant(operator, role) for role in OPERATOR_ROLES]
         grants.append(Grant(operator, IAM_ADMIN, IAM_ADMIN_CONDITION))
+        grants.append(Grant(operator, BACKUP_VIEWER))
+        manage = Grant(operator, BACKUP_ADMIN)
+        if options.backup:
+            grants.append(manage)
+        elif _holds(survey.policy, manage):
+            survey.backup_removals = [manage]
         account_grants: list[tuple[str, Grant]] = []
         if options.encrypt_to is None:
             account_grants.append((OPERATOR, Grant(survey.member, TOKEN_CREATOR)))
@@ -726,6 +765,11 @@ class Setup:
         changes.extend(
             f"remove {grant.role} of {grant.member} on the project, which the zone grant replaces"
             for grant in survey.project_removals
+        )
+        changes.extend(
+            f"remove {grant.role} of {grant.member} on the project, which only a deployment "
+            "with backups needs (--backup)"
+            for grant in survey.backup_removals
         )
         if survey.bucket is None:
             changes.append(f"create the state bucket {self.bucket} in {REGION}")
@@ -852,7 +896,7 @@ class Setup:
         for grant in survey.zone_grants:
             self._grant_on_zone(grant)
         # The project binding goes only after the zone grant is in place.
-        for grant in survey.project_removals:
+        for grant in [*survey.project_removals, *survey.backup_removals]:
             self.gcloud.output(
                 "projects",
                 "remove-iam-policy-binding",
@@ -1189,12 +1233,113 @@ def _in_region(location: str) -> bool:
     return location == REGION or location.startswith(f"{REGION}-")
 
 
+def timestamp(text: object) -> datetime | None:
+    """Return the time of an RFC 3339 timestamp of a Google API, or None without one."""
+    found = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z", str(text or ""))
+    return datetime.fromisoformat(found[1]).replace(tzinfo=UTC) if found else None
+
+
+def _cron_field(field: str, low: int, high: int) -> set[int] | None:
+    """Return the values of one cron field of numbers, lists, ranges and steps."""
+    values: set[int] = set()
+    for part in field.split(","):
+        found = re.fullmatch(r"(\*|\d+(?:-\d+)?)(?:/(\d+))?", part)
+        if found is None:
+            return None
+        first, _, last = found[1].partition("-")
+        start = low if first == "*" else int(first)
+        # A single number with a step runs to the end of the field.
+        end = high if first == "*" or (found[2] and not last) else int(last or first)
+        step = int(found[2] or 1)
+        if step < 1 or start < low or end > high or start > end:
+            return None
+        values.update(range(start, end + 1, step))
+    return values
+
+
+def scheduled_times(schedule: str, since: datetime, until: datetime, limit: int = 2) -> int | None:
+    """Count the times of a cron schedule after ``since`` up to ``until``, at most ``limit``.
+
+    The schedule has five fields in UTC, as Backup for GKE takes it. A day matches when
+    the day of the month and the day of the week both match, or either of them when both
+    are restricted. Return None for a schedule that is not of numbers, lists, ranges and
+    steps.
+    """
+    fields = schedule.split()
+    bounds = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+    if len(fields) != len(bounds):
+        return None
+    parsed = [
+        _cron_field(field, low, high) for field, (low, high) in zip(fields, bounds, strict=True)
+    ]
+    if any(values is None for values in parsed):
+        return None
+    minutes, hours, days, months, weekdays = (values or set() for values in parsed)
+    restricted = fields[2] != "*" and fields[4] != "*"
+    count = 0
+    moment = since.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    while moment <= until and count < limit:
+        # Python counts Monday as 0 and cron counts Sunday as 0 and as 7.
+        weekday = (moment.weekday() + 1) % 7
+        in_month = moment.day in days
+        in_week = weekday in weekdays or (weekday == 0 and 7 in weekdays)
+        day = (in_month or in_week) if restricted else (in_month and in_week)
+        if not (moment.month in months and day):
+            moment = (moment + timedelta(days=1)).replace(hour=0, minute=0)
+        elif moment.hour not in hours:
+            moment = (moment + timedelta(hours=1)).replace(minute=0)
+        else:
+            count += moment.minute in minutes
+            moment += timedelta(minutes=1)
+    return count
+
+
+def plan_state(plan: dict[str, Any], now: datetime) -> list[str]:
+    """Describe a backup plan: its state, schedule and backups, and what needs attention."""
+    name = _basename(str(plan.get("name", "")))
+    schedule = plan.get("backupSchedule") or {}
+    cron = str(schedule.get("cronSchedule") or "")
+    backups = plan.get("backups") or []
+    last = timestamp(plan.get("lastSuccessfulBackupTime"))
+    lines = [
+        f"Backup plan {name}: state {plan.get('state', 'unknown')}, "
+        f"schedule {cron or 'none'}, {len(backups)} backup{'s' if len(backups) != 1 else ''}, "
+        f"last successful backup {last.isoformat() if last else 'none'}."
+    ]
+    if plan.get("stateReason"):
+        lines.append(f"  State reason: {plan['stateReason']}")
+    # The newest backups by name, as a restore takes them.
+    newest = sorted(backups, key=lambda backup: str(backup.get("createTime", "")), reverse=True)
+    for backup in newest[:3]:
+        lines.append(
+            f"  {_basename(str(backup.get('name', '')))}: {backup.get('state', 'unknown')}, "
+            f"completed {backup.get('completeTime', 'not yet')}"
+        )
+    if plan.get("deactivated"):
+        lines.append("  WARNING: the plan is deactivated and takes no backup.")
+    elif schedule.get("paused"):
+        lines.append("  WARNING: the schedule is paused, so no scheduled backup is taken.")
+    elif cron:
+        # A plan without a successful backup counts from its creation.
+        since = last or timestamp(plan.get("createTime"))
+        missed = None if since is None else scheduled_times(cron, since, now)
+        if missed is None:
+            lines.append("  The schedule could not be compared with the last successful backup.")
+        elif missed >= 2:
+            lines.append(
+                "  WARNING: no backup succeeded since the last two scheduled times; see the "
+                "plan's backups and their state reasons."
+            )
+    return lines
+
+
 def estimate(
     clusters: list[dict[str, Any]],
     instances: list[dict[str, Any]],
     disks: list[dict[str, Any]],
     addresses: list[dict[str, Any]],
     rules: list[dict[str, Any]],
+    plans: Iterable[dict[str, Any]] = (),
 ) -> list[Item]:
     """Return each resource with its estimated cost per hour from the price table."""
     items: list[Item] = []
@@ -1267,6 +1412,32 @@ def estimate(
             price = FORWARDING_RULE_FIRST_FIVE if priced < 5 else FORWARDING_RULE_ADDITIONAL
             priced += 1
         items.append(Item(f"Forwarding rule {rule.get('name', '')} ({region})", price))
+    for plan in plans:
+        name = _basename(str(plan.get("name", "")))
+        location = str(plan.get("name", "")).split("/locations/")[-1].split("/")[0]
+        # The fee counts the namespaces of the plan's latest backup; a deactivated plan
+        # is not charged.
+        namespaces = int(plan.get("protectedNamespaceCount") or 0)
+        fee = None if not _in_region(location) else 0.0
+        if fee is not None and not plan.get("deactivated"):
+            fee = namespaces * BACKUP_NAMESPACE_PER_MONTH / HOURS_PER_MONTH
+        items.append(
+            Item(
+                f"Backup plan {name} ({location}, {namespaces} "
+                f"namespace{'s' if namespaces != 1 else ''} in its latest backup)",
+                fee,
+            )
+        )
+        backups = plan.get("backups") or []
+        stored = sum(int(backup.get("sizeBytes") or 0) for backup in backups) / 2**30
+        storage = None if fee is None else stored * BACKUP_STORAGE_PER_GB_MONTH / HOURS_PER_MONTH
+        items.append(
+            Item(
+                f"  {len(backups)} backup{'s' if len(backups) != 1 else ''} of {name}, "
+                f"{stored:.2f} GiB stored",
+                storage,
+            )
+        )
     return items
 
 
@@ -1307,10 +1478,29 @@ class Inventory:
     disks: list[dict[str, Any]]
     addresses: list[dict[str, Any]]
     rules: list[dict[str, Any]]
+    # The backup plans of Backup for GKE in every location, each with its "backups".
+    plans: list[dict[str, Any]] = field(default_factory=list)
 
 
-def inventory(project: str, gcloud: Gcloud) -> Inventory:
-    """List the clusters, VMs, disks, addresses and forwarding rules of a project."""
+def backup_plans(project: str, api: Api) -> list[dict[str, Any]]:
+    """List the backup plans of a project in every location, each with its backups."""
+    try:
+        plans = _list_all(
+            api, f"{BACKUP_API}/projects/{project}/locations/-/backupPlans", "backupPlans"
+        )
+        for plan in plans:
+            plan["backups"] = _list_all(api, f"{BACKUP_API}/{plan['name']}/backups", "backups")
+    except SetupError as error:
+        raise SetupError(
+            f"{error}\nThe backup plans of Backup for GKE could not be listed, so nothing shows "
+            f"whether one is left. gke_project.py setup grants {OPERATOR} {BACKUP_VIEWER}, "
+            "which lists them."
+        ) from None
+    return plans
+
+
+def inventory(project: str, gcloud: Gcloud, api: Api) -> Inventory:
+    """List the billable resources of a project: compute, addresses and backups."""
     enabled = set(
         gcloud.output(
             "services", "list", "--enabled", f"--project={project}", "--format=value(config.name)"
@@ -1325,27 +1515,37 @@ def inventory(project: str, gcloud: Gcloud) -> Inventory:
         if "compute.googleapis.com" in enabled:
             found = gcloud.json("compute", kind, "list", f"--project={project}") or []
         listed[kind] = found
+    # Without the API, the project holds no backup plan.
+    plans = backup_plans(project, api) if BACKUP_SERVICE in enabled else []
     return Inventory(
         clusters,
         listed["instances"],
         listed["disks"],
         listed["addresses"],
         listed["forwarding-rules"],
+        plans,
     )
 
 
 def cost(
     project: str,
     gcloud: Gcloud,
+    api: Api,
     out: Callable[[str], None] = print,
     found: Inventory | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> int:
     """Print the project's resources with their estimated cost; change nothing."""
     if found is None:
-        found = inventory(project, gcloud)
-    items = estimate(found.clusters, found.instances, found.disks, found.addresses, found.rules)
+        found = inventory(project, gcloud, api)
+    items = estimate(
+        found.clusters, found.instances, found.disks, found.addresses, found.rules, found.plans
+    )
     out(f"Resources in {project} with their estimated cost in USD per hour:")
     report(items, out)
+    for plan in found.plans:
+        for described in plan_state(plan, now()):
+            out(described)
     line = latest_cost(gcloud, project)
     out(
         f"Spend limit function, {line}"
@@ -1431,6 +1631,11 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
     setup.add_argument(
         "--new-key", action="store_true", help="replace the existing keys with a new one"
     )
+    setup.add_argument(
+        "--backup",
+        action="store_true",
+        help="let the operator manage Backup for GKE, for a deployment with backups",
+    )
     setup.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     checked = commands.add_parser("cost", help=cost.__doc__)
     checked.add_argument("--project", required=True, type=project_id)
@@ -1449,19 +1654,20 @@ def main(argv: Iterable[str] | None = None) -> int:
     arguments = parse(argv)
     gcloud = Gcloud(run_command)
     try:
+        api = google_api(arguments.project, gcloud)
         if arguments.command == "cost":
-            return cost(arguments.project, gcloud)
+            return cost(arguments.project, gcloud, api)
         options = Options(
             project=arguments.project,
             budget=None if arguments.no_budget else arguments.budget,
             alert_email=arguments.alert_email,
             dns_zone=arguments.dns_zone,
+            backup=arguments.backup,
             encrypt_to=arguments.encrypt_to,
             output=arguments.output,
             new_key=arguments.new_key,
             yes=arguments.yes,
         )
-        api = google_api(arguments.project, gcloud)
         return Setup(options, gcloud, api, ask).run()
     except SetupError as error:
         print(f"gke_project: {error}", file=sys.stderr)
