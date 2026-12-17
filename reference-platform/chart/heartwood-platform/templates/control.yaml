@@ -123,7 +123,11 @@ data:
 # service's operations, projections and launch contexts instead of their subjects.
 # Replacing it renames every researcher, so records and sessions under the earlier
 # names do not match them. An existing Secret keeps its value on upgrade, and
-# uninstalling the chart leaves it in place.
+# uninstalling the chart leaves it in place. The identifiers also follow from the issuer,
+# which the Secret records, and an installation with another issuer is refused.
+{{- with lookup "v1" "Secret" .Release.Namespace "heartwood-researcher-ids" }}
+{{- include "heartwood.recordedIssuer" (dict "context" $ "recorded" (get (.metadata.annotations | default dict) "heartwood.platform/issuer")) }}
+{{- end }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -131,6 +135,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   annotations:
     helm.sh/resource-policy: keep
+    heartwood.platform/issuer: {{ include "heartwood.issuer" . | quote }}
   labels:
     {{- include "heartwood.labels" . | nindent 4 }}
 type: Opaque
