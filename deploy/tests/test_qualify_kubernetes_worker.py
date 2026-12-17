@@ -34,6 +34,15 @@ _SCHEDULING_EVENTS = [
 ]  # fmt: skip
 
 
+_KIND_VERSION = '{"serverVersion": {"gitVersion": "v1.33.1"}}'
+
+
+def _arguments(output: Path, **changes: object) -> argparse.Namespace:
+    """The arguments of a run on the kind cluster ``test``."""
+    fields = {"context": "kind-test", "output": output, "runtime_manifests": None, "run_id": None}
+    return argparse.Namespace(**{**fields, **changes})
+
+
 @pytest.fixture
 def qualifier(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     script = Path(__file__).resolve().parents[1] / "qualify-kubernetes-worker.py"
@@ -69,6 +78,8 @@ def test_failed_launch_still_deletes_the_session(
     events: list[str] = []
 
     def output(arguments: list[str], **_options: object) -> str:
+        if arguments[3:] == ["version", "--output=json"]:
+            return _KIND_VERSION
         if arguments[0] == "kubectl":
             assert "--for=delete" not in arguments
             if "--wait=false" in arguments:
@@ -87,7 +98,7 @@ def test_failed_launch_still_deletes_the_session(
     monkeypatch.setattr(qualifier, "_output", output)
     monkeypatch.setattr(qualifier, "_launch", launch)
     with pytest.raises(reported_error, match="synthetic launch failure"):
-        qualifier.run(argparse.Namespace(cluster="test", output=tmp_path))
+        qualifier.run(_arguments(tmp_path))
 
     assert events == [
         "session.launch",
@@ -119,6 +130,8 @@ def test_interrupted_cleanup_propagates_after_running_cases(
         return {"namespace": "test-session", "gateway_service_account": "hw-gw-test"}
 
     def output(arguments: list[str], **options: object) -> str:
+        if arguments[3:] == ["version", "--output=json"]:
+            return _KIND_VERSION
         if arguments == _WAIT_FOR_GATEWAY:
             events.append("gateway ready")
         if arguments == _SCHEDULING_EVENTS:
@@ -139,7 +152,7 @@ def test_interrupted_cleanup_propagates_after_running_cases(
     monkeypatch.setattr(qualifier, "_cluster_record", lambda *_args: {})
     monkeypatch.setattr(qualifier.subprocess, "run", run)
     with pytest.raises(KeyboardInterrupt, match="synthetic cleanup interruption"):
-        qualifier.run(argparse.Namespace(cluster="test", output=tmp_path))
+        qualifier.run(_arguments(tmp_path))
     assert events == [
         "session.launch",
         "gateway ready",
@@ -180,6 +193,8 @@ def test_failed_gateway_wait_still_deletes_the_session(
     }  # fmt: skip
 
     def output(arguments: list[str], **options: object) -> str:
+        if arguments[3:] == ["version", "--output=json"]:
+            return _KIND_VERSION
         if arguments == _WAIT_FOR_GATEWAY:
             events.append("gateway wait")
             raise wait_error
@@ -211,7 +226,7 @@ def test_failed_gateway_wait_still_deletes_the_session(
         qualifier, "_fixture_objects", lambda *_args: pytest.fail("fixture started")
     )
     with pytest.raises(subprocess.CalledProcessError) as raised:
-        qualifier.run(argparse.Namespace(cluster="test", output=tmp_path))
+        qualifier.run(_arguments(tmp_path))
     assert raised.value is wait_error
     assert events == [
         "session.launch",
@@ -257,3 +272,298 @@ def test_a_missing_session_counts_as_deleted(
     else:
         with pytest.raises(RuntimeError, match=f"answered {status}"):
             qualifier._launch(None, kind)
+
+
+_GKE_VERSION = '{"serverVersion": {"gitVersion": "v1.36.4-gke.1469000"}}'
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{}, {"run_id": 7}, {"runtime_manifests": Path("inventory.json")}],
+    ids=["neither", "without-inventory", "without-run"],
+)
+def test_a_gke_run_needs_an_attended_run_and_an_inventory(
+    qualifier: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    changes: dict[str, object],
+) -> None:
+    (tmp_path / "images.json").write_text('{"image_references": {"controller": "test-image"}}')
+    (tmp_path / "inventory.json").write_text("{}")
+    if "runtime_manifests" in changes:
+        changes["runtime_manifests"] = tmp_path / "inventory.json"
+    requests: list[list[str]] = []
+
+    def output(arguments: list[str], **_options: object) -> str:
+        requests.append(arguments)
+        assert arguments == ["kubectl", "--context", "gke-test", "version", "--output=json"]
+        return _GKE_VERSION
+
+    monkeypatch.setattr(qualifier, "_output", output)
+    monkeypatch.setattr(qualifier, "_launch", lambda *_args: pytest.fail("session launched"))
+    with pytest.raises(SystemExit, match="--run-id and --runtime-manifests"):
+        qualifier.run(_arguments(tmp_path, context="gke-test", **changes))
+    assert len(requests) == 1
+
+
+class _Stop(BaseException):
+    """Ends a run after its cases, before its evidence is written."""
+
+
+def test_an_attended_run_names_its_run_and_directory_in_the_controller(
+    qualifier: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "images.json").write_text('{"image_references": {"controller": "test-image"}}')
+    (tmp_path / "inventory.json").write_text('{"node": {}}')
+    commit = "a" * 40
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w"):
+        pass
+    commands: list[list[str]] = []
+    attended: list[dict[str, str]] = []
+
+    def output(arguments: list[str], **_options: object) -> str:
+        commands.append(arguments)
+        if arguments[3:] == ["version", "--output=json"]:
+            return _GKE_VERSION
+        if arguments[-2:] == ["rev-parse", "HEAD"]:
+            return commit + "\n"
+        if arguments[-1] == "--porcelain":
+            return ""
+        return "{}"
+
+    def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[bytes]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=archive.getvalue())
+
+    def fixture(
+        _cluster: object, _launched: object, built: dict[str, object], env: dict[str, str]
+    ) -> None:
+        assert built["runtime_manifests"] == {"node": {}}
+        attended.append(env)
+
+    def remove(*_args: object, **_options: object) -> bool:
+        raise _Stop
+
+    monkeypatch.setattr(qualifier, "_output", output)
+    monkeypatch.setattr(
+        qualifier,
+        "_launch",
+        lambda _cluster, _kind: {"namespace": "hw-s-test", "gateway_service_account": "hw-gw-test"},
+    )
+    monkeypatch.setattr(qualifier, "_fixture_objects", fixture)
+    monkeypatch.setattr(qualifier, "_cluster_record", lambda *_args: {})
+    monkeypatch.setattr(qualifier, "_remove", remove)
+    monkeypatch.setattr(qualifier.subprocess, "run", run)
+    monkeypatch.setattr(qualifier, "_retain_scheduling_failures", lambda *_args: None)
+    with pytest.raises(_Stop):
+        qualifier.run(
+            _arguments(
+                tmp_path,
+                context="gke-test",
+                run_id=1765900000,
+                runtime_manifests=tmp_path / "inventory.json",
+            )
+        )
+    directory = "/qualification/output/1765900000.1"
+    assert attended == [
+        {
+            "GITHUB_RUN_ID": "1765900000",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": commit,
+            "HW_QUALIFICATION_OUTPUT": directory,
+        }
+    ]
+    controller = [
+        "kubectl", "--context", "gke-test", "exec", "--namespace", "heartwood-sessions",
+        "hw-qualification-controller", "--",
+    ]  # fmt: skip
+    created = commands.index(
+        [*controller, qualifier._PYTHON, "-I", "-c", qualifier._MAKE_DIRECTORY, directory]
+    )
+    (suite,) = [command for command in commands if "pytest" in command]
+    assert commands.index(suite) > created
+    assert suite[: len(controller)] == controller
+    assert "pythonpath=/opt/qualification /opt/qualification/tests" in suite
+    assert suite[suite.index("gke_session_receipt") - 1] == "-p"
+    assert f"--junitxml={directory}/junit.xml" in suite
+    (retained,) = [command for command in commands if "tar" in command]
+    assert f"--directory={directory}" in retained
+
+
+@pytest.mark.parametrize("text", ["0", "-1", "01", "1.5", "x", "1" * 20])
+def test_a_run_identifier_is_a_positive_integer(qualifier: ModuleType, text: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        qualifier._run_id(text)
+    assert qualifier._run_id("1765900000") == 1765900000
+
+
+class _FixtureCluster:
+    """Records the objects that the fixture applies."""
+
+    context = "gke-test"
+
+    def __init__(self) -> None:
+        self.applied: list[dict[str, object]] = []
+
+    def apply(self, *documents: dict[str, object]) -> None:
+        self.applied.extend(documents)
+
+    def kubectl(self, *_arguments: str) -> str:
+        return "synthetic-token"
+
+
+def test_the_control_plane_proxy_reaches_only_the_webhook_port(
+    qualifier: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    certificate = {"tls.crt": "certificate", "tls.key": "key", "ca.crt": "authority"}
+    monkeypatch.setattr(qualifier, "_provider_certificate", lambda *_args: certificate)
+    monkeypatch.setattr(qualifier, "_researcher_password", lambda *_args: "password")
+    cluster = _FixtureCluster()
+    launched = {
+        "namespace": "hw-s-test",
+        "session": "test",
+        "gateway_service_account": "hw-gw-test",
+        "openshell_endpoint": "https://openshell.hw-s-test.svc.cluster.local:8080",
+    }
+    references = dict.fromkeys(
+        [
+            *("controller", "worker", "gateway", "supervisor", "sandbox"),
+            *("symlink_workspace", "replacement_worker"),
+        ],
+        "registry.test/image@sha256:" + "1" * 64,
+    )
+    built = {"image_references": references, "worker_interpreter": "/usr/bin/python3"}
+    qualifier._fixture_objects(cluster, launched, built, {"GITHUB_RUN_ID": "9"})
+    (policy,) = [
+        item
+        for item in cluster.applied
+        if item["kind"] == "NetworkPolicy"
+        and item["metadata"]["name"] == "hw-qualification-provider"
+    ]
+    sources, proxy = policy["spec"]["ingress"]
+    assert {port["port"] for port in sources["ports"]} == {19671, 19672}
+    assert proxy == {
+        "from": [
+            {
+                "namespaceSelector": {
+                    "matchLabels": {"kubernetes.io/metadata.name": "kube-system"}
+                },
+                "podSelector": {"matchLabels": {"k8s-app": "konnectivity-agent"}},
+            }
+        ],
+        "ports": [{"protocol": "TCP", "port": 19674}],
+    }
+    (controller,) = [
+        item
+        for item in cluster.applied
+        if item["metadata"]["name"] == "hw-qualification-controller"
+    ]
+    env = {item["name"]: item["value"] for item in controller["spec"]["containers"][0]["env"]}
+    assert env["GITHUB_RUN_ID"] == "9"
+    assert env["HW_QUALIFICATION_OUTPUT"] == "/qualification/output"
+
+
+class _RecordCluster:
+    context = "gke-test"
+
+    def __init__(self, daemonsets: list[str]) -> None:
+        self.daemonsets = daemonsets
+
+    def json(self, *arguments: str) -> dict[str, object]:
+        kind = arguments[0]
+        if kind == "daemonsets":
+            return {
+                "items": [
+                    {
+                        "metadata": {"name": name},
+                        "spec": {"template": {"spec": {"containers": [{"image": f"{name}:1"}]}}},
+                    }
+                    for name in self.daemonsets
+                ]
+            }
+        if kind == "namespace":
+            return {"metadata": {"labels": {}}}
+        return {"items": []}
+
+    def kubectl(self, *_arguments: str) -> str:
+        return _GKE_VERSION
+
+
+@pytest.mark.parametrize(
+    ("daemonsets", "plugin"),
+    [
+        (["kube-proxy", "anetd"], "anetd:1"),
+        (["calico-node"], "calico-node:1"),
+        (["kube-proxy"], None),
+    ],
+    ids=["dataplane-v2", "calico", "none"],
+)
+def test_the_cluster_record_names_the_network_plugin_that_runs(
+    qualifier: ModuleType, daemonsets: list[str], plugin: str | None
+) -> None:
+    launched = {
+        "namespace": "hw-s-test",
+        "session": "test",
+        "launch_requests": 1,
+        "namespace_uid": "uid",
+        "kube_system_uid": "system",
+        "gateway_service_account": "hw-gw-test",
+    }
+    cluster = _RecordCluster(daemonsets)
+    if plugin is None:
+        with pytest.raises(RuntimeError, match="no known NetworkPolicy plugin"):
+            qualifier._cluster_record(cluster, launched)
+        return
+    record = qualifier._cluster_record(cluster, launched)
+    assert record["network_plugin"] == plugin
+    assert record["cluster"] == "gke-test"
+    assert record["kubernetes"] == "v1.36.4-gke.1469000"
+
+
+@pytest.mark.parametrize("matches", [True, False], ids=["same-image", "other-image"])
+def test_a_pushed_image_is_referenced_by_the_registry_digest_of_the_local_image(
+    qualifier: ModuleType, monkeypatch: pytest.MonkeyPatch, matches: bool
+) -> None:
+    image, digest = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    commands: list[list[str]] = []
+
+    def output(arguments: list[str], **_options: object) -> str:
+        commands.append(arguments)
+        return digest + "\n" if "imagetools" in arguments else ""
+
+    def identity(reference: str, architecture: str) -> dict[str, object]:
+        assert (reference, architecture) == (
+            f"registry.test/project/heartwood-worker@{digest}",
+            "amd64",
+        )
+        return {
+            "manifests": {digest: "{}"},
+            "config_id": image if matches else "sha256:" + "c" * 64,
+        }
+
+    monkeypatch.setattr(qualifier, "_output", output)
+    monkeypatch.setattr(qualifier, "registry_identity", identity)
+    tag = "registry.test/project/heartwood-worker:qualification-aaaaaaaaaaaa"
+    if matches:
+        assert (
+            qualifier._push(image, "registry.test/project", "heartwood-worker")
+            == f"registry.test/project/heartwood-worker@{digest}"
+        )
+    else:
+        with pytest.raises(RuntimeError, match="another image"):
+            qualifier._push(image, "registry.test/project", "heartwood-worker")
+    assert commands[:2] == [["docker", "tag", image, tag], ["docker", "push", tag]]
+
+
+def test_a_registry_run_keeps_the_chart_pins_of_the_gateway_build(qualifier: ModuleType) -> None:
+    root = Path(__file__).resolve().parents[2]
+    manifest = json.loads((root / "images/worker/candidate/gateway.json").read_text())
+    pinned = qualifier._chart_openshell_images(manifest)
+    assert pinned == {name: manifest["images"][name] for name in ("supervisor", "sandbox")}
+    other = {
+        **manifest,
+        "images": {**manifest["images"], "sandbox": "registry.test/sandbox@sha256:" + "0" * 64},
+    }
+    with pytest.raises(RuntimeError, match="other OpenShell images"):
+        qualifier._chart_openshell_images(other)

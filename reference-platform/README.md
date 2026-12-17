@@ -1647,7 +1647,7 @@ local_route_test=../tests/cluster/test_hosted_worker.py::test_a_stopped_local_ru
 (cd reference-platform/services && uv run pytest -c pyproject.toml ../tests/cluster \
   --ignore ../tests/cluster/test_end_to_end.py \
   --cluster-context kind-heartwood --staging-image "${worker}" -k "not ${local_route_test##*::}")
-python3 deploy/qualify-kubernetes-worker.py run --cluster heartwood \
+python3 deploy/qualify-kubernetes-worker.py run --context kind-heartwood \
   --output test-results/kubernetes-qualification/worker
 ```
 

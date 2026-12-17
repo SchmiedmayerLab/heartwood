@@ -2,19 +2,22 @@
 # SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
 # SPDX-License-Identifier: MIT
 
-"""Run the native-worker cases on the Kubernetes driver of a kind cluster.
+"""Run the native-worker cases on the Kubernetes driver of a cluster.
 
 `images` verifies the gateway artifacts, builds the gateway and controller images and the
 two derived worker images of the Docker qualification (a symbolic link workspace image and
-a replacement worker image), and checks that the symbolic link image's working directory is
-a link to `/workspace`. It pushes these images and the worker image to the cluster's
-registry, the replacement worker image into the worker's repository, and copies the
-supervisor and sandbox runtime images of the OpenShell release there under their digests.
+a replacement worker image) for Linux amd64, and checks that the symbolic link image's
+working directory is a link to `/workspace`. With --cluster it pushes these images and the
+worker image to the registry of that kind cluster, the replacement worker image into the
+worker's repository, and copies the supervisor and sandbox runtime images of the OpenShell
+release there under their digests. With --registry it pushes them below that registry and
+keeps the chart's pinned upstream supervisor and sandbox references.
 The platform chart is then installed with the references and the repository that `images`
 wrote to `images.json`.
-`run` launches one session through the platform's control service as its researcher, runs
-the cases in a pod that holds that session's gateway credentials beside the session's
-gateway pod, and retains the evidence.
+`run` launches one session through the platform's control service as its researcher on the
+cluster of --context, runs the cases in a pod that holds that session's gateway credentials
+beside the session's gateway pod, and retains the evidence. With --run-id the cases run as
+an attended run of that identifier, as a GKE cluster requires.
 """
 
 from __future__ import annotations
@@ -35,7 +38,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from qualification_evidence import (
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "reference-platform/tools"))
+
+from oci_identity import registry_identity  # noqa: E402
+from qualification_evidence import (  # noqa: E402
     DRILLS,
     KUBERNETES_CASES_NOT_RUN,
     KUBERNETES_PLATFORM_REQUIREMENTS,
@@ -48,7 +55,6 @@ from qualification_evidence import (
     write_checksums,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
 _SESSIONS = "heartwood-sessions"
 _PLATFORM = "heartwood-platform"
 _CONTROL = "https://heartwood-control.heartwood-platform.svc.cluster.local:8443"
@@ -69,6 +75,17 @@ _CONFLICT_WEBHOOK = "hw-qualification-delete-conflict"
 _CONFLICT_LABEL = "qualification.heartwood/delete-conflict"
 _CONFLICT_PORT = 19674
 _PYTHON = "/opt/heartwood/.venv/bin/python"
+_OUTPUT = "/qualification/output"
+# Creates an attended run's directory, which must not exist yet, for the controller only.
+_MAKE_DIRECTORY = "import os,sys;os.mkdir(sys.argv[1],0o700)"
+# Every image runs on Linux amd64 nodes, whatever the platform of the building host.
+_PLATFORM_FLAG = ("--platform", "linux/amd64")
+# The DaemonSets in kube-system of the network plugins that enforce NetworkPolicy: Calico
+# on kind, and Dataplane V2 or Cilium on GKE.
+_NETWORK_PLUGINS = ("calico-node", "anetd", "cilium")
+# GKE's control plane reaches pods through the konnectivity-agent pods in kube-system,
+# which carry this label.
+_CONTROL_PLANE_PROXY = {"k8s-app": "konnectivity-agent"}
 _SOURCES = (
     "deploy/qualify-kubernetes-worker.py",
     "deploy/qualify-native-worker.py",
@@ -184,15 +201,19 @@ def _output(arguments: list[str], *, stdin: str | None = None, timeout: int = 60
 
 
 class Cluster:
-    """Administrator access to the kind cluster, for what the platform would provide."""
+    """Administrator access to the cluster, for what the platform would provide."""
 
-    def __init__(self, name: str) -> None:
-        """Select the kubectl context that kind wrote for the cluster."""
-        self.name = name
+    def __init__(self, context: str) -> None:
+        """Select the cluster by its kubectl context."""
+        self.context = context
+
+    def command(self, *arguments: str) -> list[str]:
+        """Return a kubectl command line for the cluster."""
+        return ["kubectl", "--context", self.context, *arguments]
 
     def kubectl(self, *arguments: str, stdin: str | None = None) -> str:
         """Run one kubectl command and return its output."""
-        return _output(["kubectl", "--context", "kind-" + self.name, *arguments], stdin=stdin)
+        return _output(self.command(*arguments), stdin=stdin)
 
     def apply(self, *documents: dict[str, Any]) -> None:
         """Create or update objects."""
@@ -209,6 +230,45 @@ class Cluster:
 
 def _source_hashes(native: Any) -> dict[str, str]:  # noqa: ANN401
     return {name: native.digest(ROOT / name) for name in _SOURCES}
+
+
+def _push(image: str, registry: str, repository: str) -> str:
+    """Push a local image below a registry and return its reference by digest.
+
+    Docker's credentials authorize the push. The registry's manifest chain for the
+    pushed tag must name the local image: by its manifest digest on Docker's containerd
+    image store, or by its configuration digest on the classic image store.
+    """
+    tag = f"{registry}/{repository}:qualification-{image.removeprefix('sha256:')[:12]}"
+    _output(["docker", "tag", image, tag])
+    _output(["docker", "push", tag])
+    digest = _output(
+        ["docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", tag]
+    ).strip()
+    reference = f"{registry}/{repository}@{digest}"
+    pushed = registry_identity(reference, "amd64")
+    if image not in {*pushed["manifests"], pushed["config_id"]}:
+        raise RuntimeError(f"The registry holds another image than {image} under {tag}")
+    return reference
+
+
+def _chart_openshell_images(manifest: dict[str, Any]) -> dict[str, str]:
+    """Return the supervisor and sandbox references that the chart pins upstream.
+
+    Without images.openshellRepository a session's sandbox gateway runs these references,
+    so they must be the images of the verified gateway build.
+    """
+    listed = json.loads(
+        (
+            ROOT / "reference-platform/chart/heartwood-platform/files/openshell-session.json"
+        ).read_text()
+    )["items"]
+    (config,) = [item for item in listed if item["metadata"]["name"] == "openshell-config"]
+    driver = tomllib.loads(config["data"]["gateway.toml"])["openshell"]["drivers"]["kubernetes"]
+    pinned = {"supervisor": driver["supervisor_image"], "sandbox": driver["sandbox_runtime_image"]}
+    if pinned != {name: manifest["images"][name] for name in pinned}:
+        raise RuntimeError("The chart pins other OpenShell images than the gateway build")
+    return pinned
 
 
 def images(arguments: argparse.Namespace) -> None:
@@ -240,6 +300,7 @@ def images(arguments: argparse.Namespace) -> None:
             "buildx",
             "build",
             "--load",
+            *_PLATFORM_FLAG,
             "--file",
             str(ROOT / "images/worker/candidate/kubernetes-controller.Dockerfile"),
             "--build-arg",
@@ -266,6 +327,7 @@ def images(arguments: argparse.Namespace) -> None:
                 "buildx",
                 "build",
                 "--load",
+                *_PLATFORM_FLAG,
                 "--network",
                 "none",
                 "--file",
@@ -286,6 +348,7 @@ def images(arguments: argparse.Namespace) -> None:
             "docker",
             "run",
             "--rm",
+            *_PLATFORM_FLAG,
             "--network",
             "none",
             "--read-only",
@@ -307,6 +370,7 @@ def images(arguments: argparse.Namespace) -> None:
             "docker",
             "run",
             "--rm",
+            *_PLATFORM_FLAG,
             "--network",
             "none",
             "--read-only",
@@ -334,6 +398,9 @@ def images(arguments: argparse.Namespace) -> None:
         if name in published:
             references[name] = published[name]
             continue
+        if arguments.registry:
+            references[name] = _push(identifiers[name], arguments.registry, repository)
+            continue
         # The registry names a repository after the image, so each image gets its own tag.
         tag = f"{repository}:qualification-{identifiers[name].removeprefix('sha256:')[:12]}"
         native.run(["docker", "tag", identifiers[name], tag])
@@ -349,24 +416,31 @@ def images(arguments: argparse.Namespace) -> None:
                 *transport, arguments.cluster, tag,
             ]
         ).strip()  # fmt: skip
-    # The supervisor and sandbox runtime images of the OpenShell release, copied under their
-    # digests, so the cluster pulls every image of a worker from its own registry.
-    for name in ("supervisor", "sandbox"):
-        references[name] = _output(
-            [
-                "bash",
-                str(ROOT / "reference-platform/cluster/push-image.sh"),
-                arguments.cluster,
-                manifest["images"][name],
-                "openshell/" + name,
-            ]
-        ).strip()
+    if arguments.registry:
+        # The cluster pulls the supervisor and sandbox runtime images from their upstream
+        # registry under the digests that the chart pins.
+        references.update(_chart_openshell_images(manifest))
+    else:
+        # The supervisor and sandbox runtime images of the OpenShell release, copied under
+        # their digests, so the kind cluster pulls every image of a worker from its own
+        # registry.
+        for name in ("supervisor", "sandbox"):
+            references[name] = _output(
+                [
+                    "bash",
+                    str(ROOT / "reference-platform/cluster/push-image.sh"),
+                    arguments.cluster,
+                    manifest["images"][name],
+                    "openshell/" + name,
+                ]
+            ).strip()
     (output / "images.json").write_text(
         json.dumps(
             {
                 "started_at": started_at,
                 "invocation": {
                     "cluster": arguments.cluster,
+                    "registry": arguments.registry,
                     "worker_image": arguments.worker_image,
                     "runtime_image": arguments.runtime_image,
                     "gateway_artifacts": str(artifacts),
@@ -374,8 +448,13 @@ def images(arguments: argparse.Namespace) -> None:
                 "qualification_sources": sources,
                 "images": identifiers,
                 "image_references": references,
-                # The value of the chart's images.openshellRepository.
-                "openshell_repository": references["supervisor"].rpartition("/supervisor@")[0],
+                # The value of the chart's images.openshellRepository, empty for the
+                # chart's upstream references.
+                "openshell_repository": (
+                    ""
+                    if arguments.registry
+                    else references["supervisor"].rpartition("/supervisor@")[0]
+                ),
                 "image_sources": image_sources,
                 "gateway_build": record,
                 "worker_interpreter": interpreter,
@@ -587,8 +666,17 @@ def _researcher_password(cluster: Cluster) -> str:
     return base64.b64decode(secret["data"][_USERNAME]).decode()
 
 
-def _fixture_objects(cluster: Cluster, launched: dict[str, Any], built: dict[str, Any]) -> None:
-    """Create the controller pod and what only the qualification adds around a session."""
+def _fixture_objects(
+    cluster: Cluster,
+    launched: dict[str, Any],
+    built: dict[str, Any],
+    attended: dict[str, str],
+) -> None:
+    """Create the controller pod and what only the qualification adds around a session.
+
+    ``attended`` holds the controller's environment of an attended run, which names the
+    run, its commit and the output directory of the cases.
+    """
     namespace, session = launched["namespace"], launched["session"]
     host = f"{_PROVIDER}.{_SESSIONS}.svc.cluster.local"
     rbac = "rbac.authorization.k8s.io"
@@ -685,7 +773,9 @@ def _fixture_objects(cluster: Cluster, launched: dict[str, Any], built: dict[str
         # API server admits the deletion when the controller does not answer, so the
         # case fails on the missing conflict rather than leaving a resource behind. The
         # kind cluster's API server runs on the controller pod's node, and Calico admits
-        # connections from a pod's own node, so the controller's ingress policy admits it.
+        # connections from a pod's own node; GKE's API server connects through the
+        # konnectivity-agent pods, which the controller's ingress policy admits to the
+        # webhook port alone.
         {
             "apiVersion": "admissionregistration.k8s.io/v1",
             "kind": "ValidatingWebhookConfiguration",
@@ -737,7 +827,18 @@ def _fixture_objects(cluster: Cluster, launched: dict[str, Any], built: dict[str
                             {"protocol": "TCP", "port": 19671},
                             {"protocol": "TCP", "port": 19672},
                         ],
-                    }
+                    },
+                    {
+                        "from": [
+                            {
+                                "namespaceSelector": {
+                                    "matchLabels": {"kubernetes.io/metadata.name": "kube-system"}
+                                },
+                                "podSelector": {"matchLabels": _CONTROL_PLANE_PROXY},
+                            }
+                        ],
+                        "ports": [{"protocol": "TCP", "port": _CONFLICT_PORT}],
+                    },
                 ],
             },
         },
@@ -752,7 +853,7 @@ def _fixture_objects(cluster: Cluster, launched: dict[str, Any], built: dict[str
             env=[
                 {"name": name, "value": value}
                 for name, value in {
-                    "HW_QUALIFICATION_OUTPUT": "/qualification/output",
+                    "HW_QUALIFICATION_OUTPUT": _OUTPUT,
                     "HW_SESSION_NAMESPACE": namespace,
                     **(
                         {"HW_RUNTIME_MANIFESTS": json.dumps(built["runtime_manifests"])}
@@ -770,6 +871,7 @@ def _fixture_objects(cluster: Cluster, launched: dict[str, Any], built: dict[str
                     "HW_WORKER_INTERPRETER": built["worker_interpreter"],
                     "OPENHANDS_SUPPRESS_BANNER": "1",
                     "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+                    **attended,
                 }.items()
             ],
             volumeMounts=[
@@ -814,7 +916,13 @@ def _fixture_objects(cluster: Cluster, launched: dict[str, Any], built: dict[str
 def _cluster_record(cluster: Cluster, launched: dict[str, Any]) -> dict[str, Any]:
     """Describe the cluster and the session namespace the cases ran in."""
     nodes = cluster.json("nodes")["items"]
-    plugin = cluster.json("daemonset", "calico-node", "--namespace=kube-system")
+    plugins = [
+        item
+        for item in cluster.json("daemonsets", "--namespace=kube-system")["items"]
+        if item["metadata"]["name"] in _NETWORK_PLUGINS
+    ]
+    if not plugins:
+        raise RuntimeError("The cluster runs no known NetworkPolicy plugin")
     namespace = launched["namespace"]
     pulls = [
         {"object": event["involvedObject"]["name"], "message": event["message"]}
@@ -822,11 +930,11 @@ def _cluster_record(cluster: Cluster, launched: dict[str, Any]) -> dict[str, Any
         if event.get("reason") == "Pulled"
     ]
     return {
-        "cluster": cluster.name,
+        "cluster": cluster.context,
         "kubernetes": json.loads(cluster.kubectl("version", "--output=json"))["serverVersion"][
             "gitVersion"
         ],
-        "network_plugin": plugin["spec"]["template"]["spec"]["containers"][0]["image"],
+        "network_plugin": plugins[0]["spec"]["template"]["spec"]["containers"][0]["image"],
         "nodes": [
             {
                 "name": node["metadata"]["name"],
@@ -862,11 +970,10 @@ def _cluster_record(cluster: Cluster, launched: dict[str, Any]) -> dict[str, Any
 def _retain_scheduling_failures(cluster: Cluster, namespace: str, output: Path) -> None:
     """Record fixed scheduling causes before deleting the session namespace."""
     raw = _output(
-        [
-            "kubectl", "--context", "kind-" + cluster.name, "get", "events",
-            "--namespace", namespace, "--request-timeout=5s",
+        cluster.command(
+            "get", "events", "--namespace", namespace, "--request-timeout=5s",
             "--field-selector=reason=FailedScheduling", "--output=json",
-        ],
+        ),
         timeout=10,
     )  # fmt: skip
     records = []
@@ -945,9 +1052,16 @@ def run(arguments: argparse.Namespace) -> None:
     native = _native()
     output = arguments.output.resolve()
     built = json.loads((output / "images.json").read_text())
-    if getattr(arguments, "runtime_manifests", None):
+    if arguments.runtime_manifests:
         built["runtime_manifests"] = json.loads(arguments.runtime_manifests.read_text())
-    cluster = Cluster(arguments.cluster)
+    cluster = Cluster(arguments.context)
+    server = json.loads(cluster.kubectl("version", "--output=json"))["serverVersion"]
+    # The boundary case records the GKE inspection for one attended run, with the node
+    # image inventory that the cluster's admission uses.
+    if "-gke." in server["gitVersion"] and (
+        arguments.run_id is None or not arguments.runtime_manifests
+    ):
+        raise SystemExit("A GKE cluster needs --run-id and --runtime-manifests")
     host = json.loads(
         _output(
             [
@@ -963,6 +1077,17 @@ def run(arguments: argparse.Namespace) -> None:
         "commit": _output(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).strip(),
         "tree_clean": not _output(["git", "-C", str(ROOT), "status", "--porcelain"]).strip(),
     }
+    # An attended run writes its cases below a directory of its own, and the session
+    # receipt plugin records their completion there, as the GKE collector expects.
+    directory, attended = _OUTPUT, {}
+    if arguments.run_id is not None:
+        directory = f"{_OUTPUT}/{arguments.run_id}.1"
+        attended = {
+            "GITHUB_RUN_ID": str(arguments.run_id),
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": source["commit"],
+            "HW_QUALIFICATION_OUTPUT": directory,
+        }
     namespace = None
     launch_attempted = False
     completed = False
@@ -993,18 +1118,14 @@ def run(arguments: argparse.Namespace) -> None:
             "wait", "--namespace", _SESSIONS, "--for=condition=Ready", "--timeout=300s",
             f"pod/{launched['gateway_service_account']}",
         )  # fmt: skip
-        _fixture_objects(cluster, launched, built)
+        _fixture_objects(cluster, launched, built, attended)
+        controller = cluster.command("exec", "--namespace", _SESSIONS, _CONTROLLER, "--")
+        if attended:
+            _output([*controller, _PYTHON, "-I", "-c", _MAKE_DIRECTORY, directory])
         with (output / "qualification.log").open("w") as log:
             returncode = subprocess.run(
                 [
-                    "kubectl",
-                    "--context",
-                    "kind-" + cluster.name,
-                    "exec",
-                    "--namespace",
-                    _SESSIONS,
-                    _CONTROLLER,
-                    "--",
+                    *controller,
                     _PYTHON,
                     "-I",
                     "-B",
@@ -1012,12 +1133,20 @@ def run(arguments: argparse.Namespace) -> None:
                     "pytest",
                     "-o",
                     "addopts=",
-                    "-o",
-                    "pythonpath=/opt/qualification",
+                    *(
+                        [
+                            "-o",
+                            "pythonpath=/opt/qualification /opt/qualification/tests",
+                            "-p",
+                            "gke_session_receipt",
+                        ]
+                        if attended
+                        else ["-o", "pythonpath=/opt/qualification"]
+                    ),
                     "-p",
                     "no:cacheprovider",
                     "-v",
-                    "--junitxml=/qualification/output/junit.xml",
+                    f"--junitxml={directory}/junit.xml",
                     "/opt/qualification/tests/test_worker_kubernetes_integration.py",
                 ],
                 stdin=subprocess.DEVNULL,
@@ -1028,18 +1157,11 @@ def run(arguments: argparse.Namespace) -> None:
         # Private directories hold generated credentials and stay in the pod.
         archive = subprocess.run(
             [
-                "kubectl",
-                "--context",
-                "kind-" + cluster.name,
-                "exec",
-                "--namespace",
-                _SESSIONS,
-                _CONTROLLER,
-                "--",
+                *controller,
                 "tar",
                 "--create",
                 "--file=-",
-                "--directory=/qualification/output",
+                f"--directory={directory}",
                 "--exclude=private",
                 ".",
             ],
@@ -1089,7 +1211,12 @@ def run(arguments: argparse.Namespace) -> None:
         "source": source,
         "started_at": built["started_at"],
         "finished_at": native.timestamp(),
-        "invocation": {**built["invocation"], "output": str(output)},
+        "invocation": {
+            **built["invocation"],
+            "context": cluster.context,
+            "run_id": arguments.run_id,
+            "output": str(output),
+        },
         "requested_model_profile": None,
         "host": host,
         "cluster": {name: record.get(name) for name in ("kubernetes", "network_plugin", "nodes")},
@@ -1129,6 +1256,13 @@ def run(arguments: argparse.Namespace) -> None:
         )
 
 
+def _run_id(text: str) -> int:
+    """Parse an attended run's identifier, a positive integer without sign or padding."""
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", text):
+        raise argparse.ArgumentTypeError(f"not a positive run identifier: {text}")
+    return int(text)
+
+
 def main() -> None:
     """Prepare images or run the Kubernetes qualification."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1140,12 +1274,22 @@ def main() -> None:
     build.add_argument("--worker-image", required=True)
     build.add_argument("--runtime-image", required=True)
     build.add_argument("--gateway-artifacts", required=True, type=Path)
+    target = build.add_mutually_exclusive_group(required=True)
+    target.add_argument("--cluster", help="Push to the registry of this kind cluster")
+    target.add_argument(
+        "--registry", help="Push below this registry path, such as REGISTRY/PROJECT/REPOSITORY"
+    )
     build.set_defaults(function=images)
     execute = commands.add_parser("run", help=run.__doc__)
+    execute.add_argument("--context", required=True, help="kubectl context of the cluster")
     execute.add_argument("--runtime-manifests", type=Path)
+    execute.add_argument(
+        "--run-id",
+        type=_run_id,
+        help="Run the cases as the attended run of this positive identifier",
+    )
     execute.set_defaults(function=run)
     for command in (build, execute):
-        command.add_argument("--cluster", required=True, help="Name of the kind cluster")
         command.add_argument("--output", required=True, type=Path)
     selected = parser.parse_args()
     try:
