@@ -27,7 +27,7 @@ from heartwood.gateway import (
     specialist_review_lines,
 )
 from heartwood.gateway._gateway_activity import ActivityState, session_signals
-from heartwood.gateway._session_projection import projection_session_end
+from heartwood.gateway._session_projection import project_session_activity, projection_session_end
 from heartwood.schemas.execution import NativeTaskExecution
 from heartwood.session import EventKind, JsonValue, SessionEvent
 
@@ -2325,17 +2325,67 @@ def test_replacement_keeps_earlier_worker_usage_and_supersedes_its_unfinished_pl
 def test_revoked_worker_with_an_unsettled_run_reports_the_replacement_blocker() -> None:
     events = (
         _attempt_event(0, "attempt-1", "active"),
-        _event(1, EventKind.AGENT_LIFECYCLE_UPDATED, {"status": "running"}),
-        _attempt_event(2, "attempt-1", "fenced"),
+        _event(
+            1,
+            EventKind.TOOL_CALL_PROPOSED,
+            {
+                "tool_call_id": "call-1",
+                "tool_name": "terminal",
+                "kind": "terminal",
+                "risk": "medium",
+                "arguments": {"command": "sleep 600"},
+            },
+        ),
+        _confirmation_event(2, "group-1", "call-1", "terminal"),
+        _event(
+            3,
+            EventKind.APPROVAL_RECORDED,
+            {"group_id": "group-1", "decision": "approved", "tool_call_ids": ["call-1"]},
+        ),
+        _event(
+            4,
+            EventKind.CONFIRMATION_RESOLVED,
+            {"group_id": "group-1", "tool_call_id": "call-1", "decision": "approved"},
+        ),
+        _event(5, EventKind.AGENT_LIFECYCLE_UPDATED, {"status": "running"}),
+        _attempt_event(6, "attempt-1", "fenced"),
     )
-    assert project_session(events, session_id="session-1").researcher_notice is None
+    running = project_session(events, session_id="session-1")
+    assert running.researcher_notice is None
+    assert running.lifecycle.status == SessionLifecycle.RUNNING
+    assert running.actions[0].state == "running"
     projection = project_session(
-        (*events, _attempt_event(3, "attempt-1", "revoked")), session_id="session-1"
+        (*events, _attempt_event(7, "attempt-1", "revoked")), session_id="session-1"
     )
     notice = projection.researcher_notice
     assert notice is not None
     assert (notice.code, notice.tone) == ("worker-replacement-unavailable", "attention")
     assert "run did not settle" in notice.detail
+    # No worker continues the revoked worker's run: the turn reads as interrupted, its
+    # running action has an unknown outcome, and nothing offers to continue it.
+    assert projection.lifecycle.status == SessionLifecycle.ERROR
+    assert not projection.lifecycle.can_pause
+    assert not projection.lifecycle.can_steer
+    assert projection.researcher_status.code == "terminal-failure"
+    assert projection.actions[0].state == "outcome-unknown"
+    assert projection.actions[0].decision == "approved"
+    assert projection.available_commands == ()
+    assert project_session_activity((*events, _attempt_event(7, "attempt-1", "revoked")))[0] == (
+        SessionLifecycle.ERROR
+    )
+
+
+def test_a_revoked_worker_without_a_run_leaves_the_session_ready() -> None:
+    events = (
+        _attempt_event(0, "attempt-1", "active"),
+        _event(1, EventKind.AGENT_LIFECYCLE_UPDATED, {"status": "idle"}),
+        _attempt_event(2, "attempt-1", "fenced"),
+        _attempt_event(3, "attempt-1", "revoked"),
+    )
+    projection = project_session(events, session_id="session-1")
+    assert projection.researcher_notice is None
+    assert projection.lifecycle.status == SessionLifecycle.IDLE
+    assert projection.researcher_status.code == "ready"
 
 
 def test_the_session_end_notice_shows_from_its_notice_time_and_turns_final_near_the_end() -> None:
