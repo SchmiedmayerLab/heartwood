@@ -825,7 +825,12 @@ def _start_offline_controller(
                 )
                 raise ControllerCreatedError
 
-    cluster = SimpleNamespace(apply=apply, kubectl=lambda *_args: "fixture")
+    def kubectl(*arguments: str) -> str:
+        if arguments[:1] == ("version",):
+            return json.dumps({"serverVersion": {"gitVersion": "v1.33.1"}})
+        return "fixture"
+
+    cluster = SimpleNamespace(apply=apply, kubectl=kubectl)
     monkeypatch.setattr(runner, "Cluster", lambda _name: cluster)
     monkeypatch.setattr(runner, "_output", lambda _args: "{}")
     monkeypatch.setattr(runner, "_provider_certificate", lambda *_args: {"ca.crt": "fixture"})
@@ -847,8 +852,8 @@ def _start_offline_controller(
         [
             "qualify-kubernetes-worker",
             "run",
-            "--cluster",
-            "test",
+            "--context",
+            "kind-test",
             "--output",
             str(tmp_path),
             "--runtime-manifests",
