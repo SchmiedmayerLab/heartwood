@@ -29,6 +29,7 @@ import json
 import shlex
 import subprocess
 import uuid
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -205,9 +206,9 @@ def _docker(*arguments: str) -> str:
     return result.stdout
 
 
-# A pod of the platform, session and job namespaces: its namespace, its name and the kind
-# of its owner, "StatefulSet" for the platform's stores and "" for a pod without one.
-_Pod = tuple[str, str, str]
+# A pod of the platform, session and job namespaces: its namespace, its name, and the kind
+# and name of its owner, "StatefulSet" for the platform's stores and "" for a pod without one.
+_Pod = tuple[str, str, str, str]
 
 
 def _namespaced_pods(cluster: Cluster) -> dict[str, _Pod]:
@@ -217,7 +218,10 @@ def _namespaced_pods(cluster: Cluster) -> dict[str, _Pod]:
         metadata["uid"]: (
             metadata["namespace"],
             metadata["name"],
-            next((owner["kind"] for owner in metadata.get("ownerReferences", [])), ""),
+            *next(
+                ((owner["kind"], owner["name"]) for owner in metadata.get("ownerReferences", [])),
+                ("", ""),
+            ),
         )
         for metadata in (item["metadata"] for item in items["items"])
         if metadata["namespace"] in (PLATFORM, SESSIONS)
@@ -228,9 +232,23 @@ def _namespaced_pods(cluster: Cluster) -> dict[str, _Pod]:
 def _listed_pods(cluster: Cluster) -> dict[str, _Pod] | None:
     """The pods of ``_namespaced_pods``, or None while the API server does not list them."""
     try:
-        return _namespaced_pods(cluster) or None
+        return _namespaced_pods(cluster)
     except AssertionError:
         return None
+
+
+def _pod_listing(cluster: Cluster) -> dict[str, _Pod]:
+    """The pods of ``_namespaced_pods``, once the API server lists them, even if none."""
+    listings: list[dict[str, _Pod]] = []
+
+    def listed() -> bool:
+        pods = _listed_pods(cluster)
+        if pods is not None:
+            listings.append(pods)
+        return pods is not None
+
+    poll("the pod listing", listed, timeout=300)
+    return listings[-1]
 
 
 def _delete_pods(cluster: Cluster, earlier: dict[str, _Pod]) -> None:
@@ -247,9 +265,9 @@ def _delete_pods(cluster: Cluster, earlier: dict[str, _Pod]) -> None:
         timeout=600,
     )
     for owners in ({""}, {"StatefulSet"}, None):
-        current = poll("the pod listing", partial(_listed_pods, cluster), timeout=300)
+        current = _pod_listing(cluster)
         namespaces: dict[str, list[str]] = {}
-        for uid, (namespace, name, owner) in current.items():
+        for uid, (namespace, name, owner, _) in current.items():
             selected = owner not in {"", "StatefulSet"} if owners is None else owner in owners
             if uid in earlier and selected:
                 namespaces.setdefault(namespace, []).append(name)
@@ -270,7 +288,7 @@ def _delete_pods(cluster: Cluster, earlier: dict[str, _Pod]) -> None:
 def _stores_ended(cluster: Cluster, earlier: dict[str, _Pod]) -> bool:
     """Whether no pod of a store that ran before the nodes were removed is left."""
     listed = _listed_pods(cluster)
-    stores = {uid for uid, (_, _, owner) in earlier.items() if owner == "StatefulSet"}
+    stores = {uid for uid, (_, _, owner, _) in earlier.items() if owner == "StatefulSet"}
     return listed is not None and not stores & set(listed)
 
 
@@ -286,7 +304,9 @@ def _run(command: str) -> None:
 
 
 @contextmanager
-def _nodes_removed(cluster: Cluster, options: pytest.Config) -> Iterator[None]:
+def _nodes_removed(
+    cluster: Cluster, options: pytest.Config, earlier: dict[str, _Pod]
+) -> Iterator[None]:
     """Remove every node of the cluster, and add nodes again on exit.
 
     On kind the node containers stop, the control plane last, and start again, the control
@@ -296,7 +316,6 @@ def _nodes_removed(cluster: Cluster, options: pytest.Config) -> Iterator[None]:
     """
     if cluster.on_kind:
         nodes = _kind_nodes(cluster)
-        earlier = _namespaced_pods(cluster)
         try:
             _docker("stop", "-t", "30", *nodes)
             running = _docker("inspect", "--format={{.State.Running}}", *nodes).split()
@@ -339,6 +358,10 @@ def _stale_pods(cluster: Cluster, since: datetime) -> list[str]:
         workload = metadata["namespace"] in namespaces and owners & {"ReplicaSet", "StatefulSet"}
         if not (dns or workload):
             continue
+        # A pod that is being deleted keeps its readiness until it ends.
+        if metadata.get("deletionTimestamp"):
+            stale.append(f"{metadata['namespace']}/{metadata['name']}")
+            continue
         ready = [
             condition
             for condition in pod.get("status", {}).get("conditions", [])
@@ -349,8 +372,33 @@ def _stale_pods(cluster: Cluster, since: datetime) -> list[str]:
     return stale
 
 
-def _wait_for_platform(cluster: Cluster, since: datetime) -> None:
-    """Wait until every node and every pod of the platform's workloads is ready again."""
+def _replaced(cluster: Cluster, earlier: dict[str, _Pod]) -> bool:
+    """Whether new pods replace each earlier pod of the platform's and the jobs' workloads.
+
+    The workloads of a stopped session are left out, since the session ends them.
+    """
+    listed = _listed_pods(cluster)
+    if listed is None or set(earlier) & set(listed):
+        return False
+
+    def counts(pods: dict[str, _Pod]) -> Counter[tuple[str, str, str]]:
+        return Counter(
+            (namespace, kind, owner)
+            for namespace, _, kind, owner in pods.values()
+            if kind in {"ReplicaSet", "StatefulSet"}
+            and (namespace == PLATFORM or namespace.startswith("hw-jobs-"))
+        )
+
+    expected, found = counts(earlier), counts(listed)
+    return all(found[key] >= count for key, count in expected.items())
+
+
+def _wait_for_platform(cluster: Cluster, since: datetime, earlier: dict[str, _Pod]) -> None:
+    """Wait until every node and every pod of the platform's workloads is ready again.
+
+    Each earlier pod of the platform's and the jobs' workloads must be gone and replaced,
+    and no pod that is being deleted counts as ready.
+    """
     poll(
         "every node becoming ready",
         lambda: (
@@ -361,6 +409,7 @@ def _wait_for_platform(cluster: Cluster, since: datetime) -> None:
         ),
         timeout=900,
     )
+    poll("the replacement of the earlier pods", partial(_replaced, cluster, earlier), timeout=900)
     poll("the platform's pods becoming ready", lambda: not _stale_pods(cluster, since), timeout=900)
 
 
@@ -459,9 +508,10 @@ def suspension(
         claims = _claims(cluster)
         before = state.snapshot(cluster)
         removed = datetime.now(UTC)
-        with _nodes_removed(cluster, options):
+        earlier = _namespaced_pods(cluster)
+        with _nodes_removed(cluster, options, earlier):
             pass
-        _wait_for_platform(cluster, removed)
+        _wait_for_platform(cluster, removed, earlier)
         # The job's final state and its settlement change the stores, so the state after
         # the return is recorded once both are done.
         poll(
@@ -567,7 +617,10 @@ def test_the_session_shows_the_interrupted_turn_on_its_journal_and_home_volume(
         for event in reversed(events_of(events, "worker_attempt.recorded"))
         if event["payload"]["phase"] == "revoked"
     ]
-    assert datetime.fromisoformat(revocation["occurred_at"]) >= started, revocation
+    assert datetime.fromisoformat(revocation["occurred_at"]) >= started, (
+        "the earlier gateway revoked the worker before its pod was deleted, so the launched "
+        f"gateway did not: {revocation}"
+    )
     # The journal holds every event from before the removal, in order.
     assert events[: len(suspension.events)] == suspension.events
     assert projection["lifecycle"]["status"] == "error"
@@ -590,15 +643,21 @@ def test_the_approved_command_does_not_run_again(suspension: Suspension) -> None
         "payload": {"target_type": "action-set", "target_id": suspension.group},
     }
 
-    def answered() -> tuple[int, Any] | None:
-        # The gateway answers 409, retryable, while it still revokes the earlier worker.
-        status, answer = server.api(
-            "POST", f"/sessions/{server.conversation}/commands", body, max_time=120
-        )
-        retryable = status == 409 and "retry" in json.dumps(answer)
-        return None if retryable else (status, answer)
+    answers: list[tuple[int, Any]] = []
 
-    status, answer = poll("the answer to the second approval", answered, timeout=300)
+    def answered() -> bool:
+        # The gateway answers 409, retryable, while it still revokes the earlier worker.
+        answers.append(
+            server.api("POST", f"/sessions/{server.conversation}/commands", body, max_time=120)
+        )
+        status, answer = answers[-1]
+        return not (status == 409 and "retry" in json.dumps(answer))
+
+    try:
+        poll("the answer to the second approval", answered, timeout=300)
+    except AssertionError as error:
+        raise AssertionError(f"{error}; the last answer was {answers[-1]}") from None
+    status, answer = answers[-1]
     assert status == 200, answer
     events = server.events()
     # The journal records the command and its refusal, which names why no worker takes over.
