@@ -1006,23 +1006,6 @@ def test_an_interrupted_backup_starts_the_platform_and_deletes_the_backup(
     assert set(deployed.api.backups) == {f"{_PLAN}/backups/scheduled-1"}
 
 
-def test_a_health_check_starts_writers_that_a_backup_left_stopped(
-    deployed: BackupCloud, tmp_path: Path
-) -> None:
-    context = f"gke_{_PROJECT}_{_LOCATION}_{_CLUSTER}"
-
-    def kubectl(*arguments: str) -> str:
-        return str(deployed(["kubectl", "--context", context, *arguments]).stdout)
-
-    # The machine of an earlier backup stopped before it could start the writers.
-    platform_backup.stop_writers(kubectl, lambda _: None)
-    assert deployed.running_writers() == []
-    status, lines, _ = _run(deployed, tmp_path, "deploy", "--backup")
-    assert status == 0
-    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
-    assert any(line.startswith("The platform is healthy.") for line in lines)
-
-
 def test_a_cluster_without_the_platforms_claims_takes_no_backup(
     deployed: BackupCloud, tmp_path: Path
 ) -> None:
@@ -1637,10 +1620,13 @@ def test_a_deployment_starts_stopped_writers_before_it_releases_the_hold(
 
     platform_backup.stop_writers(kubectl, lambda _: None)
     deployed.calls.clear()
-    assert _run(deployed, tmp_path, "deploy", "--backup")[0] == 0
+    status, lines, _ = _run(deployed, tmp_path, "deploy", "--backup")
+    assert status == 0
     started = min(i for i, call in enumerate(deployed.calls) if "--replicas=1" in call)
     released = deployed.index("--raw=/api/v1/namespaces/heartwood-platform/configmaps/")
     assert deployed.index("create --filename") < started < released
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+    assert any(line.startswith("The platform is healthy.") for line in lines)
 
 
 def _stop_writers(cloud: BackupCloud) -> None:
@@ -1672,6 +1658,17 @@ def test_a_resumption_starts_stopped_writers_under_its_hold(
     assert held
     assert all(held)
     assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+    assert _HOLD not in deployed.config_maps
+
+
+def test_a_resumption_without_an_installed_release_starts_no_writer_without_a_hold(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    _stop_writers(deployed)
+    # A removal stopped the writers for its final backup and was interrupted.
+    deployed.release[-1]["status"] = "uninstalling"
+    _run(deployed, tmp_path, "resume")
+    assert deployed.running_writers() == []
     assert _HOLD not in deployed.config_maps
 
 

@@ -952,7 +952,7 @@ class Deployment:
 
         The hold names ``drain: "false"``, so the control service refuses launches and
         stops no gateway until _drain switches the drain on. The creation fails when a
-        hold exists, so two deployments never hold at once. A hold that expired is
+        hold exists, so two commands never hold at once. A hold that expired is
         replaced at the version that was read, so only one of two commands that find
         it takes it.
         """
@@ -986,7 +986,7 @@ class Deployment:
         """Delete the update hold of this run; a failure leaves it to its expiry.
 
         The deletion names the version of the hold that was read, so a hold that another
-        deployment took after this one's expired stays.
+        command took after this one's expired stays.
         """
         try:
             existing = self._config_map(context, NAMESPACE, HOLD)
@@ -1036,7 +1036,7 @@ class Deployment:
         """Write keys of this run's hold at the version that was read.
 
         Returns None, or the reason why the hold was not changed: it is gone, another
-        deployment took it, or it changed after it was read.
+        command took it, or it changed after it was read.
         """
         existing = self._config_map(context, NAMESPACE, HOLD)
         if existing is None or (existing.get("data") or {}).get("holder") != holder:
@@ -1652,7 +1652,9 @@ class Deployment:
                 # the gateways stop first.
                 # Writers that an interrupted backup left stopped run again before the hold
                 # ends, so no command starts them while a backup that holds the platform runs.
-                self._start_writers(context)
+                # A release that is not installed has no writers to keep, and no hold.
+                if holder is not None:
+                    self._start_writers(context)
                 if holder is not None and self._release_changes(context, files, outputs, generated):
                     self._drain(context, holder, work)
                 self._recover(context, installed)
@@ -2171,7 +2173,7 @@ class Deployment:
             # when the rollout is refused; the control service, which stops the gateways,
             # may be one of them.
             self._start_writers(None)
-            # Under the hold no other deployment changes the release. What runs is the
+            # Under the hold no other command changes the release. What runs is the
             # last revision that Helm deployed: a later revision of an interrupted or
             # failed upgrade names a commit that Helm did not deploy.
             current = self._deployed_revision(None)
@@ -2809,10 +2811,10 @@ class Deployment:
         with TemporaryDirectory(prefix="heartwood-gke-") as directory:
             work = Path(directory)
             holder = self._hold_release(context, work, "resume")
-            try:
-                self._start_writers(context)
-            finally:
-                if holder is not None:
+            if holder is not None:
+                try:
+                    self._start_writers(context)
+                finally:
                     self._release_hold(context, holder, work)
         self._check_health(context, outputs["gateway_address"])
         if plan := self._backup_plan(name, before):

@@ -40,7 +40,7 @@ The command:
 4. when the plan changes resources and keeps the cluster that the state names, neither creating nor replacing it, fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects and, when the cluster has an installed release, takes the [update hold](#update-hold);
 5. applies the plan and fetches the cluster's credentials;
 6. when the cluster has an installed release, takes the update hold, or renews the hold of step 4 for its whole lifetime;
-7. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`, and starts the platform's writers that an interrupted [backup](#backup-on-request) left stopped;
+7. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, checks the node requirements with `check-node-requirements.sh` and, under the hold, starts the platform's writers that an interrupted [backup](#backup-on-request) left stopped;
 8. before it upgrades an installed release, waits until the control service stopped every session gateway;
 9. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
 10. with `--continuous-deployment`, installs the namespace `heartwood-deployment` with the rights and admission policies of [rollouts](#rollout) and records the deployed commit; without the option, removes them;
@@ -50,7 +50,7 @@ The command:
 
 In the handshake, a certificate from Let's Encrypt must be trusted by the machine that runs the command and name the host; a certificate of the platform CA, of the Let's Encrypt staging environment or from the operator's `control.gateways.gateway.certificateSecret` is not verified, and the output says so.
 
-Before it changes a cluster that it keeps, the command reads the release through the cluster's Kubernetes API and takes the update hold, so it stops without a change when that API does not answer.
+Before it changes a cluster that it keeps, the command reads the release through the cluster's Kubernetes API and, when one is installed, takes the update hold, so it stops without a change when that API does not answer.
 
 A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
 The run still applies the prerequisites again and checks the node requirements and the platform's health.
@@ -294,7 +294,7 @@ python3 reference-platform/tools/gke_deployment.py resume --project PROJECT
 ```
 
 `suspend` removes every node of the cluster and keeps the cluster, the disks of the platform's volumes, the reserved address, the load balancer and every Kubernetes object.
-While a deployment, a rollout, a backup or a removal holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
+While another command holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
 It shows the project's resources with their estimated cost and the node pools it changes, and asks before it changes anything.
 It then disables autoscaling of every node pool, so the autoscaler cannot add a node to one pool while another is resized, and resizes the pools' managed instance groups to zero through Compute Engine, as the [spend limit](#spend-limit) function resizes them, because GKE's own resize of a node pool to zero has replaced the pool's node instead of removing it.
 It waits until the instance groups hold no instance, and fails when the target size of a group was raised again meanwhile.
@@ -302,7 +302,7 @@ It ends with an inventory of the project, each resource with its estimated cost,
 The cost of what stays continues: the cluster management fee, the disks, the address and the forwarding rule.
 With a [backup plan](#backup-and-restore), `suspend` pauses the plan's schedule, because a cluster without nodes takes no backup, and `resume` continues it; the spend limit function does not pause it, so backups fail until `suspend` runs, which pauses it also when no node is left, or the cluster is resumed.
 
-While a deployment, a rollout, a backup or a removal holds the platform with the [update hold](#update-hold), `resume` stops before it asks and names the holder, because it starts writers that a backup stopped; it starts them under a hold of its own once a node is ready.
+While another command holds the platform with the [update hold](#update-hold), `resume` stops before it asks and names the holder, because it starts writers that a backup stopped; it starts them under a hold of its own once a node is ready, and stops there when another command took the hold meanwhile; running `resume` again continues.
 It shows the project's resources and the estimated cost of the running deployment, and asks before it enables autoscaling of each node pool again with the bounds of the OpenTofu state.
 The autoscaler then adds nodes for the platform's pending pods.
 When no node is ready within six minutes, the command resizes the instance groups of each pool whose lower bound is above zero, the `system` pool, to that bound.
@@ -364,7 +364,7 @@ python3 reference-platform/tools/gke_deployment.py backup --project PROJECT
 ```
 
 `backup` takes a backup that is exact across the stores.
-While a deployment, a rollout, a backup or a removal holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
+While another command holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
 It takes the update hold itself until the platform's writers run again, so no deployment or rollout starts them while the backup is taken.
 It asks, and then stops the console, the control service, every session's gateway, the job and data services, the model proxy, Keycloak, the object store and PostgreSQL, takes a backup under the plan, checks that it succeeded and holds the Secrets and a volume of every bound claim, starts the platform again and waits until it is healthy.
 The platform is unavailable meanwhile: turns in progress end as after a [suspension](../../README.md#suspension), sessions read as stopped until their researchers launch them again, and a batch task that writes results meanwhile can fail.
@@ -434,7 +434,7 @@ Backups are encrypted at rest with keys that Google manages, and Backup for GKE 
 python3 reference-platform/tools/gke_deployment.py remove --project PROJECT
 ```
 
-While a deployment, a rollout, a backup or a removal holds the platform with the [update hold](#update-hold), the command stops before it asks and names the holder.
+While another command holds the platform with the [update hold](#update-hold), the command stops before it asks and names the holder.
 It shows the project's resources with their estimated cost and asks before it deletes anything.
 After the question it takes the hold itself, with its drain off, when the cluster has an installed release, and keeps it through the final backup of `--keep-backups` and the uninstallation, so no rollout starts the platform's writers again or upgrades the release meanwhile.
 It then:

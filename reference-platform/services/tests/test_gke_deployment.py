@@ -124,6 +124,8 @@ class FakeCloud:
         self.unenforced_requests = 0
         # Whether the control service, which stops the gateways, has a ready replica.
         self.control_ready = True
+        # The writers that an interrupted backup left stopped, with their replicas before.
+        self.stopped_writers: dict[str, int] = {}
         # The revisions to which Helm rolled the release back.
         self.rollbacks: list[int] = []
         # Each node pool's autoscaling and its one instance group's target size and
@@ -546,8 +548,20 @@ class FakeCloud:
         if "get statefulsets" in joined:
             return _ok("heartwood-control heartwood-data postgresql")
         if rest[1] == "get" and rest[2] in ("deployment", "statefulset"):
-            # A writer by name, which no backup left stopped.
+            # A writer by name, which a backup left stopped or none.
             assert "--ignore-not-found" in rest
+            if rest[3] not in self.stopped_writers:
+                return _ok()
+            before = str(self.stopped_writers[rest[3]])
+            annotations = {gke_deployment.platform_backup.STOPPED: before}
+            return _ok(
+                json.dumps({"metadata": {"annotations": annotations}, "spec": {"replicas": 0}})
+            )
+        if rest[1] == "scale":
+            return _ok()
+        if rest[1] == "annotate":
+            assert rest[-1] == gke_deployment.platform_backup.STOPPED + "-"
+            del self.stopped_writers[rest[3]]
             return _ok()
         if "rollout status" in joined:
             return _ok()
@@ -2669,6 +2683,35 @@ def test_a_rollout_refuses_when_the_deployed_commit_changed_since_the_comparison
         if "get configmap heartwood-deployment" in " ".join(call)
     ]
     assert any(order[0] < read < order[1] for read in reads)
+
+
+def test_a_refused_rollout_starts_the_writers_that_a_backup_left_stopped_under_its_hold(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    cloud.stopped_writers = {"heartwood-control": 1, "postgresql": 1}
+    cloud.config_maps[_MARKER]["data"]["commit"] = "e" * 40
+    cloud.release_values["deployment"] = {"commit": "e" * 40}
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="request the rollout again"):
+        deployment.rollout()
+    assert cloud.stopped_writers == {}
+    scales = [i for i, call in enumerate(cloud.calls) if "scale" in call]
+    assert len(scales) == 2
+    taken = cloud.index("create --filename")
+    released = cloud.index("--raw=/api/v1/namespaces/heartwood-platform/configmaps/")
+    assert all(taken < i < released for i in scales)
+
+
+def test_a_rollout_waits_for_a_started_control_service_before_it_counts_the_gateways(
+    tmp_path: Path,
+) -> None:
+    cloud = _installed(tmp_path)
+    cloud.gateways = {"hw-gw-a": 2}
+    cloud.stopped_writers = {"heartwood-control": 1}
+    deployment, _ = _roll_out(cloud)
+    assert deployment.rollout() == 0
+    assert cloud.index("rollout status statefulset/heartwood-control") < cloud.index("get pods")
 
 
 def test_a_rollout_corrects_a_record_that_names_another_commit_than_the_release_runs(

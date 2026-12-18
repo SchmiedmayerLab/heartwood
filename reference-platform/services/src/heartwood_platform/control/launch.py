@@ -132,7 +132,7 @@ class Launch(BaseModel):
 
 
 class PlatformUpdatingError(SessionError):
-    """A deployment holds the platform for an update, and no session launches meanwhile."""
+    """A command holds the platform with the update hold, and no session launches meanwhile."""
 
     def __init__(self) -> None:
         """Name the refusal for the researcher."""
