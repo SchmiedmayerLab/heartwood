@@ -414,6 +414,8 @@ Heartwood leaves the attempt fenced and does not record revocation, because a wo
 Stop the worker on the infrastructure it ran on, using that control plane's own tools, and continue the work in a new session.
 Pointing the manifest back at the original control plane and Docker daemon, or cluster and namespace, lets the next gateway start reconcile the attempt normally.
 With the Kubernetes driver, a changed API server address or certificate authority in `kubeconfig`, a changed `workspace`, or a namespace deleted and created again, also counts as other infrastructure.
+When the earlier infrastructure no longer exists because the platform restored the session's state from a backup into new infrastructure, the platform states that in the manifest's `[worker.control_plane_removal]` table, and the gateway records the attempt as revoked with the outcome `control-plane-removed` instead of reporting this diagnostic, as [Worker Attempt Ownership](../architecture/system.md#worker-attempt-ownership) describes.
+The statement covers only attempts prepared at or before the time its backup completed, so a later attempt on other infrastructure still reports `HW-WORKER-002`.
 
 ### `HW-WORKER-003`: Worker Revocation Was Not Observed
 

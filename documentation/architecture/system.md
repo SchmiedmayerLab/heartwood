@@ -265,6 +265,15 @@ With the Kubernetes driver the second identity is a digest of the API server add
 Launch refuses to proceed when either identity changed after preparation.
 Reconciliation observes the infrastructure named by the current deployment manifest only when both identities match the attempt's record; otherwise the attempt stays fenced with `HW-WORKER-002` and nothing is observed or removed, because absence on other infrastructure is not evidence of revocation.
 Attempt records are versioned: records written before launches retained these identities remain readable, name no infrastructure, and are never reconciled against the current one.
+
+A restore of a platform's state from a backup into new infrastructure removes the infrastructure that ran the backup's attempts.
+The deployment manifest can state that in its `[worker.control_plane_removal]` table: the reason `restored-from-backup`, the backup's name, and the time the backup completed, with its time zone.
+Only the operator's restore writes this statement, outside project content; on the [reference platform](reference-platform.md) the restore tool writes it as the ConfigMap `heartwood-restore` once it has created the new cluster, which holds no session namespace, and the control service copies it into each gateway's manifest.
+With the statement, reconciliation of an attempt whose recorded identities differ from the current ones observes and removes nothing, and records the attempt as `revoked` with the outcome `control-plane-removed`.
+That evidence carries the statement and the identities of the control plane and container runtime of the recording gateway, which must differ from the attempt's.
+The session accepts it only for an attempt whose preparation the journal recorded at or before the statement's time, and replay rejects such evidence for any other attempt, so the statement never covers an attempt launched on infrastructure the restore did not replace.
+An attempt prepared later on other infrastructure, and an attempt that names no infrastructure, still stays fenced with `HW-WORKER-002`.
+The revocation is appended after the restored history like any other worker record, and the projection then shows a turn the removed worker left open as interrupted.
 The qualified sandbox gateway answers a creation request with `INVALID_ARGUMENT`, `PERMISSION_DENIED` or `UNAUTHENTICATED` only before it records or requests the sandbox, so the gateway process that received such a rejection records later absence as `not-created`.
 After any other failed or unanswered creation request, absence of the sandbox alone is never recorded as `not-created`; reconciliation treats an attempt without a recorded runtime the same way, because the process that received the response has ended.
 The sandbox gateway rejects deletion of a sandbox whose provisioning has not settled, but it does not report a creation request it has not recorded yet, so absence cannot show that such a request will not still create the sandbox.

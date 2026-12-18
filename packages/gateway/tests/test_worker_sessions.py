@@ -9,6 +9,7 @@ from __future__ import annotations
 import shutil
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from threading import Event, RLock, Thread, Timer
 from time import monotonic, sleep
@@ -39,6 +40,7 @@ from heartwood.core_adapter.worker_attempts import (
     WorkerAttemptRecord,
     WorkerControlPlane,
     WorkerControlPlaneError,
+    WorkerControlPlaneRemoval,
     WorkerGatewayCapabilityError,
     WorkerRevocationEvidence,
     WorkerRuntimeBinding,
@@ -594,7 +596,9 @@ def _end_without_revocation(gateway: SessionGateway) -> None:
 
 
 def _successor(
-    gateway: SessionGateway, reconciler: Reconciler | None, platform: Platform | None = None
+    gateway: SessionGateway,
+    reconciler: Callable[[WorkerAttemptRecord], WorkerRevocationEvidence] | None,
+    platform: Platform | None = None,
 ) -> SessionGateway:
     platform = platform or Platform()
     platform.gateway = SessionGateway(
@@ -1855,6 +1859,104 @@ def test_attempt_from_other_infrastructure_stays_fenced_and_is_not_retried(
         assert successor.reconcile_workers() == {"session-worker": "worker-control-plane"}
         sleep(0.3)
         assert len(calls) == 1
+        assert _retained(successor).phase == "fenced"
+    finally:
+        successor.stop()
+
+
+def _restored(completed_at: str) -> Callable[[WorkerAttemptRecord], WorkerRevocationEvidence]:
+    """Stand in for the reconciler of a gateway whose manifest states a restore."""
+
+    def reconcile(record: WorkerAttemptRecord) -> WorkerRevocationEvidence:
+        return WorkerRevocationEvidence(
+            attempt_id=record.intent.attempt_id,
+            sandbox_id=record.runtime.sandbox_id if record.runtime else None,
+            observer_id="synthetic-restored-control-plane",
+            evidence_sha256="f" * 64,
+            outcome="control-plane-removed",
+            removal=WorkerControlPlaneRemoval(
+                reason="restored-from-backup",
+                backup="synthetic-backup",
+                backup_completed_at=datetime.fromisoformat(completed_at),
+            ),
+            control_plane=WorkerControlPlane(
+                control_plane_sha256="7" * 64, container_runtime_sha256="8" * 64
+            ),
+        )
+
+    return reconcile
+
+
+@pytest.mark.parametrize("left", ["active", "fenced"])
+def test_a_restored_gateway_shows_the_turn_of_a_removed_control_plane_as_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: str
+) -> None:
+    _open_worker_only(monkeypatch)
+    platform = Platform()
+    gateway = configured_gateway(tmp_path, platform)
+    service = gateway._service("session-worker")
+    backend = service.backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    lease = backend._worker_context().workspace.attempt
+    backend._event_sink(
+        (BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING, source_event_id="running"),)
+    )
+    if left == "fenced":
+        platform.fail = "revoke"
+        lease.fence()
+        assert _settles(service, "fenced")
+    assert _retained(gateway).phase == left
+    journal = FileSessionStore(gateway.sessions_root, "session-worker").replay_events()
+    _end_without_revocation(gateway)
+
+    relaunch = Platform()
+    successor = _successor(gateway, _restored("2999-01-01T00:00:00Z"), relaunch)
+    try:
+        assert successor.reconcile_workers() == {}
+        events = FileSessionStore(successor.sessions_root, "session-worker").replay_events()
+        # The journal keeps its history and gains the fence and the revocation.
+        assert events[: len(journal)] == journal
+        appended = [event.payload["phase"] for event in events[len(journal) :]]
+        assert appended == (["fenced", "revoked"] if left == "active" else ["revoked"])
+        revoked = _retained(successor)
+        assert revoked.intent == lease.intent
+        assert revoked.revocation is not None
+        assert revoked.revocation.outcome == "control-plane-removed"
+        projection = successor.session_projection(session_id="session-worker")
+        assert projection.lifecycle.status == SessionLifecycle.ERROR
+        assert projection.available_commands == ()
+        notice = projection.researcher_notice
+        assert notice is not None
+        assert "run did not settle" in notice.detail
+        successor.handle(
+            SessionCommand(
+                command_id="pause-after-restore",
+                session_id="session-worker",
+                kind=CommandKind.PAUSE,
+                created_at="2026-01-01T00:00:00Z",
+                payload={},
+            )
+        )
+        # No worker starts for the interrupted conversation.
+        assert relaunch.calls == []
+    finally:
+        successor.stop()
+
+
+def test_a_restore_statement_leaves_a_later_attempt_fenced_on_other_infrastructure(
+    tmp_path: Path,
+) -> None:
+    gateway = configured_gateway(tmp_path, Platform())
+    backend = gateway._service("session-worker").backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    backend._worker_context()
+    _end_without_revocation(gateway)
+    # The backup completed before the attempt was prepared, so it does not cover it.
+    successor = _successor(gateway, _restored("2026-01-01T00:00:00Z"))
+    try:
+        assert successor.reconcile_workers() == {"session-worker": "worker-control-plane"}
         assert _retained(successor).phase == "fenced"
     finally:
         successor.stop()

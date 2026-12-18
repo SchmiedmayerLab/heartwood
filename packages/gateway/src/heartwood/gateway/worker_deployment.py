@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
-from heartwood.core_adapter.worker_attempts import ImageDigest
+from heartwood.core_adapter.worker_attempts import ImageDigest, WorkerControlPlaneRemoval
 from heartwood.gateway.worker_inputs import WorkerInputManifest
 from heartwood.schemas.experiments import Digest
 
@@ -52,6 +52,9 @@ class _WorkerSettings(BaseModel):
     inputs: WorkerInputManifest
     cpu: str = Field(pattern=r"^[1-9][0-9]*(?:m)?$", max_length=16)
     memory: str = Field(pattern=r"^[1-9][0-9]*(?:Mi|Gi)$", max_length=16)
+    # The platform's statement that a restore replaced the infrastructure of earlier
+    # attempts; reconciliation records it for those attempts instead of observing them.
+    control_plane_removal: WorkerControlPlaneRemoval | None = None
 
     @model_validator(mode="after")
     def _explicit_locations(self) -> Self:

@@ -13,11 +13,12 @@ import json
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from datetime import datetime
 from threading import RLock
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AnyHttpUrl, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from heartwood.schemas import ModelDataHandling, PolicyProfile
 from heartwood.schemas.experiments import Digest, Reference
@@ -131,15 +132,45 @@ class WorkerRuntimeBinding(_WorkerRecord):
         return self
 
 
+class WorkerControlPlaneRemoval(_WorkerRecord):
+    """A platform's statement that the infrastructure of earlier attempts no longer exists.
+
+    A restore of the session's state into new infrastructure states it: every attempt
+    prepared at or before the time the restored backup completed ran on infrastructure
+    that the restore replaced. The deployment manifest carries it, never project content.
+    """
+
+    reason: Literal["restored-from-backup"]
+    backup: str = Field(min_length=1, max_length=1024, pattern=r"^[A-Za-z0-9][A-Za-z0-9_./:-]*$")
+    backup_completed_at: AwareDatetime
+
+
 class WorkerRevocationEvidence(_WorkerRecord):
-    """Reference to an outside observer's retained service-revocation evidence."""
+    """Reference to an outside observer's retained service-revocation evidence.
+
+    With the outcome `control-plane-removed`, nothing observed the worker's absence: the
+    platform stated that the attempt's infrastructure no longer exists, and the gateway on
+    the control plane named here, which differs from the attempt's, recorded that statement.
+    """
 
     attempt_id: UUID
     sandbox_id: Reference | None
     observer_id: Reference
     evidence_sha256: Digest
-    outcome: Literal["revoked", "not-created"]
+    outcome: Literal["revoked", "not-created", "control-plane-removed"]
     gateway: WorkerGatewayReport | None = None
+    removal: WorkerControlPlaneRemoval | None = None
+    control_plane: WorkerControlPlane | None = None
+
+    @model_validator(mode="after")
+    def _removal(self) -> Self:
+        removed = self.outcome == "control-plane-removed"
+        if removed != (self.removal is not None) or removed != (self.control_plane is not None):
+            raise ValueError(
+                "only a removed control plane is recorded with the platform statement and the "
+                "recording control plane"
+            )
+        return self
 
 
 class WorkerAttemptRecord(_WorkerRecord):
@@ -176,7 +207,14 @@ class WorkerAttemptRecord(_WorkerRecord):
             evidence = self.revocation
             if evidence.attempt_id != self.intent.attempt_id:
                 raise ValueError("revocation evidence belongs to another attempt")
-            if self.runtime is None:
+            if evidence.outcome == "control-plane-removed":
+                if self.intent.control_plane is None:
+                    raise ValueError("only an attempt that names its control plane is removed")
+                if evidence.control_plane == self.intent.control_plane:
+                    raise ValueError("a removed control plane cannot record its own removal")
+                if evidence.sandbox_id != (self.runtime.sandbox_id if self.runtime else None):
+                    raise ValueError("revocation evidence belongs to another runtime")
+            elif self.runtime is None:
                 if (evidence.sandbox_id is None) != (evidence.outcome == "not-created"):
                     raise ValueError("revoked runtimes require an observed sandbox identity")
             elif evidence.sandbox_id != self.runtime.sandbox_id or evidence.outcome != "revoked":
@@ -213,9 +251,34 @@ def validate_worker_transition(
         raise WorkerAttemptError("worker runtime was not bound before fencing")
 
 
-def current_worker_attempt(events: Sequence[SessionEvent]) -> WorkerAttemptRecord | None:
-    """Reduce verified journal events; replay itself grants no live capability."""
+def _require_removal_covers(record: WorkerAttemptRecord, prepared: SessionEvent | None) -> None:
+    """Accept a removed control plane only for an attempt prepared before the restored backup.
+
+    The statement covers the infrastructure that ran attempts prepared at or before the
+    time its backup completed. A later attempt ran on infrastructure the restore did not
+    replace, so the statement is no evidence for it.
+    """
+    removal = record.revocation.removal if record.revocation else None
+    if removal is None:
+        return
+    try:
+        prepared_at = None if prepared is None else datetime.fromisoformat(prepared.occurred_at)
+        covered = prepared_at is not None and prepared_at <= removal.backup_completed_at
+    except (TypeError, ValueError):
+        # A time without a zone cannot be compared with the statement.
+        covered = False
+    if not covered:
+        raise WorkerControlPlaneError(
+            "worker attempt was not prepared before the backup that the platform restored"
+        )
+
+
+def _reduce_worker_attempts(
+    events: Sequence[SessionEvent],
+) -> tuple[WorkerAttemptRecord | None, SessionEvent | None]:
+    """Return the current attempt and the event that journaled its preparation."""
     current = None
+    prepared = None
     attempts: set[UUID] = set()
     for event in events:
         if event.kind != EventKind.WORKER_ATTEMPT_RECORDED:
@@ -230,8 +293,26 @@ def current_worker_attempt(events: Sequence[SessionEvent]) -> WorkerAttemptRecor
             if candidate.intent.attempt_id in attempts:
                 raise WorkerAttemptError("worker attempt identity was reused")
             attempts.add(candidate.intent.attempt_id)
+            prepared = event
+        _require_removal_covers(candidate, prepared)
         current = candidate
-    return current
+    return current, prepared
+
+
+def current_worker_attempt(events: Sequence[SessionEvent]) -> WorkerAttemptRecord | None:
+    """Reduce verified journal events; replay itself grants no live capability."""
+    return _reduce_worker_attempts(events)[0]
+
+
+def validate_worker_record(events: Sequence[SessionEvent], record: WorkerAttemptRecord) -> None:
+    """Reject a record that cannot follow the verified journal events.
+
+    A removed control plane is refused with `WorkerControlPlaneError` for an attempt
+    prepared after the restored backup.
+    """
+    current, prepared = _reduce_worker_attempts(events)
+    validate_worker_transition(current, record)
+    _require_removal_covers(record, prepared)
 
 
 class WorkerAttemptLease:
