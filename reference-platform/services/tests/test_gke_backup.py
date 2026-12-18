@@ -269,6 +269,7 @@ class BackupCloud(FakeCloud):
             for kind, name in platform_backup.WRITERS
         }
         self.gateways = 2
+        self.interrupt_uninstall = False
         self.rendered = (
             "kind: Secret\nmetadata:\n  annotations:\n"
             f'    heartwood.platform/issuer: "{_ISSUER}"\n'
@@ -443,6 +444,14 @@ class BackupCloud(FakeCloud):
     def _helm(self, arguments: list[str]) -> Any:  # noqa: ANN401
         if arguments[0] == "template":
             return _ok(self.rendered)
+        if arguments[2] == "uninstall" and self.interrupt_uninstall:
+            # Helm marks the release and deletes the chart's objects with the namespace of
+            # the gateways; the claims of the stateful sets and the kept Secrets stay.
+            self.release[-1]["status"] = "uninstalling"
+            self.claims = {key: phase for key, phase in self.claims.items() if key[0] != _SESSIONS}
+            del self.secrets["postgresql"]
+            self.realm = None
+            raise KeyboardInterrupt
         return super()._helm(arguments)
 
 
@@ -1410,6 +1419,49 @@ def test_a_repeated_removal_takes_no_backup_of_a_cluster_without_the_platform(
     assert set(deployed.api.backups) == kept
     assert any("no final backup is taken" in line for line in lines)
     assert not any("scale" in call for call in deployed.calls)
+
+
+def test_a_removal_interrupted_in_the_uninstallation_takes_no_second_final_backup(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    deployed.interrupt_uninstall = True
+    with pytest.raises(KeyboardInterrupt):
+        _run(deployed, tmp_path, "remove", "--keep-backups")
+    deployed.interrupt_uninstall = False
+    kept = set(deployed.api.backups)
+    assert kept == {f"{_PLAN}/backups/scheduled-1", f"{_PLAN}/backups/final-20261217-120005"}
+    # The release is being uninstalled and the home claims and the chart's Secrets are
+    # gone, so a backup now would not restore the platform.
+    deployed.api.requests.clear()
+    status, lines, _ = _run(deployed, tmp_path, "remove", "--keep-backups")
+    assert status == 0
+    assert any("no final backup is taken" in line for line in lines)
+    assert not any("/backups?" in path for path in deployed.api.paths("POST"))
+    assert set(deployed.api.backups) == kept
+    assert deployed.release == []
+
+
+@pytest.mark.parametrize(
+    "lack",
+    [
+        lambda cloud: cloud.release[-1].update(status="uninstalling"),
+        lambda cloud: cloud.secrets.pop("postgresql"),
+        lambda cloud: cloud.secrets.pop("heartwood-actor-key"),
+        lambda cloud: setattr(cloud, "realm", None),
+    ],
+    ids=["release-uninstalling", "recorded-secret", "required-secret", "realm-file"],
+)
+def test_a_final_backup_needs_the_deployed_release_its_secrets_and_the_realm_file(
+    deployed: BackupCloud,
+    tmp_path: Path,
+    lack: Any,  # noqa: ANN401
+) -> None:
+    lack(deployed)
+    status, lines, _ = _run(deployed, tmp_path, "remove", "--keep-backups")
+    assert status == 0
+    assert any("no final backup is taken" in line for line in lines)
+    assert not any("/backups?" in path for path in deployed.api.paths("POST"))
+    assert set(deployed.api.backups) == {f"{_PLAN}/backups/scheduled-1"}
 
 
 def test_a_removal_of_a_cluster_without_nodes_keeps_the_backups_without_a_final_one(

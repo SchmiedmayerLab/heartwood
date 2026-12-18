@@ -1270,6 +1270,22 @@ class Deployment:
         left += [f"Forwarding rule {item.get('name')}" for item in found.rules if balancer(item)]
         return left
 
+    def _holds_platform(self, context: str) -> bool:
+        """Return whether the cluster holds what a backup must hold to restore the platform.
+
+        That is a deployed release with the claims of its stores, the Secrets that a restore
+        needs and compares, and the realm file. A removal that was interrupted while it
+        uninstalled the release can have deleted the home claims and the chart's Secrets,
+        while the claims of the stateful sets and the kept Secrets stay.
+        """
+        if (self._release(context) or {}).get("status") != "deployed":
+            return False
+        if not set(platform_backup.REQUIRED_CLAIMS) <= set(self._claims(context)):
+            return False
+        secrets, realm = self._restored_objects(context)
+        recorded = {name for name, _ in platform_backup.RECORDED}
+        return realm is not None and {*platform_backup.REQUIRED_SECRETS, *recorded} <= set(secrets)
+
     def _wait_for_volumes(self, context: str) -> None:
         for attempt in range(90):
             if attempt:
@@ -1333,12 +1349,12 @@ class Deployment:
             location = str(running[0].get("location", ""))
             context = self.credentials({"cluster_name": cluster, "cluster_location": location})
         # A final backup needs a cluster whose nodes run the agent and that still holds the
-        # platform; a removal that was interrupted after it deleted the namespaces has none.
+        # whole platform.
         final = bool(
             options.keep_backups
             and context
             and self._has_node(context, 1)
-            and set(platform_backup.REQUIRED_CLAIMS) <= set(self._claims(context))
+            and self._holds_platform(context)
         )
         if options.keep_backups and not final and not backups:
             self.out(
@@ -1357,8 +1373,9 @@ class Deployment:
             self.out(
                 "Before that, the platform is stopped and a final backup is taken."
                 if final
-                else "The cluster has no ready node or no longer holds the platform's volumes, "
-                "so no final backup is taken and changes since the newest backup are lost."
+                else "The cluster has no ready node or does not hold a deployed release with "
+                "the platform's volumes, Secrets and realm file, so no final backup is taken "
+                "and changes since the newest backup are lost."
             )
             self.out(
                 f"The backup plan {plan['name']} and its backups are kept, with the schedule "
