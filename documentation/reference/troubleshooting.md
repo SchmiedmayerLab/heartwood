@@ -716,7 +716,7 @@ See [Audit Checkpoints and Retention](../operate/audit-checkpoints.md) for the c
 
 ## Reference Platform Control Service Stays Unready
 
-On the Kubernetes reference platform, the control service answers `/healthz` with HTTP 503 and `{"status": "starting"}` until its writes into Keycloak at the start succeed: the redirect URIs of the console client and the client scopes of the registry's projects, as the section Keycloak Realm of `reference-platform/README.md` describes.
+On the Kubernetes reference platform, the control service answers `/healthz` with HTTP 503 and `{"status": "starting"}` until its writes into Keycloak at the start succeed: the redirect URIs of the console client and the project clients and the client scopes of the registry's projects, as the section Keycloak Realm of `reference-platform/README.md` describes.
 Its log names the failure, such as `HTTPStatusError 401`, `HTTPStatusError 403` or a `LookupError` with the missing client, and the service tries again within 30 seconds.
 Check that the Secret `heartwood-control-keycloak` holds the secret of the client `heartwood-control`, that the client's service account holds the role `manage-clients` of `realm-management`, and that the clients `heartwood-console` and `heartwood-cli` exist in the realm `heartwood`.
 A fix in Keycloak or in the Secret takes effect at the next attempt.

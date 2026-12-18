@@ -124,14 +124,16 @@ The Job `keycloak-bootstrap` disables the temporary administrator that Keycloak 
 Keycloak skips the import when the realm exists, so a later change to the realm, other than the console client's addresses and the project scopes, needs a temporary administrator from `kc.sh bootstrap-admin`.
 An account added to `researchers` after the first installation gets a password in the Secret and no account in Keycloak until it is created that way.
 
-Because Keycloak keeps the realm it imported, the control service makes two changes to it with its role `manage-clients` at each start, before it reports itself ready:
+Because Keycloak keeps the realm it imported, the control service makes three changes to it with its role `manage-clients` at each start, before it reports itself ready:
 
 - It makes the redirect URI and the post-logout redirect URI of the current `console.host` the only addresses of `heartwood-console`, which removes any other address of that client, so an upgrade that changes `console.host` also changes them in Keycloak.
 - It creates the scope `project-<id>` as the realm file defines it for every project of its registry, unless the scope exists, and makes it an optional scope of `heartwood-cli`, unless it is one already. It does the same after `project.create` and at each launch of a session in the project. A scope that an administrator removed from `heartwood-cli` is therefore attached again at the next start or launch.
+- It removes from the client `hw-proj-<id>` of every project of its registry each redirect URI that is not the callback of one of the project's sessions in the registry on the current `control.gateways.sessionDomain`, so after a change of the session domain no callback of the earlier domain stays valid.
+  It adds no callback: a stopped session gets its callback again at its next launch, and a session whose gateway kept running across a change of the session domain signs researchers in again after a stop and its next launch.
 
 The registry holds the projects of `projects` in the values mode of `control.registryMode`, as in [Control Service](#control-service), and the projects of the first installation and of `project.create` in the default managed mode, where a `projects` entry added later has no effect.
 After any failure, such as while an upgrade restarts Keycloak, the control service tries again after 5 seconds, waiting twice as long after each further failure, up to 30 seconds.
-Until these changes succeed, `/healthz` answers HTTP 503, so a rollout or `helm upgrade --wait` does not finish while a sign-in at a new console host would fail with `Invalid parameter: redirect_uri`.
+Until these changes succeed, `/healthz` answers HTTP 503, so a rollout or `helm upgrade --wait` does not finish while a sign-in at a new console host would fail with `Invalid parameter: redirect_uri` or while a callback of an earlier session domain is still valid.
 
 A new realm has brute-force detection turned on with a temporary lockout.
 From the fifth failed sign-in of an account, Keycloak refuses that account's sign-ins for one minute after each failure, one minute longer for every five failures, up to fifteen minutes; two failures within one second also lock it for a minute.
@@ -840,6 +842,7 @@ Reading the budgets reserves nothing and admits no work.
 
 At a launch the service creates the Keycloak client `hw-proj-<project>` unless it exists: a confidential client with the authorization code flow and standard token exchange, without direct access grants and without a service account, and with the optional scopes `svc-control`, `svc-data` and `svc-jobs`.
 It adds the redirect URI of the session's gateway, `https://<session>.<control.gateways.sessionDomain>/oauth_callback`, and serializes the updates of one client, because Keycloak replaces the whole client on an update.
+A stop or deletion of the session removes that redirect URI, and each start of the control service removes every redirect URI that is not the callback of a session in its registry on the current session domain, as [Keycloak Realm](#keycloak-realm) describes.
 Its Keycloak role `manage-clients` covers every client of the realm.
 
 ### Permitted Data

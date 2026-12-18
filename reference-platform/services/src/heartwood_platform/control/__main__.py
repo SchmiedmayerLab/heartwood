@@ -15,9 +15,10 @@ import ssl
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import urlsplit
@@ -550,13 +551,19 @@ def console_client_update(
 
 
 def startup_write(
-    keycloak: Keycloak, console: ConsoleClientSettings, project_ids: Callable[[], list[str]]
+    keycloak: Keycloak,
+    console: ConsoleClientSettings,
+    project_ids: Callable[[], list[str]],
+    session_redirect_uris: Callable[[str], Collection[str]],
 ) -> Callable[[], None]:
     """Return the writes into Keycloak at the start of the service.
 
     They write the console client's redirect URIs and create the client scope of every
     project in the registry, which Keycloak's imported realm lacks for a project added
-    after the first installation.
+    after the first installation. They also reduce the redirect URIs of each project's
+    client to the callbacks of the project's sessions in the registry on the current
+    session domain, so a callback of an earlier session domain, which no stop or removal
+    of a session removes, does not stay valid.
     """
     update_console = console_client_update(keycloak, console)
 
@@ -566,6 +573,8 @@ def startup_write(
         for project in project_ids():
             if keycloak.ensure_project_scope(project):
                 _LOGGER.info("the command line client gains the scope of project %s", project)
+            if keycloak.keep_redirect_uris(project, partial(session_redirect_uris, project)):
+                _LOGGER.info("the client of project %s loses redirect URIs of no session", project)
 
     return write
 
@@ -575,7 +584,9 @@ class StartupWrites:
 
     Keycloak imports the realm only when it does not exist, so after a change of the
     console's host the existing client still names the earlier host, and a project added
-    since has no client scope, until ``run`` writes them. Keycloak may still be starting,
+    since has no client scope, until ``run`` writes them. After a change of the session
+    domain, the project clients keep the callbacks of the earlier domain until ``run``
+    removes them. Keycloak may still be starting,
     as after an upgrade that restarts it too, so ``run`` tries again after a failure,
     waiting longer each time.
     ``ready`` is set once the writes succeeded, and the service reports itself ready only
@@ -790,7 +801,9 @@ def build(
             lifetime=timedelta(hours=settings.requests.lifetime_hours),
         ),
     )
-    startup = StartupWrites(startup_write(keycloak, settings.console, registry.project_ids))
+    startup = StartupWrites(
+        startup_write(keycloak, settings.console, registry.project_ids, launches.redirect_uris)
+    )
     application = create_app(
         launches,
         ResearcherTokens(

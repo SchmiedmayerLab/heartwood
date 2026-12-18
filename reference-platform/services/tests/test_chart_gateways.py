@@ -348,3 +348,11 @@ def test_the_launch_and_the_culler_use_the_same_session_limits(
         ("demo",),
         ("idle",),
     ]
+    # Each project's client keeps the callbacks of the project's sessions alone.
+    keep_redirect_uris: MagicMock = keycloak.keep_redirect_uris
+    assert [call.args[0] for call in keep_redirect_uris.call_args_list] == ["demo", "idle"]
+    made["LaunchService"].redirect_uris.return_value = {"https://a.example.test/oauth_callback"}
+    assert keep_redirect_uris.call_args_list[1].args[1]() == {
+        "https://a.example.test/oauth_callback"
+    }
+    made["LaunchService"].redirect_uris.assert_called_once_with("idle")

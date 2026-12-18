@@ -253,6 +253,10 @@ class LaunchService:
     def _redirect_uri(self, session: Session) -> str:
         return self._gateways.redirect_uri(session.id)
 
+    def redirect_uris(self, project: str) -> set[str]:
+        """Return the sign-in callbacks of a project's sessions on the current session domain."""
+        return {self._redirect_uri(session) for session in self._registry.sessions_of(project)}
+
     def _context(self, project: Project, session_id: str) -> PlatformLaunchContext:
         # The billing binding comes from the registry and never from the caller.
         return PlatformLaunchContext(

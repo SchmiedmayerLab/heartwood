@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import secrets
 import threading
 from collections.abc import Callable
@@ -858,13 +859,125 @@ def test_startup_write_creates_the_scope_of_every_registry_project() -> None:
         post_logout_redirect_uri="https://console.example.test/",
     )
 
-    startup_write(keycloak, settings, lambda: ["added", "demo"])()
+    startup_write(keycloak, settings, lambda: ["added", "demo"], lambda _project: set())()
 
     assert sorted(server.created_scopes) == ["project-added", "project-demo"]
     assert server.by_client_id("heartwood-cli")["optionalClientScopes"] == [
         "project-added",
         "project-demo",
     ]
+
+
+def _console_settings(server: FakeKeycloak) -> ConsoleClientSettings:
+    server.clients["uuid-console"] = {
+        "id": "uuid-console",
+        "clientId": "heartwood-console",
+        "redirectUris": ["https://console.example.test/oauth/callback"],
+        "attributes": {"post.logout.redirect.uris": "https://console.example.test/"},
+    }
+    return ConsoleClientSettings(
+        client_id="heartwood-console",
+        redirect_uri="https://console.example.test/oauth/callback",
+        post_logout_redirect_uri="https://console.example.test/",
+    )
+
+
+def test_startup_write_keeps_only_the_callbacks_of_the_registry_sessions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server = FakeKeycloak()
+    settings = _console_settings(server)
+    keycloak = Keycloak(server.client(), "heartwood", "heartwood-control", lambda: server.secret)
+    for project in ("demo", "other"):
+        keycloak.ensure_project_client(project)
+    current = "https://a.sessions.new.example.test/oauth_callback"
+    for uri in (
+        # The callback of the same session on the session domain before a change.
+        "https://a.sessions.old.example.test/oauth_callback",
+        current,
+        # The callback of a session that the registry no longer holds.
+        "https://gone.sessions.new.example.test/oauth_callback",
+    ):
+        keycloak.add_redirect_uri("demo", uri)
+    keycloak.add_redirect_uri("other", "https://b.sessions.new.example.test/oauth_callback")
+    callbacks = {
+        "demo": {current, "https://stopped.sessions.new.example.test/oauth_callback"},
+        "other": {"https://b.sessions.new.example.test/oauth_callback"},
+    }
+
+    with caplog.at_level(logging.INFO):
+        startup_write(keycloak, settings, lambda: ["demo", "other"], callbacks.__getitem__)()
+
+    assert server.by_client_id("hw-proj-demo")["redirectUris"] == [current]
+    assert server.by_client_id("hw-proj-other")["redirectUris"] == [
+        "https://b.sessions.new.example.test/oauth_callback"
+    ]
+    messages = [record.getMessage() for record in caplog.records]
+    assert "the client of project demo loses redirect URIs of no session" in messages
+    assert not any("project other loses" in message for message in messages)
+
+
+def test_startup_write_removes_the_callbacks_of_an_earlier_session_domain(
+    platform: Platform,
+) -> None:
+    running = platform.launch(_BOB, "demo")
+    stopped = platform.launch(_ALICE, "demo")
+    assert platform.operate(_ALICE, "session.stop", "demo").status_code == 200
+    client = platform.keycloak.by_client_id("hw-proj-demo")
+    earlier = f"https://{running['session']}.sessions.old.example.test/oauth_callback"
+    client["redirectUris"] = sorted([*client["redirectUris"], earlier])
+    keycloak = Keycloak(
+        platform.keycloak.client(), "heartwood", "heartwood-control", lambda: "control-secret"
+    )
+
+    assert platform.launches.redirect_uris("demo") == {
+        running["redirect_uri"],
+        stopped["redirect_uri"],
+    }
+    startup_write(
+        keycloak,
+        _console_settings(platform.keycloak),
+        platform.registry.project_ids,
+        platform.launches.redirect_uris,
+    )()
+
+    # The stopped session gains no callback until its next launch.
+    assert platform.keycloak.by_client_id("hw-proj-demo")["redirectUris"] == [
+        running["redirect_uri"]
+    ]
+
+
+def test_startup_write_fails_while_a_project_client_cannot_be_written() -> None:
+    server = FakeKeycloak()
+    settings = _console_settings(server)
+    keycloak = Keycloak(server.client(), "heartwood", "heartwood-control", lambda: server.secret)
+    keycloak.ensure_project_client("demo")
+    keycloak.add_redirect_uri("demo", "https://a.sessions.old.example.test/oauth_callback")
+    client = server.by_client_id("hw-proj-demo")
+    # Keycloak refuses the update of the client.
+    original = server._admin
+
+    def refused(
+        method: str,
+        parts: list[str],
+        query: httpx.QueryParams,
+        body: Any,  # noqa: ANN401
+    ) -> httpx.Response:
+        if method == "PUT" and parts == ["clients", client["id"]]:
+            return httpx.Response(503)
+        return original(method, parts, query, body)
+
+    server._admin = refused  # type: ignore[method-assign]
+    startup = StartupWrites(
+        startup_write(keycloak, settings, lambda: ["demo"], lambda _project: set())
+    )
+    stopped = threading.Event()
+    stopped.set()
+    startup.run(stopped)
+
+    # The service stays unready, so /healthz answers 503.
+    assert not startup.ready.is_set()
+    assert client["redirectUris"] == ["https://a.sessions.old.example.test/oauth_callback"]
 
 
 @pytest.mark.parametrize(

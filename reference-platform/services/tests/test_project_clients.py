@@ -95,6 +95,41 @@ def test_redirect_uris_are_added_and_removed(server: FakeKeycloak) -> None:
         keycloak.add_redirect_uri("absent", "https://a.sessions.example.test/oauth_callback")
 
 
+def test_redirect_uris_that_are_not_kept_are_removed(server: FakeKeycloak) -> None:
+    keycloak = _keycloak(server)
+    keycloak.ensure_project_client("demo")
+    kept = "https://a.sessions.example.test/oauth_callback"
+    for uri in (kept, "https://a.old.example.test/oauth_callback"):
+        keycloak.add_redirect_uri("demo", uri)
+
+    assert keycloak.keep_redirect_uris("demo", lambda: {kept, "https://b.example.test/x"})
+    # A kept URI that the client does not hold is not added.
+    assert server.by_client_id("hw-proj-demo")["redirectUris"] == [kept]
+    server.requests.clear()
+    assert not keycloak.keep_redirect_uris("demo", lambda: {kept})
+    assert not keycloak.keep_redirect_uris("absent", set)
+    assert ("PUT", "/admin/realms/heartwood/clients/uuid-1") not in server.requests
+
+
+def test_a_redirect_uri_added_while_uris_are_kept_stays(server: FakeKeycloak) -> None:
+    keycloak = _keycloak(server)
+    keycloak.ensure_project_client("demo")
+    added = "https://new.sessions.example.test/oauth_callback"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        adding: list[Any] = []
+
+        def kept() -> set[str]:
+            # A launch that registers its session after the registry was read waits for
+            # the client, so its URI is added after the removal.
+            adding.append(pool.submit(keycloak.add_redirect_uri, "demo", added))
+            return set()
+
+        keycloak.keep_redirect_uris("demo", kept)
+        adding[0].result()
+
+    assert server.by_client_id("hw-proj-demo")["redirectUris"] == [added]
+
+
 def test_concurrent_redirect_uri_updates_of_one_client_lose_nothing(server: FakeKeycloak) -> None:
     keycloak = _keycloak(server)
     keycloak.ensure_project_client("demo")

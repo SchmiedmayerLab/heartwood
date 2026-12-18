@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -241,6 +241,27 @@ class Keycloak:
     def remove_redirect_uri(self, project: str, uri: str) -> None:
         """Remove a redirect URI from the client of a project."""
         self._change_redirect_uris(project, uri, present=False)
+
+    def keep_redirect_uris(self, project: str, kept: Callable[[], Collection[str]]) -> bool:
+        """Remove each redirect URI of a project's client that ``kept`` does not return.
+
+        ``kept`` is called while the updates of the client are serialized, so a redirect
+        URI that a launch adds afterwards stays. A missing client is left missing. Return
+        whether the client changed.
+        """
+        client_id = project_client(project)
+        with self._serialized(client_id):
+            client = self._find(client_id)
+            if client is None:
+                return False
+            uris = client.get("redirectUris", [])
+            allowed = set(kept())
+            remaining = sorted(uri for uri in uris if uri in allowed)
+            if len(remaining) == len(uris):
+                return False
+            client["redirectUris"] = remaining
+            self._request("PUT", f"/clients/{client['id']}", json=client).raise_for_status()
+            return True
 
     def set_redirect_uris(
         self, client_id: str, *, redirect_uri: str, post_logout_redirect_uri: str
