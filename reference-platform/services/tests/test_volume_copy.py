@@ -74,13 +74,16 @@ def test_a_packed_volume_is_unpacked_with_the_same_files_modes_and_times(tmp_pat
     }
 
 
-_SET = "import os, sys; os.setxattr(sys.argv[1], sys.argv[2], sys.argv[3].encode('latin-1'))"
+# The value travels as hex, because an argument cannot hold a null byte.
+_SET = "import os, sys; os.setxattr(sys.argv[1], sys.argv[2], bytes.fromhex(sys.argv[3]))"
 _GET = "import os, sys; sys.stdout.buffer.write(os.getxattr(sys.argv[1], sys.argv[2]))"
 
 
 def _attribute(path: Path, name: str, value: str | None = None) -> bytes:
     """Set a user attribute of a path, or read it, in a process of its own."""
-    program, arguments = (_GET, [name]) if value is None else (_SET, [name, value])
+    program, arguments = (
+        (_GET, [name]) if value is None else (_SET, [name, value.encode("latin-1").hex()])
+    )
     command = [sys.executable, "-I", "-c", program, str(path), *arguments]
     return subprocess.run(command, capture_output=True, check=True).stdout
 

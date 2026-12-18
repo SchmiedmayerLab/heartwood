@@ -151,6 +151,15 @@ class Platform:
         )
 
 
+def _waiting_for(event: Event) -> Callable[[], None]:
+    """Return a release preparation that waits up to ten seconds for the event."""
+
+    def wait() -> None:
+        event.wait(10)
+
+    return wait
+
+
 def configured_gateway(
     tmp_path: Path,
     platform: Platform,
@@ -1630,7 +1639,7 @@ def test_an_audit_export_waits_a_bounded_time_for_a_revoked_worker_to_close(
     worker = gateway._worker_sessions[id(service)]
     assert worker._plan is not None
     release = Event()
-    worker._plan = replace(worker._plan, release_preparation=lambda: release.wait(10) and None)
+    worker._plan = replace(worker._plan, release_preparation=_waiting_for(release))
     export = SessionCommand(
         command_id="export-during-close",
         session_id="session-worker",
@@ -1676,7 +1685,7 @@ def test_a_command_to_an_interrupted_session_waits_for_the_revoked_worker_to_clo
     worker = gateway._worker_sessions[id(service)]
     assert worker._plan is not None
     release = Event()
-    worker._plan = replace(worker._plan, release_preparation=lambda: release.wait(10) and None)
+    worker._plan = replace(worker._plan, release_preparation=_waiting_for(release))
     backend._event_sink(
         (BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING, source_event_id="running"),)
     )
