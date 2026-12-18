@@ -93,6 +93,9 @@ class FakeCloud:
         self.cluster_actions: list[str] = []
         self.applied = False
         self.dns_access = True
+        # Whether the plan shows an endpoint turned off outside OpenTofu as a change of the
+        # cluster, as the refresh of the state finds it.
+        self.drift_planned = True
         self.variables: dict[str, str] = {}
         self.release: list[dict[str, Any]] = []
         self.namespaces: set[str] = {"default", "kube-system"}
@@ -198,7 +201,7 @@ class FakeCloud:
         if command == "plan":
             self.planned = self._requested(arguments)
             Path(next(a for a in arguments if a.startswith("-out=")).removeprefix("-out=")).touch()
-            return Result(0 if self.applied and self.planned == self.variables else 2, "", "")
+            return Result(0 if self._unchanged() else 2, "", "")
         if command == "show" and len(arguments) == 3:
             # The state, whose node pools hold the configured bounds.
             plan = self._plan() if self.applied else {"planned_values": {}}
@@ -208,6 +211,7 @@ class FakeCloud:
         if command == "apply":
             self.applied = True
             self.variables = self.planned
+            self.dns_access = True
             return _ok()
         if command == "state":
             return _ok("google_container_cluster.platform\n" if self.applied else "")
@@ -233,6 +237,10 @@ class FakeCloud:
             "dns01_service_account": account,
         }
         return {name: {"value": value} for name, value in values.items()}
+
+    def _unchanged(self) -> bool:
+        drifted = not self.dns_access and self.drift_planned
+        return self.applied and self.planned == self.variables and not drifted
 
     def _plan(self) -> dict[str, Any]:
         resources = [
@@ -260,7 +268,7 @@ class FakeCloud:
             },
             {"type": "google_compute_address", "values": {"name": f"{_CLUSTER}-gateway"}},
         ]
-        unchanged = self.applied and self.planned == self.variables
+        unchanged = self._unchanged()
         actions = ["no-op"] if unchanged else ["create"]
         if self.applied and not unchanged:
             # A change of an existing cluster updates it in place unless a test says otherwise.
@@ -698,12 +706,17 @@ class FakeCloud:
 
 
 class Prompt:
-    def __init__(self, answer: str | None) -> None:
+    def __init__(self, answer: str | None, calls: list[list[str]] | None = None) -> None:
         self.answer = answer
         self.questions: list[str] = []
+        self.calls = calls
+        # The number of commands that ran before each question.
+        self.positions: list[int] = []
 
     def __call__(self, question: str) -> str | None:
         self.questions.append(question)
+        if self.calls is not None:
+            self.positions.append(len(self.calls))
         return self.answer
 
 
@@ -736,7 +749,7 @@ def _run(
         continuous_deployment=getattr(arguments, "continuous_deployment", False),
     )
     lines: list[str] = []
-    prompt = Prompt(answer)
+    prompt = Prompt(answer, cloud.calls)
     deployment = gke_deployment.Deployment(
         options,
         cloud,
@@ -2123,12 +2136,36 @@ def test_a_cluster_endpoint_turned_off_outside_opentofu_is_turned_on_again(
 ) -> None:
     cloud = _deployed(tmp_path)
     cloud.dns_access = False
-    status, lines, _ = _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+    status, lines, prompt = _run(cloud, tmp_path, "deploy")
     assert status == 0
     assert cloud.dns_access
-    updates = [call for call in cloud.calls if "--enable-dns-access" in call]
+    updates = [i for i, call in enumerate(cloud.calls) if "--enable-dns-access" in call]
     assert len(updates) == 1
     assert any("accepts traffic again" in line for line in lines)
+    # The plan shows the change, so the run fetches no credentials before the question,
+    # and turns the endpoint on again only after it.
+    (asked,) = prompt.positions
+    credentials = [i for i, call in enumerate(cloud.calls) if "get-credentials" in call]
+    assert asked <= min(credentials) < updates[0]
+
+
+def test_a_deploy_whose_plan_misses_an_endpoint_that_is_off_names_the_gcloud_command(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.dns_access = False
+    cloud.drift_planned = False
+    with pytest.raises(gke_project.SetupError) as raised:
+        _run(cloud, tmp_path, "deploy")
+    message = str(raised.value)
+    command = (
+        f"gcloud container clusters update {_CLUSTER} --location={_LOCATION} "
+        f"--project={_PROJECT} --enable-dns-access"
+    )
+    assert command in message
+    assert message.index(command) < message.index("deployment")
+    assert not cloud.dns_access
+    assert not [call for call in cloud.calls if "--enable-dns-access" in call]
 
 
 def test_a_new_cluster_receives_its_credentials_after_opentofu_created_it(
@@ -3123,7 +3160,7 @@ def test_a_failed_restore_of_the_cluster_endpoint_stops_with_its_error(
     cloud.dns_access = False
     cloud.failures["container clusters update"] = _fail("PERMISSION_DENIED: update refused")
     with pytest.raises(gke_project.SetupError, match="update refused"):
-        _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+        _run(cloud, tmp_path, "deploy")
     assert not cloud.dns_access
 
 
@@ -3131,7 +3168,7 @@ def test_another_credentials_error_leaves_the_cluster_unchanged(tmp_path: Path) 
     cloud = _deployed(tmp_path)
     cloud.failures["container clusters get-credentials"] = _fail("ERROR: quota exceeded\n")
     with pytest.raises(gke_project.SetupError, match=r"quota exceeded$"):
-        _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+        _run(cloud, tmp_path, "deploy")
     assert not [call for call in cloud.calls if "--enable-dns-access" in call]
 
 
@@ -3149,6 +3186,7 @@ def test_a_command_other_than_a_confirmed_deploy_refuses_an_endpoint_that_is_off
 def test_a_declined_deploy_leaves_an_endpoint_that_is_off_unchanged(tmp_path: Path) -> None:
     cloud = _deployed(tmp_path)
     cloud.dns_access = False
-    _run(cloud, tmp_path, "deploy", *_ALLOWLIST, answer="n")
+    _run(cloud, tmp_path, "deploy", answer="n")
     assert not cloud.dns_access
     assert not [call for call in cloud.calls if "--enable-dns-access" in call]
+    assert not [call for call in cloud.calls if "get-credentials" in call]

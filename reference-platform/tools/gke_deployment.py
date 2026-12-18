@@ -533,9 +533,9 @@ class Deployment:
             if not restore:
                 raise SetupError(
                     f"The DNS-based endpoint of the cluster {name} refuses traffic from outside "
-                    "Google Cloud. Run deploy, which turns it on again as the configuration "
-                    f"sets it, or gcloud container clusters update {' '.join(cluster)} "
-                    "--enable-dns-access."
+                    "Google Cloud. Turn it on again with gcloud container clusters update "
+                    f"{' '.join(cluster)} --enable-dns-access. A deployment whose plan shows "
+                    "this change of the cluster also turns it on again after its confirmation."
                 )
             # The apply turns the endpoint on again, but the run needs it before the
             # apply, so it restores the setting first.
