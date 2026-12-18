@@ -50,6 +50,8 @@ The command:
 
 In the handshake, a certificate from Let's Encrypt must be trusted by the machine that runs the command and name the host; a certificate of the platform CA, of the Let's Encrypt staging environment or from the operator's `control.gateways.gateway.certificateSecret` is not verified, and the output says so.
 
+Before it changes a cluster that it keeps, the command reads the release through the cluster's Kubernetes API and takes the update hold, so it stops without a change when that API does not answer.
+
 A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
 The run still applies the prerequisites again and checks the node requirements and the platform's health.
 An interrupted run can be started again and continues from the state it finds.
