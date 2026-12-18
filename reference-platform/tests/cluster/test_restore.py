@@ -76,8 +76,8 @@ _STOPPED_RESEARCHER = "researcher-one"
 _CHANGING = {"control/budget", "control/reservation", "jobs/operation", "claims"}
 # The installation of the chart updates each account of the object store with its restored
 # secret. That leaves the accounts as they were, but each update rewrites the store's backup
-# of its accounts with the accounts before the update, which differ from those before the
-# last change in the first cluster, the creation of an account.
+# of its accounts with the accounts before the update, which can differ from those before
+# the last change of an account in the first cluster.
 _ACCOUNTS_BACKUP = state.Change(changed=frozenset({state.row_key(state.IAM_BACKUP)}))
 _STATE_NAMESPACES = (PLATFORM, SESSIONS)
 
@@ -305,6 +305,9 @@ def test_verify_the_stores_match_the_backup(
     described = state.describe(found)
     assert set(found) <= _CHANGING | {"objects"}, described
     assert found.get("objects", _ACCOUNTS_BACKUP) == _ACCOUNTS_BACKUP, described
+    # The backup holds the restored accounts, which the updates left unchanged.
+    objects = restored["snapshot"]["objects"]
+    assert objects[state.row_key(state.IAM_BACKUP)] == objects[state.row_key("iam/users.json")]
     # The job that ran at the backup reached its final state, and its reservation was
     # settled, which counts a revision of its budget; the allocation stays.
     assert found["jobs/operation"] == state.Change(
