@@ -15,7 +15,8 @@ its activity listener over mutual TLS and asks the gateway to drain before it st
 - a gateway that reached the project's maximum session duration is asked to drain and
   stopped once it answers ``drained`` or the drain grace has passed, whatever it reports;
 - a gateway whose pod failed or exited is stopped at once;
-- while a deployment holds the platform for an update, a gateway is stopped after it
+- while a deployment holds the platform for an update with the hold's drain on, a
+  gateway is stopped after it
   answers ``drained`` to a drain for an update, which only work that a stop would end
   keeps busy, and a gateway whose container never started is stopped at once.
 
@@ -156,12 +157,13 @@ class GatewayCuller:
         stops: PlatformStops,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         launched: Callable[[str], datetime | None] = lambda _session: None,
-        update_hold: Callable[[], bool] = lambda: False,
+        update_drain: Callable[[], bool] = lambda: False,
     ) -> None:
         """Cull the gateways of ``sessions`` under each project's ``limits``.
 
         ``launched`` returns when a session was last launched, which counts as activity.
-        ``update_hold`` returns whether a deployment holds the platform for an update.
+        ``update_drain`` returns whether a deployment holds the platform for an update
+        with the hold's drain on.
         """
         self._gateways = gateways
         self._activity = activity
@@ -170,7 +172,7 @@ class GatewayCuller:
         self._stops = stops
         self._clock = clock
         self._launched = launched
-        self._update_hold = update_hold
+        self._update_drain = update_drain
         # The pod UID and the time of the last failed stop of each session's gateway.
         self._failed: dict[str, tuple[str, datetime]] = {}
 
@@ -181,7 +183,7 @@ class GatewayCuller:
         gateways = self._gateways.gateways()
         sessions = {session.id: session for session in self._sessions()}
         # Read once, so every gateway of a sweep is judged under the same hold.
-        held = self._update_hold()
+        held = self._update_drain()
         stopped: list[tuple[str, StopReason]] = []
         now = self._clock()
         # Records of gateways that are gone or were replaced no longer hold anything back.

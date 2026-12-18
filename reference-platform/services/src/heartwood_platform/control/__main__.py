@@ -735,7 +735,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         limits,
         operations,
         launched=launches.launched_at,
-        update_hold=update_hold.draining,
+        update_drain=update_hold.draining,
     )
     return application, culler
 

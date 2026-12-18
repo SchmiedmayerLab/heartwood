@@ -497,7 +497,7 @@ class Culling:
             lambda _project: _LIMITS,
             platform.operations,
             clock=lambda: self.now,
-            update_hold=UpdateHold(
+            update_drain=UpdateHold(
                 Kubernetes(platform.kubernetes.client()),
                 "heartwood-platform",
                 clock=lambda: self.now,

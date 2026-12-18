@@ -497,7 +497,7 @@ Exhausting the session's inference reservation stops no gateway; the session's k
 A deployment of a cluster with an installed release, and every rollout, announces itself with the ConfigMap `heartwood-update-hold` in `heartwood-platform`, whose `expires_at` holds the time at which the hold ends when the deployment does not delete it first.
 Its `drain` is `false` while the deployment changes what the release depends on, and the deployment sets it to `true` right before it waits for the gateways and upgrades the release; a value other than `false` counts as `true`.
 The control service reads the ConfigMap before a launch prepares its session, again after the launch created the gateway's pod, and at each check of the gateways; its Role `heartwood-control-update-hold` allows reading this one ConfigMap.
-While the hold is in force, a launch is refused with HTTP 503 and journaled as `refused`, and the console shows the refusal; a launch that the hold overtakes stops the gateway that it created and leaves the session as after a stop, so a deployment that counts the gateways ten seconds after it took the hold misses none.
+While the hold is in force, a launch is refused with HTTP 503 and journaled as `refused`, and the console shows the refusal; a launch that the hold overtakes stops the gateway that it created and leaves the session as after a stop, so a deployment that counts the gateways ten seconds after it switched the hold's drain on misses none.
 While its drain is on as well:
 
 - at each check, the service asks every running gateway to drain for the update, with the `purpose` `update` of the [drain request](../documentation/operate/platform-contract.md#activity-and-drain), and stops a gateway that answers `drained` with the reason `update`;
