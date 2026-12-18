@@ -287,6 +287,7 @@ python3 reference-platform/tools/gke_deployment.py resume --project PROJECT
 ```
 
 `suspend` removes every node of the cluster and keeps the cluster, the disks of the platform's volumes, the reserved address, the load balancer and every Kubernetes object.
+While a deployment or a rollout holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
 It shows the project's resources with their estimated cost and the node pools it changes, and asks before it changes anything.
 It then disables autoscaling of every node pool, so the autoscaler cannot add a node to one pool while another is resized, and resizes the pools' managed instance groups to zero through Compute Engine, as the [spend limit](#spend-limit) function resizes them, because GKE's own resize of a node pool to zero has replaced the pool's node instead of removing it.
 It waits until the instance groups hold no instance, and fails when the target size of a group was raised again meanwhile.
@@ -355,6 +356,8 @@ python3 reference-platform/tools/gke_deployment.py backup --project PROJECT
 ```
 
 `backup` takes a backup that is exact across the stores.
+While a deployment or a rollout holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
+It takes the update hold itself until the platform's writers run again, so no deployment or rollout starts them while the backup is taken.
 It asks, and then stops the console, the control service, every session's gateway, the job and data services, the model proxy, Keycloak, the object store and PostgreSQL, takes a backup under the plan, checks that it succeeded and holds the Secrets and a volume of every bound claim, starts the platform again and waits until it is healthy.
 The platform is unavailable meanwhile: turns in progress end as after a [suspension](../../README.md#suspension), sessions read as stopped until their researchers launch them again, and a batch task that writes results meanwhile can fail.
 The platform also starts again when the backup fails or the command is interrupted, and the command then deletes that backup, which is not exact; when it cannot, it names the backup.
@@ -423,7 +426,8 @@ Backups are encrypted at rest with keys that Google manages, and Backup for GKE 
 python3 reference-platform/tools/gke_deployment.py remove --project PROJECT
 ```
 
-The command shows the project's resources with their estimated cost and asks before it deletes anything.
+While a deployment or a rollout holds the platform with the [update hold](#update-hold), the command stops before it asks and names the holder.
+It shows the project's resources with their estimated cost and asks before it deletes anything.
 It then:
 
 1. uninstalls the chart release;

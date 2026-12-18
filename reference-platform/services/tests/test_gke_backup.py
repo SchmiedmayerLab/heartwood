@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,7 @@ import pytest
 from test_chart import _TEMPLATE
 from test_gke_deployment import (
     _CLUSTER,
+    _HOLD,
     _LOCATION,
     _PROJECT,
     FakeCloud,
@@ -909,6 +910,43 @@ def test_a_backup_stops_the_writers_checks_the_backup_and_starts_them_again(
     assert started < deployed.index("--for=condition=Available")
 
 
+def test_a_backup_holds_the_platform_while_the_writers_are_stopped(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    held: list[bool] = []
+    scale = deployed._kubectl
+
+    def record(arguments: list[str]) -> Any:  # noqa: ANN401
+        if "scale" in arguments:
+            held.append(_HOLD in deployed.config_maps)
+        return scale(arguments)
+
+    deployed._kubectl = record  # type: ignore[method-assign]
+    status, lines, _ = _run(deployed, tmp_path, "backup")
+    assert status == 0
+    # Every stop and start of a writer happened under the hold, which is released.
+    assert held
+    assert all(held)
+    assert _HOLD not in deployed.config_maps
+    assert "Released the update hold heartwood-update-hold." in lines
+
+
+def test_a_hold_of_a_deployment_stops_a_backup_before_the_question(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    deployed.config_maps[_HOLD] = {
+        "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+        "data": {
+            "holder": "rollout of 0123",
+            "expires_at": (_NOW + timedelta(minutes=5)).isoformat(),
+        },
+    }
+    with pytest.raises(SetupError, match=r"rollout of 0123.*holds the platform"):
+        _run(deployed, tmp_path, "backup")
+    assert not any("scale" in call for call in deployed.calls)
+    assert deployed.api.paths("POST") == []
+
+
 def test_a_declined_backup_stops_nothing(deployed: BackupCloud, tmp_path: Path) -> None:
     status, lines, _ = _run(deployed, tmp_path, "backup", answer="n")
     assert status == 0
@@ -941,9 +979,11 @@ def test_a_backup_that_failed_or_lacks_a_volume_starts_the_platform_again(
     # The platform writes again, so the backup is not exact and is deleted.
     assert set(deployed.api.backups) == {f"{_PLAN}/backups/scheduled-1"}
     assert (
-        lines[-1]
+        lines[-2]
         == f"Deleted the backup {_PLAN}/backups/manual-20261217-120005, which is not exact."
     )
+    # The hold ends with the failed backup.
+    assert lines[-1] == "Released the update hold heartwood-update-hold."
 
 
 def test_writers_that_do_not_stop_are_started_again(deployed: BackupCloud, tmp_path: Path) -> None:

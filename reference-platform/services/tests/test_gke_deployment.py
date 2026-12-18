@@ -1864,6 +1864,32 @@ def test_a_hold_that_changed_after_it_was_read_for_the_release_stays(tmp_path: P
     assert options["preconditions"] == {"resourceVersion": str(cloud.versions)}
 
 
+@pytest.mark.parametrize("command", ["suspend", "remove"])
+def test_a_hold_of_a_deployment_stops_a_suspension_and_a_removal(
+    tmp_path: Path, command: str
+) -> None:
+    cloud = _deployed(tmp_path)
+    hold = {
+        "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+        "data": {
+            "holder": "rollout of 0123",
+            "expires_at": (_NOW + timedelta(minutes=5)).isoformat(),
+        },
+    }
+    cloud.config_maps[_HOLD] = hold
+    with pytest.raises(gke_project.SetupError, match=r"rollout of 0123.*holds the platform"):
+        _run(cloud, tmp_path, command, "--yes")
+    assert cloud.config_maps[_HOLD] is hold
+    assert cloud.release[-1]["status"] == "deployed"
+    assert cloud.applied
+    assert all(pool["target"] == pool["instances"] for pool in cloud.pools.values())
+    assert cloud.pools["system"]["enabled"]
+    assert not any("resize" in call or "update" in call for call in cloud.commands("gcloud"))
+    # An expired hold stops neither.
+    hold["data"]["expires_at"] = (_NOW - timedelta(seconds=1)).isoformat()
+    assert _run(cloud, tmp_path, command, "--yes")[0] == 0
+
+
 def test_a_rollout_that_starts_while_a_deployment_installs_the_prerequisites_is_refused(
     tmp_path: Path,
 ) -> None:

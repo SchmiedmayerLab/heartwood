@@ -51,7 +51,8 @@ and keeps it until the release and the record of the deployed commit are in plac
 Before it upgrades the release, it waits until the control service stopped every session
 gateway; a gateway in which work runs is not stopped, and after 30 minutes the command
 fails without changing the release. It deletes the hold when it ends. A hold of another
-deployment stops the command.
+deployment stops the command, and ``suspend``, ``remove`` and ``backup`` as well.
+``backup`` takes the hold itself while the platform's writers are stopped.
 
 With ``--continuous-deployment``, ``deploy`` also installs the namespace
 ``heartwood-deployment`` with the ServiceAccount of rollout Jobs, the rights with which
@@ -1927,6 +1928,8 @@ class Deployment:
         context = self.credentials(outputs)
         if not self._has_node(context, 1):
             raise SetupError("The cluster has no ready node; resume it before a backup.")
+        # A deployment that holds the platform ends first, so none fails halfway.
+        self._expired_hold(context)
         self.out(
             "The backup stops the console, the control service, every session's gateway, the "
             "job and data services, the model proxy, Keycloak, the object store and "
@@ -1937,7 +1940,14 @@ class Deployment:
         stopped = self._confirm("Stop the platform and take a backup? [y/N] ")
         if stopped is not None:
             return stopped
-        taken = self._stopped_backup(context, plan, "manual", restart=True)
+        # Under the hold no deployment or rollout starts the writers again before the
+        # backup is complete.
+        with TemporaryDirectory(prefix="heartwood-gke-") as directory:
+            holder = self._take_hold(context, "backup", Path(directory))
+            try:
+                taken = self._stopped_backup(context, plan, "manual", restart=True)
+            finally:
+                self._release_hold(context, holder, Path(directory))
         self._check_health(context, outputs["gateway_address"])
         self.out("")
         self.out(f"Backup: {taken['name']}")
@@ -2232,6 +2242,8 @@ class Deployment:
         if running:
             location = str(running[0].get("location", ""))
             context = self.credentials({"cluster_name": cluster, "cluster_location": location})
+            # A deployment that holds the platform ends first, so none fails halfway.
+            self._expired_hold(context)
         # A final backup needs a cluster whose nodes run the agent and that still holds the
         # whole platform.
         final = bool(
@@ -2472,6 +2484,8 @@ class Deployment:
         self.init()
         outputs, cluster = self._cluster()
         name, location = outputs["cluster_name"], outputs["cluster_location"]
+        # A deployment that holds the platform ends first, so none fails halfway.
+        self._expired_hold(self.credentials(outputs))
         pools = cluster.get("nodePools") or []
         running = [
             pool
