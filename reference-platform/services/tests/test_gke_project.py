@@ -2313,10 +2313,12 @@ def test_a_qualification_setup_before_the_cluster_exists_fails_until_the_nodes_c
     lines: list[str] = []
     assert _setup(project, lines, qualification=True, budget=None) == 1
     assert "grant no role to the nodes" in "\n".join(lines)
-    assert not any(line.startswith("  QUALIFICATION_REGISTRY") for line in lines)
+    assert any(line.startswith("  QUALIFICATION_REGISTRY") for line in lines)
     assert lines[-1] == (
-        "The environment gke-qualification can NOT sign in to the project; "
-        "the command can be run again."
+        "The environment gke-qualification can sign in to the project, but the cluster's "
+        "nodes can NOT pull from heartwood-qualification: "
+        f"heartwood-reference-nodes{_SUFFIX} does not exist; deploy the cluster and run the "
+        "command again."
     )
     # Once the cluster is deployed, a second run grants the nodes their read access.
     project.accounts.add(f"heartwood-reference-nodes{_SUFFIX}")

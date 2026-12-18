@@ -1949,9 +1949,9 @@ gh workflow run gke-qualification.yml --repo SchmiedmayerLab/heartwood --ref mai
 
 The subject is that of `researcher-one` in `tests/cluster/values-fixtures.yaml`, whom the attended run signs in as, and the issuer is the realm's address of the installation.
 The workflow builds the qualification's images and pushes them to the environment's registry, adds their node inventory and the replacement worker image to the installed release with `helm upgrade --reuse-values`, runs the [attended worker qualification](#worker-qualification-on-other-clusters) and its collector, and removes the controller, also after a failure or a cancellation.
-Before it signs in to Google Cloud, it runs the capable-model drills of each declared route on the runner's Docker.
+Before it signs in to Google Cloud, it runs the capable-model drills of each declared route on the runner's Docker, so no cloud credential file exists while they run; the job can still request its GitHub identity token in that step, and the drills keep model actions inside the native worker's containers.
 It retains the artifact `release-qualification-COMMIT` for 90 days.
-Its identity acts in the cluster through the ClusterRoleBinding that the [project setup](infrastructure/gke/README.md#gke-qualification-from-github) shows, which exists only while a run needs it.
+Its identity acts in the cluster through the ClusterRoleBinding that [GKE Qualification From GitHub](infrastructure/gke/README.md#gke-qualification-from-github) shows, which exists only while a run needs it.
 
 The runs on one cluster follow this order, because each run checks the installation it finds:
 

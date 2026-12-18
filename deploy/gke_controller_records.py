@@ -86,7 +86,7 @@ def collect(root: Path) -> None:
             or spec["image"] != env["CONTROLLER_IMAGE"]
             or not status["ready"]
         ):
-            raise ValueError("qualification controller differs from protected configuration")
+            raise ValueError("qualification controller differs from the attended run's identity")
         return live["metadata"]["uid"], status["containerID"], live["spec"]["nodeName"]
 
     def remote(code: str, *args: str) -> bytes:

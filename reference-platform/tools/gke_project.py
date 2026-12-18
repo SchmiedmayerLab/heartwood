@@ -827,7 +827,9 @@ class Setup:
         self.deployed = False
         # Whether the deployment function runs and its identity may invoke it.
         self.deployment_ready = False
-        # Whether the qualification identity and its registry are in place.
+        # Whether the qualification's environment can sign in, and whether in addition the
+        # cluster's nodes can pull from its registry.
+        self.qualification_signin = False
         self.qualification_ready = False
 
     # Survey, before any change.
@@ -1813,13 +1815,8 @@ class Setup:
             )
             gcloud.changed()
             self.out(f"Granted {grant.describe()} on the repository {REGISTRY}.")
-        if not survey.nodes:
-            self.out(
-                f"The nodes cannot pull from {REGISTRY}: {_account_email(NODES, project)} does "
-                "not exist. Deploy the cluster and run the setup again."
-            )
-            return
-        self.qualification_ready = True
+        self.qualification_signin = True
+        self.qualification_ready = survey.nodes
         self.out(f"Variables of the GitHub environment {QUALIFICATION_ENVIRONMENT}:")
         self.out(
             "  WORKLOAD_IDENTITY_PROVIDER="
@@ -2040,6 +2037,14 @@ class Setup:
         if self.options.qualification:
             if self.qualification_ready:
                 self.out(f"The environment {QUALIFICATION_ENVIRONMENT} can sign in to the project.")
+            elif self.qualification_signin:
+                self.out(
+                    f"The environment {QUALIFICATION_ENVIRONMENT} can sign in to the project, but "
+                    f"the cluster's nodes can NOT pull from {REGISTRY}: "
+                    f"{_account_email(NODES, self.project)} does not exist; deploy the cluster "
+                    "and run the command again."
+                )
+                status = 1
             else:
                 self.out(
                     f"The environment {QUALIFICATION_ENVIRONMENT} can NOT sign in to the project; "

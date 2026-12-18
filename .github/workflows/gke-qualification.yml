@@ -99,8 +99,9 @@ jobs:
           gh run download "$NATIVE_RUN" -n "records-tools-$GITHUB_SHA" -D "$root/records"
           jq -er '.images | (.worker,.runtime,."sandbox-gateway") | .repository + "@" + .digest' "$root/published-images.json" |
             while read -r image; do docker pull --platform linux/amd64 "$image"; done
-      # The drills run on the runner's Docker before the job signs in to Google Cloud, so
-      # no step that handles model input holds a cloud credential.
+      # The drills run on the runner's Docker before the job signs in to Google Cloud, so no
+      # cloud credential file exists while they run. The step can still request the job's
+      # identity token; model actions stay inside the native worker's containers.
       - name: Run the declared managed model profiles
         env:
           ROUTE_PROFILES: ${{ vars.GKE_ROUTE_PROFILES }}
