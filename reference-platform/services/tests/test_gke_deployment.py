@@ -1826,6 +1826,72 @@ def test_a_hold_that_cannot_be_released_is_reported_and_left_to_its_expiry(
     assert any("could not be released and ends 120 minutes after" in line for line in lines)
 
 
+def test_a_rollout_that_starts_while_a_deployment_installs_the_prerequisites_is_refused(
+    tmp_path: Path,
+) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    script = cloud._bash
+    refusals: list[str] = []
+
+    def roll_out_meanwhile(arguments: list[str]) -> Any:  # noqa: ANN401
+        if Path(arguments[0]).name == "install-prerequisites.sh":
+            cloud.in_cluster = True
+            try:
+                deployment, _ = _roll_out(cloud)
+                with pytest.raises(gke_deployment.RolloutRefusedError) as refused:
+                    deployment.rollout()
+                refusals.append(str(refused.value))
+            finally:
+                cloud.in_cluster = False
+        return script(arguments)
+
+    cloud._bash = roll_out_meanwhile  # type: ignore[method-assign]
+    cloud.calls.clear()
+    # A run that changes nothing holds the platform too, without waiting for the gateways.
+    status, lines, _ = _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    assert status == 0
+    (refusal,) = refusals
+    assert "deploy, started 2026-12-16T12:00:00+00:00" in refusal
+    assert "holds the platform" in refusal
+    assert not any("upgrade heartwood-platform" in call for call in cloud.commands("helm"))
+    assert not any("get pods" in call for call in cloud.commands("kubectl"))
+    # The hold spans the prerequisites and the record of the deployed commit.
+    marker = max(
+        i
+        for i, call in enumerate(cloud.calls)
+        if "apply-heartwood-deployment.json" in " ".join(call)
+    )
+    take = cloud.index("create --filename")
+    assert take < cloud.index("install-prerequisites.sh") < marker
+    assert marker < cloud.index("delete configmap heartwood-update-hold")
+    assert _HOLD not in cloud.config_maps
+    assert "Released the update hold heartwood-update-hold." in lines
+
+
+def test_a_failed_prerequisite_releases_the_hold(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.failures["install-prerequisites.sh"] = _fail("timed out")
+    with pytest.raises(gke_project.SetupError, match=r"install-prerequisites\.sh"):
+        _upgrade(cloud, tmp_path)
+    assert cloud.index("create --filename") < cloud.index("install-prerequisites.sh")
+    assert _HOLD not in cloud.config_maps
+    assert not any("get pods" in call for call in cloud.commands("kubectl"))
+
+
+def test_a_deployment_removes_the_rollout_rights_under_the_hold(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    cloud.calls.clear()
+    # The release stays as it is; only the rights of rollouts go.
+    status, _, _ = _run(cloud, tmp_path, "deploy")
+    assert status == 0
+    assert cloud.deployment_objects == {}
+    removal = cloud.index("delete-objects.json")
+    assert cloud.index("create --filename") < removal
+    assert removal < cloud.index("delete configmap heartwood-update-hold")
+
+
 # The control plane allowlist and the credentials.
 
 

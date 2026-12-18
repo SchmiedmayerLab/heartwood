@@ -45,11 +45,13 @@ The Kubernetes API's address accepts connections only from the ranges of
 ``--control-plane-allowlist`` and from the cluster's nodes. The commands reach the API
 through the cluster's DNS-based endpoint, which authorizes each request with IAM.
 
-Before ``deploy`` upgrades an installed release, it takes the update hold, the ConfigMap
-``heartwood-update-hold`` in ``heartwood-platform``, and waits until the control service
-stopped every session gateway; a gateway in which work runs is not stopped, and after
-30 minutes the command fails without changing the release. It deletes the hold when it
-ends. A hold of another deployment stops the command.
+Before ``deploy`` changes the prerequisites of a cluster with an installed release, it
+takes the update hold, the ConfigMap ``heartwood-update-hold`` in ``heartwood-platform``,
+and keeps it until the release and the record of the deployed commit are in place.
+Before it upgrades the release, it waits until the control service stopped every session
+gateway; a gateway in which work runs is not stopped, and after 30 minutes the command
+fails without changing the release. It deletes the hold when it ends. A hold of another
+deployment stops the command.
 
 With ``--continuous-deployment``, ``deploy`` also installs the namespace
 ``heartwood-deployment`` with the ServiceAccount of rollout Jobs, the rights with which
@@ -1313,6 +1315,65 @@ class Deployment:
                 "rollout until a deployment with the values of publish_images.py values."
             )
 
+    def _prepare_cluster(
+        self,
+        context: str,
+        outputs: dict[str, Any],
+        work: Path,
+        backup: dict[str, Any] | None,
+        rendered: str,
+    ) -> None:
+        """Install the prerequisites and check the nodes before the chart is installed.
+
+        A deployment with --restore then restores the backup, and one with a DNS name
+        requests the platform's certificate.
+        """
+        options = self.options
+        prerequisites = [
+            "bash",
+            str(CLUSTER_SCRIPTS / "install-prerequisites.sh"),
+            context,
+            "--load-balancer",
+            outputs["gateway_address"],
+        ]
+        if options.dns_zone:
+            prerequisites += [
+                "--dns01",
+                options.project,
+                options.dns_zone,
+                outputs["dns01_service_account"],
+            ]
+        self._streamed(*prerequisites)
+        self._streamed(
+            "bash",
+            str(CLUSTER_SCRIPTS / "check-node-requirements.sh"),
+            context,
+            str(outputs["pod_pids_limit"]),
+        )
+        if backup:
+            self._restore(context, outputs, backup, rendered, work)
+        elif options.backup:
+            self._refuse_unfinished_restore(context, outputs)
+        if options.dns_name:
+            manifest = work / "certificate.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "List",
+                        "items": [
+                            {
+                                "apiVersion": "v1",
+                                "kind": "Namespace",
+                                "metadata": {"name": NAMESPACE},
+                            },
+                            self.certificate(),
+                        ],
+                    }
+                )
+            )
+            self._streamed(*self._kubectl(context, "apply", f"--filename={manifest}"))
+
     def deploy(self) -> int:
         """Show the cost, confirm, and run every step of the deployment."""
         options = self.options
@@ -1403,65 +1464,21 @@ class Deployment:
                     )
                     outputs = self.outputs()
                     context = self.credentials(outputs)
-            # A rollout or another deployment that holds the platform relies on the
-            # prerequisites as they are, so the run stops before it changes them.
-            self._expired_hold(context)
-            prerequisites = [
-                "bash",
-                str(CLUSTER_SCRIPTS / "install-prerequisites.sh"),
-                context,
-                "--load-balancer",
-                outputs["gateway_address"],
-            ]
-            if options.dns_zone:
-                prerequisites += [
-                    "--dns01",
-                    options.project,
-                    options.dns_zone,
-                    outputs["dns01_service_account"],
-                ]
-            self._streamed(*prerequisites)
-            self._streamed(
-                "bash",
-                str(CLUSTER_SCRIPTS / "check-node-requirements.sh"),
-                context,
-                str(outputs["pod_pids_limit"]),
-            )
-            if backup:
-                self._restore(context, outputs, backup, rendered, work)
-            elif options.backup:
-                self._refuse_unfinished_restore(context, outputs)
-            if options.dns_name:
-                manifest = work / "certificate.json"
-                manifest.write_text(
-                    json.dumps(
-                        {
-                            "apiVersion": "v1",
-                            "kind": "List",
-                            "items": [
-                                {
-                                    "apiVersion": "v1",
-                                    "kind": "Namespace",
-                                    "metadata": {"name": NAMESPACE},
-                                },
-                                self.certificate(),
-                            ],
-                        }
-                    )
-                )
-                self._streamed(*self._kubectl(context, "apply", f"--filename={manifest}"))
-
-            # An upgrade of an installed release restarts the platform's services, so the
-            # gateways stop first. A first installation has no gateway and no hold.
+            # A rollout relies on the prerequisites, the release and the record of the
+            # deployed commit as they are, so the run holds an installed release before it
+            # changes any of them, and stops when a rollout or another deployment holds
+            # it. A first installation has no gateway and no rollout, and only checks.
             installed = self._release(context)
             holder = None
-            if (
-                self._release_changes(context, files, outputs, generated)
-                and (installed or {}).get("status", "") not in _NOT_INSTALLED
-            ):
+            if (installed or {}).get("status", "") in _NOT_INSTALLED:
+                self._expired_hold(context)
+            else:
                 holder = self._take_hold(context, "deploy", work)
             try:
-                if holder is not None:
+                self._prepare_cluster(context, outputs, work, backup, rendered)
+                # An upgrade of an installed release restarts the platform's services, so
+                # the gateways stop first.
+                if holder is not None and self._release_changes(context, files, outputs, generated):
                     self._drain(context)
                 self._recover(context, installed)
                 release_changes = self._release_changes(context, files, outputs, generated)
