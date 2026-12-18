@@ -95,10 +95,18 @@ class FakeProject:
         self.calls: list[list[str]] = []
         self.writes: list[tuple[str, ...]] = []
         self.sleeps: list[float] = []
+        # The seconds that passed in the run: its pauses and the time its commands took.
+        self.time = 0.0
         self.plain_keys: list[Path] = []
         self.deploy_failures = 0
+        # The seconds that one deployment takes.
+        self.deploy_seconds = 0
         self.budget_failures = 0
         self.channel_fails = False
+        # The number of 403 answers of the monitoring and billing budget APIs before they
+        # accept requests, as after the run enabled them.
+        self.channel_refusals = 0
+        self.budget_refusals = 0
         self.encryption_fails = False
         self.key_delete_fails = False
         self.overrides: dict[str, Any] = {}
@@ -117,6 +125,13 @@ class FakeProject:
         self.deployment_failures = 0
         # Refusals of the pool's creation while a new grant to the caller is not applied yet.
         self.pool_refusals = 0
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.time += seconds
+
+    def clock(self) -> float:
+        return self.time
 
     # gcloud and openssl
 
@@ -388,6 +403,7 @@ class FakeProject:
 
     def _deploy(self, arguments: list[str]) -> Any:  # noqa: ANN401
         self._write("deploy")
+        self.time += self.deploy_seconds
         assert _flag(arguments, "memory") == "512Mi"
         if self.deploy_failures:
             self.deploy_failures -= 1
@@ -437,7 +453,10 @@ class FakeProject:
         self.requests.append((method, url, body))
         if url.startswith("https://monitoring.googleapis.com/"):
             if self.channel_fails:
-                raise gke_project.SetupError("GET notificationChannels answered 403")
+                raise gke_project.ApiError("GET notificationChannels answered 403", 403)
+            if self.channel_refusals:
+                self.channel_refusals -= 1
+                raise gke_project.ApiError(f"{method} notificationChannels answered 403", 403)
             if method == "GET":
                 return {"notificationChannels": self.channels}
             assert body is not None
@@ -446,6 +465,9 @@ class FakeProject:
             self._write("create channel")
             return channel
         assert url.startswith(f"https://billingbudgets.googleapis.com/v1/{_BILLING}")
+        if self.budget_refusals:
+            self.budget_refusals -= 1
+            raise gke_project.ApiError(f"{method} budgets answered 403", 403)
         if method == "GET":
             assert f"?scope=projects/{_PROJECT}" in url
             start = int(url.split("pageToken=")[1]) if "pageToken=" in url else 0
@@ -456,7 +478,7 @@ class FakeProject:
         assert body is not None
         if self.budget_failures:
             self.budget_failures -= 1
-            raise gke_project.SetupError(f"{method} budgets answered 400")
+            raise gke_project.ApiError(f"{method} budgets answered 400", 400)
         if method == "POST":
             self.budgets.append(
                 self._server_budget(body, f"{_BILLING}/budgets/{len(self.budgets)}")
@@ -483,7 +505,9 @@ def _setup(
     **options: Any,  # noqa: ANN401
 ) -> int:
     output = lines if lines is not None else []
-    gcloud = gke_project.Gcloud(project, sleep=project.sleeps.append, report=output.append)
+    gcloud = gke_project.Gcloud(
+        project, sleep=project.sleep, clock=project.clock, report=output.append
+    )
     setup = gke_project.Setup(
         gke_project.Options(project=_PROJECT, **options),
         gcloud,
@@ -858,6 +882,23 @@ def test_a_budget_accepted_on_retry_activates_the_limit() -> None:
     assert lines[-1] == "The spend limit of 1000 USD per month is active."
 
 
+def test_a_newly_enabled_api_that_refuses_requests_is_retried_until_it_settled() -> None:
+    project = FakeProject()
+    project.channel_refusals = 2
+    project.budget_refusals = 2
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 0
+
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 4
+    # The refusals are waited out without using the budget's own retries.
+    assert 30 not in project.sleeps
+    waits = [line for line in lines if line.startswith("Waiting for Google Cloud")]
+    assert sum("before setting up the alert channel" in line for line in waits) == 2
+    assert sum("before setting up the budget" in line for line in waits) == 2
+    assert lines[-1] == "The spend limit of 1000 USD per month is active."
+
+
 def test_an_unknown_channel_keeps_the_channels_of_the_existing_budget() -> None:
     project = FakeProject()
     _setup(project)
@@ -990,6 +1031,8 @@ def test_a_failed_deployment_without_a_change_is_tried_three_times() -> None:
 
     assert [entry[0] for entry in project.writes].count("deploy") == 3
     assert project.sleeps == [60, 60]
+    # The error of each attempt is shown as it fails.
+    assert lines.count("build failed") == 3
     assert lines[-1] == "The spend limit is NOT active; the command can be run again."
 
 
@@ -1004,6 +1047,22 @@ def test_a_failed_deployment_after_a_change_is_retried_until_the_change_settled(
     deploys = [entry[0] for entry in project.writes].count("deploy")
     assert deploys == len(project.sleeps) + 1
     assert lines[-1] == "The spend limit is NOT active; the command can be run again."
+
+
+def test_the_settling_time_of_a_deployment_includes_the_time_of_its_attempts() -> None:
+    project = FakeProject()
+    project.deploy_failures = 1000
+    project.deploy_seconds = 120
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    deploys = [entry[0] for entry in project.writes].count("deploy")
+    # The attempts end after 2, 5 and 8 minutes, so the third one is made after the
+    # change settled, and the run waits twice instead of seven times.
+    assert deploys == 3
+    assert project.sleeps.count(60) == 2
+    assert lines.count("build failed") == deploys
 
 
 def test_a_deployment_that_ran_out_of_time_is_not_repeated() -> None:
@@ -1300,12 +1359,18 @@ def test_a_zone_grant_that_is_held_on_a_second_reading_is_not_reported() -> None
     assert _setup(project, lines, dns_zone="heartwood") == 0
 
     assert 10 in project.sleeps
+    assert (
+        "The IAM policy of the managed zone heartwood changed concurrently; "
+        "trying again in 10 seconds."
+    ) in lines
     assert not any(line.startswith("Granted") and "managed zone" in line for line in lines)
 
 
 def test_a_zone_policy_refusal_without_a_change_stops_at_once() -> None:
     project = FakeProject(roles=("roles/owner",))
-    gcloud = gke_project.Gcloud(project, sleep=project.sleeps.append, report=lambda _line: None)
+    gcloud = gke_project.Gcloud(
+        project, sleep=project.sleep, clock=project.clock, report=lambda _line: None
+    )
     project.overrides["dns managed-zones set-iam-policy"] = gke_project.Result(
         1, "", "PERMISSION_DENIED"
     )
@@ -1652,7 +1717,9 @@ def test_a_refusal_that_outlasts_the_settling_time_stops_the_setup() -> None:
 
 def test_a_refusal_without_a_change_in_the_run_stops_at_once() -> None:
     project = FakeProject()
-    gcloud = gke_project.Gcloud(project, sleep=project.sleeps.append, report=lambda _line: None)
+    gcloud = gke_project.Gcloud(
+        project, sleep=project.sleep, clock=project.clock, report=lambda _line: None
+    )
     project.overrides["services enable"] = gke_project.Result(1, "", "PERMISSION_DENIED")
 
     with pytest.raises(gke_project.SetupError, match="PERMISSION_DENIED"):
@@ -1953,7 +2020,9 @@ def test_a_key_of_a_new_operator_that_is_not_found_yet_is_created_after_a_wait(
 
 def test_the_settling_time_counts_from_the_last_change_across_calls() -> None:
     project = FakeProject()
-    gcloud = gke_project.Gcloud(project, sleep=project.sleeps.append, report=lambda _line: None)
+    gcloud = gke_project.Gcloud(
+        project, sleep=project.sleep, clock=project.clock, report=lambda _line: None
+    )
     project.overrides["services enable"] = gke_project.Result(1, "", "PERMISSION_DENIED")
     gcloud.changed()
 

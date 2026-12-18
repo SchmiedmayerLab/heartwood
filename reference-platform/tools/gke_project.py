@@ -245,6 +245,15 @@ class SetupError(Exception):
     """A command or request failed, or the project is not ready for the setup."""
 
 
+class ApiError(SetupError):
+    """A REST request was answered with an HTTP error status."""
+
+    def __init__(self, message: str, status: int) -> None:
+        """Keep the message and the answer's status."""
+        super().__init__(message)
+        self.status = status
+
+
 class ChannelError(SetupError):
     """The alert channel is unknown and no budget exists whose channels could be kept."""
 
@@ -311,19 +320,26 @@ class Gcloud:
         run: Runner,
         sleep: Callable[[float], None] = time.sleep,
         report: Callable[[str], None] = print,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        """Use a runner for every command, a sleep function and a progress report."""
+        """Use a runner for every command, a sleep function, a progress report and a clock."""
         self.run = run
         self.sleep = sleep
         self.report = report
+        self.clock = clock
         self.settling = False
-        # The seconds waited since the last change.
-        self.waited = 0
+        # The clock's time at the last change.
+        self.since = 0.0
 
     def changed(self) -> None:
         """Note a change; later refusals are retried until Google applies it."""
         self.settling = True
-        self.waited = 0
+        self.since = self.clock()
+
+    @property
+    def waited(self) -> int:
+        """Return the whole seconds since the last change, the time of its commands included."""
+        return int(self.clock() - self.since) if self.settling else 0
 
     def wait(
         self,
@@ -346,7 +362,6 @@ class Gcloud:
             f"({self.waited} of at most {limit} seconds)."
         )
         self.sleep(pause)
-        self.waited += pause
         return True
 
     def call(self, *arguments: str) -> Result:
@@ -413,7 +428,8 @@ def google_api(
                     tokens.clear()
                     continue
                 answer = error.read().decode(errors="replace")[:2000]
-                raise SetupError(f"{method} {url} answered {error.code}: {answer}") from None
+                message = f"{method} {url} answered {error.code}: {answer}"
+                raise ApiError(message, error.code) from None
             except urllib.error.URLError as error:
                 raise SetupError(f"{method} {url} failed: {error.reason}") from None
         raise AssertionError("unreachable")
@@ -1175,6 +1191,10 @@ class Setup:
             what = "gcloud dns managed-zones set-iam-policy"
             if "ABORTED" in result.stderr and conflicts < 5:
                 conflicts += 1
+                self.out(
+                    f"The IAM policy of the managed zone {zone} changed concurrently; "
+                    "trying again in 10 seconds."
+                )
                 self.gcloud.sleep(10)
             elif not self.gcloud.wait(what, result.stderr):
                 raise SetupError(f"{what} failed: {result.stderr.strip()}")
@@ -1266,7 +1286,9 @@ class Setup:
         channel: str | None = None
         channel_error: SetupError | None = None
         try:
-            channel = self._alert_channel(email)
+            channel = self._settled(
+                "setting up the alert channel", lambda: self._alert_channel(email)
+            )
             self.out(f"Alert emails go to {email}.")
         except SetupError as error:
             channel_error = error
@@ -1277,7 +1299,10 @@ class Setup:
                 self.out("The budget was not accepted yet; trying again in 30 seconds.")
                 gcloud.sleep(30)
             try:
-                self._set_budget(survey.billing, amount, channel, channel_error)
+                self._settled(
+                    "setting up the budget",
+                    lambda: self._set_budget(survey.billing, amount, channel, channel_error),
+                )
                 self.budget_ok = True
                 break
             except ChannelError as error:
@@ -1288,6 +1313,20 @@ class Setup:
         if not self.budget_ok:
             self.out(f"{failure}\nThe budget could not be set up; continuing with the rest.")
         self._deploy_function(survey)
+
+    def _settled[T](self, what: str, call: Callable[[], T]) -> T:
+        """Return the answer of REST calls, retrying a refusal that a change may cause.
+
+        REST calls bypass gcloud, so an API that the run enabled can still answer 403 or
+        404. After a change, `call` is repeated with the waits of gcloud commands, from
+        the same time since the last change.
+        """
+        while True:
+            try:
+                return call()
+            except ApiError as error:
+                if error.status not in (403, 404) or not self.gcloud.wait(what, None):
+                    raise
 
     def _alert_channel(self, email: str) -> str:
         url = f"https://monitoring.googleapis.com/v3/projects/{self.project}/notificationChannels"
@@ -1415,16 +1454,15 @@ class Setup:
                     gcloud.changed()
                     self.out(f"{title[0].upper()}{title[1:]} deployed.")
                     return True
+                self.out(result.stderr.strip())
                 if result.returncode == 124:
-                    break
+                    return False
                 if gcloud.wait(f"deploying the {title}", None, pause=60):
                     continue
                 if attempt >= 3:
-                    break
+                    return False
                 self.out("The deployment did not succeed yet; trying again in a minute.")
                 gcloud.sleep(60)
-            self.out(result.stderr.strip())
-            return False
 
     def deployment(self, survey: Survey) -> None:
         """Set up the pool, the provider, the identities and the deployment function."""
