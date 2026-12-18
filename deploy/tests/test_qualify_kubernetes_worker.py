@@ -220,7 +220,7 @@ def test_failed_gateway_wait_still_deletes_the_session(
             return json.dumps(
                 {"items": [event, {**event, "involvedObject": {**pod, "name": "unrelated"}}]}
             )
-        if arguments[3:] == ["wait", "--for=delete", "namespace/test-session", "--timeout=300s"]:
+        if arguments[3:] == ["wait", "--for=delete", "namespace/test-session", "--timeout=540s"]:
             events.append("wait for namespace deletion")
         if "--wait=false" in arguments:
             events.append("remove launcher")

@@ -2530,7 +2530,7 @@ def test_attended_controller_collection_verifies_source_execution_and_cleanup(
     )
     generation = 0
 
-    def transport(*args: str) -> bytes:
+    def transport(*args: str, timeout: int = 60) -> bytes:
         nonlocal generation
         if args[0] == "git":
             return _COMMIT.encode() if "rev-parse" in args else b""
@@ -2604,6 +2604,10 @@ def test_attended_controller_collection_verifies_source_execution_and_cleanup(
         if "kube-system" in args:
             return b'{"metadata":{"uid":"system-uid"}}'
         assert "namespace" in args or "wait" in args
+        if "wait" in args:
+            # The wait outlasts the attended run's own nine-minute wait for the deletion.
+            assert args[-1] == "--timeout=900s"
+            assert timeout > 900
         return b"namespace/session" if change == "cleanup" else b""
 
     monkeypatch.setattr(collector, "command", transport)
@@ -2816,7 +2820,7 @@ esac
         assert calls[1:] == ["run download", "attestation verify", "run download", "run download"]
         assert (tmp_path / "pulls").read_text().splitlines() == [
             f"pull --platform linux/amd64 {images[name]['repository']}@{images[name]['digest']}"
-            for name in ("worker", "runtime")
+            for name in ("worker", "runtime", "sandbox-gateway")
         ]
     else:
         assert completed.returncode != 0
@@ -2825,6 +2829,99 @@ esac
             assert calls[1:] == ["run download", "attestation verify"]
         else:
             assert len(calls) == 1
+
+
+_ATTENDED_IDENTITY = {
+    "GKE_SESSION_NAMESPACE": "hw-s-0123456789abcdef",
+    "GKE_GATEWAY_NAMESPACE": "heartwood-sessions",
+    "GKE_GATEWAY_POD": "hw-gw-0123456789abcdef",
+    "GKE_GATEWAY_CONTAINER": "gateway",
+    "GKE_CONTROLLER_NAMESPACE": "heartwood-sessions",
+    "GKE_CONTROLLER_POD": "hw-qualification-controller",
+    "GKE_CONTROLLER_CONTAINER": "controller",
+    "GKE_CONTROLLER_ACCOUNT": "hw-gw-0123456789abcdef",
+    "GKE_CONTROLLER_IMAGE": "registry.example/controller@sha256:" + "c" * 64,
+}
+
+
+@pytest.mark.parametrize(
+    "change", ["complete", "attended-fails", "collector-fails", "cases-fail", "collection-fails"]
+)
+def test_gke_attended_run_receives_the_collector_announcement(tmp_path: Path, change: str) -> None:
+    workflow = _workflow("gke-qualification.yml")
+    script = next(
+        step["run"]
+        for step in workflow["jobs"]["qualify"]["steps"]
+        if step.get("name") == "Run the attended worker qualification and collect its cases"
+    )
+    identity = "".join(f"{name}={value}\\n" for name, value in _ATTENDED_IDENTITY.items())
+    python = tmp_path / "python3"
+    python.write_text(f"""#!/bin/bash
+[[ "$1" == -u ]] && shift
+case "$1" in
+  deploy/qualify-kubernetes-worker.py)
+    [[ "$*" == *" run --context gke_context --attended "* ]] || exit 9
+    [[ "$EXAMPLE" == attended-fails ]] && exit 3
+    printf '{identity}'
+    printf 'Enter the run directory that the collector announces: '
+    read -r directory || {{ echo closed > "$FIXTURE/attended"; exit 4; }}
+    echo "$directory" > "$FIXTURE/attended"
+    [[ "$EXAMPLE" == cases-fail ]] && exit 5
+    exit 0 ;;
+  deploy/gke_qualification.py)
+    env | grep -E '^(SESSION_NAMESPACE|GATEWAY_POD|CONTROLLER_IMAGE)=' | sort > "$FIXTURE/bound" ;;
+  deploy/gke_controller_records.py)
+    [[ "$EXAMPLE" == collector-fails ]] && exit 6
+    echo "Awaiting the attended suite in /qualification/output/18.1 on the selected controller"
+    until [[ -s "$FIXTURE/attended" ]]; do /bin/sleep 0.05; done
+    [[ "$EXAMPLE" == collection-fails ]] && exit 7
+    echo collected > "$FIXTURE/collected" ;;
+  *) exit 8 ;;
+esac
+""")
+    sleep = tmp_path / "sleep"
+    sleep.write_text("#!/bin/bash\n/bin/sleep 0.05\n")
+    python.chmod(0o755)
+    sleep.chmod(0o755)
+    root = tmp_path / "run"
+    root.mkdir()
+    completed = subprocess.run(
+        ["bash", "-c", script],
+        cwd=_ROOT,
+        stdin=subprocess.DEVNULL,
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "RUN_ROOT": str(root),
+            "KUBE_CONTEXT": "gke_context",
+            "FIXTURE": str(tmp_path),
+            "EXAMPLE": change,
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    attended = tmp_path / "attended"
+    if change == "complete":
+        assert completed.returncode == 0, completed.stderr
+        assert attended.read_text() == "/qualification/output/18.1\n"
+        assert (tmp_path / "bound").read_text().splitlines() == [
+            f"CONTROLLER_IMAGE={_ATTENDED_IDENTITY['GKE_CONTROLLER_IMAGE']}",
+            f"GATEWAY_POD={_ATTENDED_IDENTITY['GKE_GATEWAY_POD']}",
+            f"SESSION_NAMESPACE={_ATTENDED_IDENTITY['GKE_SESSION_NAMESPACE']}",
+        ]
+        assert (tmp_path / "collected").is_file()
+        return
+    assert completed.returncode != 0
+    assert not (tmp_path / "collected").exists()
+    if change == "attended-fails":
+        assert not (tmp_path / "bound").exists()
+        assert not attended.exists()
+    elif change == "collector-fails":
+        # Without an announcement the attended run reads the closed pipe and ends, which
+        # deletes its session.
+        assert attended.read_text() == "closed\n"
+    else:
+        assert attended.read_text() == "/qualification/output/18.1\n"
 
 
 def test_published_native_build_inputs_need_no_run_owned_tags(

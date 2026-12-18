@@ -1740,14 +1740,14 @@ It reads each image's manifest chain from the registry by digest, keeps each man
 The inventory shows which manifests and image configuration the pinned references resolve to for Linux amd64; it does not show what a node has pulled, which the node mode on kind reads from each node's content store.
 At admission the gateway checks each running container's image identifier against the chain of its node's entry, so a worker on a node that joined after the inventory was written is refused until the inventory is written again.
 
-`run --attended` runs the cases for the collector of `.github/workflows/gke-qualification.yml`.
+`run --attended` runs the cases for the collector of `.github/workflows/gke-qualification.yml`, which starts both, as [Release Qualification on GKE](#release-qualification-on-gke) describes.
 On a GKE server, `run` requires `--attended` and `--runtime-manifests`, because the boundary case then records the pod values, the route probes and the metadata control from outside the worker.
 Run it from a clean checkout of the candidate commit that the workflow is dispatched for; it refuses a checkout with changes.
-After launching the session and the controller pod, it prints the variables of the `gke-qualification` environment that name them: `GKE_SESSION_NAMESPACE`, `GKE_GATEWAY_NAMESPACE`, `GKE_GATEWAY_POD`, `GKE_GATEWAY_CONTAINER`, `GKE_CONTROLLER_NAMESPACE`, `GKE_CONTROLLER_POD`, `GKE_CONTROLLER_CONTAINER`, `GKE_CONTROLLER_ACCOUNT` and `GKE_CONTROLLER_IMAGE`.
-With these set, the operator dispatches the workflow, whose collector checks the controller and announces the run directory `/qualification/output/RUN.1` of its run `RUN`.
+After launching the session and the controller pod, it prints the lines that name them: `GKE_SESSION_NAMESPACE`, `GKE_GATEWAY_NAMESPACE`, `GKE_GATEWAY_POD`, `GKE_GATEWAY_CONTAINER`, `GKE_CONTROLLER_NAMESPACE`, `GKE_CONTROLLER_POD`, `GKE_CONTROLLER_CONTAINER`, `GKE_CONTROLLER_ACCOUNT` and `GKE_CONTROLLER_IMAGE`.
+The workflow's collector checks the controller they name and announces the run directory `/qualification/output/RUN.1` of its run `RUN`.
 `run` reads that directory from standard input and refuses any other form, as well as an announcement that leaves less than two hours of the pods' 12-hour lifetime, creates it in the controller, and runs the cases there with `GITHUB_RUN_ID=RUN`, `GITHUB_RUN_ATTEMPT=1`, the checkout's commit as `GITHUB_SHA` and the directory as `HW_QUALIFICATION_OUTPUT`.
 The suite loads `gke_session_receipt`, which writes `session-receipt.json` there when the cases end.
-`run` then deletes the session and leaves the controller and launcher pods and the objects around them, so the collector reads the case files from the controller it checked.
+`run` then deletes the session, waits up to nine minutes for its namespace to disappear, and leaves the controller and launcher pods and the objects around them, so the collector reads the case files from the controller it checked.
 After the collection, `teardown --context CONTEXT` removes them.
 
 ```bash
@@ -1923,6 +1923,41 @@ Some tests and steps run only on kind:
   On GKE that needs a privileged pod, a debug container on the node or a login to the node, and the tests of a deployed platform use none of these; the test is skipped there with this reason.
 - The observation of published images, which `PUBLISHED_IMAGE_RECORD` enables, reads the image manifests from the content store of each kind node through `docker exec`.
 - `test_platform_update.py` upgrades the installed release with a rollout from the test machine; on GKE, the deployment's own rollout Job does that, as [Rollout](infrastructure/gke/README.md#rollout) describes.
+
+### Release Qualification on GKE
+
+[`.github/workflows/gke-qualification.yml`](../.github/workflows/gke-qualification.yml) produces the GKE evidence that release creation requires once [`deploy/release-model-routes.toml`](../deploy/release-model-routes.toml) lists the `gke` host, as [Agent Safety Drills](../documentation/architecture/testing.md#agent-safety-drills) describes.
+It runs on a GitHub-hosted runner in the GitHub environment `gke-qualification` and signs in to the project as the identity that [`gke_project.py setup --qualification`](infrastructure/gke/README.md#gke-qualification-from-github) creates.
+The environment needs these settings, which the workflow does not create:
+
+| Setting | Value |
+|---|---|
+| Required reviewers | The people who may start a qualification |
+| Deployment branches | The branch `main` only |
+| Variables `WORKLOAD_IDENTITY_PROVIDER`, `QUALIFICATION_SERVICE_ACCOUNT`, `QUALIFICATION_REGISTRY`, `GKE_PROJECT`, `GKE_LOCATION`, `GKE_CLUSTER` | As `gke_project.py setup --qualification` prints them |
+| Variable `GKE_ROUTE_PROFILES` | A JSON object that maps each route of the release manifest to its model profile, such as `{"openai/MODEL@HOST": {"base_url": "https://HOST/v1", "model": "openai/MODEL", "max_input_tokens": 32768, "max_output_tokens": 512, "max_iterations": 6, "deadline_seconds": 180}}` |
+| Secret `GKE_ROUTE_CREDENTIALS` | A JSON object that maps each route to its API key |
+
+A run is dispatched on main for a candidate commit, the Native Qualification run that published its images, and the platform project, researcher subject and researcher issuer of the session that the evidence must come from:
+
+```bash
+gh workflow run gke-qualification.yml --repo SchmiedmayerLab/heartwood --ref main \
+  -f candidate=COMMIT -f native_run=RUN -f platform_project=demo \
+  -f researcher_subject=6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001 \
+  -f researcher_issuer=https://KEYCLOAK/realms/heartwood
+```
+
+The subject is that of `researcher-one` in `tests/cluster/values-fixtures.yaml`, whom the attended run signs in as, and the issuer is the realm's address of the installation.
+The workflow builds the qualification's images and pushes them to the environment's registry, adds their node inventory and the replacement worker image to the installed release with `helm upgrade --reuse-values`, runs the [attended worker qualification](#worker-qualification-on-other-clusters) and its collector, removes the controller, runs the capable-model drills of each declared route on the runner's Docker, and retains the artifact `release-qualification-COMMIT` for 90 days.
+Its identity acts in the cluster through the ClusterRoleBinding that the [project setup](infrastructure/gke/README.md#gke-qualification-from-github) shows, which exists only while a run needs it.
+
+The runs on one cluster follow this order, because each run checks the installation it finds:
+
+1. Install the platform with the test fixtures and the published image values of the candidate, as [Cluster Tests on GKE](#cluster-tests-on-gke) shows.
+2. Create the ClusterRoleBinding, dispatch the workflow, and delete the binding when the run ends.
+   The run leaves the qualification's staging images and node inventory in the installed values.
+3. Install the published image values again in the same way before `qualify_managed_route.py record`, which refuses an installation whose staging images are not the published worker image alone.
+4. Run `qualify_managed_route.py record` and `run`, as [Managed Route Qualification](#managed-route-qualification) shows.
 
 ### Restore on GKE
 

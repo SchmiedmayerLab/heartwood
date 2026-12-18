@@ -395,11 +395,11 @@ A run passes under the conditions of the Docker run that apply to it, and only w
 The evidence of this run is retained with the workflow run and is not attested.
 It describes one kind cluster with one node; it does not transfer to another cluster, network plugin or node image.
 
-On another cluster an operator runs the same cases, and a GKE cluster requires an attended run for the collector of `.github/workflows/gke-qualification.yml`.
+On another cluster an operator runs the same cases, and a GKE cluster requires an attended run, which `.github/workflows/gke-qualification.yml` starts beside its collector.
 The fixture images are pushed to a registry that the cluster pulls from, the supervisor and sandbox runtime images keep the chart's upstream references, and the node image inventory is read from the registry by digest, because the operator has no access to the nodes.
 That inventory shows the manifests and image configuration that the pinned references resolve to for Linux amd64, not what a node pulled; the gateway checks each running container's image identifier against it at admission.
 On GKE the boundary case also records the workload's pod values, every route probe and a metadata connection from the controller outside the worker, and the run writes the session receipt that the GKE collector reads.
-An attended run prints the session and controller identity that the workflow reads, waits for the run directory that the collector announces, runs the cases there, and then deletes the session but leaves the controller and launcher pods and the objects around them for the collector; a separate teardown removes them after the collection.
+An attended run prints the session and controller identity that the collector reads, waits for the run directory that the collector announces, runs the cases there, and then deletes the session but leaves the controller and launcher pods and the objects around them for the collector; a separate teardown removes them after the collection.
 A run that is not attended removes the session, the pods and the objects around them when its cases end.
 Such a run describes that cluster, its network plugin and its node image at that time.
 Release creation accepts GKE evidence only from `.github/workflows/gke-qualification.yml` on main.
@@ -508,21 +508,22 @@ The release statement retains the artifact ID and digest and the producing run I
 The manual GKE workflow `.github/workflows/gke-qualification.yml` produces this artifact.
 Its producer, collector and release consumer are tested against mocked cluster, registry and GitHub responses; the workflow has not run against a GKE cluster.
 It refuses to run unless the release manifest lists the `gke` host, and a release whose manifest lists no host or route needs no run.
-The workflow uses an isolated Linux/amd64 runner in the protected `gke-qualification` environment.
-The operator selects the cloud account, project, cluster and location, Kubernetes caller, research project, researcher issuer and subject, deployed gateway container and disposable session namespace.
-The workflow reads the gateway's mounted launch context, worker pin and node inventory and compares them with the inspected session.
-Configure the attended controller's namespace, pod, container, ServiceAccount and digest-pinned image separately.
-The attended run of the [Kubernetes driver qualification](#kubernetes-driver-qualification) launches the disposable session and the controller and prints these values and those of the session and its gateway pod.
+The workflow runs on a GitHub-hosted Linux/amd64 runner with Docker in the protected `gke-qualification` environment, whose required reviewer admits each run.
+It signs in to Google Cloud as the qualification identity through workload identity federation, without a stored cloud credential, and connects to the cluster through its DNS-based endpoint.
+The environment's variables name the project, cluster, location, identity and the Artifact Registry repository of the qualification's test images; the dispatch names the candidate, its Native Qualification run, and the research project, researcher subject and issuer whose session the evidence must come from.
+The workflow builds the controller, symbolic link workspace and replacement worker images from the published images, pushes them to that repository, reads their node image inventory from the registry and adds the inventory and the staging images to the installed platform's values.
+It then starts the attended run of the [Kubernetes driver qualification](#kubernetes-driver-qualification), which launches the disposable session and the controller and prints their identity.
+The workflow reads the gateway's mounted launch context, worker pin and node inventory and compares them with the dispatched project and researcher and with the inspected session.
 
 The collector checks the controller's installed qualification sources before announcing its fresh run directory.
-The operator enters that directory at the waiting attended run, which refuses a checkout with changes and runs from the dispatched commit.
+The workflow passes that directory to the waiting attended run, which refuses a checkout with changes and runs from the dispatched commit.
 The run creates the directory in the controller and starts the native Kubernetes suite there with the commit, run ID and attempt in the GitHub environment variables and `HW_QUALIFICATION_OUTPUT` set to the directory.
 The suite retains `junit.xml` there and loads the installed `gke_session_receipt` pytest plugin from the controller's test directory to retain pytest's exit status.
 When the suite ends, the run deletes the disposable session and leaves the controller available.
-The collector reads the case observations, verifies the same controller and source files, and checks namespace removal through the Kubernetes API.
-The operator removes the controller with the teardown after the collection.
+The collector reads the case observations, verifies the same controller and source files, and checks namespace removal through the Kubernetes API, waiting up to 15 minutes for it.
+The workflow removes the controller with the teardown after the collection, also when an earlier step failed.
 
-The protected profile map and credential map are keyed by the exact routes in the release manifest.
+The profile map, an environment variable, and the credential map, the environment's only secret, are keyed by the exact routes in the release manifest.
 The native model runner receives one matching credential on standard input.
 A managed run must retain checksummed evidence of completed case teardown and removal of its Docker network, including when the model scenario fails.
 The GKE producer builds its native fixtures from the published worker and runtime digest references.
