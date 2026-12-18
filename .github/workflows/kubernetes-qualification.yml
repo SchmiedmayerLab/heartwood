@@ -219,7 +219,6 @@ jobs:
         ../tests/cluster/test_platform_update.py
         ../tests/cluster/test_suspend_resume.py
       RESTORE_TESTS: ../tests/cluster/test_restore.py
-      RESTORE_RECORD: ${{ runner.temp }}/restore-record.json
       LIFETIME_TESTS: >-
         ../tests/cluster/test_gateway_lifetimes.py::test_event_streams_stay_open_through_the_route
         ../tests/cluster/test_gateway_lifetimes.py::test_a_long_agent_turn_without_browser_traffic_is_not_stopped
@@ -435,7 +434,7 @@ jobs:
                 ;;
               end-to-end) tests=("${END_TO_END_TESTS}" "${BATCH_RECONCILIATION_TEST}") ;;
               suspend) read -ra tests <<<"${SUSPEND_TESTS}" ;;
-              restore) tests=("${RESTORE_TESTS}" --restore-phase seed --restore-record "${RESTORE_RECORD}") ;;
+              restore) tests=("${RESTORE_TESTS}" --restore-phase seed --restore-record "${RUNNER_TEMP}/restore-record.json") ;;
               gateways)
                 read -ra tests <<<"${GATEWAYS_TESTS}"
                 tests+=(--deselect "${BATCH_RECONCILIATION_TEST#../}")
@@ -480,7 +479,7 @@ jobs:
             sleep 2
           done >> ../../test-results/kubernetes-qualification/control-restored.log 2>&1 &
           uv run pytest -c pyproject.toml --rootdir=.. "${RESTORE_TESTS}" --restore-phase verify \
-            --restore-record "${RESTORE_RECORD}" --cluster-context kind-heartwood \
+            --restore-record "${RUNNER_TEMP}/restore-record.json" --cluster-context kind-heartwood \
             --staging-image "${WORKER_IMAGE}" -o junit_family=xunit1 \
             --junitxml ../../test-results/kubernetes-qualification/restore-verify.xml
       - name: Verify and package the full gateway lifetime results
