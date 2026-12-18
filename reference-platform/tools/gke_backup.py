@@ -260,7 +260,8 @@ class BackupService:
     def delete_plan(self, plan: dict[str, Any], now: datetime) -> None:
         """Delete a backup plan with every backup; a backup under a delete lock fails before.
 
-        The plan is deactivated first, so its schedule starts no backup meanwhile.
+        The plan's schedule is paused first, so it starts no backup meanwhile. A pause can
+        be undone, so a deletion that stops leaves a plan that a deployment continues.
         """
         locked = [
             f"{backup['name'].rsplit('/', 1)[-1]} until {backup['deleteLockExpireTime']}"
@@ -273,13 +274,7 @@ class BackupService:
                 f"deleted: {', '.join(locked)}. Remove with --keep-backups."
             )
         name = plan["name"]
-        if not plan.get("deactivated"):
-            self._wait(
-                self.api(
-                    "PATCH", f"{BACKUP_API}/{name}?updateMask=deactivated", {"deactivated": True}
-                ),
-                f"The deactivation of {name}",
-            )
+        self.set_paused(plan, True)
         # A backup that the schedule started just before is listed once it exists.
         for _ in range(3):
             backups = _list_all(self.api, f"{BACKUP_API}/{name}/backups", "backups")

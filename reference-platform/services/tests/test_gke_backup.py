@@ -1492,8 +1492,9 @@ def test_a_removal_deletes_the_backups_and_the_plan_on_request(
     assert status == 0
     assert len(prompt.questions) == 1
     assert any("also deletes the backup plan" in line and "2 backups" in line for line in lines)
-    # The plan is deactivated first, the backups go before the plan, and all before the cluster.
-    assert deployed.api.paths("PATCH") == [f"{_PLAN}?updateMask=deactivated"]
+    # The schedule is paused first, the backups go before the plan, and all before the cluster.
+    # The pause can be undone, unlike a deactivation.
+    assert deployed.api.paths("PATCH") == [f"{_PLAN}?updateMask=backupSchedule.paused"]
     assert deployed.api.paths("DELETE") == [
         f"{_PLAN}/backups/scheduled-1?force=true",
         f"{_PLAN}/backups/scheduled-2?force=true",

@@ -241,7 +241,7 @@ It then:
 
 While the deployment's backup plan holds backups, the command needs one of two options and stops without a question otherwise:
 
-- `--delete-backups` deletes the backups and the plan before the cluster: it deactivates the plan, so its schedule starts no backup meanwhile, and stops before it deletes anything when a backup is under a delete lock;
+- `--delete-backups` deletes the backups and the plan before the cluster: it pauses the plan's schedule, so the schedule starts no backup meanwhile, and stops before it deletes anything when a backup is under a delete lock;
 - `--keep-backups` first takes a [backup with the platform stopped](#backup-on-request), pauses the plan's schedule and keeps the plan and its backups outside the OpenTofu state.
   A cluster without ready nodes, or one that no longer holds the deployed release with the platform's volumes, Secrets and realm file after an interrupted removal, takes no final backup, which the command states before it asks; without any backup it stops.
 
