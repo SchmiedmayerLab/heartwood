@@ -221,11 +221,11 @@ class BackupService:
                 raise SetupError(f"{what} {name} failed: {found.get('stateReason', 'no reason')}")
         raise SetupError(f"{what} {name} did not complete; its state is {found.get('state')}")
 
-    def set_paused(self, plan: dict[str, Any], paused: bool) -> None:
-        """Pause or continue the schedule of a backup plan; other settings stay."""
+    def set_paused(self, plan: dict[str, Any], paused: bool) -> bool:
+        """Pause or continue the schedule of a backup plan and return whether it changed."""
         schedule = plan.get("backupSchedule") or {}
         if plan.get("deactivated") or bool(schedule.get("paused")) == paused:
-            return
+            return False
         self._wait(
             self.api(
                 "PATCH",
@@ -234,6 +234,7 @@ class BackupService:
             ),
             f"The change of the schedule of {plan['name']}",
         )
+        return True
 
     def create_backup(self, plan: str, identifier: str) -> dict[str, Any]:
         """Take a backup under a plan now, wait until it completed and return it."""

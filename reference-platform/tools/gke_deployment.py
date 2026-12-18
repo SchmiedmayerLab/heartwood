@@ -1677,19 +1677,22 @@ class Deployment:
             stopped = self._confirm("Suspend the cluster's nodes? [y/N] ")
             if stopped is not None:
                 return stopped
-            # A cluster without nodes takes no backup, and failed backups would count.
-            if plan := self._backup_plan(name, before):
-                self.backups.set_paused(plan, True)
-            # Autoscaling of every pool is off before any group is resized, so the
-            # autoscaler cannot add a node to one pool for the pods of another.
-            for pool in running:
-                if (pool.get("autoscaling") or {}).get("enabled"):
-                    self._autoscaling(name, location, pool["name"], "--no-enable-autoscaling")
-            for pool in running:
-                for zone, group in _groups(pool):
-                    self._resize(zone, group, 0)
         else:
             self.out("Every node pool is without autoscaling and its instance groups at zero.")
+        # A cluster without nodes takes no backup, and failed backups would count. A
+        # suspension that finds no node pauses a schedule that runs as well.
+        if (plan := self._backup_plan(name, before)) and self.backups.set_paused(plan, True):
+            self.out(
+                f"The schedule of the backup plan {plan['name']} is paused; resume continues it."
+            )
+        # Autoscaling of every pool is off before any group is resized, so the autoscaler
+        # cannot add a node to one pool for the pods of another.
+        for pool in running:
+            if (pool.get("autoscaling") or {}).get("enabled"):
+                self._autoscaling(name, location, pool["name"], "--no-enable-autoscaling")
+        for pool in running:
+            for zone, group in _groups(pool):
+                self._resize(zone, group, 0)
         self._wait_for_removal(pools)
 
         found = self._inventory()

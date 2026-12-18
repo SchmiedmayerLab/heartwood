@@ -100,7 +100,7 @@ It then disables autoscaling of every node pool, so the autoscaler cannot add a 
 It waits until the instance groups hold no instance, and fails when the target size of a group was raised again meanwhile.
 It ends with an inventory of the project, each resource with its estimated cost, and exits with a non-zero status when a VM of the cluster is left.
 The cost of what stays continues: the cluster management fee, the disks, the address and the forwarding rule.
-With a [backup plan](#backup-and-restore), `suspend` pauses the plan's schedule, because a cluster without nodes takes no backup, and `resume` continues it; the spend limit function does not pause it, so backups fail until the cluster is resumed.
+With a [backup plan](#backup-and-restore), `suspend` pauses the plan's schedule, because a cluster without nodes takes no backup, and `resume` continues it; the spend limit function does not pause it, so backups fail until `suspend` runs, which pauses it also when no node is left, or the cluster is resumed.
 
 `resume` shows the project's resources and the estimated cost of the running deployment, and asks before it enables autoscaling of each node pool again with the bounds of the OpenTofu state.
 The autoscaler then adds nodes for the platform's pending pods.

@@ -1663,6 +1663,14 @@ def test_a_suspension_pauses_the_schedule_and_a_resumption_continues_it(
     assert _run(deployed, tmp_path, "resume")[0] == 0
     assert deployed.api.plans[_PLAN]["backupSchedule"]["paused"] is False
     assert deployed.api.paths("PATCH") == [f"{_PLAN}?updateMask=backupSchedule.paused"] * 2
+    # A suspension that finds no node pauses a schedule that runs as well.
+    assert _run(deployed, tmp_path, "suspend")[0] == 0
+    deployed.api.plans[_PLAN]["backupSchedule"]["paused"] = False
+    status, lines, prompt = _run(deployed, tmp_path, "suspend")
+    assert (status, prompt.questions) == (0, [])
+    assert "Every node pool is without autoscaling and its instance groups at zero." in lines
+    assert f"The schedule of the backup plan {_PLAN} is paused; resume continues it." in lines
+    assert deployed.api.plans[_PLAN]["backupSchedule"]["paused"] is True
 
 
 def test_main_reports_a_refused_restore(
