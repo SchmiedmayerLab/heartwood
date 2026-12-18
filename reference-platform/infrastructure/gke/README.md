@@ -54,7 +54,7 @@ Before it changes a cluster that it keeps, the command reads the release through
 
 A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
 The run still applies the prerequisites again and checks the node requirements and the platform's health.
-Where the node proxy answers NotFound for the kubelet configuration, the node check takes the pod process limit of the `system` node pool, which shows the node pool's setting, not what the kubelet reports.
+Where the node proxy answers NotFound for the kubelet configuration, the node check takes the pod process limit of the `system` node pool. It is the node pool's setting; the kubelet's own value is not read.
 An interrupted run can be started again and continues from the state it finds.
 A release that an interrupted run left pending is rolled back to its last deployed revision first, or uninstalled when its first installation did not finish; a run with `--restore` does neither, as [Restore](#restore) describes.
 OpenTofu releases its state lock when it is interrupted; a lock that remains after a machine stopped is released with `tofu force-unlock` and the lock ID from the error.

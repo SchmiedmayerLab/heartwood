@@ -534,8 +534,8 @@ class Deployment:
                 raise SetupError(
                     f"The DNS-based endpoint of the cluster {name} refuses traffic from outside "
                     "Google Cloud. Turn it on again with gcloud container clusters update "
-                    f"{' '.join(cluster)} --enable-dns-access. A deployment whose plan shows "
-                    "this change of the cluster also turns it on again after its confirmation."
+                    f"{' '.join(cluster)} --enable-dns-access. A confirmed deployment that "
+                    "changes the infrastructure also turns it on again."
                 )
             # The apply turns the endpoint on again, but the run needs it before the
             # apply, so it restores the setting first.
@@ -1530,8 +1530,8 @@ class Deployment:
                 outputs["dns01_service_account"],
             ]
         self._streamed(*prerequisites)
-        # Where the node proxy does not serve the kubelet configuration, the check takes
-        # the limit that the system node pool configures, on whose nodes it runs.
+        # Where the node proxy answers NotFound for the kubelet configuration, the check
+        # takes the limit that the system node pool configures, on whose nodes it runs.
         pool = self.gcloud.json(
             "container",
             "node-pools",

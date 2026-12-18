@@ -15,9 +15,9 @@
 # requirement holds.
 # Where the node proxy answers NotFound for the kubelet configuration (configz), the script
 # checks CONFIGURED instead, the pod process limit that the node's platform configures for
-# its node pool, such as the podPidsLimit of a GKE node pool. That value is the node pool's
-# setting, not what the kubelet reports. Without CONFIGURED, or on any other failure to
-# read configz, the check fails.
+# its node pool, such as the podPidsLimit of a GKE node pool. It is the node pool's
+# setting; the kubelet's own value is not read. Without CONFIGURED, or on any other failure
+# to read configz, the check fails.
 # Usage: check-node-requirements.sh CONTEXT PIDS [CONFIGURED]
 
 set -euo pipefail
@@ -66,10 +66,10 @@ fi
 if ((status == 0)); then
   limit="$(jq --raw-output '.kubeletconfig.podPidsLimit // "unknown"' <<<"${configz}" 2>/dev/null)" || limit=""
   check "Pod process limit" "${limit:-unknown}" "${pids}"
-elif [[ "${errors}" == *"(NotFound)"* && -n "${configured}" ]]; then
+elif [[ "${errors}" == *"Error from server (NotFound)"* && -n "${configured}" ]]; then
   check "Pod process limit" "${configured}" "${pids}" \
     "configured for the node pool; the node proxy answers NotFound for configz"
-elif [[ "${errors}" == *"(NotFound)"* ]]; then
+elif [[ "${errors}" == *"Error from server (NotFound)"* ]]; then
   echo "Pod process limit: unknown, the node proxy answers NotFound for configz and no configured limit was given, expected ${pids}"
   passed=false
 else

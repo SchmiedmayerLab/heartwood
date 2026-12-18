@@ -347,15 +347,18 @@ class Gcloud:
         error: str | None,
         limit: int = SETTLE_SECONDS,
         pause: int = SETTLE_PAUSE,
+        started: int | None = None,
     ) -> bool:
         """Pause with a progress line when a change of the run may cause the error.
 
         An error of None counts as one that the change may cause. Return whether the
         call should be tried again: only after a change, and while less than `limit`
-        seconds have been waited since the last change.
+        seconds have been waited since the last change, or, given `started`, the
+        seconds since the change when the failed call started.
         """
         unsettled = error is None or any(text in error for text in UNSETTLED)
-        if not (self.settling and unsettled and self.waited < limit):
+        elapsed = self.waited if started is None else started
+        if not (self.settling and unsettled and elapsed < limit):
             return False
         self.report(
             f"Waiting for Google Cloud to apply the changes before {what} "
@@ -1446,18 +1449,22 @@ class Setup:
             # trigger services, so after a change in the run every failure is retried
             # until it has settled; otherwise three attempts are made. A command that
             # ran out of time is not repeated.
+            # An attempt that started within the settling time is tried again, so a
+            # change that Google applies late in it is still found.
             attempt = 0
             while True:
                 attempt += 1
+                started = gcloud.waited
                 result = gcloud.call(*arguments(source), f"--update-labels={SOURCE_LABEL}={label}")
                 if result.returncode == 0:
                     gcloud.changed()
                     self.out(f"{title[0].upper()}{title[1:]} deployed.")
                     return True
-                self.out(result.stderr.strip())
+                if error := result.stderr.strip():
+                    self.out(error)
                 if result.returncode == 124:
                     return False
-                if gcloud.wait(f"deploying the {title}", None, pause=60):
+                if gcloud.wait(f"deploying the {title}", None, pause=60, started=started):
                     continue
                 if attempt >= 3:
                     return False

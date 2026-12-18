@@ -899,6 +899,35 @@ def test_a_newly_enabled_api_that_refuses_requests_is_retried_until_it_settled()
     assert lines[-1] == "The spend limit of 1000 USD per month is active."
 
 
+def test_a_refused_rest_call_without_a_change_is_not_waited_for() -> None:
+    project = FakeProject()
+    assert _setup(project) == 0
+    project.budget_refusals = 1
+    project.sleeps.clear()
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 0
+
+    # The run changed nothing, so the refusal goes to the budget's own retries at once.
+    assert project.sleeps == [30]
+    assert not any(line.startswith("Waiting for Google Cloud") for line in lines)
+
+
+def test_a_refused_rest_call_that_outlasts_the_settling_time_uses_the_budget_retries() -> None:
+    project = FakeProject()
+    project.budget_refusals = 1000
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    pauses = gke_project.SETTLE_SECONDS // gke_project.SETTLE_PAUSE
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == pauses
+    assert project.sleeps.count(30) == 3
+    waits = [line for line in lines if "before setting up the budget" in line]
+    assert len(waits) == pauses
+    assert lines[-1] == "The spend limit is NOT active; the command can be run again."
+
+
 def test_an_unknown_channel_keeps_the_channels_of_the_existing_budget() -> None:
     project = FakeProject()
     _setup(project)
@@ -1058,11 +1087,28 @@ def test_the_settling_time_of_a_deployment_includes_the_time_of_its_attempts() -
     assert _setup(project, lines) == 1
 
     deploys = [entry[0] for entry in project.writes].count("deploy")
-    # The attempts end after 2, 5 and 8 minutes, so the third one is made after the
-    # change settled, and the run waits twice instead of seven times.
-    assert deploys == 3
-    assert project.sleeps.count(60) == 2
+    # The attempts start 0, 3 and 6 minutes after the change, within its settling time,
+    # so each is followed by a wait; the fourth starts after it and is the last.
+    assert deploys == 4
+    assert project.sleeps.count(60) == 3
+    waits = [line for line in lines if line.startswith("Waiting for Google Cloud")]
+    assert len(waits) == 3
+    assert all("before deploying the spend limit function" in line for line in waits)
+    assert not any(line.startswith("The deployment did not succeed yet") for line in lines)
     assert lines.count("build failed") == deploys
+
+
+def test_a_failed_deployment_without_an_error_output_prints_no_empty_line() -> None:
+    project = FakeProject()
+    project.overrides["functions deploy heartwood-spend-limit"] = gke_project.Result(1, "", "")
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    start = lines.index("Deploying the spend limit function.")
+    end = lines.index("The spend limit function was not deployed; continuing with the rest.")
+    assert end - start > 1
+    assert "" not in lines[start:end]
 
 
 def test_a_deployment_that_ran_out_of_time_is_not_repeated() -> None:
