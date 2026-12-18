@@ -152,7 +152,7 @@ After a restore from a scheduled backup, the platform settles such operations as
 | A member without a Keycloak user, or a user without membership | The person signs in as a new user or is not a member; an administrator invites them again |
 | An object store without an object of the data catalog | The catalog is part of the chart values, and the installation of the chart that follows the restore writes every catalog object into the store again |
 | An object store with an object that the catalog does not name | The object is not listed and not copied; a batch task of the project that names its identifier still reads it |
-| An object store without all objects of a mounted dataset version | The chart does not write mounted versions; sessions mount what the store holds, so publish and verify the version again before sessions launch |
+| An object store without all objects of a mounted dataset version | The chart does not write mounted versions, and sessions mount what the store holds, also those launched before the version is published again; `deploy --restore` names the projects that mount a version; publish and verify each version again with the store's root account, as [Restore Into a New Cluster](../../README.md#restore-into-a-new-cluster) describes |
 
 The cost check and `deploy` warn when no backup succeeded since the last two scheduled times, when the schedule is paused and when the plan is deactivated.
 
@@ -187,7 +187,7 @@ The command:
 5. stops when the cluster already holds the release or a volume claim of the platform, or runs a minor version below the backup's or more than three above it; Backup for GKE refuses the restore into a version that it does not support;
 6. creates the two namespaces, pauses the plan's schedule, and creates a restore plan and a restore, which brings back the volume claims of both namespaces with their volumes, the Secrets of `heartwood-platform` and the realm file `keycloak-realm`, and checks that every claim is bound and the Secrets exist;
 7. stops when the chart of this checkout, the issuer or the PostgreSQL image differs from what the restored objects record;
-8. installs the chart, waits until the platform is healthy, deletes the restore plan and continues the plan's schedule.
+8. installs the chart, waits until the platform is healthy, deletes the restore plan, continues the plan's schedule and names the projects that mount a dataset version.
 
 Nothing else comes from the backup: no pod, Job, Service, route, policy or cluster-scoped object.
 The chart finds the restored Secrets and keeps their values, so the databases, the platform CA, the actor key and the researcher identifiers stay valid.

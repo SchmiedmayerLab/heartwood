@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+from test_chart import _TEMPLATE
 from test_gke_deployment import (
     _CLUSTER,
     _LOCATION,
@@ -1071,11 +1074,54 @@ def test_a_restore_brings_the_state_back_before_the_chart_is_installed(
     assert restore_at < patches[0]
     assert lost.api.plans[_PLAN]["backupSchedule"]["paused"] is False
     assert lines[-1].startswith("The restore is complete.")
+    assert not any(line.startswith("WARNING") for line in lines)
     assert _helm_steps(lost) == ["upgrade"]
     # A later run with --restore finds the platform and refuses.
     with pytest.raises(SetupError, match="already holds the platform"):
         _restore(lost, tmp_path)
     assert _run(lost, tmp_path, "deploy", "--backup")[0] == 0
+
+
+def _mounted_rendering(mounted: bool = True) -> str:
+    """The chart rendered with two projects that mount a dataset version, or without."""
+    project: dict[str, Any] = {
+        "id": "demo",
+        "billingAttributionRef": "grant",
+        "policyRef": "policy",
+        "interactiveDataset": {
+            "id": "cohort",
+            "version": "a" * 64,
+            "size": 2**40,
+            "objects": 9,
+            "reader": "mounted-reader",
+        },
+    }
+    if not mounted:
+        del project["interactiveDataset"]
+    values = json.dumps({"projects": [project, {**project, "id": "other"}]})
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml") as file:
+        file.write(values)
+        file.flush()
+        return subprocess.run(
+            [*_TEMPLATE, "--values", file.name], check=True, capture_output=True, text=True
+        ).stdout
+
+
+def test_a_restore_names_the_projects_that_mount_a_dataset_version(
+    lost: BackupCloud, tmp_path: Path
+) -> None:
+    rendered = _mounted_rendering()
+    prefix = f"datasets/cohort/{'a' * 64}/"
+    assert gke_deployment._mounted_datasets(rendered) == {"demo": prefix, "other": prefix}
+    assert gke_deployment._mounted_datasets(_mounted_rendering(mounted=False)) == {}
+    # The settings of the policy writer, as the chart renders them, after the fake's own.
+    start = rendered.index("kind: ConfigMap\nmetadata:\n  name: heartwood-bucket-policies")
+    lost.rendered += "---\n" + rendered[start:].split("\n---", 1)[0] + "\n"
+    status, lines = _restore(lost, tmp_path)
+    assert status == 0
+    (warning,) = [line for line in lines if line.startswith("WARNING")]
+    assert f"demo ({prefix}), other ({prefix})" in warning
+    assert "versitygw-root" in warning
 
 
 @pytest.mark.parametrize(

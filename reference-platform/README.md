@@ -861,7 +861,7 @@ A volume plan names a researcher whose membership the control service checked un
 A URL is a presigned S3 request of the data service's versitygw account `heartwood-data`, signed for one object and the method `GET`.
 It stays valid for 300 seconds, which covers starting the copy pod, plus one second for each MiB of the object, up to one hour.
 The account reads the objects of every project bucket through the bucket policies of [Bucket Policies](#bucket-policies) and can neither write nor list.
-Its key lives in the Secret `versitygw-data`; the root account of versitygw in `versitygw-root` is used only by versitygw and the hook Jobs that create the buckets and accounts, write the objects and set the bucket policies.
+Its key lives in the Secret `versitygw-data`; the root account of versitygw in `versitygw-root` is used by versitygw, by the hook Jobs that create the buckets and accounts, write the objects and set the bucket policies, and by an operator who publishes a mounted dataset version again after a restore, as [Restore Into a New Cluster](#restore-into-a-new-cluster) describes.
 
 The catalog tools follow Heartwood's operation binding for research MCP servers.
 Each takes `project_id` and `operation_id`, requires an exchanged token for `heartwood-data` of a project member, refuses a `project_id` other than the token's project, and returns a `heartwood.platform-operation-observation.v1` that names the launch context of the researcher's session, which the service reads from the control service.
@@ -1167,7 +1167,10 @@ It finds every restored Secret and keeps its value, so the generated credentials
 The chart refuses the installation when its issuer differs from the one that the Secret `heartwood-researcher-ids` records, because the researcher identifiers follow from the issuer, and when its realm file differs from the restored one in the settings that Keycloak imported.
 PostgreSQL starts on the restored data directory, so its image must be the one that the Secret `postgresql` records; a deployment tool compares it before the installation.
 The data catalog is part of the chart values, and the Job `heartwood-data-bootstrap` writes every catalog object into the project buckets at each installation and upgrade, so a restored object store that lacks one receives it.
-The chart does not write the versions of [mounted datasets](#permitted-data), which a session mounts as the store holds them; after a restore, publish and verify a version again when the backup may not hold all of it.
+The chart does not write the versions of [mounted datasets](#permitted-data).
+A session mounts a version as the store holds it, also a session that is launched after the restore and before the version is published again.
+The installation's policy writer seals each mounted version against writes and deletions before it can be published again, so only the store's root account, from the Secret `versitygw-root`, or an account with the admin role writes below a sealed version, because versitygw at the pinned version evaluates no bucket policy for either; the chart creates its other accounts with the user role.
+After a restore, publish and verify a version again with that account when the backup may not hold all of it; on GKE, `deploy --restore` names the projects that mount a version.
 
 The control service then loads the registry and the ledger from its database, applies the projects of the values as at an upgrade, and finds no gateway to keep.
 Every session reads as `stopped`.

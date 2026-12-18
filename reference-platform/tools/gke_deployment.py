@@ -35,7 +35,9 @@ creates the cluster at the Kubernetes minor version of the backup's cluster, or 
 lowest one above it that the release channel offers and that can take the backup, refuses
 a cluster that already holds the platform, and restores the volume claims, the Secrets and
 the realm file before it installs the chart, which must be the chart, issuer and
-PostgreSQL image of the backup. Once the platform is healthy it deletes the restore plan.
+PostgreSQL image of the backup. Once the platform is healthy it deletes the restore plan
+and names the projects that mount a dataset version, which sessions mount as the restored
+object store holds it.
 A run that was interrupted is given again with the same arguments; it never uninstalls
 the release. A later run leaves ``--restore`` out.
 
@@ -227,6 +229,23 @@ def _recorded(rendered: str) -> dict[str, str]:
         if len(values) == 1:
             found[annotation] = values.pop()
     return found
+
+
+def _mounted_datasets(rendered: str) -> dict[str, str]:
+    """Return the prefix of the mounted dataset version of each project in the rendered chart.
+
+    The settings of the chart's bucket policy writer name it with the grant that seals it.
+    """
+    found = re.search(r"^( +)bucket-policies\.json: \|\n((?:\1 +\S.*\n?)+)", rendered, re.MULTILINE)
+    if found is None:
+        return {}
+    buckets = json.loads(found[2]).get("buckets") or {}
+    return {
+        bucket.removeprefix("hw-project-"): str(grant["prefix"])
+        for bucket, grants in sorted(buckets.items())
+        for grant in grants
+        if grant.get("sealed_mount")
+    }
 
 
 @dataclass(frozen=True)
@@ -878,6 +897,16 @@ class Deployment:
                 "the removals of members, the deletions of users and the rotations of secrets "
                 "and keys made after the backup. Later runs of deploy leave --restore out."
             )
+            if mounted := _mounted_datasets(rendered):
+                versions = ", ".join(f"{project} ({prefix})" for project, prefix in mounted.items())
+                self.out(
+                    f"WARNING: these projects mount a dataset version: {versions}. Sessions "
+                    "mount each version as the restored object store holds it, also those "
+                    "launched before it is published again. When the backup may not hold all "
+                    "of a version, publish and verify it again with the store's root account "
+                    "from the Secret versitygw-root, because the bucket policy denies writes "
+                    "below the version to every account without the admin role."
+                )
         elif not (infrastructure_changes or release_changes):
             self.out(
                 "No changes: the infrastructure, the release and the prerequisites are as "
