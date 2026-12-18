@@ -113,11 +113,15 @@ class FakeProject:
         self.zones: dict[str, dict[str, Any]] = {"heartwood": {"etag": "BwZ1", "bindings": []}}
         self.zone_conflicts = 0
         self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
-        # Deployments from GitHub: the pool, its provider, the custom role, the deployment
-        # function with its deployed files, and the access policy of its service.
+        # Deployments and the qualification from GitHub: the pool, its providers and the
+        # custom roles by name, the deployment function with its deployed files, the
+        # access policy of its service, and the qualification's repository with its
+        # cleanup policies and access policy.
         self.pool: dict[str, Any] | None = None
-        self.provider: dict[str, Any] | None = None
-        self.role: dict[str, Any] | None = None
+        self.providers: dict[str, dict[str, Any]] = {}
+        self.roles: dict[str, dict[str, Any]] = {}
+        self.registry: dict[str, Any] | None = None
+        self.registry_policy: dict[str, Any] = {"etag": "ACAB", "bindings": []}
         self.deployment_function: dict[str, Any] | None = None
         self.deployment_files: dict[str, bytes] = {}
         self.deployment_arguments: list[str] = []
@@ -132,6 +136,14 @@ class FakeProject:
 
     def clock(self) -> float:
         return self.time
+
+    @property
+    def provider(self) -> dict[str, Any] | None:
+        return self.providers.get("heartwood")
+
+    @property
+    def role(self) -> dict[str, Any] | None:
+        return self.roles.get("heartwoodDeploymentFunction")
 
     # gcloud and openssl
 
@@ -196,8 +208,8 @@ class FakeProject:
             ),
             "iam workload-identity-pools create": self._create_pool,
             "iam workload-identity-pools providers": self._providers,
-            "iam roles describe": lambda _: (
-                self._json(self.role) if self.role else self._fail("NOT_FOUND")
+            "iam roles describe": lambda a: (
+                self._json(self.roles[a[3]]) if a[3] in self.roles else self._fail("NOT_FOUND")
             ),
             "iam roles create": self._set_role,
             "iam roles update": self._set_role,
@@ -212,7 +224,53 @@ class FakeProject:
             ),
             "run services add-iam-policy-binding": self._invoker,
             "run services remove-iam-policy-binding": self._invoker,
+            "artifacts repositories describe": lambda a: (
+                self._registry(a) and self._json(self.registry)
+                if self.registry
+                else self._fail("NOT_FOUND")
+            ),
+            "artifacts repositories get-iam-policy": lambda a: (
+                self._registry(a) and self._json(self.registry_policy)
+            ),
+            "artifacts repositories create": self._create_registry,
+            "artifacts repositories set-cleanup-policies": self._cleanup,
+            "artifacts repositories add-iam-policy-binding": self._bind_registry,
         }
+
+    @staticmethod
+    def _registry(arguments: list[str]) -> bool:
+        assert arguments[3:6] == [
+            "heartwood-qualification",
+            "--location=us-central1",
+            f"--project={_PROJECT}",
+        ]
+        return True
+
+    def _create_registry(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self._registry(arguments)
+        assert self.registry is None
+        assert _flag(arguments, "repository-format") == "docker"
+        self.registry = {"format": "DOCKER"}
+        self._write("create registry", arguments[3])
+        return self._ok()
+
+    def _cleanup(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self._registry(arguments)
+        assert self.registry is not None
+        assert "--no-dry-run" in arguments
+        policies = json.loads(Path(_flag(arguments, "policy")).read_text())
+        self.registry["cleanupPolicies"] = {item["name"]: item for item in policies}
+        self.registry["cleanupPolicyDryRun"] = False
+        self._write("cleanup", json.dumps(policies, sort_keys=True))
+        return self._ok()
+
+    def _bind_registry(self, arguments: list[str]) -> Any:  # noqa: ANN401
+        self._registry(arguments)
+        assert not any(item.startswith("--condition") for item in arguments)
+        member, role = _flag(arguments, "member"), _flag(arguments, "role")
+        self.registry_policy["bindings"].append({"role": role, "members": [member]})
+        self._write("registry binding", member, role)
+        return self._ok()
 
     def _create_pool(self, arguments: list[str]) -> Any:  # noqa: ANN401
         assert arguments[3:6] == ["github", "--location=global", f"--project={_PROJECT}"]
@@ -226,35 +284,37 @@ class FakeProject:
         return self._ok()
 
     def _providers(self, arguments: list[str]) -> Any:  # noqa: ANN401
-        verb = arguments[3]
-        assert arguments[4:8] == [
-            "heartwood",
+        verb, name = arguments[3], arguments[4]
+        assert name in {"heartwood", "heartwood-qualification"}
+        assert arguments[5:8] == [
             "--workload-identity-pool=github",
             "--location=global",
             f"--project={_PROJECT}",
         ]
         if verb == "describe":
-            return self._json(self.provider) if self.provider else self._fail("NOT_FOUND")
-        assert verb == ("create-oidc" if self.provider is None else "update-oidc")
+            found = self.providers.get(name)
+            return self._json(found) if found else self._fail("NOT_FOUND")
+        assert verb == ("create-oidc" if name not in self.providers else "update-oidc")
         assert not any(item.startswith("--allowed-audiences") for item in arguments)
         mapping = dict(
             item.split("=", 1) for item in _flag(arguments, "attribute-mapping").split(",")
         )
-        self.provider = {
+        self.providers[name] = {
             "state": "ACTIVE",
             "attributeCondition": _flag(arguments, "attribute-condition"),
             "attributeMapping": mapping,
             "oidc": {"issuerUri": _flag(arguments, "issuer-uri")},
         }
-        self._write(verb, self.provider["attributeCondition"])
+        self._write(verb, self.providers[name]["attributeCondition"])
         return self._ok()
 
     def _set_role(self, arguments: list[str]) -> Any:  # noqa: ANN401
-        assert arguments[2] == ("create" if self.role is None else "update")
-        assert arguments[3] == "heartwoodDeploymentFunction"
+        name = arguments[3]
+        assert name in {"heartwoodDeploymentFunction", "heartwoodQualification"}
+        assert arguments[2] == ("create" if name not in self.roles else "update")
         assert f"--project={_PROJECT}" in arguments
-        self.role = {"includedPermissions": _flag(arguments, "permissions").split(",")}
-        self._write(f"{arguments[2]} role", *self.role["includedPermissions"])
+        self.roles[name] = {"includedPermissions": _flag(arguments, "permissions").split(",")}
+        self._write(f"{arguments[2]} role", *self.roles[name]["includedPermissions"])
         return self._ok()
 
     def _deploy_deployment(self, arguments: list[str]) -> Any:  # noqa: ANN401
@@ -2082,3 +2142,204 @@ def test_the_settling_time_counts_from_the_last_change_across_calls() -> None:
     with pytest.raises(gke_project.SetupError, match="PERMISSION_DENIED"):
         gcloud.output("services", "enable", "sts.googleapis.com")
     assert sum(project.sleeps) == 2 * gke_project.SETTLE_SECONDS
+
+
+# The GKE qualification from GitHub.
+
+_QUALIFICATION_EMAIL = f"heartwood-qualification{_SUFFIX}"
+_QUALIFICATION = f"serviceAccount:{_QUALIFICATION_EMAIL}"
+_QUALIFICATION_PRINCIPALS = (
+    f"principalSet://iam.googleapis.com/projects/{_NUMBER}/locations/global/"
+    "workloadIdentityPools/github/attribute.environment/gke-qualification"
+)
+_QUALIFICATION_CONDITION = (
+    "assertion.repository_id == '1292868982' && "
+    "assertion.repository_owner_id == '286150337' && "
+    "assertion.environment == 'gke-qualification' && "
+    "assertion.ref == 'refs/heads/main' && "
+    "assertion.job_workflow_ref == "
+    "'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main' && "
+    "assertion.workflow_ref == "
+    "'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main'"
+)
+
+
+def test_the_qualification_provider_accepts_exactly_the_qualification_workflow_on_main() -> None:
+    assert gke_project.provider_condition("gke-qualification") == _QUALIFICATION_CONDITION
+    assert gke_project.provider_name("gke-qualification") == "heartwood-qualification"
+    assert gke_project.provider_name("dev") == "heartwood"
+
+
+def test_a_qualification_setup_creates_the_trust_the_identity_and_the_registry() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    assert {"sts.googleapis.com", "artifactregistry.googleapis.com"} <= project.enabled
+    assert project.providers == {
+        "heartwood-qualification": {
+            "state": "ACTIVE",
+            "attributeCondition": _QUALIFICATION_CONDITION,
+            "attributeMapping": {
+                "google.subject": "assertion.sub",
+                "attribute.environment": "assertion.environment",
+            },
+            "oidc": {"issuerUri": "https://token.actions.githubusercontent.com"},
+        }
+    }
+    assert project.roles == {
+        "heartwoodQualification": {
+            "includedPermissions": ["container.clusters.connect", "container.clusters.get"]
+        }
+    }
+    assert _QUALIFICATION_EMAIL in project.accounts
+    # The identity holds the custom role on the project and writes to the repository only.
+    assert _granted(project, _QUALIFICATION) == {
+        f"projects/{_PROJECT}/roles/heartwoodQualification"
+    }
+    assert (
+        "account binding",
+        _QUALIFICATION_EMAIL,
+        _QUALIFICATION_PRINCIPALS,
+        "roles/iam.workloadIdentityUser",
+        "",
+    ) in project.writes
+    assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes
+    assert project.registry == {
+        "format": "DOCKER",
+        "cleanupPolicies": {
+            "delete-after-14-days": {
+                "name": "delete-after-14-days",
+                "action": {"type": "Delete"},
+                "condition": {"tagState": "any", "olderThan": "14d"},
+            }
+        },
+        "cleanupPolicyDryRun": False,
+    }
+    assert not any(entry[0] == "create key" for entry in project.writes)
+    # No deployment identity or function comes with the qualification.
+    assert f"heartwood-deployment{_SUFFIX}" not in project.accounts
+    assert project.deployment_function is None
+    provider = (
+        f"projects/{_NUMBER}/locations/global/workloadIdentityPools/github/providers/"
+        "heartwood-qualification"
+    )
+    variables = lines[lines.index("Variables of the GitHub environment gke-qualification:") :]
+    assert variables[1:7] == [
+        f"  WORKLOAD_IDENTITY_PROVIDER={provider}",
+        f"  QUALIFICATION_SERVICE_ACCOUNT={_QUALIFICATION_EMAIL}",
+        f"  QUALIFICATION_REGISTRY=us-central1-docker.pkg.dev/{_PROJECT}/heartwood-qualification",
+        f"  GKE_PROJECT={_PROJECT}",
+        "  GKE_LOCATION=us-central1-a",
+        "  GKE_CLUSTER=heartwood-reference",
+    ]
+    assert lines[-1] == "The environment gke-qualification can sign in to the project."
+
+    # A second run changes nothing.
+    project.writes.clear()
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert project.writes == []
+
+
+def test_the_qualification_plan_names_every_change_before_anything_changes() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, answer="n", qualification=True, budget=None) == 0
+    assert project.writes == []
+    text = "\n".join(lines)
+    for expected in (
+        "create the workload identity pool github",
+        "create the provider heartwood-qualification of the pool for tokens of "
+        "https://token.actions.githubusercontent.com with the condition "
+        + _QUALIFICATION_CONDITION,
+        "create the role heartwoodQualification with container.clusters.connect and "
+        "container.clusters.get",
+        f"create the service account {_QUALIFICATION_EMAIL}",
+        f"grant projects/{_PROJECT}/roles/heartwoodQualification to {_QUALIFICATION} "
+        "on the project",
+        f"grant roles/iam.workloadIdentityUser to {_QUALIFICATION_PRINCIPALS} "
+        f"on {_QUALIFICATION_EMAIL}",
+        "create the Docker repository heartwood-qualification of Artifact Registry in us-central1",
+        "let the repository heartwood-qualification delete images 14 days after they were pushed",
+        f"grant roles/artifactregistry.writer to {_QUALIFICATION} on the repository "
+        "heartwood-qualification",
+    ):
+        assert expected in text
+
+
+def test_deployments_and_the_qualification_share_the_pool_with_a_provider_each() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    lines: list[str] = []
+    assert _setup(project, lines, deployment="dev", qualification=True, budget=None) == 0
+    assert [entry for entry in project.writes if entry[0] == "create pool"] == [
+        ("create pool", "github")
+    ]
+    assert {name: item["attributeCondition"] for name, item in project.providers.items()} == {
+        "heartwood": _CONDITION,
+        "heartwood-qualification": _QUALIFICATION_CONDITION,
+    }
+    assert set(project.roles) == {"heartwoodDeploymentFunction", "heartwoodQualification"}
+    assert lines[-2:] == [
+        "The deployment function for the environment dev is deployed.",
+        "The environment gke-qualification can sign in to the project.",
+    ]
+    # A later run without --qualification leaves the qualification setup as it is.
+    project.writes.clear()
+    assert _setup(project, deployment="dev", budget=None) == 0
+    assert project.writes == []
+
+
+def test_a_registry_that_only_reports_its_cleanup_is_set_to_delete() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert project.registry is not None
+    project.registry["cleanupPolicyDryRun"] = True
+    project.writes.clear()
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert [entry[0] for entry in project.writes] == ["cleanup"]
+
+
+def test_a_deleted_qualification_provider_stops_the_setup_before_any_change() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, qualification=True, budget=None) == 0
+    project.providers["heartwood-qualification"]["state"] = "DELETED"
+    project.writes.clear()
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 1
+    assert project.writes == []
+    assert "provider heartwood-qualification" in lines[0]
+
+
+def test_a_caller_without_owner_receives_the_roles_for_the_qualification_setup() -> None:
+    project = FakeProject()
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert _granted(project, _CALLER) >= {
+        "roles/iam.workloadIdentityPoolAdmin",
+        "roles/iam.roleAdmin",
+        "roles/artifactregistry.admin",
+    }
+
+
+def test_the_qualification_option_is_parsed() -> None:
+    assert gke_project.parse(["setup", "--project", _PROJECT, "--qualification"]).qualification
+    assert not gke_project.parse(["setup", "--project", _PROJECT]).qualification
+
+
+def test_a_registry_binding_of_a_new_qualification_identity_waits_until_it_is_found() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    missing = [f"NOT_FOUND: Service account {_QUALIFICATION_EMAIL} does not exist."] * 2
+    original = project._bind_registry
+
+    def not_found_then_bind(arguments: list[str]) -> Any:  # noqa: ANN401
+        return project._fail(missing.pop()) if missing else original(arguments)
+
+    project._bind_registry = not_found_then_bind  # type: ignore[method-assign]
+    lines: list[str] = []
+
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 2
+    assert any(
+        line.startswith("Waiting for Google Cloud to apply the changes before gcloud artifacts")
+        for line in lines
+    )
+    assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes

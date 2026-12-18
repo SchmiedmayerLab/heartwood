@@ -498,7 +498,8 @@ It then:
 - grants the operator `roles/gkebackup.viewer`, with which the cost check and a removal list the backup plans and backups of the project;
 - with `--backup`, enables the Backup for GKE API and grants the operator `roles/gkebackup.admin`, which a deployment with [backups](#backup-and-restore) needs; without `--backup`, it removes that role of the operator;
 - with `--dns-zone ZONE`, grants the operator `roles/dns.admin` on that Cloud DNS managed zone, and removes a binding of that role for the operator on the project; a signed-in account that is not Owner and holds neither `roles/dns.admin` nor `roles/iam.securityAdmin` on the project receives `roles/dns.admin`, which setting the zone's IAM policy needs;
-- with `--deployment ENVIRONMENT`, prepares [deployments from GitHub](#deployments-from-github).
+- with `--deployment ENVIRONMENT`, prepares [deployments from GitHub](#deployments-from-github);
+- with `--qualification`, prepares the [GKE qualification from GitHub](#gke-qualification-from-github).
 
 The command lists every account, grant and resource it will add before it asks.
 It grants only the roles that are missing, enables only the APIs that are disabled, and creates only what does not exist, so a repeated run changes nothing that is in place.
@@ -506,6 +507,7 @@ It grants only the roles that are missing, enables only the APIs that are disabl
 The command stops before any change when `gcloud` impersonates a service account, through `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` or the `auth/impersonate_service_account` property, because it runs as your own account.
 The command ends with a line that states whether the spend limit is active, and exits with a non-zero status when a requested spend limit is not active.
 With `--deployment`, a further line states whether the deployment function is deployed, and the status is non-zero when it is not.
+With `--qualification`, a further line states whether the qualification's GitHub environment can sign in to the project, and the status is non-zero when it cannot.
 
 ### Grants
 
@@ -526,6 +528,10 @@ With `--deployment`, a further line states whether the deployment function is de
 | `heartwood-deployment-function` | The custom role `heartwoodDeploymentFunction` with `container.clusters.get` and `container.clusters.connect` | Project |
 | `heartwood-deployment-build` | `roles/cloudbuild.builds.builder` | Project |
 | Signed-in account | `roles/iam.workloadIdentityPoolAdmin`, `roles/iam.roleAdmin` and `roles/run.admin` with `--deployment`, when it is not Owner | Project |
+| Tokens of the workload identity pool `github` with the environment `gke-qualification` | `roles/iam.workloadIdentityUser`, with `--qualification` | `heartwood-qualification` |
+| `heartwood-qualification` | The custom role `heartwoodQualification` with `container.clusters.get` and `container.clusters.connect`, with `--qualification` | Project |
+| `heartwood-qualification` | `roles/artifactregistry.writer`, with `--qualification` | The repository `heartwood-qualification` |
+| Signed-in account | `roles/iam.workloadIdentityPoolAdmin`, `roles/iam.roleAdmin` and `roles/artifactregistry.admin` with `--qualification`, when it is not Owner | Project |
 
 With its own roles, the operator can create and change clusters, node pools, VMs, networks, disks and load balancers, create service accounts, enable APIs, read logs, and read and write objects in the project's buckets, which includes the OpenTofu state.
 Its own roles let it grant and revoke only the GKE node role on the project, and they do not let it grant other project roles, create or delete buckets, change DNS zones other than the zone of `--dns-zone`, or change billing.
@@ -574,6 +580,45 @@ It ends with the values for the variables of the GitHub environment:
 A run without `--deployment` leaves this setup as it is.
 The function runs the source of the commit from which it was set up, with that commit's list of published images.
 After a change to `deployment/` or to the checks of a record in `publish_images.py`, such as a further published image, run the setup again; until then the function refuses records of the new form with `invalid-record`.
+
+### GKE Qualification From GitHub
+
+`setup --qualification` lets the [GKE qualification workflow](../../../.github/workflows/gke-qualification.yml) sign in to this project from the GitHub environment `gke-qualification`, without a stored credential.
+The workflow qualifies a release candidate on the project's cluster, as [Release Qualification on GKE](../../README.md#release-qualification-on-gke) describes.
+The command creates:
+
+- the workload identity pool `github`, unless [deployments from GitHub](#deployments-from-github) created it, with the provider `heartwood-qualification` for tokens of `https://token.actions.githubusercontent.com`;
+- the service account `heartwood-qualification`, which tokens of the pool with the environment `gke-qualification` may act as, with a custom role that lets it read the project's clusters and connect to their DNS-based endpoint;
+- the Docker repository `heartwood-qualification` of Artifact Registry in `us-central1`, which holds the qualification's own test images and deletes each image 14 days after it was pushed; the service account may write to it, and the nodes read it with the role that [OpenTofu](#resources) grants them.
+
+The provider accepts a token only under this condition, which the command shows before it asks and sets again when it differs:
+
+```text
+assertion.repository_id == '1292868982' && assertion.repository_owner_id == '286150337' && assertion.environment == 'gke-qualification' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main' && assertion.workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main'
+```
+
+The provider names no audience of its own, and the command stops before any change when the pool, the provider or the role is deleted or disabled or the provider names audiences or signing keys of its own.
+What the service account may do in a cluster follows from Kubernetes RBAC alone.
+The qualification installs chart values, launches a session and creates cluster-wide objects around it, which needs the rights of `cluster-admin`.
+Create this binding before a qualification and delete it afterwards:
+
+```bash
+kubectl create clusterrolebinding heartwood-qualification --clusterrole=cluster-admin \
+  --user=heartwood-qualification@PROJECT.iam.gserviceaccount.com
+kubectl delete clusterrolebinding heartwood-qualification
+```
+
+The command ends with the values for the variables of the GitHub environment:
+
+| Variable | Value |
+|---|---|
+| `WORKLOAD_IDENTITY_PROVIDER` | The resource name of the provider, `projects/NUMBER/locations/global/workloadIdentityPools/github/providers/heartwood-qualification` |
+| `QUALIFICATION_SERVICE_ACCOUNT` | `heartwood-qualification@PROJECT.iam.gserviceaccount.com` |
+| `QUALIFICATION_REGISTRY` | `us-central1-docker.pkg.dev/PROJECT/heartwood-qualification` |
+| `GKE_PROJECT`, `GKE_LOCATION`, `GKE_CLUSTER` | The project and the zone and name of the cluster of this configuration by default, `us-central1-a` and `heartwood-reference` |
+
+A run without `--qualification` leaves this setup as it is.
+The repository is billed for its stored images.
 
 ### Operator Credentials
 
