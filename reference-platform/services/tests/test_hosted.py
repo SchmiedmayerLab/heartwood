@@ -284,12 +284,14 @@ def test_the_manifest_writer_escapes_what_toml_requires() -> None:
     assert parsed == {"text": value, "list": [value, "plain"]}
 
 
-def test_the_manifest_declares_the_sessions_project_data_volume() -> None:
+@pytest.mark.parametrize("sub_path", ["data", None])
+def test_the_manifest_declares_the_sessions_project_data_volume(sub_path: str | None) -> None:
     volume = ProjectDataVolume(
         claim_name="hw-project-data-0123456789abcdef",
         claim_uid="6f1b8c2e-4d3a-4b5c-9e8f-0a1b2c3d4e5f",
         content_sha256="e" * 64,
         mount_path="/data",
+        sub_path=sub_path,
         objects=3,
     )
     manifest = tomllib.loads(_files(project_data=volume)["deployment.toml"])
@@ -301,6 +303,8 @@ def test_the_manifest_declares_the_sessions_project_data_volume() -> None:
         "project": "demo",
         "content_sha256": "e" * 64,
         "mount_path": "/data",
+        # A mounted dataset version has no sub-path; TOML has no null.
+        **({} if sub_path is None else {"sub_path": sub_path}),
     }
 
 

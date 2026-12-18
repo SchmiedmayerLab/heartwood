@@ -122,6 +122,9 @@ class KubernetesProjectData(BaseModel):
     project: _Name
     content_sha256: Digest
     mount_path: PurePosixPath
+    # The directory of the volume that the worker sees at `mount_path`, so entries that the
+    # volume's file system keeps at its root, such as `lost+found`, stay out of the mount.
+    sub_path: Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")] | None = None
 
     @model_validator(mode="after")
     def _mount_elsewhere(self) -> Self:

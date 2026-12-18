@@ -1606,7 +1606,7 @@ for name,write in (('new-file',lambda:(root/'written').write_text('x')),
         write();writes[name]='written'
     except OSError as error:
         writes[name]=os.strerror(error.errno)
-print(json.dumps({'files':files,'writes':writes}))
+print(json.dumps({'entries':sorted(p.name for p in root.iterdir()),'files':files,'writes':writes}))
 """
 
 
@@ -1622,7 +1622,10 @@ def _project_data() -> dict[str, str]:
         "project": launch["project"],
         "content_sha256": volume["content_sha256"],
         "mount_path": volume["mount_path"],
+        "sub_path": volume["sub_path"],
     }
+    # The worker sees the directory the copy filled, not the root of the volume.
+    assert declared["sub_path"] == "data"
     return declared
 
 
@@ -1669,8 +1672,10 @@ def test_kubernetes_project_data_is_read_only_at_its_declared_path(
         # The bytes the worker reads are the content the platform declared.
         assert observed["files"]
         assert _content_sha256(observed["files"]) == declared["content_sha256"]
-        # A new file and directory fail on the read-only mount, whose root every user may
-        # write to on a writable volume; an existing file belongs to the copy's user.
+        # The mount lists the project's datasets and nothing else.
+        assert observed["entries"] == sorted({path.split("/")[0] for path in observed["files"]})
+        # A new file and directory fail on the read-only mount; an existing file belongs to
+        # the copy's user.
         writes = observed["writes"]
         assert writes["new-file"] == writes["new-directory"] == "Read-only file system"
         assert writes["existing-file"] in {"Read-only file system", "Permission denied"}
@@ -1680,6 +1685,7 @@ def test_kubernetes_project_data_is_read_only_at_its_declared_path(
             key: declared[key] for key in ("claim_name", "claim_uid", "project")
         }
         assert admitted["content_sha256"] == declared["content_sha256"]
+        assert admitted["sub_paths"] == [declared["sub_path"]]
         (pod,) = [
             item
             for item in json.loads(fixture.outside("get", "pods", "--output=json"))["items"]
@@ -1709,6 +1715,7 @@ def test_kubernetes_project_data_is_read_only_at_its_declared_path(
             "admission": admitted,
             "volume": volume,
             "mounts": mounts,
+            "worker_entries": observed["entries"],
             "worker_files": observed["files"],
             "worker_writes": observed["writes"],
             "input_manifest_sha256": input_identity,
@@ -1729,12 +1736,16 @@ def _attached(change: str) -> Any:  # noqa: ANN401
         for mount in config["containers"]["agent"]["volume_mounts"]:
             if mount["name"] == "project-data" and change == "undeclared-path":
                 mount["mount_path"] = "/data/elsewhere"
+            if mount["name"] == "project-data" and change == "whole-volume":
+                del mount["sub_path"]
         return config
 
     return changed
 
 
-@pytest.mark.parametrize("change", ["writable-volume", "another-project", "undeclared-path"])
+@pytest.mark.parametrize(
+    "change", ["writable-volume", "another-project", "undeclared-path", "whole-volume"]
+)
 def test_kubernetes_admission_refuses_project_data_out_of_its_declaration(
     infrastructure: KubernetesFixture, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:

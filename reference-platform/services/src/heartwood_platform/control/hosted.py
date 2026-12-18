@@ -443,6 +443,11 @@ class HostedGateway:
                         "project": launch_context.project_id,
                         "content_sha256": project_data.content_sha256,
                         "mount_path": project_data.mount_path,
+                        **(
+                            {}
+                            if project_data.sub_path is None
+                            else {"sub_path": project_data.sub_path}
+                        ),
                     },
                 ),
                 _table(

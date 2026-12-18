@@ -295,7 +295,7 @@ The attempt's infrastructure identity is a SHA-256 digest over the API server ad
 The data service lists each project's datasets with DRS identifiers, sizes and SHA-256 checksums; the bytes live in the project's versitygw bucket.
 A project has one of two data paths for interactive sessions:
 
-- **Copied data.** At launch the control service asks the data service for presigned URLs, runs a copy Job in the session namespace that verifies each checksum, and labels the filled claim so the driver attaches it to the session's sandboxes; failed copies are retried with new URLs.
+- **Copied data.** At launch the control service asks the data service for presigned URLs, runs a copy Job in the session namespace that verifies each checksum and writes the objects to the volume's `data` directory, and labels the filled claim so the driver attaches it to the session's sandboxes, which mount only that directory; failed copies are retried with new URLs.
 - **Mounted dataset version.** An operator grants one verified version of one dataset to a project, named by the digest of its content manifest.
   The control service creates a read-only Mountpoint volume of that version's prefix for the session's claim `hw-mounted-data`, the bucket policy seals the version against writes and deletes, and the worker holds no store credential and no route to the store.
 

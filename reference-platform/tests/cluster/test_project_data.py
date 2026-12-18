@@ -84,15 +84,26 @@ def _session_pod(
     image: str,
     labels: dict[str, str],
     claim: str | None = None,
+    sub_path: str | None = None,
 ) -> Iterator[str]:
-    """Run a pod in a session namespace, with the platform CA and optionally a claim."""
+    """Run a pod in a session namespace, with the platform CA and optionally a claim.
+
+    The claim is mounted read-only at /data, its directory ``sub_path`` if one is given.
+    """
     name = f"hw-data-probe-{secrets.token_hex(4)}"
     mounts: list[dict[str, Any]] = [{"name": "platform-ca", "mountPath": "/etc/platform-ca"}]
     volumes: list[dict[str, Any]] = [{"name": "platform-ca", "configMap": {"name": "platform-ca"}}]
     mounts.append({"name": "scratch", "mountPath": "/scratch"})
     volumes.append({"name": "scratch", "emptyDir": {"medium": "Memory"}})
     if claim is not None:
-        mounts.append({"name": "data", "mountPath": "/data", "readOnly": True})
+        mounts.append(
+            {
+                "name": "data",
+                "mountPath": "/data",
+                "readOnly": True,
+                **({"subPath": sub_path} if sub_path else {}),
+            }
+        )
         volumes.append(
             {"name": "data", "persistentVolumeClaim": {"claimName": claim, "readOnly": True}}
         )
@@ -485,7 +496,11 @@ def test_a_launch_fills_an_attachable_volume_with_the_projects_objects(
         "other": ["synthetic-panel/panel.csv"],
     }[project]
     assert volume["objects"] == len(files)
-    with _session_pod(cluster, namespace, probe_image, {}, claim=volume["claim_name"]) as pod:
+    # Workers mount the directory the copy filled, as this pod does.
+    assert volume["sub_path"] == "data"
+    with _session_pod(
+        cluster, namespace, probe_image, {}, claim=volume["claim_name"], sub_path=volume["sub_path"]
+    ) as pod:
         code, output = _run(cluster, namespace, pod, "sha256sum", *(f"/data/{f}" for f in files))
         assert code == 0, output
         assert {
@@ -494,13 +509,11 @@ def test_a_launch_fills_an_attachable_volume_with_the_projects_objects(
         code, output = _run(cluster, namespace, pod, "sh", "-c", "echo x > /data/written")
         assert code != 0
         assert "Read-only file system" in output
-        code, output = _run(cluster, namespace, pod, "ls", "/data")
-        listed = output.split()
-        if not cluster.on_kind:
-            # A file system on a block volume, such as a Persistent Disk, has lost+found at
-            # its root, which the worker's read-only mount shows beside the datasets.
-            listed = [name for name in listed if name != "lost+found"]
-        assert listed == [files[0].split("/")[0]]
+        code, output = _run(cluster, namespace, pod, "ls", "-A", "/data")
+        assert code == 0, output
+        # Only the project's datasets, also where the volume's file system keeps lost+found
+        # at its root, as on a Persistent Disk.
+        assert output.split() == [files[0].split("/")[0]]
 
 
 def test_a_second_launch_reuses_the_filled_volume(researcher: Researcher) -> None:

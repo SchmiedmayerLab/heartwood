@@ -917,10 +917,10 @@ The control service answers the data service's request for a launch context with
 At each launch the control service fills the session's project data volume with the objects of the researcher's project:
 
 1. It asks the data service for the access plan of the researcher and project.
-2. It applies the network policy `hw-project-data-copy-egress`, which lets pods with the label `heartwood.platform/role=project-data-copy` reach DNS and versitygw, and creates the volume claim `hw-project-data-<digest>` with the StorageClass `heartwood-project-data`, named after the first 16 hexadecimal digits of the content digest.
+2. It applies the network policy `hw-project-data-copy-egress`, which lets pods with the label `heartwood.platform/role=project-data-copy` reach DNS and versitygw, and creates the volume claim `hw-project-volume-<digest>` with the StorageClass `heartwood-project-data`, named after the first 16 hexadecimal digits of the content digest.
 3. It runs a copy Job in the session namespace with the platform services image, the platform CA certificate and the claim, and writes the plan into a Secret that the Job owns, so deleting the Job deletes the plan.
    The copy pod runs under the restricted Pod Security Standard without a service account token and without a credential of versitygw.
-   It downloads each object over HTTPS, verifies its size and checksum, and writes it to `<dataset>/<file>`, readable by every user.
+   It downloads each object over HTTPS, verifies its size and checksum, and writes it to `data/<dataset>/<file>` in the volume, readable by every user.
 4. It deletes the Job and the Secret when the Job ends; a Job that a restart of the control service left behind is deleted with its Secret ten minutes after it ended.
    A failed Job is run again with a new plan and new URLs, up to three times, and then the launch fails.
    A copy fails when the object store does not hold an object of the catalog, so no volume is completed without it: the launch of a session that needs a new copy is refused, and a session that holds a complete volume of the same content launches without a copy.
@@ -929,8 +929,8 @@ At each launch the control service fills the session's project data volume with 
 
 A launch with an unchanged catalog reuses the filled claim.
 The claim carries the labels `heartwood.platform/session` and `heartwood.platform/project` and the annotation `heartwood.platform/content-sha256`.
-`launch.json` names it in `project_data` with its UID, its content digest, the mount path `/data` and the number of objects.
-The gateway's deployment manifest declares it in `[worker.project_data]` with the project of the launch context, so the gateway attaches it read-only to each worker and admission checks it; the default worker policy in `control.worker.policy` lists `/data` read-only.
+`launch.json` names it in `project_data` with its UID, its content digest, the mount path `/data`, the sub-path `data` and the number of objects.
+The gateway's deployment manifest declares it in `[worker.project_data]` with the project of the launch context, so the gateway mounts the volume's `data` directory read-only at `/data` in each worker and admission checks it; the default worker policy in `control.worker.policy` lists `/data` read-only.
 A project without datasets has no project data volume.
 Until they expire, the URLs of a plan are readable by the ServiceAccount `openshell-certgen` of the OpenShell certificate Job, which reads Secrets of the session namespace, and by cluster administrators.
 The admission policy `heartwood-project-data-copy` keeps the label `heartwood.platform/role=project-data-copy`, which admits a pod to versitygw, to the pods that the Job controller creates for the control service's copy Jobs.
@@ -1915,7 +1915,6 @@ The GKE profile differs from the kind profile where the cluster does:
 
 - GKE's own admission refuses a Service with an external address, and its webhook for the annotation `cloud.google.com/neg` refuses a malformed value of it, before the platform's policies decide; the tests accept either refusal on GKE and only the platform's on kind, and also send a well-formed other value of that annotation, which only the platform refuses.
 - The API server adds the node's topology labels to a pod when it binds it, which the label rules of the staging and gateway pod policies refuse in an update; the platform creates, reads and deletes these pods and never updates them, so the admission tests send updates and copies of a pod with the labels the pod was created with.
-- A project data volume on a Persistent Disk has `lost+found` at its root, which the worker's read-only mount shows beside the datasets.
 - GPU tasks run on the nodes of the installed `gpu.nodeSelector`, the NVIDIA L4 node pool, which scales from zero; a GPU task's worker must start within `jobs.startDeadlineSeconds`, which includes adding a node, and the executor's wait for the GPU driver counts against the task's run time limit.
 
 The hosted failure cases stop the local runtime, withdraw a session's model access and interrupt model requests, so on either cluster they require an installation that serves only the synthetic fixture models.

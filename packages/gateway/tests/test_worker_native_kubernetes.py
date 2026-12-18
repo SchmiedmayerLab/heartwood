@@ -682,6 +682,7 @@ _PROJECT_DATA = {
     "project": "demo",
     "content_sha256": "e" * 64,
     "mount_path": "/data",
+    "sub_path": "data",
 }
 
 
@@ -724,6 +725,7 @@ def test_project_data_is_attached_read_only_and_bound_into_the_input_identity(
         plain,
         _with_project_data(prepared.kubernetes, content_sha256="f" * 64),
         _with_project_data(prepared.kubernetes, claim_uid="6f1b8c2e-0000-4b5c-9e8f-0a1b2c3d4e5f"),
+        _with_project_data(prepared.kubernetes, sub_path=None),
     ):
         attempt = worker_native._NativeWorkerAttempt(changed, request)
         identities.add(attempt.plan().input_manifest_sha256)
@@ -731,7 +733,7 @@ def test_project_data_is_attached_read_only_and_bound_into_the_input_identity(
         assert release is not None
         release()
     # Each declaration of project data yields its own input identity.
-    assert len(identities) == 4
+    assert len(identities) == 5
     runtime = prepared.attempt.launch(prepared.intent)
     config = _as_dict(prepared.sandboxes.spec.template.driver_config)["kubernetes"]
     assert config["volumes"][-1] == {
@@ -742,6 +744,7 @@ def test_project_data_is_attached_read_only_and_bound_into_the_input_identity(
         "name": "project-data",
         "mount_path": "/data",
         "read_only": True,
+        "sub_path": "data",
     }
     assert "/data" in prepared.sandboxes.spec.policy.filesystem.read_only
     prepared.attempt.revoke(prepared.record("fenced", runtime))

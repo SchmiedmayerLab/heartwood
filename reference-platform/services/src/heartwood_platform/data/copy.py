@@ -6,9 +6,11 @@
 
 """The copy job that fills a project data volume: python -m heartwood_platform.data.copy.
 
-Arguments: the access plan file, the platform CA certificate and the volume's directory.
+Arguments: the access plan file, the platform CA certificate and the volume's root.
 The job downloads each object through its presigned URL, verifies the object's size and
-SHA-256 checksum, and writes it below the volume's directory, readable by every user.
+SHA-256 checksum, and writes it below the volume's `data` directory, readable by every
+user. Workers mount only that directory, so what the volume's file system keeps at its
+root, such as `lost+found`, stays out of their view.
 It holds no credential of the object store; the plan's URLs read one object each and
 expire. A failed object fails the job, and the control service runs a new job with new
 URLs.
@@ -35,6 +37,8 @@ _CHUNK = 1024 * 1024
 # Files the copy writes are readable by the worker, which runs as another user.
 _FILE_MODE = 0o644
 _DIRECTORY_MODE = 0o755
+# The directory of the volume that holds the objects and that workers mount.
+DATA_DIRECTORY = "data"
 
 
 class CopyError(Exception):
@@ -106,15 +110,18 @@ def _download(client: httpx.Client, planned: PlannedObject, target: Path) -> Non
         raise
 
 
-def copy(plan: Plan, client: httpx.Client, directory: Path) -> None:
-    """Fill ``directory`` with the objects of ``plan``, verified against the catalog."""
+def copy(plan: Plan, client: httpx.Client, volume: Path) -> None:
+    """Fill the data directory of ``volume`` with the objects of ``plan``, verified."""
     objects = [(item.id, item.path, item.size, item.sha256) for item in plan.objects]
     if content_sha256_of(objects) != plan.content_sha256:
         raise CopyError("the plan's objects do not match its content digest")
     paths = [PurePosixPath(item.path) for item in plan.objects]
     if len(set(paths)) != len(paths):
         raise CopyError("the plan names a path twice")
-    _clear(directory)
+    _clear(volume)
+    directory = volume / DATA_DIRECTORY
+    directory.mkdir(mode=_DIRECTORY_MODE)
+    directory.chmod(_DIRECTORY_MODE)
     for planned, path in zip(plan.objects, paths, strict=True):
         target = directory.joinpath(*path.parts)
         target.parent.mkdir(mode=_DIRECTORY_MODE, exist_ok=True)
@@ -123,15 +130,15 @@ def copy(plan: Plan, client: httpx.Client, directory: Path) -> None:
 
 
 def main() -> None:
-    """Copy the plan named on the command line into the volume's directory."""
-    plan_file, ca_file, directory = (Path(argument) for argument in sys.argv[1:4])
+    """Copy the plan named on the command line into the data directory of the volume."""
+    plan_file, ca_file, volume = (Path(argument) for argument in sys.argv[1:4])
     plan = Plan.model_validate_json(plan_file.read_text(encoding="utf-8"))
     os.umask(0o022)
     context = ssl.create_default_context(cafile=str(ca_file))
     try:
         # The URLs name the object store; no redirect to another host is followed.
         with httpx.Client(verify=context, timeout=60, follow_redirects=False) as client:
-            copy(plan, client, directory)
+            copy(plan, client, volume)
     except CopyError as error:
         # The message names the object, never its URL.
         print(f"project data copy failed: {error}", file=sys.stderr)

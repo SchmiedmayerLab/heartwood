@@ -534,6 +534,7 @@ def admission_record(observed: dict[str, Any]) -> dict[str, Any]:
     namespace = observed.get("namespace")
     labels = _field(namespace, "metadata", "labels")
     claim = observed.get("project_data_claim")
+    workload = _field(observed.get("workload_pod"), "spec")
     data = (
         {}
         if claim is None
@@ -546,6 +547,13 @@ def admission_record(observed: dict[str, Any]) -> dict[str, Any]:
                     _field(claim, "metadata", "annotations", _CONTENT_ANNOTATION)
                 ),
                 "access_modes": _reported(_field(claim, "spec", "accessModes")),
+                # The directory of the claim that each mount of the volume shows.
+                "sub_paths": [
+                    mount.get("subPath", _ABSENT_RECORD)
+                    for container in _recorded(workload, "containers")
+                    for mount in _recorded(container, "volumeMounts")
+                    if mount.get("name") == _PROJECT_DATA
+                ],
             }
         }
     )
@@ -700,9 +708,13 @@ class KubernetesWorkerAdmission:
         }
         # Every read-only claim of the worker by volume name: its claim and its mount path.
         self.read_only_claims = {mount: (claim, f"/{mount}") for mount, claim in self.names.items()}
+        # The directory of a claim that the worker sees, by volume name, if not its root.
+        self.sub_paths: dict[str, str] = {}
         if settings.project_data is not None:
             data = settings.project_data
             self.read_only_claims[_PROJECT_DATA] = (data.claim_name, str(data.mount_path))
+            if data.sub_path is not None:
+                self.sub_paths[_PROJECT_DATA] = data.sub_path
         self.worker_name = f"hw-{intent.attempt_id.hex[:16]}"
         # The driver names the Sandbox resource and its workload pod after both.
         self.pod_name = f"{settings.workspace}--{self.worker_name}"
@@ -986,8 +998,9 @@ class KubernetesWorkerAdmission:
                 or len(matching) != 1
                 or matching[0].get("name") != mount
                 or PurePosixPath(matching[0]["mountPath"]) != target
-                # A sub-path or propagation setting would change what the mount shows.
-                or set(matching[0]) - _MOUNT_FIELDS
+                # Another sub-path or a propagation setting would change what the mount shows.
+                or matching[0].get("subPath", _ABSENT) != self.sub_paths.get(mount, _ABSENT)
+                or set(matching[0]) - _MOUNT_FIELDS - {"subPath"}
                 or any(
                     observed.get("readOnly") is not True
                     for observed_mounts in mounts.values()
@@ -1313,7 +1326,16 @@ class KubernetesWorkerVolumes(KubernetesWorkerAdmission):
             "containers": {
                 _AGENT: {
                     "volume_mounts": [
-                        {"name": mount, "mount_path": path, "read_only": True}
+                        {
+                            "name": mount,
+                            "mount_path": path,
+                            "read_only": True,
+                            **(
+                                {"sub_path": self.sub_paths[mount]}
+                                if mount in self.sub_paths
+                                else {}
+                            ),
+                        }
                         for mount, (_, path) in self.read_only_claims.items()
                     ]
                 }
