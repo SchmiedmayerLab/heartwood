@@ -212,7 +212,8 @@ class _Pod(NamedTuple):
     namespace: str
     name: str
     owner: str
-    """The kind of its owner, "StatefulSet" for the platform's stores, "" without one."""
+    """The kind of its workload: "StatefulSet" for the platform's stores, "Deployment" for
+    a ReplicaSet of a Deployment, the kind of another owner, or "" without one."""
     owner_name: str
     bound: bool
     """Whether it is bound to a node, which a node's removal ends."""
@@ -221,8 +222,19 @@ class _Pod(NamedTuple):
 
 
 def _namespaced_pods(cluster: Cluster) -> dict[str, _Pod]:
-    """The pods of the platform, session and job namespaces by UID."""
+    """The pods of the platform, session and job namespaces by UID.
+
+    A pod of a Deployment's ReplicaSet belongs to that Deployment, which keeps its replicas
+    across a rollout from one ReplicaSet to the next.
+    """
     items = json.loads(_kubectl(cluster, "get", "pods", "--all-namespaces", "--output=json"))
+    sets = json.loads(_kubectl(cluster, "get", "replicasets", "--all-namespaces", "--output=json"))
+    deployments = {
+        (item["metadata"]["namespace"], item["metadata"]["name"]): owner["name"]
+        for item in sets["items"]
+        for owner in item["metadata"].get("ownerReferences", [])
+        if owner["kind"] == "Deployment" and owner.get("controller")
+    }
     found = {}
     for item in items["items"]:
         metadata = item["metadata"]
@@ -235,6 +247,8 @@ def _namespaced_pods(cluster: Cluster) -> dict[str, _Pod]:
             ((owner["kind"], owner["name"]) for owner in metadata.get("ownerReferences", [])),
             ("", ""),
         )
+        if owner == "ReplicaSet" and (metadata["namespace"], owner_name) in deployments:
+            owner, owner_name = "Deployment", deployments[metadata["namespace"], owner_name]
         found[metadata["uid"]] = _Pod(
             metadata["namespace"],
             metadata["name"],
@@ -398,10 +412,12 @@ def _unreplaced(cluster: Cluster, earlier: dict[str, _Pod]) -> list[str]:
     Every earlier pod that was bound to a node must be gone, in the session's namespaces
     too, and a new running pod must replace each earlier running pod of the platform's and
     the jobs' workloads. The workloads of a stopped session are left out of the latter,
-    since the session ends them.
+    since the session ends them. A Deployment that was rolling out ran pods of two
+    ReplicaSets, of which it brings back only its replicas.
     """
     listed = _listed_pods(cluster)
-    if listed is None:
+    replicas = _deployment_replicas(cluster)
+    if listed is None or replicas is None:
         return ["the pod listing"]
     left = [
         f"{pod.namespace}/{pod.name} is left"
@@ -414,17 +430,31 @@ def _unreplaced(cluster: Cluster, earlier: dict[str, _Pod]) -> list[str]:
             (pod.namespace, pod.owner, pod.owner_name)
             for pod in pods.values()
             if pod.running
-            and pod.owner in {"ReplicaSet", "StatefulSet"}
+            and pod.owner in {"Deployment", "ReplicaSet", "StatefulSet"}
             and (pod.namespace == PLATFORM or pod.namespace.startswith("hw-jobs-"))
         )
 
     expected, found = counts(earlier), counts(listed)
+    for (namespace, kind, name), count in list(expected.items()):
+        if kind == "Deployment" and (namespace, name) in replicas:
+            expected[namespace, kind, name] = min(count, replicas[namespace, name])
     missing = [
         f"{namespace}/{owner_name} runs {found[namespace, kind, owner_name]} of {count} pods"
         for (namespace, kind, owner_name), count in expected.items()
         if found[namespace, kind, owner_name] < count
     ]
     return left + missing
+
+
+def _deployment_replicas(cluster: Cluster) -> dict[tuple[str, str], int] | None:
+    """The replicas of each Deployment by namespace and name, or None while not listed."""
+    result = cluster.kubectl("get", "deployments", "--all-namespaces", "--output=json")
+    if result.returncode != 0:
+        return None
+    return {
+        (item["metadata"]["namespace"], item["metadata"]["name"]): item["spec"].get("replicas", 1)
+        for item in json.loads(result.stdout)["items"]
+    }
 
 
 def _wait_for_platform(cluster: Cluster, since: datetime, earlier: dict[str, _Pod]) -> None:
