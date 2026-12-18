@@ -521,15 +521,22 @@ class Deployment:
         request with IAM, so the commands need no address in the control plane allowlist.
         """
         name, location = outputs["cluster_name"], outputs["cluster_location"]
-        self.gcloud.output(
-            "container",
-            "clusters",
-            "get-credentials",
-            name,
-            f"--location={location}",
-            f"--project={self.options.project}",
-            "--dns-endpoint",
-        )
+        cluster = [name, f"--location={location}", f"--project={self.options.project}"]
+        fetch = ["container", "clusters", "get-credentials", *cluster, "--dns-endpoint"]
+        result = self.gcloud.call(*fetch)
+        if result.returncode != 0 and "allowExternalTraffic is disabled" in result.stderr:
+            # The configuration lets the endpoint accept traffic from outside Google Cloud;
+            # a change outside OpenTofu can turn that off, and the next apply turns it on.
+            # The run needs the endpoint before the apply, so it restores the setting first.
+            self.out(
+                f"The DNS-based endpoint of the cluster {name} refuses traffic from outside "
+                "Google Cloud; turning it back on as the configuration sets it (a few minutes)."
+            )
+            self.gcloud.output("container", "clusters", "update", *cluster, "--enable-dns-access")
+            self.out(f"The DNS-based endpoint of the cluster {name} accepts traffic again.")
+            result = self.gcloud.call(*fetch)
+        if result.returncode != 0:
+            raise SetupError(f"gcloud container clusters get-credentials failed: {result.stderr}")
         return f"gke_{self.options.project}_{location}_{name}"
 
     # Deploy.

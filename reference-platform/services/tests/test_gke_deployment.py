@@ -92,6 +92,7 @@ class FakeCloud:
         # The planned actions on the cluster, when a test sets them.
         self.cluster_actions: list[str] = []
         self.applied = False
+        self.dns_access = True
         self.variables: dict[str, str] = {}
         self.release: list[dict[str, Any]] = []
         self.namespaces: set[str] = {"default", "kube-system"}
@@ -285,6 +286,14 @@ class FakeCloud:
             return _ok("compute.googleapis.com\ncontainer.googleapis.com\n")
         if command == "container clusters get-credentials":
             assert self.applied
+            if not self.dns_access:
+                return _fail(
+                    "ERROR: (gcloud.container.clusters.get-credentials) controlPlaneEndpoints"
+                    "Config.dnsEndpointConfig.allowExternalTraffic is disabled for cluster x."
+                )
+            return _ok()
+        if command == "container clusters update" and "--enable-dns-access" in arguments:
+            self.dns_access = True
             return _ok()
         if command == "container clusters describe":
             if not self.applied:
@@ -2082,6 +2091,19 @@ def test_a_hold_that_is_gone_after_opentofu_changed_the_cluster_stops_the_deploy
         _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
     assert cloud.commands("bash") == []
     assert len(cloud.release) == revisions
+
+
+def test_a_cluster_endpoint_turned_off_outside_opentofu_is_turned_on_again(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.dns_access = False
+    status, lines, _ = _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+    assert status == 0
+    assert cloud.dns_access
+    updates = [call for call in cloud.calls if "--enable-dns-access" in call]
+    assert len(updates) == 1
+    assert any("accepts traffic again" in line for line in lines)
 
 
 def test_a_new_cluster_receives_its_credentials_after_opentofu_created_it(
