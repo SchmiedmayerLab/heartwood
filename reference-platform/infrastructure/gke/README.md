@@ -79,9 +79,9 @@ A tool that uses the address, such as `kubectl` with credentials fetched without
 ### Update Hold
 
 An upgrade restarts the platform's services, which ends agent turns that run through them.
-Before `deploy` installs the prerequisites of a cluster with an installed release, it creates the ConfigMap `heartwood-update-hold` in `heartwood-platform`, the [update hold](../../README.md#update-hold) of the control service: the service launches no session and stops each gateway in which no command, agent turn, outside submission or model transfer runs.
+Before `deploy` installs the prerequisites of a cluster with an installed release, it creates the ConfigMap `heartwood-update-hold` in `heartwood-platform`, the [update hold](../../README.md#update-hold) of the control service, with its drain off: the service launches no session, and running gateways stay.
 The command keeps the hold until the release and the record of the deployed commit are in place, also in a run that changes neither, so no rollout changes the cluster meanwhile.
-Before it upgrades the release, the command checks every 10 seconds whether a gateway pod is left in any namespace and upgrades the release once none is.
+Before it upgrades the release, the command switches the hold's drain on, so the service stops each gateway in which no command, agent turn, outside submission or model transfer runs, and the command checks every 10 seconds whether a gateway pod is left in any namespace and upgrades the release once none is.
 A gateway that runs work keeps running, and so does one whose listener does not answer the drain; when one is left after 30 minutes, the command deletes the hold and fails without changing the release, and its output names the gateway pods that were left.
 The control service also stops gateways with open reviews and outside operations of unknown outcome, and the stop ends processes that commands left running in the background of the session's workers, as the [update hold](../../README.md#update-hold) of the control service describes.
 Only the control service stops gateways: when gateways run and it has no ready replica, the command fails at the first check and names the label of the gateway pods, which an operator then deletes, ending the work in them, before deploying again.
@@ -187,11 +187,11 @@ It runs as the Job `heartwood-rollout` in the namespace `heartwood-deployment`, 
 The Job's container receives the commit's record of published images in `HEARTWOOD_ROLLOUT_RECORD` and the commit that the deployment function found deployed in `HEARTWOOD_ROLLOUT_OVER`, and runs `gke_deployment.py rollout`, which:
 
 1. refuses a cluster without an installed release and a record of its deployment, because the first installation is the operator's `deploy --continuous-deployment`;
-2. takes the [update hold](#update-hold), under which no other deployment changes the release;
+2. takes the [update hold](#update-hold) with its drain off, under which no other deployment changes the release;
 3. reads the commit that the release runs from the values of the last revision that Helm deployed and refuses a release without one, corrects the record when it names another commit, and refuses when that commit is no longer the one that the function compared, so a deployment that ended meanwhile is not replaced by an older commit;
 4. refuses a cluster whose recorded digest differs from the digest of its own commit's cluster prerequisite scripts, `values-gke.yaml` and OpenTofu configuration, because a rollout changes none of them; `deploy` with that commit applies them and records the new digest;
 5. refuses a record with an image outside the registry of `images.platformServices` of the installed release;
-6. waits for the session gateways as `deploy` does, and fails without changing the release when a gateway still runs work after 30 minutes;
+6. switches the hold's drain on and waits for the session gateways as `deploy` does, and fails without changing the release when a gateway still runs work after 30 minutes;
 7. rolls a release that an interrupted upgrade left pending back to the last deployed revision, and refuses a release that a removal left unfinished;
 8. runs `helm upgrade --reset-then-reuse-values --rollback-on-failure` with the chart of its image and one values file with the record's image pins and commit, so the values of the last release stay: the operator's, the cluster facts and the GKE values;
 9. records the commit in the ConfigMap `heartwood-deployment`, because the release runs it from then on;

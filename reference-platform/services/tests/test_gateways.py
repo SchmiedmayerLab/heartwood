@@ -501,7 +501,7 @@ class Culling:
                 Kubernetes(platform.kubernetes.client()),
                 "heartwood-platform",
                 clock=lambda: self.now,
-            ).held,
+            ).draining,
         )
 
     def running(self) -> set[str]:
@@ -632,9 +632,15 @@ def test_each_gateway_is_culled_on_its_own_report(culling: Culling) -> None:
 _HOLD = "/api/v1/namespaces/heartwood-platform/configmaps/heartwood-update-hold"
 
 
-def _hold(platform: Platform, expires_at: object = "2026-11-19T13:00:00+00:00") -> None:
+def _hold(
+    platform: Platform,
+    expires_at: object = "2026-11-19T13:00:00+00:00",
+    drain: str | None = "true",
+) -> None:
     """Create the update hold of a deployment that runs at the tests' time."""
-    data = {} if expires_at is None else {"expires_at": expires_at}
+    data: dict[str, object] = {} if expires_at is None else {"expires_at": expires_at}
+    if drain is not None:
+        data["drain"] = drain
     platform.kubernetes.objects[_HOLD] = {
         "kind": "ConfigMap",
         "metadata": {"name": "heartwood-update-hold", "namespace": "heartwood-platform"},
@@ -718,6 +724,30 @@ def test_without_a_hold_or_after_its_expiry_gateways_follow_their_limits_alone(
     assert culling.culler.sweep() == []
     assert culling.activity.drains == []
     assert culling.running() == {session}
+
+
+def test_a_hold_without_its_drain_refuses_launches_and_stops_no_gateway(
+    culling: Culling,
+) -> None:
+    platform = culling.platform
+    session = _launch(platform)
+    _start(platform, session)
+    _hold(platform, drain="false")
+    assert culling.culler.sweep() == []
+    assert culling.activity.drains == []
+    assert culling.running() == {session}
+    response = _run(platform, "session.launch", subject=_BOB)
+    assert response.status_code == 503
+    # The deployment switches the drain on before it changes the release.
+    _hold(platform)
+    assert culling.culler.sweep() == [(session, "update")]
+
+
+@pytest.mark.parametrize("drain", [None, "", "False", "no"])
+def test_a_drain_other_than_false_counts_as_on(culling: Culling, drain: str | None) -> None:
+    session = _launch(culling.platform)
+    _hold(culling.platform, drain=drain)
+    assert culling.culler.sweep() == [(session, "update")]
 
 
 @pytest.mark.parametrize("expires_at", [None, "soon", "2026-11-19T13:00:00", 5])

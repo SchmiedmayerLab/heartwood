@@ -503,7 +503,9 @@ class FakeCloud:
                 "--all-namespaces",
                 "--selector=heartwood.platform/role=hosted-gateway",
             ]
-            if ("heartwood-platform", "heartwood-update-hold") in self.config_maps:
+            # The control service stops gateways only under a hold whose drain is on.
+            hold = self.config_maps.get(_HOLD)
+            if hold is not None and hold["data"].get("drain") != "false":
                 for name, listings in list(self.gateways.items()):
                     if listings is None:
                         continue
@@ -580,7 +582,7 @@ class FakeCloud:
         if command == "upgrade":
             # The gateways are stopped, under the update hold, before a release changes.
             if self.release and self.release[-1]["status"] not in ("pending-install",):
-                assert ("heartwood-platform", "heartwood-update-hold") in self.config_maps
+                assert self.config_maps[_HOLD]["data"]["drain"] == "true"
                 assert not self.gateways
             self.values = [
                 Path(arguments[i + 1]).read_text()
@@ -1703,17 +1705,31 @@ def test_the_hold_names_its_holder_and_expiry(tmp_path: Path) -> None:
     seen: list[dict[str, Any]] = []
     listed = cloud._kubectl
 
+    def record() -> None:
+        if _HOLD in cloud.config_maps:
+            seen.append(dict(cloud.config_maps[_HOLD]["data"]))
+
     def observe(arguments: list[str]) -> Any:  # noqa: ANN401
-        if "get pods" in " ".join(arguments) and _HOLD in cloud.config_maps:
-            seen.append(cloud.config_maps[_HOLD]["data"])
+        if "get pods" in " ".join(arguments):
+            record()
         return listed(arguments)
 
+    def prerequisites(arguments: list[str]) -> Any:  # noqa: ANN401
+        record()
+        return script(arguments)
+
+    script = cloud._bash
     cloud._kubectl = observe  # type: ignore[method-assign]
+    cloud._bash = prerequisites  # type: ignore[method-assign]
     assert _upgrade(cloud, tmp_path)[0] == 0
-    assert seen[0] == {
+    taken = {
         "holder": "deploy, started 2026-12-16T12:00:00+00:00",
         "expires_at": (_NOW + timedelta(hours=2)).isoformat(),
     }
+    # The hold refuses launches while the prerequisites change and drains the gateways
+    # only once the release changes.
+    assert seen[0] == {**taken, "drain": "false"}
+    assert seen[-1] == {**taken, "drain": "true"}
 
 
 def test_a_gateway_that_runs_work_fails_the_upgrade_before_the_release_changes(
@@ -1920,6 +1936,8 @@ def test_a_rollout_that_starts_while_a_deployment_installs_the_prerequisites_is_
     assert "holds the platform" in refusal
     assert not any("upgrade heartwood-platform" in call for call in cloud.commands("helm"))
     assert not any("get pods" in call for call in cloud.commands("kubectl"))
+    # The drain of the hold stays off, so the control service stops no gateway.
+    assert not any("replace --filename" in call for call in cloud.commands("kubectl"))
     # The hold spans the prerequisites and the record of the deployed commit.
     marker = max(
         i
@@ -1931,6 +1949,17 @@ def test_a_rollout_that_starts_while_a_deployment_installs_the_prerequisites_is_
     assert marker < cloud.index(_RELEASE)
     assert _HOLD not in cloud.config_maps
     assert "Released the update hold heartwood-update-hold." in lines
+
+
+def test_a_hold_that_changed_before_its_drain_stops_the_upgrade(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.failures["replace --filename"] = _fail("the object has been modified")
+    revisions = len(cloud.release)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="could not be switched on"):
+        _upgrade(cloud, tmp_path)
+    assert len(cloud.release) == revisions
+    assert not any("get pods" in call for call in cloud.commands("kubectl"))
+    assert _HOLD not in cloud.config_maps
 
 
 def test_a_failed_prerequisite_releases_the_hold(tmp_path: Path) -> None:

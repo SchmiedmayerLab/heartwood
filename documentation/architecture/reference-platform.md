@@ -194,14 +194,14 @@ The control service checks each running gateway's [activity report](../operate/p
 Before a stop it asks the gateway to drain, and a `busy` answer defers an idle stop; at the maximum duration the gateway stops after a bounded drain grace whatever it answers.
 The gateway's manifest names the end of the maximum duration, so the researcher's interfaces show a notice before it.
 Each stop is a `session.stop` journal entry with the platform as actor.
-While a deployment holds the platform for an update, the control service launches no session and stops each gateway in which no command, agent turn, outside submission or model transfer runs; the session's volume stays, and the researcher launches the session again after the update.
+While a deployment holds the platform for an update, the control service launches no session, and once the hold's drain is on, it stops each gateway in which no command, agent turn, outside submission or model transfer runs; the session's volume stays, and the researcher launches the session again after the update.
 After a restart the control service applies the Services and routes of running gateways again and leaves their pods running.
 
 ### Platform Updates
 
-An update of an installed release starts with the update hold, a ConfigMap in `heartwood-platform` with an expiry.
-While it is in force, the control service launches no session and stops each gateway in which no command, agent turn, outside submission or model transfer runs, with the session's volume kept.
-The deployment waits until no gateway pod is left, upgrades the release with Helm and deletes the hold; when a gateway still runs work after 30 minutes, it deletes the hold and leaves the release as it is.
+An update of an installed release starts with the update hold, a ConfigMap in `heartwood-platform` with an expiry and a drain switch.
+While it is in force, the control service launches no session; once its drain is on, the service also stops each gateway in which no command, agent turn, outside submission or model transfer runs, with the session's volume kept.
+The deployment holds the platform while it changes the cluster prerequisites and the release, switches the drain on only before an upgrade, waits until no gateway pod is left, upgrades the release with Helm and deletes the hold; when a gateway still runs work after 30 minutes, it deletes the hold and leaves the release as it is.
 The hold is also the lock between two deployments, because its creation fails while one exists.
 The operator's `gke_deployment.py deploy` and the rollout Job of continuous deployment follow the same steps; `reference-platform/infrastructure/gke/README.md` describes both.
 The rollout Job runs Helm inside the cluster from the published deployment image of the commit, so the chart's lookups keep the generated credentials and the platform CA, and it changes only the image pins and the commit of the release's values.
@@ -209,7 +209,7 @@ The rollout Job runs Helm inside the cluster from the published deployment image
 On GKE, a workflow that follows the publishing workflow deploys each commit of `main` whose published images were verified to the development environment, without a manual step.
 A deployment function in the cluster's project starts the rollout Job.
 It accepts a commit only with the commit's record of published images and an attestation that Sigstore verifies for the publishing workflow on `main`, only with the record's digests, and only when the commit is ahead of the deployed one and no rollout runs.
-The function's access policy names only the deployment identity, and a workload identity pool lets only the deployment workflow of the repository in the environment's GitHub environment act as that identity ([workload identity federation](../reference/glossary.md)), so no stored credential and no connection from GitHub to the Kubernetes API is needed.
+The function's access policy names only the deployment identity, and a workload identity pool lets only the deployment workflow of the repository, called by the continuous deployment workflow in the environment's GitHub environment, act as that identity ([workload identity federation](../reference/glossary.md)), so no stored credential and no connection from GitHub to the Kubernetes API is needed.
 The workflow's job sends the request, asks the function until the rollout ended, and then asks the console, which reports the commit it runs at `GET /api/deployment` without a sign-in.
 The protection rules of the GitHub environment decide who and what may deploy; the workflow and the function check only what is deployed.
 

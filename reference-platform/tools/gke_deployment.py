@@ -47,12 +47,13 @@ through the cluster's DNS-based endpoint, which authorizes each request with IAM
 
 Before ``deploy`` changes the prerequisites of a cluster with an installed release, it
 takes the update hold, the ConfigMap ``heartwood-update-hold`` in ``heartwood-platform``,
-and keeps it until the release and the record of the deployed commit are in place.
-Before it upgrades the release, it waits until the control service stopped every session
-gateway; a gateway in which work runs is not stopped, and after 30 minutes the command
-fails without changing the release. It deletes the hold when it ends. A hold of another
-deployment stops the command, and ``suspend``, ``remove`` and ``backup`` as well.
-``backup`` takes the hold itself while the platform's writers are stopped.
+with its drain off, and keeps it until the release and the record of the deployed commit
+are in place. Before it upgrades the release, it switches the drain on and waits until the
+control service stopped every session gateway; a gateway in which work runs is not
+stopped, and after 30 minutes the command fails without changing the release. It deletes
+the hold when it ends. A hold of another deployment stops the command, and ``suspend``,
+``remove`` and ``backup`` as well. ``backup`` takes the hold itself, with its drain off,
+while the platform's writers are stopped.
 
 With ``--continuous-deployment``, ``deploy`` also installs the namespace
 ``heartwood-deployment`` with the ServiceAccount of rollout Jobs, the rights with which
@@ -912,9 +913,11 @@ class Deployment:
     def _take_hold(self, context: str | None, holder: str, work: Path) -> str:
         """Take the update hold and return the holder that releases it.
 
-        The creation fails when a hold exists, so two deployments never hold at once. A
-        hold that expired is replaced at the version that was read, so only one of two
-        deployments that find it takes it.
+        The hold names ``drain: "false"``, so the control service refuses launches and
+        stops no gateway until _drain switches the drain on. The creation fails when a
+        hold exists, so two deployments never hold at once. A hold that expired is
+        replaced at the version that was read, so only one of two deployments that find
+        it takes it.
         """
         now = self.now()
         holder = f"{holder}, started {now.isoformat(timespec='seconds')}"
@@ -922,7 +925,11 @@ class Deployment:
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": {"name": HOLD, "namespace": NAMESPACE},
-            "data": {"holder": holder, "expires_at": (now + HOLD_LIFETIME).isoformat()},
+            "data": {
+                "holder": holder,
+                "expires_at": (now + HOLD_LIFETIME).isoformat(),
+                "drain": "false",
+            },
         }
         existing = self._expired_hold(context)
         verb = "create"
@@ -975,16 +982,38 @@ class Deployment:
                 f"{int(HOLD_LIFETIME.total_seconds()) // 60} minutes after it was taken: {error}"
             )
 
-    def _drain(self, context: str | None) -> None:
-        """Wait until the control service stopped every session gateway.
+    def _drain(self, context: str | None, holder: str, work: Path) -> None:
+        """Switch the drain of this run's hold on and wait until no session gateway runs.
 
-        The first check follows a pause, so a launch that began before the hold has
-        created its pod. The gateways are counted in every namespace, because the chart
-        value sessions.namespace names theirs. A gateway in which work runs is not
+        The hold is replaced at the version that was read, so the drain applies only to
+        the hold of this run. The first check follows a pause, so a launch that began
+        before the hold has created its pod. The gateways are counted in every namespace,
+        because the chart value sessions.namespace names theirs. A gateway in which work runs is not
         stopped; when one is left after DRAIN_ATTEMPTS checks, the command fails before
         the release changes. It fails at once when gateways run and the control service,
         which alone stops them, has no ready replica.
         """
+        existing = self._config_map(context, NAMESPACE, HOLD)
+        if existing is None or (existing.get("data") or {}).get("holder") != holder:
+            raise RolloutRefusedError(
+                f"The update hold {HOLD} of this deployment is gone; the release was not changed."
+            )
+        draining = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": HOLD,
+                "namespace": NAMESPACE,
+                "resourceVersion": existing["metadata"]["resourceVersion"],
+            },
+            "data": {**existing["data"], "drain": "true"},
+        }
+        replaced = self._apply(context, "replace", draining, work)
+        if replaced.returncode != 0:
+            raise RolloutRefusedError(
+                f"The drain of the update hold {HOLD} could not be switched on: "
+                f"{replaced.stderr.strip()}; the release was not changed."
+            )
         self.out(
             "Waiting until the control service stopped every session gateway; a gateway in "
             "which a command, an agent turn or a transfer runs keeps running until it ended."
@@ -1525,7 +1554,7 @@ class Deployment:
                 # An upgrade of an installed release restarts the platform's services, so
                 # the gateways stop first.
                 if holder is not None and self._release_changes(context, files, outputs, generated):
-                    self._drain(context)
+                    self._drain(context, holder, work)
                 self._recover(context, installed)
                 release_changes = self._release_changes(context, files, outputs, generated)
                 fingerprint = self._fingerprint(files, generated)
@@ -2079,7 +2108,7 @@ class Deployment:
                     f"{registry or 'a registry of published images'}, the registry of the "
                     "installed release."
                 )
-            self._drain(None)
+            self._drain(None, holder, work)
             # A release that a removal or a first installation left unfinished is the
             # operator's to finish; a rollout never uninstalls the release.
             release = self._release(None)

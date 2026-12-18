@@ -494,11 +494,12 @@ Exhausting the session's inference reservation stops no gateway; the session's k
 
 #### Update Hold
 
-A deployment that changes the release announces it with the ConfigMap `heartwood-update-hold` in `heartwood-platform`, whose `expires_at` holds the time at which the hold ends when the deployment does not delete it first.
+A deployment of a cluster with an installed release, and every rollout, announces itself with the ConfigMap `heartwood-update-hold` in `heartwood-platform`, whose `expires_at` holds the time at which the hold ends when the deployment does not delete it first.
+Its `drain` is `false` while the deployment changes what the release depends on, and the deployment sets it to `true` right before it waits for the gateways and upgrades the release; a value other than `false` counts as `true`.
 The control service reads the ConfigMap before a launch prepares its session, again after the launch created the gateway's pod, and at each check of the gateways; its Role `heartwood-control-update-hold` allows reading this one ConfigMap.
-While the hold is in force:
+While the hold is in force, a launch is refused with HTTP 503 and journaled as `refused`, and the console shows the refusal; a launch that the hold overtakes stops the gateway that it created and leaves the session as after a stop, so a deployment that counts the gateways ten seconds after it took the hold misses none.
+While its drain is on as well:
 
-- a launch is refused with HTTP 503 and journaled as `refused`, and the console shows the refusal; a launch that the hold overtakes stops the gateway that it created and leaves the session as after a stop, so a deployment that counts the gateways ten seconds after it took the hold misses none;
 - at each check, the service asks every running gateway to drain for the update, with the `purpose` `update` of the [drain request](../documentation/operate/platform-contract.md#activity-and-drain), and stops a gateway that answers `drained` with the reason `update`;
 - a gateway whose container has not started, as the service reads its pod at that moment, is stopped without a drain, because nothing ran in it;
 - a gateway that answers `busy`, because a command, an agent turn, the submission of an outside operation or a model transfer runs, keeps running and is asked again at the next check; its limits still apply.
@@ -1606,9 +1607,9 @@ The session's audit export verifies with the application's verifier and names th
 A console sign-out ends the researcher's gateway sign-ins within the gateways' check interval.
 `test_platform_update.py` and `test_suspend_resume.py` run in the workflow's suspend stage on a cluster of their own, because they update the platform and remove every node.
 `test_platform_update.py` runs first.
-The first researcher's session in project demo runs a synthetic agent turn whose approved command runs for two minutes, and `gke_deployment.py rollout` then runs from the test machine with a kubeconfig of the cluster, to a record of the installed images under another commit; an image whose repository is not named as published images are is copied to that name in the cluster's registry first.
+The first researcher's session in project demo runs a synthetic agent turn whose approved command runs for two minutes, and `gke_deployment.py rollout` then runs from the test machine with a kubeconfig of the cluster, to a record of the installed images under another commit; an image whose repository is named otherwise than a published image is first copied under that name to the cluster's registry.
 The test installs the record of the deployed commit that `gke_deployment.py deploy --continuous-deployment` writes, and sets a commit on the release when it has none.
-While the rollout holds the platform, the control service refuses a launch and keeps the gateway whose turn runs; once the turn ended, it stops the gateway with the reason `update`, and the rollout upgrades the release.
+Once the rollout switched the drain of its hold on, the control service refuses a launch and keeps the gateway whose turn runs; once the turn ended, it stops the gateway with the reason `update`, and the rollout upgrades the release.
 The test then checks that the release and the console name the new commit, that every Secret of the release is unchanged, that the hold is gone, that the record names the commit and the rollout's outcome, that the control service may read the hold but not change or delete it, and that a relaunch shows the completed turn and continues the conversation with a new worker.
 The second researcher's session in project demo runs an agent turn whose approved command is still running, and a batch job of the session runs in its executor.
 The test records the state of every store with `tests/cluster/state.py`, stops every node container of the kind cluster and starts them again, and deletes the pods that ran before in the platform, session and job namespaces, so these start anew as on new nodes.
