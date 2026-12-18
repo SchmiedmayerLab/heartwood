@@ -398,7 +398,10 @@ def images(arguments: argparse.Namespace) -> None:
         ("gateway", "openshell-gateway"),
         ("controller", "heartwood-qualification-controller"),
         ("symlink_workspace", "heartwood-symlink-workspace"),
-        # The replacement shares the worker's repository, as a new image of one deployment.
+        # The replacement goes to the worker's repository, as a new image of one deployment.
+        # With --published-gateway the worker keeps its published reference, so the
+        # replacement's repository below the target registry differs from the worker's;
+        # the replacement case runs the replacement from its own repository.
         ("replacement_worker", "heartwood-worker"),
     ):
         if name in published:

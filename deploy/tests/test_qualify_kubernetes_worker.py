@@ -660,6 +660,99 @@ def test_a_pushed_image_is_referenced_by_the_registry_digest_of_the_local_image(
     assert commands[:2] == [["docker", "tag", image, tag], ["docker", "push", tag]]
 
 
+class _Builder:
+    """The Docker qualification's build steps, which write each image identifier."""
+
+    def __init__(self, manifest: dict[str, object]) -> None:
+        self.manifest = manifest
+
+    def verified_gateway(self, _artifacts: Path) -> tuple[dict[str, object], dict[str, str]]:
+        return self.manifest, {"gateway": "record"}
+
+    def timestamp(self) -> str:
+        return "2026-12-17T00:00:00Z"
+
+    def digest(self, _path: Path) -> str:
+        return "source-digest"
+
+    def embedded_build_records(self, _image: str) -> dict[str, object]:
+        return {}
+
+    def run(self, command: list[str]) -> None:
+        iidfile = Path(command[command.index("--iidfile") + 1])
+        iidfile.write_text("sha256:" + iidfile.name.removesuffix("-image-id").ljust(64, "0"))
+
+
+def test_a_registry_run_pushes_the_built_images_and_keeps_the_chart_pins(
+    qualifier: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = Path(__file__).resolve().parents[2]
+    manifest = json.loads((root / "images/worker/candidate/gateway.json").read_text())
+    published = {
+        "worker": "ghcr.io/test/heartwood-worker@sha256:" + "a" * 64,
+        "gateway": "ghcr.io/test/openshell-gateway@sha256:" + "b" * 64,
+    }
+    pushed: list[tuple[str, str, str]] = []
+
+    def output(arguments: list[str], **_options: object) -> str:
+        if arguments[:3] == ["docker", "image", "inspect"] and "--format" in arguments:
+            return "sha256:" + "c" * 64 + "\n"
+        if arguments[:3] == ["docker", "image", "inspect"]:
+            inspected = {
+                "Id": arguments[-1] if arguments[-1].startswith("sha256:") else "sha256:local",
+                "Config": {"Labels": {}, "WorkingDir": "/workspace-link"},
+                "RepoDigests": [],
+            }
+            return json.dumps([inspected])
+        assert arguments[:2] == ["docker", "run"]
+        return "symlink\n" if "/workspace-link" in arguments[-1] else "/usr/bin/python3\n"
+
+    def push(image: str, registry: str, repository: str) -> str:
+        pushed.append((image, registry, repository))
+        return f"{registry}/{repository}@{image}"
+
+    monkeypatch.setattr(qualifier, "_native", lambda: _Builder(manifest))
+    monkeypatch.setattr(qualifier, "_output", output)
+    monkeypatch.setattr(qualifier, "_push", push)
+    output_directory = tmp_path / "output"
+    qualifier.images(
+        argparse.Namespace(
+            gateway_artifacts=tmp_path,
+            output=output_directory,
+            worker_image=published["worker"],
+            runtime_image="ghcr.io/test/heartwood-runtime@sha256:" + "d" * 64,
+            published_gateway=published["gateway"],
+            cluster=None,
+            registry="registry.test/project/qualification",
+        )
+    )
+    written = json.loads((output_directory / "images.json").read_text())
+    registry = "registry.test/project/qualification"
+    assert pushed == [
+        (written["images"][name], registry, repository)
+        for name, repository in (
+            ("controller", "heartwood-qualification-controller"),
+            ("symlink_workspace", "heartwood-symlink-workspace"),
+            ("replacement_worker", "heartwood-worker"),
+        )
+    ]
+    assert written["image_references"] == {
+        **published,
+        "controller": f"{registry}/heartwood-qualification-controller@"
+        + written["images"]["controller"],
+        "symlink_workspace": f"{registry}/heartwood-symlink-workspace@"
+        + written["images"]["symlink_workspace"],
+        "replacement_worker": f"{registry}/heartwood-worker@"
+        + written["images"]["replacement_worker"],
+        "supervisor": manifest["images"]["supervisor"],
+        "sandbox": manifest["images"]["sandbox"],
+    }
+    assert written["openshell_repository"] == ""
+    assert written["invocation"]["registry"] == registry
+    assert written["invocation"]["cluster"] is None
+    assert written["worker_interpreter"] == "/usr/bin/python3"
+
+
 def test_a_registry_run_keeps_the_chart_pins_of_the_gateway_build(qualifier: ModuleType) -> None:
     root = Path(__file__).resolve().parents[2]
     manifest = json.loads((root / "images/worker/candidate/gateway.json").read_text())
