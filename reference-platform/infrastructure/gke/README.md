@@ -302,7 +302,7 @@ It ends with an inventory of the project, each resource with its estimated cost,
 The cost of what stays continues: the cluster management fee, the disks, the address and the forwarding rule.
 With a [backup plan](#backup-and-restore), `suspend` pauses the plan's schedule, because a cluster without nodes takes no backup, and `resume` continues it; the spend limit function does not pause it, so backups fail until `suspend` runs, which pauses it also when no node is left, or the cluster is resumed.
 
-While another command holds the platform with the [update hold](#update-hold), `resume` stops before it asks and names the holder, because it starts writers that a backup stopped; it starts them under a hold of its own once a node is ready, and stops there when another command took the hold meanwhile; running `resume` again continues.
+While another command holds the platform with the [update hold](#update-hold), `resume` stops before it asks and names the holder, because it starts writers that a backup stopped; when the cluster has an installed release, it starts them under a hold of its own once a node is ready, and stops there when another command took the hold meanwhile; running `resume` again continues.
 It shows the project's resources and the estimated cost of the running deployment, and asks before it enables autoscaling of each node pool again with the bounds of the OpenTofu state.
 The autoscaler then adds nodes for the platform's pending pods.
 When no node is ready within six minutes, the command resizes the instance groups of each pool whose lower bound is above zero, the `system` pool, to that bound.
@@ -369,7 +369,7 @@ It takes the update hold itself until the platform's writers run again, so no de
 It asks, and then stops the console, the control service, every session's gateway, the job and data services, the model proxy, Keycloak, the object store and PostgreSQL, takes a backup under the plan, checks that it succeeded and holds the Secrets and a volume of every bound claim, starts the platform again and waits until it is healthy.
 The platform is unavailable meanwhile: turns in progress end as after a [suspension](../../README.md#suspension), sessions read as stopped until their researchers launch them again, and a batch task that writes results meanwhile can fail.
 The platform also starts again when the backup fails or the command is interrupted, and the command then deletes that backup, which is not exact; when it cannot, it names the backup.
-Writers that a backup left stopped, for example when its machine stopped, are started by the next `backup`, `deploy`, `resume` or rollout, each under its update hold.
+Writers that a backup left stopped, for example when its machine stopped, are started by the next `backup`, rollout, or `deploy` or `resume` of a cluster with an installed release, each under its update hold.
 The command prints the backup's name and the time at which its retention ends.
 
 ### Restore

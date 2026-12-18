@@ -54,8 +54,8 @@ stopped every session gateway; a gateway in which work runs is not stopped, and 
 minutes the command fails without changing the release. It deletes the hold when it ends.
 A hold of another command stops the command, and ``suspend``, ``resume``, ``remove``
 and ``backup`` as well. ``backup`` takes the hold itself, with its drain off, while the
-platform's writers are stopped, and ``remove`` through its final backup and the
-uninstallation.
+platform's writers are stopped, ``remove`` through its final backup and the
+uninstallation, and ``resume`` while it starts writers that a backup left stopped.
 
 With ``--continuous-deployment``, ``deploy`` also installs the namespace
 ``heartwood-deployment`` with the ServiceAccount of rollout Jobs, the rights with which

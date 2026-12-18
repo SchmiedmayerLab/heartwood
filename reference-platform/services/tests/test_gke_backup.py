@@ -1678,7 +1678,7 @@ def test_a_deployment_without_an_installed_release_starts_no_writer_without_a_ho
     _stop_writers(deployed)
     deployed.release[-1]["status"] = "uninstalling"
     deployed.calls.clear()
-    _run(deployed, tmp_path, "deploy", "--backup")
+    assert _run(deployed, tmp_path, "deploy", "--backup")[0] == 0
     assert not any("scale" in call for call in deployed.calls)
     assert not any("create --filename" in " ".join(call) for call in deployed.calls)
 

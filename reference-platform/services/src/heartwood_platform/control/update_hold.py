@@ -6,14 +6,14 @@
 
 """The update hold, with which a command announces a change of the platform.
 
-A deployment, a rollout, a backup, a resumption or a removal creates the ConfigMap
-``heartwood-update-hold`` in the control service's namespace before it changes the
-platform, and deletes it afterwards. Its ``expires_at`` bounds the hold, so a command
-that stopped without deleting it holds nothing back for longer. While the hold is in
-force, the control service launches no session. Once the hold's ``drain`` is on, which a
-deployment or a rollout switches on right before it changes the release, the service
-also stops each gateway that answers a drain for an update, with the
-session's volume kept.
+A rollout, a backup, and a deployment, a resumption or a removal of a cluster with an
+installed release create the ConfigMap ``heartwood-update-hold`` in the control service's
+namespace before they change the platform, and delete it afterwards. Its ``expires_at``
+bounds the hold, so a command that stopped without deleting it holds nothing back for
+longer. While the hold is in force, the control service launches no session. Once the
+hold's ``drain`` is on, which a deployment or a rollout switches on right before it
+changes the release, the service also stops each gateway that answers a drain for an
+update, with the session's volume kept.
 
 A ConfigMap whose ``expires_at`` cannot be read is in force until it is deleted, and a
 ``drain`` other than ``false`` counts as on. A hold that cannot be read from the
