@@ -38,11 +38,10 @@ _JOBS = "ValidatingAdmissionPolicy 'heartwood-rollout-jobs'"
 _PODS = "ValidatingAdmissionPolicy 'heartwood-rollout-pods'"
 
 _NAME = "Only the Job heartwood-rollout runs in this namespace."
-_ACCOUNT = "The Job runs as the ServiceAccount heartwood-deployer."
-_CONTAINER = "The Job has one container, of the deployment image by digest"
+_ACCOUNT = "A pod in this namespace runs as the ServiceAccount heartwood-deployer."
+_CONTAINER = "A pod in this namespace has one container, of the deployment image by digest"
 _VARIABLE = "The container takes only the variables HEARTWOOD_ROLLOUT_RECORD and"
-_VOLUMES = "The Job mounts only empty directories."
-_POD = "Every container in this namespace runs the deployment image by digest"
+_VOLUMES = "A pod in this namespace mounts only empty directories and the token volume"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -226,26 +225,95 @@ def _pod(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def test_only_pods_of_the_deployment_image_and_its_own_command_run_in_the_namespace(
+def _pod_container(pod: dict[str, Any]) -> dict[str, Any]:
+    container: dict[str, Any] = pod["spec"]["containers"][0]
+    return container
+
+
+_CODE = {"name": "code", "configMap": {"name": "code"}}
+_REFUSED_PODS: list[tuple[str, Callable[[dict[str, Any]], object], str]] = [
+    ("no account", lambda pod: pod["spec"].pop("serviceAccountName"), _ACCOUNT),
+    ("another account", lambda pod: pod["spec"].update(serviceAccountName="default"), _ACCOUNT),
+    (
+        "another image",
+        lambda pod: _pod_container(pod).update(image="registry.k8s.io/pause:3.10"),
+        _CONTAINER,
+    ),
+    (
+        "a command",
+        lambda pod: _pod_container(pod).update(command=["kubectl", "get", "secrets"]),
+        _CONTAINER,
+    ),
+    (
+        "a lifecycle hook",
+        lambda pod: _pod_container(pod).update(lifecycle={"postStart": _EXEC}),
+        _CONTAINER,
+    ),
+    (
+        "an init container",
+        lambda pod: pod["spec"].update(initContainers=[{**_pod_container(pod), "name": "init"}]),
+        _CONTAINER,
+    ),
+    (
+        "a second container",
+        lambda pod: pod["spec"]["containers"].append({**_pod_container(pod), "name": "second"}),
+        _CONTAINER,
+    ),
+    (
+        "a module path",
+        lambda pod: _pod_container(pod)["env"].append({"name": "PYTHONPATH", "value": "/code"}),
+        _VARIABLE,
+    ),
+    (
+        "variables from a ConfigMap",
+        lambda pod: _pod_container(pod).update(envFrom=[{"configMapRef": {"name": "code"}}]),
+        _VARIABLE,
+    ),
+    ("a ConfigMap volume", lambda pod: pod["spec"]["volumes"].append(_CODE), _VOLUMES),
+    (
+        "a token volume with a ConfigMap",
+        lambda pod: pod["spec"]["volumes"].append(
+            {
+                "name": "kube-api-access-code",
+                "projected": {"sources": [{"configMap": {"name": "code"}}]},
+            }
+        ),
+        _VOLUMES,
+    ),
+    (
+        "a Secret volume",
+        lambda pod: pod["spec"]["volumes"].append(
+            {"name": "other", "secret": {"secretName": "other"}}
+        ),
+        _VOLUMES,
+    ),
+]
+
+
+def test_a_pod_of_the_jobs_shape_is_admitted_with_its_token_volume(
     cluster: Cluster, job: dict[str, Any]
 ) -> None:
     # The cluster administrator stands in for the Job controller and for anyone else
-    # who may create pods there.
+    # who may create pods there. The API server adds the token volume before admission.
     assert _create(cluster, _pod(job), actor=None) == ""
-    changes: list[Callable[[dict[str, Any]], object]] = [
-        lambda pod: pod["spec"]["containers"][0].update(image="registry.k8s.io/pause:3.10"),
-        lambda pod: pod["spec"]["containers"][0].update(command=["kubectl", "get", "secrets"]),
-        lambda pod: pod["spec"]["containers"][0].update(lifecycle={"postStart": _EXEC}),
-        lambda pod: pod["spec"].update(
-            initContainers=[{**pod["spec"]["containers"][0], "name": "init"}]
-        ),
-    ]
-    for change in changes:
-        pod = _pod(job)
-        change(pod)
-        refusal = _create(cluster, pod, actor=None)
-        assert _PODS in refusal, refusal
-        assert _POD in refusal, refusal
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [(change, message) for _, change, message in _REFUSED_PODS],
+    ids=[name for name, _, _ in _REFUSED_PODS],
+)
+def test_a_pod_of_another_shape_is_refused_in_the_namespace(
+    cluster: Cluster,
+    job: dict[str, Any],
+    change: Callable[[dict[str, Any]], object],
+    message: str,
+) -> None:
+    pod = _pod(job)
+    change(pod)
+    refusal = _create(cluster, pod, actor=None)
+    assert _PODS in refusal, refusal
+    assert message in refusal, refusal
 
 
 @pytest.mark.parametrize(

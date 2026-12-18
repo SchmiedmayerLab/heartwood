@@ -2013,8 +2013,16 @@ def test_continuous_deployment_installs_the_rollout_rights_and_records_the_commi
         for field in ("command", "args", "lifecycle", "livenessProbe", "readinessProbe"):
             assert f"!has(c.{field})" in rules, (name, field)
         assert "!has(c.startupProbe)" in rules
-    pods = objects["ValidatingAdmissionPolicy", "heartwood-rollout-pods"]["spec"]
-    assert "!has(object.spec.ephemeralContainers)" in pods["validations"][0]["expression"]
+    # Every pod in the namespace, also one that no Job created, is held to the rules of
+    # the Job's pod template: its ServiceAccount, containers, variables and volumes.
+    pods = objects["ValidatingAdmissionPolicy", "heartwood-rollout-pods"]["spec"]["validations"]
+    jobs = objects["ValidatingAdmissionPolicy", "heartwood-rollout-jobs"]["spec"]["validations"]
+    assert [rule["expression"] for rule in pods] == [
+        rule["expression"].replace("object.spec.template.spec", "object.spec") for rule in jobs[1:]
+    ]
+    expressions = " ".join(rule["expression"] for rule in pods)
+    for rule in ("serviceAccountName", "!has(c.envFrom)", "volumes", "ephemeralContainers"):
+        assert rule in expressions, rule
 
 
 def test_an_upgrade_records_its_commit_before_it_releases_the_hold(tmp_path: Path) -> None:

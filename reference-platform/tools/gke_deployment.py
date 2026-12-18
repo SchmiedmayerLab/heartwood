@@ -1023,9 +1023,11 @@ class Deployment:
         The function's service account may create the Job heartwood-rollout and read it,
         delete it and read the ConfigMap with the deployed commit, in this namespace only.
         The Job's ServiceAccount administers the cluster, so two admission policies admit
-        in the namespace only that Job, as that ServiceAccount, with one container of the
-        deployment image ``repository`` by digest that runs the image's own command,
-        without a lifecycle hook or a probe, and only pods of such containers.
+        in the namespace only that Job and only pods that run as that ServiceAccount, with
+        one container of the deployment image ``repository`` by digest that runs the
+        image's own command, without a lifecycle hook or a probe, with no variable but the
+        rollout's two by value, and with no volume but empty directories and the token
+        volume that Kubernetes adds.
         """
         function = f"{DEPLOYMENT_FUNCTION}@{self.options.project}.iam.gserviceaccount.com"
         labels = {"app.kubernetes.io/name": "heartwood-deployment"}
@@ -1043,40 +1045,50 @@ class Deployment:
             "!has(c.command) && !has(c.args) && !has(c.lifecycle) && "
             "!has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe)"
         )
-        pod = "object.spec.template.spec"
+        # The volume that Kubernetes adds to a pod for the token of its ServiceAccount, with
+        # the token, the cluster's CA certificate and the pod's namespace.
+        token = (
+            "v.name.startsWith('kube-api-access-') && has(v.projected) && "
+            "v.projected.sources.all(s, has(s.serviceAccountToken) ? "
+            "!has(s.serviceAccountToken.audience) : has(s.configMap) ? "
+            "s.configMap.name == 'kube-root-ca.crt' : has(s.downwardAPI) && "
+            "s.downwardAPI.items.all(i, has(i.fieldRef) && "
+            "i.fieldRef.fieldPath == 'metadata.namespace'))"
+        )
+
+        def pod_rules(pod: str) -> list[tuple[str, str]]:
+            """Return the rules for the pod specification at the expression ``pod``."""
+            return [
+                (
+                    f"{pod}.?serviceAccountName.orValue('') == '{DEPLOYER}'",
+                    f"A pod in this namespace runs as the ServiceAccount {DEPLOYER}.",
+                ),
+                (
+                    f"size({pod}.containers) == 1 && !has({pod}.initContainers) && "
+                    f"!has({pod}.ephemeralContainers) && {pod}.containers.all(c, {container})",
+                    "A pod in this namespace has one container, of the deployment image by "
+                    "digest, which runs the image's own command without a hook or a probe, "
+                    "and no init or ephemeral container.",
+                ),
+                (
+                    f"{pod}.containers.all(c, !has(c.envFrom) && (!has(c.env) || c.env.all(e, "
+                    f"e.name in ['{ROLLOUT_RECORD}', '{ROLLOUT_OVER}'] && !has(e.valueFrom))))",
+                    f"The container takes only the variables {ROLLOUT_RECORD} and "
+                    f"{ROLLOUT_OVER}, by value.",
+                ),
+                (
+                    f"!has({pod}.volumes) || {pod}.volumes.all(v, has(v.emptyDir) || {token})",
+                    "A pod in this namespace mounts only empty directories and the token "
+                    "volume of its ServiceAccount.",
+                ),
+            ]
+
         job_rules = [
             (
                 f"object.metadata.name == '{ROLLOUT_JOB}'",
                 f"Only the Job {ROLLOUT_JOB} runs in this namespace.",
             ),
-            (
-                f"{pod}.?serviceAccountName.orValue('') == '{DEPLOYER}'",
-                f"The Job runs as the ServiceAccount {DEPLOYER}.",
-            ),
-            (
-                f"size({pod}.containers) == 1 && !has({pod}.initContainers) && "
-                f"{pod}.containers.all(c, {container})",
-                "The Job has one container, of the deployment image by digest, which runs "
-                "the image's own command without a hook or a probe.",
-            ),
-            (
-                f"{pod}.containers.all(c, !has(c.envFrom) && (!has(c.env) || c.env.all(e, "
-                f"e.name in ['{ROLLOUT_RECORD}', '{ROLLOUT_OVER}'] && !has(e.valueFrom))))",
-                f"The container takes only the variables {ROLLOUT_RECORD} and {ROLLOUT_OVER}, "
-                "by value.",
-            ),
-            (
-                f"!has({pod}.volumes) || {pod}.volumes.all(v, has(v.emptyDir))",
-                "The Job mounts only empty directories.",
-            ),
-        ]
-        pod_rules = [
-            (
-                f"object.spec.containers.all(c, {container}) && "
-                "!has(object.spec.initContainers) && !has(object.spec.ephemeralContainers)",
-                "Every container in this namespace runs the deployment image by digest and "
-                "its own command, and a pod has no init or ephemeral container.",
-            )
+            *pod_rules("object.spec.template.spec"),
         ]
 
         def policy(
@@ -1181,7 +1193,12 @@ class Deployment:
                 "subjects": [{"apiGroup": rbac, "kind": "User", "name": function}],
             },
             *policy("heartwood-rollout-jobs", "batch", ["jobs"], job_rules),
-            *policy("heartwood-rollout-pods", "", ["pods", "pods/ephemeralcontainers"], pod_rules),
+            *policy(
+                "heartwood-rollout-pods",
+                "",
+                ["pods", "pods/ephemeralcontainers"],
+                pod_rules("object.spec"),
+            ),
         ]
 
     def _marker(self, context: str | None) -> dict[str, str] | None:
