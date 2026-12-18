@@ -262,7 +262,8 @@ def test_a_command_line_token_for_the_console_alone_is_accepted(cluster: Cluster
     assert "requests" in answer
     # A project token is for that project's gateways alone.
     project = device_sign_in(cluster, pod, username="researcher-one", scope="openid project-demo")
-    assert requests(project["access_token"])[0] == 401
+    refused = requests(project["access_token"])[0]
+    assert refused == 401
 
 
 @contextmanager
@@ -356,7 +357,8 @@ def test_an_account_created_at_run_time_signs_in_at_the_console_and_the_command_
             cluster, pod, username=username, scope="openid svc-console", password=password
         )
         # Without full scope, the command line token names the console alone.
-        assert claims(tokens["access_token"])["aud"] in ("heartwood-console", ["heartwood-console"])
+        audience = claims(tokens["access_token"])["aud"]
+        assert audience in ("heartwood-console", ["heartwood-console"])
         status, answer = request(
             cluster, pod, "GET", f"{CONSOLE}/api/requests", tokens["access_token"]
         )

@@ -360,7 +360,8 @@ def test_a_researcher_outside_the_project_is_refused(researcher: Researcher) -> 
     )
     assert status == 200, exchanged
     token = exchanged["access_token"]
-    assert _object(researcher, token, "synthetic-panel.panel.csv")[0] == 403
+    refused = _object(researcher, token, "synthetic-panel.panel.csv")[0]
+    assert refused == 403
 
 
 def test_object_urls_read_one_object_from_copy_pods_only(

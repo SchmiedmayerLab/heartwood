@@ -182,12 +182,10 @@ def test_tool_refuses_requests_without_a_token_for_the_control_service(
 def test_tool_answers_only_for_the_project_of_the_token(researcher: Researcher) -> None:
     token = researcher.tokens["other"]["control"]
     # The client of project other names project demo with its own launch context.
-    assert "project of the token" in _refusal(
-        researcher.estimate(token, "demo", researcher.plan("other"))
-    )
+    refusal = _refusal(researcher.estimate(token, "demo", researcher.plan("other")))
+    assert "project of the token" in refusal
     # It names its own project and presents the launch context of project demo.
-    assert "another project context" in _refusal(
-        researcher.estimate(token, "other", researcher.plan("demo"))
-    )
+    refusal = _refusal(researcher.estimate(token, "other", researcher.plan("demo")))
+    assert "another project context" in refusal
     accepted = researcher.estimate(token, "other", researcher.plan("other"))
     assert accepted.get("isError") is not True, accepted

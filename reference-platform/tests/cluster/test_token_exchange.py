@@ -153,7 +153,8 @@ def test_project_client_exchanges_for_one_service_audience(
     assert token["aud"] == "heartwood-control"
     assert token["azp"] == "hw-proj-demo"
     assert token["sub"] == FIRST
-    assert token["exp"] <= claims(researcher["access_token"])["exp"]
+    expiry = claims(researcher["access_token"])["exp"]
+    assert token["exp"] <= expiry
     assert "refresh_token" not in exchanged
 
     status, context = platform.launch_context(exchanged["access_token"])
@@ -192,7 +193,8 @@ def test_control_service_refuses_a_token_for_another_service(
         platform.demo, researcher["access_token"], "data", "heartwood-data"
     )
     assert status == 200, exchanged.get("error_description")
-    assert claims(exchanged["access_token"])["aud"] == "heartwood-data"
+    audience = claims(exchanged["access_token"])["aud"]
+    assert audience == "heartwood-data"
 
     status, _ = platform.launch_context(exchanged["access_token"])
     assert status == 401
@@ -205,7 +207,8 @@ def test_exchanged_token_names_the_project_of_its_client(platform: Platform) -> 
         platform.other, tokens["access_token"], "control", "heartwood-control"
     )
     assert status == 200, exchanged.get("error_description")
-    assert claims(exchanged["access_token"])["azp"] == "hw-proj-other"
+    authorized = claims(exchanged["access_token"])["azp"]
+    assert authorized == "hw-proj-other"
     status, context = platform.launch_context(exchanged["access_token"])
     assert status == 200, context
     assert context["project_id"] == "other"
@@ -215,7 +218,8 @@ def test_exchanged_token_names_the_project_of_its_client(platform: Platform) -> 
 def test_registry_refuses_a_researcher_outside_the_project(platform: Platform) -> None:
     """Keycloak lets any account sign in to a project client; the registry decides."""
     tokens = platform.sign_in("researcher-two", platform.other)
-    assert claims(tokens["access_token"])["sub"] == SECOND
+    subject = claims(tokens["access_token"])["sub"]
+    assert subject == SECOND
     status, exchanged = platform.exchange(
         platform.other, tokens["access_token"], "control", "heartwood-control"
     )

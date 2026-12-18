@@ -404,16 +404,19 @@ def test_verify_the_running_session_launches_with_a_key_that_carries_the_spendin
     saved = exact["running"]
     key = saved["key"]
     assert _session_state(running) == "stopped"
-    assert _worker_key(cluster, saved["session"])[0] == key["token"]
+    kept = _worker_key(cluster, saved["session"])[0] == key["token"]
+    assert kept, "the stopped session's worker key changed"
     running.start()
     assert running.session == saved["session"]
     token, budget, carried = _worker_key(cluster, saved["session"])
     # The session's new OpenShell gateway has no provider, so the launch replaced the key.
-    assert token != key["token"]
+    replaced = token != key["token"]
+    assert replaced, "the launch kept the session's worker key"
     assert budget == Decimal(key["budget"])
     assert carried == Decimal(key["carried"]) + Decimal(key["spend"])
     keys = _proxy_keys(cluster)
-    assert key["token"] not in keys
+    removed = key["token"] not in keys
+    assert removed, "the proxy still holds the session's earlier key"
     spend, remaining = keys[token]
     assert spend == 0
     assert remaining is not None

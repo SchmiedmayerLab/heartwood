@@ -303,7 +303,8 @@ def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
     # The tokens were issued before the removal and are still valid.
     now = time.time()
     for token in (platform.third.control, platform.third.data, platform.third.jobs):
-        assert claims(token)["exp"] > now
+        expiry = claims(token)["exp"]
+        assert expiry > now
     assert _calls(platform, platform.third) == {
         "catalog": (200, True),
         "drs": (403, None),

@@ -174,7 +174,8 @@ def test_openshell_gateway_is_ready_with_its_own_key_and_client_bundle(
     gateway = _json(cluster, "statefulset", "openshell", f"--namespace={namespace}")
     assert gateway["status"]["readyReplicas"] == 1
     key = _json(cluster, "secret", "openshell-kek", f"--namespace={namespace}")
-    assert len(base64.b64decode(base64.b64decode(key["data"]["key-encryption-key"]))) == 32
+    length = len(base64.b64decode(base64.b64decode(key["data"]["key-encryption-key"])))
+    assert length == 32
 
     secret = _json(cluster, "secret", launch["gateway_service_account"], f"--namespace={_SESSIONS}")
     files = {name: base64.b64decode(value).decode() for name, value in secret["data"].items()}
@@ -200,7 +201,8 @@ def test_openshell_gateway_is_ready_with_its_own_key_and_client_bundle(
     platform_ca = _json(cluster, "configmap", "platform-ca", f"--namespace={_PLATFORM}")
     assert files["platform-ca.crt"] == platform_ca["data"]["ca.crt"]
     actor_key = _json(cluster, "secret", "heartwood-actor-key", f"--namespace={_PLATFORM}")
-    assert files["actor-key"] == base64.b64decode(actor_key["data"]["actor-key"]).decode()
+    same = files["actor-key"] == base64.b64decode(actor_key["data"]["actor-key"]).decode()
+    assert same, "the gateway's actor key differs from the platform's"
     assert json.loads(files["launch.json"]) == launch
     bundle = _json(cluster, "secret", "openshell-client-tls", f"--namespace={namespace}")
     assert files["openshell-tls.crt"] == base64.b64decode(bundle["data"]["tls.crt"]).decode()

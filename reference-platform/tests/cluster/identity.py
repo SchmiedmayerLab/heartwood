@@ -437,7 +437,7 @@ def device_sign_in(
     jar = f"/scratch/{secrets.token_hex(8)}.cookies"
     try:
         # A browser without a Keycloak session asks for the password.
-        assert approve_device_code(
+        asked = approve_device_code(
             cluster,
             pod,
             grant["verification_uri_complete"],
@@ -445,6 +445,7 @@ def device_sign_in(
             username=username,
             password=password,
         )
+        assert asked
     finally:
         cluster.kubectl("exec", f"--namespace={SESSIONS}", pod, "--", "rm", "-f", jar)
     status, tokens = token_request(
@@ -596,7 +597,8 @@ def console_token(cluster: Cluster, pod: str, username: str = "researcher-one") 
     )
     assert status == 200, answer.get("error_description")
     token = answer["access_token"]
-    assert claims(token)["azp"] == "heartwood-console"
+    authorized = claims(token)["azp"]
+    assert authorized == "heartwood-console"
     assert isinstance(token, str)
     return token
 

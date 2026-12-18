@@ -255,7 +255,8 @@ def test_an_owner_manages_a_named_invitation_and_the_member_through_the_console(
         },
     )["invitation"]
     owner_token = console_token(cluster, pod, "researcher-two")
-    assert _redeem(cluster, pod, owner_token, issued["code"])[0] == 200
+    redeemed = _redeem(cluster, pod, owner_token, issued["code"])[0]
+    assert redeemed == 200
 
     try:
         owner = _signed_in(cluster, pod, "researcher-two")
