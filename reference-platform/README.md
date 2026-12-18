@@ -1648,7 +1648,9 @@ An object whose controller no longer runs, for example on a cluster whose node p
 
 `check-node-requirements.sh` checks on a ready node without taints that the kubelet limits each pod to `PIDS` processes, that the node reports support for `supplementalGroupsPolicy`, that a pod with `hostUsers: false` runs in a user namespace whose root is not the node's root, and that a pod with `supplementalGroupsPolicy: Strict` has only the groups of its security context.
 It reads the kubelet's limit from the kubelet configuration that the API server's node proxy serves at `configz`.
-Where the node proxy does not serve it, the script checks `CONFIGURED`, the limit that the node's platform configures for it, such as the `podPidsLimit` of a GKE node pool, and fails without it.
+Where the node proxy answers NotFound for it, the script checks `CONFIGURED` instead, the limit that the node's platform configures for its node pool, such as the `podPidsLimit` of a GKE node pool, and fails without it.
+That value is the node pool's setting, not what the kubelet reports.
+Any other failure to read `configz` fails the check.
 It exits with an error unless every requirement holds.
 
 ### Worker Qualification

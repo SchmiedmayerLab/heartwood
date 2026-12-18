@@ -13,9 +13,11 @@
 # short-lived pods on the node in the namespace hw-node-requirements, which it deletes
 # afterwards. It prints one line per requirement and exits non-zero unless every
 # requirement holds.
-# Where the node proxy does not serve the kubelet configuration (configz), the script
+# Where the node proxy answers NotFound for the kubelet configuration (configz), the script
 # checks CONFIGURED instead, the pod process limit that the node's platform configures for
-# it, such as the podPidsLimit of a GKE node pool. Without CONFIGURED, the check fails.
+# its node pool, such as the podPidsLimit of a GKE node pool. That value is the node pool's
+# setting, not what the kubelet reports. Without CONFIGURED, or on any other failure to
+# read configz, the check fails.
 # Usage: check-node-requirements.sh CONTEXT PIDS [CONFIGURED]
 
 set -euo pipefail
@@ -51,13 +53,27 @@ check() {
   fi
 }
 
-if configz="$(cluster get --raw "/api/v1/nodes/${node}/proxy/configz")"; then
-  check "Pod process limit" "$(jq --raw-output '.kubeletconfig.podPidsLimit' <<<"${configz}")" "${pids}"
-elif [[ -n "${configured}" ]]; then
+# kubectl's error output is shown and decides whether the configured limit applies: only
+# when the node proxy answers NotFound for configz, not on any other failure.
+errors_file="$(mktemp)"
+status=0
+configz="$(cluster get --raw "/api/v1/nodes/${node}/proxy/configz" 2>"${errors_file}")" || status=$?
+errors="$(<"${errors_file}")"
+rm -f "${errors_file}"
+if [[ -n "${errors}" ]]; then
+  echo "${errors}" >&2
+fi
+if ((status == 0)); then
+  limit="$(jq --raw-output '.kubeletconfig.podPidsLimit // "unknown"' <<<"${configz}" 2>/dev/null)" || limit=""
+  check "Pod process limit" "${limit:-unknown}" "${pids}"
+elif [[ "${errors}" == *"(NotFound)"* && -n "${configured}" ]]; then
   check "Pod process limit" "${configured}" "${pids}" \
-    "configured for the node; the node proxy does not serve configz"
+    "configured for the node pool; the node proxy answers NotFound for configz"
+elif [[ "${errors}" == *"(NotFound)"* ]]; then
+  echo "Pod process limit: unknown, the node proxy answers NotFound for configz and no configured limit was given, expected ${pids}"
+  passed=false
 else
-  echo "Pod process limit: unknown, the node proxy does not serve configz and no configured limit was given, expected ${pids}"
+  echo "Pod process limit: unknown, configz could not be read, expected ${pids}"
   passed=false
 fi
 check "Supplemental groups policy support" \

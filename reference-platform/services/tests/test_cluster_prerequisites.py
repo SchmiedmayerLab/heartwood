@@ -25,7 +25,8 @@ pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash
 
 # Records each call with its arguments and, for a manifest read from standard input,
 # that manifest. Answers a call whose arguments contain a key of FAKE_ANSWERS with the
-# answer's output and status, and every other call with no output and status 0.
+# answer's output, status and optional error output, and every other call with no output
+# and status 0.
 _KUBECTL = """\
 #!/usr/bin/env python3
 import json, os, sys
@@ -34,9 +35,10 @@ manifest = sys.stdin.read() if "-" in arguments else None
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps({"arguments": arguments, "manifest": manifest}) + "\\n")
 joined = " ".join(arguments)
-for key, (output, status) in json.loads(os.environ.get("FAKE_ANSWERS", "{}")).items():
+for key, (output, status, *errors) in json.loads(os.environ.get("FAKE_ANSWERS", "{}")).items():
     if key in joined:
         sys.stdout.write(output)
+        sys.stderr.write("".join(errors))
         sys.exit(status)
 """
 # Copies the fixture named like the URL's last segment to the --output path.
@@ -93,7 +95,7 @@ class Cluster:
             path.write_text(content)
             path.chmod(0o755)
         self.digests = {name: digest for name, (_, digest) in SOURCES["manifests"].items()}
-        self.answers: dict[str, tuple[str, int]] = {}
+        self.answers: dict[str, tuple[str, int] | tuple[str, int, str]] = {}
         for name, (url, _) in SOURCES["manifests"].items():
             lines = [f"kind: Synthetic # {name}"]
             for file, tagged, count, _ in SOURCES["pins"]:
@@ -353,28 +355,66 @@ def test_the_node_check_prefers_the_kubelet_configuration(cluster: Cluster) -> N
     assert "Pod process limit: -1, expected 4096" in result.stdout
 
 
+_NOT_FOUND = (
+    "",
+    1,
+    "Error from server (NotFound): the server could not find the requested resource\n",
+)
+
+
 @pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
-def test_the_node_check_takes_the_configured_limit_without_configz(cluster: Cluster) -> None:
+def test_the_node_check_takes_the_configured_limit_when_configz_is_not_found(
+    cluster: Cluster,
+) -> None:
     _node_answers(cluster, 4096)
-    cluster.answers["proxy/configz"] = ("", 1)
+    cluster.answers["proxy/configz"] = _NOT_FOUND
     result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096", "4096")
     assert result.returncode == 0, result.stdout + result.stderr
     assert (
-        "Pod process limit: 4096 (configured for the node; the node proxy does not serve configz)"
+        "Pod process limit: 4096 (configured for the node pool; "
+        "the node proxy answers NotFound for configz)"
     ) in result.stdout
+    assert "(NotFound)" in result.stderr
     result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096", "2048")
     assert result.returncode != 0
-    assert "Pod process limit: 2048 (configured for the node; " in result.stdout
+    assert "Pod process limit: 2048 (configured for the node pool; " in result.stdout
     assert "configz), expected 4096" in result.stdout
 
 
 @pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
-def test_the_node_check_fails_without_configz_or_a_configured_limit(cluster: Cluster) -> None:
+@pytest.mark.parametrize("arguments", [("4096",), ("4096", "")])
+def test_the_node_check_fails_without_configz_or_a_configured_limit(
+    cluster: Cluster, arguments: tuple[str, ...]
+) -> None:
     _node_answers(cluster, 4096)
-    cluster.answers["proxy/configz"] = ("", 1)
-    result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096")
+    cluster.answers["proxy/configz"] = _NOT_FOUND
+    result = cluster.run("check-node-requirements.sh", _CONTEXT, *arguments)
     assert result.returncode != 0
-    assert "Pod process limit: unknown, the node proxy does not serve configz" in result.stdout
+    assert (
+        "Pod process limit: unknown, the node proxy answers NotFound for configz"
+    ) in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+def test_the_node_check_takes_no_configured_limit_on_another_configz_error(
+    cluster: Cluster,
+) -> None:
+    _node_answers(cluster, 4096)
+    cluster.answers["proxy/configz"] = ("", 1, "Error from server (Forbidden): denied\n")
+    result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096", "4096")
+    assert result.returncode != 0
+    assert "Pod process limit: unknown, configz could not be read, expected 4096" in result.stdout
+    assert "(Forbidden)" in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+@pytest.mark.parametrize("body", ["{}", "<html>", ""])
+def test_the_node_check_fails_on_an_unusable_configz(cluster: Cluster, body: str) -> None:
+    _node_answers(cluster, 4096)
+    cluster.answers["proxy/configz"] = (body, 0)
+    result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096", "4096")
+    assert result.returncode != 0
+    assert "Pod process limit: unknown, expected 4096" in result.stdout
 
 
 def test_a_controller_that_cannot_finish_leaves_its_objects_to_the_cluster_removal(

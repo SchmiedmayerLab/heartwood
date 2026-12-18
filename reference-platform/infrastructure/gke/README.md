@@ -54,6 +54,7 @@ Before it changes a cluster that it keeps, the command reads the release through
 
 A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
 The run still applies the prerequisites again and checks the node requirements and the platform's health.
+Where the node proxy answers NotFound for the kubelet configuration, the node check takes the pod process limit of the `system` node pool, which shows the node pool's setting, not what the kubelet reports.
 An interrupted run can be started again and continues from the state it finds.
 A release that an interrupted run left pending is rolled back to its last deployed revision first, or uninstalled when its first installation did not finish; a run with `--restore` does neither, as [Restore](#restore) describes.
 OpenTofu releases its state lock when it is interrupted; a lock that remains after a machine stopped is released with `tofu force-unlock` and the lock ID from the error.
@@ -693,10 +694,10 @@ The first steps of the deploy command can also be run one at a time from the rep
 ```bash
 tofu -chdir=reference-platform/infrastructure/gke init -backend-config=bucket=PROJECT-heartwood-state
 tofu -chdir=reference-platform/infrastructure/gke apply -var project_id=PROJECT
-gcloud container clusters get-credentials heartwood-reference --zone us-central1-a --project PROJECT --dns-endpoint
+gcloud container clusters get-credentials heartwood-reference --location us-central1-a --project PROJECT --dns-endpoint
 bash reference-platform/cluster/install-prerequisites.sh CONTEXT --load-balancer ADDRESS
 bash reference-platform/cluster/check-node-requirements.sh CONTEXT 4096 \
-  "$(gcloud container node-pools describe system --cluster heartwood-reference --zone us-central1-a --project PROJECT --format='value(config.kubeletConfig.podPidsLimit)')"
+  "$(gcloud container node-pools describe system --cluster heartwood-reference --location us-central1-a --project PROJECT --format='value(config.kubeletConfig.podPidsLimit)')"
 ```
 
 OpenTofu keeps the state in the state bucket, which keeps earlier versions of it.
