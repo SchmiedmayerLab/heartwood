@@ -937,24 +937,38 @@ class Deployment:
         self.out(f"Took the update hold {HOLD}; the control service launches no session.")
         return holder
 
-    def _release_hold(self, context: str | None, holder: str) -> None:
-        """Delete the update hold of this run; a failure leaves it to its expiry."""
+    def _release_hold(self, context: str | None, holder: str, work: Path) -> None:
+        """Delete the update hold of this run; a failure leaves it to its expiry.
+
+        The deletion names the version of the hold that was read, so a hold that another
+        deployment took after this one's expired stays.
+        """
         try:
             existing = self._config_map(context, NAMESPACE, HOLD)
             if existing is None or (existing.get("data") or {}).get("holder") != holder:
                 return
+            options = work / "release-hold.json"
+            options.write_text(
+                json.dumps(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "DeleteOptions",
+                        "preconditions": {
+                            "resourceVersion": existing["metadata"]["resourceVersion"]
+                        },
+                    }
+                )
+            )
             self._captured(
                 *self._kubectl(
                     context,
-                    f"--namespace={NAMESPACE}",
                     "delete",
-                    "configmap",
-                    HOLD,
-                    "--ignore-not-found",
+                    f"--raw=/api/v1/namespaces/{NAMESPACE}/configmaps/{HOLD}",
+                    f"--filename={options}",
                 )
             )
             self.out(f"Released the update hold {HOLD}.")
-        except (SetupError, ValueError) as error:
+        except (SetupError, ValueError, KeyError) as error:
             self.out(
                 f"The update hold {HOLD} could not be released and ends "
                 f"{int(HOLD_LIFETIME.total_seconds()) // 60} minutes after it was taken: {error}"
@@ -1517,7 +1531,7 @@ class Deployment:
                 self._continuous_deployment(context, work)
             finally:
                 if holder is not None:
-                    self._release_hold(context, holder)
+                    self._release_hold(context, holder, work)
 
             self._check_health(context, outputs["gateway_address"])
             if options.backup:
@@ -2076,7 +2090,7 @@ class Deployment:
             self._record_commit(commit)
             self._check_workloads(None)
         finally:
-            self._release_hold(None, holder)
+            self._release_hold(None, holder, work)
 
     # Remove.
 

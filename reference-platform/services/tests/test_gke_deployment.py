@@ -34,6 +34,7 @@ _DIGEST = "sha256:" + "0" * 64
 _COMMIT = "0123456789abcdef0123456789abcdef01234567"
 _HOLD = ("heartwood-platform", "heartwood-update-hold")
 _MARKER = ("heartwood-deployment", "heartwood-deployment")
+_RELEASE = "delete --raw=/api/v1/namespaces/heartwood-platform/configmaps/heartwood-update-hold"
 _ACCOUNT = f"{_CLUSTER}-dns01@{_PROJECT}.iam.gserviceaccount.com"
 
 
@@ -481,8 +482,20 @@ class FakeCloud:
                 return _fail("configmaps not found")
             found["data"].update(json.loads(_flag(rest, "patch"))["data"])
             return _ok()
-        if rest[1:3] == ["delete", "configmap"]:
-            self.config_maps.pop((_flag(rest, "namespace"), rest[3]), None)
+        if rest[0] == "delete" and rest[1].startswith("--raw="):
+            # The deletion of a ConfigMap with a precondition on its version.
+            path = rest[1].removeprefix("--raw=").split("/")
+            assert path[:5] == ["", "api", "v1", "namespaces", path[4]]
+            assert path[5] == "configmaps"
+            key = (path[4], path[6])
+            options = json.loads(Path(_flag(rest, "filename")).read_text())
+            assert options["kind"] == "DeleteOptions"
+            found = self.config_maps.get(key)
+            if found is None:
+                return _fail("configmaps not found")
+            if found["metadata"]["resourceVersion"] != options["preconditions"]["resourceVersion"]:
+                return _fail("Operation cannot be fulfilled: the ResourceVersion does not match")
+            del self.config_maps[key]
             return _ok()
         if rest[:2] == ["get", "pods"]:
             # The gateways are counted wherever the chart's sessions namespace is.
@@ -1675,7 +1688,7 @@ def test_an_upgrade_holds_the_platform_until_the_gateways_stopped(tmp_path: Path
     assert _HOLD not in cloud.config_maps
     create = cloud.index("create --filename")
     upgrade = cloud.index("upgrade --install")
-    release = cloud.index("delete configmap heartwood-update-hold")
+    release = cloud.index(_RELEASE)
     listings = [i for i, call in enumerate(cloud.calls) if "get pods" in " ".join(call)]
     assert len(listings) == 3
     assert create < listings[0] < listings[-1] < upgrade < release
@@ -1820,10 +1833,35 @@ def test_a_hold_that_cannot_be_released_is_reported_and_left_to_its_expiry(
     tmp_path: Path,
 ) -> None:
     cloud = _deployed(tmp_path)
-    cloud.failures["delete configmap heartwood-update-hold"] = _fail("forbidden")
+    cloud.failures[_RELEASE] = _fail("forbidden")
     status, lines = _upgrade(cloud, tmp_path)
     assert status == 0
     assert any("could not be released and ends 120 minutes after" in line for line in lines)
+
+
+def test_a_hold_that_changed_after_it_was_read_for_the_release_stays(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    read = cloud._kubectl
+    deletions: list[dict[str, Any]] = []
+
+    def replaced(arguments: list[str]) -> Any:  # noqa: ANN401
+        if any(item.startswith("--raw=") for item in arguments):
+            deletions.append(json.loads(Path(_flag(arguments, "filename")).read_text()))
+        result = read(arguments)
+        upgraded = any("upgrade --install" in " ".join(call) for call in cloud.calls)
+        if upgraded and "get configmap heartwood-update-hold" in " ".join(arguments):
+            # The hold changes between the read of the release and the deletion.
+            metadata = cloud.config_maps[_HOLD]["metadata"]
+            metadata["resourceVersion"] = str(int(metadata["resourceVersion"]) + 1)
+        return result
+
+    cloud._kubectl = replaced  # type: ignore[method-assign]
+    status, lines = _upgrade(cloud, tmp_path)
+    assert status == 0
+    assert _HOLD in cloud.config_maps
+    assert any("could not be released" in line for line in lines)
+    (options,) = deletions
+    assert options["preconditions"] == {"resourceVersion": str(cloud.versions)}
 
 
 def test_a_rollout_that_starts_while_a_deployment_installs_the_prerequisites_is_refused(
@@ -1864,7 +1902,7 @@ def test_a_rollout_that_starts_while_a_deployment_installs_the_prerequisites_is_
     )
     take = cloud.index("create --filename")
     assert take < cloud.index("install-prerequisites.sh") < marker
-    assert marker < cloud.index("delete configmap heartwood-update-hold")
+    assert marker < cloud.index(_RELEASE)
     assert _HOLD not in cloud.config_maps
     assert "Released the update hold heartwood-update-hold." in lines
 
@@ -1889,7 +1927,7 @@ def test_a_deployment_removes_the_rollout_rights_under_the_hold(tmp_path: Path) 
     assert cloud.deployment_objects == {}
     removal = cloud.index("delete-objects.json")
     assert cloud.index("create --filename") < removal
-    assert removal < cloud.index("delete configmap heartwood-update-hold")
+    assert removal < cloud.index(_RELEASE)
 
 
 # The control plane allowlist and the credentials.
@@ -2040,7 +2078,7 @@ def test_an_upgrade_records_its_commit_before_it_releases_the_hold(tmp_path: Pat
         if "apply-heartwood-deployment.json" in " ".join(call)
     )
     assert cloud.index("upgrade --install") < marker
-    assert marker < cloud.index("delete configmap heartwood-update-hold")
+    assert marker < cloud.index(_RELEASE)
 
 
 def test_the_function_receives_its_rights_only_once_admission_refuses_other_jobs(
@@ -2256,7 +2294,7 @@ def test_a_rollout_upgrades_the_release_with_the_last_values_and_the_records_pin
         "upgrade heartwood-platform",
         "--for=condition=Available",
         "gateway/heartwood-sessions",
-        "delete configmap heartwood-update-hold",
+        _RELEASE,
     ]
     positions = [cloud.index(step) for step in order]
     assert positions == sorted(positions)
@@ -2344,7 +2382,7 @@ def test_a_rollout_refuses_when_the_deployed_commit_changed_since_the_comparison
     # The comparison is read under the hold, after a deployment that held before ended.
     order = [
         cloud.index("create --filename"),
-        cloud.index("delete configmap heartwood-update-hold"),
+        cloud.index(_RELEASE),
     ]
     reads = [
         i
