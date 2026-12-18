@@ -74,13 +74,14 @@ jobs:
           submodules: true
           persist-credentials: false
       # The workload identity provider admits every job of this environment's workflow on
-      # main; the environment's required reviewers limit which runs start. The job stops
-      # before anything else unless the environment requires reviewers and one of them
-      # approved this run.
+      # main; the environment's required reviewers limit which runs start. Right after the
+      # checkout, the job stops unless the environment requires reviewers, does not let
+      # administrators bypass them, and one of them approved this run. The artifact keeps
+      # the line that describes the approval.
       - name: Check the review of the run
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 deploy/gke_qualification.py review
+        run: python3 deploy/gke_qualification.py review --review "$RUNNER_TEMP/gke-review.txt"
       - name: Select the candidate publication
         env:
           NATIVE_RUN: ${{ inputs.native_run }}
@@ -138,13 +139,20 @@ jobs:
           : "${PLATFORM_PROJECT:?}" "${RESEARCHER_SUBJECT:?}" "${RESEARCHER_ISSUER:?}"
           PYTHONPATH=deploy python3 -c 'from gke_qualification import declared_routes; declared_routes()'
           gcloud container clusters get-credentials "$CLOUD_CLUSTER" --project "$CLOUD_PROJECT" --location "$CLOUD_LOCATION" --dns-endpoint
-          echo "KUBE_CONTEXT=$(kubectl config current-context)" >> "$GITHUB_ENV"
           # The identity needs cluster-admin, which deploy --qualification binds; without it
           # the job stops here, before it builds images. The drills ran before the sign-in.
-          if [[ "$(kubectl auth can-i '*' '*' --all-namespaces 2>&1)" != yes ]]; then
-            echo "::error::$KUBE_IDENTITY cannot administer the cluster; run gke_deployment.py deploy with --qualification." >&2
+          allowed=$(kubectl auth can-i '*' '*' --all-namespaces 2>"$RUN_ROOT/can-i.log") || true
+          if [[ "$allowed" != yes ]]; then
+            if [[ "$allowed" == no* ]]; then
+              echo "::error::$KUBE_IDENTITY may not administer the cluster; run gke_deployment.py deploy with --qualification." >&2
+            else
+              echo "::error::kubectl could not check whether $KUBE_IDENTITY may administer the cluster." >&2
+            fi
+            printf '%s\n' "$allowed" >&2
+            cat "$RUN_ROOT/can-i.log" >&2
             exit 1
           fi
+          echo "KUBE_CONTEXT=$(kubectl config current-context)" >> "$GITHUB_ENV"
           gcloud auth configure-docker "${REGISTRY%%/*}" --quiet
       - name: Build the qualification images and read their node inventory
         run: |
@@ -231,7 +239,7 @@ jobs:
         if: always() && env.KUBE_CONTEXT != ''
         run: python3 deploy/qualify-kubernetes-worker.py teardown --context "$KUBE_CONTEXT"
       - name: Assemble the verified release qualification
-        run: python3 deploy/gke_qualification.py assemble --directory "$RUN_ROOT"
+        run: python3 deploy/gke_qualification.py assemble --directory "$RUN_ROOT" --review "$RUNNER_TEMP/gke-review.txt"
       - name: Retain the candidate qualification
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

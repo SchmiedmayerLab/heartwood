@@ -605,8 +605,8 @@ What the service account may do in a cluster follows from Kubernetes RBAC alone.
 The qualification installs chart values, launches a session and creates cluster-wide objects around it, which needs the rights of `cluster-admin`.
 [`deploy --qualification`](#deploy) binds `cluster-admin` to `heartwood-qualification@PROJECT.iam.gserviceaccount.com` in the ClusterRoleBinding `heartwood-qualification`, which stays between runs, and a deployment without the option removes it.
 The provider accepts every job of the qualification workflow on main in the environment `gke-qualification`; the environment's required reviewers decide which of those jobs start.
-The workflow therefore stops before anything else unless the environment requires reviewers and one of them approved the run, which it reads through the GitHub API with the job's token, and it reports whether self-review is allowed and whether administrators may bypass the review.
-It also stops before it builds images when the service account cannot administer the cluster.
+Right after the checkout, the workflow therefore stops unless the environment requires reviewers, does not let administrators bypass them, and one of them approved the run, which it reads through the GitHub API with the job's token; it reports whether self-review is allowed.
+It also stops before it builds images when the service account may not administer the cluster or kubectl cannot check it.
 
 The command ends with the values for the variables of the GitHub environment:
 

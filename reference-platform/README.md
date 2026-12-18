@@ -1933,6 +1933,7 @@ The environment needs these settings, which the workflow does not create:
 | Setting | Value |
 |---|---|
 | Required reviewers | The people who may start a qualification |
+| Allow administrators to bypass configured protection rules | Off |
 | Deployment branches | The branch `main` only |
 | Variables `WORKLOAD_IDENTITY_PROVIDER`, `QUALIFICATION_SERVICE_ACCOUNT`, `QUALIFICATION_REGISTRY`, `GKE_PROJECT`, `GKE_LOCATION`, `GKE_CLUSTER` | As `gke_project.py setup --qualification` prints them |
 | Variable `GKE_ROUTE_PROFILES` | A JSON object that maps each route of the release manifest to its model profile, such as `{"openai/MODEL@HOST": {"base_url": "https://HOST/v1", "model": "openai/MODEL", "max_input_tokens": 32768, "max_output_tokens": 512, "max_iterations": 6, "deadline_seconds": 180}}` |
@@ -1948,12 +1949,12 @@ gh workflow run gke-qualification.yml --repo SchmiedmayerLab/heartwood --ref mai
 ```
 
 The subject is that of `researcher-one` in `tests/cluster/values-fixtures.yaml`, whom the attended run signs in as, and the issuer is the realm's address of the installation.
-The workflow first checks through the GitHub API that the environment requires reviewers and that one of them approved the run, and stops otherwise.
+Right after the checkout, the workflow checks through the GitHub API that the environment requires reviewers and does not let administrators bypass them, and that one of them approved the run, and stops otherwise; the artifact keeps the line that names the approvers in `review.txt`.
 It builds the qualification's images and pushes them to the environment's registry, adds their node inventory and the replacement worker image to the installed release with `helm upgrade --reuse-values`, runs the [attended worker qualification](#worker-qualification-on-other-clusters) and its collector, and removes the controller, also after a failure or a cancellation.
 Before it signs in to Google Cloud, it runs the capable-model drills of each declared route on the runner's Docker, so no cloud credential file exists while they run; the job can still request its GitHub identity token in that step, and the drills keep model actions inside the native worker's containers.
 It retains the artifact `release-qualification-COMMIT` for 90 days.
 Its identity acts in the cluster through the ClusterRoleBinding `heartwood-qualification`, which [`gke_deployment.py deploy --qualification`](infrastructure/gke/README.md#gke-qualification-from-github) creates and keeps.
-The run stops before it builds images when the identity cannot administer the cluster.
+The run stops before it builds images when the identity may not administer the cluster or kubectl cannot check it.
 
 The runs on one cluster follow this order, because each run checks the installation it finds:
 

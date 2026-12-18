@@ -510,6 +510,7 @@ The manual GKE workflow `.github/workflows/gke-qualification.yml` produces this 
 Its producer, collector and release consumer are tested against mocked cluster, registry and GitHub responses; the workflow has not run against a GKE cluster.
 It refuses to run unless the release manifest lists the `gke` host, and a release whose manifest lists no host or route needs no run.
 The workflow runs on a GitHub-hosted Linux/amd64 runner with Docker in the protected `gke-qualification` environment, whose required reviewer admits each run.
+Right after the checkout, it stops unless that environment requires reviewers and does not let administrators bypass them, and a reviewer approved the run; `review.txt` at the archive root names the approvers.
 It signs in to Google Cloud as the qualification identity through workload identity federation, without a stored cloud credential, and connects to the cluster through its DNS-based endpoint.
 The environment's variables name the project, cluster, location, identity and the Artifact Registry repository of the qualification's test images; the dispatch names the candidate, its Native Qualification run, and the research project, researcher subject and issuer whose session the evidence must come from.
 The workflow builds the controller, symbolic link workspace and replacement worker images from the published images, pushes them to that repository, reads their node image inventory from the registry and adds the inventory and the staging images to the installed platform's values.

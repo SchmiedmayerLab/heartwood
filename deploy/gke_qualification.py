@@ -72,9 +72,10 @@ def fields(value: dict[str, Any], *keys: str) -> dict[str, Any]:
 def review(environment: dict[str, Any], approvals: list[dict[str, Any]]) -> str:
     """Describe the review of a run in the qualification's environment, or fail without one.
 
-    The environment must require reviewers, and a reviewer must have approved the run in
-    it. The workload identity provider admits every job of the environment's workflow on
-    main, so this review is what limits the runs that act as the qualification identity.
+    The environment must require reviewers and must not let administrators bypass them,
+    and a reviewer must have approved the run in it. The workload identity provider admits
+    every job of the environment's workflow on main, so this review is what limits the runs
+    that act as the qualification identity.
     """
     rules = [
         rule
@@ -86,6 +87,13 @@ def review(environment: dict[str, Any], approvals: list[dict[str, Any]]) -> str:
             f"The environment {ENVIRONMENT} requires no reviewers; add required reviewers "
             "to it before a qualification."
         )
+    # GitHub does not document how a bypass appears in a run's approvals, so the review
+    # counts only where administrators cannot bypass it.
+    if environment.get("can_admins_bypass") is not False:
+        raise ValueError(
+            f"The environment {ENVIRONMENT} lets administrators bypass its required "
+            "reviewers; turn that off (can_admins_bypass false) before a qualification."
+        )
     approvers = sorted(
         {
             str((approval.get("user") or {}).get("login") or "")
@@ -96,16 +104,11 @@ def review(environment: dict[str, Any], approvals: list[dict[str, Any]]) -> str:
         - {""}
     )
     if not approvers:
-        raise ValueError(
-            f"No reviewer approved this run in the environment {ENVIRONMENT}; a run that "
-            "started without an approval, such as one that an administrator let bypass "
-            "the review, does not qualify."
-        )
+        raise ValueError(f"No reviewer approved this run in the environment {ENVIRONMENT}.")
     self_review = "refused" if any(rule.get("prevent_self_review") for rule in rules) else "allowed"
-    bypass = "may" if environment.get("can_admins_bypass", True) else "may not"
     return (
         f"Approved in {ENVIRONMENT} by {', '.join(approvers)}; self-review is {self_review}, "
-        f"and administrators {bypass} bypass the review."
+        "and administrators may not bypass the review."
     )
 
 
@@ -280,10 +283,15 @@ def assemble(
     version: str,
     run: int,
     routes: tuple[str, ...],
+    review: str,
 ) -> None:
-    """Verify and atomically assemble all records for this release producer."""
-    if output.exists() or run < 1:
-        raise ValueError("require a fresh destination and a producer run")
+    """Verify and atomically assemble all records for this release producer.
+
+    `review` is the line with which the run's review check described the approval; the
+    artifact keeps it in review.txt.
+    """
+    if output.exists() or run < 1 or not review.startswith(f"Approved in {ENVIRONMENT} by "):
+        raise ValueError("require a fresh destination, a producer run and its review")
     native = source / "gke-native"
     manifest = read(native / MANIFEST)
     if problems := verify(native, commit):
@@ -410,6 +418,7 @@ def assemble(
                 "execution_id"
             ].startswith(f"{run}.1."):
                 raise ValueError("managed execution belongs to another producer")
+        (artifact / "review.txt").write_text(review.strip() + "\n")
         artifact.rename(output)
 
 
@@ -417,21 +426,25 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("review", "bind", "assemble"))
     parser.add_argument("--directory", type=Path)
+    parser.add_argument("--review", type=Path, help="the file with the review check's line")
     args = parser.parse_args()
     root = args.directory
     if args.operation == "review":
         repository, run = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"]
         try:
-            print(
-                review(
-                    github(f"repos/{repository}/environments/{ENVIRONMENT}"),
-                    github(f"repos/{repository}/actions/runs/{run}/approvals"),
-                )
+            line = review(
+                github(f"repos/{repository}/environments/{ENVIRONMENT}"),
+                github(f"repos/{repository}/actions/runs/{run}/approvals"),
             )
         except ValueError as error:
             raise SystemExit(str(error)) from None
+        print(line)
+        if args.review is not None:
+            args.review.write_text(line + "\n")
     elif root is None:
         parser.error("--directory is required for bind and assemble")
+    elif args.operation == "assemble" and args.review is None:
+        parser.error("--review is required for assemble")
     elif args.operation == "bind":
         write(root / "binding.json", bind())
     else:
@@ -444,4 +457,5 @@ if __name__ == "__main__":
             tomllib.loads(Path("VERSION.toml").read_text())["version"],
             int(os.environ["GITHUB_RUN_ID"]),
             declared_routes(),
+            args.review.read_text(),
         )
