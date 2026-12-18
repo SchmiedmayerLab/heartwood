@@ -339,6 +339,9 @@ for project in sorted(os.listdir(root)) if os.path.isdir(root) else []:
                 event = json.loads(line) if line.strip() else {}
                 if event.get("kind") == "worker_attempt.recorded":
                     phase = event["payload"]["phase"]
+                    # No phase means no attempt, so a record must name one.
+                    if not isinstance(phase, str):
+                        raise ValueError(f"a worker attempt in {path} names no phase")
         pending = os.path.exists(os.path.join(directory, ".pending-commit.json"))
         found[session] = {"phase": phase, "pending": pending}
 print(json.dumps(found))

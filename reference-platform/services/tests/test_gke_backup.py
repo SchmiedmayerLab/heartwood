@@ -1100,6 +1100,8 @@ def test_a_journal_check_that_fails_takes_no_backup_and_deletes_its_pods(
         '{"kind": "worker_attempt.recorded", "payload": {"phase": "rev',
         # A worker attempt without its phase.
         '{"kind": "worker_attempt.recorded", "payload": {}}',
+        # A worker attempt whose phase is not named.
+        '{"kind": "worker_attempt.recorded", "payload": {"phase": null}}',
     ],
 )
 def test_a_journal_whose_last_line_cannot_be_read_fails_its_check(
