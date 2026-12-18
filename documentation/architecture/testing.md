@@ -521,8 +521,9 @@ The workflow passes that directory to the waiting attended run, which refuses a 
 The run creates the directory in the controller and starts the native Kubernetes suite there with the commit, run ID and attempt in the GitHub environment variables and `HW_QUALIFICATION_OUTPUT` set to the directory.
 The suite retains `junit.xml` there and loads the installed `gke_session_receipt` pytest plugin from the controller's test directory to retain pytest's exit status.
 When the suite ends, the run deletes the disposable session and leaves the controller available.
-The collector reads the case observations, verifies the same controller and source files, and checks namespace removal through the Kubernetes API, waiting up to 15 minutes for it.
-The workflow removes the controller with the teardown after the collection, also when an earlier step failed.
+The attended run waits up to nine minutes for the session namespace to disappear and fails the run after that.
+The collector reads the case observations, verifies the same controller and source files, and checks namespace removal through the Kubernetes API.
+The workflow removes the controller with the teardown after the collection, also when an earlier step failed or the run was cancelled; the teardown also deletes a session that a stopped attended run left.
 
 The profile map, an environment variable, and the credential map, the environment's only secret, are keyed by the exact routes in the release manifest.
 The native model runner receives one matching credential on standard input.

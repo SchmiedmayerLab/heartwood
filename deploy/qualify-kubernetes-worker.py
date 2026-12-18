@@ -21,7 +21,7 @@ and the objects around them.
 With --attended, as a GKE cluster requires, it prints the session and controller identity
 that the GKE workflow's collector reads, runs the cases in the run directory that the
 collector announces, and removes only the session; `teardown` removes the controller after
-the collection.
+the collection, and the session too when the run was stopped before it removed it.
 """
 
 from __future__ import annotations
@@ -1107,8 +1107,21 @@ def _announced_directory() -> tuple[int, str]:
 
 
 def teardown(arguments: argparse.Namespace) -> None:
-    """Remove the controller and the objects around it that an attended run leaves."""
-    _remove_fixture(Cluster(arguments.context))
+    """Remove the session of an interrupted run, the controller and the objects around it.
+
+    An attended run deletes its session itself once its cases end. A run that was stopped
+    earlier, such as a cancelled workflow, leaves the session, which is deleted here
+    through the launcher while it exists; a session that is gone already counts as removed.
+    """
+    cluster = Cluster(arguments.context)
+    try:
+        if cluster.kubectl(
+            "get", "pod", _LAUNCHER, "--namespace", _SESSIONS, "--ignore-not-found",
+            "--output=name",
+        ).strip():  # fmt: skip
+            _launch(cluster, "session.delete")
+    finally:
+        _remove_fixture(cluster)
 
 
 def run(arguments: argparse.Namespace) -> None:

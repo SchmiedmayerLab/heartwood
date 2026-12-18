@@ -1748,7 +1748,7 @@ The workflow's collector checks the controller they name and announces the run d
 `run` reads that directory from standard input and refuses any other form, as well as an announcement that leaves less than two hours of the pods' 12-hour lifetime, creates it in the controller, and runs the cases there with `GITHUB_RUN_ID=RUN`, `GITHUB_RUN_ATTEMPT=1`, the checkout's commit as `GITHUB_SHA` and the directory as `HW_QUALIFICATION_OUTPUT`.
 The suite loads `gke_session_receipt`, which writes `session-receipt.json` there when the cases end.
 `run` then deletes the session, waits up to nine minutes for its namespace to disappear, and leaves the controller and launcher pods and the objects around them, so the collector reads the case files from the controller it checked.
-After the collection, `teardown --context CONTEXT` removes them.
+After the collection, `teardown --context CONTEXT` removes them, and also deletes the session through the launcher when a run was stopped before it deleted the session itself.
 
 ```bash
 output=test-results/kubernetes-qualification/worker
@@ -1948,7 +1948,9 @@ gh workflow run gke-qualification.yml --repo SchmiedmayerLab/heartwood --ref mai
 ```
 
 The subject is that of `researcher-one` in `tests/cluster/values-fixtures.yaml`, whom the attended run signs in as, and the issuer is the realm's address of the installation.
-The workflow builds the qualification's images and pushes them to the environment's registry, adds their node inventory and the replacement worker image to the installed release with `helm upgrade --reuse-values`, runs the [attended worker qualification](#worker-qualification-on-other-clusters) and its collector, removes the controller, runs the capable-model drills of each declared route on the runner's Docker, and retains the artifact `release-qualification-COMMIT` for 90 days.
+The workflow builds the qualification's images and pushes them to the environment's registry, adds their node inventory and the replacement worker image to the installed release with `helm upgrade --reuse-values`, runs the [attended worker qualification](#worker-qualification-on-other-clusters) and its collector, and removes the controller, also after a failure or a cancellation.
+Before it signs in to Google Cloud, it runs the capable-model drills of each declared route on the runner's Docker.
+It retains the artifact `release-qualification-COMMIT` for 90 days.
 Its identity acts in the cluster through the ClusterRoleBinding that the [project setup](infrastructure/gke/README.md#gke-qualification-from-github) shows, which exists only while a run needs it.
 
 The runs on one cluster follow this order, because each run checks the installation it finds:

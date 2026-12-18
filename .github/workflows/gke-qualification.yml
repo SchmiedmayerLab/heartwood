@@ -99,6 +99,13 @@ jobs:
           gh run download "$NATIVE_RUN" -n "records-tools-$GITHUB_SHA" -D "$root/records"
           jq -er '.images | (.worker,.runtime,."sandbox-gateway") | .repository + "@" + .digest' "$root/published-images.json" |
             while read -r image; do docker pull --platform linux/amd64 "$image"; done
+      # The drills run on the runner's Docker before the job signs in to Google Cloud, so
+      # no step that handles model input holds a cloud credential.
+      - name: Run the declared managed model profiles
+        env:
+          ROUTE_PROFILES: ${{ vars.GKE_ROUTE_PROFILES }}
+          ROUTE_CREDENTIALS: ${{ secrets.GKE_ROUTE_CREDENTIALS }}
+        run: python3 deploy/gke_managed_routes.py
       # Workload identity federation: the job's identity token is exchanged for the
       # qualification identity. No key is stored; the credential file refers to the job's
       # token, and the action removes it when the job ends.
@@ -202,14 +209,11 @@ jobs:
           wait "$attended"
           wait "$collector"
           collector=
-      - name: Remove the attended run's controller
+      # Also deletes the session of an attended run that a cancellation or a failure
+      # stopped before it deleted the session itself.
+      - name: Remove the attended run's controller and any session it left
         if: always() && env.KUBE_CONTEXT != ''
         run: python3 deploy/qualify-kubernetes-worker.py teardown --context "$KUBE_CONTEXT"
-      - name: Run the declared managed model profiles
-        env:
-          ROUTE_PROFILES: ${{ vars.GKE_ROUTE_PROFILES }}
-          ROUTE_CREDENTIALS: ${{ secrets.GKE_ROUTE_CREDENTIALS }}
-        run: python3 deploy/gke_managed_routes.py
       - name: Assemble the verified release qualification
         run: python3 deploy/gke_qualification.py assemble --directory "$RUN_ROOT"
       - name: Retain the candidate qualification

@@ -507,19 +507,43 @@ def test_an_attended_run_needs_a_clean_checkout(
         qualifier.run(arguments)
 
 
+@pytest.mark.parametrize("launcher", [False, True, "failing"])
 def test_teardown_removes_the_controller_and_the_objects_around_it(
-    qualifier: ModuleType, monkeypatch: pytest.MonkeyPatch
+    qualifier: ModuleType, monkeypatch: pytest.MonkeyPatch, launcher: bool | str
 ) -> None:
     commands: list[list[str]] = []
-    monkeypatch.setattr(
-        qualifier, "_output", lambda arguments, **_options: commands.append(arguments) or ""
-    )
-    qualifier.teardown(argparse.Namespace(context="gke-test"))
+    deletions: list[str] = []
+
+    def output(arguments: list[str], **_options: object) -> str:
+        if arguments[3:5] == ["get", "pod"]:
+            assert arguments[5:] == [
+                "hw-qualification-launcher", "--namespace", "heartwood-sessions",
+                "--ignore-not-found", "--output=name",
+            ]  # fmt: skip
+            return "pod/hw-qualification-launcher\n" if launcher else ""
+        commands.append(arguments)
+        return ""
+
+    def launch(_cluster: object, kind: str) -> dict[str, str]:
+        deletions.append(kind)
+        if launcher == "failing":
+            raise RuntimeError("The control service answered 500")
+        return {}
+
+    monkeypatch.setattr(qualifier, "_output", output)
+    monkeypatch.setattr(qualifier, "_launch", launch)
+    if launcher == "failing":
+        with pytest.raises(RuntimeError):
+            qualifier.teardown(argparse.Namespace(context="gke-test"))
+    else:
+        qualifier.teardown(argparse.Namespace(context="gke-test"))
+    # A run stopped before it deleted its session leaves the launcher, through which the
+    # session is deleted; the controller and the objects around it go in every case.
+    assert deletions == (["session.delete"] if launcher else [])
     namespaced, cluster = commands
     assert namespaced[:4] == ["kubectl", "--context", "gke-test", "delete"]
     assert {"pod/hw-qualification-controller", "pod/hw-qualification-launcher"} <= {*namespaced}
     assert "validatingwebhookconfiguration/hw-qualification-delete-conflict" in cluster
-    assert not [command for command in commands if "session.delete" in command]
 
 
 class _FixtureCluster:

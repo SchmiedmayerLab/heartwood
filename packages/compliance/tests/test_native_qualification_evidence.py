@@ -2874,6 +2874,8 @@ case "$1" in
     [[ "$EXAMPLE" == collector-fails ]] && exit 6
     echo "Awaiting the attended suite in /qualification/output/18.1 on the selected controller"
     until [[ -s "$FIXTURE/attended" ]]; do /bin/sleep 0.05; done
+    # The suite of a failed attended run never completes.
+    [[ "$EXAMPLE" == cases-fail ]] && while :; do /bin/sleep 0.05; done
     [[ "$EXAMPLE" == collection-fails ]] && exit 7
     echo collected > "$FIXTURE/collected" ;;
   *) exit 8 ;;
