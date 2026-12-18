@@ -6,8 +6,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+/* The console is a document that scrolls, unlike the researcher interface, whose
+   shared styles keep the page fixed and scroll inside its panes. */
 body {
   margin: 0;
+  overflow: auto;
   background: var(--color-surface);
   color: var(--color-foreground);
 }

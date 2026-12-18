@@ -554,6 +554,23 @@ test("renders only system views in the signed-in console", async ({ page }) => {
   );
 });
 
+test("scrolls the signed-in console on a phone", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openConsole(page, true, projection, requestsFixture(), administration);
+  await expect(
+    page.getByRole("heading", { name: "Project Administration" }),
+  ).toBeVisible();
+  const height = await page.evaluate(
+    () => document.scrollingElement?.scrollHeight ?? 0,
+  );
+  expect(height).toBeGreaterThan(844);
+  await page.mouse.move(195, 400);
+  await page.mouse.wheel(0, 2000);
+  await expect
+    .poll(() => page.evaluate(() => window.scrollY))
+    .toBeGreaterThan(0);
+});
+
 test("wraps a 512-character reference in the project creation effects on a phone", async ({
   page,
 }) => {
