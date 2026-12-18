@@ -15,6 +15,7 @@ import io
 import json
 import sys
 import urllib.error
+from collections.abc import Callable
 from datetime import UTC, datetime
 from email.message import Message
 from pathlib import Path
@@ -2394,3 +2395,107 @@ def test_a_registry_binding_of_a_new_qualification_identity_waits_until_it_is_fo
         for line in lines
     )
     assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes
+
+
+def _qualified_project() -> FakeProject:
+    """Return a project after a complete qualification setup, with its writes cleared."""
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, qualification=True, budget=None) == 0
+    project.writes.clear()
+    project.sleeps.clear()
+    return project
+
+
+def _refuse_once(project: FakeProject, handler: str, when: Callable[[list[str]], bool]) -> None:
+    """Let a handler answer NOT_FOUND to its first matching command, as before a change applies."""
+    original = getattr(project, handler)
+    refused: list[bool] = []
+
+    def refuse(arguments: list[str]) -> Any:  # noqa: ANN401
+        if not refused and when(arguments):
+            refused.append(True)
+            return project._fail("NOT_FOUND: The resource was not found.")
+        return original(arguments)
+
+    setattr(project, handler, refuse)
+
+
+def _waited_once(project: FakeProject, lines: list[str], step: str) -> None:
+    assert project.sleeps == [gke_project.SETTLE_PAUSE]
+    assert any(
+        line.startswith(f"Waiting for Google Cloud to apply the changes before {step}")
+        for line in lines
+    )
+
+
+# Each test below changes one thing in a set-up project, so only the mark of that change
+# lets the next step wait; the qualification account exists and is not created again.
+
+
+def test_the_cleanup_policy_of_a_new_repository_waits_until_the_repository_is_found() -> None:
+    project = _qualified_project()
+    project.registry = None
+    _refuse_once(project, "_cleanup", lambda _arguments: True)
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud artifacts repositories")
+    assert [entry[0] for entry in project.writes][:2] == ["create registry", "cleanup"]
+
+
+def test_the_first_registry_binding_waits_after_the_cleanup_policy_changed() -> None:
+    project = _qualified_project()
+    assert project.registry is not None
+    project.registry["cleanupPolicyDryRun"] = True
+    project.registry_policy["bindings"] = []
+    _refuse_once(project, "_bind_registry", lambda _arguments: True)
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud artifacts repositories")
+    assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes
+
+
+def test_the_nodes_binding_waits_after_the_identity_binding_on_the_registry() -> None:
+    project = _qualified_project()
+    project.registry_policy["bindings"] = []
+    _refuse_once(project, "_bind_registry", lambda arguments: f"--member={_NODES}" in arguments)
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud artifacts repositories")
+    assert ("registry binding", _NODES, "roles/artifactregistry.reader") in project.writes
+
+
+def test_the_provider_of_a_new_pool_waits_until_the_pool_is_found() -> None:
+    project = _qualified_project()
+    project.pool = None
+    project.providers = {}
+    _refuse_once(project, "_providers", lambda arguments: arguments[3] == "create-oidc")
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud iam workload-identity-pools")
+    assert "heartwood-qualification" in project.providers
+
+
+def test_the_qualification_role_waits_after_its_provider_was_created() -> None:
+    project = _qualified_project()
+    project.providers = {}
+    del project.roles["heartwoodQualification"]
+    _refuse_once(project, "_set_role", lambda _arguments: True)
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud iam roles")
+    assert "heartwoodQualification" in project.roles
+
+
+def test_the_grant_of_a_new_qualification_role_waits_until_the_role_is_found() -> None:
+    project = _qualified_project()
+    role = f"projects/{_PROJECT}/roles/heartwoodQualification"
+    del project.roles["heartwoodQualification"]
+    assert project.policy is not None
+    project.policy["bindings"] = [
+        binding for binding in project.policy["bindings"] if binding["role"] != role
+    ]
+    _refuse_once(project, "_bind_project", lambda _arguments: True)
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    _waited_once(project, lines, "gcloud projects add-iam-policy-binding")
+    assert role in _granted(project, _QUALIFICATION)
