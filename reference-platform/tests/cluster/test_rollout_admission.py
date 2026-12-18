@@ -336,12 +336,13 @@ def _connect(cluster: Cluster, namespace: str, subresource: str) -> str:
         "exec?command=sh&stdin=true&stdout=true",
         "attach?stdin=true&stdout=true",
         "portforward?ports=8080",
+        "proxy/",
     ],
 )
 def test_no_one_connects_to_a_pod_in_the_namespace(cluster: Cluster, subresource: str) -> None:
     refusal = _connect(cluster, _NAMESPACE, subresource)
     assert _CONNECTIONS in refusal, refusal
-    assert "No command runs in, no client attaches to and no port is forwarded" in refusal
+    assert "No command runs in, no client attaches to, no port is forwarded" in refusal
 
 
 def test_a_connection_to_a_pod_of_another_namespace_is_left_to_its_own_rules(

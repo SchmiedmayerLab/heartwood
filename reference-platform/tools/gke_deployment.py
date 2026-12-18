@@ -1152,8 +1152,9 @@ class Deployment:
         one container of the deployment image ``repository`` by digest that runs the
         image's own command, without a lifecycle hook or a probe, with no variable but the
         rollout's two by value, and with no volume but empty directories and the token
-        volume that Kubernetes adds. A third policy refuses every command in, attachment to
-        and port forward of a pod in the namespace, which would act with the pod's token.
+        volume that Kubernetes adds. A third policy refuses every command in, attachment to,
+        port forward of and proxied request to a pod in the namespace, which would reach a
+        process that holds the pod's token.
         """
         function = f"{DEPLOYMENT_FUNCTION}@{self.options.project}.iam.gserviceaccount.com"
         labels = {"app.kubernetes.io/name": "heartwood-deployment"}
@@ -1333,12 +1334,12 @@ class Deployment:
             *policy(
                 "heartwood-rollout-connections",
                 "",
-                ["pods/exec", "pods/attach", "pods/portforward"],
+                ["pods/exec", "pods/attach", "pods/portforward", "pods/proxy"],
                 [
                     (
                         "false",
-                        "No command runs in, no client attaches to and no port is forwarded "
-                        "from a pod in this namespace.",
+                        "No command runs in, no client attaches to, no port is forwarded from "
+                        "and no request is proxied to a pod in this namespace.",
                     )
                 ],
                 operations=("CONNECT",),
