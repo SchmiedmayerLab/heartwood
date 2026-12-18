@@ -374,7 +374,7 @@ It then reads the journals on the volume of every session gateway, also of sessi
 It also stops without a backup when the volume of a session gateway is being deleted or is in a phase other than bound or pending, because its journals cannot be read.
 The gateway revokes a worker of its own infrastructure when the session is launched again.
 In a cluster restored from a backup, launching the session again lets its gateway record that the earlier infrastructure was removed, with the ConfigMap `heartwood-restore`.
-A worker that ran on other infrastructure needs the steps of [`HW-WORKER-002`](../../../documentation/reference/troubleshooting.md#hw-worker-002-worker-attempt-ran-on-other-sandbox-infrastructure); the backup can be repeated afterwards.
+Any other worker that ran on other infrastructure needs the steps of [`HW-WORKER-002`](../../../documentation/reference/troubleshooting.md#hw-worker-002-worker-attempt-ran-on-other-sandbox-infrastructure); the backup can be repeated afterwards.
 The platform is unavailable meanwhile: turns in progress end as after a [suspension](../../README.md#suspension), sessions read as stopped until their researchers launch them again, and a batch task that writes results meanwhile can fail.
 The platform also starts again when the backup fails or the command is interrupted, and the command then deletes that backup, which is not exact; when it cannot, it names the backup.
 Writers that a backup left stopped, for example when its machine stopped, are started by the next `backup`, rollout, or `deploy` or `resume` of a cluster with an installed release, each under its update hold.

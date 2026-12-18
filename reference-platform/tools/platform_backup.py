@@ -331,8 +331,11 @@ for project in sorted(os.listdir(root)) if os.path.isdir(root) else []:
     for session in sorted(os.listdir(sessions)) if os.path.isdir(sessions) else []:
         directory = os.path.join(sessions, session)
         path = os.path.join(directory, "events.jsonl")
-        if not os.path.isfile(path):
+        if not os.path.lexists(path):
             continue
+        # A journal that is not a regular file cannot be read, so it fails the check.
+        if os.path.islink(path) or not os.path.isfile(path):
+            raise ValueError(f"the journal {path} is not a regular file")
         phase = None
         with open(path, encoding="utf-8") as stream:
             for line in stream:
@@ -343,7 +346,7 @@ for project in sorted(os.listdir(root)) if os.path.isdir(root) else []:
                     if not isinstance(phase, str):
                         raise ValueError(f"a worker attempt in {path} names no phase")
         pending = os.path.exists(os.path.join(directory, ".pending-commit.json"))
-        found[session] = {"phase": phase, "pending": pending}
+        found[project + "/" + session] = {"phase": phase, "pending": pending}
 print(json.dumps(found))
 """
 
@@ -462,10 +465,11 @@ def check_revoked_workers(kubectl: Kubectl, image: str) -> None:
     the check fails.
     """
     namespace = f"--namespace={SESSIONS}"
+    # Pods that an interrupted earlier check left behind would never become ready, and
+    # they are deleted also when a volume cannot be read.
+    _delete_check_pods(kubectl)
     claims = _home_claims(kubectl)
     reasons: list[str] = []
-    # Pods that an interrupted earlier check left behind would never become ready.
-    _delete_check_pods(kubectl)
     for first in range(0, len(claims), JOURNAL_CHECK_BATCH):
         batch = claims[first : first + JOURNAL_CHECK_BATCH]
         pods = [
@@ -496,8 +500,8 @@ def check_revoked_workers(kubectl: Kubectl, image: str) -> None:
             + "; ".join(reasons)
             + ". A gateway revokes a worker of its own infrastructure when the session is "
             "launched again; in a cluster restored from a backup, launching the session again "
-            "lets its gateway record that the earlier infrastructure was removed. A worker "
-            "that ran on other infrastructure needs the steps of HW-WORKER-002 in the "
+            "lets its gateway record that the earlier infrastructure was removed. Any other "
+            "worker that ran on other infrastructure needs the steps of HW-WORKER-002 in the "
             "troubleshooting reference. Repeat the backup afterwards."
         )
 

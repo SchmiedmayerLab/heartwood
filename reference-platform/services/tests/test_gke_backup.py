@@ -453,7 +453,7 @@ class BackupCloud(FakeCloud):
             assert words[2:5] == ["--", platform_backup.PYTHON, "-I"]
             claim = self.journal_checks[words[1]]
             self.checked.append(claim)
-            default = {"main": {"phase": "revoked", "pending": False}}
+            default = {"demo/main": {"phase": "revoked", "pending": False}}
             return _ok(json.dumps(self.journals.get(claim, default)))
         if (
             words[:2] == ["delete", "pods"]
@@ -1004,9 +1004,9 @@ def test_the_journals_are_read_a_batch_of_volumes_at_a_time(
 @pytest.mark.parametrize(
     ("journal", "reason"),
     [
-        ({"phase": "fenced", "pending": False}, "conversation main: its worker is fenced"),
-        ({"phase": "active", "pending": False}, "conversation main: its worker is active"),
-        ({"phase": "revoked", "pending": True}, "conversation main: an append is unfinished"),
+        ({"phase": "fenced", "pending": False}, "conversation demo/main: its worker is fenced"),
+        ({"phase": "active", "pending": False}, "conversation demo/main: its worker is active"),
+        ({"phase": "revoked", "pending": True}, "conversation demo/main: an append is unfinished"),
     ],
 )
 def test_a_journal_without_the_revocation_of_its_worker_fails_the_backup(
@@ -1015,14 +1015,14 @@ def test_a_journal_without_the_revocation_of_its_worker_fails_the_backup(
     # The session was stopped before, so no gateway of it runs at the backup.
     deployed.claims[(_SESSIONS, "hw-home-stopped")] = "Bound"
     deployed.journals["hw-home-stopped"] = {
-        "main": journal,
-        "other": {"phase": None, "pending": False},
+        "demo/main": journal,
+        "demo/other": {"phase": None, "pending": False},
     }
     lines: list[str] = []
     with pytest.raises(RuntimeError, match=f"session stopped, {reason}") as raised:
         _run(deployed, tmp_path, "backup", lines=lines)
     assert "0a1b2c" not in str(raised.value)
-    assert "conversation other" not in str(raised.value)
+    assert "conversation demo/other" not in str(raised.value)
     assert "HW-WORKER-002" in str(raised.value)
     # No backup is requested, the check's pods are gone and the platform runs again.
     assert deployed.api.paths("POST") == []
@@ -1040,6 +1040,16 @@ def test_a_gateway_volume_that_cannot_be_read_fails_the_backup(
     ):
         _run(deployed, tmp_path, "backup")
     assert deployed.api.paths("POST") == []
+    # Pods that an earlier check left behind are deleted before the volumes are read.
+    listings = [
+        index
+        for index, call in enumerate(deployed.calls)
+        if f"--namespace={_SESSIONS} get persistentvolumeclaims" in " ".join(call)
+    ]
+    assert (
+        deployed.index("delete pods --selector=heartwood.platform/role=journal-check")
+        < (listings[-1])
+    )
     assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
 
 
@@ -1066,7 +1076,7 @@ def test_a_gateway_volume_that_is_being_deleted_fails_the_backup(
         # The interpreter in a check pod fails, as on a journal it cannot read.
         ("exec hw-journal-check-0", _fail("json.decoder.JSONDecodeError: Unterminated string")),
         # The output of a check pod ends early.
-        ("exec hw-journal-check-0", _ok('{"main": {"phase": "rev')),
+        ("exec hw-journal-check-0", _ok('{"demo/main": {"phase": "rev')),
     ],
 )
 def test_a_journal_check_that_fails_takes_no_backup_and_deletes_its_pods(
@@ -1123,11 +1133,54 @@ def test_a_journal_whose_last_line_cannot_be_read_fails_its_check(
 
     read = check()
     assert read.returncode == 0
-    assert json.loads(read.stdout) == {"main": {"phase": "revoked", "pending": False}}
+    assert json.loads(read.stdout) == {"project/main": {"phase": "revoked", "pending": False}}
     journal.write_text(journal.read_text() + last)
     failed = check()
     # The pod's command fails, so the check names no phase and takes no backup.
     assert failed.returncode != 0
+    assert failed.stdout == ""
+
+
+def _journal_phases(volume: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-I", "-c", platform_backup.JOURNAL_PHASES, str(volume)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_the_journals_of_two_projects_are_named_by_project(tmp_path: Path) -> None:
+    for project, phase in (("alpha", "revoked"), ("beta", "active")):
+        directory = tmp_path / "state" / project / "sessions" / "main"
+        directory.mkdir(parents=True)
+        event = {"kind": "worker_attempt.recorded", "payload": {"phase": phase}}
+        (directory / "events.jsonl").write_text(json.dumps(event) + "\n")
+
+    read = _journal_phases(tmp_path)
+
+    assert read.returncode == 0
+    assert json.loads(read.stdout) == {
+        "alpha/main": {"phase": "revoked", "pending": False},
+        "beta/main": {"phase": "active", "pending": False},
+    }
+
+
+@pytest.mark.parametrize("kind", ["directory", "link"])
+def test_a_journal_that_is_not_a_regular_file_fails_its_check(tmp_path: Path, kind: str) -> None:
+    directory = tmp_path / "state" / "project" / "sessions" / "main"
+    directory.mkdir(parents=True)
+    journal = directory / "events.jsonl"
+    if kind == "directory":
+        journal.mkdir()
+    else:
+        # A link whose target does not exist on the volume.
+        journal.symlink_to(tmp_path / "elsewhere.jsonl")
+
+    failed = _journal_phases(tmp_path)
+
+    assert failed.returncode != 0
+    assert "is not a regular file" in failed.stderr
     assert failed.stdout == ""
 
 
@@ -2199,15 +2252,16 @@ def test_the_journal_check_reads_the_last_worker_attempt_of_each_journal(tmp_pat
         text=True,
     ).stdout
     found = json.loads(output)
+    project = "4f0c3a5e-0000-4000-8000-000000000001"
     assert found == {
-        "revoked": {"phase": "revoked", "pending": False},
-        "fenced": {"phase": "fenced", "pending": False},
-        "local": {"phase": None, "pending": False},
-        "pending": {"phase": "revoked", "pending": True},
+        f"{project}/revoked": {"phase": "revoked", "pending": False},
+        f"{project}/fenced": {"phase": "fenced", "pending": False},
+        f"{project}/local": {"phase": None, "pending": False},
+        f"{project}/pending": {"phase": "revoked", "pending": True},
     }
     assert platform_backup._unrevoked("hw-home-s", found) == [
-        "session s, conversation fenced: its worker is fenced",
-        "session s, conversation pending: an append is unfinished",
+        f"session s, conversation {project}/fenced: its worker is fenced",
+        f"session s, conversation {project}/pending: an append is unfinished",
     ]
     # A volume without state, as of a gateway that never started, has no journal.
     empty = tmp_path / "none"

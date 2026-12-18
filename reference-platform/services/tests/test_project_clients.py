@@ -114,17 +114,20 @@ def test_redirect_uris_that_are_not_kept_are_removed(server: FakeKeycloak) -> No
 def test_a_redirect_uri_added_while_uris_are_kept_stays(server: FakeKeycloak) -> None:
     keycloak = _keycloak(server)
     keycloak.ensure_project_client("demo")
+    keycloak.add_redirect_uri("demo", "https://a.old.example.test/oauth_callback")
     added = "https://new.sessions.example.test/oauth_callback"
+    lock = keycloak._locks["hw-proj-demo"]
     with ThreadPoolExecutor(max_workers=1) as pool:
         adding: list[Any] = []
 
         def kept() -> set[str]:
-            # A launch that registers its session after the registry was read waits for
-            # the client, so its URI is added after the removal.
+            # The registry is read while the updates of the client are serialized, so a
+            # launch that registers its session afterwards adds its URI after the removal.
+            assert lock.locked()
             adding.append(pool.submit(keycloak.add_redirect_uri, "demo", added))
             return set()
 
-        keycloak.keep_redirect_uris("demo", kept)
+        assert keycloak.keep_redirect_uris("demo", kept)
         adding[0].result()
 
     assert server.by_client_id("hw-proj-demo")["redirectUris"] == [added]
