@@ -30,6 +30,19 @@ _TOKEN_MARGIN = 30.0
 _POST_LOGOUT_REDIRECT_URIS = "post.logout.redirect.uris"
 
 
+def failure(error: BaseException) -> str:
+    """Describe a failed admin API call for a log without tokens or secrets.
+
+    The description is the exception type, with the HTTP status of a refused request or
+    the client identifier of a missing client.
+    """
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"{type(error).__name__} {error.response.status_code}"
+    if type(error) is LookupError and error.args:
+        return f"LookupError {error.args[0]}"
+    return type(error).__name__
+
+
 # The public client of the command line, which requests a project's scope.
 COMMAND_LINE_CLIENT = "heartwood-cli"
 

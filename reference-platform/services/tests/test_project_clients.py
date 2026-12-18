@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import httpx
 import pytest
@@ -235,3 +236,27 @@ def test_project_scope_needs_the_command_line_client(server: FakeKeycloak) -> No
     with pytest.raises(LookupError):
         _keycloak(server).ensure_project_scope("demo")
     assert server.created_scopes == {}
+
+
+def test_project_scope_created_by_someone_else_meanwhile_is_offered(
+    server: FakeKeycloak, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = server._admin
+
+    def created_first(
+        method: str,
+        parts: list[str],
+        query: httpx.QueryParams,
+        body: Any,  # noqa: ANN401
+    ) -> httpx.Response:
+        if parts == ["client-scopes"] and method == "POST":
+            # An administrator creates the scope between the lookup and the creation.
+            server.scopes["scope-project-demo"] = "project-demo"
+        return admin(method, parts, query, body)
+
+    monkeypatch.setattr(server, "_admin", created_first)
+
+    assert _keycloak(server).ensure_project_scope("demo")
+
+    assert server.created_scopes == {}
+    assert server.by_client_id("heartwood-cli")["optionalClientScopes"] == ["project-demo"]

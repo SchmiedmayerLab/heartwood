@@ -62,7 +62,7 @@ from heartwood_platform.control.inference import (
 )
 from heartwood_platform.control.invitations import InvitationPolicy, Invitations
 from heartwood_platform.control.journal import Journal
-from heartwood_platform.control.keycloak import Keycloak
+from heartwood_platform.control.keycloak import Keycloak, failure
 from heartwood_platform.control.launch import LaunchService
 from heartwood_platform.control.litellm import LiteLLM
 from heartwood_platform.control.openshell import OpenShellProviders, ProviderRoute
@@ -140,7 +140,7 @@ _LONGEST_SESSION_SECONDS = 27 * 86_400
 # After a failure of its writes into Keycloak at the start, the service waits this long,
 # twice as long after each further failure, up to the longest wait.
 _STARTUP_FIRST_RETRY_SECONDS = 5.0
-_STARTUP_LONGEST_RETRY_SECONDS = 120.0
+_STARTUP_LONGEST_RETRY_SECONDS = 30.0
 
 
 class SessionLimitSettings(_Settings):
@@ -604,16 +604,10 @@ class StartupWrites:
                 return
             # Any failure, so that the thread does not end before the writes succeeded.
             except Exception as error:
-                status = (
-                    f" {error.response.status_code}"
-                    if isinstance(error, httpx.HTTPStatusError)
-                    else ""
-                )
                 _LOGGER.warning(
-                    "the writes into Keycloak at the start failed with %s%s;"
-                    " it is retried in %.0f seconds",
-                    type(error).__name__,
-                    status,
+                    "the writes into Keycloak at the start failed with %s;"
+                    " they are retried in %.0f seconds",
+                    failure(error),
                     wait,
                 )
             if stopped.wait(wait):

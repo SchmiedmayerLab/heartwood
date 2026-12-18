@@ -45,6 +45,7 @@ from heartwood_platform.control.invitations import (
     OpenInvitation,
 )
 from heartwood_platform.control.journal import Channel, Journal, Outcome
+from heartwood_platform.control.keycloak import failure
 from heartwood_platform.control.launch import (
     LaunchService,
     NoSessionError,
@@ -585,7 +586,7 @@ class Operations:
                     "the setup of the created project %s failed and is repeated at its first"
                     " launch: %s",
                     operation.project,
-                    type(error).__name__,
+                    failure(error),
                 )
         if not acting:
             return Result(sequence, details=details)

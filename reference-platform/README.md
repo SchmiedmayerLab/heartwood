@@ -114,19 +114,24 @@ The realm import creates the client scopes `svc-control`, `svc-data` and `svc-jo
 It creates the client `heartwood-control` with the role `manage-clients` and the optional scope `kc-admin-api`, the audience clients `heartwood-data` and `heartwood-jobs`, and the public client `heartwood-cli`.
 `heartwood-cli` has full scope turned off, so its tokens name only the audiences of the requested scopes, such as `hw-proj-<id>`; the default roles of an account created in Keycloak add no `account` audience to them, and a gateway refuses a token with any other audience.
 Keycloak imports the realm at its first start only, so an existing installation keeps full scope on `heartwood-cli` until it is turned off in Keycloak.
-The control service creates the same scope with its role `manage-clients` and makes it an optional scope of `heartwood-cli`, unless it is one already, for every project of its registry at each start, after `project.create` and at each launch, so a project added to `projects` on an upgrade or created at run time gets one as well; an existing scope is left as it is.
-It creates the confidential client `heartwood-console` of the [platform console](#platform-console), with the authorization code flow and required PKCE (S256), the redirect URI `https://<console.host>/oauth/callback`, the post-logout redirect URI `https://<console.host>/`, standard token exchange and the optional scope `svc-control`; Helm generates its secret in the Secret `heartwood-console-keycloak`.
-At each start, the control service makes these two addresses of the current `console.host` the client's only redirect URI and post-logout redirect URI with its role `manage-clients`, which removes any other address of the client, so an upgrade that changes `console.host` also changes them in the realm that Keycloak keeps.
-After any failure, such as while an upgrade restarts Keycloak, it tries again after 5 seconds, waiting twice as long after each further failure, up to two minutes.
-The control service reports itself ready only after these writes at its start, together with the project scopes, succeeded, so a rollout or `helm upgrade --wait` does not finish while a sign-in at the new host would fail with `Invalid parameter: redirect_uri`.
+The realm import also creates the confidential client `heartwood-console` of the [platform console](#platform-console), with the authorization code flow and required PKCE (S256), the redirect URI `https://<console.host>/oauth/callback`, the post-logout redirect URI `https://<console.host>/`, standard token exchange and the optional scope `svc-control`; Helm generates its secret in the Secret `heartwood-console-keycloak`.
 The client scope `svc-console` adds the audience `heartwood-console`, is an optional scope of `heartwood-cli` and shows the text "Act as you in the Heartwood console" on the consent page of a device sign-in.
-Without an [institutional identity provider](#institutional-sign-in), it creates one account for each entry in `researchers`, with the entry's `subject` as the identifier of the account and the subject of its tokens.
+Without an [institutional identity provider](#institutional-sign-in), the realm import creates one account for each entry in `researchers`, with the entry's `subject` as the identifier of the account and the subject of its tokens.
 The accounts are synthetic, and `projects[].members` names them by subject.
 Helm generates the password of each account at the first installation and stores it in the Secret `keycloak-researchers` under the user name.
 `files/keycloak-client-scopes.json` holds the built-in client scopes of the pinned Keycloak release, because a realm file that lists client scopes replaces the built-in ones.
 The Job `keycloak-bootstrap` disables the temporary administrator that Keycloak creates at its first start.
 Keycloak skips the import when the realm exists, so a later change to the realm, other than the console client's addresses and the project scopes, needs a temporary administrator from `kc.sh bootstrap-admin`.
 An account added to `researchers` after the first installation gets a password in the Secret and no account in Keycloak until it is created that way.
+
+Because Keycloak keeps the realm it imported, the control service makes two changes to it with its role `manage-clients` at each start, before it reports itself ready:
+
+- It makes the redirect URI and the post-logout redirect URI of the current `console.host` the only addresses of `heartwood-console`, which removes any other address of that client, so an upgrade that changes `console.host` also changes them in Keycloak.
+- It creates the scope `project-<id>` as the realm file defines it for every project of its registry, unless the scope exists, and makes it an optional scope of `heartwood-cli`, unless it is one already. It does the same after `project.create` and at each launch of a session in the project. A scope that an administrator removed from `heartwood-cli` is therefore attached again at the next start or launch.
+
+The registry holds the projects of `projects` in the values mode of `control.registryMode`, as in [Control Service](#control-service), and the projects of the first installation and of `project.create` in the default managed mode, where a `projects` entry added later has no effect.
+After any failure, such as while an upgrade restarts Keycloak, the control service tries again after 5 seconds, waiting twice as long after each further failure, up to 30 seconds.
+Until these changes succeed, `/healthz` answers HTTP 503, so a rollout or `helm upgrade --wait` does not finish while a sign-in at a new console host would fail with `Invalid parameter: redirect_uri`.
 
 A new realm has brute-force detection turned on with a temporary lockout.
 From the fifth failed sign-in of an account, Keycloak refuses that account's sign-ins for one minute after each failure, one minute longer for every five failures, up to fifteen minutes; two failures within one second also lock it for a minute.

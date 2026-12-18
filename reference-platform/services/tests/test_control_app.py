@@ -795,6 +795,8 @@ def test_startup_writes_are_retried_with_growing_waits_until_keycloak_answers(
     assert stopped.waits == [5.0, 10.0, 20.0, 30.0, 30.0]
     assert startup.ready.is_set()
     warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert "failed with ConnectError;" in warnings[0]
+    assert "failed with LookupError heartwood-console;" in warnings[1]
     assert "failed with HTTPStatusError 403;" in warnings[2]
     assert "failed with RuntimeError;" in warnings[3]
 

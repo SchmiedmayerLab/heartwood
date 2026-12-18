@@ -714,6 +714,14 @@ Verify a restored bundle with the active deployment profile or an independently 
 
 See [Audit Checkpoints and Retention](../operate/audit-checkpoints.md) for the complete workflow and the limits of the signed retention declaration.
 
+## Reference Platform Control Service Stays Unready
+
+On the Kubernetes reference platform, the control service answers `/healthz` with HTTP 503 and `{"status": "starting"}` until its writes into Keycloak at the start succeed: the redirect URIs of the console client and the client scopes of the registry's projects, as the section Keycloak Realm of `reference-platform/README.md` describes.
+Its log names the failure, such as `HTTPStatusError 401`, `HTTPStatusError 403` or a `LookupError` with the missing client, and the service tries again within 30 seconds.
+Check that the Secret `heartwood-control-keycloak` holds the secret of the client `heartwood-control`, that the client's service account holds the role `manage-clients` of `realm-management`, and that the clients `heartwood-console` and `heartwood-cli` exist in the realm `heartwood`.
+A fix in Keycloak or in the Secret takes effect at the next attempt.
+When the fix is a new release of the chart, delete the pod `heartwood-control-0` after the upgrade if it stays unready, because a StatefulSet does not replace a pod of the earlier revision that never became ready.
+
 ## Collect Safe Diagnostics
 
 Share the Heartwood version, `heartwood doctor --json`, platform, image tag or digest, failing `HW-*` code, and a minimal synthetic reproduction.

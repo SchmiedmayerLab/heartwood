@@ -973,7 +973,7 @@ def test_only_a_console_token_names_the_command_line_interface(
 
 
 def test_a_created_project_stays_applied_when_its_scope_cannot_be_created(
-    platform_demo: Platform,
+    platform_demo: Platform, caplog: pytest.LogCaptureFixture
 ) -> None:
     platform = platform_demo
     del platform.keycloak.clients["uuid-cli"]
@@ -990,3 +990,5 @@ def test_a_created_project_stays_applied_when_its_scope_cannot_be_created(
     assert created.status_code == 200
     assert platform.registry.has_project("fresh")
     assert platform.journal.entries()[-1]["outcome"] == "applied"
+    assert "the setup of the created project fresh failed" in caplog.text
+    assert "LookupError heartwood-cli" in caplog.text
