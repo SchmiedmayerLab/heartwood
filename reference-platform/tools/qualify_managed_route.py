@@ -1174,7 +1174,8 @@ def record(arguments: argparse.Namespace) -> None:
     """Record the commit and installed images of a chart installed from published images.
 
     The record of published images must carry its attestation and name the checkout's
-    commit, and the installation must pin each of its images and its worker's interpreter.
+    commit, and the installation must pin each of its images and its worker's interpreter,
+    stage the worker image alone and set no other image.
     """
     commit = _clean_checkout()
     path: Path = arguments.published_images
@@ -1187,13 +1188,18 @@ def record(arguments: argparse.Namespace) -> None:
         raise SystemExit(f"The published images were not built from {commit}.")
     cluster = Cluster(arguments.context)
     images = deployed_images(installed_values(cluster.context))
+    pins = chart_pins(published)
     expected = {
-        **chart_pins(published),
+        **pins,
         "control.modelRoute.binaries": json.dumps([published["worker_interpreter"]]),
+        "sessions.stagingImages": json.dumps([pins["control.worker.image"]]),
     }
-    staging = json.loads(images["sessions.stagingImages"])
-    if any(images.get(name) != value for name, value in expected.items()) or (
-        expected["control.worker.image"] not in staging
+    # The supervisor and sandbox images stay the chart's upstream pins, which the gateway
+    # build pins too, so an OpenShell repository may only be empty.
+    others = {name: value for name, value in images.items() if name not in expected}
+    if any(images.get(name) != value for name, value in expected.items()) or others not in (
+        {},
+        {"images.openshellRepository": ""},
     ):
         raise SystemExit("The installed images differ from the published images.")
     cluster.apply(

@@ -512,13 +512,23 @@ def _installed_from(published: dict[str, Any]) -> dict[str, Any]:
             "worker": {"image": pins["control.worker.image"]},
             "modelRoute": {"binaries": [published["worker_interpreter"]]},
         },
-        "sessions": {"stagingImages": [pins["control.worker.image"], "registry.test/other"]},
+        "sessions": {"stagingImages": [pins["control.worker.image"]]},
     }
 
 
 @pytest.mark.parametrize(
     "change",
-    [None, "other-commit", "other-image", "unstaged-worker", "other-interpreter"],
+    [
+        None,
+        "empty-openshell-repository",
+        "other-commit",
+        "other-image",
+        "unstaged-worker",
+        "other-staging-image",
+        "other-interpreter",
+        "openshell-repository",
+        "unpinned-image",
+    ],
 )
 def test_the_build_record_is_written_only_for_the_verified_published_images(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str | None
@@ -534,6 +544,14 @@ def test_the_build_record_is_written_only_for_the_verified_published_images(
         installed["images"]["litellm"] = "registry.test/litellm@sha256:" + "f" * 64
     elif change == "unstaged-worker":
         installed["sessions"]["stagingImages"] = ["registry.test/other"]
+    elif change == "other-staging-image":
+        installed["sessions"]["stagingImages"].append("registry.test/other")
+    elif change == "empty-openshell-repository":
+        installed["images"]["openshellRepository"] = ""
+    elif change == "openshell-repository":
+        installed["images"]["openshellRepository"] = "registry.test/openshell"
+    elif change == "unpinned-image":
+        installed["images"]["keycloak"] = "registry.test/keycloak@sha256:" + "f" * 64
     elif change == "other-interpreter":
         installed["control"]["modelRoute"]["binaries"] = ["/usr/bin/python3"]
     attested: list[tuple[str, ...]] = []
@@ -548,7 +566,7 @@ def test_the_build_record_is_written_only_for_the_verified_published_images(
         source_ref="refs/heads/gke-deployment",
         repository="SchmiedmayerLab/heartwood",
     )
-    if change is not None:
+    if change not in {None, "empty-openshell-repository"}:
         with pytest.raises(SystemExit, match=r"not built from|differ from the published"):
             qualifier.record(arguments)
         assert cluster.applied == []
