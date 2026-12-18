@@ -1672,6 +1672,17 @@ def test_a_resumption_without_an_installed_release_starts_no_writer_without_a_ho
     assert _HOLD not in deployed.config_maps
 
 
+def test_a_deployment_without_an_installed_release_starts_no_writer_without_a_hold(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    _stop_writers(deployed)
+    deployed.release[-1]["status"] = "uninstalling"
+    deployed.calls.clear()
+    _run(deployed, tmp_path, "deploy", "--backup")
+    assert not any("scale" in call for call in deployed.calls)
+    assert not any("create --filename" in " ".join(call) for call in deployed.calls)
+
+
 def test_a_backup_that_holds_the_platform_during_a_resumption_keeps_its_writers_stopped(
     deployed: BackupCloud, tmp_path: Path
 ) -> None:

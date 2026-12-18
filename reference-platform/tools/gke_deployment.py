@@ -2081,8 +2081,8 @@ class Deployment:
         stopped = self._confirm("Stop the platform and take a backup? [y/N] ")
         if stopped is not None:
             return stopped
-        # Under the hold no deployment or rollout starts the writers again before the
-        # backup is complete.
+        # Under the hold no deployment, rollout or resumption starts the writers again
+        # before the backup is complete.
         with TemporaryDirectory(prefix="heartwood-gke-") as directory:
             holder = self._take_hold(context, "backup", Path(directory))
             try:

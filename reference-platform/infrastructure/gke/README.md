@@ -220,7 +220,7 @@ The revision of an upgrade that was interrupted or failed names a commit that He
 | Role and RoleBinding `heartwood-deployment-function` | The service account `heartwood-deployment-function@PROJECT.iam.gserviceaccount.com` may create Jobs, read and delete the Job `heartwood-rollout` and read the ConfigMap `heartwood-deployment`, in this namespace only |
 | ValidatingAdmissionPolicy `heartwood-rollout-jobs` | Admits in the namespace only the Job `heartwood-rollout`, whose pod template meets the rules of `heartwood-rollout-pods` |
 | ValidatingAdmissionPolicy `heartwood-rollout-pods` | Admits in the namespace only pods that run as `heartwood-deployer` with one container of the image `heartwood-deployment` by digest from the registry of the release's platform services image, without a command, arguments, lifecycle hook or probe of its own, without init or ephemeral containers, with no variable but `HEARTWOOD_ROLLOUT_RECORD` and `HEARTWOOD_ROLLOUT_OVER` by value, and with no volume but empty directories and the volume `kube-api-access-*` with the ServiceAccount's token, the cluster's CA certificate and the namespace, which Kubernetes adds |
-| ValidatingAdmissionPolicy `heartwood-rollout-connections` | Refuses in the namespace every command in, attachment to, port forward of and proxied request to a pod through the Kubernetes API, to everyone, because the pod of a rollout holds the token of `heartwood-deployer` |
+| ValidatingAdmissionPolicy `heartwood-rollout-connections` | Refuses in the namespace, to everyone, the subresources `pods/exec`, `pods/attach`, `pods/portforward` and `pods/proxy`, with which the Kubernetes API runs a command in, attaches to, forwards a port of or proxies a request to a pod, because the pod of a rollout holds the token of `heartwood-deployer` |
 | ConfigMap `heartwood-deployment` | The commit of `deployment.commit` of the last revision of the release that Helm deployed and the digest of what a rollout leaves as it is |
 
 The three policies have the failure policy `Fail`.
@@ -365,7 +365,7 @@ python3 reference-platform/tools/gke_deployment.py backup --project PROJECT
 
 `backup` takes a backup that is exact across the stores.
 While another command holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
-It takes the update hold itself until the platform's writers run again, so no deployment or rollout starts them while the backup is taken.
+It takes the update hold itself until the platform's writers run again, so no deployment, rollout or resumption starts them while the backup is taken.
 It asks, and then stops the console, the control service, every session's gateway, the job and data services, the model proxy, Keycloak, the object store and PostgreSQL, takes a backup under the plan, checks that it succeeded and holds the Secrets and a volume of every bound claim, starts the platform again and waits until it is healthy.
 The platform is unavailable meanwhile: turns in progress end as after a [suspension](../../README.md#suspension), sessions read as stopped until their researchers launch them again, and a batch task that writes results meanwhile can fail.
 The platform also starts again when the backup fails or the command is interrupted, and the command then deletes that backup, which is not exact; when it cannot, it names the backup.

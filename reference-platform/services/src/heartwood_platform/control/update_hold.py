@@ -4,14 +4,15 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""The update hold, with which a deployment announces an update of the platform.
+"""The update hold, with which a command announces a change of the platform.
 
-A deployment creates the ConfigMap ``heartwood-update-hold`` in the control service's
-namespace before it changes the release, and deletes it afterwards. Its ``expires_at``
-bounds the hold, so a deployment that stopped without deleting it holds nothing back
-for longer. While the hold is in force, the control service launches no session. Once the
-hold's ``drain`` is on, which the deployment switches on right before it changes the
-release, the service also stops each gateway that answers a drain for an update, with the
+A deployment, a rollout, a backup, a resumption or a removal creates the ConfigMap
+``heartwood-update-hold`` in the control service's namespace before it changes the
+platform, and deletes it afterwards. Its ``expires_at`` bounds the hold, so a command
+that stopped without deleting it holds nothing back for longer. While the hold is in
+force, the control service launches no session. Once the hold's ``drain`` is on, which a
+deployment or a rollout switches on right before it changes the release, the service
+also stops each gateway that answers a drain for an update, with the
 session's volume kept.
 
 A ConfigMap whose ``expires_at`` cannot be read is in force until it is deleted, and a
@@ -34,7 +35,7 @@ NAME = "heartwood-update-hold"
 
 
 class UpdateHold:
-    """Reads whether a deployment holds the platform for an update."""
+    """Reads whether a command holds the platform with the update hold."""
 
     def __init__(
         self,

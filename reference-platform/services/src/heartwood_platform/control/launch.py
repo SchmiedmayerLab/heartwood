@@ -195,8 +195,8 @@ class LaunchService:
         serving certificate of the gateway at each launch. A launch runs the session's
         gateway pod, Service and route through ``gateways``, and a stop deletes them.
         ``limits`` returns each project's session limits, from which a gateway's manifest
-        names when the platform stops it. While ``update_hold`` returns that a deployment
-        holds the platform for an update, a launch is refused.
+        names when the platform stops it. While ``update_hold`` returns that a command
+        holds the platform with the update hold, a launch is refused.
         """
         self._registry = registry
         self._clients = clients
