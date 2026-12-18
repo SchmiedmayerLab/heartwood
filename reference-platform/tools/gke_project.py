@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -292,10 +293,13 @@ def _parse(text: str, source: str) -> Any:  # noqa: ANN401
 
 
 # Google applies a change to access, such as a new role or a new service account, usually
-# within two minutes and at most within seven. Until then, calls that depend on it are
-# refused or do not find the account.
+# within two minutes and at most within seven; a newly enabled API also refuses calls for
+# a while. Until then, calls that depend on the change are refused or do not find the
+# account.
 SETTLE_SECONDS = 7 * 60
 SETTLE_PAUSE = 20
+# The Pub/Sub service agent exists only in older projects, so its binding waits this long.
+AGENT_LIMIT = 60
 UNSETTLED = ("PERMISSION_DENIED", "does not have permission", "does not exist", "NOT_FOUND")
 
 
@@ -313,37 +317,56 @@ class Gcloud:
         self.sleep = sleep
         self.report = report
         self.settling = False
+        # The seconds waited since the last change.
+        self.waited = 0
 
     def changed(self) -> None:
-        """Note a change to access; later refusals are retried until Google applies it."""
+        """Note a change; later refusals are retried until Google applies it."""
         self.settling = True
+        self.waited = 0
+
+    def wait(
+        self,
+        what: str,
+        error: str | None,
+        limit: int = SETTLE_SECONDS,
+        pause: int = SETTLE_PAUSE,
+    ) -> bool:
+        """Pause with a progress line when a change of the run may cause the error.
+
+        An error of None counts as one that the change may cause. Return whether the
+        call should be tried again: only after a change, and while less than `limit`
+        seconds have been waited since the last change.
+        """
+        unsettled = error is None or any(text in error for text in UNSETTLED)
+        if not (self.settling and unsettled and self.waited < limit):
+            return False
+        self.report(
+            f"Waiting for Google Cloud to apply the changes before {what} "
+            f"({self.waited} of at most {limit} seconds)."
+        )
+        self.sleep(pause)
+        self.waited += pause
+        return True
 
     def call(self, *arguments: str) -> Result:
         """Run gcloud and return the result, whether it succeeded or not."""
         return self.run(["gcloud", *arguments])
 
-    def output(self, *arguments: str) -> str:
+    def output(self, *arguments: str, limit: int | None = None) -> str:
         """Run gcloud and return its standard output; fail with its error output.
 
-        After a change to access, a refusal that the change may resolve is retried with
-        a progress line until SETTLE_SECONDS have passed.
+        After a change, a refusal that the change may cause is retried until
+        SETTLE_SECONDS have passed since the change, or `limit` seconds in this call.
         """
-        waited = 0
+        what = f"gcloud {' '.join(arguments[:3])}"
+        bound = SETTLE_SECONDS if limit is None else min(SETTLE_SECONDS, self.waited + limit)
         while True:
             result = self.call(*arguments)
             if result.returncode == 0:
                 return result.stdout
-            unsettled = any(text in result.stderr for text in UNSETTLED)
-            if not (self.settling and unsettled and waited < SETTLE_SECONDS):
-                raise SetupError(
-                    f"gcloud {' '.join(arguments[:3])} failed: {result.stderr.strip()}"
-                )
-            self.report(
-                f"Waiting for Google Cloud to apply the access changes before gcloud "
-                f"{' '.join(arguments[:3])} ({waited} of at most {SETTLE_SECONDS} seconds)."
-            )
-            self.sleep(SETTLE_PAUSE)
-            waited += SETTLE_PAUSE
+            if not self.wait(what, result.stderr, bound):
+                raise SetupError(f"{what} failed: {result.stderr.strip()}")
 
     def json(self, *arguments: str) -> Any:  # noqa: ANN401
         """Run gcloud with JSON output and return the parsed answer."""
@@ -1096,7 +1119,7 @@ class Setup:
         self.gcloud.changed()
         self.out(f"Granted {grant.describe()}.")
 
-    def _grant_on_account(self, name: str, grant: Grant) -> None:
+    def _grant_on_account(self, name: str, grant: Grant, limit: int | None = None) -> None:
         email = _account_email(name, self.project)
         self.gcloud.output(
             "iam",
@@ -1105,6 +1128,7 @@ class Setup:
             email,
             f"--project={self.project}",
             *grant.command(),
+            limit=limit,
         )
         self.gcloud.changed()
         self.out(f"Granted {grant.describe()} on {email}.")
@@ -1114,13 +1138,12 @@ class Setup:
         zone = self.options.dns_zone
         assert zone is not None
         location = f"--project={self.project}"
-        for attempt in range(6):
-            if attempt:
-                self.gcloud.sleep(10)
+        conflicts = 0
+        while True:
             policy = self.gcloud.json("dns", "managed-zones", "get-iam-policy", zone, location)
             policy = policy or {}
             if _holds(policy, grant):
-                break
+                return
             bindings = policy.setdefault("bindings", [])
             binding = next(
                 (
@@ -1149,10 +1172,12 @@ class Setup:
                 )
             if result.returncode == 0:
                 break
-        else:
-            raise SetupError(
-                f"gcloud dns managed-zones set-iam-policy failed: {result.stderr.strip()}"
-            )
+            what = "gcloud dns managed-zones set-iam-policy"
+            if "ABORTED" in result.stderr and conflicts < 5:
+                conflicts += 1
+                self.gcloud.sleep(10)
+            elif not self.gcloud.wait(what, result.stderr):
+                raise SetupError(f"{what} failed: {result.stderr.strip()}")
         self.gcloud.changed()
         self.out(f"Granted {grant.describe()} on the managed zone {zone}.")
 
@@ -1183,6 +1208,8 @@ class Setup:
         """Enable the APIs, create the operator, grant its roles and create the bucket."""
         if survey.apis:
             self.gcloud.output("services", "enable", f"--project={self.project}", *survey.apis)
+            # A newly enabled API refuses calls for a while.
+            self.gcloud.changed()
             self.out(f"Enabled {' '.join(survey.apis)}.")
         if OPERATOR in survey.new_accounts:
             self._create_account(OPERATOR)
@@ -1322,9 +1349,10 @@ class Setup:
         for name, grant in survey.account_grants:
             if name == LIMIT:
                 try:
-                    self._grant_on_account(name, grant)
+                    # Projects created after April 2021 have no such agent and do not
+                    # need this binding, so the setup waits only briefly for it.
+                    self._grant_on_account(name, grant, limit=AGENT_LIMIT)
                 except SetupError as error:
-                    # Projects created after April 2021 do not need this binding.
                     self.out(f"{error}\nThe Pub/Sub service agent binding was not added.")
         self.deployed = self._deploy(
             LIMIT,
@@ -1375,18 +1403,26 @@ class Setup:
                 self.out(f"The {title} is current.")
                 return True
             self.out(f"Deploying the {title}.")
-            # New service accounts and roles can take a minute to reach the build and
-            # trigger services.
-            result = Result(1, "", "")
-            for attempt in range(3):
-                if attempt:
-                    self.out("The deployment did not succeed yet; trying again in a minute.")
-                    gcloud.sleep(60)
+            # New service accounts and roles can take minutes to reach the build and
+            # trigger services, so after a change in the run every failure is retried
+            # until it has settled; otherwise three attempts are made. A command that
+            # ran out of time is not repeated.
+            attempt = 0
+            while True:
+                attempt += 1
                 result = gcloud.call(*arguments(source), f"--update-labels={SOURCE_LABEL}={label}")
                 if result.returncode == 0:
                     gcloud.changed()
                     self.out(f"{title[0].upper()}{title[1:]} deployed.")
                     return True
+                if result.returncode == 124:
+                    break
+                if gcloud.wait(f"deploying the {title}", None, pause=60):
+                    continue
+                if attempt >= 3:
+                    break
+                self.out("The deployment did not succeed yet; trying again in a minute.")
+                gcloud.sleep(60)
             self.out(result.stderr.strip())
             return False
 
@@ -1543,15 +1579,21 @@ class Setup:
             return
         with TemporaryDirectory() as work:
             plain, encrypted = Path(work) / "key.json", Path(work) / "key.pem"
-            result = gcloud.call(
-                "iam",
-                "service-accounts",
-                "keys",
-                "create",
-                str(plain),
-                f"--iam-account={self.operator}",
-                f"--project={self.project}",
-            )
+            while True:
+                result = gcloud.call(
+                    "iam",
+                    "service-accounts",
+                    "keys",
+                    "create",
+                    str(plain),
+                    f"--iam-account={self.operator}",
+                    f"--project={self.project}",
+                )
+                # A new operator account can be refused or not found for a while.
+                if result.returncode == 0 or not gcloud.wait(
+                    "gcloud iam service-accounts keys create", result.stderr
+                ):
+                    break
             if result.returncode != 0:
                 raise SetupError(
                     f"Key creation failed: {result.stderr.strip()}\n"
@@ -2112,6 +2154,9 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
 def main(argv: Iterable[str] | None = None) -> int:
     """Run the command named on the command line."""
     arguments = parse(argv)
+    # Progress lines appear at once also when the output is piped.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(line_buffering=True)
     gcloud = Gcloud(run_command)
     try:
         api = google_api(arguments.project, gcloud)

@@ -976,16 +976,48 @@ def test_the_function_is_redeployed_when_its_label_differs() -> None:
     assert project.writes == [("deploy",)]
 
 
-def test_a_failed_deployment_leaves_the_spend_limit_inactive() -> None:
+def test_a_failed_deployment_without_a_change_is_tried_three_times() -> None:
     project = FakeProject()
+    assert _setup(project) == 0
+    assert project.function is not None
+    project.function["labels"] = {"heartwood-source": "outdated"}
     project.deploy_failures = 3
+    project.writes.clear()
+    project.sleeps.clear()
     lines: list[str] = []
 
     assert _setup(project, lines) == 1
 
     assert [entry[0] for entry in project.writes].count("deploy") == 3
-    assert project.sleeps.count(60) == 2
+    assert project.sleeps == [60, 60]
     assert lines[-1] == "The spend limit is NOT active; the command can be run again."
+
+
+def test_a_failed_deployment_after_a_change_is_retried_until_the_change_settled() -> None:
+    project = FakeProject()
+    project.deploy_failures = 1000
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    assert project.sleeps == [60] * (gke_project.SETTLE_SECONDS // 60)
+    deploys = [entry[0] for entry in project.writes].count("deploy")
+    assert deploys == len(project.sleeps) + 1
+    assert lines[-1] == "The spend limit is NOT active; the command can be run again."
+
+
+def test_a_deployment_that_ran_out_of_time_is_not_repeated() -> None:
+    project = FakeProject()
+    timeout = gke_project.Result(124, "", "gcloud did not finish within 1800 seconds")
+    project.overrides["functions deploy heartwood-spend-limit"] = timeout
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    deploys = [call for call in project.calls if call[1:3] == ["functions", "deploy"]]
+    assert len(deploys) == 1
+    assert 60 not in project.sleeps
+    assert "gcloud did not finish within 1800 seconds" in lines
 
 
 def test_a_deployment_that_succeeds_on_retry_activates_the_limit() -> None:
@@ -1247,6 +1279,71 @@ def test_without_a_dns_zone_a_project_dns_role_stays() -> None:
     assert _setup(project) == 0
 
     assert not [entry for entry in project.writes if entry[0] in ("project removal", "zone policy")]
+
+
+def test_a_zone_grant_that_is_held_on_a_second_reading_is_not_reported() -> None:
+    project = FakeProject()
+    project.zone_conflicts = 1
+    original = project._set_zone_policy
+
+    def conflict_then_held(arguments: list[str]) -> Any:  # noqa: ANN401
+        result = original(arguments)
+        # The concurrent change was the same grant.
+        project.zones["heartwood"]["bindings"] = [
+            {"role": "roles/dns.admin", "members": [_OPERATOR]}
+        ]
+        return result
+
+    project._set_zone_policy = conflict_then_held  # type: ignore[method-assign]
+    lines: list[str] = []
+
+    assert _setup(project, lines, dns_zone="heartwood") == 0
+
+    assert 10 in project.sleeps
+    assert not any(line.startswith("Granted") and "managed zone" in line for line in lines)
+
+
+def test_a_zone_policy_refusal_without_a_change_stops_at_once() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    gcloud = gke_project.Gcloud(project, sleep=project.sleeps.append, report=lambda _line: None)
+    project.overrides["dns managed-zones set-iam-policy"] = gke_project.Result(
+        1, "", "PERMISSION_DENIED"
+    )
+    setup = gke_project.Setup(
+        gke_project.Options(project=_PROJECT, dns_zone="heartwood"),
+        gcloud,
+        project.api,
+        lambda _prompt: "y",
+        lambda _line: None,
+        {},
+    )
+
+    with pytest.raises(gke_project.SetupError, match="PERMISSION_DENIED"):
+        setup._grant_on_zone(gke_project.Grant(_OPERATOR, "roles/dns.admin"))
+    assert project.sleeps == []
+
+
+def test_a_zone_policy_refusal_after_a_change_waits_and_reads_the_policy_again() -> None:
+    project = FakeProject()
+    refusals = [gke_project.Result(1, "", "PERMISSION_DENIED")] * 2
+    original = project._set_zone_policy
+
+    def refuse_then_set(arguments: list[str]) -> Any:  # noqa: ANN401
+        return refusals.pop() if refusals else original(arguments)
+
+    project._set_zone_policy = refuse_then_set  # type: ignore[method-assign]
+    lines: list[str] = []
+
+    assert _setup(project, lines, dns_zone="heartwood") == 0
+
+    assert {"role": "roles/dns.admin", "members": [_OPERATOR]} in project.zones["heartwood"][
+        "bindings"
+    ]
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 2
+    reads = [
+        call for call in project.calls if call[1:4] == ["dns", "managed-zones", "get-iam-policy"]
+    ]
+    assert len(reads) >= 3
 
 
 def test_a_concurrent_zone_policy_change_is_read_again_and_kept() -> None:
@@ -1715,13 +1812,14 @@ def test_a_deleted_disabled_or_widened_trust_stops_the_setup_before_any_change(
 
 def test_a_function_that_does_not_deploy_fails_the_setup_and_grants_no_invoker() -> None:
     project = FakeProject(roles=("roles/owner",))
-    project.deployment_failures = 3
+    project.deployment_failures = 1000
     lines: list[str] = []
     assert _setup(project, lines, deployment="dev", budget=None) == 1
     assert project.invokers == []
     assert not any(line.startswith("  DEPLOYMENT_FUNCTION_URL") for line in lines)
     assert lines[-1] == "The deployment function is NOT deployed; the command can be run again."
     # The next run completes the setup.
+    project.deployment_failures = 0
     assert _setup(project, deployment="dev", budget=None) == 0
     assert project.invokers == [f"serviceAccount:{_DEPLOYMENT_EMAIL}"]
 
@@ -1764,3 +1862,108 @@ def _label_of_the_files_in_their_directory(arguments: list[str]) -> str:
         digest.update(name.encode() + b"\0" + (source / name).read_bytes() + b"\0")
     digest.update("\0".join(arguments).encode())
     return digest.hexdigest()[:32]
+
+
+def test_a_command_that_runs_out_of_time_fails_with_status_124(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def expire(arguments: list[str], **_options: Any) -> Any:  # noqa: ANN401
+        raise gke_project.subprocess.TimeoutExpired(arguments, gke_project.COMMAND_TIMEOUT)
+
+    monkeypatch.setattr(gke_project.subprocess, "run", expire)
+
+    result = gke_project.run_command(["gcloud", "functions", "deploy"])
+
+    assert result.returncode == 124
+    assert str(gke_project.COMMAND_TIMEOUT) in result.stderr
+
+
+def test_a_new_account_that_is_not_found_yet_is_retried() -> None:
+    project = FakeProject()
+    missing = [f"NOT_FOUND: Service account {_OPERATOR_EMAIL} does not exist."] * 2
+    original = project._bind_account
+
+    def not_found_then_bind(arguments: list[str]) -> Any:  # noqa: ANN401
+        return project._fail(missing.pop()) if missing else original(arguments)
+
+    project._bind_account = not_found_then_bind  # type: ignore[method-assign]
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 0
+
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 2
+    assert (
+        f"Granted roles/iam.serviceAccountTokenCreator to {_CALLER} on {_OPERATOR_EMAIL}." in lines
+    )
+
+
+def test_a_refusal_of_the_first_change_stops_the_setup_at_once() -> None:
+    project = FakeProject()
+    project.overrides["services enable"] = gke_project.Result(1, "", "PERMISSION_DENIED")
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 1
+
+    assert project.sleeps == []
+    assert not any(line.startswith("Waiting for Google Cloud") for line in lines)
+    assert [call[1:3] for call in project.calls].count(["services", "enable"]) == 1
+
+
+def test_a_missing_pubsub_agent_is_waited_for_briefly_and_the_setup_continues() -> None:
+    project = FakeProject()
+    original = project._bind_account
+
+    def without_agent(arguments: list[str]) -> Any:  # noqa: ANN401
+        if f"--member={_AGENT}" in arguments:
+            return project._fail(f"INVALID_ARGUMENT: Service account {_AGENT} does not exist.")
+        return original(arguments)
+
+    project._bind_account = without_agent  # type: ignore[method-assign]
+    lines: list[str] = []
+
+    assert _setup(project, lines) == 0
+
+    # The account was just created, so the binding waits, but only for the short bound.
+    waited = sum(pause for pause in project.sleeps if pause == gke_project.SETTLE_PAUSE)
+    assert waited == gke_project.AGENT_LIMIT
+    assert any(line.endswith("The Pub/Sub service agent binding was not added.") for line in lines)
+    assert lines[-1] == "The spend limit of 1000 USD per month is active."
+
+
+def test_a_key_of_a_new_operator_that_is_not_found_yet_is_created_after_a_wait(
+    tmp_path: Path,
+) -> None:
+    project = FakeProject()
+    missing = [f"NOT_FOUND: Service account {_OPERATOR_EMAIL} does not exist."]
+    original = project._keys
+
+    def not_found_then_create(arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[3] == "create" and missing:
+            return project._fail(missing.pop())
+        return original(arguments)
+
+    project._keys = not_found_then_create  # type: ignore[method-assign]
+    output = tmp_path / "credentials.pem"
+
+    assert _setup(project, encrypt_to=tmp_path / "recipient.pem", output=output) == 0
+
+    assert output.read_text(encoding="utf-8") == "encrypted key"
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 1
+
+
+def test_the_settling_time_counts_from_the_last_change_across_calls() -> None:
+    project = FakeProject()
+    gcloud = gke_project.Gcloud(project, sleep=project.sleeps.append, report=lambda _line: None)
+    project.overrides["services enable"] = gke_project.Result(1, "", "PERMISSION_DENIED")
+    gcloud.changed()
+
+    for _ in range(2):
+        with pytest.raises(gke_project.SetupError, match="PERMISSION_DENIED"):
+            gcloud.output("services", "enable", "sts.googleapis.com")
+    # The second call waits no more, because the time since the change is spent.
+    assert sum(project.sleeps) == gke_project.SETTLE_SECONDS
+
+    gcloud.changed()
+    with pytest.raises(gke_project.SetupError, match="PERMISSION_DENIED"):
+        gcloud.output("services", "enable", "sts.googleapis.com")
+    assert sum(project.sleeps) == 2 * gke_project.SETTLE_SECONDS
