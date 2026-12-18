@@ -2994,8 +2994,8 @@ def test_gke_qualification_runs_only_after_a_required_review(
 ) -> None:
     monkeypatch.syspath_prepend(str(_ROOT / "deploy"))
     producer = importlib.import_module("gke_qualification")
-    environment = copy.deepcopy(_REVIEWED_ENVIRONMENT)
-    approvals = [copy.deepcopy(_APPROVAL)]
+    environment: dict[str, Any] = copy.deepcopy(_REVIEWED_ENVIRONMENT)
+    approvals: list[dict[str, Any]] = [copy.deepcopy(_APPROVAL)]
     expected = _APPROVED
     if change == "mixed":
         rejected = {**copy.deepcopy(_APPROVAL), "state": "rejected", "user": {"login": "other"}}
