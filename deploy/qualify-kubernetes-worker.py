@@ -16,7 +16,8 @@ The platform chart is then installed with the references and the repository that
 wrote to `images.json`.
 `run` launches one session through the platform's control service as its researcher on the
 cluster of --context, runs the cases in a pod that holds that session's gateway credentials
-beside the session's gateway pod, retains the evidence, and removes the session and the pod.
+beside the session's gateway pod, retains the evidence, and removes the session, the pods
+and the objects around them.
 With --attended, as a GKE cluster requires, it prints the session and controller identity
 that the GKE workflow's collector reads, runs the cases in the run directory that the
 collector announces, and removes only the session; `teardown` removes the controller after
@@ -84,6 +85,12 @@ _OUTPUT = "/qualification/output"
 _MAKE_DIRECTORY = "import os,sys;os.mkdir(sys.argv[1],0o700)"
 # The run directory that the GKE collector announces for the first attempt of its run.
 _ANNOUNCED = re.compile(rf"{_OUTPUT}/([1-9][0-9]{{0,18}})\.1")
+# How long the launcher and controller pods and the fixture's token last. An attended run
+# waits for the collector between the start of the pods and the cases, and refuses to start
+# the cases when less than _SUITE_SECONDS of that lifetime remains: the collector's 90
+# minutes for the suite, and the collection and the session's deletion after it.
+_LIFETIME_SECONDS = 12 * 3600
+_SUITE_SECONDS = 2 * 3600
 # Every image runs on Linux amd64 nodes, whatever the platform of the building host.
 _PLATFORM_FLAG = ("--platform", "linux/amd64")
 # The DaemonSets in kube-system of the network plugins that enforce NetworkPolicy: Calico
@@ -398,10 +405,9 @@ def images(arguments: argparse.Namespace) -> None:
         ("gateway", "openshell-gateway"),
         ("controller", "heartwood-qualification-controller"),
         ("symlink_workspace", "heartwood-symlink-workspace"),
-        # The replacement goes to the worker's repository, as a new image of one deployment.
-        # With --published-gateway the worker keeps its published reference, so the
-        # replacement's repository below the target registry differs from the worker's;
-        # the replacement case runs the replacement from its own repository.
+        # The replacement goes to the target's heartwood-worker repository, the worker's
+        # own unless --published-gateway keeps the worker's published reference; the
+        # replacement case runs the replacement from whichever repository it names.
         ("replacement_worker", "heartwood-worker"),
     ):
         if name in published:
@@ -479,7 +485,7 @@ def _pod(name: str, image: str, cpu: str, **spec: Any) -> dict[str, Any]:  # noq
     container: dict[str, Any] = {
         "name": _CONTAINER,
         "image": image,
-        "command": ["/bin/sleep", "7200"],
+        "command": ["/bin/sleep", str(_LIFETIME_SECONDS)],
         "workingDir": "/qualification/output",
         # The cases write below the image's own output directory, so the root file
         # system stays writable.
@@ -749,7 +755,7 @@ def _fixture_objects(
         },
     )
     token = cluster.kubectl(
-        "create", "token", _FIXTURE, "--namespace", _SESSIONS, "--duration=2h"
+        "create", "token", _FIXTURE, "--namespace", _SESSIONS, f"--duration={_LIFETIME_SECONDS}s"
     ).strip()
     sandbox = {
         "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": namespace}},
@@ -1136,12 +1142,16 @@ def run(arguments: argparse.Namespace) -> None:
         "commit": _output(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).strip(),
         "tree_clean": not _output(["git", "-C", str(ROOT), "status", "--porcelain"]).strip(),
     }
+    # The collector accepts only cases of the dispatched commit's unchanged sources.
+    if arguments.attended and not source["tree_clean"]:
+        raise SystemExit("An attended run needs a clean checkout of the dispatched commit")
     directory, attended, run_id = _OUTPUT, {}, None
     namespace = None
     launch_attempted = False
     completed = False
     record: dict[str, Any] = {}
     returncode = 1
+    started = time.monotonic()
     try:
         # Pods of an earlier run that did not finish would keep their old image.
         cluster.kubectl(
@@ -1175,6 +1185,8 @@ def run(arguments: argparse.Namespace) -> None:
             # session receipt plugin records their completion there.
             _print_identity(launched, built)
             run_id, directory = _announced_directory()
+            if time.monotonic() - started > _LIFETIME_SECONDS - _SUITE_SECONDS:
+                raise SystemExit("The controller ends before the cases could; start a new run")
             attended = {
                 "GITHUB_RUN_ID": str(run_id),
                 "GITHUB_RUN_ATTEMPT": "1",
@@ -1249,7 +1261,7 @@ def run(arguments: argparse.Namespace) -> None:
                 sys.stderr.write("Worker scheduling diagnostics unavailable\n")
         if arguments.attended:
             # The collector reads the attended run's controller after the session is gone.
-            sys.stderr.write("The controller stays; remove it with teardown after collection\n")
+            sys.stderr.write("The controller stays; remove it with teardown\n")
         try:
             removed = _remove(
                 cluster,

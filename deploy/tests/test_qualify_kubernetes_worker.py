@@ -465,6 +465,48 @@ def test_an_attended_run_refuses_another_directory_and_still_removes_the_session
     assert removals == [{"launch_attempted": True, "fixture": False}]
 
 
+def test_an_attended_run_refuses_an_announcement_too_late_for_the_controllers_lifetime(
+    qualifier: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The announcement comes after the controller's lifetime can no longer hold the cases.
+    late = qualifier._LIFETIME_SECONDS - qualifier._SUITE_SECONDS + 1
+    readings = [0.0]
+    monkeypatch.setattr(qualifier.time, "monotonic", lambda: readings.pop(0) if readings else late)
+    steps, removals = _attended_run(
+        qualifier,
+        tmp_path,
+        monkeypatch,
+        "/qualification/output/7.1\n",
+        match="ends before the cases",
+    )
+    commands = [step for step in steps if isinstance(step, list)]
+    assert not [command for command in commands if qualifier._MAKE_DIRECTORY in command]
+    assert removals == [{"launch_attempted": True, "fixture": False}]
+
+
+def test_an_attended_run_needs_a_clean_checkout(
+    qualifier: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "images.json").write_text('{"image_references": {"controller": "test-image"}}')
+    (tmp_path / "inventory.json").write_text("{}")
+
+    def output(arguments: list[str], **_options: object) -> str:
+        if arguments[3:] == ["version", "--output=json"]:
+            return _GKE_VERSION
+        if arguments[-1] == "--porcelain":
+            return " M deploy/qualify-kubernetes-worker.py\n"
+        return "a" * 40 if arguments[-1] == "HEAD" else "{}"
+
+    monkeypatch.setattr(qualifier, "_output", output)
+    monkeypatch.setattr(qualifier, "_network_plugin", lambda _cluster: "anetd:1")
+    monkeypatch.setattr(qualifier, "_launch", lambda *_args: pytest.fail("session launched"))
+    arguments = _arguments(
+        tmp_path, context="gke-test", attended=True, runtime_manifests=tmp_path / "inventory.json"
+    )
+    with pytest.raises(SystemExit, match="clean checkout"):
+        qualifier.run(arguments)
+
+
 def test_teardown_removes_the_controller_and_the_objects_around_it(
     qualifier: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:

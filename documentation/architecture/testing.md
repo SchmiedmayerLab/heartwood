@@ -399,8 +399,8 @@ On another cluster an operator runs the same cases, and a GKE cluster requires a
 The fixture images are pushed to a registry that the cluster pulls from, the supervisor and sandbox runtime images keep the chart's upstream references, and the node image inventory is read from the registry by digest, because the operator has no access to the nodes.
 That inventory shows the manifests and image configuration that the pinned references resolve to for Linux amd64, not what a node pulled; the gateway checks each running container's image identifier against it at admission.
 On GKE the boundary case also records the workload's pod values, every route probe and a metadata connection from the controller outside the worker, and the run writes the session receipt that the GKE collector reads.
-An attended run prints the session and controller identity that the workflow reads, waits for the run directory that the collector announces, runs the cases there, and then deletes the session but leaves the controller pod and the objects around it for the collector; a separate teardown removes them after the collection.
-A run that is not attended removes the session, the controller pod and the objects around it when its cases end.
+An attended run prints the session and controller identity that the workflow reads, waits for the run directory that the collector announces, runs the cases there, and then deletes the session but leaves the controller and launcher pods and the objects around them for the collector; a separate teardown removes them after the collection.
+A run that is not attended removes the session, the pods and the objects around them when its cases end.
 Such a run describes that cluster, its network plugin and its node image at that time.
 Release creation accepts GKE evidence only from `.github/workflows/gke-qualification.yml` on main.
 
@@ -515,7 +515,7 @@ Configure the attended controller's namespace, pod, container, ServiceAccount an
 The attended run of the [Kubernetes driver qualification](#kubernetes-driver-qualification) launches the disposable session and the controller and prints these values and those of the session and its gateway pod.
 
 The collector checks the controller's installed qualification sources before announcing its fresh run directory.
-The operator enters that directory at the waiting attended run, which runs from a clean checkout of the dispatched commit.
+The operator enters that directory at the waiting attended run, which refuses a checkout with changes and runs from the dispatched commit.
 The run creates the directory in the controller and starts the native Kubernetes suite there with the commit, run ID and attempt in the GitHub environment variables and `HW_QUALIFICATION_OUTPUT` set to the directory.
 The suite retains `junit.xml` there and loads the installed `gke_session_receipt` pytest plugin from the controller's test directory to retain pytest's exit status.
 When the suite ends, the run deletes the disposable session and leaves the controller available.

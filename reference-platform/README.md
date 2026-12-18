@@ -1694,10 +1694,10 @@ At admission the gateway checks each running container's image identifier agains
 
 `run --attended` runs the cases for the collector of `.github/workflows/gke-qualification.yml`.
 On a GKE server, `run` requires `--attended` and `--runtime-manifests`, because the boundary case then records the pod values, the route probes and the metadata control from outside the worker.
-Run it from a clean checkout of the candidate commit that the workflow is dispatched for.
+Run it from a clean checkout of the candidate commit that the workflow is dispatched for; it refuses a checkout with changes.
 After launching the session and the controller pod, it prints the variables of the `gke-qualification` environment that name them: `GKE_SESSION_NAMESPACE`, `GKE_GATEWAY_NAMESPACE`, `GKE_GATEWAY_POD`, `GKE_GATEWAY_CONTAINER`, `GKE_CONTROLLER_NAMESPACE`, `GKE_CONTROLLER_POD`, `GKE_CONTROLLER_CONTAINER`, `GKE_CONTROLLER_ACCOUNT` and `GKE_CONTROLLER_IMAGE`.
 With these set, the operator dispatches the workflow, whose collector checks the controller and announces the run directory `/qualification/output/RUN.1` of its run `RUN`.
-`run` reads that directory from standard input and refuses any other form, creates it in the controller, and runs the cases there with `GITHUB_RUN_ID=RUN`, `GITHUB_RUN_ATTEMPT=1`, the checkout's commit as `GITHUB_SHA` and the directory as `HW_QUALIFICATION_OUTPUT`.
+`run` reads that directory from standard input and refuses any other form, as well as an announcement that leaves less than two hours of the pods' 12-hour lifetime, creates it in the controller, and runs the cases there with `GITHUB_RUN_ID=RUN`, `GITHUB_RUN_ATTEMPT=1`, the checkout's commit as `GITHUB_SHA` and the directory as `HW_QUALIFICATION_OUTPUT`.
 The suite loads `gke_session_receipt`, which writes `session-receipt.json` there when the cases end.
 `run` then deletes the session and leaves the controller and launcher pods and the objects around them, so the collector reads the case files from the controller it checked.
 After the collection, `teardown --context CONTEXT` removes them.
@@ -1731,7 +1731,7 @@ It needs Python 3.12 or later and the tools of [Local Cluster](#local-cluster).
 `platform` builds the images of a clean checkout, creates the kind cluster, installs the chart as [Worker Qualification](#worker-qualification) does, and records the commit and the installed image references in the ConfigMap `managed-route-build`; `--gateway-artifacts` reuses a gateway build, and `--uv` names the uv executable of the version that `deploy/build-worker-candidate.py` requires.
 It reuses a cluster on which the chart is installed.
 On another cluster, such as a GKE cluster installed with [published image values](#published-image-values), `record --context CONTEXT --published-images RECORD` writes `managed-route-build` instead.
-It requires a clean checkout of the record's commit, verifies the record with `publish_images.py` for the branch of `--source-ref`, `refs/heads/main` by default, including its attestation, and refuses an installation whose images or worker interpreter differ from the record's pins, whose staging images are not the record's worker image alone, or that sets `images.openshellRepository` or another image.
+It requires a clean checkout of the record's commit, verifies the record with `publish_images.py` for the branch of `--source-ref`, `refs/heads/main` by default, including its attestation, and refuses an installation whose images or worker interpreter differ from the record's pins, whose staging images are not the record's worker image alone, or that sets a non-empty `images.openshellRepository` or another image.
 `run` selects the cluster by its `--context`, requires a clean checkout of the commit that `managed-route-build` names and refuses a cluster whose installed image references differ from the recorded ones; it reads the Keychain only after these checks.
 
 `run` adds an OpenAI-compatible model to `inference.models` under the name `--route-model`, with the API base URL `--base-url`, the provider's model identifier `--model-id`, the request limits `--max-input-tokens` and `--max-output-tokens`, and token prices `--input-price` and `--output-price` in USD per million tokens, and makes it the worker's model.
