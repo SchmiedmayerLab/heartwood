@@ -20,7 +20,7 @@ of restore that takes a filter, and restores no cluster-scoped object.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import Any
 
@@ -32,8 +32,9 @@ OPERATION_ATTEMPTS = 90
 COMPLETION_ATTEMPTS = 360
 _GKE_VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)-gke\.(\d+)")
 _BACKUP_ID = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
-# GKE restores a backup into a cluster of the backup's version or of up to this many
-# minor versions above it.
+# GKE restores a backup into a cluster of the backup's minor version or of up to this
+# many minor versions above it. The patch and build count only for the API, which refuses
+# a version that it does not support.
 NEWER_MINOR_VERSIONS = 3
 
 
@@ -86,19 +87,40 @@ def unusable(backup: dict[str, Any]) -> list[str]:
     return reasons
 
 
+def _accepts(source: tuple[int, ...], target: tuple[int, ...]) -> bool:
+    """Return whether a cluster of the target version can take a backup of the source."""
+    return source[:2] <= target[:2] <= (source[0], source[1] + NEWER_MINOR_VERSIONS)
+
+
+def _backup_version(backup: dict[str, Any]) -> tuple[int, int, int, int] | None:
+    return gke_version((backup.get("clusterMetadata") or {}).get("gkeVersion"))
+
+
 def version_refusal(backup: dict[str, Any], cluster_version: object) -> str | None:
     """Return why a cluster's version cannot take a backup, or None when it can."""
-    source = gke_version((backup.get("clusterMetadata") or {}).get("gkeVersion"))
+    source = _backup_version(backup)
     target = gke_version(cluster_version)
     if source is None or target is None:
         return f"the versions {cluster_version} of the cluster and of the backup are not comparable"
-    if target < source or target[:2] > (source[0], source[1] + NEWER_MINOR_VERSIONS):
+    if not _accepts(source, target):
         return (
             f"the cluster runs {cluster_version}, and a backup of a cluster at "
-            f"{backup['clusterMetadata']['gkeVersion']} is restored into that version or one of "
-            f"up to {NEWER_MINOR_VERSIONS} minor versions above it"
+            f"{backup['clusterMetadata']['gkeVersion']} is restored into that minor version or "
+            f"one of up to {NEWER_MINOR_VERSIONS} minor versions above it"
         )
     return None
+
+
+def cluster_minor(backup: dict[str, Any], offered: Iterable[object]) -> str | None:
+    """Return the lowest offered minor version, such as 1.36, that can take a backup.
+
+    That is the minor version of the backup's cluster when it is offered. None means that
+    no offered version can take the backup.
+    """
+    source = _backup_version(backup)
+    found = {version[:2] for version in map(gke_version, offered) if version is not None}
+    minors = sorted(minor for minor in found if source is not None and _accepts(source, minor))
+    return f"{minors[0][0]}.{minors[0][1]}" if minors else None
 
 
 class BackupService:

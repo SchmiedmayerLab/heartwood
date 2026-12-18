@@ -31,8 +31,9 @@ and starts the platform again.
 
 ``deploy --restore BACKUP`` restores a backup of the deployment's plan into a new cluster.
 It reads the backup and refuses one that failed or lacks Secrets, volumes or a namespace,
-creates the cluster at the Kubernetes minor version of the backup's cluster, refuses a
-cluster that already holds the platform, and restores the volume claims, the Secrets and
+creates the cluster at the Kubernetes minor version of the backup's cluster, or at the
+lowest one above it that the release channel offers and that can take the backup, refuses
+a cluster that already holds the platform, and restores the volume claims, the Secrets and
 the realm file before it installs the chart, which must be the chart, issuer and
 PostgreSQL image of the backup. Once the platform is healthy it deletes the restore plan.
 A run that was interrupted is given again with the same arguments; it never uninstalls
@@ -98,7 +99,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 import platform_backup
-from gke_backup import BackupService, unusable, version_refusal
+from gke_backup import BackupService, cluster_minor, unusable, version_refusal
 from gke_project import (
     BACKUP_NAMESPACE_PER_MONTH,
     BACKUP_STORAGE_PER_GB_MONTH,
@@ -130,6 +131,8 @@ NAMESPACE = platform_backup.PLATFORM
 GATEWAY = "heartwood-sessions"
 # The backup plan of the OpenTofu configuration in its state.
 PLAN_RESOURCE = "google_gke_backup_backup_plan.platform[0]"
+# The release channel of the cluster in the OpenTofu configuration, which a test compares.
+RELEASE_CHANNEL = "REGULAR"
 # The restores of one backup that a deployment creates before it gives up, and the
 # checks, 10 seconds apart, for the restored claims to be bound after each.
 RESTORE_ATTEMPTS = 3
@@ -197,10 +200,12 @@ def tls_handshake(address: str, host: str, verify: bool) -> str:
         return tls.version() or "TLS"
 
 
-def _minor_version(backup: dict[str, Any]) -> str:
+def _backup_minor(backup: dict[str, Any]) -> str:
     """Return the Kubernetes minor version of a backup's cluster, such as 1.36."""
-    version = str(backup["clusterMetadata"]["gkeVersion"]).removeprefix("v")
-    return ".".join(version.split(".")[:2])
+    minor = cluster_minor(backup, [backup["clusterMetadata"]["gkeVersion"]])
+    if minor is None:
+        raise SetupError(f"The backup {backup['name']} names no GKE version of its cluster")
+    return minor
 
 
 def _chart_version() -> str:
@@ -704,7 +709,12 @@ class Deployment:
         self.init()
         # A backup that cannot be restored stops the run before anything changes.
         backup = self._restorable() if options.restore else None
-        version = _minor_version(backup) if backup else ""
+        version = ""
+        if backup:
+            # The version applies only when the cluster is created; a cluster in the state
+            # keeps its own, and a rerun reads no offered versions.
+            created = "cluster_name" in self.outputs()
+            version = _backup_minor(backup) if created else self._cluster_version(backup)
         if options.backup:
             self._adopt_plan(version)
         with TemporaryDirectory(prefix="heartwood-gke-") as directory:
@@ -905,6 +915,31 @@ class Deployment:
                 PLAN_RESOURCE,
                 name,
             )
+        )
+
+    def _cluster_version(self, backup: dict[str, Any]) -> str:
+        """Return the Kubernetes minor version at which a restore creates the cluster.
+
+        It is the minor version of the backup's cluster when the release channel still
+        offers it, or else the lowest offered one that can take the backup. A backup that
+        no offered version can take stops the run before anything changes.
+        """
+        config = self.gcloud.json(
+            "container",
+            "get-server-config",
+            f"--location={REGION}",
+            f"--project={self.options.project}",
+        )
+        channels: list[dict[str, Any]] = config.get("channels") or []
+        channel = next((item for item in channels if item.get("channel") == RELEASE_CHANNEL), {})
+        offered = [str(version) for version in channel.get("validVersions") or []]
+        if minor := cluster_minor(backup, offered):
+            return minor
+        raise SetupError(
+            f"The backup {backup['name']} of a cluster at "
+            f"{backup['clusterMetadata']['gkeVersion']} cannot be restored: the release channel "
+            f"{RELEASE_CHANNEL} offers no version that can take it, only "
+            f"{', '.join(offered) or 'none'}."
         )
 
     def _refuse_plan_deletion(self, shown: dict[str, Any]) -> None:

@@ -90,7 +90,7 @@ variable "dns_name" {
 }
 
 variable "kubernetes_version" {
-  description = "Kubernetes minor version at which the cluster is created, such as 1.36. GKE chooses the patch version. A restore creates the cluster at the minor version of the backup's cluster. The version of an existing cluster follows its release channel."
+  description = "Kubernetes minor version at which the cluster is created, such as 1.36. GKE chooses the patch version. A restore creates the cluster at the minor version of the backup's cluster, or at the lowest one above it that the release channel offers and that can take the backup. The version of an existing cluster follows its release channel."
   type        = string
   default     = "1.36"
 

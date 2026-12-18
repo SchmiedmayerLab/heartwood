@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -259,6 +260,8 @@ class BackupCloud(FakeCloud):
         self.api = FakeBackups(self)
         self.plan_in_state = False
         self.master_version = _VERSION
+        # The versions that the release channel offers.
+        self.offered = [_VERSION, "1.37.5-gke.1200000", "1.38.1-gke.1000000"]
         self.claims: dict[tuple[str, str], str] = {}
         # Whether the claims belong to namespaces that are being deleted.
         self.terminating = False
@@ -349,6 +352,13 @@ class BackupCloud(FakeCloud):
         if " ".join(arguments[:2]) == "services list":
             listed = super()._gcloud(arguments).stdout
             return _ok(listed + "gkebackup.googleapis.com\n")
+        if " ".join(arguments[:2]) == "container get-server-config":
+            assert "--location=us-central1" in arguments
+            channels = [
+                {"channel": "RAPID", "validVersions": ["1.39.0-gke.1"]},
+                {"channel": "REGULAR", "validVersions": self.offered},
+            ]
+            return _ok(json.dumps({"channels": channels}))
         return super()._gcloud(arguments)
 
     def _clusters(self) -> list[dict[str, Any]]:
@@ -715,10 +725,13 @@ def test_the_chart_version_and_the_recorded_annotations_are_read_from_the_chart(
     [
         ("1.36.4-gke.1469000", False),
         ("1.36.9-gke.1000000", False),
+        # Google compares the minor versions; the API refuses a patch that it does not take.
+        ("1.36.4-gke.1468999", False),
+        ("1.36.0-gke.1", False),
         ("1.39.0-gke.1", False),
-        ("1.36.4-gke.1468999", True),
         ("1.35.9-gke.9999999", True),
         ("1.40.0-gke.1", True),
+        ("2.36.4-gke.1469000", True),
         ("1.36", True),
         (None, True),
     ],
@@ -730,6 +743,22 @@ def test_a_cluster_takes_a_backup_of_its_version_up_to_three_minor_versions_abov
     assert (gke_backup.version_refusal(backup, cluster) is not None) == refused
     prefixed = {"clusterMetadata": {"gkeVersion": "v" + _VERSION}}
     assert gke_backup.version_refusal(prefixed, "1.36.4-gke.1469000") is None
+
+
+@pytest.mark.parametrize(
+    ("offered", "minor"),
+    [
+        (["1.38.1-gke.1", "1.36.9-gke.2", "1.37.5-gke.1"], "1.36"),
+        (["1.38.1-gke.1", "1.37.5-gke.1", "1.35.9-gke.1"], "1.37"),
+        (["1.40.0-gke.1", "1.35.9-gke.1", "1.36"], None),
+        ([], None),
+    ],
+)
+def test_a_restore_takes_the_lowest_offered_minor_version_that_can_take_the_backup(
+    offered: list[str], minor: str | None
+) -> None:
+    backup = {"clusterMetadata": {"gkeVersion": _VERSION}}
+    assert gke_backup.cluster_minor(backup, offered) == minor
 
 
 def test_a_backup_of_another_plan_or_with_a_malformed_name_is_refused() -> None:
@@ -1078,11 +1107,52 @@ def test_a_backup_that_cannot_restore_the_platform_stops_the_run_before_any_chan
 def test_a_cluster_below_the_version_of_the_backup_is_refused_before_the_restore(
     lost: BackupCloud, tmp_path: Path
 ) -> None:
-    lost.master_version = "1.36.3-gke.1000000"
+    lost.master_version = "1.35.9-gke.1000000"
     with pytest.raises(SetupError, match="cannot be restored into this cluster"):
         _restore(lost, tmp_path)
     assert lost.api.paths("POST") == []
     assert _helm_steps(lost) == []
+
+
+def test_a_restore_creates_the_cluster_at_a_minor_version_that_the_channel_offers(
+    lost: BackupCloud, tmp_path: Path
+) -> None:
+    # The release channel no longer offers the minor version of the backup's cluster.
+    lost.offered = ["1.38.1-gke.1000000", "1.37.5-gke.1200000"]
+    lost.master_version = "1.37.5-gke.1200000"
+    assert _restore(lost, tmp_path)[0] == 0
+    assert lost.variables["kubernetes_version"] == "1.37"
+    # A backup that no offered version can take stops the run before anything changes.
+    again = BackupCloud()
+    again.api.add_plan(backupSchedule={"cronSchedule": "17 9 * * *", "paused": True})
+    again.api.add_backup("final-1")
+    again.offered = ["1.40.0-gke.1", "1.35.9-gke.1"]
+    with pytest.raises(
+        SetupError, match=r"offers no version that can take it, only 1\.40\.0-gke\.1"
+    ):
+        _restore(again, tmp_path)
+    assert [call.split()[1] for call in again.commands("tofu")] == ["init", "output"]
+
+
+def test_a_repeated_restore_reads_no_offered_versions_once_the_cluster_exists(
+    lost: BackupCloud, tmp_path: Path
+) -> None:
+    lost.interrupt_helm = True
+    with pytest.raises(KeyboardInterrupt):
+        _restore(lost, tmp_path)
+    lost.interrupt_helm = False
+    # The release channel no longer offers a version that can take the backup.
+    lost.offered = ["1.40.0-gke.1"]
+    lost.calls.clear()
+    assert _restore(lost, tmp_path)[0] == 0
+    assert not any("get-server-config" in call for call in lost.commands("gcloud"))
+    assert lost.variables["kubernetes_version"] == "1.36"
+
+
+def test_the_release_channel_is_the_one_of_the_opentofu_configuration() -> None:
+    configuration = (gke_deployment.INFRASTRUCTURE / "main.tf").read_text(encoding="utf-8")
+    channels = re.findall(r'release_channel \{\s*channel\s*=\s*"([A-Z]+)"', configuration)
+    assert channels == [gke_deployment.RELEASE_CHANNEL]
 
 
 def test_a_cluster_that_holds_the_platform_is_not_restored_into(

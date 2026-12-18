@@ -181,10 +181,10 @@ python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
 The command:
 
 1. reads the backup and stops before any change when it did not succeed, holds no Secrets or volume data, lacks one of the two namespaces or holds no volume of the control service's database or of PostgreSQL;
-2. takes the kept plan into the OpenTofu state and plans the cluster at the Kubernetes minor version of the backup's cluster, because Backup for GKE restores into the version of the backup or one of up to three minor versions above it;
+2. takes the kept plan into the OpenTofu state and plans the cluster at the Kubernetes minor version of the backup's cluster, because Backup for GKE restores into the backup's minor version or one of up to three minor versions above it; when the release channel no longer offers that version, it plans the lowest offered one in that range, and it stops before any change when the channel offers none;
 3. shows the cost, the changes and the backup with its time, and asks;
 4. creates the cluster and installs the prerequisites as `deploy` does;
-5. stops when the cluster already holds the release or a volume claim of the platform, or runs a version below the backup's;
+5. stops when the cluster already holds the release or a volume claim of the platform, or runs a minor version below the backup's or more than three above it; Backup for GKE refuses the restore into a version that it does not support;
 6. creates the two namespaces, pauses the plan's schedule, and creates a restore plan and a restore, which brings back the volume claims of both namespaces with their volumes, the Secrets of `heartwood-platform` and the realm file `keycloak-realm`, and checks that every claim is bound and the Secrets exist;
 7. stops when the chart of this checkout, the issuer or the PostgreSQL image differs from what the restored objects record;
 8. installs the chart, waits until the platform is healthy, deletes the restore plan and continues the plan's schedule.
