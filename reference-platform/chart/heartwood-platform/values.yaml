@@ -40,7 +40,9 @@ images:
 storageClassName: ""
 
 # Synthetic projects of the registry. Each project gets an object store bucket and a
-# Keycloak client scope project-<id> that the command line client can request.
+# Keycloak client scope project-<id> that the command line client can request, which the
+# realm import creates at the first installation and the control service at its start
+# for a project added later.
 # members lists the Keycloak subject identifiers of the researchers of a project, and
 # owners those of its owners.
 # datasets lists the project's synthetic or open datasets in the data catalog. Each file

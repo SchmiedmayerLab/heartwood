@@ -47,6 +47,9 @@ class ProjectClients(Protocol):
     def ensure_project_client(self, project: str) -> None:
         """Create the client of a project unless it exists."""
 
+    def ensure_project_scope(self, project: str) -> object:
+        """Create the client scope of a project unless it exists, for the command line."""
+
     def add_redirect_uri(self, project: str, uri: str) -> None:
         """Register a redirect URI with the client of a project."""
 
@@ -393,6 +396,7 @@ class LaunchService:
             model_files = self._inference.prepare(session.id, project, reservation.amount, route)
         redirect_uri = self._redirect_uri(session)
         self._clients.ensure_project_client(project)
+        self._clients.ensure_project_scope(project)
         self._clients.add_redirect_uri(project, redirect_uri)
         volume = (
             None

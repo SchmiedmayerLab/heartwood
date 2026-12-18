@@ -77,9 +77,8 @@ def operation_effects(
         return (
             f"Project {project} is created without members, with the billing attribution"
             f" {operation['billing_attribution_ref']} and the policy {operation['policy_ref']}.",
-            f"A project created at run time has no bucket, datasets, client scope"
-            f" project-{project} or job policy, and a session in it launches only after its"
-            " inference budget has an allocation.",
+            "A project created at run time has no bucket, datasets or job policy, and a"
+            " session in it launches only after its inference budget has an allocation.",
         )
     if kind == "allocation.set":
         return (

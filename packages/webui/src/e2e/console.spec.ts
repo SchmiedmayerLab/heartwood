@@ -642,7 +642,7 @@ for (const [name, colorScheme, width, height] of [
             operation.kind === "project.create" ?
               [
                 "Project trial is created without members, with the billing attribution grant-t and the policy policy-1.",
-                "A project created at run time has no bucket, datasets, client scope project-trial or job policy, and a session in it launches only after its inference budget has an allocation.",
+                "A project created at run time has no bucket, datasets or job policy, and a session in it launches only after its inference budget has an allocation.",
               ]
             : ["The compute allocation of demo changes from 40 to 70 USD."],
         },

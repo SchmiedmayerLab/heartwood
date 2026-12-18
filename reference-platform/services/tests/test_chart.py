@@ -21,6 +21,7 @@ import pytest
 import yaml
 from fakes import SYNTHETIC_PRICES
 from heartwood_platform.control.__main__ import Settings
+from heartwood_platform.control.keycloak import project_scope_representation
 
 _CHART = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
 _DIGEST = re.compile(r"^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$")
@@ -442,6 +443,13 @@ def test_realm_import_holds_scopes_and_no_credential(objects: list[dict[str, Any
     clients = {client["clientId"]: client for client in realm["clients"]}
     assert clients["heartwood-control"]["secret"] == "${HEARTWOOD_CONTROL_CLIENT_SECRET}"
     assert clients["heartwood-control"]["optionalClientScopes"] == ["kc-admin-api"]
+    # The control service creates the scope of a project added later in the same form.
+    project_scopes = [
+        scope for scope in realm["clientScopes"] if scope["name"].startswith("project-")
+    ]
+    for scope in project_scopes:
+        assert scope == project_scope_representation(scope["name"].removeprefix("project-"))
+        assert scope["name"] in clients["heartwood-cli"]["optionalClientScopes"]
     account, *researchers = realm["users"]
     assert account["clientRoles"] == {"realm-management": ["manage-clients"]}
     # Each password is a reference to the environment of Keycloak, never a value.

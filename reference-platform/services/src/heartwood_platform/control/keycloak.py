@@ -8,8 +8,9 @@
 
 The control service authenticates as its own client, whose service account holds the
 role manage-clients, and requests the scope kc-admin-api. It creates one confidential
-client for each project and maintains that client's redirect URIs, and it writes the
-configured redirect URIs into the client of the platform console.
+client for each project and maintains that client's redirect URIs, creates the client
+scope project-<id> of each project as an optional scope of the command line client, and
+writes the configured redirect URIs into the client of the platform console.
 """
 
 from __future__ import annotations
@@ -29,13 +30,44 @@ _TOKEN_MARGIN = 30.0
 _POST_LOGOUT_REDIRECT_URIS = "post.logout.redirect.uris"
 
 
+# The public client of the command line, which requests a project's scope.
+COMMAND_LINE_CLIENT = "heartwood-cli"
+
+
 def project_client(project: str) -> str:
     """Return the client identifier of a project."""
     return f"hw-proj-{project}"
 
 
+def project_scope(project: str) -> str:
+    """Return the name of the client scope that adds a project's client to the audience."""
+    return f"project-{project}"
+
+
+def project_scope_representation(project: str) -> dict[str, Any]:
+    """Return the client scope of a project as the realm file of the chart defines it."""
+    return {
+        "name": project_scope(project),
+        "protocol": "openid-connect",
+        "attributes": {"include.in.token.scope": "true", "display.on.consent.screen": "false"},
+        "protocolMappers": [
+            {
+                "name": "audience",
+                "protocol": "openid-connect",
+                "protocolMapper": "oidc-audience-mapper",
+                "consentRequired": False,
+                "config": {
+                    "included.client.audience": project_client(project),
+                    "access.token.claim": "true",
+                    "introspection.token.claim": "true",
+                },
+            }
+        ],
+    }
+
+
 class Keycloak:
-    """Management of the project clients and the console client's addresses in one realm."""
+    """Management of the project clients and scopes and the console client in one realm."""
 
     def __init__(
         self,
@@ -137,13 +169,42 @@ class Keycloak:
             missing = set(SERVICE_SCOPES) - set(client.get("optionalClientScopes", []))
             if not missing:
                 return
-            response = self._request("GET", "/client-scopes")
-            response.raise_for_status()
-            scopes = {scope["name"]: scope["id"] for scope in response.json()}
+            scopes = self._scope_ids()
             for name in sorted(missing):
                 self._request(
                     "PUT", f"/clients/{client['id']}/optional-client-scopes/{scopes[name]}"
                 ).raise_for_status()
+
+    def _scope_ids(self) -> dict[str, str]:
+        response = self._request("GET", "/client-scopes")
+        response.raise_for_status()
+        return {scope["name"]: scope["id"] for scope in response.json()}
+
+    def ensure_project_scope(self, project: str) -> bool:
+        """Create a project's client scope unless it exists, as an optional scope of the CLI.
+
+        Keycloak keeps the realm it imported, which holds the scopes of the projects of the
+        first installation only. An existing scope is left as it is. Return whether the
+        command line client gained the scope.
+        """
+        name = project_scope(project)
+        with self._serialized(COMMAND_LINE_CLIENT):
+            command_line = self._existing(COMMAND_LINE_CLIENT)
+            if name in command_line.get("optionalClientScopes", []):
+                return False
+            scopes = self._scope_ids()
+            if name not in scopes:
+                response = self._request(
+                    "POST", "/client-scopes", json=project_scope_representation(project)
+                )
+                # An administrator may have created it since the lookup.
+                if response.status_code != httpx.codes.CONFLICT:
+                    response.raise_for_status()
+                scopes = self._scope_ids()
+            self._request(
+                "PUT", f"/clients/{command_line['id']}/optional-client-scopes/{scopes[name]}"
+            ).raise_for_status()
+            return True
 
     def _change_redirect_uris(self, project: str, uri: str, *, present: bool) -> None:
         client_id = project_client(project)

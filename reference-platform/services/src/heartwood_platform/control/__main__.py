@@ -137,10 +137,10 @@ class IdentityProviderSettings(_Settings):
 
 
 _LONGEST_SESSION_SECONDS = 27 * 86_400
-# After a failed write of the console client's redirect URIs, the service waits this long,
+# After a failure of its writes into Keycloak at the start, the service waits this long,
 # twice as long after each further failure, up to the longest wait.
-_CONSOLE_CLIENT_FIRST_RETRY_SECONDS = 5.0
-_CONSOLE_CLIENT_LONGEST_RETRY_SECONDS = 120.0
+_STARTUP_FIRST_RETRY_SECONDS = 5.0
+_STARTUP_LONGEST_RETRY_SECONDS = 120.0
 
 
 class SessionLimitSettings(_Settings):
@@ -549,24 +549,46 @@ def console_client_update(
     )
 
 
+def startup_write(
+    keycloak: Keycloak, console: ConsoleClientSettings, project_ids: Callable[[], list[str]]
+) -> Callable[[], None]:
+    """Return the writes into Keycloak at the start of the service.
+
+    They write the console client's redirect URIs and create the client scope of every
+    project in the registry, which Keycloak's imported realm lacks for a project added
+    after the first installation.
+    """
+    update_console = console_client_update(keycloak, console)
+
+    def write() -> None:
+        if update_console():
+            _LOGGER.info("the console client's redirect URIs are updated")
+        for project in project_ids():
+            if keycloak.ensure_project_scope(project):
+                _LOGGER.info("the command line client gains the scope of project %s", project)
+
+    return write
+
+
 class StartupWrites:
     """The writes into Keycloak that the service makes at its start before it is ready.
 
     Keycloak imports the realm only when it does not exist, so after a change of the
-    console's host the existing client still names the earlier host until ``run`` writes
-    the configured addresses. Keycloak may still be starting, as after an upgrade that
-    restarts it too, so ``run`` tries again after a failure, waiting longer each time.
+    console's host the existing client still names the earlier host, and a project added
+    since has no client scope, until ``run`` writes them. Keycloak may still be starting,
+    as after an upgrade that restarts it too, so ``run`` tries again after a failure,
+    waiting longer each time.
     ``ready`` is set once the writes succeeded, and the service reports itself ready only
     then, so a rollout that cannot write them does not finish.
     """
 
     def __init__(
         self,
-        write: Callable[[], bool],
-        first_wait: float = _CONSOLE_CLIENT_FIRST_RETRY_SECONDS,
-        longest_wait: float = _CONSOLE_CLIENT_LONGEST_RETRY_SECONDS,
+        write: Callable[[], None],
+        first_wait: float = _STARTUP_FIRST_RETRY_SECONDS,
+        longest_wait: float = _STARTUP_LONGEST_RETRY_SECONDS,
     ) -> None:
-        """Make ``write``, which returns whether it changed the client."""
+        """Make the writes of ``write``."""
         self._write = write
         self._first_wait = first_wait
         self._longest_wait = longest_wait
@@ -577,8 +599,7 @@ class StartupWrites:
         wait = self._first_wait
         while True:
             try:
-                if self._write():
-                    _LOGGER.info("the console client's redirect URIs are updated")
+                self._write()
                 self.ready.set()
                 return
             # Any failure, so that the thread does not end before the writes succeeded.
@@ -589,7 +610,7 @@ class StartupWrites:
                     else ""
                 )
                 _LOGGER.warning(
-                    "writing the console client's redirect URIs failed with %s%s;"
+                    "the writes into Keycloak at the start failed with %s%s;"
                     " it is retried in %.0f seconds",
                     type(error).__name__,
                     status,
@@ -761,6 +782,7 @@ def build(
         ),
         recent_sign_in=timedelta(seconds=settings.recent_sign_in_seconds),
         configured_projects=configured_projects,
+        project_created=keycloak.ensure_project_scope,
     )
     requests = Requests(
         registry,
@@ -774,7 +796,7 @@ def build(
             lifetime=timedelta(hours=settings.requests.lifetime_hours),
         ),
     )
-    startup = StartupWrites(console_client_update(keycloak, settings.console))
+    startup = StartupWrites(startup_write(keycloak, settings.console, registry.project_ids))
     application = create_app(
         launches,
         ResearcherTokens(

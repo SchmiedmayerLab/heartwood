@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 import pytest
 from fakes import FakeKeycloak
-from heartwood_platform.control.keycloak import Keycloak
+from heartwood_platform.control.keycloak import Keycloak, project_scope_representation
 
 
 @pytest.fixture
@@ -135,7 +135,7 @@ def test_refused_credentials_raise(server: FakeKeycloak) -> None:
 
     with pytest.raises(httpx.HTTPStatusError):
         keycloak.ensure_project_client("demo")
-    assert server.clients == {}
+    assert [client["clientId"] for client in server.clients.values()] == ["heartwood-cli"]
 
 
 def _imported_console(server: FakeKeycloak, host: str) -> None:
@@ -201,3 +201,37 @@ def test_redirect_uris_of_a_missing_client_raise(server: FakeKeycloak) -> None:
             redirect_uri="https://c.example.test/oauth/callback",
             post_logout_redirect_uri="https://c.example.test/",
         )
+
+
+def test_project_scope_is_created_and_offered_to_the_command_line_client(
+    server: FakeKeycloak,
+) -> None:
+    keycloak = _keycloak(server)
+
+    assert keycloak.ensure_project_scope("added")
+
+    assert server.created_scopes == {"project-added": project_scope_representation("added")}
+    assert server.by_client_id("heartwood-cli")["optionalClientScopes"] == ["project-added"]
+    server.requests.clear()
+    assert not keycloak.ensure_project_scope("added")
+    assert server.requests == [("GET", "/admin/realms/heartwood/clients")]
+
+
+def test_existing_project_scope_is_offered_without_being_created_again(
+    server: FakeKeycloak,
+) -> None:
+    # The realm import created the scope, and an administrator removed it from the client.
+    server.scopes["scope-project-demo"] = "project-demo"
+
+    assert _keycloak(server).ensure_project_scope("demo")
+
+    assert server.created_scopes == {}
+    assert server.by_client_id("heartwood-cli")["optionalClientScopes"] == ["project-demo"]
+
+
+def test_project_scope_needs_the_command_line_client(server: FakeKeycloak) -> None:
+    del server.clients["uuid-cli"]
+
+    with pytest.raises(LookupError):
+        _keycloak(server).ensure_project_scope("demo")
+    assert server.created_scopes == {}

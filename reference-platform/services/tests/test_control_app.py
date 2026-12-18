@@ -41,6 +41,7 @@ from heartwood_platform.control.__main__ import (
     StartupWrites,
     console_client_update,
     load_registry,
+    startup_write,
 )
 from heartwood_platform.control.administration import Administration
 from heartwood_platform.control.app import create_app
@@ -296,6 +297,7 @@ class Platform:
             clock=lambda: _NOW,
             invitations=self.invitations,
             configured_projects=configured_projects,
+            project_created=keycloak.ensure_project_scope,
         )
         self.requests = Requests(
             self.registry,
@@ -497,8 +499,12 @@ def test_relaunch_reuses_the_session_and_researchers_share_the_project_client(
     secret = platform.kubernetes.kind("Secret", "heartwood-sessions")[f"hw-gw-{first['session']}"]
     assert secret["data"]["gateway-tls.key"] != key
     assert platform.launch(_ALICE, "demo")["session"] != first["session"]
-    assert len(platform.keycloak.clients) == 1
+    assert len(platform.keycloak.project_clients()) == 1
     assert len(platform.keycloak.by_client_id("hw-proj-demo")["redirectUris"]) == 2
+    # The launch offers the project's scope to the command line client.
+    assert platform.keycloak.by_client_id("heartwood-cli")["optionalClientScopes"] == [
+        "project-demo"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -516,7 +522,7 @@ def test_launch_outside_the_registry_is_refused_and_changes_nothing(
     response = platform.operate(subject, "session.launch", project)
 
     assert response.status_code == status
-    assert platform.keycloak.clients == {}
+    assert platform.keycloak.project_clients() == {}
     assert platform.registry.session_ids() == []
     assert platform.kubernetes.calls == []
 
@@ -537,7 +543,7 @@ def test_calls_need_an_accepted_token(platform: Platform, headers: dict[str, str
     assert platform.confirm(operation, headers=headers).status_code == 401
     assert platform.client.get("/v1/projects", headers=headers).status_code == 401
     assert platform.client.get("/v1/launch-context", headers=headers).status_code == 401
-    assert platform.keycloak.clients == {}
+    assert platform.keycloak.project_clients() == {}
 
 
 def test_launch_context_follows_the_token_and_the_registry(platform: Platform) -> None:
@@ -767,20 +773,19 @@ def test_startup_writes_are_retried_with_growing_waits_until_keycloak_answers(
         request=httpx.Request("PUT", "https://keycloak.example.test/"),
         response=httpx.Response(403),
     )
-    outcomes: list[Exception | bool] = [
+    outcomes: list[Exception | None] = [
         httpx.ConnectError("keycloak is starting"),
         LookupError("heartwood-console"),
         refused,
         RuntimeError("unexpected"),
         refused,
-        True,
+        None,
     ]
 
-    def write() -> bool:
+    def write() -> None:
         outcome = outcomes.pop(0)
-        if isinstance(outcome, Exception):
+        if outcome is not None:
             raise outcome
-        return outcome
 
     startup = StartupWrites(write, first_wait=5.0, longest_wait=30.0)
     stopped = _Waits()
@@ -797,7 +802,7 @@ def test_startup_writes_are_retried_with_growing_waits_until_keycloak_answers(
 def test_startup_writes_end_unready_when_the_service_stops() -> None:
     calls: list[None] = []
 
-    def write() -> bool:
+    def write() -> None:
         calls.append(None)
         raise httpx.ConnectError("keycloak is starting")
 
@@ -834,6 +839,30 @@ def test_console_client_update_writes_the_configured_addresses_into_keycloak() -
         "post.logout.redirect.uris": "https://console.new.example.test/"
     }
     assert not write()
+
+
+def test_startup_write_creates_the_scope_of_every_registry_project() -> None:
+    server = FakeKeycloak()
+    server.clients["uuid-console"] = {
+        "id": "uuid-console",
+        "clientId": "heartwood-console",
+        "redirectUris": ["https://console.example.test/oauth/callback"],
+        "attributes": {"post.logout.redirect.uris": "https://console.example.test/"},
+    }
+    keycloak = Keycloak(server.client(), "heartwood", "heartwood-control", lambda: server.secret)
+    settings = ConsoleClientSettings(
+        client_id="heartwood-console",
+        redirect_uri="https://console.example.test/oauth/callback",
+        post_logout_redirect_uri="https://console.example.test/",
+    )
+
+    startup_write(keycloak, settings, lambda: ["added", "demo"])()
+
+    assert sorted(server.created_scopes) == ["project-added", "project-demo"]
+    assert server.by_client_id("heartwood-cli")["optionalClientScopes"] == [
+        "project-added",
+        "project-demo",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1117,7 +1146,7 @@ def test_deleting_the_session_of_an_identifier_that_names_nobody_changes_nothing
     assert response.status_code == 404
     assert response.json() == {"error": "no such researcher"}
     assert platform.kubernetes.calls == []
-    assert platform.keycloak.clients == {}
+    assert platform.keycloak.project_clients() == {}
 
 
 def test_an_identifier_that_two_subjects_share_names_neither(tmp_path: Path) -> None:
