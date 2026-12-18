@@ -504,6 +504,9 @@ While the hold is in force:
 - a gateway that answers `busy`, because a command, an agent turn, the submission of an outside operation or a model transfer runs, keeps running and is asked again at the next check; its limits still apply.
 
 An open review, an open event stream and recent activity do not keep a gateway through an update, because a stop ends no work of theirs: reviews stay in the session journal.
+Neither does an outside operation whose outcome is unknown; it stays in the session journal, and the next launch reconciles it.
+A process that a command left running in the background of the session's worker ends with the stop, because the gateway revokes its worker when it stops.
+A gateway whose listener does not answer the drain keeps running, so a single such gateway keeps a deployment waiting until its 30-minute deadline, after which the deployment fails without changing the release.
 The stop keeps the session's volume, so the researcher launches the session again after the update and continues on it.
 A hold whose `expires_at` is missing or cannot be read stays in force until the ConfigMap is deleted, and a hold that the service cannot read from the Kubernetes API fails the launch or the check that asked.
 

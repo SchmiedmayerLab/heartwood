@@ -2525,6 +2525,7 @@ def test_a_rollout_fails_at_once_when_gateways_run_and_the_control_service_is_no
     assert _HOLD not in cloud.config_maps
     reason = _rollout_outcome(cloud)["reason"]
     assert "nothing stops the 2 session gateway(s)" in reason
+    assert "hw-gw" not in reason
     # Without a gateway the rollout repairs a platform whose control service is down.
     cloud.gateways = {}
     deployment, _ = _roll_out(cloud)
@@ -2533,14 +2534,22 @@ def test_a_rollout_fails_at_once_when_gateways_run_and_the_control_service_is_no
 
 def test_a_rollout_stops_before_helm_when_a_gateway_still_runs_work(tmp_path: Path) -> None:
     cloud = _installed(tmp_path)
-    cloud.gateways = {"hw-gw-busy": None}
-    deployment, _ = _roll_out(cloud)
+    cloud.gateways = {"hw-gw-busy": None, "hw-gw-silent": None, "hw-gw-idle": 2}
+    deployment, lines = _roll_out(cloud)
     with pytest.raises(gke_deployment.RolloutRefusedError, match="still ran work after 30 minutes"):
         deployment.rollout()
     assert _helm_steps_in_cluster(cloud) == []
     assert cloud.calls.count(["sleep", "10"]) == 180
     assert _HOLD not in cloud.config_maps
-    assert "the release was not changed" in _rollout_outcome(cloud)["reason"]
+    reason = _rollout_outcome(cloud)["reason"]
+    assert "2 session gateway(s) still ran work" in reason
+    assert "the release was not changed" in reason
+    # The log of the Job names the gateways that were left; the recorded reason does not.
+    assert (
+        "Session gateway pods that kept the release from changing: hw-gw-busy, hw-gw-silent"
+        in lines
+    )
+    assert "hw-gw" not in reason
 
 
 def test_a_rollout_refuses_while_another_deployment_holds_the_platform(tmp_path: Path) -> None:

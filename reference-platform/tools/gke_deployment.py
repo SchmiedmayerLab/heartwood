@@ -1005,16 +1005,26 @@ class Deployment:
             if not names:
                 return
             if attempt == 0 and not self._control_ready(context):
+                self._name_gateways(names)
                 raise RolloutRefusedError(
                     f"The control service has no ready replica, so nothing stops the "
                     f"{len(names)} session gateway(s) that run; the release was not changed. "
                     f"Delete the pods with the label {GATEWAY_PODS}, which ends the work in "
                     "them, and deploy again."
                 )
+        self._name_gateways(names)
         raise RolloutRefusedError(
             f"{len(names)} session gateway(s) still ran work after "
             f"{DRAIN_ATTEMPTS * 10 // 60} minutes; the release was not changed."
         )
+
+    def _name_gateways(self, names: list[str]) -> None:
+        """Name the gateway pods that kept the release from changing, in the log alone.
+
+        The refusal, which a rollout records for the deployment function, gives only
+        their number, because the names identify sessions.
+        """
+        self.out(f"Session gateway pods that kept the release from changing: {', '.join(names)}")
 
     def _control_ready(self, context: str | None) -> bool:
         ready = self._captured(
