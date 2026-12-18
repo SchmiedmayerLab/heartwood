@@ -548,27 +548,44 @@ def test_a_password_or_profile_action_shows_no_form(
     assert parse_qs(urlsplit(asked.browsed.last).query)["kc_action_status"] == ["error"]
 
 
+# Rewrites the curl cookie jar "$1" without the realm heartwood's cookies. A cookie line has
+# seven tab-separated fields, and the third is the cookie's path. The script fails when the
+# jar held no identity cookie of the realm heartwood or keeps none of the realm
+# synthetic-institution.
+_DROP_COOKIES_OF_THE_PLATFORM_REALM = f"""
+awk -F '\\t' '
+NF == 7 && $3 == "/realms/heartwood/" && $6 == "KEYCLOAK_IDENTITY" {{ dropped = 1 }}
+NF == 7 && index($3, "/realms/heartwood/") == 1 {{ next }}
+NF == 7 && $3 == "/realms/{INSTITUTION}/" && $6 == "KEYCLOAK_IDENTITY" {{ kept = 1 }}
+{{ print }}
+END {{
+    if (!dropped) print "the jar holds no identity cookie of the realm heartwood" > "/dev/stderr"
+    if (!kept) print "the jar holds no identity cookie of the realm {INSTITUTION}" > "/dev/stderr"
+    exit !(dropped && kept)
+}}' "$1" > "$1.kept"
+status=$?
+mv -f "$1.kept" "$1" && exit "$status"
+"""
+
+
 def _drop_cookies_of_the_platform_realm(cluster: Cluster, pod: str, jar: str) -> None:
-    """Remove the realm heartwood's cookies from a jar, keeping the institution's session."""
-    result = cluster.kubectl("exec", f"--namespace={SESSIONS}", pod, "--", "cat", jar)
-    assert result.returncode == 0, result.stderr
-    kept = [
-        line
-        for line in result.stdout.splitlines()
-        if not (len(line.split("\t")) == 7 and line.split("\t")[2].startswith("/realms/heartwood"))
-    ]
-    written = cluster.kubectl(
+    """Remove the realm heartwood's cookies from a jar, keeping the institution's session.
+
+    The probe rewrites the jar itself, so no cookie crosses ``kubectl exec``, whose standard
+    input can arrive incomplete without an error.
+    """
+    result = cluster.kubectl(
         "exec",
-        "--stdin",
         f"--namespace={SESSIONS}",
         pod,
         "--",
         "sh",
         "-c",
-        f"cat > {jar}",
-        text_input="\n".join(kept) + "\n",
+        _DROP_COOKIES_OF_THE_PLATFORM_REALM,
+        "sh",
+        jar,
     )
-    assert written.returncode == 0, written.stderr
+    assert result.returncode == 0, result.stderr
 
 
 def test_a_new_keycloak_session_keeps_the_providers_authentication_time(
@@ -587,7 +604,7 @@ def test_a_new_keycloak_session_keeps_the_providers_authentication_time(
         _forget(cluster, pod, first.jar)
     assert again.tokens is not None, again.browsed.visited
     after = claims(_control_token(cluster, pod, again.tokens["access_token"]))
-    assert after["auth_time"] == before["auth_time"]
+    assert after["auth_time"] == before["auth_time"], again.browsed.visited
     assert after["iat"] > before["iat"]
 
 
