@@ -245,7 +245,7 @@ While the deployment's backup plan holds backups, the command needs one of two o
 - `--keep-backups` first takes a [backup with the platform stopped](#backup-on-request), pauses the plan's schedule and keeps the plan and its backups outside the OpenTofu state.
   A cluster without ready nodes, or one that no longer holds the deployed release with the platform's volumes, Secrets and realm file after an interrupted removal, takes no final backup, which the command states before it asks; without any backup it stops.
 
-A plan without backups is deleted with the deployment.
+A plan without backups is deleted with the deployment; when its schedule took a backup by the time the command pauses it, the command stops before it deletes the plan or the cluster and then needs one of the two options.
 With `--keep-backups` the command ends with the kept plan, each backup with its size and the time at which Backup for GKE deletes it, and their estimated cost; `remove --delete-backups` deletes them later, also when the cluster is gone.
 
 It ends with an inventory of the project, each resource with its estimated cost.

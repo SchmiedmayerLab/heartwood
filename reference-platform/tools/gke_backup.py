@@ -257,11 +257,13 @@ class BackupService:
             f"The deletion of the backup {name}",
         )
 
-    def delete_plan(self, plan: dict[str, Any], now: datetime) -> None:
-        """Delete a backup plan with every backup; a backup under a delete lock fails before.
+    def delete_plan(self, plan: dict[str, Any], now: datetime, delete_backups: bool) -> None:
+        """Delete a backup plan, and its backups with delete_backups.
 
-        The plan's schedule is paused first, so it starts no backup meanwhile. A pause can
-        be undone, so a deletion that stops leaves a plan that a deployment continues.
+        A backup under a delete lock fails the call before anything changes. The plan's
+        schedule is paused first, so it starts no backup meanwhile. A pause can be undone,
+        so a deletion that stops leaves a plan that a deployment continues. Without
+        delete_backups, a backup that the plan holds by then stops the deletion.
         """
         locked = [
             f"{backup['name'].rsplit('/', 1)[-1]} until {backup['deleteLockExpireTime']}"
@@ -280,6 +282,13 @@ class BackupService:
             backups = _list_all(self.api, f"{BACKUP_API}/{name}/backups", "backups")
             if not backups:
                 break
+            if not delete_backups:
+                names = ", ".join(str(backup["name"]).rsplit("/", 1)[-1] for backup in backups)
+                raise SetupError(
+                    f"The backup plan {name} holds backups that its schedule took meanwhile: "
+                    f"{names}. Its schedule is paused, and the backups, the plan and the "
+                    "cluster are kept. Remove with --keep-backups or --delete-backups."
+                )
             for backup in backups:
                 self.delete_backup(str(backup["name"]))
         self._wait(

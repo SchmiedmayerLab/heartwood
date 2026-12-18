@@ -1473,7 +1473,7 @@ class Deployment:
             if PLAN_RESOURCE in self._captured(*self._tofu("state", "list")).split():
                 self._streamed(*self._tofu("state", "rm", "-lock-timeout=120s", PLAN_RESOURCE))
         elif plan is not None:
-            self.backups.delete_plan(plan, self.now())
+            self.backups.delete_plan(plan, self.now(), options.delete_backups)
         if context:
             if self.run(self._helm(context, "status", RELEASE)).returncode == 0:
                 self._streamed(

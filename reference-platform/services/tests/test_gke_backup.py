@@ -108,6 +108,8 @@ class FakeBackups:
         self.interrupt_backup = False
         self.restore_reads = 0
         self.restore_ends = "SUCCEEDED"
+        # Whether the schedule starts a backup just before it is paused.
+        self.backup_before_pause = False
 
     def paths(self, method: str) -> list[str]:
         return [url.removeprefix(_API) for found, url, _ in self.requests if found == method]
@@ -164,6 +166,8 @@ class FakeBackups:
                 assert parameters["updateMask"] == "backupSchedule.paused"
                 assert body is not None
                 plan["backupSchedule"]["paused"] = body["backupSchedule"]["paused"]
+                if self.backup_before_pause and body["backupSchedule"]["paused"]:
+                    self.add_backup("scheduled-2")
             return self._operation()
         if method == "POST":
             return self._post(path, parameters, body or {})
@@ -1654,6 +1658,26 @@ def test_a_plan_without_backups_is_deleted_with_the_deployment(tmp_path: Path) -
     assert status == 0
     assert not cloud.api.plans
     assert "No backup plan or backup of the deployment is left." in lines
+
+
+def test_a_removal_without_an_option_keeps_a_backup_that_the_schedule_took_meanwhile(
+    tmp_path: Path,
+) -> None:
+    cloud = BackupCloud()
+    assert _run(cloud, tmp_path, "deploy", "--backup")[0] == 0
+    cloud.install()
+    cloud.api.backup_before_pause = True
+    with pytest.raises(SetupError, match="holds backups that its schedule took meanwhile"):
+        _run(cloud, tmp_path, "remove")
+    assert set(cloud.api.backups) == {f"{_PLAN}/backups/scheduled-2"}
+    assert cloud.api.plans[_PLAN]["backupSchedule"]["paused"] is True
+    assert cloud.applied
+    assert not any("uninstall" in call for call in cloud.commands("helm"))
+    # The removal is given one of the two options now.
+    cloud.api.backup_before_pause = False
+    assert _run(cloud, tmp_path, "remove")[0] == 1
+    assert _run(cloud, tmp_path, "remove", "--delete-backups")[0] == 0
+    assert not cloud.api.plans
 
 
 def test_a_plan_that_is_left_fails_the_removal_and_is_named(
