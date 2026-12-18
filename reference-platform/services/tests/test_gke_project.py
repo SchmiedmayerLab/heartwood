@@ -79,7 +79,8 @@ class FakeProject:
             ]
         }
         self.impersonated = ""
-        self.accounts: set[str] = set()
+        # The node service account of a deployed cluster, which OpenTofu creates.
+        self.accounts: set[str] = {f"heartwood-reference-nodes{_SUFFIX}"}
         self.account_policies: dict[str, dict[str, Any]] = {}
         self.bucket: dict[str, Any] | None = None
         self.topics: set[str] = set()
@@ -2148,6 +2149,7 @@ def test_the_settling_time_counts_from_the_last_change_across_calls() -> None:
 
 _QUALIFICATION_EMAIL = f"heartwood-qualification{_SUFFIX}"
 _QUALIFICATION = f"serviceAccount:{_QUALIFICATION_EMAIL}"
+_NODES = f"serviceAccount:heartwood-reference-nodes{_SUFFIX}"
 _QUALIFICATION_PRINCIPALS = (
     f"principalSet://iam.googleapis.com/projects/{_NUMBER}/locations/global/"
     "workloadIdentityPools/github/attribute.environment/gke-qualification"
@@ -2204,6 +2206,13 @@ def test_a_qualification_setup_creates_the_trust_the_identity_and_the_registry()
         "",
     ) in project.writes
     assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes
+    # The nodes read this repository alone and hold no project role for it.
+    assert (
+        "registry binding",
+        _NODES,
+        "roles/artifactregistry.reader",
+    ) in project.writes
+    assert _granted(project, _NODES) == set()
     assert project.registry == {
         "format": "DOCKER",
         "cleanupPolicies": {
@@ -2294,6 +2303,46 @@ def test_a_registry_that_only_reports_its_cleanup_is_set_to_delete() -> None:
     assert project.registry is not None
     project.registry["cleanupPolicyDryRun"] = True
     project.writes.clear()
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert [entry[0] for entry in project.writes] == ["cleanup"]
+
+
+def test_a_qualification_setup_before_the_cluster_exists_fails_until_the_nodes_can_read() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    project.accounts.clear()
+    lines: list[str] = []
+    assert _setup(project, lines, qualification=True, budget=None) == 1
+    assert "grant no role to the nodes" in "\n".join(lines)
+    assert not any(line.startswith("  QUALIFICATION_REGISTRY") for line in lines)
+    assert lines[-1] == (
+        "The environment gke-qualification can NOT sign in to the project; "
+        "the command can be run again."
+    )
+    # Once the cluster is deployed, a second run grants the nodes their read access.
+    project.accounts.add(f"heartwood-reference-nodes{_SUFFIX}")
+    project.writes.clear()
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert project.writes == [("registry binding", _NODES, "roles/artifactregistry.reader")]
+
+
+def test_a_cleanup_policy_of_another_age_is_set_again() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert project.registry is not None
+    # The API answers in its own form, which counts as current.
+    project.registry["cleanupPolicies"] = {
+        "delete-after-14-days": {
+            "id": "delete-after-14-days",
+            "action": "DELETE",
+            "condition": {"tagState": "ANY", "olderThan": "1209600s"},
+        }
+    }
+    project.writes.clear()
+    assert _setup(project, qualification=True, budget=None) == 0
+    assert project.writes == []
+    project.registry["cleanupPolicies"]["delete-after-14-days"]["condition"]["olderThan"] = (
+        "31536000s"
+    )
     assert _setup(project, qualification=True, budget=None) == 0
     assert [entry[0] for entry in project.writes] == ["cleanup"]
 

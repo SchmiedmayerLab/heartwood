@@ -39,7 +39,8 @@ accepts only tokens of that environment's qualification workflow on main, the id
 ``heartwood-qualification``, which those tokens may act as and which may only connect to
 the project's clusters and write to the Artifact Registry repository
 ``heartwood-qualification``, and that repository for the qualification's own test images,
-whose images are deleted 14 days after they were pushed. It prints the values for the
+whose images are deleted 14 days after they were pushed and which the service account of
+the cluster's nodes may read once the cluster is deployed. It prints the values for the
 variables of the GitHub environment. No key is created.
 
 ``cost`` lists the clusters, VMs, disks, addresses, forwarding rules, backup plans and
@@ -151,6 +152,7 @@ QUALIFICATION_ROLE = "heartwoodQualification"
 # the identity may write and the nodes read, and its cleanup policy.
 REGISTRY = "heartwood-qualification"
 REGISTRY_WRITER = "roles/artifactregistry.writer"
+REGISTRY_READER = "roles/artifactregistry.reader"
 REGISTRY_CLEANUP = "delete-after-14-days"
 REGISTRY_POLICIES = [
     {
@@ -167,9 +169,11 @@ ROLE_TITLES = {
 WORKLOAD_IDENTITY_USER = "roles/iam.workloadIdentityUser"
 INVOKER = "roles/run.invoker"
 # The cluster of the OpenTofu configuration by its default name, which the function rolls
-# out to and which the deployment tool assumes when the state has no outputs.
+# out to and which the deployment tool assumes when the state has no outputs, and the
+# service account of its nodes, which OpenTofu creates.
 CLUSTER = "heartwood-reference"
 CLUSTER_LOCATION = "us-central1-a"
+NODES = f"{CLUSTER}-nodes"
 OUTPUT = Path("heartwood-gke-credentials.pem")
 TOKEN_CREATOR = "roles/iam.serviceAccountTokenCreator"
 OPERATOR_ROLES = (
@@ -618,9 +622,11 @@ class Survey:
     pool: bool = False
     providers: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     roles: dict[str, dict[str, Any] | None] = field(default_factory=dict)
-    # With --qualification: the repository and its IAM policy as found.
+    # With --qualification: the repository and its IAM policy as found, and whether the
+    # service account of the cluster's nodes exists.
     registry: dict[str, Any] | None = None
     registry_policy: dict[str, Any] = field(default_factory=dict)
+    nodes: bool = False
     apis: list[str] = field(default_factory=list)
     new_accounts: list[str] = field(default_factory=list)
     project_grants: list[Grant] = field(default_factory=list)
@@ -960,7 +966,15 @@ class Setup:
                     )
         registry: dict[str, Any] | None = None
         registry_policy: dict[str, Any] = {}
+        nodes = False
         if options.qualification:
+            nodes = gcloud.succeeds(
+                "iam",
+                "service-accounts",
+                "describe",
+                _account_email(NODES, project),
+                f"--project={project}",
+            )
             # Fails like a missing repository while the Artifact Registry API is disabled.
             registry = gcloud.optional_json(
                 "artifacts", "repositories", "describe", *self._registry()
@@ -992,6 +1006,7 @@ class Setup:
             roles=roles,
             registry=registry,
             registry_policy=registry_policy,
+            nodes=nodes,
         )
         self._plan(survey)
         return survey
@@ -1052,10 +1067,20 @@ class Setup:
         return sorted(found.get("includedPermissions", [])) == sorted(CONNECT_PERMISSIONS)
 
     def _cleanup_current(self, survey: Survey) -> bool:
-        """Return whether the repository deletes old images, not only reports them."""
+        """Return whether the repository deletes images of any tag after 14 days.
+
+        The API answers with the action and the tag state in capitals and the age in seconds.
+        """
         registry = survey.registry or {}
-        return REGISTRY_CLEANUP in (registry.get("cleanupPolicies") or {}) and not registry.get(
-            "cleanupPolicyDryRun", False
+        policy = (registry.get("cleanupPolicies") or {}).get(REGISTRY_CLEANUP) or {}
+        action = policy.get("action")
+        condition = policy.get("condition") or {}
+        return (
+            str((action or {}).get("type") if isinstance(action, dict) else action).upper()
+            == "DELETE"
+            and str(condition.get("tagState", "")).upper() == "ANY"
+            and condition.get("olderThan") in {"14d", "1209600s"}
+            and not registry.get("cleanupPolicyDryRun", False)
         )
 
     def _keys(self) -> list[str]:
@@ -1147,8 +1172,14 @@ class Setup:
                     ),
                 )
             )
-            writer = Grant(identity, REGISTRY_WRITER)
-            survey.registry_grants = [] if _holds(survey.registry_policy, writer) else [writer]
+            # The cluster's nodes pull the test images from this repository alone.
+            wanted_grants = [Grant(identity, REGISTRY_WRITER)]
+            if survey.nodes:
+                nodes = f"serviceAccount:{_account_email(NODES, project)}"
+                wanted_grants.append(Grant(nodes, REGISTRY_READER))
+            survey.registry_grants = [
+                grant for grant in wanted_grants if not _holds(survey.registry_policy, grant)
+            ]
         survey.account_grants = [
             (name, grant)
             for name, grant in account_grants
@@ -1285,6 +1316,11 @@ class Setup:
                 f"grant {grant.describe()} on the repository {REGISTRY}"
                 for grant in survey.registry_grants
             )
+            if not survey.nodes:
+                changes.append(
+                    f"grant no role to the nodes: {_account_email(NODES, self.project)} does not "
+                    "exist; deploy the cluster and run the setup again"
+                )
         if options.deployment is not None:
             changes.append(
                 f"deploy the function {DEPLOYMENT} where it is missing or differs, and let only "
@@ -1777,6 +1813,12 @@ class Setup:
             )
             gcloud.changed()
             self.out(f"Granted {grant.describe()} on the repository {REGISTRY}.")
+        if not survey.nodes:
+            self.out(
+                f"The nodes cannot pull from {REGISTRY}: {_account_email(NODES, project)} does "
+                "not exist. Deploy the cluster and run the setup again."
+            )
+            return
         self.qualification_ready = True
         self.out(f"Variables of the GitHub environment {QUALIFICATION_ENVIRONMENT}:")
         self.out(

@@ -531,6 +531,7 @@ With `--qualification`, a further line states whether the qualification's GitHub
 | Tokens of the workload identity pool `github` with the environment `gke-qualification` | `roles/iam.workloadIdentityUser`, with `--qualification` | `heartwood-qualification` |
 | `heartwood-qualification` | The custom role `heartwoodQualification` with `container.clusters.get` and `container.clusters.connect`, with `--qualification` | Project |
 | `heartwood-qualification` | `roles/artifactregistry.writer`, with `--qualification` | The repository `heartwood-qualification` |
+| `heartwood-reference-nodes`, the nodes' service account that OpenTofu creates | `roles/artifactregistry.reader`, with `--qualification` | The repository `heartwood-qualification` |
 | Signed-in account | `roles/iam.workloadIdentityPoolAdmin`, `roles/iam.roleAdmin` and `roles/artifactregistry.admin` with `--qualification`, when it is not Owner | Project |
 
 With its own roles, the operator can create and change clusters, node pools, VMs, networks, disks and load balancers, create service accounts, enable APIs, read logs, and read and write objects in the project's buckets, which includes the OpenTofu state.
@@ -589,7 +590,7 @@ The command creates:
 
 - the workload identity pool `github`, unless [deployments from GitHub](#deployments-from-github) created it, with the provider `heartwood-qualification` for tokens of `https://token.actions.githubusercontent.com`;
 - the service account `heartwood-qualification`, which tokens of the pool with the environment `gke-qualification` may act as, with a custom role that lets it read the project's clusters and connect to their DNS-based endpoint;
-- the Docker repository `heartwood-qualification` of Artifact Registry in `us-central1`, which holds the qualification's own test images and deletes each image 14 days after it was pushed; the service account may write to it, and the nodes read it with the role that [OpenTofu](#resources) grants them.
+- the Docker repository `heartwood-qualification` of Artifact Registry in `us-central1`, which holds the qualification's own test images and deletes each image 14 days after it was pushed; the service account may write to it, and the service account of the cluster's nodes may read it.
 
 The provider accepts a token only under this condition, which the command shows before it asks and sets again when it differs:
 
@@ -597,6 +598,7 @@ The provider accepts a token only under this condition, which the command shows 
 assertion.repository_id == '1292868982' && assertion.repository_owner_id == '286150337' && assertion.environment == 'gke-qualification' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main' && assertion.workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main'
 ```
 
+The nodes' service account exists only once the cluster is [deployed](#deploy); before that the command grants it nothing, states that the nodes cannot pull from the repository, and exits with a non-zero status, so run it again after the deployment and after a deployment that created the cluster anew.
 The provider names no audience of its own, and the command stops before any change when the pool, the provider or the role is deleted or disabled or the provider names audiences or signing keys of its own.
 What the service account may do in a cluster follows from Kubernetes RBAC alone.
 The qualification installs chart values, launches a session and creates cluster-wide objects around it, which needs the rights of `cluster-admin`.
