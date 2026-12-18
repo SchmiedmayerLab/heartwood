@@ -37,15 +37,16 @@ The command:
 1. initializes OpenTofu with the state bucket `gs://PROJECT-heartwood-state`, from which another machine can continue, and plans this configuration; the state lies at the bucket's root, or under the object prefix given with `--state-prefix`;
 2. renders the chart with all values, with a stand-in pod range before the first apply, and stops when the chart refuses them;
 3. shows the project's resources with their estimated cost, the estimated cost per hour of the deployment once the platform runs and of each GPU node, and the planned changes, and asks before it creates or changes any resource; when the plan has no changes, it first fetches the cluster's credentials into the kubeconfig, which selects the cluster's context, to compare the release;
-4. applies the plan and fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects;
-5. when the cluster has an installed release, takes the [update hold](#update-hold);
-6. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
-7. before it upgrades an installed release, waits until the control service stopped every session gateway;
-8. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
-9. with `--continuous-deployment`, installs the namespace `heartwood-deployment` with the rights and admission policies of [rollouts](#rollout) and records the deployed commit; without the option, removes them;
-10. deletes the hold;
-11. waits until the platform's deployments are available and its stateful sets are rolled out, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
-12. completes a TLS handshake with the console host at the reserved address, and prints the addresses.
+4. when the plan changes resources and keeps the cluster that the state names, neither creating nor replacing it, fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects and, when the cluster has an installed release, takes the [update hold](#update-hold);
+5. applies the plan and fetches the cluster's credentials;
+6. when the cluster has an installed release, takes the update hold, or renews the hold of step 4 for its whole lifetime;
+7. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
+8. before it upgrades an installed release, waits until the control service stopped every session gateway;
+9. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
+10. with `--continuous-deployment`, installs the namespace `heartwood-deployment` with the rights and admission policies of [rollouts](#rollout) and records the deployed commit; without the option, removes them;
+11. deletes the hold;
+12. waits until the platform's deployments are available and its stateful sets are rolled out, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
+13. completes a TLS handshake with the console host at the reserved address, and prints the addresses.
 
 In the handshake, a certificate from Let's Encrypt must be trusted by the machine that runs the command and name the host; a certificate of the platform CA, of the Let's Encrypt staging environment or from the operator's `control.gateways.gateway.certificateSecret` is not verified, and the output says so.
 
@@ -79,14 +80,16 @@ A tool that uses the address, such as `kubectl` with credentials fetched without
 ### Update Hold
 
 An upgrade restarts the platform's services, which ends agent turns that run through them.
-Before `deploy` installs the prerequisites of a cluster with an installed release, it creates the ConfigMap `heartwood-update-hold` in `heartwood-platform`, the [update hold](../../README.md#update-hold) of the control service, with its drain off: the service launches no session, and running gateways stay.
+Before `deploy` changes a cluster with an installed release, with OpenTofu or by installing the prerequisites, it creates the ConfigMap `heartwood-update-hold` in `heartwood-platform`, the [update hold](../../README.md#update-hold) of the control service, with its drain off: the service launches no session, and running gateways stay.
 The command keeps the hold until the release and the record of the deployed commit are in place, also in a run that changes neither, so no rollout changes the cluster meanwhile.
+A hold taken before OpenTofu changed the cluster is renewed afterwards for its whole lifetime; when it is gone or changed by then, the command stops before it installs the prerequisites.
+An apply that takes longer than the hold's two hours leaves the cluster to a rollout that starts after the hold ended.
 Before it upgrades the release, the command switches the hold's drain on, so the service stops each gateway in which no command, agent turn, outside submission or model transfer runs, and the command checks every 10 seconds whether a gateway pod is left in any namespace and upgrades the release once none is.
 A gateway that runs work keeps running, and so does one whose listener does not answer the drain; when one is left after 30 minutes, the command deletes the hold and fails without changing the release, and its output names the gateway pods that were left.
 The control service also stops gateways with open reviews and outside operations of unknown outcome, and the stop ends processes that commands left running in the background of the session's workers, as the [update hold](../../README.md#update-hold) of the control service describes.
 Only the control service stops gateways: when gateways run and it has no ready replica, the command fails at the first check and names the label of the gateway pods, which an operator then deletes, ending the work in them, before deploying again.
-The command deletes the hold when it ends, also after a failure; a hold that it cannot delete, or that a stopped machine left, ends two hours after it was taken.
-While another deployment holds the platform, the command stops before it installs the cluster prerequisites and names the holder and the time at which the hold ends.
+The command deletes the hold when it ends, also after a failure; a hold that it cannot delete, or that a stopped machine left, ends two hours after it was taken or renewed.
+While another deployment holds the platform, the command stops before OpenTofu changes the cluster or the cluster prerequisites are installed, and names the holder and the time at which the hold ends.
 A first installation takes no hold.
 Researchers launch their sessions again after the update, on the same volumes.
 

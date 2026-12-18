@@ -15,6 +15,7 @@ import socket
 import ssl
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -88,6 +89,8 @@ class FakeCloud:
     """A project with its OpenTofu state, cluster and release, and a record of every call."""
 
     def __init__(self) -> None:
+        # The planned actions on the cluster, when a test sets them.
+        self.cluster_actions: list[str] = []
         self.applied = False
         self.variables: dict[str, str] = {}
         self.release: list[dict[str, Any]] = []
@@ -253,10 +256,21 @@ class FakeCloud:
         ]
         unchanged = self.applied and self.planned == self.variables
         actions = ["no-op"] if unchanged else ["create"]
+        if self.applied and not unchanged:
+            # A change of an existing cluster updates it in place unless a test says otherwise.
+            actions = ["update"]
         return {
             "planned_values": {"root_module": {"resources": resources}},
             "resource_changes": [
-                {"address": f"{item['type']}.x", "change": {"actions": actions}}
+                {
+                    "address": f"{item['type']}.x",
+                    "type": item["type"],
+                    "change": {
+                        "actions": self.cluster_actions or actions
+                        if item["type"] == "google_container_cluster"
+                        else actions
+                    },
+                }
                 for item in resources
             ],
         }
@@ -664,6 +678,7 @@ def _run(
     command: str,
     *extra: str,
     answer: str | None = "y",
+    now: Callable[[], datetime] = lambda: _NOW,
 ) -> tuple[int, list[str], Prompt]:
     images = tmp_path / "images.yaml"
     images.write_text("images: {platformServices: registry.example.test/services@sha256:0}\n")
@@ -695,7 +710,7 @@ def _run(
         out=lines.append,
         sleep=lambda _: None,
         handshake=cloud.handshake,
-        now=lambda: _NOW,
+        now=now,
     )
     status = getattr(deployment, command)()
     return status, lines, prompt
@@ -1949,6 +1964,168 @@ def test_a_rollout_that_starts_while_a_deployment_installs_the_prerequisites_is_
     assert marker < cloud.index(_RELEASE)
     assert _HOLD not in cloud.config_maps
     assert "Released the update hold heartwood-update-hold." in lines
+
+
+_ALLOWLIST = ("--control-plane-allowlist", "203.0.113.0/24")
+
+
+def test_a_deployment_holds_the_platform_while_opentofu_changes_the_cluster(
+    tmp_path: Path,
+) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    tofu, script = cloud._tofu, cloud._bash
+    refusals: list[str] = []
+    held: list[dict[str, Any]] = []
+
+    def roll_out_meanwhile(arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[1] == "apply":
+            held.append(json.loads(json.dumps(cloud.config_maps[_HOLD])))
+            cloud.in_cluster = True
+            try:
+                deployment, _ = _roll_out(cloud)
+                with pytest.raises(gke_deployment.RolloutRefusedError) as refused:
+                    deployment.rollout()
+                refusals.append(str(refused.value))
+            finally:
+                cloud.in_cluster = False
+        return tofu(arguments)
+
+    def prerequisites(arguments: list[str]) -> Any:  # noqa: ANN401
+        if Path(arguments[0]).name == "install-prerequisites.sh":
+            held.append(json.loads(json.dumps(cloud.config_maps[_HOLD])))
+        return script(arguments)
+
+    cloud._tofu = roll_out_meanwhile  # type: ignore[method-assign]
+    cloud._bash = prerequisites  # type: ignore[method-assign]
+    cloud.calls.clear()
+    # The apply takes an hour by the clock, which reads the later time once it ran.
+    clock = lambda: _NOW + timedelta(hours=1 if held else 0)  # noqa: E731
+    # A changed allowlist changes the cluster, but neither the chart nor its values.
+    status, lines, _ = _run(
+        cloud, tmp_path, "deploy", "--continuous-deployment", *_ALLOWLIST, now=clock
+    )
+    assert status == 0
+    (refusal,) = refusals
+    assert "deploy, started 2026-12-16T12:00:00+00:00" in refusal
+    assert "holds the platform" in refusal
+    # The hold, with its drain off, is taken before OpenTofu applies and renewed after.
+    applying, installing = held
+    assert applying["data"]["drain"] == installing["data"]["drain"] == "false"
+    assert applying["data"]["holder"] == installing["data"]["holder"]
+    assert applying["metadata"]["resourceVersion"] != installing["metadata"]["resourceVersion"]
+    assert applying["data"]["expires_at"] == (_NOW + timedelta(hours=2)).isoformat()
+    assert installing["data"]["expires_at"] == (_NOW + timedelta(hours=3)).isoformat()
+    order = [
+        "get-credentials",
+        "create --filename",
+        "apply -input=false",
+        "replace --filename",
+        "install-prerequisites.sh",
+        _RELEASE,
+    ]
+    positions = [cloud.index(step) for step in order]
+    assert positions == sorted(positions)
+    assert not any("upgrade heartwood-platform" in call for call in cloud.commands("helm"))
+    assert not any("get pods" in call for call in cloud.commands("kubectl"))
+    assert _HOLD not in cloud.config_maps
+    assert "Released the update hold heartwood-update-hold." in lines
+
+
+def test_a_hold_of_another_deployment_stops_a_deployment_before_opentofu_applies(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    other = {
+        "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+        "data": {
+            "holder": "rollout of 0123",
+            "expires_at": (_NOW + timedelta(minutes=5)).isoformat(),
+        },
+    }
+    cloud.config_maps[_HOLD] = other
+    with pytest.raises(gke_project.SetupError, match=r"rollout of 0123.*holds the platform"):
+        _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+    assert not any(" apply " in f" {call} " for call in cloud.commands("tofu"))
+    assert cloud.commands("bash") == []
+    assert cloud.config_maps[_HOLD] is other
+
+
+def test_a_hold_that_is_gone_after_opentofu_changed_the_cluster_stops_the_deployment(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    tofu = cloud._tofu
+
+    def delete_the_hold(arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[1] == "apply":
+            del cloud.config_maps[_HOLD]
+        return tofu(arguments)
+
+    cloud._tofu = delete_the_hold  # type: ignore[method-assign]
+    revisions = len(cloud.release)
+    with pytest.raises(gke_deployment.RolloutRefusedError, match="could not be renewed"):
+        _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+    assert cloud.commands("bash") == []
+    assert len(cloud.release) == revisions
+
+
+def test_a_new_cluster_receives_its_credentials_after_opentofu_created_it(
+    tmp_path: Path,
+) -> None:
+    cloud = FakeCloud()
+    assert _run(cloud, tmp_path, "deploy")[0] == 0
+    credentials = [i for i, call in enumerate(cloud.calls) if "get-credentials" in call]
+    assert min(credentials) > cloud.index("apply -input=false")
+
+
+@pytest.mark.parametrize(
+    "actions", [["create"], ["delete", "create"], ["create", "delete"]], ids=str
+)
+def test_a_plan_that_creates_or_replaces_the_cluster_holds_only_the_new_one(
+    tmp_path: Path, actions: list[str]
+) -> None:
+    # The state names a cluster that is gone, which the plan creates, or one that the
+    # plan replaces; neither is asked for credentials or held before the apply.
+    cloud = _deployed(tmp_path)
+    cloud.cluster_actions = actions
+    status, lines, _ = _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+    assert status == 0
+    apply = cloud.index("apply -input=false")
+    assert cloud.index("get-credentials") > apply
+    assert cloud.index("create --filename") > apply
+    assert not any("replace --filename" in call for call in cloud.commands("kubectl"))
+    assert "Released the update hold heartwood-update-hold." in lines
+
+
+def test_a_failed_apply_releases_the_hold_taken_before_it(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.failures["apply -input=false"] = _fail("quota exceeded")
+    with pytest.raises(gke_project.SetupError, match="tofu -chdir"):
+        _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+    assert cloud.index("create --filename") < cloud.index("apply -input=false")
+    assert _HOLD not in cloud.config_maps
+    assert cloud.commands("bash") == []
+
+
+def test_a_changed_cluster_without_an_installed_release_is_only_checked_for_a_hold(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.release = []
+    seen: list[bool] = []
+    tofu = cloud._tofu
+
+    def apply(arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[1] == "apply":
+            seen.append(_HOLD in cloud.config_maps)
+        return tofu(arguments)
+
+    cloud._tofu = apply  # type: ignore[method-assign]
+    assert _run(cloud, tmp_path, "deploy", *_ALLOWLIST)[0] == 0
+    assert seen == [False]
+    assert cloud.index("get configmap heartwood-update-hold") < cloud.index("apply -input=false")
+    assert not any("create --filename" in call for call in cloud.commands("kubectl"))
 
 
 def test_a_hold_that_changed_before_its_drain_stops_the_upgrade(tmp_path: Path) -> None:

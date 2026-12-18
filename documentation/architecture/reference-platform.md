@@ -201,7 +201,7 @@ After a restart the control service applies the Services and routes of running g
 
 An update of an installed release starts with the update hold, a ConfigMap in `heartwood-platform` with an expiry and a drain switch.
 While it is in force, the control service launches no session; once its drain is on, the service also stops each gateway in which no command, agent turn, outside submission or model transfer runs, with the session's volume kept.
-The deployment holds the platform while it changes the cluster prerequisites and the release, switches the drain on only before an upgrade, waits until no gateway pod is left, upgrades the release with Helm and deletes the hold; when a gateway still runs work after 30 minutes, it deletes the hold and leaves the release as it is.
+The deployment holds the platform while it changes the cluster with OpenTofu, its prerequisites and the release, switches the drain on only before an upgrade, waits until no gateway pod is left, upgrades the release with Helm and deletes the hold; when a gateway still runs work after 30 minutes, it deletes the hold and leaves the release as it is.
 The hold is also the lock between two deployments, because its creation fails while one exists.
 The operator's `gke_deployment.py deploy` and the rollout Job of continuous deployment follow the same steps; `reference-platform/infrastructure/gke/README.md` describes both.
 The rollout Job runs Helm inside the cluster from the published deployment image of the commit, so the chart's lookups keep the generated credentials and the platform CA, and it changes only the image pins and the commit of the release's values.

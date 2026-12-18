@@ -45,15 +45,16 @@ The Kubernetes API's address accepts connections only from the ranges of
 ``--control-plane-allowlist`` and from the cluster's nodes. The commands reach the API
 through the cluster's DNS-based endpoint, which authorizes each request with IAM.
 
-Before ``deploy`` changes the prerequisites of a cluster with an installed release, it
-takes the update hold, the ConfigMap ``heartwood-update-hold`` in ``heartwood-platform``,
-with its drain off, and keeps it until the release and the record of the deployed commit
-are in place. Before it upgrades the release, it switches the drain on and waits until the
-control service stopped every session gateway; a gateway in which work runs is not
-stopped, and after 30 minutes the command fails without changing the release. It deletes
-the hold when it ends. A hold of another deployment stops the command, and ``suspend``,
-``remove`` and ``backup`` as well. ``backup`` takes the hold itself, with its drain off,
-while the platform's writers are stopped.
+Before ``deploy`` changes a cluster with an installed release, with OpenTofu or its
+prerequisites, it takes the update hold, the ConfigMap ``heartwood-update-hold`` in
+``heartwood-platform``, with its drain off, renews it once OpenTofu changed the cluster,
+and keeps it until the release and the record of the deployed commit are in place. Before
+it upgrades the release, it switches the drain on and waits until the control service
+stopped every session gateway; a gateway in which work runs is not stopped, and after 30
+minutes the command fails without changing the release. It deletes the hold when it ends.
+A hold of another deployment stops the command, and ``suspend``, ``remove`` and
+``backup`` as well. ``backup`` takes the hold itself, with its drain off, while the
+platform's writers are stopped.
 
 With ``--continuous-deployment``, ``deploy`` also installs the namespace
 ``heartwood-deployment`` with the ServiceAccount of rollout Jobs, the rights with which
@@ -197,7 +198,8 @@ NODE_WAIT_ATTEMPTS = 36
 HOLD = "heartwood-update-hold"
 # How long a hold lasts when the deployment that took it does not delete it: the wait
 # for the gateways, the rollback of a pending release, the upgrade with its own rollback
-# and the health checks fit into it. A rollout Job may run as long.
+# and the health checks fit into it. A deployment renews it once OpenTofu changed the
+# cluster. A rollout Job may run as long.
 HOLD_LIFETIME = timedelta(hours=2)
 # The checks, 10 seconds apart, for the gateways to stop before the release changes.
 DRAIN_ATTEMPTS = 180
@@ -243,6 +245,15 @@ def cluster_fingerprint() -> str:
         digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
         digest.update(path.read_bytes() + b"\0")
     return f"sha256:{digest.hexdigest()}"
+
+
+def _keeps_cluster(plan: dict[str, Any]) -> bool:
+    """Return whether an OpenTofu plan keeps the cluster, neither creating nor replacing it."""
+    return not any(
+        "create" in (change.get("change") or {}).get("actions", [])
+        for change in plan.get("resource_changes", [])
+        if change.get("type") == "google_container_cluster"
+    )
 
 
 def _terminated(*_: object) -> None:
@@ -982,6 +993,56 @@ class Deployment:
                 f"{int(HOLD_LIFETIME.total_seconds()) // 60} minutes after it was taken: {error}"
             )
 
+    def _hold_release(self, context: str, work: Path) -> str | None:
+        """Take the update hold of a cluster with an installed release and return its holder.
+
+        A cluster without an installed release has no gateway and no rollout, so the run
+        only stops when a hold is in force there, and returns None.
+        """
+        if (self._release(context) or {}).get("status", "") in _NOT_INSTALLED:
+            self._expired_hold(context)
+            return None
+        return self._take_hold(context, "deploy", work)
+
+    def _change_hold(
+        self, context: str | None, holder: str, data: dict[str, str], work: Path
+    ) -> str | None:
+        """Write keys of this run's hold at the version that was read.
+
+        Returns None, or the reason why the hold was not changed: it is gone, another
+        deployment took it, or it changed after it was read.
+        """
+        existing = self._config_map(context, NAMESPACE, HOLD)
+        if existing is None or (existing.get("data") or {}).get("holder") != holder:
+            return "it is gone"
+        changed = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": HOLD,
+                "namespace": NAMESPACE,
+                "resourceVersion": existing["metadata"]["resourceVersion"],
+            },
+            "data": {**existing["data"], **data},
+        }
+        replaced = self._apply(context, "replace", changed, work)
+        if replaced.returncode != 0:
+            return replaced.stderr.strip() or "kubectl replace failed"
+        return None
+
+    def _renew_hold(self, context: str, holder: str, work: Path) -> None:
+        """Let this run's hold last its whole lifetime from now on.
+
+        OpenTofu can take long to change the cluster. A hold that is gone or changed stops
+        the run before the prerequisites or the release change.
+        """
+        expires = (self.now() + HOLD_LIFETIME).isoformat()
+        if reason := self._change_hold(context, holder, {"expires_at": expires}, work):
+            raise RolloutRefusedError(
+                f"The update hold {HOLD} of this deployment could not be renewed after "
+                f"OpenTofu changed the cluster: {reason}; the release was not changed."
+            )
+
     def _drain(self, context: str | None, holder: str, work: Path) -> None:
         """Switch the drain of this run's hold on and wait until no session gateway runs.
 
@@ -993,26 +1054,10 @@ class Deployment:
         the release changes. It fails at once when gateways run and the control service,
         which alone stops them, has no ready replica.
         """
-        existing = self._config_map(context, NAMESPACE, HOLD)
-        if existing is None or (existing.get("data") or {}).get("holder") != holder:
+        if reason := self._change_hold(context, holder, {"drain": "true"}, work):
             raise RolloutRefusedError(
-                f"The update hold {HOLD} of this deployment is gone; the release was not changed."
-            )
-        draining = {
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "metadata": {
-                "name": HOLD,
-                "namespace": NAMESPACE,
-                "resourceVersion": existing["metadata"]["resourceVersion"],
-            },
-            "data": {**existing["data"], "drain": "true"},
-        }
-        replaced = self._apply(context, "replace", draining, work)
-        if replaced.returncode != 0:
-            raise RolloutRefusedError(
-                f"The drain of the update hold {HOLD} could not be switched on: "
-                f"{replaced.stderr.strip()}; the release was not changed."
+                f"The drain of the update hold {HOLD} could not be switched on: {reason}; "
+                "the release was not changed."
             )
         self.out(
             "Waiting until the control service stopped every session gateway; a gateway in "
@@ -1533,23 +1578,29 @@ class Deployment:
                 stopped = self._confirm("Create or change these resources? [y/N] ")
                 if stopped is not None:
                     return stopped
+            # A rollout relies on the cluster, the prerequisites, the release and the record
+            # of the deployed commit as they are, so the run holds an installed release
+            # before it changes any of them, and stops when a rollout or another deployment
+            # holds it. A first installation has no gateway and no rollout, and only checks.
+            holder = None
+            try:
                 if infrastructure_changes:
+                    # The state's outputs can name a cluster that is gone, which the plan
+                    # creates, or one that the plan replaces; the hold belongs only to a
+                    # cluster that the plan keeps.
+                    if "cluster_name" in outputs and _keeps_cluster(shown):
+                        context = self.credentials(outputs)
+                        holder = self._hold_release(context, work)
                     self._streamed(
                         *self._tofu("apply", "-input=false", "-lock-timeout=120s", str(plan_file))
                     )
                     outputs = self.outputs()
                     context = self.credentials(outputs)
-            # A rollout relies on the prerequisites, the release and the record of the
-            # deployed commit as they are, so the run holds an installed release before it
-            # changes any of them, and stops when a rollout or another deployment holds
-            # it. A first installation has no gateway and no rollout, and only checks.
-            installed = self._release(context)
-            holder = None
-            if (installed or {}).get("status", "") in _NOT_INSTALLED:
-                self._expired_hold(context)
-            else:
-                holder = self._take_hold(context, "deploy", work)
-            try:
+                if holder is None:
+                    holder = self._hold_release(context, work)
+                else:
+                    self._renew_hold(context, holder, work)
+                installed = self._release(context)
                 self._prepare_cluster(context, outputs, work, backup, rendered)
                 # An upgrade of an installed release restarts the platform's services, so
                 # the gateways stop first.
