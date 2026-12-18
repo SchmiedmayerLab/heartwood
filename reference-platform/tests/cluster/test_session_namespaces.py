@@ -207,13 +207,10 @@ def test_openshell_gateway_is_ready_with_its_own_key_and_client_bundle(
     bundle = _json(cluster, "secret", "openshell-client-tls", f"--namespace={namespace}")
     assert files["openshell-tls.crt"] == base64.b64decode(bundle["data"]["tls.crt"]).decode()
     assert launch["openshell_endpoint"] == f"https://openshell.{namespace}.svc.cluster.local:8080"
-    for credential in (
-        files["keycloak-client-secret"],
-        files["openshell-tls.key"],
-        files["actor-key"],
-        files["model-discovery-key"],
-    ):
-        assert credential not in json.dumps(launch)
+    launched = json.dumps(launch)
+    for name in ("keycloak-client-secret", "openshell-tls.key", "actor-key", "model-discovery-key"):
+        exposed = files[name] in launched
+        assert not exposed, f"launch.json holds {name}"
 
 
 def test_relaunch_keeps_the_namespace_the_key_and_the_running_gateway(

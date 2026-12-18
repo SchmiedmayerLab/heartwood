@@ -503,7 +503,8 @@ def test_a_relaunch_replaces_the_discovery_key(proxy: Proxy, launched: dict[str,
         return secret(proxy.cluster, SESSIONS, account, "model-discovery-key")
 
     second = relaunch()
-    assert second != first
+    replaced = second != first
+    assert replaced, "the launch kept the gateway's model discovery key"
     # A gateway started before the launch keeps its key until the next launch.
     assert proxy.call(first, "GET", "/v1/models")[0] == 200
     third = relaunch()

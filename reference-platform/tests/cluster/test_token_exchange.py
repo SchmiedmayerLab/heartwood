@@ -14,7 +14,7 @@ accepts only a token for itself, from the client of a project the researcher is 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -41,7 +41,8 @@ class Client:
     """A project client with the secret and redirect URI of one session."""
 
     client_id: str
-    client_secret: str
+    # The secret stays out of the representation, which pytest prints with a failed assertion.
+    client_secret: str = field(repr=False)
     redirect_uri: str
     session: str
 

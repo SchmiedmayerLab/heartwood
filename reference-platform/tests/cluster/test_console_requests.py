@@ -21,7 +21,7 @@ import re
 import secrets
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import console
@@ -48,7 +48,8 @@ from test_console_sessions import _offer, _project, _send, _signed_in
 class Agent:
     """The project token of the second researcher's session in demo, as its gateway holds it."""
 
-    token: str
+    # The token stays out of the representation, which pytest prints with a failed assertion.
+    token: str = field(repr=False)
     session: str
 
 

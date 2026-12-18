@@ -374,8 +374,17 @@ def test_the_rollout_upgrades_the_release_to_the_new_commit(
 
 
 def test_the_credentials_that_the_chart_generated_stay(update: Update) -> None:
-    assert update.secrets_before
-    assert update.secrets_after == update.secrets_before
+    before, after = update.secrets_before, update.secrets_after
+    assert before
+    # The values stay out of the message; it names the Secrets and keys that changed.
+    changed = sorted(
+        f"{name}:{key}"
+        for name in before.keys() | after.keys()
+        for key in before.get(name, {}).keys() | after.get(name, {}).keys()
+        if before.get(name, {}).get(key) != after.get(name, {}).get(key)
+    )
+    missing = sorted(before.keys() - after.keys())
+    assert (changed, missing) == ([], [])
 
 
 @pytest.mark.parametrize(("verb", "allowed"), [("get", True), ("update", False), ("delete", False)])

@@ -25,7 +25,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -61,9 +61,10 @@ class Member:
 
     subject: str
     session: str
-    control: str
-    data: str
-    jobs: str
+    # Tokens stay out of the representation, which pytest prints with a failed assertion.
+    control: str = field(repr=False)
+    data: str = field(repr=False)
+    jobs: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -368,8 +369,10 @@ def test_a_member_rejoins_by_an_invitation_bound_to_their_verified_email(
     entry = journal["entries"][-1]
     assert entry["operation"]["kind"] == "invitation.redeem"
     assert (entry["actor"], entry["outcome"]) == (researcher(SECOND), "applied")
-    assert code not in str(journal)
-    assert _email("researcher-two") not in str(journal)
+    recorded = str(journal)
+    exposed = code in recorded
+    assert not exposed, "the journal holds the invitation code"
+    assert _email("researcher-two") not in recorded
 
 
 def test_a_session_requests_an_allocation_that_an_administrator_denies(

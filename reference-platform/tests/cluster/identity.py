@@ -349,6 +349,10 @@ def token_request(
     return int(status), body
 
 
+# The most requests that one Keycloak page with its redirects may take.
+_KEYCLOAK_REQUESTS = 10
+
+
 def _keycloak_page(
     cluster: Cluster, pod: str, jar: str, url: str, form: dict[str, str] | None = None
 ) -> str:
@@ -356,9 +360,10 @@ def _keycloak_page(
 
     Each hop goes to ``in_cluster`` of its URL, so a redirect to a public keycloak.url
     reaches Keycloak's Service with the cookies of the Service's host. A form is sent with
-    the first request only, as a browser follows a redirect after a post with a GET.
+    the first request only, as a browser follows a 302 or 303 after a post with a GET;
+    Keycloak answers these flows with neither 307 nor 308, which would repeat the post.
     """
-    for _ in range(10):
+    for _ in range(_KEYCLOAK_REQUESTS):
         target = in_cluster(url)
         output = curl(
             cluster,
@@ -378,7 +383,7 @@ def _keycloak_page(
             return page
         url = urljoin(target, location)
         form = None
-    raise AssertionError("Keycloak redirected the browser more than ten times")
+    raise AssertionError(f"Keycloak still redirected after {_KEYCLOAK_REQUESTS} requests")
 
 
 def approve_device_code(

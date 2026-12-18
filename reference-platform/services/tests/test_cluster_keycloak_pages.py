@@ -4,12 +4,14 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""The cluster tests' handling of Keycloak's addresses and pages, with and without keycloak.url."""
+"""Keycloak addresses, redirects and pages in the cluster tests, with and without keycloak.url."""
 
 from __future__ import annotations
 
+import identity
 import pytest
 from identity import _IDENTIFIERS, KEYCLOAK, in_cluster, keycloak_message
+from kube import Cluster
 
 _PUBLIC = "https://id.dev.example.org"
 _ACTION = "/realms/heartwood/login-actions/authenticate?session_code=a&execution=b"
@@ -49,3 +51,59 @@ def test_a_login_page_names_its_feedback_or_else_its_heading() -> None:
     assert keycloak_message(feedback) == "Invalid username or password."
     heading = '<h1 class="pf-v5-c-title" id="kc-page-title">Sign in to your account</h1>'
     assert keycloak_message(heading) == "Sign in to your account"
+
+
+class _FakeCurl:
+    """Answers curl calls in order with (page, redirect URL) and records the requests."""
+
+    def __init__(self, answers: list[tuple[str, str]]) -> None:
+        self.answers = answers
+        self.requests: list[tuple[str, bool]] = []
+
+    def __call__(self, _cluster: object, _pod: str, *arguments: str, text_input: str = "") -> str:
+        self.requests.append((arguments[-1], bool(text_input)))
+        page, location = self.answers.pop(0)
+        return f"{page}\n{location}"
+
+
+def _follow(
+    monkeypatch: pytest.MonkeyPatch, answers: list[tuple[str, str]], url: str
+) -> tuple[str, _FakeCurl]:
+    fake = _FakeCurl(answers)
+    monkeypatch.setattr(identity, "curl", fake)
+    monkeypatch.setitem(_IDENTIFIERS, "issuer", f"{_PUBLIC}/realms/heartwood")
+    page = identity._keycloak_page(
+        Cluster("context"), "pod", "/scratch/jar", url, {"username": "researcher"}
+    )
+    return page, fake
+
+
+def test_a_redirect_to_the_public_host_reaches_keycloaks_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page, fake = _follow(
+        monkeypatch,
+        [("", f"{_PUBLIC}/realms/heartwood/device/status"), ("approved", "")],
+        f"{_PUBLIC}{_ACTION}",
+    )
+    assert page == "approved"
+    # The form goes with the first request alone.
+    assert fake.requests == [
+        (f"{KEYCLOAK}{_ACTION}", True),
+        (f"{KEYCLOAK}/realms/heartwood/device/status", False),
+    ]
+
+
+def test_a_relative_redirect_resolves_against_keycloaks_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, fake = _follow(
+        monkeypatch, [("", "/realms/heartwood/device/consent"), ("consent", "")], _PUBLIC + _ACTION
+    )
+    assert fake.requests[1] == (f"{KEYCLOAK}/realms/heartwood/device/consent", False)
+
+
+def test_endless_redirects_end_after_a_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers = [("", f"{_PUBLIC}/realms/heartwood/loop")] * (identity._KEYCLOAK_REQUESTS + 1)
+    with pytest.raises(AssertionError, match="still redirected after 10 requests"):
+        _follow(monkeypatch, answers, f"{_PUBLIC}{_ACTION}")

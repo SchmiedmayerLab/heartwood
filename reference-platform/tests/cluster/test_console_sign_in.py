@@ -105,7 +105,9 @@ def test_the_console_sets_host_only_cookies_and_its_security_headers(
     assert console.session(browser)[0] == 401
     started, finished = console.sign_in(browser)
     (transaction,) = started["set-cookie"]
-    assert transaction.startswith("__Host-heartwood-console-sign-in=")
+    # Cookie values stay out of the messages of failed assertions.
+    named = transaction.startswith("__Host-heartwood-console-sign-in=")
+    assert named, "the sign-in did not set the transaction cookie"
     assert _attributes(transaction) == [
         "Path=/",
         "HttpOnly",
@@ -121,7 +123,8 @@ def test_the_console_sets_host_only_cookies_and_its_security_headers(
         "Secure",
         "SameSite=Strict",
     ]
-    assert "Max-Age=0" in cookies["__Host-heartwood-console-sign-in"]
+    ended = "Max-Age=0" in cookies["__Host-heartwood-console-sign-in"]
+    assert ended, "the callback did not end the transaction cookie"
     status, answer = console.session(browser)
     assert status == 200
     assert set(answer) == {"name", "csrf_token"}
