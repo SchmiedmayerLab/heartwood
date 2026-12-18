@@ -192,7 +192,12 @@ def test_launch_stages_creates_and_admits_through_the_kubernetes_driver(
             "containers": {
                 "agent": {
                     "volume_mounts": [
-                        {"name": mount, "mount_path": "/" + mount, "read_only": True}
+                        {
+                            "name": mount,
+                            "mount_path": "/" + mount,
+                            "read_only": True,
+                            "sub_path": mount,
+                        }
                         for mount in ("inputs", "skills")
                     ]
                 }

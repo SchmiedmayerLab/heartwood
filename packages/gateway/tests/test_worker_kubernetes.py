@@ -171,8 +171,18 @@ def _objects(admission: KubernetesWorkerAdmission) -> Objects:
                         if key != "readOnlyRootFilesystem"
                     },
                     "volumeMounts": [
-                        {"mountPath": "/inputs", "name": "inputs", "readOnly": True},
-                        {"mountPath": "/skills", "name": "skills", "readOnly": True},
+                        {
+                            "mountPath": "/inputs",
+                            "name": "inputs",
+                            "readOnly": True,
+                            "subPath": "inputs",
+                        },
+                        {
+                            "mountPath": "/skills",
+                            "name": "skills",
+                            "readOnly": True,
+                            "subPath": "skills",
+                        },
                         {
                             "mountPath": "/.openshell/runtime",
                             "name": "openshell-runtime",
@@ -1178,7 +1188,12 @@ _UNOBSERVED_MOUNT = "projection mounts were not observed"
         (_volume(1, "persistentVolumeClaim", "claimName"), "project-data", _READ_ONLY_MOUNT),
         (_volume(0), {"name": "inputs", "hostPath": {"path": "/"}}, _READ_ONLY_MOUNT),
         (_volume(0), {"name": "inputs", "emptyDir": {}}, _READ_ONLY_MOUNT),
+        # The mount shows the claim's root, another directory of it, or the directory of
+        # the other projection, instead of the directory staging filled.
+        ((*_AGENT, "volumeMounts", 0, "subPath"), _DELETE, _READ_ONLY_MOUNT),
         ((*_AGENT, "volumeMounts", 0, "subPath"), "selected", _READ_ONLY_MOUNT),
+        ((*_AGENT, "volumeMounts", 0, "subPath"), "inputs/data", _READ_ONLY_MOUNT),
+        ((*_AGENT, "volumeMounts", 1, "subPath"), "inputs", _READ_ONLY_MOUNT),
         ((*_AGENT, "volumeMounts", 0, "subPathExpr"), "$(POD_NAME)", _READ_ONLY_MOUNT),
         ((*_AGENT, "volumeMounts", 1, "mountPropagation"), "Bidirectional", _READ_ONLY_MOUNT),
         ((*_AGENT, "volumeMounts", 5, "mountPath"), "//inputs", _UNOBSERVED_MOUNT),
@@ -2085,10 +2100,11 @@ def test_the_driver_configuration_attaches_the_project_data_read_only(tmp_path: 
         "read_only": True,
         "sub_path": "data",
     }
-    # The projections of the attempt's inputs and Skills show their whole volumes.
-    assert all(
-        "sub_path" not in mount for mount in config["containers"]["agent"]["volume_mounts"][:-1]
-    )
+    # The projections of the attempt's inputs and Skills show the directory staging filled.
+    assert config["containers"]["agent"]["volume_mounts"][:-1] == [
+        {"name": mount, "mount_path": "/" + mount, "read_only": True, "sub_path": mount}
+        for mount in ("inputs", "skills")
+    ]
 
 
 def test_project_data_without_a_sub_path_is_mounted_and_admitted_at_the_volumes_root(

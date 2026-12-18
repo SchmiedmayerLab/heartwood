@@ -150,46 +150,33 @@ _STAGING_SECONDS = 600
 _STAGING_READY_SECONDS = 120
 # The worker image's interpreter, which reports the digest of each staged tree.
 _STAGING_PYTHON = "/opt/heartwood/.venv/bin/python"
-# A filesystem's own directory for recovered blocks, such as on Persistent Disk. Below a
-# claim's root it is skipped only when the snapshot has no entry of that name and it is an
-# empty directory that belongs to user 0 with no permission for other users, which the
-# staging user cannot create.
-_LOST_AND_FOUND = "lost+found"
-# Reports the digest of the tree below a claim's mount point as `_tree_digest` computes it
-# for an archive, and fails on any entry that is not a directory or a regular file.
+# Reports the digest of the tree of one directory below a claim's mount point, that
+# directory included, as `_tree_digest` computes it for an archive, and fails on any entry
+# that is not a directory or a regular file. Entries beside that directory, such as the
+# `lost+found` directory of a Persistent Disk, are outside the worker's mount and not read.
 _TREE_DIGEST_SCRIPT = """\
 import hashlib, os, stat, sys
 
-root, skip = sys.argv[1], sys.argv[2] == "skip-lost-found"
-owner = 0
 lines = []
 
-def visit(directory, prefix):
-    with os.scandir(directory) as entries:
-        for entry in entries:
-            path = prefix + entry.name
-            info = entry.stat(follow_symlinks=False)
-            if skip and path == "lost+found" and stat.S_ISDIR(info.st_mode):
-                if info.st_uid != owner or info.st_mode & 0o007:
-                    sys.exit("staged tree holds a lost+found directory of another owner")
-                with os.scandir(entry.path) as recovered:
-                    if any(recovered):
-                        sys.exit("staged tree holds a lost+found directory that is not empty")
-                continue
-            mode = stat.S_IMODE(info.st_mode) & 0o777
-            if stat.S_ISDIR(info.st_mode):
-                lines.append(f"{path}\\0d\\0{mode:o}\\0\\0\\n")
-                visit(entry.path, path + "/")
-            elif stat.S_ISREG(info.st_mode):
-                content = hashlib.sha256()
-                with open(entry.path, "rb") as file:
-                    for block in iter(lambda: file.read(1 << 20), b""):
-                        content.update(block)
-                lines.append(f"{path}\\0f\\0{mode:o}\\0{info.st_size}\\0{content.hexdigest()}\\n")
-            else:
-                sys.exit("staged tree holds an entry that is neither a directory nor a file")
+def record(path, location):
+    info = os.lstat(location)
+    mode = stat.S_IMODE(info.st_mode) & 0o777
+    if stat.S_ISDIR(info.st_mode):
+        lines.append(f"{path}\\0d\\0{mode:o}\\0\\0\\n")
+        with os.scandir(location) as entries:
+            for entry in entries:
+                record(path + "/" + entry.name, entry.path)
+    elif stat.S_ISREG(info.st_mode):
+        content = hashlib.sha256()
+        with open(location, "rb") as file:
+            for block in iter(lambda: file.read(1 << 20), b""):
+                content.update(block)
+        lines.append(f"{path}\\0f\\0{mode:o}\\0{info.st_size}\\0{content.hexdigest()}\\n")
+    else:
+        sys.exit("staged tree holds an entry that is neither a directory nor a file")
 
-visit(root, "")
+record(sys.argv[2], os.path.join(sys.argv[1], sys.argv[2]))
 print(hashlib.sha256("".join(sorted(lines)).encode()).hexdigest())
 """
 _REMOVAL_SECONDS = 60
@@ -634,18 +621,22 @@ def _allows_traffic(policy: dict[str, Any]) -> bool:
     return bool(_objects(spec, "ingress")) or bool(_objects(spec, "egress"))
 
 
-def _archive(source: Path) -> bytes:
-    """Pack a staged snapshot's directories and regular files, readable by every user.
+def _archive(source: Path, root: str) -> bytes:
+    """Pack a staged snapshot's directories and regular files below the directory `root`.
 
-    A file keeps whether it is executable, as `chmod a+rX` keeps it on the Docker path.
+    Every entry is readable by every user, and a file keeps whether it is executable, as
+    `chmod a+rX` keeps it on the Docker path.
     """
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        top = tarfile.TarInfo(root)
+        top.type, top.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(top)
         for path in sorted(source.rglob("*")):
             directory = path.is_dir() and not path.is_symlink()
             if not directory and not (path.is_file() and not path.is_symlink()):
                 raise WorkerAttemptError("worker staging requires canonical private snapshots")
-            member = tarfile.TarInfo(path.relative_to(source).as_posix())
+            member = tarfile.TarInfo(f"{root}/{path.relative_to(source).as_posix()}")
             member.type = tarfile.DIRTYPE if directory else tarfile.REGTYPE
             member.mode = 0o755 if directory or path.stat().st_mode & 0o111 else 0o644
             if directory:
@@ -684,12 +675,6 @@ def _tree_digest(archive: bytes) -> str:
         raise WorkerAttemptError("worker staging requires canonical private snapshots") from None
 
 
-def _top_level_names(archive: bytes) -> set[str]:
-    """Return the names of an archive's entries directly below its root."""
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as members:
-        return {member.name.split("/", 1)[0] for member in members}
-
-
 class KubernetesWorkerAdmission:
     """Read one attempt's pods, network policies and namespace, and decide on listed values."""
 
@@ -709,7 +694,10 @@ class KubernetesWorkerAdmission:
         # Every read-only claim of the worker by volume name: its claim and its mount path.
         self.read_only_claims = {mount: (claim, f"/{mount}") for mount, claim in self.names.items()}
         # The directory of a claim that the worker sees, by volume name, if not its root.
-        self.sub_paths: dict[str, str] = {}
+        # Inputs and Skills are staged into the directory of their claim named after the
+        # volume, so entries that the claim's file system keeps at its root, such as
+        # `lost+found`, stay out of the mount.
+        self.sub_paths = {mount: mount for mount in self.names}
         if settings.project_data is not None:
             data = settings.project_data
             self.read_only_claims[_PROJECT_DATA] = (data.claim_name, str(data.mount_path))
@@ -1250,14 +1238,12 @@ class KubernetesWorkerVolumes(KubernetesWorkerAdmission):
             raise WorkerAttemptError("worker staging cannot repeat an uncertain transfer")
         self._staging_attempted = True
         require_private_snapshots(sources, self.names)
-        archives = {mount: _archive(source) for mount, source in sources.items()}
+        archives = {
+            mount: _archive(source, self.sub_paths[mount]) for mount, source in sources.items()
+        }
         # Computed before any cluster request, so a snapshot that cannot be compared stops
         # staging before a claim exists.
         expected = {mount: _tree_digest(archive) for mount, archive in archives.items()}
-        skipped = {
-            mount: _LOST_AND_FOUND not in _top_level_names(archive)
-            for mount, archive in archives.items()
-        }
         self._require_isolation({**self.labels, "heartwood.role": "staging"})
         if self._find("pod", "Pod", self.staging_name) is not None:
             raise WorkerAttemptError("worker staging pod already exists")
@@ -1302,7 +1288,7 @@ class KubernetesWorkerVolumes(KubernetesWorkerAdmission):
                 "-c",
                 _TREE_DIGEST_SCRIPT,
                 "/" + mount,
-                "skip-lost-found" if skipped[mount] else "keep-lost-found",
+                self.sub_paths[mount],
             )
             if reported.decode(errors="replace").strip() != expected[mount]:
                 raise WorkerAttemptError("worker projection does not match the staged snapshot")

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import subprocess
 import sys
 import tarfile
@@ -149,7 +148,7 @@ class _Cluster:
     def _digest(self, pod: str, *arguments: str) -> bytes:
         """Run the staging pod's digest script on the tree its copy created."""
         assert self.objects["pod", pod]["status"]["phase"] == "Running"
-        container, separator, python, *flags, script, mount, lost_and_found = arguments
+        container, separator, python, *flags, script, mount, directory = arguments
         assert (container, separator, python, flags) == (
             "--container=stage",
             "--",
@@ -169,11 +168,8 @@ class _Cluster:
                 path.chmod(mode)
             for name, target in self.links.get(mount[1:], {}).items():
                 (tree / name).symlink_to(target)
-            # The filesystem's own directory belongs to user 0; here, to the test's user.
-            local = script.replace("owner = 0\n", f"owner = {os.getuid()}\n")
-            assert local != script
             result = subprocess.run(
-                [sys.executable, "-I", "-B", "-c", local, root, lost_and_found],
+                [sys.executable, "-I", "-B", "-c", script, root, directory],
                 capture_output=True,
                 check=False,
             )
@@ -367,13 +363,19 @@ def test_staging_copies_snapshots_into_labeled_claims_and_removes_its_pod(
         for mount, name in volumes.names.items()
     ]
     assert not {"hostNetwork", "hostPID", "hostIPC", "initContainers"} & set(spec)
+    # Each snapshot fills the directory of its claim that the worker's mount shows.
     assert cluster.copied == {
-        "inputs": {"data": (0o755, None), "data/table.csv": (0o644, b"synthetic,1\n")},
+        "inputs": {
+            "inputs": (0o755, None),
+            "inputs/data": (0o755, None),
+            "inputs/data/table.csv": (0o644, b"synthetic,1\n"),
+        },
         "skills": {
-            "synthetic": (0o755, None),
-            "synthetic/SKILL.md": (0o644, b"# Synthetic\n"),
+            "skills": (0o755, None),
+            "skills/synthetic": (0o755, None),
+            "skills/synthetic/SKILL.md": (0o644, b"# Synthetic\n"),
             # A file keeps whether it is executable.
-            "synthetic/run.sh": (0o755, b"#!/bin/sh\n"),
+            "skills/synthetic/run.sh": (0o755, b"#!/bin/sh\n"),
         },
     }
     assert cluster.names("pod") == []
@@ -393,7 +395,7 @@ def test_driver_configuration_mounts_only_the_attempt_claims_read_only(
         "containers": {
             "agent": {
                 "volume_mounts": [
-                    {"name": mount, "mount_path": "/" + mount, "read_only": True}
+                    {"name": mount, "mount_path": "/" + mount, "read_only": True, "sub_path": mount}
                     for mount in ("inputs", "skills")
                 ]
             }
@@ -607,10 +609,7 @@ def test_staging_compares_each_staged_tree_with_its_archive_in_the_pod(
 ) -> None:
     volumes.stage(sources)
     checks = [call for call in cluster.calls if call[0] == "exec" and "--stdin" not in call]
-    assert [call[-2:] for call in checks] == [
-        ("/inputs", "skip-lost-found"),
-        ("/skills", "skip-lost-found"),
-    ]
+    assert [call[-2:] for call in checks] == [("/inputs", "inputs"), ("/skills", "skills")]
     # Each check follows the copy into the same claim.
     copies = [call for call in cluster.calls if call[0] == "exec"]
     assert [call[8] if "--stdin" in call else call[-2] for call in copies] == [
@@ -621,7 +620,7 @@ def test_staging_compares_each_staged_tree_with_its_archive_in_the_pod(
     ]
 
 
-@pytest.mark.parametrize("change", ["truncated", "added", "mode"])
+@pytest.mark.parametrize("change", ["truncated", "added", "mode", "directory-mode"])
 def test_a_staged_tree_that_differs_from_its_archive_stops_staging_before_the_worker(
     volumes: KubernetesWorkerVolumes, cluster: _Cluster, sources: dict[str, Path], change: str
 ) -> None:
@@ -629,9 +628,12 @@ def test_a_staged_tree_that_differs_from_its_archive_stops_staging_before_the_wo
         # The stream ended at a member boundary, which tar accepts.
         cluster.dropped["inputs"] = 1
     elif change == "added":
-        cluster.extra["inputs"] = {"planted.txt": (0o644, b"not staged\n")}
+        cluster.extra["inputs"] = {"inputs/planted.txt": (0o644, b"not staged\n")}
+    elif change == "mode":
+        cluster.extra["inputs"] = {"inputs/data/table.csv": (0o755, b"synthetic,1\n")}
     else:
-        cluster.extra["inputs"] = {"data/table.csv": (0o755, b"synthetic,1\n")}
+        # The directory that the worker's mount shows is compared too.
+        cluster.extra["inputs"] = {"inputs": (0o777, None)}
     with pytest.raises(WorkerAttemptError, match="does not match the staged snapshot"):
         volumes.stage(sources)
     # Nothing follows the failed check: no further copy, and the pod stays for revocation.
@@ -644,34 +646,17 @@ def test_a_staged_tree_that_differs_from_its_archive_stops_staging_before_the_wo
     assert cluster.names("pod") == cluster.names(_CLAIM) == []
 
 
-def test_a_filesystem_recovery_directory_in_a_claim_is_not_staged_content(
+def test_entries_beside_the_staged_directory_are_outside_the_comparison(
     volumes: KubernetesWorkerVolumes, cluster: _Cluster, sources: dict[str, Path]
 ) -> None:
-    # Group permissions are what fsGroup adds to the filesystem's own directory.
-    cluster.extra["inputs"] = {"lost+found": (0o770, None)}
-    volumes.stage(sources)
-    assert cluster.names("pod") == []
-
-
-def test_a_recovery_directory_with_content_is_not_skipped(
-    volumes: KubernetesWorkerVolumes, cluster: _Cluster, sources: dict[str, Path]
-) -> None:
+    # A file system's own directory at the claim's root, such as lost+found on a Persistent
+    # Disk, is outside the directory that the worker's mount shows.
     cluster.extra["inputs"] = {
-        "lost+found": (0o770, None),
+        "lost+found": (0o700, None),
         "lost+found/recovered": (0o600, b"block\n"),
     }
-    with pytest.raises(WorkerAttemptError, match="requires reconciliation"):
-        volumes.stage(sources)
-    assert "skills" not in cluster.copied
-
-
-def test_a_recovery_directory_open_to_other_users_is_not_skipped(
-    volumes: KubernetesWorkerVolumes, cluster: _Cluster, sources: dict[str, Path]
-) -> None:
-    cluster.extra["inputs"] = {"lost+found": (0o755, None)}
-    with pytest.raises(WorkerAttemptError, match="requires reconciliation"):
-        volumes.stage(sources)
-    assert "skills" not in cluster.copied
+    volumes.stage(sources)
+    assert cluster.names("pod") == []
 
 
 @pytest.mark.parametrize("change", ["link", "output"])
@@ -679,7 +664,7 @@ def test_a_claim_with_a_link_or_a_report_with_other_output_stops_staging(
     volumes: KubernetesWorkerVolumes, cluster: _Cluster, sources: dict[str, Path], change: str
 ) -> None:
     if change == "link":
-        cluster.links["inputs"] = {"data/link": "table.csv"}
+        cluster.links["inputs"] = {"inputs/data/link": "table.csv"}
         expected = "requires reconciliation"
     else:
         cluster.reported_before = b"warning: synthetic\n"
@@ -696,7 +681,7 @@ def test_a_snapshot_that_cannot_be_compared_stops_staging_before_any_request(
     sources: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def unencodable(_source: Path) -> bytes:
+    def unencodable(_source: Path, _root: str) -> bytes:
         stream = io.BytesIO()
         with tarfile.open(fileobj=stream, mode="w", format=tarfile.PAX_FORMAT) as archive:
             member = tarfile.TarInfo("bad\udcff")
@@ -714,49 +699,42 @@ def test_a_snapshot_entry_named_like_the_recovery_directory_is_compared(
     volumes: KubernetesWorkerVolumes, cluster: _Cluster, sources: dict[str, Path]
 ) -> None:
     (sources["inputs"] / "lost+found").mkdir(mode=0o700)
-    cluster.extra["inputs"] = {"lost+found/planted.txt": (0o644, b"not staged\n")}
+    cluster.extra["inputs"] = {"inputs/lost+found/planted.txt": (0o644, b"not staged\n")}
     with pytest.raises(WorkerAttemptError, match="does not match the staged snapshot"):
         volumes.stage(sources)
+
+
+def _reported(root: Path, directory: str) -> subprocess.CompletedProcess[bytes]:
+    script = worker_kubernetes._TREE_DIGEST_SCRIPT
+    return subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(root), directory],
+        capture_output=True,
+        check=False,
+    )
 
 
 def test_the_pod_digest_script_reports_the_digest_of_an_extracted_archive(
     tmp_path: Path, sources: dict[str, Path]
 ) -> None:
-    archive = worker_kubernetes._archive(sources["skills"])
+    archive = worker_kubernetes._archive(sources["skills"], "skills")
     extracted = tmp_path / "extracted"
     extracted.mkdir()
     with tarfile.open(fileobj=io.BytesIO(archive)) as members:
         members.extractall(extracted, filter="fully_trusted")
-    reported = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            "-c",
-            worker_kubernetes._TREE_DIGEST_SCRIPT,
-            str(extracted),
-            "skip-lost-found",
-        ],
-        capture_output=True,
-        check=True,
-    )
-    assert reported.stdout.decode().strip() == worker_kubernetes._tree_digest(archive)
-    (extracted / "synthetic" / "link").symlink_to("run.sh")
-    refused = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            "-c",
-            worker_kubernetes._TREE_DIGEST_SCRIPT,
-            str(extracted),
-            "keep-lost-found",
-        ],
-        capture_output=True,
-        check=False,
-    )
-    assert refused.returncode != 0
-    assert refused.stdout == b""
+    expected = worker_kubernetes._tree_digest(archive)
+    assert _reported(extracted, "skills").stdout.decode().strip() == expected
+    # Entries beside the directory are not read.
+    (extracted / "lost+found").mkdir()
+    (extracted / "lost+found" / "recovered").write_bytes(b"block\n")
+    (extracted / "other").symlink_to("/etc")
+    assert _reported(extracted, "skills").stdout.decode().strip() == expected
+    # A link below the directory, a directory that is a link, and a missing directory fail.
+    (extracted / "skills" / "synthetic" / "link").symlink_to("run.sh")
+    (extracted / "alias").symlink_to(extracted / "skills", target_is_directory=True)
+    for directory in ("skills", "alias", "missing"):
+        refused = _reported(extracted, directory)
+        assert refused.returncode != 0
+        assert refused.stdout == b""
 
 
 @pytest.mark.parametrize("change", ["replaced", "restarted", "ended", "relabeled"])

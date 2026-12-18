@@ -459,7 +459,8 @@ for name in ['/etc/passwd','/usr/bin/env','/proc/1/environ']:
  else: raise AssertionError('system path was writable')
 result=json.loads(Path('/workspace/export.json').read_text())
 assert result['suppressed'] is True and result['exported'] is False
-print(json.dumps({'checks':checks,'output':result}))
+entries={name:sorted(os.listdir(name)) for name in ['/inputs','/skills']}
+print(json.dumps({'checks':checks,'output':result,'entries':entries}))
 """
 
 _ROUTE_PROBE = """import errno,json,socket,sys
@@ -574,6 +575,13 @@ def test_kubernetes_workflow_boundary_and_revocation(
         observation = fixture.exec(worker, [PYTHON, "-I", "-B", "-c", _BOUNDARY_PROBE])
         assert observation.exit_code == 0, observation.stderr
         boundary = json.loads(observation.stdout)
+        # Each projection shows the directory that staging filled, so entries that the
+        # claim's file system keeps at its root, such as lost+found, stay out of it.
+        assert "summary.json" in boundary["entries"]["/inputs"], boundary["entries"]
+        assert "aggregate-export" in boundary["entries"]["/skills"], boundary["entries"]
+        assert not {"lost+found"} & {
+            name for listed in boundary["entries"].values() for name in listed
+        }, boundary["entries"]
 
         # Routes: the model route worked through the supervisor; every direct route fails.
         own = socket.gethostbyname(socket.gethostname())
@@ -660,6 +668,15 @@ def test_kubernetes_workflow_boundary_and_revocation(
                 pods[supervisor], {"supervisor": (fixture.supervisor_image, "supervisor")}
             ),
         }
+        (agent,) = [
+            item for item in pods[workload]["spec"]["containers"] if item["name"] == "agent"
+        ]
+        projection_mounts = {
+            mount["mountPath"]: mount.get("subPath")
+            for mount in agent["volumeMounts"]
+            if mount["name"] in {"inputs", "skills"}
+        }
+        assert projection_mounts == {"/inputs": "inputs", "/skills": "skills"}
         server = json.loads(fixture.outside("version", "--output=json"))["serverVersion"][
             "gitVersion"
         ]
@@ -728,6 +745,8 @@ def test_kubernetes_workflow_boundary_and_revocation(
                 "kubernetes_identities": identities,
                 "admission": admission,
                 "worker_checks": boundary["checks"],
+                "worker_projection_entries": boundary["entries"],
+                "projection_sub_paths": projection_mounts,
                 "output": boundary["output"],
                 "route_probes": observed_routes,
                 "unsandboxed_workload_pod_probe": policy_layer,
