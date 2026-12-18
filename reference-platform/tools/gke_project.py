@@ -109,9 +109,12 @@ REPOSITORY_ID = "1292868982"
 REPOSITORY_OWNER_ID = "286150337"
 DEPLOYMENT_WORKFLOW = ".github/workflows/platform-deployment.yml"
 # The ref from which images are published, and each environment that is deployed from
-# GitHub with the ref of the workflow runs that may deploy it.
+# GitHub with the ref of the workflow runs that may deploy it and the workflow that calls
+# the deployment workflow for it.
 PUBLISHED_REF = "refs/heads/main"
-DEPLOYMENT_ENVIRONMENTS = {"dev": "refs/heads/main"}
+DEPLOYMENT_ENVIRONMENTS = {
+    "dev": ("refs/heads/main", ".github/workflows/continuous-deployment.yml"),
+}
 GITHUB_ISSUER = "https://token.actions.githubusercontent.com"
 DEPLOYMENT_POOL = "github"
 DEPLOYMENT_PROVIDER = "heartwood"
@@ -516,9 +519,10 @@ def provider_condition(environment: str) -> str:
     """Return the condition under which the provider accepts a token of GitHub.
 
     The token must come from a job of the deployment workflow on the environment's ref,
-    in the GitHub environment of that name, of the repository with these identifiers.
+    in the GitHub environment of that name, of the repository with these identifiers, in
+    a run of the workflow that calls the deployment workflow for the environment.
     """
-    ref = DEPLOYMENT_ENVIRONMENTS[environment]
+    ref, caller = DEPLOYMENT_ENVIRONMENTS[environment]
     return " && ".join(
         [
             f"assertion.repository_id == '{REPOSITORY_ID}'",
@@ -526,6 +530,7 @@ def provider_condition(environment: str) -> str:
             f"assertion.environment == '{environment}'",
             f"assertion.ref == '{ref}'",
             f"assertion.job_workflow_ref == '{REPOSITORY}/{DEPLOYMENT_WORKFLOW}@{ref}'",
+            f"assertion.workflow_ref == '{REPOSITORY}/{caller}@{ref}'",
         ]
     )
 
@@ -974,10 +979,10 @@ class Setup:
         else:
             out("Spend limit:       none")
         if options.deployment is not None:
-            ref = DEPLOYMENT_ENVIRONMENTS[options.deployment]
+            ref, caller = DEPLOYMENT_ENVIRONMENTS[options.deployment]
             out(
                 f"Deployments:       from the GitHub environment {options.deployment} of "
-                f"{REPOSITORY}, by {DEPLOYMENT_WORKFLOW} on {ref}"
+                f"{REPOSITORY}, by {DEPLOYMENT_WORKFLOW} from {caller} on {ref}"
             )
         out("Changes:")
         changes = []

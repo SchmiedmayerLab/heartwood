@@ -1504,13 +1504,17 @@ _CONDITION = (
     "assertion.environment == 'dev' && "
     "assertion.ref == 'refs/heads/main' && "
     "assertion.job_workflow_ref == "
-    "'SchmiedmayerLab/heartwood/.github/workflows/platform-deployment.yml@refs/heads/main'"
+    "'SchmiedmayerLab/heartwood/.github/workflows/platform-deployment.yml@refs/heads/main' && "
+    "assertion.workflow_ref == "
+    "'SchmiedmayerLab/heartwood/.github/workflows/continuous-deployment.yml@refs/heads/main'"
 )
 
 
 def test_the_provider_accepts_exactly_the_deployment_workflow_of_the_environment() -> None:
     assert gke_project.provider_condition("dev") == _CONDITION
-    assert gke_project.DEPLOYMENT_ENVIRONMENTS == {"dev": "refs/heads/main"}
+    assert gke_project.DEPLOYMENT_ENVIRONMENTS == {
+        "dev": ("refs/heads/main", ".github/workflows/continuous-deployment.yml")
+    }
     with pytest.raises(SystemExit):
         gke_project.parse(["setup", "--project", _PROJECT, "--deployment", "prod"])
 

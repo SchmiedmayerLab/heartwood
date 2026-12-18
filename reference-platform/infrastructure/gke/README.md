@@ -177,7 +177,7 @@ The GitHub environment needs these settings, which the workflow does not create:
 The deployment of `dev` sets the chart value `deployment.preview` to `true` in a file of `deploy --values`, so the console states that the installation is a development preview; a rollout keeps the value, and the workflow's check fails without it.
 The check needs the [public host names](#public-host-names), because it reaches the console and the identity provider from outside the cluster.
 
-Google Cloud accepts the job's token only under the [provider's condition](#deployments-from-github): from this workflow file on the environment's ref, in a job that GitHub admitted to the environment.
+Google Cloud accepts the job's token only under the [provider's condition](#deployments-from-github): from this workflow file, called by `continuous-deployment.yml`, on the environment's ref, in a job that GitHub admitted to the environment.
 
 ### Rollout
 
@@ -523,7 +523,7 @@ An account that is Owner through a group, a folder or the organization still rec
 ### Deployments From GitHub
 
 `setup --deployment ENVIRONMENT` lets the deployment workflow of the repository deploy the platform to this project from the GitHub environment of that name, without a stored credential.
-The environments and the ref of the workflow runs that may deploy each are in `DEPLOYMENT_ENVIRONMENTS` of `gke_project.py`: `dev` from `refs/heads/main`.
+The environments, the ref of the workflow runs that may deploy each and the workflow that calls the deployment workflow for each are in `DEPLOYMENT_ENVIRONMENTS` of `gke_project.py`: `dev` from `continuous-deployment.yml` on `refs/heads/main`.
 The command creates:
 
 - the workload identity pool `github` with the provider `heartwood` for tokens of `https://token.actions.githubusercontent.com` ([workload identity federation](../../../documentation/reference/glossary.md));
@@ -535,10 +535,10 @@ The command creates:
 The provider accepts a token only under this condition, which the command shows before it asks and sets again when it differs:
 
 ```text
-assertion.repository_id == '1292868982' && assertion.repository_owner_id == '286150337' && assertion.environment == 'dev' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/platform-deployment.yml@refs/heads/main'
+assertion.repository_id == '1292868982' && assertion.repository_owner_id == '286150337' && assertion.environment == 'dev' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/platform-deployment.yml@refs/heads/main' && assertion.workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/continuous-deployment.yml@refs/heads/main'
 ```
 
-The numeric identifiers name the repository and its owner also after a rename, the environment claim is present only in a job that GitHub admitted to that environment, and the workflow reference names the reusable deployment workflow on the environment's ref.
+The numeric identifiers name the repository and its owner also after a rename, the environment claim is present only in a job that GitHub admitted to that environment, the job's workflow reference names the reusable deployment workflow on the environment's ref, and the run's workflow reference names the workflow that calls it.
 The provider names no audience of its own, so it accepts only tokens that were requested for its resource name.
 The command removes every other member from the invoker role in the function's own policy, and stops before any change when the pool, the provider or the role is deleted or disabled or the provider names audiences or signing keys of its own.
 A member with an invoker role on the whole project can call the function as well: `heartwood-spend-limit`, whose role the spend limit grants on the project, and accounts with Owner or Editor.

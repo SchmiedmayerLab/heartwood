@@ -735,7 +735,9 @@ def test_the_trigger_deploys_dev_from_a_verified_run() -> None:
     # The cloud's trust names this workflow file and the environment of the job.
     gke_project = _load_tool("gke_project")
     assert gke_project.DEPLOYMENT_WORKFLOW == ".github/workflows/platform-deployment.yml"
-    assert "dev" in gke_project.DEPLOYMENT_ENVIRONMENTS
+    assert gke_project.DEPLOYMENT_ENVIRONMENTS["dev"][1] == (
+        ".github/workflows/continuous-deployment.yml"
+    )
     assert (
         (_workflow("native-qualification.yml")["jobs"]["verify-published-images"]["name"])
         == platform_deployment.VERIFICATION_JOB
