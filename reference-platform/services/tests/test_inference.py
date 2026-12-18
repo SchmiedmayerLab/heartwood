@@ -34,7 +34,14 @@ from heartwood_platform.control.inference import (
     SessionRoute,
     request_headroom,
 )
-from heartwood_platform.control.litellm import InferenceGatewayError, LiteLLM, Spend, key_hash
+from heartwood_platform.control.litellm import (
+    UNKNOWN_KEY_DETAIL,
+    InferenceGatewayError,
+    LiteLLM,
+    Spend,
+    UnknownKeyError,
+    key_hash,
+)
 from heartwood_platform.control.openshell import (
     OpenShellProviders,
     ProviderBinding,
@@ -124,7 +131,7 @@ class FakeProxy:
         if request.url.path == "/heartwood/keys/drain":
             token = body["key"]
             if token not in self.keys:
-                return httpx.Response(404)
+                return httpx.Response(404, json={"detail": "The worker key does not exist"})
             entry = self.keys[token]
             entry["blocked"] = True
             if token in self.pending or entry["spend"] != entry["live"]:
@@ -1685,3 +1692,32 @@ def test_a_drain_reply_names_its_estimated_part(
             proxy.drain_key("a" * 64)
     else:
         assert proxy.drain_key("a" * 64) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "unknown"),
+    [
+        (httpx.Response(404, json={"detail": "The worker key does not exist"}), True),
+        # A proxy without the route answers 404 as well, and names no key.
+        (httpx.Response(404, json={"detail": "Not Found"}), False),
+        (httpx.Response(404, text="not found"), False),
+        (httpx.Response(404, json=["The worker key does not exist"]), False),
+    ],
+)
+def test_only_the_drain_routes_own_answer_reports_an_unknown_key(
+    answer: httpx.Response, unknown: bool
+) -> None:
+    client = httpx.Client(
+        base_url="https://litellm.test", transport=httpx.MockTransport(lambda _: answer)
+    )
+    proxy = LiteLLM(client, lambda: _MASTER)
+    with pytest.raises(InferenceGatewayError) as raised:
+        proxy.drain_key("a" * 64)
+    assert isinstance(raised.value, UnknownKeyError) == unknown
+
+
+def test_the_unknown_key_detail_is_the_one_that_the_drain_route_answers() -> None:
+    # The proxy image installs the route; its answer for a missing key is the contract.
+    source = Path(__file__).resolve().parents[2] / "images" / "litellm" / "proxy_routes.py"
+    answer = f'raise HTTPException(404, "{UNKNOWN_KEY_DETAIL}")'
+    assert answer in source.read_text(encoding="utf-8")

@@ -33,6 +33,19 @@ class UnknownKeyError(InferenceGatewayError):
     """The proxy has no key with the hash."""
 
 
+# The detail of the drain route's answer for a key that the proxy does not have. Another
+# answer with status 404, such as that of a proxy without the route, names no key.
+UNKNOWN_KEY_DETAIL = "The worker key does not exist"
+
+
+def _detail(response: httpx.Response) -> object:
+    try:
+        document = response.json()
+    except ValueError:
+        return None
+    return document.get("detail") if isinstance(document, dict) else None
+
+
 def key_hash(key: str) -> str:
     """Return the hash under which the proxy stores a key."""
     return hashlib.sha256(key.encode()).hexdigest()
@@ -212,7 +225,10 @@ class LiteLLM:
             json={"key": token},
             headers={"Authorization": f"Bearer {self._master_key()}"},
         )
-        if response.status_code == httpx.codes.NOT_FOUND:
+        if (
+            response.status_code == httpx.codes.NOT_FOUND
+            and _detail(response) == UNKNOWN_KEY_DETAIL
+        ):
             raise UnknownKeyError("the proxy answered /heartwood/keys/drain with 404")
         if response.status_code != httpx.codes.OK:
             raise InferenceGatewayError(
