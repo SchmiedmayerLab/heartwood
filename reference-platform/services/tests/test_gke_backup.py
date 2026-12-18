@@ -235,6 +235,8 @@ class FakeBackups:
             self.restore_plans[name] = {"name": name, **body}
         else:
             assert path.endswith("/restores")
+            # The API takes an identifier that starts with a letter.
+            assert re.fullmatch(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?", parameters["restoreId"])
             name = f"{path}/{parameters['restoreId']}"
             assert name not in self.restores
             outcome = self.restore_outcomes.pop(0) if self.restore_outcomes else "SUCCEEDED"
@@ -1055,7 +1057,7 @@ def test_a_restore_brings_the_state_back_before_the_chart_is_installed(
             "clusterResourceRestoreScope": {"noGroupKinds": True},
         },
     }
-    assert restore_path == f"{_RESTORE_PLAN}/restores?restoreId=final-1-restore-1"
+    assert restore_path == f"{_RESTORE_PLAN}/restores?restoreId=restore-1"
     assert restore == {"backup": f"{_PLAN}/backups/final-1", "filter": gke_backup.restore_filter()}
     assert set(lost.claims) == _CLAIMS
     # Once the platform is healthy, the restore plan is deleted with its restores.
@@ -1226,6 +1228,14 @@ def test_an_interrupted_first_install_of_a_restore_is_never_uninstalled(
     assert lost.release[-1]["status"] == "deployed"
 
 
+def test_a_backup_named_with_a_leading_digit_is_restored(lost: BackupCloud, tmp_path: Path) -> None:
+    lost.api.add_backup("20261217-091700")
+    assert _restore(lost, tmp_path, "20261217-091700")[0] == 0
+    assert [path for path in lost.api.paths("POST") if "/restores?" in path] == [
+        f"{_RESTORE_PLAN}/restores?restoreId=restore-1"
+    ]
+
+
 def test_a_repeated_restore_brings_back_what_is_missing(lost: BackupCloud, tmp_path: Path) -> None:
     lost.interrupt_helm = True
     with pytest.raises(KeyboardInterrupt):
@@ -1235,7 +1245,7 @@ def test_a_repeated_restore_brings_back_what_is_missing(lost: BackupCloud, tmp_p
     del lost.secrets["heartwood-actor-key"]
     lost.api.requests.clear()
     assert _restore(lost, tmp_path)[0] == 0
-    assert lost.api.paths("POST") == [f"{_RESTORE_PLAN}/restores?restoreId=final-1-restore-2"]
+    assert lost.api.paths("POST") == [f"{_RESTORE_PLAN}/restores?restoreId=restore-2"]
     assert set(lost.claims) == _CLAIMS
     assert "heartwood-actor-key" in lost.secrets
 
@@ -1350,8 +1360,8 @@ def test_a_restore_that_was_installed_is_only_finished(
     # The run stopped before it deleted the restore plan, and a researcher deleted a
     # session since.
     lost.api.restore_plans[_RESTORE_PLAN] = {"name": _RESTORE_PLAN}
-    lost.api.restores[f"{_RESTORE_PLAN}/restores/final-1-restore-1"] = {
-        "name": f"{_RESTORE_PLAN}/restores/final-1-restore-1",
+    lost.api.restores[f"{_RESTORE_PLAN}/restores/restore-1"] = {
+        "name": f"{_RESTORE_PLAN}/restores/restore-1",
         "backup": f"{_PLAN}/backups/final-1",
         "state": "SUCCEEDED",
     }

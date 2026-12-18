@@ -1082,7 +1082,6 @@ class Deployment:
         # Only a restore that succeeded shows that the cluster holds all of the backup.
         succeeded = any(item.get("state") == "SUCCEEDED" for item in restores)
         missing = self._missing(context, expected) if succeeded else ["the backup's state"]
-        identifier = backup["name"].rsplit("/", 1)[-1][:40]
         attempt = len(restores)
         while missing:
             if attempt >= RESTORE_ATTEMPTS:
@@ -1092,8 +1091,9 @@ class Deployment:
                 )
             attempt += 1
             self.out(f"Restoring {backup['name']} into {cluster}, restore {attempt}.")
-            # Each restore merges into the namespaces and skips what exists.
-            self.backups.create_restore(name, f"{identifier}-restore-{attempt}", backup["name"])
+            # Each restore merges into the namespaces and skips what exists. The plan holds
+            # restores of this one backup, and an identifier starts with a letter.
+            self.backups.create_restore(name, f"restore-{attempt}", backup["name"])
             # A restored claim can take a moment to be bound to its volume.
             for check in range(RESTORE_CHECKS):
                 if check:
