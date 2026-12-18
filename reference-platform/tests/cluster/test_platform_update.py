@@ -15,12 +15,13 @@ copied to that name in the cluster's registry first. The test installs the recor
 deployed commit, which ``gke_deployment.py deploy --continuous-deployment`` writes, and
 sets a commit on the release when it has none.
 
-While the rollout holds the platform, the control service refuses a launch and keeps the
-gateway in which the turn runs. Once the turn ended, it stops the gateway with the reason
-``update``, and the rollout upgrades the release. The release then names the new commit,
-which the console reports, the credentials that the chart generated with lookups are
-unchanged, the hold is gone and the record names the commit and the outcome. A relaunch
-shows the completed turn, and the researcher continues the conversation with a new worker.
+Once the rollout switched the drain of its hold on, the control service refuses a launch
+and keeps the gateway in which the turn runs. Once the turn ended, it stops the gateway
+with the reason ``update``, and the rollout upgrades the release. The release then names
+the new commit, which the console reports, the credentials that the chart generated with
+lookups are unchanged, the hold is gone and the record names the commit and the outcome.
+A relaunch shows the completed turn, and the researcher continues the conversation with a
+new worker.
 """
 
 from __future__ import annotations
@@ -282,18 +283,42 @@ def update(
                 _generated_secrets(cluster),
             )
             assert update.commit_before == over
+            # The rollout waits until the chart's Gateway is programmed after the upgrade.
+            programmed = cluster.kubectl(
+                f"--namespace={PLATFORM}",
+                "wait",
+                "--for=condition=Programmed",
+                "gateway/heartwood-sessions",
+                "--timeout=120s",
+            )
+            assert programmed.returncode == 0, programmed.stderr
             _start_turn(gateway)
-            rollout = _roll_out(update, kubeconfig, directory / "rollout.log")
-            hold = poll("the update hold", lambda: _hold(cluster), timeout=180)
-            update.hold = hold["data"]
+            log = directory / "rollout.log"
+            running = _roll_out(update, kubeconfig, log)
+            rollout = running
+
+            def draining() -> dict[str, Any] | None:
+                if running.poll() is not None:
+                    raise AssertionError(log.read_text(encoding="utf-8"))
+                hold = _hold(cluster)
+                return hold if hold and hold["data"].get("drain") == "true" else None
+
+            update.hold = poll("the drain of the update hold", draining, timeout=300)["data"]
             # The control service reads the hold: it refuses a launch, and the turn keeps
-            # the gateway running.
+            # the gateway running through the drain.
             update.refusal = operation(cluster, pod, _RESEARCHER, "session.launch", "other")
             update.busy = _activity_from_control(cluster, gateway.name)
             update.stops_under_hold = gateway.platform_stops()
-            gateway.stopped_by_platform("update", timeout=_TURN_SECONDS + 900)
-            update.returncode = rollout.wait(timeout=2400)
-            update.log = (directory / "rollout.log").read_text(encoding="utf-8")
+
+            def stopped() -> bool:
+                if running.poll() is not None:
+                    raise AssertionError(log.read_text(encoding="utf-8"))
+                return gateway.pod_object() is None
+
+            # The upgrade restarts the control service, so its journal is read afterwards.
+            poll("the stop of the gateway", stopped, timeout=_TURN_SECONDS + 900)
+            update.returncode = running.wait(timeout=2400)
+            update.log = log.read_text(encoding="utf-8")
             update.secrets_after = _generated_secrets(cluster)
             yield update
         finally:
@@ -312,6 +337,7 @@ def update(
 
 def test_the_hold_refuses_launches_and_keeps_a_gateway_whose_turn_runs(update: Update) -> None:
     assert update.hold["holder"].startswith(f"rollout of {update.record['commit']}, started ")
+    assert update.hold["drain"] == "true"
     status, answer = update.refusal
     assert status == 503, answer
     assert "the platform is being updated" in json.dumps(answer)
