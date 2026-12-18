@@ -20,7 +20,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -685,8 +685,9 @@ class Worker:
 
     cluster: Cluster
     pod: str
-    bound: str
-    unbound: str
+    # Tokens stay out of the representation, which pytest prints with a failed assertion.
+    bound: str = field(repr=False)
+    unbound: str = field(repr=False)
 
     def create(self, job: dict[str, Any], *, bound: bool = True) -> str:
         """Create a Job in a server-side dry run with a token alone; return the error or ''."""
@@ -695,7 +696,7 @@ class Worker:
             self.cluster,
             self.pod,
             "POST",
-            f"{_API_SERVER}/apis/batch/v1/namespaces/{namespace}/jobs?dryRun=All",
+            f"{_API_SERVER}/apis/batch/v1/namespaces/{namespace}/jobs?dryRun=All&fieldValidation=Strict",
             self.bound if bound else self.unbound,
             job,
             cacert=CLUSTER_CA,
@@ -716,7 +717,10 @@ def api_probe(cluster: Cluster, probe_image: str) -> Iterator[str]:
 
 @contextmanager
 def _worker(cluster: Cluster, client: str, probe_image: str, namespace: str) -> Iterator[Worker]:
-    """A worker of task ``_TASK`` in ``namespace`` that calls the API server from ``client``."""
+    """A worker of task ``_TASK`` in ``namespace`` that calls the API server from ``client``.
+
+    Each dry run takes several kubectl calls, so the tokens last for the module's checks.
+    """
     pod = f"{_TASK}-abcde"
     cluster.apply(
         {
@@ -755,11 +759,11 @@ def _worker(cluster: Cluster, client: str, probe_image: str, namespace: str) -> 
             f"--namespace={namespace}",
             "--bound-object-kind=Pod",
             f"--bound-object-name={pod}",
-            "--duration=10m",
+            "--duration=1h",
         )
         assert bound.returncode == 0, bound.stderr
         unbound = cluster.kubectl(
-            "create", "token", "funnel-worker", f"--namespace={namespace}", "--duration=10m"
+            "create", "token", "funnel-worker", f"--namespace={namespace}", "--duration=1h"
         )
         assert unbound.returncode == 0, unbound.stderr
         yield Worker(cluster, client, bound.stdout.strip(), unbound.stdout.strip())

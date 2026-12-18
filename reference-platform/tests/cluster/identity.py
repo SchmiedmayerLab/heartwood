@@ -11,7 +11,8 @@ Heartwood gateways. Passwords, client secrets and tokens reach curl through file
 probe pod, written over standard input and checked, and never on a command line.
 
 The probe reaches Keycloak at its Service. With a public keycloak.url, Keycloak names that
-host in its links and form actions, and the probe sends them to the Service instead.
+host in its links, redirects and form actions, and the helpers here send each of them to
+the Service instead.
 """
 
 from __future__ import annotations
@@ -348,6 +349,38 @@ def token_request(
     return int(status), body
 
 
+def _keycloak_page(
+    cluster: Cluster, pod: str, jar: str, url: str, form: dict[str, str] | None = None
+) -> str:
+    """Request a Keycloak page with the cookie ``jar`` and follow its redirects by hand.
+
+    Each hop goes to ``in_cluster`` of its URL, so a redirect to a public keycloak.url
+    reaches Keycloak's Service with the cookies of the Service's host. A form is sent with
+    the first request only, as a browser follows a redirect after a post with a GET.
+    """
+    for _ in range(10):
+        target = in_cluster(url)
+        output = curl(
+            cluster,
+            pod,
+            "--cookie",
+            jar,
+            "--cookie-jar",
+            jar,
+            "--write-out",
+            "\n%{redirect_url}",
+            *(["--data", "@-"] if form is not None else []),
+            target,
+            text_input=urlencode(form) if form is not None else "",
+        )
+        page, _, location = output.rpartition("\n")
+        if not location:
+            return page
+        url = urljoin(target, location)
+        form = None
+    raise AssertionError("Keycloak redirected the browser more than ten times")
+
+
 def approve_device_code(
     cluster: Cluster,
     pod: str,
@@ -362,34 +395,29 @@ def approve_device_code(
     A browser with a live Keycloak session confirms it without the password. Returns
     whether Keycloak asked for the password.
     """
-    cookies = ("--cookie", jar, "--cookie-jar", jar, "--location")
-    page = curl(cluster, pod, *cookies, in_cluster(url))
+    page = _keycloak_page(cluster, pod, jar, url)
     form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
     if form is not None:
         if password is None:
             password = secret(cluster, PLATFORM, "keycloak-researchers", username)
-        page = curl(
+        page = _keycloak_page(
             cluster,
             pod,
-            *cookies,
-            "--data",
-            "@-",
-            in_cluster(html.unescape(form.group(1))),
-            text_input=urlencode({"username": username, "password": password}),
+            jar,
+            html.unescape(form.group(1)),
+            {"username": username, "password": password},
         )
     # A public client asks the researcher to grant the requested scopes; the consent
     # form has a relative action and a hidden code.
     consent = re.search(r'<form[^>]*action="([^"]*login-actions/consent[^"]*)"', page)
     if consent is not None:
         fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page))
-        curl(
+        _keycloak_page(
             cluster,
             pod,
-            *cookies,
-            "--data",
-            "@-",
-            in_cluster(urljoin(KEYCLOAK, html.unescape(consent.group(1)))),
-            text_input=urlencode({**fields, "accept": "Yes"}),
+            jar,
+            urljoin(KEYCLOAK, html.unescape(consent.group(1))),
+            {**fields, "accept": "Yes"},
         )
     return form is not None
 
