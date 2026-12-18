@@ -2081,6 +2081,25 @@ def test_an_upgrade_records_its_commit_before_it_releases_the_hold(tmp_path: Pat
     assert marker < cloud.index(_RELEASE)
 
 
+def test_the_recorded_commit_is_the_one_of_the_last_deployed_revision(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    upgrade = cloud._helm
+
+    def failed_after(arguments: list[str]) -> Any:  # noqa: ANN401
+        result = upgrade(arguments)
+        if "upgrade" in arguments:
+            # A later revision that Helm did not deploy names another commit.
+            failed = cloud.release_values | {"deployment": {"commit": "e" * 40}}
+            cloud.release.append({"description": "failed", "status": "failed", "values": failed})
+        return result
+
+    cloud._helm = failed_after  # type: ignore[method-assign]
+    status, lines, _ = _run(cloud, tmp_path, "deploy", "--continuous-deployment")
+    assert status == 0
+    assert cloud.config_maps[_MARKER]["data"]["commit"] == _COMMIT
+    assert f"Deployed commit: {_COMMIT}" in lines
+
+
 def test_the_function_receives_its_rights_only_once_admission_refuses_other_jobs(
     tmp_path: Path,
 ) -> None:

@@ -1304,7 +1304,11 @@ class Deployment:
                     "rollouts, because the deployment has no --continuous-deployment."
                 )
             return
-        values = self._release_values(context)
+        # What runs is the last revision that Helm deployed, as for a rollout.
+        deployed = self._deployed_revision(context)
+        if deployed is None:
+            raise SetupError("--continuous-deployment needs a deployed revision of the release.")
+        values = self._release_values(context, int(deployed["revision"]))
         registry = self._published_registry(values)
         if registry is None:
             services = str((values.get("images") or {}).get("platformServices") or "")

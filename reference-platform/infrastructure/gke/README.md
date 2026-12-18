@@ -214,7 +214,7 @@ The revision of an upgrade that was interrupted or failed names a commit that He
 | Role and RoleBinding `heartwood-deployment-function` | The service account `heartwood-deployment-function@PROJECT.iam.gserviceaccount.com` may create Jobs, read and delete the Job `heartwood-rollout` and read the ConfigMap `heartwood-deployment`, in this namespace only |
 | ValidatingAdmissionPolicy `heartwood-rollout-jobs` | Admits in the namespace only the Job `heartwood-rollout`, whose pod template meets the rules of `heartwood-rollout-pods` |
 | ValidatingAdmissionPolicy `heartwood-rollout-pods` | Admits in the namespace only pods that run as `heartwood-deployer` with one container of the image `heartwood-deployment` by digest from the registry of the release's platform services image, without a command, arguments, lifecycle hook or probe of its own, without init or ephemeral containers, with no variable but `HEARTWOOD_ROLLOUT_RECORD` and `HEARTWOOD_ROLLOUT_OVER` by value, and with no volume but empty directories and the volume `kube-api-access-*` with the ServiceAccount's token, the cluster's CA certificate and the namespace, which Kubernetes adds |
-| ConfigMap `heartwood-deployment` | The commit of `deployment.commit` of the release and the digest of what a rollout leaves as it is |
+| ConfigMap `heartwood-deployment` | The commit of `deployment.commit` of the last revision of the release that Helm deployed and the digest of what a rollout leaves as it is |
 
 Both policies have the failure policy `Fail`.
 The command installs the namespace and the policies first, and the ServiceAccount and the function's rights only once the API server refuses a Job of another shape, because a new policy takes effect a moment after its creation.
