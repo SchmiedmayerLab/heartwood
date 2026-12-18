@@ -682,8 +682,10 @@ def test_the_deployment_job_runs_in_the_environment_with_an_identity_token_only(
         "attestations": "read",
         "id-token": "write",
     }
+    # A dry run waits apart from the deployments, so it cannot replace one that waits.
     assert job["concurrency"] == {
-        "group": "platform-deployment-${{ inputs.environment }}",
+        "group": "platform-deployment-${{ inputs.environment }}"
+        "${{ inputs.dry_run && '-dry-run' || '' }}",
         "cancel-in-progress": False,
     }
     # No secret is stored for the deployment, and no credential file is written.

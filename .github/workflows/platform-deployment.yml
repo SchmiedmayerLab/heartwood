@@ -49,8 +49,9 @@ jobs:
     runs-on: ubuntu-24.04
     environment: ${{ inputs.environment }}
     # One deployment of an environment runs at a time; of several that wait, the newest stays.
+    # Dry runs wait in a group of their own, so one never replaces a deployment that waits.
     concurrency:
-      group: platform-deployment-${{ inputs.environment }}
+      group: platform-deployment-${{ inputs.environment }}${{ inputs.dry_run && '-dry-run' || '' }}
       cancel-in-progress: false
     timeout-minutes: 130
     permissions:

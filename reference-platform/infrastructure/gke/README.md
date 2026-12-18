@@ -158,7 +158,7 @@ Its job runs in the GitHub environment of that name, with the steps of [`platfor
 It downloads the commit's verified record of published images from the Native Qualification run and the record's attestation, and obtains an identity token of the deployment identity for the function through workload identity federation; no key is stored and no credential file is written.
 It sends the request to the function, as a validation in a dry run, and asks the function until the rollout ended; a failed rollout fails the job with its reason.
 It then asks the console for the commit it runs and for whether it presents itself as a development preview, as the environment should, and checks that the console and the sign-in at the identity provider answer.
-One deployment of an environment runs at a time.
+One deployment of an environment runs at a time, and a dry run waits apart from the deployments, so it never replaces one that waits.
 
 [`continuous-deployment.yml`](../../../.github/workflows/continuous-deployment.yml) starts it for `dev` after every run of the Native Qualification workflow on `main`, once that run ended.
 It deploys the run's commit when the job that verifies the published images passed, also when a later job of the run failed, and passes a run without verified images over.
