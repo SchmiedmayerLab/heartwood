@@ -1530,11 +1530,24 @@ class Deployment:
                 outputs["dns01_service_account"],
             ]
         self._streamed(*prerequisites)
+        # Where the node proxy does not serve the kubelet configuration, the check takes
+        # the limit that the system node pool configures, on whose nodes it runs.
+        pool = self.gcloud.json(
+            "container",
+            "node-pools",
+            "describe",
+            outputs["system_node_pool"],
+            f"--cluster={outputs['cluster_name']}",
+            f"--location={outputs['cluster_location']}",
+            f"--project={options.project}",
+        )
+        configured = ((pool.get("config") or {}).get("kubeletConfig") or {}).get("podPidsLimit")
         self._streamed(
             "bash",
             str(CLUSTER_SCRIPTS / "check-node-requirements.sh"),
             context,
             str(outputs["pod_pids_limit"]),
+            *([str(configured)] if configured else []),
         )
         if backup:
             self._restore(context, outputs, backup, rendered, work)

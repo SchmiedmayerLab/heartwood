@@ -345,6 +345,38 @@ def test_the_node_check_fails_without_the_pod_process_limit(cluster: Cluster) ->
     assert "Pod process limit: -1, expected 4096" in result.stdout
 
 
+@pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+def test_the_node_check_prefers_the_kubelet_configuration(cluster: Cluster) -> None:
+    _node_answers(cluster, -1)
+    result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096", "4096")
+    assert result.returncode != 0
+    assert "Pod process limit: -1, expected 4096" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+def test_the_node_check_takes_the_configured_limit_without_configz(cluster: Cluster) -> None:
+    _node_answers(cluster, 4096)
+    cluster.answers["proxy/configz"] = ("", 1)
+    result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096", "4096")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (
+        "Pod process limit: 4096 (configured for the node; the node proxy does not serve configz)"
+    ) in result.stdout
+    result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096", "2048")
+    assert result.returncode != 0
+    assert "Pod process limit: 2048 (configured for the node; " in result.stdout
+    assert "configz), expected 4096" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+def test_the_node_check_fails_without_configz_or_a_configured_limit(cluster: Cluster) -> None:
+    _node_answers(cluster, 4096)
+    cluster.answers["proxy/configz"] = ("", 1)
+    result = cluster.run("check-node-requirements.sh", _CONTEXT, "4096")
+    assert result.returncode != 0
+    assert "Pod process limit: unknown, the node proxy does not serve configz" in result.stdout
+
+
 def test_a_controller_that_cannot_finish_leaves_its_objects_to_the_cluster_removal(
     cluster: Cluster,
 ) -> None:

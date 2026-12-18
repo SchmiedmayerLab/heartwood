@@ -1634,7 +1634,7 @@ Each manifest is downloaded from its release and verified against its SHA-256 di
 ```bash
 bash reference-platform/cluster/install-prerequisites.sh CONTEXT [--load-balancer ADDRESS] [--dns01 PROJECT ZONE ACCOUNT]
 bash reference-platform/cluster/remove-prerequisites.sh CONTEXT
-bash reference-platform/cluster/check-node-requirements.sh CONTEXT PIDS
+bash reference-platform/cluster/check-node-requirements.sh CONTEXT PIDS [CONFIGURED]
 ```
 
 `install-prerequisites.sh` also creates the GatewayClass `heartwood` with the EnvoyProxy `heartwood`, which names the data plane Service `heartwood-sessions-gateway`.
@@ -1647,6 +1647,8 @@ It then deletes the prerequisites with every object of their resource types, so 
 An object whose controller no longer runs, for example on a cluster whose node pools are at zero, can keep its finalizer; the script reports it after a time limit and leaves it to the removal of the cluster.
 
 `check-node-requirements.sh` checks on a ready node without taints that the kubelet limits each pod to `PIDS` processes, that the node reports support for `supplementalGroupsPolicy`, that a pod with `hostUsers: false` runs in a user namespace whose root is not the node's root, and that a pod with `supplementalGroupsPolicy: Strict` has only the groups of its security context.
+It reads the kubelet's limit from the kubelet configuration that the API server's node proxy serves at `configz`.
+Where the node proxy does not serve it, the script checks `CONFIGURED`, the limit that the node's platform configures for it, such as the `podPidsLimit` of a GKE node pool, and fails without it.
 It exits with an error unless every requirement holds.
 
 ### Worker Qualification

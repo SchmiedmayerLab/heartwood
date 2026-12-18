@@ -40,7 +40,7 @@ The command:
 4. when the plan changes resources and keeps the cluster that the state names, neither creating nor replacing it, fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects and, when the cluster has an installed release, takes the [update hold](#update-hold);
 5. applies the plan and fetches the cluster's credentials;
 6. when the cluster has an installed release, takes the update hold, or renews the hold of step 4 for its whole lifetime;
-7. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, checks the node requirements with `check-node-requirements.sh` and, under the hold, starts the platform's writers that an interrupted [backup](#backup-on-request) left stopped;
+7. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, checks the node requirements with `check-node-requirements.sh`, given the pod process limit that the `system` node pool configures, and, under the hold, starts the platform's writers that an interrupted [backup](#backup-on-request) left stopped;
 8. before it upgrades an installed release, waits until the control service stopped every session gateway;
 9. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
 10. with `--continuous-deployment`, installs the namespace `heartwood-deployment` with the rights and admission policies of [rollouts](#rollout) and records the deployed commit; without the option, removes them;
@@ -695,7 +695,8 @@ tofu -chdir=reference-platform/infrastructure/gke init -backend-config=bucket=PR
 tofu -chdir=reference-platform/infrastructure/gke apply -var project_id=PROJECT
 gcloud container clusters get-credentials heartwood-reference --zone us-central1-a --project PROJECT --dns-endpoint
 bash reference-platform/cluster/install-prerequisites.sh CONTEXT --load-balancer ADDRESS
-bash reference-platform/cluster/check-node-requirements.sh CONTEXT 4096
+bash reference-platform/cluster/check-node-requirements.sh CONTEXT 4096 \
+  "$(gcloud container node-pools describe system --cluster heartwood-reference --zone us-central1-a --project PROJECT --format='value(config.kubeletConfig.podPidsLimit)')"
 ```
 
 OpenTofu keeps the state in the state bucket, which keeps earlier versions of it.

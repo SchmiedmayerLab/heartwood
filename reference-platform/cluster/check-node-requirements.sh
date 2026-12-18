@@ -13,12 +13,16 @@
 # short-lived pods on the node in the namespace hw-node-requirements, which it deletes
 # afterwards. It prints one line per requirement and exits non-zero unless every
 # requirement holds.
-# Usage: check-node-requirements.sh CONTEXT PIDS
+# Where the node proxy does not serve the kubelet configuration (configz), the script
+# checks CONFIGURED instead, the pod process limit that the node's platform configures for
+# it, such as the podPidsLimit of a GKE node pool. Without CONFIGURED, the check fails.
+# Usage: check-node-requirements.sh CONTEXT PIDS [CONFIGURED]
 
 set -euo pipefail
 
 context="${1:?context is required}"
 pids="${2:?expected pod process limit is required}"
+configured="${3:-}"
 namespace="hw-node-requirements"
 image="registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85"
 cluster() { kubectl --context "${context}" "$@"; }
@@ -35,19 +39,27 @@ fi
 echo "Node ${node}"
 
 passed=true
+# Prints REQUIREMENT with the OBSERVED value and an optional SOURCE of it, and records a
+# failure unless OBSERVED is EXPECTED.
 check() {
-  local requirement="$1" observed="$2" expected="$3"
+  local requirement="$1" observed="$2" expected="$3" source="${4:+ ($4)}"
   if [[ "${observed}" == "${expected}" ]]; then
-    echo "${requirement}: ${observed}"
+    echo "${requirement}: ${observed}${source}"
   else
-    echo "${requirement}: ${observed}, expected ${expected}"
+    echo "${requirement}: ${observed}${source}, expected ${expected}"
     passed=false
   fi
 }
 
-check "Pod process limit" \
-  "$(cluster get --raw "/api/v1/nodes/${node}/proxy/configz" | jq --raw-output '.kubeletconfig.podPidsLimit')" \
-  "${pids}"
+if configz="$(cluster get --raw "/api/v1/nodes/${node}/proxy/configz")"; then
+  check "Pod process limit" "$(jq --raw-output '.kubeletconfig.podPidsLimit' <<<"${configz}")" "${pids}"
+elif [[ -n "${configured}" ]]; then
+  check "Pod process limit" "${configured}" "${pids}" \
+    "configured for the node; the node proxy does not serve configz"
+else
+  echo "Pod process limit: unknown, the node proxy does not serve configz and no configured limit was given, expected ${pids}"
+  passed=false
+fi
 check "Supplemental groups policy support" \
   "$(cluster get node "${node}" --output json | jq --raw-output '.status.features.supplementalGroupsPolicy // false')" \
   true

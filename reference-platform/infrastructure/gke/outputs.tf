@@ -19,6 +19,11 @@ output "workload_pool" {
   value       = google_container_cluster.platform.workload_identity_config[0].workload_pool
 }
 
+output "system_node_pool" {
+  description = "Name of the node pool that runs the platform's own pods."
+  value       = google_container_node_pool.system.name
+}
+
 output "gpu_node_pool" {
   description = "Name of the NVIDIA L4 node pool."
   value       = google_container_node_pool.gpu.name

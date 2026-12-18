@@ -100,6 +100,8 @@ class FakeCloud:
         self.balancer = False
         self.cluster_gone = False
         self.cluster_status = "RUNNING"
+        # The kubelet configuration of the system node pool, as GKE describes it.
+        self.kubelet_config: dict[str, Any] = {"podPidsLimit": "4096"}
         self.leftover_disks: list[dict[str, Any]] = []
         self.calls: list[list[str]] = []
         self.failures: dict[str, Any] = {}
@@ -224,6 +226,7 @@ class FakeCloud:
         values = {
             "cluster_name": _CLUSTER,
             "cluster_location": _LOCATION,
+            "system_node_pool": "system",
             "gateway_address": _ADDRESS,
             "pod_address_range": "10.20.0.0/16",
             "pod_pids_limit": 4096,
@@ -300,6 +303,15 @@ class FakeCloud:
                 return _fail("not found")
             return _ok(
                 json.dumps(self._clusters()[0]) if "--format=json" in arguments else _CLUSTER
+            )
+        if command == "container node-pools describe":
+            assert self.applied
+            assert arguments[3] == "system"
+            assert _flag(arguments, "cluster") == _CLUSTER
+            assert _flag(arguments, "location") == _LOCATION
+            assert _flag(arguments, "project") == _PROJECT
+            return _ok(
+                json.dumps({"name": "system", "config": {"kubeletConfig": self.kubelet_config}})
             )
         if command == "container clusters update":
             pool = self.pools[_flag(arguments, "node-pool")]
@@ -761,7 +773,10 @@ def test_a_first_deploy_runs_every_step_in_order_after_showing_the_cost(tmp_path
     assert positions == sorted(positions)
     prerequisites = cloud.calls[cloud.index("install-prerequisites.sh")]
     assert prerequisites[2:] == [_CONTEXT, "--load-balancer", _ADDRESS]
-    assert cloud.calls[cloud.index("check-node-requirements.sh")][2:] == [_CONTEXT, "4096"]
+    # The limit that the system node pool configures is the check's source where the node
+    # proxy does not serve the kubelet configuration.
+    assert cloud.index("node-pools describe system") < cloud.index("check-node-requirements.sh")
+    assert cloud.calls[cloud.index("check-node-requirements.sh")][2:] == [_CONTEXT, "4096", "4096"]
     # The cost is shown before the question; the estimate prices the T2D system node.
     text = "\n".join(lines)
     assert text.index("Estimated cost of the deployment") < text.index("Helm release")
@@ -953,6 +968,16 @@ def test_main_reports_an_interrupt_and_that_the_command_can_continue(
     argv = ["deploy", "--project", _PROJECT, "--images", str(images), "--yes"]
     assert gke_deployment.main(argv, run=cloud, stream=cloud) == 130
     assert "can be run again" in capsys.readouterr().err
+
+
+def test_a_node_pool_without_a_configured_limit_leaves_the_check_to_the_kubelet(
+    tmp_path: Path,
+) -> None:
+    cloud = FakeCloud()
+    cloud.kubelet_config = {}
+    status, _, _ = _run(cloud, tmp_path, "deploy")
+    assert status == 0
+    assert cloud.calls[cloud.index("check-node-requirements.sh")][2:] == [_CONTEXT, "4096"]
 
 
 def test_a_failed_step_stops_the_deployment_before_the_release(tmp_path: Path) -> None:
