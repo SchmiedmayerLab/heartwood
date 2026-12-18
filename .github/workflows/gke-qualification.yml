@@ -45,6 +45,7 @@ jobs:
     timeout-minutes: 300
     permissions:
       contents: read
+      # Also reads the environment's protection rules and the run's approvals.
       actions: read
       attestations: read
       packages: read
@@ -72,6 +73,14 @@ jobs:
           path: source
           submodules: true
           persist-credentials: false
+      # The workload identity provider admits every job of this environment's workflow on
+      # main; the environment's required reviewers limit which runs start. The job stops
+      # before anything else unless the environment requires reviewers and one of them
+      # approved this run.
+      - name: Check the review of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 deploy/gke_qualification.py review
       - name: Select the candidate publication
         env:
           NATIVE_RUN: ${{ inputs.native_run }}
@@ -130,6 +139,12 @@ jobs:
           PYTHONPATH=deploy python3 -c 'from gke_qualification import declared_routes; declared_routes()'
           gcloud container clusters get-credentials "$CLOUD_CLUSTER" --project "$CLOUD_PROJECT" --location "$CLOUD_LOCATION" --dns-endpoint
           echo "KUBE_CONTEXT=$(kubectl config current-context)" >> "$GITHUB_ENV"
+          # The identity needs cluster-admin, which deploy --qualification binds; without it
+          # the job stops here, before it builds images. The drills ran before the sign-in.
+          if [[ "$(kubectl auth can-i '*' '*' --all-namespaces 2>&1)" != yes ]]; then
+            echo "::error::$KUBE_IDENTITY cannot administer the cluster; run gke_deployment.py deploy with --qualification." >&2
+            exit 1
+          fi
           gcloud auth configure-docker "${REGISTRY%%/*}" --quiet
       - name: Build the qualification images and read their node inventory
         run: |

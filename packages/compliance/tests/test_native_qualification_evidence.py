@@ -2943,3 +2943,129 @@ def test_published_native_build_inputs_need_no_run_owned_tags(
     assert commands == []
     assert build_reference("candidate:local", "local-image-id", "run:worker") == "run:worker"
     assert commands == [["docker", "tag", "local-image-id", "run:worker"]]
+
+
+_REVIEWED_ENVIRONMENT = {
+    "name": "gke-qualification",
+    "can_admins_bypass": True,
+    "protection_rules": [
+        {
+            "type": "required_reviewers",
+            "prevent_self_review": False,
+            "reviewers": [{"type": "User", "reviewer": {"login": "owner", "id": 1}}],
+        },
+        {"type": "branch_policy"},
+    ],
+}
+_APPROVAL = {
+    "state": "approved",
+    "environments": [{"name": "gke-qualification"}],
+    "user": {"login": "owner"},
+    "comment": "",
+}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "approved",
+        "no-rule",
+        "no-reviewers",
+        "other-environment",
+        "no-approval",
+        "rejected",
+        "approved-elsewhere",
+    ],
+)
+def test_gke_qualification_runs_only_after_a_required_review(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.syspath_prepend(str(_ROOT / "deploy"))
+    producer = importlib.import_module("gke_qualification")
+    environment = copy.deepcopy(_REVIEWED_ENVIRONMENT)
+    approvals = [copy.deepcopy(_APPROVAL)]
+    if change == "no-rule":
+        environment["protection_rules"] = [{"type": "branch_policy"}]
+    elif change == "no-reviewers":
+        environment["protection_rules"][0]["reviewers"] = []
+    elif change == "other-environment":
+        environment["name"] = "dev"
+    elif change == "no-approval":
+        approvals = []
+    elif change == "rejected":
+        approvals[0]["state"] = "rejected"
+    elif change == "approved-elsewhere":
+        approvals[0]["environments"] = [{"name": "release"}]
+    if change == "approved":
+        assert producer.review(environment, approvals) == (
+            "Approved in gke-qualification by owner; self-review is allowed, "
+            "and administrators may bypass the review."
+        )
+    else:
+        refusal = {
+            "no-rule": "requires no reviewers",
+            "no-reviewers": "requires no reviewers",
+            "other-environment": "requires no reviewers",
+        }.get(change, "No reviewer approved this run")
+        with pytest.raises(ValueError, match=refusal):
+            producer.review(environment, approvals)
+
+
+def test_gke_review_check_reads_the_environment_and_the_run_with_the_job_token(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "environment.json").write_text(json.dumps(_REVIEWED_ENVIRONMENT))
+    (tmp_path / "approvals.json").write_text("[]")
+    gh = tmp_path / "gh"
+    gh.write_text("""#!/bin/bash
+set -eu
+echo "$*" >> "$FIXTURE/calls"
+case "$2" in
+  repos/example/heartwood/environments/gke-qualification) cat "$FIXTURE/environment.json" ;;
+  repos/example/heartwood/actions/runs/18/approvals) cat "$FIXTURE/approvals.json" ;;
+  *) exit 1 ;;
+esac
+""")
+    gh.chmod(0o755)
+    workflow = _workflow("gke-qualification.yml")
+    steps = workflow["jobs"]["qualify"]["steps"]
+    names = [step.get("name") for step in steps]
+    # The review is checked first, before the drills and the cloud sign-in.
+    assert names.index("Check the review of the run") == 1
+    step = steps[1]
+    assert step["env"] == {"GH_TOKEN": "${{ github.token }}"}
+
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-c", step["run"]],
+            cwd=_ROOT,
+            stdin=subprocess.DEVNULL,
+            env={
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "GITHUB_REPOSITORY": "example/heartwood",
+                "GITHUB_RUN_ID": "18",
+                "FIXTURE": str(tmp_path),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            capture_output=True,
+            text=True,
+        )
+
+    refused = run()
+    assert refused.returncode != 0
+    assert "No reviewer approved this run" in refused.stderr
+    (tmp_path / "approvals.json").write_text(json.dumps([_APPROVAL]))
+    approved = run()
+    assert approved.returncode == 0, approved.stderr
+    assert approved.stdout.startswith("Approved in gke-qualification by owner")
+
+
+def test_gke_connection_stops_before_the_images_without_cluster_administration() -> None:
+    steps = _workflow("gke-qualification.yml")["jobs"]["qualify"]["steps"]
+    names = [step.get("name") for step in steps]
+    connect = steps[names.index("Connect to the cluster and the qualification registry")]
+    assert "kubectl auth can-i '*' '*' --all-namespaces" in connect["run"]
+    assert "--qualification" in connect["run"]
+    assert names.index("Connect to the cluster and the qualification registry") < names.index(
+        "Build the qualification images and read their node inventory"
+    )

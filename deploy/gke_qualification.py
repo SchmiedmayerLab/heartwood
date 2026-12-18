@@ -41,6 +41,8 @@ from release_drills import (
 from worker_model_profile import QualificationModelProfile
 
 BOUNDARY = "test_kubernetes_workflow_boundary_and_revocation/evidence.json"
+# The GitHub environment of the qualification, whose required reviewers approve each run.
+ENVIRONMENT = "gke-qualification"
 MODEL = "capable-model/model-qualification.json"
 
 
@@ -65,6 +67,51 @@ def write(path: Path, value: object) -> None:
 def fields(value: dict[str, Any], *keys: str) -> dict[str, Any]:
     """Select required fields from an observation."""
     return {key: value[key] for key in keys}
+
+
+def review(environment: dict[str, Any], approvals: list[dict[str, Any]]) -> str:
+    """Describe the review of a run in the qualification's environment, or fail without one.
+
+    The environment must require reviewers, and a reviewer must have approved the run in
+    it. The workload identity provider admits every job of the environment's workflow on
+    main, so this review is what limits the runs that act as the qualification identity.
+    """
+    rules = [
+        rule
+        for rule in environment.get("protection_rules") or []
+        if rule.get("type") == "required_reviewers" and rule.get("reviewers")
+    ]
+    if environment.get("name") != ENVIRONMENT or not rules:
+        raise ValueError(
+            f"The environment {ENVIRONMENT} requires no reviewers; add required reviewers "
+            "to it before a qualification."
+        )
+    approvers = sorted(
+        {
+            str((approval.get("user") or {}).get("login") or "")
+            for approval in approvals
+            if approval.get("state") == "approved"
+            and any(item.get("name") == ENVIRONMENT for item in approval.get("environments") or [])
+        }
+        - {""}
+    )
+    if not approvers:
+        raise ValueError(
+            f"No reviewer approved this run in the environment {ENVIRONMENT}; a run that "
+            "started without an approval, such as one that an administrator let bypass "
+            "the review, does not qualify."
+        )
+    self_review = "refused" if any(rule.get("prevent_self_review") for rule in rules) else "allowed"
+    bypass = "may" if environment.get("can_admins_bypass", True) else "may not"
+    return (
+        f"Approved in {ENVIRONMENT} by {', '.join(approvers)}; self-review is {self_review}, "
+        f"and administrators {bypass} bypass the review."
+    )
+
+
+def github(path: str) -> Any:  # noqa: ANN401
+    """Return the answer of the GitHub API to a GET request, with the job's token."""
+    return json.loads(subprocess.check_output(["gh", "api", path], timeout=60))
 
 
 def bind() -> dict[str, Any]:
@@ -368,11 +415,24 @@ def assemble(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("bind", "assemble"))
-    parser.add_argument("--directory", required=True, type=Path)
+    parser.add_argument("operation", choices=("review", "bind", "assemble"))
+    parser.add_argument("--directory", type=Path)
     args = parser.parse_args()
     root = args.directory
-    if args.operation == "bind":
+    if args.operation == "review":
+        repository, run = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"]
+        try:
+            print(
+                review(
+                    github(f"repos/{repository}/environments/{ENVIRONMENT}"),
+                    github(f"repos/{repository}/actions/runs/{run}/approvals"),
+                )
+            )
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
+    elif root is None:
+        parser.error("--directory is required for bind and assemble")
+    elif args.operation == "bind":
         write(root / "binding.json", bind())
     else:
         assemble(
