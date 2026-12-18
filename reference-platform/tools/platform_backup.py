@@ -411,7 +411,9 @@ def _home_claims(kubectl: Kubectl) -> list[str]:
     """Return the volume claims of the session gateways that can hold a journal.
 
     A pending claim was never used and holds no journal, and a pod would create its
-    volume. A claim in any other phase than bound cannot be read and fails the check.
+    volume. A claim in any other phase than bound cannot be read and fails the check, as
+    does a claim that is being deleted: the backup may still hold its volume, and a pod
+    could not mount it.
     """
     listed = json.loads(
         kubectl(f"--namespace={SESSIONS}", "get", "persistentvolumeclaims", "--output=json")
@@ -420,9 +422,11 @@ def _home_claims(kubectl: Kubectl) -> list[str]:
     for item in listed["items"]:
         name = str(item["metadata"]["name"])
         phase = (item.get("status") or {}).get("phase")
-        if not name.startswith(HOME_CLAIM_PREFIX) or item["metadata"].get("deletionTimestamp"):
+        if not name.startswith(HOME_CLAIM_PREFIX):
             continue
-        if phase == "Bound":
+        if item["metadata"].get("deletionTimestamp"):
+            unreadable.append(f"{name} (being deleted)")
+        elif phase == "Bound":
             claims.append(name)
         elif phase != "Pending":
             unreadable.append(f"{name} ({phase})")
@@ -488,8 +492,10 @@ def check_revoked_workers(kubectl: Kubectl, image: str) -> None:
             "turn of theirs may still run: "
             + "; ".join(reasons)
             + ". A gateway revokes a worker of its own infrastructure when the session is "
-            "launched again; a worker that ran on other infrastructure needs the steps of "
-            "HW-WORKER-002 in the troubleshooting reference. Repeat the backup afterwards."
+            "launched again; in a cluster restored from a backup, launching the session again "
+            "lets its gateway record that the earlier infrastructure was removed. A worker "
+            "that ran on other infrastructure needs the steps of HW-WORKER-002 in the "
+            "troubleshooting reference. Repeat the backup afterwards."
         )
 
 

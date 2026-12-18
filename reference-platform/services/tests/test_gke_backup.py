@@ -279,6 +279,8 @@ class BackupCloud(FakeCloud):
         self.claims: dict[tuple[str, str], str] = {}
         # Whether the claims belong to namespaces that are being deleted.
         self.terminating = False
+        # The names of the claims that are being deleted on their own.
+        self.deleting: set[str] = set()
         self.secrets: dict[str, dict[str, Any]] = {}
         self.realm: dict[str, Any] | None = None
         self.workloads: dict[tuple[str, str], dict[str, Any]] = {
@@ -403,7 +405,7 @@ class BackupCloud(FakeCloud):
                         "name": name,
                         **(
                             {"deletionTimestamp": "2026-12-17T12:00:00Z"}
-                            if self.terminating
+                            if self.terminating or name in self.deleting
                             else {}
                         ),
                     },
@@ -1039,6 +1041,92 @@ def test_a_gateway_volume_that_cannot_be_read_fails_the_backup(
         _run(deployed, tmp_path, "backup")
     assert deployed.api.paths("POST") == []
     assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+
+
+def test_a_gateway_volume_that_is_being_deleted_fails_the_backup(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    # The backup may still hold the volume of a claim that is being deleted.
+    deployed.claims[(_SESSIONS, "hw-home-removed")] = "Bound"
+    deployed.deleting.add("hw-home-removed")
+    with pytest.raises(
+        RuntimeError, match=r"cannot be read for their journals: hw-home-removed \(being deleted\)"
+    ):
+        _run(deployed, tmp_path, "backup")
+    assert deployed.api.paths("POST") == []
+    assert deployed.checked == []
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+
+
+@pytest.mark.parametrize(
+    ("failure", "result"),
+    [
+        # A check pod never becomes ready.
+        ("wait --for=condition=Ready", _fail("timed out waiting for the condition")),
+        # The interpreter in a check pod fails, as on a journal it cannot read.
+        ("exec hw-journal-check-0", _fail("json.decoder.JSONDecodeError: Unterminated string")),
+        # The output of a check pod ends early.
+        ("exec hw-journal-check-0", _ok('{"main": {"phase": "rev')),
+    ],
+)
+def test_a_journal_check_that_fails_takes_no_backup_and_deletes_its_pods(
+    deployed: BackupCloud,
+    tmp_path: Path,
+    failure: str,
+    result: Any,  # noqa: ANN401
+) -> None:
+    deployed.claims[(_SESSIONS, "hw-home-stopped")] = "Bound"
+    deployed.failures[failure] = result
+    lines: list[str] = []
+    with pytest.raises((SetupError, ValueError)):
+        _run(deployed, tmp_path, "backup", lines=lines)
+    assert deployed.api.paths("POST") == []
+    # The check's pods are deleted after the failure, and the platform runs again.
+    failed = deployed.index(failure)
+    assert any(
+        index > failed
+        and "delete pods --selector=heartwood.platform/role=journal-check" in " ".join(call)
+        for index, call in enumerate(deployed.calls)
+    )
+    assert deployed.journal_checks == {}
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+    assert lines[-1] == "Released the update hold heartwood-update-hold."
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        # An append that ended early.
+        '{"kind": "worker_attempt.recorded", "payload": {"phase": "rev',
+        # A worker attempt without its phase.
+        '{"kind": "worker_attempt.recorded", "payload": {}}',
+    ],
+)
+def test_a_journal_whose_last_line_cannot_be_read_fails_its_check(
+    tmp_path: Path, last: str
+) -> None:
+    directory = tmp_path / "state" / "project" / "sessions" / "main"
+    directory.mkdir(parents=True)
+    revoked = {"kind": "worker_attempt.recorded", "payload": {"phase": "revoked"}}
+    journal = directory / "events.jsonl"
+    journal.write_text(json.dumps(revoked) + "\n")
+
+    def check() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", "-c", platform_backup.JOURNAL_PHASES, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    read = check()
+    assert read.returncode == 0
+    assert json.loads(read.stdout) == {"main": {"phase": "revoked", "pending": False}}
+    journal.write_text(journal.read_text() + last)
+    failed = check()
+    # The pod's command fails, so the check names no phase and takes no backup.
+    assert failed.returncode != 0
+    assert failed.stdout == ""
 
 
 def test_a_stop_without_gateway_volumes_reads_no_journal() -> None:
