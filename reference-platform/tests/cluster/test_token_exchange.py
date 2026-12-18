@@ -156,7 +156,8 @@ def test_project_client_exchanges_for_one_service_audience(
     assert token["sub"] == FIRST
     expiry = claims(researcher["access_token"])["exp"]
     assert token["exp"] <= expiry
-    assert "refresh_token" not in exchanged
+    refreshable = "refresh_token" in exchanged
+    assert not refreshable, "the exchange issued a refresh token"
 
     status, context = platform.launch_context(exchanged["access_token"])
     assert status == 200, context
@@ -184,7 +185,8 @@ def test_another_project_client_cannot_exchange_the_token(
         platform.other, researcher["access_token"], "control", "heartwood-control"
     )
     assert status in {400, 403}
-    assert "access_token" not in refused
+    issued = "access_token" in refused
+    assert not issued, "the refused exchange issued a token"
 
 
 def test_control_service_refuses_a_token_for_another_service(
@@ -261,4 +263,5 @@ def test_command_line_token_is_exchanged_by_the_project_client(platform: Platfor
         platform.other, tokens["access_token"], "control", "heartwood-control", basic=True
     )
     assert status in {400, 403}, (status, refused.get("error"))
-    assert "access_token" not in refused
+    issued = "access_token" in refused
+    assert not issued, "the refused exchange issued a token"

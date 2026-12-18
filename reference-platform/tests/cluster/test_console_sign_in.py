@@ -101,7 +101,8 @@ def test_the_console_sets_host_only_cookies_and_its_security_headers(
     assert headers["x-content-type-options"] == ["nosniff"]
     assert headers["referrer-policy"] == ["no-referrer"]
     # The document carries no data and sets no cookie; the page asks for the session.
-    assert "set-cookie" not in headers
+    sets_cookie = "set-cookie" in headers
+    assert not sets_cookie, "the console document sets a cookie"
     assert console.session(browser)[0] == 401
     started, finished = console.sign_in(browser)
     (transaction,) = started["set-cookie"]
