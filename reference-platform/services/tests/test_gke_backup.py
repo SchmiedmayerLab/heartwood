@@ -49,7 +49,6 @@ _CHART = "heartwood-platform-0.7.0"
 _ISSUER = "https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/heartwood"
 _POSTGRESQL = "registry.example.test/postgres@sha256:" + "1" * 64
 _PLATFORM, _SESSIONS = "heartwood-platform", "heartwood-sessions"
-_SESSION_LABEL = "heartwood.platform/session"
 _SERVICES_IMAGE = "registry.example.test/services@sha256:" + "0" * 64
 _CLAIMS = {
     (_PLATFORM, "data-heartwood-control-0"),
@@ -287,12 +286,12 @@ class BackupCloud(FakeCloud):
             for kind, name in platform_backup.WRITERS
         }
         self.gateway_pods = 2
-        # The phase of the last worker attempt of each session journal on a gateway's volume.
-        self.journals: dict[str, dict[str, dict[str, Any]]] = {
-            f"session-{index}": {"main": {"phase": "revoked", "pending": False}}
-            for index in range(2)
-        }
-        self.journal_checks: list[str] = []
+        # The journals on the volume of each gateway claim that has any, by the phase of
+        # their last worker attempt; the volume of any other claim holds revoked workers.
+        self.journals: dict[str, dict[str, dict[str, Any]]] = {}
+        # The claim that each check pod mounts, by the pod's name.
+        self.journal_checks: dict[str, str] = {}
+        self.checked: list[str] = []
         self.restore_record: dict[str, Any] | None = None
         self.session_namespaces: list[str] = []
         self.interrupt_uninstall = False
@@ -444,26 +443,22 @@ class BackupCloud(FakeCloud):
                 words[3].removeprefix("--replicas=")
             )
             return _ok()
-        if words[:2] == ["get", "pods"] and namespace == _SESSIONS:
-            assert "--selector=heartwood.platform/role=hosted-gateway" in words
-            gateways = [
-                {"metadata": {"name": f"hw-gw-{session}", "labels": {_SESSION_LABEL: session}}}
-                for session in sorted(self.journals)[: self.gateway_pods]
-            ]
-            return _ok(json.dumps({"items": gateways}))
         if words[:2] == ["wait", "--for=condition=Ready"]:
             assert namespace == _SESSIONS
             return _ok()
         if words[0] == "exec":
             assert namespace == _SESSIONS
             assert words[2:5] == ["--", platform_backup.PYTHON, "-I"]
-            session = self.journal_checks[int(words[1].rsplit("-", 1)[-1])]
-            return _ok(json.dumps(self.journals[session]))
+            claim = self.journal_checks[words[1]]
+            self.checked.append(claim)
+            default = {"main": {"phase": "revoked", "pending": False}}
+            return _ok(json.dumps(self.journals.get(claim, default)))
         if (
             words[:2] == ["delete", "pods"]
             and "--selector=heartwood.platform/role=journal-check" in words
         ):
-            self.journal_checks = []
+            assert any(item.startswith("--timeout=") for item in words)
+            self.journal_checks = {}
             return _ok()
         if words[:3] == ["get", "configmap", platform_backup.RESTORE_RECORD]:
             return _ok(json.dumps(self.restore_record) if self.restore_record else "")
@@ -504,8 +499,10 @@ class BackupCloud(FakeCloud):
             if {item["kind"] for item in manifest["items"]} == {"Pod"}:
                 assert self.gateway_pods == 0
                 for pod in manifest["items"]:
-                    assert pod["spec"]["volumes"][0]["persistentVolumeClaim"]["readOnly"]
-                    self.journal_checks.append(pod["metadata"]["labels"][_SESSION_LABEL])
+                    volume = pod["spec"]["volumes"][0]["persistentVolumeClaim"]
+                    assert volume["readOnly"]
+                    assert pod["spec"]["activeDeadlineSeconds"] > 0
+                    self.journal_checks[pod["metadata"]["name"]] = volume["claimName"]
                 return _ok()
             if {item["kind"] for item in manifest["items"]} == {"Namespace"}:
                 self.applied_namespaces = manifest["items"]
@@ -959,10 +956,14 @@ def test_a_backup_stops_the_writers_checks_the_backup_and_starts_them_again(
     assert started < deployed.index("--for=condition=Available")
 
 
-def test_a_backup_reads_the_journals_of_the_stopped_gateways_before_it_is_taken(
+def test_a_backup_reads_the_journals_of_every_gateway_volume_before_it_is_taken(
     deployed: BackupCloud, tmp_path: Path
 ) -> None:
+    # A claim that no pod bound holds no journal and gets no check pod.
+    deployed.claims[(_SESSIONS, "hw-home-unbound")] = "Pending"
+    deployed.claims[(_SESSIONS, "hw-home-stopped")] = "Bound"
     assert _run(deployed, tmp_path, "backup")[0] == 0
+    assert deployed.checked == ["hw-home-0a1b2c", "hw-home-stopped"]
     # The journals are read once the gateways are gone and before the stores stop.
     applied = deployed.index("exec hw-journal-check-0")
     assert deployed.index("delete pods --selector=heartwood.platform/role=hosted-gateway") < applied
@@ -970,7 +971,22 @@ def test_a_backup_reads_the_journals_of_the_stopped_gateways_before_it_is_taken(
     assert deployed.index("exec hw-journal-check-1") < deployed.index(
         "delete pods --selector=heartwood.platform/role=journal-check"
     )
-    assert deployed.journal_checks == []
+    assert deployed.journal_checks == {}
+
+
+def test_the_journals_are_read_a_batch_of_volumes_at_a_time(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    for index in range(platform_backup.JOURNAL_CHECK_BATCH + 1):
+        deployed.claims[(_SESSIONS, f"hw-home-s{index:02d}")] = "Bound"
+    assert _run(deployed, tmp_path, "backup")[0] == 0
+    assert len(deployed.checked) == platform_backup.JOURNAL_CHECK_BATCH + 2
+    cleanups = [
+        call
+        for call in deployed.calls
+        if "delete pods --selector=heartwood.platform/role=journal-check" in " ".join(call)
+    ]
+    assert len(cleanups) == 2
 
 
 @pytest.mark.parametrize(
@@ -981,30 +997,37 @@ def test_a_backup_reads_the_journals_of_the_stopped_gateways_before_it_is_taken(
         ({"phase": "revoked", "pending": True}, "conversation main: an append is unfinished"),
     ],
 )
-def test_a_gateway_that_ended_without_revoking_its_worker_fails_the_backup(
+def test_a_journal_without_the_revocation_of_its_worker_fails_the_backup(
     deployed: BackupCloud, tmp_path: Path, journal: dict[str, Any], reason: str
 ) -> None:
-    deployed.journals["session-1"]["main"] = journal
-    deployed.journals["session-1"]["other"] = {"phase": None, "pending": False}
+    # The session was stopped before, so no gateway of it runs at the backup.
+    deployed.claims[(_SESSIONS, "hw-home-stopped")] = "Bound"
+    deployed.journals["hw-home-stopped"] = {
+        "main": journal,
+        "other": {"phase": None, "pending": False},
+    }
     lines: list[str] = []
-    with pytest.raises(RuntimeError, match=f"session session-1, {reason}") as raised:
+    with pytest.raises(RuntimeError, match=f"session stopped, {reason}") as raised:
         _run(deployed, tmp_path, "backup", lines=lines)
-    assert "session-0" not in str(raised.value)
-    assert "other" not in str(raised.value)
+    assert "0a1b2c" not in str(raised.value)
+    assert "conversation other" not in str(raised.value)
+    assert "HW-WORKER-002" in str(raised.value)
     # No backup is requested, the check's pods are gone and the platform runs again.
     assert deployed.api.paths("POST") == []
-    assert deployed.journal_checks == []
+    assert deployed.journal_checks == {}
     assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
     assert lines[-1] == "Released the update hold heartwood-update-hold."
 
 
-def test_a_stop_without_gateways_reads_no_journal() -> None:
+def test_a_stop_without_gateway_volumes_reads_no_journal() -> None:
     calls: list[tuple[str, ...]] = []
 
     def kubectl(*arguments: str) -> str:
         calls.append(arguments)
-        if "get" in arguments and "pods" in arguments:
+        if "get" in arguments and ("pods" in arguments or "persistentvolumeclaims" in arguments):
             return json.dumps({"items": []})
+        if "statefulset" in arguments and "heartwood-control" in arguments:
+            return json.dumps({"spec": {"template": {"spec": {"containers": [{"image": "i"}]}}}})
         return "" if "get" in arguments else "done"
 
     platform_backup.stop_writers(kubectl, lambda _: None)
@@ -2070,7 +2093,7 @@ def test_the_journal_check_reads_the_last_worker_attempt_of_each_journal(tmp_pat
         "local": {"phase": None, "pending": False},
         "pending": {"phase": "revoked", "pending": True},
     }
-    assert platform_backup._unrevoked("s", found) == [
+    assert platform_backup._unrevoked("hw-home-s", found) == [
         "session s, conversation fenced: its worker is fenced",
         "session s, conversation pending: an append is unfinished",
     ]

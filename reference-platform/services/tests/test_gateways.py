@@ -103,7 +103,7 @@ def test_a_launch_runs_the_pod_claim_service_and_route_of_the_session(platform: 
     assert spec["serviceAccountName"] == name
     assert (spec["hostname"], spec["subdomain"]) == (name, "hw-gateways")
     # The gateway has time to revoke its worker when the pod is deleted.
-    assert spec["terminationGracePeriodSeconds"] == 240
+    assert spec["terminationGracePeriodSeconds"] == 420
     (container,) = spec["containers"]
     arguments = container["args"]
     assert arguments[arguments.index("--public-origin") + 1] == origin

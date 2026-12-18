@@ -484,23 +484,41 @@ def test_verify_a_turn_that_ran_at_a_scheduled_backup_reads_as_interrupted(
         attempts = events_of(events, "worker_attempt.recorded")
         if not attempts:
             pytest.skip("the conversation ran no worker before the backup")
-        for item in attempts:
-            revocation = item["payload"].get("revocation")
-            if revocation and revocation["outcome"] == "control-plane-removed":
-                assert revocation["removal"]["reason"] == "restored-from-backup"
-                assert revocation["control_plane"] != item["payload"]["intent"]["control_plane"]
-        notice = projection.get("researcherNotice") or {}
-        if notice.get("code") == "worker-replacement-unavailable":
-            # The revoked worker left its turn open: it reads as interrupted, its approved
-            # actions have an unknown outcome, and nothing is offered or run again.
+        removed = [
+            index
+            for index, event in enumerate(events)
+            if event["kind"] == "worker_attempt.recorded"
+            and (event["payload"].get("revocation") or {}).get("outcome") == "control-plane-removed"
+        ]
+        if not removed:
+            # The journal held no unrevoked attempt of the earlier cluster.
+            return
+        (at,) = removed
+        revoked = events[at]["payload"]
+        assert revoked["revocation"]["removal"]["reason"] == "restored-from-backup"
+        assert revoked["revocation"]["control_plane"] != revoked["intent"]["control_plane"]
+        # No worker started after the revocation, since no command was sent.
+        assert not [
+            item
+            for item in events_of(events[at:], "worker_attempt.recorded")
+            if item["payload"]["phase"] == "prepared"
+        ]
+        lifecycle = [
+            item["payload"].get("status")
+            for item in events_of(events[:at], "agent.lifecycle.updated")
+        ]
+        if lifecycle and lifecycle[-1] in ("running", "waiting-for-confirmation"):
+            # The removed worker left its turn open: it reads as interrupted, its approved
+            # actions without a result have an unknown outcome, and nothing is offered.
             assert projection["lifecycle"]["status"] == "error"
+            assert projection["researcherNotice"]["code"] == "worker-replacement-unavailable"
             assert projection["availableCommands"] == []
-            dispatched = {
-                item["payload"]["group_id"] for item in events_of(events, "action_dispatch.started")
-            }
             for action in projection["actions"]:
-                if action["groupId"] in dispatched and action["decision"] == "approved":
-                    assert action["state"] in ("outcome-unknown", "succeeded", "failed"), action
+                if action["decision"] == "approved" and action["state"] not in (
+                    "succeeded",
+                    "failed",
+                ):
+                    assert action["state"] == "outcome-unknown", action
             poll(
                 "the absence of a worker of the interrupted conversation",
                 lambda: not _worker_pods(cluster, server.session),

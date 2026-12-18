@@ -17,8 +17,8 @@ A backup that is exact across the stores is taken while nothing writes to them.
 ``stop_writers`` stops the platform's writers in the order in which they call each other
 and ``start_writers`` starts them again. Both use only kubectl, through a function that
 runs it against one cluster and returns its output, and both can be repeated after an
-interruption. ``stop_writers`` also checks that the gateway of each running session
-revoked its worker before it ended, so the backup holds no turn whose worker may still run.
+interruption. ``stop_writers`` also checks that every session journal ends with its worker
+revoked, so the backup holds no turn whose worker may still run.
 
 After a restore, ``restore_record`` is the ConfigMap with which the restore states that
 the infrastructure of the backup's cluster no longer exists. The control service passes
@@ -61,17 +61,20 @@ RECORDED = (
 # Marks a workload that stop_writers scaled to zero, with its replicas before.
 STOPPED = "heartwood.platform/replicas-before-stop"
 GATEWAY_PODS = "heartwood.platform/role=hosted-gateway"
-SESSION_LABEL = "heartwood.platform/session"
-# A gateway that stops revokes its worker first; the control-plane calls of a revocation
-# take at most 195 seconds, which the gateway pod's grace period of 240 seconds covers.
-GATEWAY_STOP_SECONDS = 300
+# The volume claims of the session gateways, named after the session.
+HOME_CLAIM_PREFIX = "hw-home-"
+# A gateway that stops revokes its worker first, within the pod's grace period of 420
+# seconds, which covers the calls of a revocation; the stop waits a little longer.
+GATEWAY_STOP_SECONDS = 480
+# The journal check reads this many gateway volumes at a time.
+JOURNAL_CHECK_BATCH = 20
 # The user of the gateway pods, which owns the files of their state.
 GATEWAY_USER = 10001
 # The interpreter of the platform's service image, which the journal check runs.
 PYTHON = "/opt/heartwood-platform/.venv/bin/python"
 JOURNAL_CHECK_PODS = "heartwood.platform/role=journal-check"
 # The ConfigMap of the platform's namespace with which a restore states that the
-# infrastructure of the backup's cluster no longer exists. It is not part of a backup.
+# infrastructure of the backup's cluster no longer exists. A restore does not bring it back.
 RESTORE_RECORD = "heartwood-restore"
 # The prefix of the session namespaces, which hold the sandboxes of the sessions' workers.
 SESSION_NAMESPACE_PREFIX = "hw-s-"
@@ -342,7 +345,7 @@ print(json.dumps(found))
 """
 
 
-def _journal_check_pod(index: int, session: str, image: str) -> dict[str, Any]:
+def _journal_check_pod(index: int, claim: str, image: str) -> dict[str, Any]:
     """Return the pod that reads the journals on the volume of a session's gateway."""
     return {
         "apiVersion": "v1",
@@ -350,10 +353,12 @@ def _journal_check_pod(index: int, session: str, image: str) -> dict[str, Any]:
         "metadata": {
             "name": f"hw-journal-check-{index}",
             "namespace": SESSIONS,
-            "labels": {"heartwood.platform/role": "journal-check", SESSION_LABEL: session},
+            "labels": {"heartwood.platform/role": "journal-check"},
         },
         "spec": {
             "restartPolicy": "Never",
+            # A pod that a cleanup missed ends on its own and releases the volume.
+            "activeDeadlineSeconds": _CHECK_SECONDS,
             "automountServiceAccountToken": False,
             "enableServiceLinks": False,
             "terminationGracePeriodSeconds": 0,
@@ -367,7 +372,7 @@ def _journal_check_pod(index: int, session: str, image: str) -> dict[str, Any]:
                 {
                     "name": "check",
                     "image": image,
-                    "command": ["sleep", "3600"],
+                    "command": ["sleep", str(_CHECK_SECONDS)],
                     "securityContext": {
                         "allowPrivilegeEscalation": False,
                         "readOnlyRootFilesystem": True,
@@ -380,15 +385,20 @@ def _journal_check_pod(index: int, session: str, image: str) -> dict[str, Any]:
             "volumes": [
                 {
                     "name": "home",
-                    "persistentVolumeClaim": {"claimName": f"hw-home-{session}", "readOnly": True},
+                    "persistentVolumeClaim": {"claimName": claim, "readOnly": True},
                 }
             ],
         },
     }
 
 
-def _unrevoked(session: str, journals: Mapping[str, Mapping[str, Any]]) -> list[str]:
-    """Name each journal of a session that does not end with its worker revoked."""
+# How long a check pod lives at most, in seconds.
+_CHECK_SECONDS = 900
+
+
+def _unrevoked(claim: str, journals: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Name each journal on a gateway volume that does not end with its worker revoked."""
+    session = claim.removeprefix(HOME_CLAIM_PREFIX)
     return [
         f"session {session}, conversation {name}: "
         + ("an append is unfinished" if found.get("pending") else f"its worker is {phase}")
@@ -397,67 +407,74 @@ def _unrevoked(session: str, journals: Mapping[str, Mapping[str, Any]]) -> list[
     ]
 
 
-def check_revoked_workers(kubectl: Kubectl, sessions: list[str], image: str) -> None:
-    """Fail unless every journal of these sessions ends with its worker revoked.
+def _home_claims(kubectl: Kubectl) -> list[str]:
+    """Return the bound volume claims of the session gateways.
 
-    The gateways of the sessions are gone. A pod for each session mounts its volume read
-    only, as the gateway's user, and reads the phase of the last worker attempt of each
-    journal; the pods are deleted afterwards, also when the check fails.
+    A claim that no pod bound yet holds no journal, and a pod would create its volume.
     """
-    if not sessions:
-        return
-    namespace = f"--namespace={SESSIONS}"
-    pods = [_journal_check_pod(index, session, image) for index, session in enumerate(sessions)]
-    try:
-        _apply(kubectl, {"apiVersion": "v1", "kind": "List", "items": pods})
-        kubectl(
-            namespace,
-            "wait",
-            "--for=condition=Ready",
-            "pods",
-            f"--selector={JOURNAL_CHECK_PODS}",
-            "--timeout=600s",
-        )
-        reasons = []
-        for session, pod in zip(sessions, pods, strict=True):
-            name = pod["metadata"]["name"]
-            output = kubectl(
-                namespace, "exec", name, "--", PYTHON, "-I", "-c", JOURNAL_PHASES, "/data"
-            )
-            reasons += _unrevoked(session, json.loads(output))
-    finally:
-        kubectl(
-            namespace,
-            "delete",
-            "pods",
-            f"--selector={JOURNAL_CHECK_PODS}",
-            "--ignore-not-found",
-            "--wait",
-        )
-    if reasons:
-        raise RuntimeError(
-            "These session gateways ended without recording the revocation of their worker, "
-            "so a turn of theirs may still run: "
-            + "; ".join(reasons)
-            + ". A gateway revokes such a worker when it starts again; repeat the backup once "
-            "the session was launched again."
-        )
-
-
-def _gateway_sessions(kubectl: Kubectl) -> list[str]:
-    """Return the sessions whose gateway pod exists, running or stopping."""
-    pods = json.loads(
-        kubectl(
-            f"--namespace={SESSIONS}", "get", "pods", f"--selector={GATEWAY_PODS}", "--output=json"
-        )
+    listed = json.loads(
+        kubectl(f"--namespace={SESSIONS}", "get", "persistentvolumeclaims", "--output=json")
     )
     return sorted(
-        {
-            str(session)
-            for pod in pods["items"]
-            if (session := ((pod.get("metadata") or {}).get("labels") or {}).get(SESSION_LABEL))
-        }
+        name
+        for item in listed["items"]
+        if (name := str(item["metadata"]["name"])).startswith(HOME_CLAIM_PREFIX)
+        and not item["metadata"].get("deletionTimestamp")
+        and (item.get("status") or {}).get("phase") == "Bound"
     )
+
+
+def check_revoked_workers(kubectl: Kubectl, image: str) -> None:
+    """Fail unless every journal on a gateway volume ends with its worker revoked.
+
+    No gateway runs. A pod for each bound claim of a session gateway mounts its volume
+    read only, as the gateway's user, and reads the phase of the last worker attempt of
+    each journal, a batch of claims at a time; the pods are deleted afterwards, also when
+    the check fails.
+    """
+    namespace = f"--namespace={SESSIONS}"
+    claims = _home_claims(kubectl)
+    reasons: list[str] = []
+    for first in range(0, len(claims), JOURNAL_CHECK_BATCH):
+        batch = claims[first : first + JOURNAL_CHECK_BATCH]
+        pods = [
+            _journal_check_pod(first + index, claim, image) for index, claim in enumerate(batch)
+        ]
+        try:
+            _apply(kubectl, {"apiVersion": "v1", "kind": "List", "items": pods})
+            kubectl(
+                namespace,
+                "wait",
+                "--for=condition=Ready",
+                "pods",
+                f"--selector={JOURNAL_CHECK_PODS}",
+                "--timeout=600s",
+            )
+            for claim, pod in zip(batch, pods, strict=True):
+                name = pod["metadata"]["name"]
+                output = kubectl(
+                    namespace, "exec", name, "--", PYTHON, "-I", "-c", JOURNAL_PHASES, "/data"
+                )
+                reasons += _unrevoked(claim, json.loads(output))
+        finally:
+            kubectl(
+                namespace,
+                "delete",
+                "pods",
+                f"--selector={JOURNAL_CHECK_PODS}",
+                "--ignore-not-found",
+                "--wait",
+                "--timeout=300s",
+            )
+    if reasons:
+        raise RuntimeError(
+            "These session journals do not end with the revocation of their worker, so a "
+            "turn of theirs may still run: "
+            + "; ".join(reasons)
+            + ". A gateway revokes a worker of its own infrastructure when the session is "
+            "launched again; a worker that ran on other infrastructure needs the steps of "
+            "HW-WORKER-002 in the troubleshooting reference. Repeat the backup afterwards."
+        )
 
 
 def _service_image(kubectl: Kubectl) -> str:
@@ -474,13 +491,13 @@ def stop_writers(kubectl: Kubectl, sleep: Callable[[float], None] = time.sleep) 
     The console and the control service stop first, so nothing launches a session
     meanwhile. Every session's gateway pod is then deleted, as a stop of the session
     deletes it; the sessions read as stopped and are launched again afterwards. Each such
-    gateway revokes its worker before it ends, within its grace period, and the journals
-    on its volume must show the revocation, or the stop fails. The job and data services,
+    gateway revokes its worker before it ends, within its grace period. The journals on
+    the volume of every session gateway, also of sessions stopped before, must then show
+    each worker revoked, or the stop fails. The job and data services,
     the model proxy, Keycloak, the object store and PostgreSQL follow.
     """
     _stop(kubectl, _FRONT)
     _wait_until_gone(kubectl, _FRONT, sleep)
-    sessions = _gateway_sessions(kubectl)
     kubectl(
         f"--namespace={SESSIONS}",
         "delete",
@@ -490,8 +507,7 @@ def stop_writers(kubectl: Kubectl, sleep: Callable[[float], None] = time.sleep) 
         "--wait",
         f"--timeout={GATEWAY_STOP_SECONDS}s",
     )
-    if sessions:
-        check_revoked_workers(kubectl, sessions, _service_image(kubectl))
+    check_revoked_workers(kubectl, _service_image(kubectl))
     _stop(kubectl, _SERVICES)
     _wait_until_gone(kubectl, _SERVICES, sleep)
 

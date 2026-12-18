@@ -9,8 +9,8 @@
 A restore into a new cluster, with ``gke_deployment.py deploy --restore`` or the test tool
 ``volume_copy.py restore``, creates the ConfigMap ``heartwood-restore`` in the control
 service's namespace before the chart is installed. It names the backup and the time it
-completed. A backup does not hold the ConfigMap, so each cluster has the record of the
-restore that created it, or none.
+completed. A restore does not bring the ConfigMap back, so each cluster has the record of
+the restore that created it, or none.
 
 The control service passes the record to every gateway it launches, in the deployment
 manifest. A gateway whose session journal ends with a worker attempt that ran on other

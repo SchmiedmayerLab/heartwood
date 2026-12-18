@@ -314,7 +314,7 @@ def test_a_restored_platform_records_the_removal_of_the_attempts_cluster(
                 }
             )
     reconcile = worker_native.native_worker_reconciler(restored, kubernetes.project)
-    # The attempt's cluster is the current one, so the gateway observes and removes it.
+    # The attempt ran in another cluster, which the statement declares removed.
     kubernetes.cluster = "8" * 64
     evidence = reconcile(kubernetes.record("fenced", runtime))
     assert evidence.outcome == "control-plane-removed"
