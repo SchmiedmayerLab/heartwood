@@ -3089,3 +3089,41 @@ def test_main_runs_a_rollout_with_the_record_of_the_environment(
     monkeypatch.delenv("HEARTWOOD_ROLLOUT_RECORD")
     assert gke_deployment.main(["rollout"], run=cloud, stream=cloud, sleep=lambda _: None) == 1
     assert "holds no record of published images" in capsys.readouterr().err
+
+
+def test_a_failed_restore_of_the_cluster_endpoint_stops_with_its_error(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.dns_access = False
+    cloud.failures["container clusters update"] = _fail("PERMISSION_DENIED: update refused")
+    with pytest.raises(gke_project.SetupError, match="update refused"):
+        _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+    assert not cloud.dns_access
+
+
+def test_another_credentials_error_leaves_the_cluster_unchanged(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.failures["container clusters get-credentials"] = _fail("ERROR: quota exceeded\n")
+    with pytest.raises(gke_project.SetupError, match=r"quota exceeded$"):
+        _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+    assert not [call for call in cloud.calls if "--enable-dns-access" in call]
+
+
+def test_a_command_other_than_a_confirmed_deploy_refuses_an_endpoint_that_is_off(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.dns_access = False
+    with pytest.raises(gke_project.SetupError, match="--enable-dns-access"):
+        _run(cloud, tmp_path, "suspend")
+    assert not cloud.dns_access
+    assert not [call for call in cloud.calls if "--enable-dns-access" in call]
+
+
+def test_a_declined_deploy_leaves_an_endpoint_that_is_off_unchanged(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.dns_access = False
+    _run(cloud, tmp_path, "deploy", *_ALLOWLIST, answer="n")
+    assert not cloud.dns_access
+    assert not [call for call in cloud.calls if "--enable-dns-access" in call]

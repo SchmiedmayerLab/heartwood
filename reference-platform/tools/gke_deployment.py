@@ -122,6 +122,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -514,20 +515,30 @@ class Deployment:
         found = json.loads(self._captured(*self._tofu("output", "-json")) or "{}")
         return {name: entry.get("value") for name, entry in found.items()}
 
-    def credentials(self, outputs: dict[str, Any]) -> str:
+    def credentials(self, outputs: dict[str, Any], restore: bool = False) -> str:
         """Fetch the cluster's credentials into the kubeconfig and return its context.
 
         The kubeconfig names the cluster's DNS-based endpoint, which authorizes each
         request with IAM, so the commands need no address in the control plane allowlist.
+        A change outside OpenTofu can stop that endpoint from accepting traffic from
+        outside Google Cloud. With `restore`, which a confirmed deployment passes, the
+        endpoint is turned on again as the configuration sets it; otherwise the command
+        stops and names the fix without changing the cluster.
         """
         name, location = outputs["cluster_name"], outputs["cluster_location"]
         cluster = [name, f"--location={location}", f"--project={self.options.project}"]
         fetch = ["container", "clusters", "get-credentials", *cluster, "--dns-endpoint"]
         result = self.gcloud.call(*fetch)
         if result.returncode != 0 and "allowExternalTraffic is disabled" in result.stderr:
-            # The configuration lets the endpoint accept traffic from outside Google Cloud;
-            # a change outside OpenTofu can turn that off, and the next apply turns it on.
-            # The run needs the endpoint before the apply, so it restores the setting first.
+            if not restore:
+                raise SetupError(
+                    f"The DNS-based endpoint of the cluster {name} refuses traffic from outside "
+                    "Google Cloud. Run deploy, which turns it on again as the configuration "
+                    f"sets it, or gcloud container clusters update {' '.join(cluster)} "
+                    "--enable-dns-access."
+                )
+            # The apply turns the endpoint on again, but the run needs it before the
+            # apply, so it restores the setting first.
             self.out(
                 f"The DNS-based endpoint of the cluster {name} refuses traffic from outside "
                 "Google Cloud; turning it back on as the configuration sets it (a few minutes)."
@@ -536,7 +547,9 @@ class Deployment:
             self.out(f"The DNS-based endpoint of the cluster {name} accepts traffic again.")
             result = self.gcloud.call(*fetch)
         if result.returncode != 0:
-            raise SetupError(f"gcloud container clusters get-credentials failed: {result.stderr}")
+            raise SetupError(
+                f"gcloud container clusters get-credentials failed: {result.stderr.strip()}"
+            )
         return f"gke_{self.options.project}_{location}_{name}"
 
     # Deploy.
@@ -1642,13 +1655,13 @@ class Deployment:
                     # creates, or one that the plan replaces; the hold belongs only to a
                     # cluster that the plan keeps.
                     if "cluster_name" in outputs and _keeps_cluster(shown):
-                        context = self.credentials(outputs)
+                        context = self.credentials(outputs, restore=True)
                         holder = self._hold_release(context, work)
                     self._streamed(
                         *self._tofu("apply", "-input=false", "-lock-timeout=120s", str(plan_file))
                     )
                     outputs = self.outputs()
-                    context = self.credentials(outputs)
+                    context = self.credentials(outputs, restore=True)
                 if holder is None:
                     holder = self._hold_release(context, work)
                 else:
@@ -2980,6 +2993,9 @@ def main(
 ) -> int:
     """Run the command named on the command line."""
     arguments = parse(argv)
+    # Progress lines appear at once also when the output is piped.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(line_buffering=True)
     if arguments.command == "deploy":
         options = Options(
             project=arguments.project,
