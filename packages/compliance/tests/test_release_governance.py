@@ -415,7 +415,7 @@ def test_dependency_updates_share_the_weekly_group_and_cooldown() -> None:
     assert group["schedule"]["interval"] == "weekly"
     updates = config["updates"]
     by_ecosystem = {entry["package-ecosystem"]: entry for entry in updates}
-    assert set(by_ecosystem) == {"docker", "github-actions", "npm", "opentofu", "uv"}
+    assert set(by_ecosystem) == {"docker", "github-actions", "npm", "opentofu", "pip", "uv"}
     assert set(by_ecosystem["docker"]["directories"]) == {
         "/images",
         "/images/platform",
@@ -425,6 +425,13 @@ def test_dependency_updates_share_the_weekly_group_and_cooldown() -> None:
         "/reference-platform/services",
     }
     assert by_ecosystem["opentofu"]["directory"] == "/reference-platform/infrastructure/gke"
+    # Each Cloud Run function pins its direct dependencies in its own requirements file.
+    functions = {
+        f"/{path.parent.as_posix()}"
+        for path in Path("reference-platform/infrastructure/gke").glob("*/requirements.txt")
+    }
+    assert set(by_ecosystem["pip"]["directories"]) == functions
+    assert len(functions) == 2
     for entry in updates:
         assert entry["multi-ecosystem-group"] == "weekly-dependencies"
         assert entry["cooldown"]["default-days"] == "7"

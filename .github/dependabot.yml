@@ -72,3 +72,12 @@ updates:
     multi-ecosystem-group: "weekly-dependencies"
     cooldown:
       default-days: 7
+  # The Cloud Run functions pin their direct dependencies in requirements.txt.
+  - package-ecosystem: "pip"
+    directories:
+      - "/reference-platform/infrastructure/gke/deployment"
+      - "/reference-platform/infrastructure/gke/spend-limit"
+    patterns: ["*"]
+    multi-ecosystem-group: "weekly-dependencies"
+    cooldown:
+      default-days: 7
