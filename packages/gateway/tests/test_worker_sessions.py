@@ -2007,7 +2007,14 @@ def test_revocation_recorded_by_a_failed_close_still_admits_a_replacement(
             assert gateway._settle_releases_locked() == ("session-worker",)
         assert gateway._services["session-worker"] is service
         assert _retained(gateway).phase == "revoked"
+        failed = worker.close_failed
+        assert failed
+        # The session can continue, so the command closes the service again instead of
+        # recording a refusal with it, and admits a replacement once that close succeeds.
         _chat(gateway, "chat-after-failed-close")
+        assert len(released) == 2
+        assert worker.wait_closed(0)
+        assert not worker.close_failed
         assert gateway._services["session-worker"] is not service
         assert not service.store.owns_writer
         assert platform.calls.count("launch") == 2
