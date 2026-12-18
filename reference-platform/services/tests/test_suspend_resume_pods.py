@@ -161,6 +161,12 @@ def test_a_deployment_that_was_rolling_out_brings_back_only_its_replicas() -> No
     assert _unreplaced(returned, _namespaced_pods(earlier)) == [
         "heartwood-platform/litellm runs 1 of 2 pods"
     ]
+    # Without its Deployment in the listing, every earlier running pod is expected back.
+    unlisted = Listing("kind-heartwood", pods=returned.pods, replica_sets=returned.replica_sets)
+    assert _unreplaced(unlisted, _namespaced_pods(earlier)) == [
+        "heartwood-platform/control runs 1 of 2 pods",
+        "heartwood-platform/litellm runs 1 of 2 pods",
+    ]
 
 
 def test_earlier_pods_that_are_left_keep_the_platform_from_returning() -> None:
@@ -184,7 +190,7 @@ def test_earlier_pods_that_are_left_keep_the_platform_from_returning() -> None:
         "the pod listing"
     ]
     unlisted = Listing("kind-heartwood", pods=pods, unavailable=("deployments",))
-    assert _unreplaced(unlisted, earlier) == ["the pod listing"]
+    assert _unreplaced(unlisted, earlier) == ["the Deployment listing"]
 
 
 def test_a_pod_being_deleted_or_ready_before_the_removal_is_stale() -> None:

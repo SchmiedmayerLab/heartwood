@@ -416,9 +416,11 @@ def _unreplaced(cluster: Cluster, earlier: dict[str, _Pod]) -> list[str]:
     ReplicaSets, of which it brings back only its replicas.
     """
     listed = _listed_pods(cluster)
-    replicas = _deployment_replicas(cluster)
-    if listed is None or replicas is None:
+    if listed is None:
         return ["the pod listing"]
+    replicas = _deployment_replicas(cluster)
+    if replicas is None:
+        return ["the Deployment listing"]
     left = [
         f"{pod.namespace}/{pod.name} is left"
         for uid, pod in earlier.items()
