@@ -262,14 +262,25 @@ Runner = Callable[[list[str]], Result]
 Api = Callable[[str, str, dict[str, Any] | None], Any]
 
 
+# The longest a single command may run, such as deploying a function, before it fails.
+COMMAND_TIMEOUT = 30 * 60
+
+
 def run_command(arguments: list[str]) -> Result:
     """Run a command and capture its output; a command that would ask a question fails."""
     try:
         completed = subprocess.run(
-            arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+            arguments,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=COMMAND_TIMEOUT,
         )
     except FileNotFoundError:
         return Result(127, "", f"{arguments[0]} is not installed or not on PATH")
+    except subprocess.TimeoutExpired:
+        return Result(124, "", f"{arguments[0]} did not finish within {COMMAND_TIMEOUT} seconds")
     return Result(completed.returncode, completed.stdout, completed.stderr)
 
 
@@ -280,24 +291,59 @@ def _parse(text: str, source: str) -> Any:  # noqa: ANN401
         raise SetupError(f"{source} answered with malformed JSON") from None
 
 
+# Google applies a change to access, such as a new role or a new service account, usually
+# within two minutes and at most within seven. Until then, calls that depend on it are
+# refused or do not find the account.
+SETTLE_SECONDS = 7 * 60
+SETTLE_PAUSE = 20
+UNSETTLED = ("PERMISSION_DENIED", "does not have permission", "does not exist", "NOT_FOUND")
+
+
 class Gcloud:
     """Runs gcloud and other commands through a runner."""
 
-    def __init__(self, run: Runner, sleep: Callable[[float], None] = time.sleep) -> None:
-        """Use a runner for every command and a sleep function between retries."""
+    def __init__(
+        self,
+        run: Runner,
+        sleep: Callable[[float], None] = time.sleep,
+        report: Callable[[str], None] = print,
+    ) -> None:
+        """Use a runner for every command, a sleep function and a progress report."""
         self.run = run
         self.sleep = sleep
+        self.report = report
+        self.settling = False
+
+    def changed(self) -> None:
+        """Note a change to access; later refusals are retried until Google applies it."""
+        self.settling = True
 
     def call(self, *arguments: str) -> Result:
         """Run gcloud and return the result, whether it succeeded or not."""
         return self.run(["gcloud", *arguments])
 
     def output(self, *arguments: str) -> str:
-        """Run gcloud and return its standard output; fail with its error output."""
-        result = self.call(*arguments)
-        if result.returncode != 0:
-            raise SetupError(f"gcloud {' '.join(arguments[:3])} failed: {result.stderr.strip()}")
-        return result.stdout
+        """Run gcloud and return its standard output; fail with its error output.
+
+        After a change to access, a refusal that the change may resolve is retried with
+        a progress line until SETTLE_SECONDS have passed.
+        """
+        waited = 0
+        while True:
+            result = self.call(*arguments)
+            if result.returncode == 0:
+                return result.stdout
+            unsettled = any(text in result.stderr for text in UNSETTLED)
+            if not (self.settling and unsettled and waited < SETTLE_SECONDS):
+                raise SetupError(
+                    f"gcloud {' '.join(arguments[:3])} failed: {result.stderr.strip()}"
+                )
+            self.report(
+                f"Waiting for Google Cloud to apply the access changes before gcloud "
+                f"{' '.join(arguments[:3])} ({waited} of at most {SETTLE_SECONDS} seconds)."
+            )
+            self.sleep(SETTLE_PAUSE)
+            waited += SETTLE_PAUSE
 
     def json(self, *arguments: str) -> Any:  # noqa: ANN401
         """Run gcloud with JSON output and return the parsed answer."""
@@ -314,16 +360,6 @@ class Gcloud:
     def succeeds(self, *arguments: str) -> bool:
         """Return whether a gcloud command succeeds."""
         return self.call(*arguments).returncode == 0
-
-    def retry(self, attempts: int, pause: float, *arguments: str) -> None:
-        """Run gcloud until it succeeds, pausing between attempts."""
-        for attempt in range(attempts):
-            if attempt:
-                self.sleep(pause)
-            result = self.call(*arguments)
-            if result.returncode == 0:
-                return
-        raise SetupError(f"gcloud {' '.join(arguments[:3])} failed: {result.stderr.strip()}")
 
 
 def google_api(
@@ -1056,18 +1092,13 @@ class Setup:
     # Steps, after the confirmation.
 
     def _grant(self, grant: Grant) -> None:
-        # A new service account can take a moment to become visible to IAM.
-        self.gcloud.retry(
-            6, 10, "projects", "add-iam-policy-binding", self.project, *grant.command()
-        )
+        self.gcloud.output("projects", "add-iam-policy-binding", self.project, *grant.command())
+        self.gcloud.changed()
         self.out(f"Granted {grant.describe()}.")
 
     def _grant_on_account(self, name: str, grant: Grant) -> None:
-        # IAM can take a minute to apply a new grant to the caller.
         email = _account_email(name, self.project)
-        self.gcloud.retry(
-            6,
-            10,
+        self.gcloud.output(
             "iam",
             "service-accounts",
             "add-iam-policy-binding",
@@ -1075,6 +1106,7 @@ class Setup:
             f"--project={self.project}",
             *grant.command(),
         )
+        self.gcloud.changed()
         self.out(f"Granted {grant.describe()} on {email}.")
 
     def _grant_on_zone(self, grant: Grant) -> None:
@@ -1121,6 +1153,7 @@ class Setup:
             raise SetupError(
                 f"gcloud dns managed-zones set-iam-policy failed: {result.stderr.strip()}"
             )
+        self.gcloud.changed()
         self.out(f"Granted {grant.describe()} on the managed zone {zone}.")
 
     def _create_account(self, name: str) -> None:
@@ -1132,6 +1165,7 @@ class Setup:
             f"--project={self.project}",
             f"--display-name={ACCOUNT_NAMES[name]}",
         )
+        self.gcloud.changed()
         self.out(f"Created the service account {_account_email(name, self.project)}.")
 
     def _is_member(self, member: str, *names: str) -> bool:
@@ -1174,6 +1208,7 @@ class Setup:
                 f"--role={grant.role}",
                 "--all",
             )
+            self.gcloud.changed()
             self.out(f"Removed {grant.role} of {grant.member} on the project.")
         if survey.bucket is None:
             self.gcloud.output(
@@ -1349,6 +1384,7 @@ class Setup:
                     gcloud.sleep(60)
                 result = gcloud.call(*arguments(source), f"--update-labels={SOURCE_LABEL}={label}")
                 if result.returncode == 0:
+                    gcloud.changed()
                     self.out(f"{title[0].upper()}{title[1:]} deployed.")
                     return True
             self.out(result.stderr.strip())
@@ -1366,6 +1402,7 @@ class Setup:
                 *self._pool(),
                 "--display-name=GitHub Actions",
             )
+            gcloud.changed()
             self.out(f"Created the workload identity pool {DEPLOYMENT_POOL}.")
         if not self._provider_current(survey):
             verb = "create-oidc" if survey.provider is None else "update-oidc"
@@ -1396,6 +1433,7 @@ class Setup:
                 "--stage=GA",
                 "--quiet",
             )
+            gcloud.changed()
             self.out(f"The role {DEPLOYMENT_ROLE} holds {' and '.join(DEPLOYMENT_PERMISSIONS)}.")
         for name in (DEPLOYMENT, DEPLOYMENT_FUNCTION, DEPLOYMENT_BUILD):
             if name in survey.new_accounts:
@@ -1455,9 +1493,7 @@ class Setup:
             )
             self.out(f"Removed {INVOKER} of {member} on the function {DEPLOYMENT}.")
         if invoker not in members:
-            self.gcloud.retry(
-                6,
-                10,
+            self.gcloud.output(
                 "run",
                 "services",
                 "add-iam-policy-binding",
@@ -1465,6 +1501,7 @@ class Setup:
                 f"--member={invoker}",
                 f"--role={INVOKER}",
             )
+            self.gcloud.changed()
             self.out(f"Granted {INVOKER} to {invoker} on the function {DEPLOYMENT}.")
 
     def _delete_keys(self, keys: Iterable[str]) -> None:

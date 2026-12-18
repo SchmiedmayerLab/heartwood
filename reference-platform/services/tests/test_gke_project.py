@@ -115,6 +115,8 @@ class FakeProject:
         self.deployment_arguments: list[str] = []
         self.invokers: list[str] = []
         self.deployment_failures = 0
+        # Refusals of the pool's creation while a new grant to the caller is not applied yet.
+        self.pool_refusals = 0
 
     # gcloud and openssl
 
@@ -199,6 +201,11 @@ class FakeProject:
 
     def _create_pool(self, arguments: list[str]) -> Any:  # noqa: ANN401
         assert arguments[3:6] == ["github", "--location=global", f"--project={_PROJECT}"]
+        if self.pool_refusals:
+            self.pool_refusals -= 1
+            return self._fail(
+                "ERROR: (gcloud.iam.workload-identity-pools.create) PERMISSION_DENIED"
+            )
         self.pool = {"name": "github", "state": "ACTIVE"}
         self._write("create pool", arguments[3])
         return self._ok()
@@ -476,7 +483,7 @@ def _setup(
     **options: Any,  # noqa: ANN401
 ) -> int:
     output = lines if lines is not None else []
-    gcloud = gke_project.Gcloud(project, sleep=project.sleeps.append)
+    gcloud = gke_project.Gcloud(project, sleep=project.sleeps.append, report=output.append)
     setup = gke_project.Setup(
         gke_project.Options(project=_PROJECT, **options),
         gcloud,
@@ -1517,6 +1524,43 @@ def test_the_provider_accepts_exactly_the_deployment_workflow_of_the_environment
     }
     with pytest.raises(SystemExit):
         gke_project.parse(["setup", "--project", _PROJECT, "--deployment", "prod"])
+
+
+def test_a_refusal_after_a_new_grant_is_retried_until_the_grant_applies() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    project.pool_refusals = 2
+    lines: list[str] = []
+
+    assert _setup(project, lines, deployment="dev", budget=None) == 0
+
+    assert project.pool is not None
+    waits = [line for line in lines if line.startswith("Waiting for Google Cloud")]
+    assert len(waits) == 2
+    assert project.sleeps.count(gke_project.SETTLE_PAUSE) == 2
+
+
+def test_a_refusal_that_outlasts_the_settling_time_stops_the_setup() -> None:
+    project = FakeProject(roles=("roles/owner",))
+    project.pool_refusals = 1000
+    lines: list[str] = []
+
+    assert _setup(project, lines, deployment="dev", budget=None) == 1
+
+    assert project.pool is None
+    waited = sum(pause for pause in project.sleeps if pause == gke_project.SETTLE_PAUSE)
+    assert waited == gke_project.SETTLE_SECONDS
+    assert any("PERMISSION_DENIED" in line for line in lines)
+    assert "The deployment function is NOT deployed; the command can be run again." in lines
+
+
+def test_a_refusal_without_a_change_in_the_run_stops_at_once() -> None:
+    project = FakeProject()
+    gcloud = gke_project.Gcloud(project, sleep=project.sleeps.append, report=lambda _line: None)
+    project.overrides["services enable"] = gke_project.Result(1, "", "PERMISSION_DENIED")
+
+    with pytest.raises(gke_project.SetupError, match="PERMISSION_DENIED"):
+        gcloud.output("services", "enable", "sts.googleapis.com")
+    assert project.sleeps == []
 
 
 def test_a_deployment_setup_creates_the_trust_the_identities_and_the_function() -> None:
