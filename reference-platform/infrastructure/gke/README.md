@@ -218,9 +218,10 @@ The revision of an upgrade that was interrupted or failed names a commit that He
 | Role and RoleBinding `heartwood-deployment-function` | The service account `heartwood-deployment-function@PROJECT.iam.gserviceaccount.com` may create Jobs, read and delete the Job `heartwood-rollout` and read the ConfigMap `heartwood-deployment`, in this namespace only |
 | ValidatingAdmissionPolicy `heartwood-rollout-jobs` | Admits in the namespace only the Job `heartwood-rollout`, whose pod template meets the rules of `heartwood-rollout-pods` |
 | ValidatingAdmissionPolicy `heartwood-rollout-pods` | Admits in the namespace only pods that run as `heartwood-deployer` with one container of the image `heartwood-deployment` by digest from the registry of the release's platform services image, without a command, arguments, lifecycle hook or probe of its own, without init or ephemeral containers, with no variable but `HEARTWOOD_ROLLOUT_RECORD` and `HEARTWOOD_ROLLOUT_OVER` by value, and with no volume but empty directories and the volume `kube-api-access-*` with the ServiceAccount's token, the cluster's CA certificate and the namespace, which Kubernetes adds |
+| ValidatingAdmissionPolicy `heartwood-rollout-connections` | Refuses in the namespace every command in, attachment to and port forward of a pod through the Kubernetes API, to everyone, because the pod of a rollout holds the token of `heartwood-deployer` |
 | ConfigMap `heartwood-deployment` | The commit of `deployment.commit` of the last revision of the release that Helm deployed and the digest of what a rollout leaves as it is |
 
-Both policies have the failure policy `Fail`.
+The three policies have the failure policy `Fail`.
 The command installs the namespace and the policies first, and the ServiceAccount and the function's rights only once the API server refuses a Job of another shape, because a new policy takes effect a moment after its creation.
 The image's repository follows from `images.platformServices` of the release, which has to be the published `heartwood-platform-services` image.
 A release whose values name no commit records none, and no rollout starts until a deployment with the values of `publish_images.py values`.
@@ -679,7 +680,7 @@ Continuous integration checks the configuration offline with `tofu fmt -check`, 
 The tests in `tests/` plan the configuration against a mock Google provider and check its network policy enforcement, Workload Identity, node metadata, node service account role, GPU node pool, pod process limit, Gateway address, DNS records, DNS-01 identity, control plane access, the backup plan and the absence of service account keys and restore plans.
 The tests of `gke_project.py`, `gke_deployment.py`, the cluster prerequisite scripts, the spend limit function in `spend-limit/` and the deployment function in `deployment/` run against simulated Google Cloud, Backup for GKE, OpenTofu, Kubernetes, Helm, GitHub and Sigstore interfaces.
 The restore stage of the cluster tests restores the platform's state into a new kind cluster with a [test tool](../../README.md#restore-stage) in place of Backup for GKE.
-[`test_rollout_admission.py`](../../tests/cluster/test_rollout_admission.py) installs the rights and admission policies of [rollouts](#rollout) on the kind cluster and sends the function's Job and Jobs of other shapes as the function's user.
+[`test_rollout_admission.py`](../../tests/cluster/test_rollout_admission.py) installs the rights and admission policies of [rollouts](#rollout) on the kind cluster and sends the function's Job and Jobs of other shapes as the function's user, and pods of other shapes and connections to pods of the namespace as the cluster administrator.
 
 ## Individual Steps
 

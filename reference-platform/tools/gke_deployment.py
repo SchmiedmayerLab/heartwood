@@ -1126,7 +1126,8 @@ class Deployment:
         one container of the deployment image ``repository`` by digest that runs the
         image's own command, without a lifecycle hook or a probe, with no variable but the
         rollout's two by value, and with no volume but empty directories and the token
-        volume that Kubernetes adds.
+        volume that Kubernetes adds. A third policy refuses every command in, attachment to
+        and port forward of a pod in the namespace, which would act with the pod's token.
         """
         function = f"{DEPLOYMENT_FUNCTION}@{self.options.project}.iam.gserviceaccount.com"
         labels = {"app.kubernetes.io/name": "heartwood-deployment"}
@@ -1191,7 +1192,11 @@ class Deployment:
         ]
 
         def policy(
-            name: str, group: str, resources: list[str], rules: list[tuple[str, str]]
+            name: str,
+            group: str,
+            resources: list[str],
+            rules: list[tuple[str, str]],
+            operations: tuple[str, ...] = ("CREATE", "UPDATE"),
         ) -> list[dict[str, Any]]:
             api = "admissionregistration.k8s.io/v1"
             return [
@@ -1206,7 +1211,7 @@ class Deployment:
                                 {
                                     "apiGroups": [group],
                                     "apiVersions": ["*"],
-                                    "operations": ["CREATE", "UPDATE"],
+                                    "operations": list(operations),
                                     "resources": resources,
                                 }
                             ]
@@ -1297,6 +1302,20 @@ class Deployment:
                 "",
                 ["pods", "pods/ephemeralcontainers"],
                 pod_rules("object.spec"),
+            ),
+            # The pod of a rollout holds the token of a cluster administrator.
+            *policy(
+                "heartwood-rollout-connections",
+                "",
+                ["pods/exec", "pods/attach", "pods/portforward"],
+                [
+                    (
+                        "false",
+                        "No command runs in, no client attaches to and no port is forwarded "
+                        "from a pod in this namespace.",
+                    )
+                ],
+                operations=("CONNECT",),
             ),
         ]
 

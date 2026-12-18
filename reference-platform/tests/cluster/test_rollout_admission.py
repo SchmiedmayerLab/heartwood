@@ -36,6 +36,7 @@ _REPOSITORY = "ghcr.io/example-owner/heartwood-deployment"
 _IMAGE = f"{_REPOSITORY}@sha256:" + "a" * 64
 _JOBS = "ValidatingAdmissionPolicy 'heartwood-rollout-jobs'"
 _PODS = "ValidatingAdmissionPolicy 'heartwood-rollout-pods'"
+_CONNECTIONS = "ValidatingAdmissionPolicy 'heartwood-rollout-connections'"
 
 _NAME = "Only the Job heartwood-rollout runs in this namespace."
 _ACCOUNT = "A pod in this namespace runs as the ServiceAccount heartwood-deployer."
@@ -77,11 +78,13 @@ def rights(cluster: Cluster) -> Iterator[None]:
             },
         }
         for _ in range(30):
-            if _JOBS in _create(cluster, probe, actor=None):
+            if _JOBS in _create(cluster, probe, actor=None) and _CONNECTIONS in _connect(
+                cluster, _NAMESPACE, "portforward?ports=8080"
+            ):
                 break
             time.sleep(2)
         else:
-            pytest.fail("the admission policy of rollout Jobs does not take effect")
+            pytest.fail("the admission policies of rollouts do not take effect")
         yield
     finally:
         cluster.kubectl(
@@ -314,6 +317,39 @@ def test_a_pod_of_another_shape_is_refused_in_the_namespace(
     refusal = _create(cluster, pod, actor=None)
     assert _PODS in refusal, refusal
     assert message in refusal, refusal
+
+
+def _connect(cluster: Cluster, namespace: str, subresource: str) -> str:
+    """Request a connection to a pod as the cluster administrator and return the refusal.
+
+    Admission decides a connection before the pod is looked up, so the pod need not exist.
+    """
+    path = f"/api/v1/namespaces/{namespace}/pods/heartwood-rollout-probe/{subresource}"
+    result = cluster.kubectl("create", "--raw", path, "--filename", "-", text_input="{}")
+    assert result.returncode != 0, result.stdout
+    return result.stderr
+
+
+@pytest.mark.parametrize(
+    "subresource",
+    [
+        "exec?command=sh&stdin=true&stdout=true",
+        "attach?stdin=true&stdout=true",
+        "portforward?ports=8080",
+    ],
+)
+def test_no_one_connects_to_a_pod_in_the_namespace(cluster: Cluster, subresource: str) -> None:
+    refusal = _connect(cluster, _NAMESPACE, subresource)
+    assert _CONNECTIONS in refusal, refusal
+    assert "No command runs in, no client attaches to and no port is forwarded" in refusal
+
+
+def test_a_connection_to_a_pod_of_another_namespace_is_left_to_its_own_rules(
+    cluster: Cluster,
+) -> None:
+    refusal = _connect(cluster, "default", "exec?command=sh&stdout=true")
+    assert "heartwood-rollout-connections" not in refusal
+    assert "not found" in refusal, refusal
 
 
 @pytest.mark.parametrize(

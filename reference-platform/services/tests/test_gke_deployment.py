@@ -2293,6 +2293,23 @@ def test_continuous_deployment_installs_the_rollout_rights_and_records_the_commi
     expressions = " ".join(rule["expression"] for rule in pods)
     for rule in ("serviceAccountName", "!has(c.envFrom)", "volumes", "ephemeralContainers"):
         assert rule in expressions, rule
+    # No one runs a command in, attaches to or forwards a port of a pod in the namespace.
+    connections = objects["ValidatingAdmissionPolicy", "heartwood-rollout-connections"]["spec"]
+    assert connections["failurePolicy"] == "Fail"
+    assert connections["matchConstraints"]["resourceRules"] == [
+        {
+            "apiGroups": [""],
+            "apiVersions": ["*"],
+            "operations": ["CONNECT"],
+            "resources": ["pods/exec", "pods/attach", "pods/portforward"],
+        }
+    ]
+    assert [rule["expression"] for rule in connections["validations"]] == ["false"]
+    bound = objects["ValidatingAdmissionPolicyBinding", "heartwood-rollout-connections"]["spec"]
+    assert bound["validationActions"] == ["Deny"]
+    assert bound["matchResources"]["namespaceSelector"]["matchLabels"] == {
+        "kubernetes.io/metadata.name": "heartwood-deployment"
+    }
 
 
 def test_an_upgrade_records_its_commit_before_it_releases_the_hold(tmp_path: Path) -> None:
