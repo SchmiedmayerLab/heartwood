@@ -427,9 +427,8 @@ def test_verify_the_session_shows_the_interrupted_turn_on_its_journal(
         attempts = events_of(events, "worker_attempt.recorded")
         return (events, projection) if attempts[-1]["payload"]["phase"] == "revoked" else None
 
-    # The worker that ran the turn is revoked once, and no other worker starts. The gateway
-    # that an exact backup stops records the revocation before the copy; the new gateway
-    # records it when the backup holds the worker as still running.
+    # The worker that ran the turn is revoked once, and no other worker starts. An exact
+    # backup stops the session's gateway, which records the revocation before the copy.
     events, projection = poll("the revocation of the earlier worker", revoked, timeout=300)
     # The journal holds every event from the seed, in order.
     assert events[: len(saved["events"])] == saved["events"]

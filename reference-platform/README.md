@@ -1197,7 +1197,7 @@ After a restore, publish and verify a version again with that account when the b
 The control service then loads the registry and the ledger from its database, applies the projects of the values as at an upgrade, and finds no gateway to keep.
 Every session reads as `stopped`.
 A launch creates the session's namespace again and finds its home volume; the session's new OpenShell gateway has no provider, so the control service replaces the worker key and carries the spending of the earlier key, as [Model Route](#model-route) describes.
-The gateway then revokes the worker of a turn that ran at the backup, as after a suspension.
+An exact backup stops the session gateways first, and the gateway of a turn that runs revokes its worker before it ends, so the restored journal shows that turn as interrupted.
 The job service finds no task of a job that ran at the backup in the new executor, ends the job as `failed` and settles its reservation for the time until it observed the loss, at most the run time limit.
 
 ### Restore Stage
