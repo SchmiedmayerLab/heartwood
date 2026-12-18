@@ -968,9 +968,18 @@ def test_a_backup_reads_the_journals_of_every_gateway_volume_before_it_is_taken(
     applied = deployed.index("exec hw-journal-check-0")
     assert deployed.index("delete pods --selector=heartwood.platform/role=hosted-gateway") < applied
     assert applied < deployed.index("scale statefulset heartwood-jobs")
-    assert deployed.index("exec hw-journal-check-1") < deployed.index(
-        "delete pods --selector=heartwood.platform/role=journal-check"
+    cleanups = [
+        index
+        for index, call in enumerate(deployed.calls)
+        if "delete pods --selector=heartwood.platform/role=journal-check" in " ".join(call)
+    ]
+    # Pods an interrupted check left behind are deleted first, and the check's own after it.
+    assert (
+        deployed.index("delete pods --selector=heartwood.platform/role=hosted-gateway")
+        < cleanups[0]
     )
+    assert cleanups[0] < deployed.index("exec hw-journal-check-0")
+    assert deployed.index("exec hw-journal-check-1") < cleanups[1]
     assert deployed.journal_checks == {}
 
 
@@ -986,7 +995,8 @@ def test_the_journals_are_read_a_batch_of_volumes_at_a_time(
         for call in deployed.calls
         if "delete pods --selector=heartwood.platform/role=journal-check" in " ".join(call)
     ]
-    assert len(cleanups) == 2
+    # One cleanup before the check and one after each batch.
+    assert len(cleanups) == 3
 
 
 @pytest.mark.parametrize(
@@ -1017,6 +1027,18 @@ def test_a_journal_without_the_revocation_of_its_worker_fails_the_backup(
     assert deployed.journal_checks == {}
     assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
     assert lines[-1] == "Released the update hold heartwood-update-hold."
+
+
+def test_a_gateway_volume_that_cannot_be_read_fails_the_backup(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    deployed.claims[(_SESSIONS, "hw-home-lost")] = "Lost"
+    with pytest.raises(
+        RuntimeError, match=r"cannot be read for their journals: hw-home-lost \(Lost\)"
+    ):
+        _run(deployed, tmp_path, "backup")
+    assert deployed.api.paths("POST") == []
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
 
 
 def test_a_stop_without_gateway_volumes_reads_no_journal() -> None:

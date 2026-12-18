@@ -408,19 +408,41 @@ def _unrevoked(claim: str, journals: Mapping[str, Mapping[str, Any]]) -> list[st
 
 
 def _home_claims(kubectl: Kubectl) -> list[str]:
-    """Return the bound volume claims of the session gateways.
+    """Return the volume claims of the session gateways that can hold a journal.
 
-    A claim that no pod bound yet holds no journal, and a pod would create its volume.
+    A pending claim was never used and holds no journal, and a pod would create its
+    volume. A claim in any other phase than bound cannot be read and fails the check.
     """
     listed = json.loads(
         kubectl(f"--namespace={SESSIONS}", "get", "persistentvolumeclaims", "--output=json")
     )
-    return sorted(
-        name
-        for item in listed["items"]
-        if (name := str(item["metadata"]["name"])).startswith(HOME_CLAIM_PREFIX)
-        and not item["metadata"].get("deletionTimestamp")
-        and (item.get("status") or {}).get("phase") == "Bound"
+    claims, unreadable = [], []
+    for item in listed["items"]:
+        name = str(item["metadata"]["name"])
+        phase = (item.get("status") or {}).get("phase")
+        if not name.startswith(HOME_CLAIM_PREFIX) or item["metadata"].get("deletionTimestamp"):
+            continue
+        if phase == "Bound":
+            claims.append(name)
+        elif phase != "Pending":
+            unreadable.append(f"{name} ({phase})")
+    if unreadable:
+        raise RuntimeError(
+            "These volumes of session gateways cannot be read for their journals: "
+            + ", ".join(sorted(unreadable))
+        )
+    return sorted(claims)
+
+
+def _delete_check_pods(kubectl: Kubectl) -> None:
+    kubectl(
+        f"--namespace={SESSIONS}",
+        "delete",
+        "pods",
+        f"--selector={JOURNAL_CHECK_PODS}",
+        "--ignore-not-found",
+        "--wait",
+        "--timeout=300s",
     )
 
 
@@ -435,6 +457,8 @@ def check_revoked_workers(kubectl: Kubectl, image: str) -> None:
     namespace = f"--namespace={SESSIONS}"
     claims = _home_claims(kubectl)
     reasons: list[str] = []
+    # Pods that an interrupted earlier check left behind would never become ready.
+    _delete_check_pods(kubectl)
     for first in range(0, len(claims), JOURNAL_CHECK_BATCH):
         batch = claims[first : first + JOURNAL_CHECK_BATCH]
         pods = [
@@ -457,15 +481,7 @@ def check_revoked_workers(kubectl: Kubectl, image: str) -> None:
                 )
                 reasons += _unrevoked(claim, json.loads(output))
         finally:
-            kubectl(
-                namespace,
-                "delete",
-                "pods",
-                f"--selector={JOURNAL_CHECK_PODS}",
-                "--ignore-not-found",
-                "--wait",
-                "--timeout=300s",
-            )
+            _delete_check_pods(kubectl)
     if reasons:
         raise RuntimeError(
             "These session journals do not end with the revocation of their worker, so a "

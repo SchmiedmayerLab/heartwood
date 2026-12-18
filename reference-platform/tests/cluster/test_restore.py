@@ -493,7 +493,8 @@ def test_verify_a_turn_that_ran_at_a_scheduled_backup_reads_as_interrupted(
         if not removed:
             # The journal held no unrevoked attempt of the earlier cluster.
             return
-        (at,) = removed
+        # Each restore from a backup that holds the attempt unrevoked records one removal.
+        at = removed[-1]
         revoked = events[at]["payload"]
         assert revoked["revocation"]["removal"]["reason"] == "restored-from-backup"
         assert revoked["revocation"]["control_plane"] != revoked["intent"]["control_plane"]
