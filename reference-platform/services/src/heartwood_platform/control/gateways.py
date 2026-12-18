@@ -39,6 +39,9 @@ CONFIGURE = "/usr/local/libexec/heartwood-hosted-configure"
 _DEPLOYMENT = "/etc/heartwood/deployment"
 _ROUTES = "gateway.networking.k8s.io"
 _USER = 10001
+# A stopping gateway revokes its session's worker before it ends; the control-plane calls
+# of a revocation take at most 195 seconds, so the pod has this long before it is killed.
+STOP_GRACE_SECONDS = 240
 # The callback path of a gateway served at the root of its origin.
 CALLBACK_PATH = "/oauth_callback"
 # The mounts of the gateway container and its init container: the init container copies
@@ -84,8 +87,9 @@ class GatewayPodSettings:
     init_resources: dict[str, dict[str, str]]
     storage_capacity: str
     storage_class: str | None = None
-    # How long a launch waits for the previous pod of a session to disappear.
-    removal_timeout_seconds: float = 120.0
+    # How long a launch waits for the previous pod of a session to disappear, longer than
+    # the pod's grace period.
+    removal_timeout_seconds: float = 300.0
     # The ConfigMap with the platform CA certificate as ca.crt in the namespace, against
     # which the Gateway data plane verifies each gateway.
     ca_config_map: str = "platform-ca"
@@ -280,6 +284,7 @@ class GatewayPods:
                 "hostname": account,
                 "subdomain": settings.service,
                 "restartPolicy": "Always",
+                "terminationGracePeriodSeconds": STOP_GRACE_SECONDS,
                 "securityContext": {
                     "runAsNonRoot": True,
                     "runAsUser": _USER,

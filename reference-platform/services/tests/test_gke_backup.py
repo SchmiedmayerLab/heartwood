@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,8 @@ _CHART = "heartwood-platform-0.7.0"
 _ISSUER = "https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/heartwood"
 _POSTGRESQL = "registry.example.test/postgres@sha256:" + "1" * 64
 _PLATFORM, _SESSIONS = "heartwood-platform", "heartwood-sessions"
+_SESSION_LABEL = "heartwood.platform/session"
+_SERVICES_IMAGE = "registry.example.test/services@sha256:" + "0" * 64
 _CLAIMS = {
     (_PLATFORM, "data-heartwood-control-0"),
     (_PLATFORM, "data-postgresql-0"),
@@ -285,6 +287,14 @@ class BackupCloud(FakeCloud):
             for kind, name in platform_backup.WRITERS
         }
         self.gateway_pods = 2
+        # The phase of the last worker attempt of each session journal on a gateway's volume.
+        self.journals: dict[str, dict[str, dict[str, Any]]] = {
+            f"session-{index}": {"main": {"phase": "revoked", "pending": False}}
+            for index in range(2)
+        }
+        self.journal_checks: list[str] = []
+        self.restore_record: dict[str, Any] | None = None
+        self.session_namespaces: list[str] = []
         self.interrupt_uninstall = False
         self.rendered = (
             "kind: Secret\nmetadata:\n  annotations:\n"
@@ -415,7 +425,10 @@ class BackupCloud(FakeCloud):
             workload = self.workloads[(words[1], words[2])]
             found = {
                 "metadata": {"annotations": workload["annotations"]},
-                "spec": {"replicas": workload["replicas"]},
+                "spec": {
+                    "replicas": workload["replicas"],
+                    "template": {"spec": {"containers": [{"image": _SERVICES_IMAGE}]}},
+                },
             }
             return _ok(json.dumps(found))
         if words[0] == "annotate":
@@ -431,6 +444,32 @@ class BackupCloud(FakeCloud):
                 words[3].removeprefix("--replicas=")
             )
             return _ok()
+        if words[:2] == ["get", "pods"] and namespace == _SESSIONS:
+            assert "--selector=heartwood.platform/role=hosted-gateway" in words
+            gateways = [
+                {"metadata": {"name": f"hw-gw-{session}", "labels": {_SESSION_LABEL: session}}}
+                for session in sorted(self.journals)[: self.gateway_pods]
+            ]
+            return _ok(json.dumps({"items": gateways}))
+        if words[:2] == ["wait", "--for=condition=Ready"]:
+            assert namespace == _SESSIONS
+            return _ok()
+        if words[0] == "exec":
+            assert namespace == _SESSIONS
+            assert words[2:5] == ["--", platform_backup.PYTHON, "-I"]
+            session = self.journal_checks[int(words[1].rsplit("-", 1)[-1])]
+            return _ok(json.dumps(self.journals[session]))
+        if (
+            words[:2] == ["delete", "pods"]
+            and "--selector=heartwood.platform/role=journal-check" in words
+        ):
+            self.journal_checks = []
+            return _ok()
+        if words[:3] == ["get", "configmap", platform_backup.RESTORE_RECORD]:
+            return _ok(json.dumps(self.restore_record) if self.restore_record else "")
+        if words[:2] == ["get", "namespaces"]:
+            names = [*sorted(self.namespaces), *self.session_namespaces]
+            return _ok(json.dumps({"items": [{"metadata": {"name": name}} for name in names]}))
         if words[:2] == ["get", "pods"]:
             pods = [
                 {
@@ -458,6 +497,16 @@ class BackupCloud(FakeCloud):
         if words[0] == "apply":
             path = next(item for item in words if item.startswith("--filename="))
             manifest = json.loads(Path(path.removeprefix("--filename=")).read_text())
+            if manifest["kind"] == "ConfigMap":
+                assert manifest["metadata"]["name"] == platform_backup.RESTORE_RECORD
+                self.restore_record = manifest
+                return _ok()
+            if {item["kind"] for item in manifest["items"]} == {"Pod"}:
+                assert self.gateway_pods == 0
+                for pod in manifest["items"]:
+                    assert pod["spec"]["volumes"][0]["persistentVolumeClaim"]["readOnly"]
+                    self.journal_checks.append(pod["metadata"]["labels"][_SESSION_LABEL])
+                return _ok()
             if {item["kind"] for item in manifest["items"]} == {"Namespace"}:
                 self.applied_namespaces = manifest["items"]
                 self.namespaces |= {item["metadata"]["name"] for item in manifest["items"]}
@@ -910,6 +959,58 @@ def test_a_backup_stops_the_writers_checks_the_backup_and_starts_them_again(
     assert started < deployed.index("--for=condition=Available")
 
 
+def test_a_backup_reads_the_journals_of_the_stopped_gateways_before_it_is_taken(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    assert _run(deployed, tmp_path, "backup")[0] == 0
+    # The journals are read once the gateways are gone and before the stores stop.
+    applied = deployed.index("exec hw-journal-check-0")
+    assert deployed.index("delete pods --selector=heartwood.platform/role=hosted-gateway") < applied
+    assert applied < deployed.index("scale statefulset heartwood-jobs")
+    assert deployed.index("exec hw-journal-check-1") < deployed.index(
+        "delete pods --selector=heartwood.platform/role=journal-check"
+    )
+    assert deployed.journal_checks == []
+
+
+@pytest.mark.parametrize(
+    ("journal", "reason"),
+    [
+        ({"phase": "fenced", "pending": False}, "conversation main: its worker is fenced"),
+        ({"phase": "active", "pending": False}, "conversation main: its worker is active"),
+        ({"phase": "revoked", "pending": True}, "conversation main: an append is unfinished"),
+    ],
+)
+def test_a_gateway_that_ended_without_revoking_its_worker_fails_the_backup(
+    deployed: BackupCloud, tmp_path: Path, journal: dict[str, Any], reason: str
+) -> None:
+    deployed.journals["session-1"]["main"] = journal
+    deployed.journals["session-1"]["other"] = {"phase": None, "pending": False}
+    lines: list[str] = []
+    with pytest.raises(RuntimeError, match=f"session session-1, {reason}") as raised:
+        _run(deployed, tmp_path, "backup", lines=lines)
+    assert "session-0" not in str(raised.value)
+    assert "other" not in str(raised.value)
+    # No backup is requested, the check's pods are gone and the platform runs again.
+    assert deployed.api.paths("POST") == []
+    assert deployed.journal_checks == []
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+    assert lines[-1] == "Released the update hold heartwood-update-hold."
+
+
+def test_a_stop_without_gateways_reads_no_journal() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def kubectl(*arguments: str) -> str:
+        calls.append(arguments)
+        if "get" in arguments and "pods" in arguments:
+            return json.dumps({"items": []})
+        return "" if "get" in arguments else "done"
+
+    platform_backup.stop_writers(kubectl, lambda _: None)
+    assert not any("exec" in call or "apply" in call for call in calls)
+
+
 def test_a_backup_holds_the_platform_while_the_writers_are_stopped(
     deployed: BackupCloud, tmp_path: Path
 ) -> None:
@@ -1136,6 +1237,55 @@ def _mounted_rendering(mounted: bool = True) -> str:
         return subprocess.run(
             [*_TEMPLATE, "--values", file.name], check=True, capture_output=True, text=True
         ).stdout
+
+
+def test_a_restore_records_that_the_backups_cluster_is_gone_before_the_chart(
+    lost: BackupCloud, tmp_path: Path
+) -> None:
+    assert _restore(lost, tmp_path)[0] == 0
+    assert lost.restore_record == {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": platform_backup.RESTORE_RECORD, "namespace": _PLATFORM},
+        "data": {
+            "backup": f"{_PLAN}/backups/final-1",
+            "backup_completed_at": "2026-12-17T09:21:40Z",
+        },
+    }
+    assert lost.index("get namespaces") < lost.index("upgrade --install heartwood-platform")
+
+
+def test_a_restore_into_a_cluster_with_session_namespaces_is_refused(
+    lost: BackupCloud, tmp_path: Path
+) -> None:
+    lost.session_namespaces = ["hw-s-0a1b2c"]
+    with pytest.raises(SetupError, match=r"cannot be recorded: .*hw-s-0a1b2c"):
+        _restore(lost, tmp_path)
+    assert lost.restore_record is None
+    assert _helm_steps(lost) == []
+
+
+def test_the_restore_record_names_the_backup_and_its_completion_in_utc() -> None:
+    record = platform_backup.restore_record(
+        "manual-1", datetime(2026, 12, 17, 1, 21, 40, tzinfo=timezone(timedelta(hours=-8)))
+    )
+    assert record["data"] == {"backup": "manual-1", "backup_completed_at": "2026-12-17T09:21:40Z"}
+    with pytest.raises(ValueError, match="time zone"):
+        platform_backup.restore_record("manual-1", datetime(2026, 12, 17, 9, 21, 40))
+    # A repeated run of the same restore finds its record and writes nothing, even after the
+    # control service created a session namespace.
+    calls: list[tuple[str, ...]] = []
+
+    def kubectl(*arguments: str) -> str:
+        calls.append(arguments)
+        if "configmap" in arguments:
+            return json.dumps(record)
+        return json.dumps({"items": [{"metadata": {"name": "hw-s-0a1b2c"}}]})
+
+    platform_backup.record_restore(
+        kubectl, "manual-1", datetime(2026, 12, 17, 9, 21, 40, tzinfo=UTC)
+    )
+    assert len(calls) == 1
 
 
 def test_a_restore_names_the_projects_that_mount_a_dataset_version(
@@ -1887,3 +2037,45 @@ def test_main_reports_a_refused_restore(
     )
     assert status == 1
     assert "is not a backup of the deployment's plan" in capsys.readouterr().err
+
+
+def test_the_journal_check_reads_the_last_worker_attempt_of_each_journal(tmp_path: Path) -> None:
+    sessions = tmp_path / "state" / "4f0c3a5e-0000-4000-8000-000000000001" / "sessions"
+
+    def journal(name: str, phases: list[str], *, pending: bool = False) -> None:
+        directory = sessions / name
+        directory.mkdir(parents=True)
+        events = [{"kind": "user_message.recorded", "payload": {"text": "phase revoked"}}]
+        events += [{"kind": "worker_attempt.recorded", "payload": {"phase": p}} for p in phases]
+        lines = "".join(json.dumps(event) + "\n" for event in events)
+        (directory / "events.jsonl").write_text(lines)
+        if pending:
+            (directory / ".pending-commit.json").write_text("{}")
+
+    journal("revoked", ["prepared", "active", "fenced", "revoked"])
+    journal("fenced", ["prepared", "active", "revoked", "prepared", "active", "fenced"])
+    journal("local", [])
+    journal("pending", ["prepared", "active", "fenced", "revoked"], pending=True)
+    (sessions / "empty").mkdir()
+    output = subprocess.run(
+        [sys.executable, "-I", "-c", platform_backup.JOURNAL_PHASES, str(tmp_path)],
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout
+    found = json.loads(output)
+    assert found == {
+        "revoked": {"phase": "revoked", "pending": False},
+        "fenced": {"phase": "fenced", "pending": False},
+        "local": {"phase": None, "pending": False},
+        "pending": {"phase": "revoked", "pending": True},
+    }
+    assert platform_backup._unrevoked("s", found) == [
+        "session s, conversation fenced: its worker is fenced",
+        "session s, conversation pending: an append is unfinished",
+    ]
+    # A volume without state, as of a gateway that never started, has no journal.
+    empty = tmp_path / "none"
+    empty.mkdir()
+    command = [sys.executable, "-I", "-c", platform_backup.JOURNAL_PHASES, str(empty)]
+    assert json.loads(subprocess.run(command, capture_output=True, check=True).stdout) == {}

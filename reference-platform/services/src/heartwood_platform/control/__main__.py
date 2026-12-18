@@ -73,6 +73,7 @@ from heartwood_platform.control.projection import Projections
 from heartwood_platform.control.registry import Project, Registry
 from heartwood_platform.control.requests import RequestLimits, Requests
 from heartwood_platform.control.researchers import read_key, researcher_id
+from heartwood_platform.control.restore_record import RestoreRecord
 from heartwood_platform.control.sessions import ApiServerAddress, Sessions, SessionSettings
 from heartwood_platform.control.update_hold import UpdateHold
 
@@ -604,6 +605,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             configured.activity.subject(),
             configured.activity.ca_file.read_text(encoding="utf-8"),
         ),
+        restore=RestoreRecord(kubernetes, namespaces.control_namespace).read,
     )
     project_data = (
         None

@@ -133,31 +133,32 @@ subjects:
     namespace: {{ .Release.Namespace }}
 ---
 # The control service reads the update hold, with which a deployment announces an update
-# of the platform.
+# of the platform, and the restore record, with which a restore states that the backup's
+# cluster no longer exists. Only operators write either.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: heartwood-control-update-hold
+  name: heartwood-control-operator-records
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "heartwood.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [heartwood-update-hold]
+    resourceNames: [heartwood-update-hold, heartwood-restore]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: heartwood-control-update-hold
+  name: heartwood-control-operator-records
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "heartwood.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: heartwood-control-update-hold
+  name: heartwood-control-operator-records
 subjects:
   - kind: ServiceAccount
     name: heartwood-control

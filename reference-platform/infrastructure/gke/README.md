@@ -368,6 +368,8 @@ python3 reference-platform/tools/gke_deployment.py backup --project PROJECT
 While another command holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
 It takes the update hold itself until the platform's writers run again, so no deployment, rollout or resumption starts them while the backup is taken.
 It asks, and then stops the console, the control service, every session's gateway, the job and data services, the model proxy, Keycloak, the object store and PostgreSQL, takes a backup under the plan, checks that it succeeded and holds the Secrets and a volume of every bound claim, starts the platform again and waits until it is healthy.
+A gateway that stops revokes its session's worker first, within the pod's grace period of 240 seconds, and the command waits up to 300 seconds for the gateways to end.
+It then reads the journals on the volume of each stopped gateway, with a pod that mounts the volume read only, and stops without a backup when a journal does not end with its worker revoked or ends with an unfinished append, naming the session and the conversation; the gateway revokes such a worker when the session is launched again, and the backup can be repeated afterwards.
 The platform is unavailable meanwhile: turns in progress end as after a [suspension](../../README.md#suspension), sessions read as stopped until their researchers launch them again, and a batch task that writes results meanwhile can fail.
 The platform also starts again when the backup fails or the command is interrupted, and the command then deletes that backup, which is not exact; when it cannot, it names the backup.
 Writers that a backup left stopped, for example when its machine stopped, are started by the next `backup`, rollout, or `deploy` or `resume` of a cluster with an installed release, each under its update hold.
@@ -391,6 +393,7 @@ The command:
 5. stops when the cluster already holds the release or a volume claim of the platform, or runs a minor version below the backup's or more than three above it; Backup for GKE refuses the restore into a version that it does not support;
 6. creates the two namespaces, pauses the plan's schedule, and creates a restore plan and a restore, which brings back the volume claims of both namespaces with their volumes, the Secrets of `heartwood-platform` and the realm file `keycloak-realm`, and checks that every claim is bound and the Secrets exist;
 7. stops when the chart of this checkout, the issuer or the PostgreSQL image differs from what the restored objects record;
+   it then writes the ConfigMap `heartwood-restore` with the backup's name and completion time, which states that the backup's cluster no longer exists, and stops instead when the cluster holds a session namespace `hw-s-*`;
 8. installs the chart, waits until the platform is healthy, deletes the restore plan, continues the plan's schedule and names the projects that mount a dataset version.
 
 Nothing else comes from the backup: no pod, Job, Service, route, policy or cluster-scoped object.
@@ -405,7 +408,9 @@ Once the platform runs, later runs leave `--restore` out; a run with it is refus
 After a restore:
 
 - every session reads as stopped; a launch creates its namespace again and gives it a new worker key that carries the spending of the earlier one;
-- a turn that ran at the backup reads as interrupted, with the outcome of its approved actions unknown, and no approved action is sent again; the researcher continues in a new conversation;
+- a turn that ran at the backup reads as interrupted, with the outcome of its approved actions unknown, and no approved action is sent again; the researcher continues in a new conversation.
+  After an exact backup, the journal records the revocation of the turn's worker by the stopping gateway.
+  After a scheduled backup, the session's gateway records it at its first launch with the ConfigMap `heartwood-restore`, because the worker's cluster no longer exists;
 - a batch task that ran at the backup ends as failed, and its reservation is settled for the time until the loss was observed, at most its run time limit;
 - a session whose worker key was being replaced at the backup can refuse to launch, because the replacement cannot be completed in a new cluster; it can be deleted, which settles its reservation.
 

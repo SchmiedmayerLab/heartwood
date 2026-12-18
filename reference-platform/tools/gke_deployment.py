@@ -1988,6 +1988,15 @@ class Deployment:
             raise SetupError(
                 "The restored state does not fit this installation: " + "; ".join(reasons) + "."
             )
+        # The backup's cluster had this name in this location, so it no longer exists; the
+        # gateways record the revocation of the workers that ran in it.
+        try:
+            completed = datetime.fromisoformat(str(backup["completeTime"]))
+            platform_backup.record_restore(
+                self._cluster_kubectl(context), str(backup["name"]), completed
+            )
+        except (KeyError, ValueError, RuntimeError) as error:
+            raise SetupError(f"The restore cannot be recorded: {error}") from None
 
     def _missing(self, context: str, expected: set[tuple[str, str]]) -> list[str]:
         """Name what the cluster lacks of a backup: bound claims, Secrets and the realm file."""

@@ -196,7 +196,7 @@ def test_fixed_cluster_roles_grant_no_role_management(objects: list[dict[str, An
     roles = [item for item in objects if item["kind"] in {"ClusterRole", "Role"}]
     assert {role["metadata"]["name"] for role in roles} == _FIXED_ROLES | {
         "heartwood-control",
-        "heartwood-control-update-hold",
+        "heartwood-control-operator-records",
         "heartwood-data",
     } | ({"funnel-server", "funnel-worker"} if _jobs_namespaces(objects) else set())
     for role in roles:
@@ -221,21 +221,21 @@ def test_control_service_binds_only_the_fixed_cluster_roles(
     assert "subjects" not in binding
 
 
-def test_control_service_reads_the_update_hold_and_no_other_config_map(
+def test_control_service_reads_the_update_hold_and_the_restore_record_only(
     objects: list[dict[str, Any]],
 ) -> None:
-    role = _named(objects, "Role", "heartwood-control-update-hold")
+    role = _named(objects, "Role", "heartwood-control-operator-records")
     assert role["metadata"]["namespace"] == "heartwood-platform"
     assert role["rules"] == [
         {
             "apiGroups": [""],
             "resources": ["configmaps"],
-            "resourceNames": ["heartwood-update-hold"],
+            "resourceNames": ["heartwood-update-hold", "heartwood-restore"],
             "verbs": ["get"],
         }
     ]
-    binding = _named(objects, "RoleBinding", "heartwood-control-update-hold")
-    assert binding["roleRef"]["name"] == "heartwood-control-update-hold"
+    binding = _named(objects, "RoleBinding", "heartwood-control-operator-records")
+    assert binding["roleRef"]["name"] == "heartwood-control-operator-records"
     assert binding["subjects"] == [
         {"kind": "ServiceAccount", "name": "heartwood-control", "namespace": "heartwood-platform"}
     ]

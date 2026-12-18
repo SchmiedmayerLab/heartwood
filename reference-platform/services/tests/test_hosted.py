@@ -13,7 +13,7 @@ import json
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from heartwood_platform.control.hosted import (
@@ -26,6 +26,7 @@ from heartwood_platform.control.hosted import (
 )
 from heartwood_platform.control.inference import RouteModel
 from heartwood_platform.control.project_data import ProjectDataVolume
+from heartwood_platform.control.restore_record import Restore, RestoreRecord
 
 from heartwood.schemas import PlatformLaunchContext
 
@@ -74,7 +75,7 @@ _ACTIVITY = ActivityListener(8444, "CN=heartwood-control,O=Heartwood", "activity
 _END = SessionEnd(datetime(2026, 11, 19, 23, 30, tzinfo=UTC), 900)
 
 
-def hosted_gateway() -> HostedGateway:
+def hosted_gateway(restore: Restore | None = None) -> HostedGateway:
     """Return the renderer of the files of a hosted gateway with synthetic settings."""
     supervisor, sandbox = sandbox_digests(_OBJECTS.read_text(encoding="utf-8"))
     return HostedGateway(
@@ -84,6 +85,7 @@ def hosted_gateway() -> HostedGateway:
         sandbox=sandbox,
         models=MODELS,
         activity=_ACTIVITY,
+        restore=lambda: restore,
     )
 
 
@@ -419,3 +421,60 @@ def test_a_gateway_of_the_control_service_serves_the_activity_listener() -> None
 def test_the_manifest_names_the_session_end_that_the_control_service_set() -> None:
     manifest = tomllib.loads(_files()["deployment.toml"])
     assert manifest["session_end"] == {"ends_at": "2026-11-19T23:30:00Z", "notice_seconds": 900}
+
+
+def test_the_manifest_states_the_restore_that_created_the_cluster() -> None:
+    assert "control_plane_removal" not in tomllib.loads(_files()["deployment.toml"])["worker"]
+    restore = Restore(
+        "projects/demo/locations/us-central1/backupPlans/heartwood/backups/final-1",
+        datetime.fromisoformat("2026-12-17T01:21:40-08:00"),
+    )
+    files = hosted_gateway(restore).files(
+        session="abc123",
+        subject="6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001",
+        client_id="hw-proj-demo",
+        namespace="hw-s-abc123",
+        launch_context=_LAUNCH,
+        session_end=_END,
+    )
+    assert tomllib.loads(files["deployment.toml"])["worker"]["control_plane_removal"] == {
+        "reason": "restored-from-backup",
+        "backup": restore.backup,
+        "backup_completed_at": "2026-12-17T09:21:40Z",
+    }
+
+
+class _ConfigMaps:
+    def __init__(self, found: dict[str, Any] | None) -> None:
+        self.found = found
+        self.requested: list[tuple[str, str, str]] = []
+
+    def get(self, kind: str, name: str, namespace: str) -> dict[str, Any] | None:
+        self.requested.append((kind, name, namespace))
+        return self.found
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"backup": "final-1"},
+        {"backup": "final-1", "backup_completed_at": "2026-12-17T09:21:40"},
+        {"backup": "final-1", "backup_completed_at": "yesterday"},
+        {"backup": "../final-1", "backup_completed_at": "2026-12-17T09:21:40Z"},
+        {"backup": "", "backup_completed_at": "2026-12-17T09:21:40Z"},
+    ],
+)
+def test_a_restore_record_that_cannot_be_read_states_no_restore(data: dict[str, str]) -> None:
+    kubernetes = _ConfigMaps({"data": data})
+    assert RestoreRecord(cast(Any, kubernetes), "heartwood-platform").read() is None
+
+
+def test_the_restore_record_is_read_from_the_control_services_namespace() -> None:
+    kubernetes = _ConfigMaps(None)
+    record = RestoreRecord(cast(Any, kubernetes), "heartwood-platform")
+    assert record.read() is None
+    assert kubernetes.requested == [("ConfigMap", "heartwood-restore", "heartwood-platform")]
+    kubernetes.found = {
+        "data": {"backup": "final-1", "backup_completed_at": "2026-12-17T09:21:40Z"}
+    }
+    assert record.read() == Restore("final-1", datetime(2026, 12, 17, 9, 21, 40, tzinfo=UTC))

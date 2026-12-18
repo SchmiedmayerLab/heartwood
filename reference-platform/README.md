@@ -496,7 +496,7 @@ Exhausting the session's inference reservation stops no gateway; the session's k
 
 Every rollout, a backup on request, and a deployment, a resumption or a removal of a cluster with an installed release announce themselves with the ConfigMap `heartwood-update-hold` in `heartwood-platform`, whose `expires_at` holds the time at which the hold ends when the command does not delete it first.
 Its `drain` is `false` while the deployment changes what the release depends on, and the deployment sets it to `true` right before it waits for the gateways and upgrades the release; a value other than `false` counts as `true`.
-The control service reads the ConfigMap before a launch prepares its session, again after the launch created the gateway's pod, and at each check of the gateways; its Role `heartwood-control-update-hold` allows reading this one ConfigMap.
+The control service reads the ConfigMap before a launch prepares its session, again after the launch created the gateway's pod, and at each check of the gateways; its Role `heartwood-control-operator-records` allows reading this ConfigMap and the [restore record](#restore-into-a-new-cluster), and no other.
 While the hold is in force, a launch is refused with HTTP 503 and journaled as `refused`, and the console shows the refusal; a launch that the hold overtakes stops the gateway that it created and leaves the session as after a stop, so a deployment that counts the gateways ten seconds after it switched the hold's drain on misses none.
 While its drain is on as well:
 
@@ -1197,7 +1197,11 @@ After a restore, publish and verify a version again with that account when the b
 The control service then loads the registry and the ledger from its database, applies the projects of the values as at an upgrade, and finds no gateway to keep.
 Every session reads as `stopped`.
 A launch creates the session's namespace again and finds its home volume; the session's new OpenShell gateway has no provider, so the control service replaces the worker key and carries the spending of the earlier key, as [Model Route](#model-route) describes.
-An exact backup stops the session gateways first, and the gateway of a turn that runs revokes its worker before it ends, so the restored journal shows that turn as interrupted.
+An exact backup stops the session gateways first, and the gateway of a turn that runs revokes its worker before it ends; `tools/platform_backup.py` reads the journals on the stopped gateways' volumes and stops the backup when one does not end with its worker revoked.
+After a backup that did not stop the gateways, such as a scheduled one, a restored journal can end with a worker attempt that ran in the earlier cluster.
+The restore therefore writes the ConfigMap `heartwood-restore` into the new cluster, which holds no session namespace yet, with the backup's name and the time it completed; nothing else writes it, the control service may only read it, and a backup does not hold it.
+The control service passes it to each gateway as the manifest's [`[worker.control_plane_removal]` statement](../documentation/architecture/system.md#worker-attempt-ownership), and the gateway records the revocation of each such attempt prepared until that time, with the outcome `control-plane-removed`.
+Either way, the restored journal shows a turn that ran at the backup as interrupted.
 The job service finds no task of a job that ran at the backup in the new executor, ends the job as `failed` and settles its reservation for the time until it observed the loss, at most the run time limit.
 
 ### Restore Stage
@@ -1208,7 +1212,7 @@ The verify phase, `--restore-phase verify`, runs against the new cluster and che
 
 On kind no backup service exists, so the restore stage of the [Kubernetes Qualification workflow](../.github/workflows/kubernetes-qualification.yml) copies the state with `tests/cluster/volume_copy.py` between the phases.
 The tool is test harness only and no backup of the platform.
-`save` stops the writers and writes the selected objects and the files of each selected claim to a directory, which then holds the platform's Secrets and data in the clear; `restore` puts them into a new cluster before the chart is installed, and compares the digest of every file.
+`save` stops the writers, including the check of the gateways' journals, and writes the selected objects and the files of each selected claim to a directory, which then holds the platform's Secrets and data in the clear; `restore` puts them into a new cluster before the chart is installed, compares the digest of every file and writes the ConfigMap `heartwood-restore`.
 The workflow deletes the cluster with `kind delete cluster`, which keeps the cluster's registry, and `create-cluster.sh` uses that registry again.
 
 ### Model Route
@@ -1927,6 +1931,7 @@ uv run python ../tests/cluster/run_stage.py restore-verify --cluster-context "${
 
 `BACKUP` is the final backup that `remove --keep-backups` took and named.
 After a restore from a scheduled backup, which was taken at another time than the record, `--restore-stores-only` limits the verify phase to the checks that still hold: every store is readable, the claims have their names and are bound, and sign-in works.
+When that backup holds the running researcher's conversation, the phase also launches the session and checks that every worker attempt of its journal ends revoked, and that a turn the earlier worker left open reads as interrupted.
 
 ### Identity Provider Stage
 
