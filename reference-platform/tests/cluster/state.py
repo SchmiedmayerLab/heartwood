@@ -56,6 +56,9 @@ SQLITE = (
 PYTHON = "/opt/heartwood-platform/.venv/bin/python"
 OBJECT_STORE = "versitygw-0"
 OBJECT_CLAIM = "data-versitygw-0"
+# The copy of the object store's accounts that versitygw writes before each change of an
+# account, with the accounts as they were before that change. Versitygw never reads it.
+IAM_BACKUP = "iam/users.json.backup"
 _READER = "hw-state-reader"
 SESSIONS = "heartwood-sessions"
 _HOME_PREFIX = "hw-home-"

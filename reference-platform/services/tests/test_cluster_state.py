@@ -126,6 +126,23 @@ def test_the_object_reader_digests_content_and_user_attributes(tmp_path: Path) -
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="extended attributes are read on Linux")
+def test_a_rewritten_backup_of_the_accounts_is_named_by_its_key(tmp_path: Path) -> None:
+    # Versitygw writes its accounts to iam/users.json and, before each change, the previous
+    # accounts to iam/users.json.backup; an update that keeps the accounts changes the copy.
+    root = tmp_path / "data"
+    (root / "iam").mkdir(parents=True)
+    accounts = b'{"accessAccounts":{"heartwood-data":{},"hw-jobs-demo":{}}}'
+    (root / "iam" / "users.json").write_bytes(accounts)
+    (root / state.IAM_BACKUP).write_bytes(b'{"accessAccounts":{"hw-jobs-demo":{}}}')
+    before = {"objects": _read(state.OBJECT_READER, root)}
+    (root / state.IAM_BACKUP).write_bytes(accounts)
+    after = {"objects": _read(state.OBJECT_READER, root)}
+    assert state.differences(before, after) == {
+        "objects": state.Change(changed=frozenset({state.row_key(state.IAM_BACKUP)}))
+    }
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="extended attributes are read on Linux")
 @pytest.mark.skipif(sys.platform == "linux" and os.geteuid() == 0, reason="root reads any mode")
 def test_the_object_reader_fails_on_an_unreadable_directory_other_than_lost_and_found(
     tmp_path: Path,

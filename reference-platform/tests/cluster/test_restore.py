@@ -19,7 +19,8 @@ volume_copy.py, on GKE with gke_deployment.py and Backup for GKE.
 
 The verify phase, --restore-phase verify, runs against the new cluster with the same
 record. The stores hold the same rows apart from the job's final state and its settled
-reservation with its budget's revision, the claims of the platform's two namespaces have
+reservation with its budget's revision, and the object store's backup of its accounts,
+which the chart's installation rewrites. The claims of the platform's two namespaces have
 their names, and the stopped session's home volume has its files. Sign-in works. Both
 sessions launch again on their journals and home volumes; the formerly running one gets
 a new worker key that carries the spending of the earlier key, shows the interrupted
@@ -73,6 +74,11 @@ _STOPPED_RESEARCHER = "researcher-one"
 # The parts of the state in which the start on restored state changes rows, as checked
 # below. A restored claim has a new volume, so claims are compared by their names.
 _CHANGING = {"control/budget", "control/reservation", "jobs/operation", "claims"}
+# The installation of the chart updates each account of the object store with its restored
+# secret. That leaves the accounts as they were, but each update rewrites the store's backup
+# of its accounts with the accounts before the update, which differ from those before the
+# last change in the first cluster, the creation of an account.
+_ACCOUNTS_BACKUP = state.Change(changed=frozenset({state.row_key(state.IAM_BACKUP)}))
 _STATE_NAMESPACES = (PLATFORM, SESSIONS)
 
 
@@ -297,7 +303,8 @@ def test_verify_the_stores_match_the_backup(
     job = exact["job"]
     found = state.differences(exact["snapshot"], restored["snapshot"])
     described = state.describe(found)
-    assert set(found) <= _CHANGING, described
+    assert set(found) <= _CHANGING | {"objects"}, described
+    assert found.get("objects", _ACCOUNTS_BACKUP) == _ACCOUNTS_BACKUP, described
     # The job that ran at the backup reached its final state, and its reservation was
     # settled, which counts a revision of its budget; the allocation stays.
     assert found["jobs/operation"] == state.Change(
