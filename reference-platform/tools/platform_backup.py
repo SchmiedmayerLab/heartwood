@@ -261,13 +261,15 @@ def stop_writers(kubectl: Kubectl, sleep: Callable[[float], None] = time.sleep) 
     _wait_until_gone(kubectl, _SERVICES, sleep)
 
 
-def start_writers(kubectl: Kubectl) -> None:
+def start_writers(kubectl: Kubectl) -> list[tuple[str, str]]:
     """Start the writers that ``stop_writers`` stopped, the stores first.
 
-    A writer that cannot be started does not keep the others stopped; the call fails
-    after it tried each of them.
+    Returns the kind and name of each writer that was scaled up again. A writer that
+    cannot be started does not keep the others stopped; the call fails after it tried
+    each of them.
     """
     failed = []
+    started = []
     for kind, name in reversed(WRITERS):
         try:
             found = _workload(kubectl, kind, name)
@@ -278,7 +280,10 @@ def start_writers(kubectl: Kubectl) -> None:
                 continue
             kubectl(f"--namespace={PLATFORM}", "scale", kind, name, f"--replicas={int(before)}")
             kubectl(f"--namespace={PLATFORM}", "annotate", kind, name, f"{STOPPED}-")
+            if int(before):
+                started.append((kind, name))
         except Exception as error:
             failed.append(f"{kind}/{name}: {error}")
     if failed:
         raise RuntimeError("These writers of the platform did not start: " + "; ".join(failed))
+    return started

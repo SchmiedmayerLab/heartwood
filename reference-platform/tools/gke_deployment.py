@@ -454,6 +454,25 @@ class Deployment:
         """Return kubectl for the cluster, as the stop and start of the writers call it."""
         return lambda *arguments: self._captured(*self._kubectl(context, *arguments))
 
+    def _start_writers(self, context: str | None) -> None:
+        """Start writers that an interrupted backup left stopped, and wait for each.
+
+        The control service, which alone stops gateways, is ready before a drain counts
+        them.
+        """
+        kubectl = self._cluster_kubectl(context)
+        for kind, name in platform_backup.start_writers(kubectl):
+            self._streamed(
+                *self._kubectl(
+                    context,
+                    f"--namespace={NAMESPACE}",
+                    "rollout",
+                    "status",
+                    f"{kind}/{name}",
+                    "--timeout=600s",
+                )
+            )
+
     def _show_cost(self, found: Inventory | None = None) -> None:
         assert self.api is not None
         project_cost(self.options.project, self.gcloud, self.api, self.out, found, self.now)
@@ -619,9 +638,16 @@ class Deployment:
         )
 
     def _release(self, context: str | None) -> dict[str, Any] | None:
+        """Return the last revision of the release, or None when it is not installed.
+
+        Any other failure of Helm stops the run, so no step that holds an installed release
+        runs without its hold.
+        """
         result = self.run(self._helm(context, "history", RELEASE, "--max=1", "--output=json"))
         if result.returncode != 0:
-            return None
+            if "release: not found" in result.stderr:
+                return None
+            raise SetupError(f"helm history {RELEASE} failed: {result.stderr.strip()}")
         history = json.loads(result.stdout or "[]")
         return history[-1] if history else None
 
@@ -854,10 +880,9 @@ class Deployment:
 
         Health: the platform's deployments and stateful sets, the certificate that the
         Gateway's listeners present, and the Gateway with its load balancer at the
-        reserved address. Writers that an interrupted backup left stopped are started
-        first, because a workload without replicas counts as available.
+        reserved address. A workload without replicas counts as available, so the commands
+        start writers that an interrupted backup left stopped before, under their hold.
         """
-        platform_backup.start_writers(self._cluster_kubectl(context))
         if self.options.dns_name:
             self._streamed(
                 *self._kubectl(
@@ -917,7 +942,7 @@ class Deployment:
         if not expired:
             raise RolloutRefusedError(
                 f"Another command ({data.get('holder', 'unnamed')}) holds the platform "
-                f"for an update until {until}. When that deployment has ended, delete the "
+                f"until {until}. When that command has ended, delete the "
                 f"ConfigMap {HOLD} in {NAMESPACE} and run the command again."
             )
         return existing
@@ -928,7 +953,7 @@ class Deployment:
         The hold names ``drain: "false"``, so the control service refuses launches and
         stops no gateway until _drain switches the drain on. The creation fails when a
         hold exists, so two deployments never hold at once. A hold that expired is
-        replaced at the version that was read, so only one of two deployments that find
+        replaced at the version that was read, so only one of two commands that find
         it takes it.
         """
         now = self.now()
@@ -951,7 +976,7 @@ class Deployment:
         result = self._apply(context, verb, hold, work)
         if result.returncode != 0:
             raise RolloutRefusedError(
-                f"The update hold could not be taken; another deployment may hold it: "
+                f"The update hold could not be taken; another command may hold it: "
                 f"{result.stderr.strip()}"
             )
         self.out(f"Took the update hold {HOLD}; the control service launches no session.")
@@ -1600,7 +1625,7 @@ class Deployment:
                     return stopped
             # A rollout relies on the cluster, the prerequisites, the release and the record
             # of the deployed commit as they are, so the run holds an installed release
-            # before it changes any of them, and stops when a rollout or another deployment
+            # before it changes any of them, and stops when a rollout or another command
             # holds it. A first installation has no gateway and no rollout, and only checks.
             holder = None
             try:
@@ -1626,7 +1651,7 @@ class Deployment:
                 # the gateways stop first.
                 # Writers that an interrupted backup left stopped run again before the hold
                 # ends, so no command starts them while a backup that holds the platform runs.
-                platform_backup.start_writers(self._cluster_kubectl(context))
+                self._start_writers(context)
                 if holder is not None and self._release_changes(context, files, outputs, generated):
                     self._drain(context, holder, work)
                 self._recover(context, installed)
@@ -2141,6 +2166,10 @@ class Deployment:
             )
         holder = self._take_hold(None, f"rollout of {commit}", work)
         try:
+            # Writers that an interrupted backup left stopped run again under the hold, also
+            # when the rollout is refused; the control service, which stops the gateways,
+            # may be one of them.
+            self._start_writers(None)
             # Under the hold no other deployment changes the release. What runs is the
             # last revision that Helm deployed: a later revision of an interrupted or
             # failed upgrade names a commit that Helm did not deploy.
@@ -2182,9 +2211,6 @@ class Deployment:
                     f"{registry or 'a registry of published images'}, the registry of the "
                     "installed release."
                 )
-            # The control service, which stops the gateways, may be one of the writers that
-            # an interrupted backup left stopped.
-            platform_backup.start_writers(self._cluster_kubectl(None))
             self._drain(None, holder, work)
             # A release that a removal or a first installation left unfinished is the
             # operator's to finish; a rollout never uninstalls the release.
@@ -2777,6 +2803,16 @@ class Deployment:
                         self._resize(zone, group, low)
             if not self._has_node(context, NODE_WAIT_ATTEMPTS):
                 raise SetupError(f"No node of the cluster {name} became ready")
+        # Writers that an interrupted backup left stopped start under a hold, so none that
+        # a backup holding the platform stopped meanwhile starts.
+        with TemporaryDirectory(prefix="heartwood-gke-") as directory:
+            work = Path(directory)
+            holder = self._hold_release(context, work, "resume")
+            try:
+                self._start_writers(context)
+            finally:
+                if holder is not None:
+                    self._release_hold(context, holder, work)
         self._check_health(context, outputs["gateway_address"])
         if plan := self._backup_plan(name, before):
             self.backups.set_paused(plan, False)

@@ -40,7 +40,7 @@ The command:
 4. when the plan changes resources and keeps the cluster that the state names, neither creating nor replacing it, fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects and, when the cluster has an installed release, takes the [update hold](#update-hold);
 5. applies the plan and fetches the cluster's credentials;
 6. when the cluster has an installed release, takes the update hold, or renews the hold of step 4 for its whole lifetime;
-7. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`;
+7. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, and checks the node requirements with `check-node-requirements.sh`, and starts the platform's writers that an interrupted [backup](#backup-on-request) left stopped;
 8. before it upgrades an installed release, waits until the control service stopped every session gateway;
 9. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
 10. with `--continuous-deployment`, installs the namespace `heartwood-deployment` with the rights and admission policies of [rollouts](#rollout) and records the deployed commit; without the option, removes them;
@@ -89,7 +89,7 @@ A gateway that runs work keeps running, and so does one whose listener does not 
 The control service also stops gateways with open reviews and outside operations of unknown outcome, and the stop ends processes that commands left running in the background of the session's workers, as the [update hold](../../README.md#update-hold) of the control service describes.
 Only the control service stops gateways: when gateways run and it has no ready replica, the command fails at the first check and names the label of the gateway pods, which an operator then deletes, ending the work in them, before deploying again.
 The command deletes the hold when it ends, also after a failure; a hold that it cannot delete, or that a stopped machine left, ends two hours after it was taken or renewed.
-While another deployment holds the platform, the command stops before OpenTofu changes the cluster or the cluster prerequisites are installed, and names the holder and the time at which the hold ends.
+While another command holds the platform, the command stops before OpenTofu changes the cluster or the cluster prerequisites are installed, and names the holder and the time at which the hold ends.
 A first installation takes no hold.
 Researchers launch their sessions again after the update, on the same volumes.
 
@@ -190,7 +190,7 @@ It runs as the Job `heartwood-rollout` in the namespace `heartwood-deployment`, 
 The Job's container receives the commit's record of published images in `HEARTWOOD_ROLLOUT_RECORD` and the commit that the deployment function found deployed in `HEARTWOOD_ROLLOUT_OVER`, and runs `gke_deployment.py rollout`, which:
 
 1. refuses a cluster without an installed release and a record of its deployment, because the first installation is the operator's `deploy --continuous-deployment`;
-2. takes the [update hold](#update-hold) with its drain off, under which no other deployment changes the release;
+2. takes the [update hold](#update-hold) with its drain off, under which no other command changes the release, and starts the platform's writers that an interrupted [backup](#backup-on-request) left stopped;
 3. reads the commit that the release runs from the values of the last revision that Helm deployed and refuses a release without one, corrects the record when it names another commit, and refuses when that commit is no longer the one that the function compared, so a deployment that ended meanwhile is not replaced by an older commit;
 4. refuses a cluster whose recorded digest differs from the digest of its own commit's cluster prerequisite scripts, `values-gke.yaml` and OpenTofu configuration, because a rollout changes none of them; `deploy` with that commit applies them and records the new digest;
 5. refuses a record with an image outside the registry of `images.platformServices` of the installed release;
@@ -300,7 +300,7 @@ It ends with an inventory of the project, each resource with its estimated cost,
 The cost of what stays continues: the cluster management fee, the disks, the address and the forwarding rule.
 With a [backup plan](#backup-and-restore), `suspend` pauses the plan's schedule, because a cluster without nodes takes no backup, and `resume` continues it; the spend limit function does not pause it, so backups fail until `suspend` runs, which pauses it also when no node is left, or the cluster is resumed.
 
-While a deployment, a rollout, a backup or a removal holds the platform with the [update hold](#update-hold), `resume` stops before it asks and names the holder, because it starts writers that a backup stopped.
+While a deployment, a rollout, a backup or a removal holds the platform with the [update hold](#update-hold), `resume` stops before it asks and names the holder, because it starts writers that a backup stopped; it starts them under a hold of its own once a node is ready.
 It shows the project's resources and the estimated cost of the running deployment, and asks before it enables autoscaling of each node pool again with the bounds of the OpenTofu state.
 The autoscaler then adds nodes for the platform's pending pods.
 When no node is ready within six minutes, the command resizes the instance groups of each pool whose lower bound is above zero, the `system` pool, to that bound.
@@ -367,7 +367,7 @@ It takes the update hold itself until the platform's writers run again, so no de
 It asks, and then stops the console, the control service, every session's gateway, the job and data services, the model proxy, Keycloak, the object store and PostgreSQL, takes a backup under the plan, checks that it succeeded and holds the Secrets and a volume of every bound claim, starts the platform again and waits until it is healthy.
 The platform is unavailable meanwhile: turns in progress end as after a [suspension](../../README.md#suspension), sessions read as stopped until their researchers launch them again, and a batch task that writes results meanwhile can fail.
 The platform also starts again when the backup fails or the command is interrupted, and the command then deletes that backup, which is not exact; when it cannot, it names the backup.
-Writers that a backup left stopped, for example when its machine stopped, are started by the next `backup`, `deploy`, `resume` or rollout; `deploy` and a rollout start them under their hold.
+Writers that a backup left stopped, for example when its machine stopped, are started by the next `backup`, `deploy`, `resume` or rollout, each under its update hold.
 The command prints the backup's name and the time at which its retention ends.
 
 ### Restore
@@ -433,8 +433,8 @@ python3 reference-platform/tools/gke_deployment.py remove --project PROJECT
 ```
 
 While a deployment, a rollout, a backup or a removal holds the platform with the [update hold](#update-hold), the command stops before it asks and names the holder.
-After the question it takes the hold itself, with its drain off, when the cluster has an installed release, and keeps it through the final backup of `--keep-backups` and the uninstallation, so no rollout starts the platform's writers again or upgrades the release meanwhile.
 It shows the project's resources with their estimated cost and asks before it deletes anything.
+After the question it takes the hold itself, with its drain off, when the cluster has an installed release, and keeps it through the final backup of `--keep-backups` and the uninstallation, so no rollout starts the platform's writers again or upgrades the release meanwhile.
 It then:
 
 1. uninstalls the chart release;

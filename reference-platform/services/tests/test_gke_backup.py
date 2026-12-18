@@ -1600,11 +1600,14 @@ def test_a_removal_holds_the_platform_through_its_final_backup_and_the_uninstall
     deployed: BackupCloud, tmp_path: Path
 ) -> None:
     held: list[bool] = []
+    holders: list[str] = []
     kubectl, helm = deployed._kubectl, deployed._helm
 
     def record_scale(arguments: list[str]) -> Any:  # noqa: ANN401
         if "scale" in arguments:
             held.append(_HOLD in deployed.config_maps)
+            if _HOLD in deployed.config_maps:
+                holders.append(deployed.config_maps[_HOLD]["data"]["holder"])
         return kubectl(arguments)
 
     def record_uninstall(arguments: list[str]) -> Any:  # noqa: ANN401
@@ -1619,6 +1622,7 @@ def test_a_removal_holds_the_platform_through_its_final_backup_and_the_uninstall
     # The writers stop for the final backup and the release is uninstalled under the hold.
     assert held
     assert all(held)
+    assert {holder.split(",")[0] for holder in holders} == {"remove"}
     assert any(line.startswith("Took the update hold") for line in lines)
     assert deployed.index("create --filename") < deployed.index("scale statefulset postgresql")
 
@@ -1637,6 +1641,63 @@ def test_a_deployment_starts_stopped_writers_before_it_releases_the_hold(
     started = min(i for i, call in enumerate(deployed.calls) if "--replicas=1" in call)
     released = deployed.index("--raw=/api/v1/namespaces/heartwood-platform/configmaps/")
     assert deployed.index("create --filename") < started < released
+
+
+def _stop_writers(cloud: BackupCloud) -> None:
+    """Stop the writers as a backup whose machine stopped before it started them left them."""
+    context = f"gke_{_PROJECT}_{_LOCATION}_{_CLUSTER}"
+
+    def kubectl(*arguments: str) -> str:
+        return str(cloud(["kubectl", "--context", context, *arguments]).stdout)
+
+    platform_backup.stop_writers(kubectl, lambda _: None)
+    assert cloud.running_writers() == []
+
+
+def test_a_resumption_starts_stopped_writers_under_its_hold(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    _stop_writers(deployed)
+    held: list[bool] = []
+    kubectl = deployed._kubectl
+
+    def record(arguments: list[str]) -> Any:  # noqa: ANN401
+        if "scale" in arguments:
+            held.append(_HOLD in deployed.config_maps)
+        return kubectl(arguments)
+
+    deployed._kubectl = record  # type: ignore[method-assign]
+    status, _, _ = _run(deployed, tmp_path, "resume")
+    assert status == 0
+    assert held
+    assert all(held)
+    assert len(deployed.running_writers()) == len(platform_backup.WRITERS)
+    assert _HOLD not in deployed.config_maps
+
+
+def test_a_backup_that_holds_the_platform_during_a_resumption_keeps_its_writers_stopped(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    _stop_writers(deployed)
+    kubectl = deployed._kubectl
+
+    def backup_meanwhile(arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[2:4] == ["get", "nodes"]:
+            # A backup takes the hold after the resumption checked for one.
+            deployed.config_maps[_HOLD] = {
+                "metadata": {"namespace": _HOLD[0], "name": _HOLD[1], "resourceVersion": "7"},
+                "data": {
+                    "holder": "backup, started 2026-12-17T12:00:00+00:00",
+                    "expires_at": (_NOW + timedelta(minutes=5)).isoformat(),
+                    "drain": "false",
+                },
+            }
+        return kubectl(arguments)
+
+    deployed._kubectl = backup_meanwhile  # type: ignore[method-assign]
+    with pytest.raises(SetupError, match=r"backup, started .* holds the platform"):
+        _run(deployed, tmp_path, "resume")
+    assert deployed.running_writers() == []
 
 
 def test_a_repeated_removal_takes_no_backup_of_a_cluster_without_the_platform(

@@ -2098,6 +2098,17 @@ def test_a_plan_that_creates_or_replaces_the_cluster_holds_only_the_new_one(
     assert "Released the update hold heartwood-update-hold." in lines
 
 
+def test_a_release_that_helm_cannot_read_stops_the_deployment_before_opentofu(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.failures["history heartwood-platform"] = _fail("the server is currently unavailable")
+    with pytest.raises(gke_project.SetupError, match="helm history heartwood-platform failed"):
+        _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+    assert not any(" apply " in f" {call} " for call in cloud.commands("tofu"))
+    assert cloud.commands("bash") == []
+
+
 def test_a_failed_apply_releases_the_hold_taken_before_it(tmp_path: Path) -> None:
     cloud = _deployed(tmp_path)
     cloud.failures["apply -input=false"] = _fail("quota exceeded")
