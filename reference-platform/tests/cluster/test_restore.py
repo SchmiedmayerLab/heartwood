@@ -427,19 +427,23 @@ def test_verify_the_session_shows_the_interrupted_turn_on_its_journal(
         attempts = events_of(events, "worker_attempt.recorded")
         return (events, projection) if attempts[-1]["payload"]["phase"] == "revoked" else None
 
-    # The new gateway revokes the worker that ran the turn, and the turn reads as interrupted.
+    # The worker that ran the turn is revoked once, and no other worker starts. The gateway
+    # that an exact backup stops records the revocation before the copy; the new gateway
+    # records it when the backup holds the worker as still running.
     events, projection = poll("the revocation of the earlier worker", revoked, timeout=300)
-    gateway = running.pod_object()
-    assert gateway is not None
-    started = datetime.fromisoformat(gateway["metadata"]["creationTimestamp"])
-    (revocation, *_) = [
-        event
-        for event in reversed(events_of(events, "worker_attempt.recorded"))
-        if event["payload"]["phase"] == "revoked"
-    ]
-    assert datetime.fromisoformat(revocation["occurred_at"]) >= started, revocation
-    # The journal holds every event from before the backup, in order.
+    # The journal holds every event from the seed, in order.
     assert events[: len(saved["events"])] == saved["events"]
+    *_, ran = events_of(saved["events"], "worker_attempt.recorded")
+    assert ran["payload"]["phase"] == "active"
+    attempt = ran["payload"]["intent"]["attempt_id"]
+    later = events_of(events[len(saved["events"]) :], "worker_attempt.recorded")
+    assert [
+        (item["payload"]["phase"], item["payload"]["intent"]["attempt_id"]) for item in later
+    ] == [
+        ("fenced", attempt),
+        ("revoked", attempt),
+    ]
+    # The turn reads as interrupted.
     assert projection["lifecycle"]["status"] == "error"
     (action,) = [item for item in projection["actions"] if item["groupId"] == saved["group"]]
     assert (action["decision"], action["state"]) == ("approved", "outcome-unknown")
