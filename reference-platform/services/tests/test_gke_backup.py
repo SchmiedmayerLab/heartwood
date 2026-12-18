@@ -107,6 +107,7 @@ class FakeBackups:
         # progress until their state is read this many times.
         self.interrupt_backup = False
         self.restore_reads = 0
+        self.restore_ends = "SUCCEEDED"
 
     def paths(self, method: str) -> list[str]:
         return [url.removeprefix(_API) for found, url, _ in self.requests if found == method]
@@ -209,7 +210,9 @@ class FakeBackups:
                 if item["state"] == "IN_PROGRESS":
                     self.restore_reads -= 1
                     if self.restore_reads <= 0:
-                        item["state"] = "SUCCEEDED"
+                        item["state"] = self.restore_ends
+                        if self.restore_ends == "FAILED":
+                            item["stateReason"] = "the volume restore timed out"
             return answer
         assert collection == "volumeBackups", path
         claims = self.contents[parent]["claims"]
@@ -1310,6 +1313,27 @@ def test_a_restore_in_progress_is_waited_for_and_not_repeated(
     lost.api.requests.clear()
     assert _restore(lost, tmp_path)[0] == 0
     assert lost.api.paths("POST") == []
+
+
+def test_a_restore_in_progress_that_fails_is_counted_and_followed_by_the_next(
+    lost: BackupCloud, tmp_path: Path
+) -> None:
+    lost.interrupt_helm = True
+    with pytest.raises(KeyboardInterrupt):
+        _restore(lost, tmp_path)
+    lost.interrupt_helm = False
+    (restore,) = lost.api.restores.values()
+    restore["state"] = "IN_PROGRESS"
+    lost.api.restore_reads = 2
+    lost.api.restore_ends = "FAILED"
+    lost.api.requests.clear()
+    status, lines = _restore(lost, tmp_path)
+    assert status == 0
+    assert (
+        f"The restore {_RESTORE_PLAN}/restores/restore-1 failed: the volume restore timed out"
+        in lines
+    )
+    assert lost.api.paths("POST") == [f"{_RESTORE_PLAN}/restores?restoreId=restore-2"]
 
 
 def test_claims_that_are_bound_a_moment_later_cost_no_further_restore(

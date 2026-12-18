@@ -1104,9 +1104,14 @@ class Deployment:
             path = f"projects/{self.options.project}/locations/{location}/clusters/{cluster}"
             self.backups.create_restore_plan(name, self.backups.plan_name(cluster), path)
         expected = self.backups.volume_claims(backup["name"])
+        # A restore that an earlier run left in progress counts once it ended; one that
+        # failed is followed by the next.
         for item in restores:
             if item.get("state") not in ("SUCCEEDED", "FAILED"):
-                self.backups.completed_restore(name, str(item["name"]))
+                ended = self.backups.finished_restore(name, str(item["name"]))
+                if ended.get("state") == "FAILED":
+                    reason = ended.get("stateReason", "no reason")
+                    self.out(f"The restore {item['name']} failed: {reason}")
         restores = (self.backups.restore_plan(name) or {}).get("restores") or []
         # Only a restore that succeeded shows that the cluster holds all of the backup.
         succeeded = any(item.get("state") == "SUCCEEDED" for item in restores)

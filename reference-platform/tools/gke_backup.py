@@ -206,20 +206,25 @@ class BackupService:
             operation = self.api("GET", f"{BACKUP_API}/{operation['name']}", None) or {}
         raise SetupError(f"{what} did not finish; its operation is {operation.get('name')}")
 
-    def _completed(
-        self, name: str, what: str, read: Callable[[], dict[str, Any]]
-    ) -> dict[str, Any]:
-        """Wait until a backup or restore succeeded; a failed one fails the call."""
+    def _finished(self, name: str, what: str, read: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        """Wait until a backup or restore succeeded or failed and return it."""
         found: dict[str, Any] = {}
         for attempt in range(COMPLETION_ATTEMPTS):
             if attempt:
                 self.sleep(10)
             found = read()
-            if found.get("state") == "SUCCEEDED":
+            if found.get("state") in ("SUCCEEDED", "FAILED"):
                 return found
-            if found.get("state") == "FAILED":
-                raise SetupError(f"{what} {name} failed: {found.get('stateReason', 'no reason')}")
         raise SetupError(f"{what} {name} did not complete; its state is {found.get('state')}")
+
+    def _completed(
+        self, name: str, what: str, read: Callable[[], dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Wait until a backup or restore succeeded; a failed one fails the call."""
+        found = self._finished(name, what, read)
+        if found.get("state") == "FAILED":
+            raise SetupError(f"{what} {name} failed: {found.get('stateReason', 'no reason')}")
+        return found
 
     def set_paused(self, plan: dict[str, Any], paused: bool) -> bool:
         """Pause or continue the schedule of a backup plan and return whether it changed."""
@@ -318,16 +323,18 @@ class BackupService:
             ),
             f"The creation of the restore {identifier}",
         )
-        return self.completed_restore(plan, name)
+        return self._completed(name, "The restore", self._restore_reader(plan, name))
 
-    def completed_restore(self, plan: str, name: str) -> dict[str, Any]:
-        """Wait until a restore of a plan completed and return it."""
+    def finished_restore(self, plan: str, name: str) -> dict[str, Any]:
+        """Wait until a restore of a plan succeeded or failed and return it."""
+        return self._finished(name, "The restore", self._restore_reader(plan, name))
 
+    def _restore_reader(self, plan: str, name: str) -> Callable[[], dict[str, Any]]:
         def read() -> dict[str, Any]:
             restores = _list_all(self.api, f"{BACKUP_API}/{plan}/restores", "restores")
             return next((item for item in restores if item.get("name") == name), {})
 
-        return self._completed(name, "The restore", read)
+        return read
 
     def delete_restore_plan(self, name: str) -> None:
         """Delete a restore plan with its restores, which are records and hold no data."""
