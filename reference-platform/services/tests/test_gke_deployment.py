@@ -126,6 +126,8 @@ class FakeCloud:
         self.deployment_objects: dict[tuple[str, str], dict[str, Any]] = {}
         # The ClusterRoleBinding of the qualification identity, while it exists.
         self.qualification_binding: dict[str, Any] | None = None
+        # Whether the API server refuses the binding's creation and deletion.
+        self.qualification_binding_refused = False
         # A rollout runs in the cluster and names no context.
         self.in_cluster = False
         # The requests that the API server still admits after an admission policy was created.
@@ -472,6 +474,8 @@ class FakeCloud:
             return self._config_map(verb, document)
         if document["kind"] == "ClusterRoleBinding":
             assert document["metadata"]["name"] == "heartwood-qualification"
+            if self.qualification_binding_refused:
+                return _fail("Error from server (Forbidden): clusterrolebindings is forbidden")
             if verb == "delete":
                 assert rest[-2:] == ["--ignore-not-found", "--wait=false"]
                 found, self.qualification_binding = self.qualification_binding, None
@@ -2545,7 +2549,25 @@ def test_the_qualification_identity_administers_the_cluster_while_the_option_is_
         line.startswith("Removed the ClusterRoleBinding heartwood-qualification") for line in lines
     )
     status, lines = _upgrade(cloud, tmp_path)
+    assert status == 0
     assert not any(line.startswith("Removed the ClusterRoleBinding") for line in lines)
+
+
+@pytest.mark.parametrize("option", [True, False])
+def test_a_refused_qualification_binding_stops_the_deployment_under_the_hold(
+    tmp_path: Path, option: bool
+) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    cloud.qualification_binding_refused = True
+    verb = "apply" if option else "delete"
+    with pytest.raises(
+        gke_project.SetupError,
+        match=f"kubectl {verb} of the ClusterRoleBinding heartwood-qualification failed: .*Forbid",
+    ):
+        _upgrade(cloud, tmp_path, *(["--qualification"] if option else []))
+    # The hold of the deployment is released also after the failure.
+    assert _HOLD not in cloud.config_maps
 
 
 def test_a_release_without_a_commit_records_none_and_says_so(tmp_path: Path) -> None:
