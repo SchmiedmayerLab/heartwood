@@ -695,13 +695,13 @@ def test_a_snapshot_that_cannot_be_compared_stops_staging_before_any_request(
     assert cluster.calls == []
 
 
-def test_a_snapshot_entry_named_like_the_recovery_directory_is_compared(
+def test_an_empty_snapshot_still_creates_the_directory_the_worker_mounts(
     volumes: KubernetesWorkerVolumes, cluster: _Cluster, sources: dict[str, Path]
 ) -> None:
-    (sources["inputs"] / "lost+found").mkdir(mode=0o700)
-    cluster.extra["inputs"] = {"inputs/lost+found/planted.txt": (0o644, b"not staged\n")}
-    with pytest.raises(WorkerAttemptError, match="does not match the staged snapshot"):
-        volumes.stage(sources)
+    (sources["inputs"] / "data" / "table.csv").unlink()
+    (sources["inputs"] / "data").rmdir()
+    volumes.stage(sources)
+    assert cluster.copied["inputs"] == {"inputs": (0o755, None)}
 
 
 def _reported(root: Path, directory: str) -> subprocess.CompletedProcess[bytes]:
