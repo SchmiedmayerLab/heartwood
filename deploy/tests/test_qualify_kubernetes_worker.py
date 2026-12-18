@@ -39,7 +39,12 @@ _KIND_VERSION = '{"serverVersion": {"gitVersion": "v1.33.1"}}'
 
 def _arguments(output: Path, **changes: object) -> argparse.Namespace:
     """The arguments of a run on the kind cluster ``test``."""
-    fields = {"context": "kind-test", "output": output, "runtime_manifests": None, "run_id": None}
+    fields = {
+        "context": "kind-test",
+        "output": output,
+        "runtime_manifests": None,
+        "attended": False,
+    }
     return argparse.Namespace(**{**fields, **changes})
 
 
@@ -279,8 +284,8 @@ _GKE_VERSION = '{"serverVersion": {"gitVersion": "v1.36.4-gke.1469000"}}'
 
 @pytest.mark.parametrize(
     "changes",
-    [{}, {"run_id": 7}, {"runtime_manifests": Path("inventory.json")}],
-    ids=["neither", "without-inventory", "without-run"],
+    [{}, {"attended": True}, {"runtime_manifests": Path("inventory.json")}],
+    ids=["neither", "without-inventory", "unattended"],
 )
 def test_a_gke_run_needs_an_attended_run_and_an_inventory(
     qualifier: ModuleType,
@@ -301,101 +306,168 @@ def test_a_gke_run_needs_an_attended_run_and_an_inventory(
 
     monkeypatch.setattr(qualifier, "_output", output)
     monkeypatch.setattr(qualifier, "_launch", lambda *_args: pytest.fail("session launched"))
-    with pytest.raises(SystemExit, match="--run-id and --runtime-manifests"):
+    with pytest.raises(SystemExit, match="--attended and --runtime-manifests"):
         qualifier.run(_arguments(tmp_path, context="gke-test", **changes))
     assert len(requests) == 1
 
 
 class _Stop(BaseException):
-    """Ends a run after its cases, before its evidence is written."""
+    """Ends a run after its removal, before its evidence is written."""
 
 
-def test_an_attended_run_names_its_run_and_directory_in_the_controller(
-    qualifier: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "images.json").write_text('{"image_references": {"controller": "test-image"}}')
+_CONTROLLER_EXEC = [
+    "kubectl", "--context", "gke-test", "exec", "--namespace", "heartwood-sessions",
+    "hw-qualification-controller", "--",
+]  # fmt: skip
+_CONTROLLER_IMAGE = "registry.test/controller@sha256:" + "1" * 64
+
+
+def _attended_run(
+    qualifier: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    announcement: str,
+    *,
+    match: str | None = None,
+) -> tuple[list[object], list[dict[str, object]]]:
+    """Run an attended run on a GKE server with ``announcement`` on standard input.
+
+    The run ends at its removal, or with the ``SystemExit`` that ``match`` describes.
+    Return the commands and steps in their order, and the options of each removal.
+    """
+    (tmp_path / "images.json").write_text(
+        json.dumps({"image_references": {"controller": _CONTROLLER_IMAGE}})
+    )
     (tmp_path / "inventory.json").write_text('{"node": {}}')
-    commit = "a" * 40
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w"):
         pass
-    commands: list[list[str]] = []
-    attended: list[dict[str, str]] = []
+    steps: list[object] = []
+    removals: list[dict[str, object]] = []
 
     def output(arguments: list[str], **_options: object) -> str:
-        commands.append(arguments)
+        steps.append(arguments)
         if arguments[3:] == ["version", "--output=json"]:
             return _GKE_VERSION
         if arguments[-2:] == ["rev-parse", "HEAD"]:
-            return commit + "\n"
+            return "a" * 40 + "\n"
         if arguments[-1] == "--porcelain":
             return ""
         return "{}"
 
     def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[bytes]:
-        commands.append(command)
+        steps.append(command)
         return subprocess.CompletedProcess(command, 0, stdout=archive.getvalue())
 
-    def fixture(
-        _cluster: object, _launched: object, built: dict[str, object], env: dict[str, str]
-    ) -> None:
+    def fixture(_cluster: object, _launched: object, built: dict[str, object]) -> None:
         assert built["runtime_manifests"] == {"node": {}}
-        attended.append(env)
+        steps.append("create fixture")
 
-    def remove(*_args: object, **_options: object) -> bool:
+    def launch(_cluster: object, kind: str) -> dict[str, str]:
+        steps.append(kind)
+        return {"namespace": "hw-s-test", "gateway_service_account": "hw-gw-test"}
+
+    def remove(*_args: object, **options: object) -> bool:
+        removals.append(options)
         raise _Stop
 
     monkeypatch.setattr(qualifier, "_output", output)
-    monkeypatch.setattr(
-        qualifier,
-        "_launch",
-        lambda _cluster, _kind: {"namespace": "hw-s-test", "gateway_service_account": "hw-gw-test"},
-    )
+    monkeypatch.setattr(qualifier, "_launch", launch)
     monkeypatch.setattr(qualifier, "_fixture_objects", fixture)
     monkeypatch.setattr(qualifier, "_cluster_record", lambda *_args: {})
     monkeypatch.setattr(qualifier, "_remove", remove)
     monkeypatch.setattr(qualifier.subprocess, "run", run)
     monkeypatch.setattr(qualifier, "_retain_scheduling_failures", lambda *_args: None)
-    with pytest.raises(_Stop):
-        qualifier.run(
-            _arguments(
-                tmp_path,
-                context="gke-test",
-                run_id=1765900000,
-                runtime_manifests=tmp_path / "inventory.json",
-            )
-        )
-    directory = "/qualification/output/1765900000.1"
-    assert attended == [
-        {
-            "GITHUB_RUN_ID": "1765900000",
-            "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_SHA": commit,
-            "HW_QUALIFICATION_OUTPUT": directory,
-        }
-    ]
-    controller = [
-        "kubectl", "--context", "gke-test", "exec", "--namespace", "heartwood-sessions",
-        "hw-qualification-controller", "--",
-    ]  # fmt: skip
-    created = commands.index(
-        [*controller, qualifier._PYTHON, "-I", "-c", qualifier._MAKE_DIRECTORY, directory]
+    monkeypatch.setattr(qualifier.sys, "stdin", io.StringIO(announcement))
+    arguments = _arguments(
+        tmp_path, context="gke-test", attended=True, runtime_manifests=tmp_path / "inventory.json"
     )
-    (suite,) = [command for command in commands if "pytest" in command]
-    assert commands.index(suite) > created
-    assert suite[: len(controller)] == controller
+    with pytest.raises(_Stop if match is None else SystemExit, match=match):
+        qualifier.run(arguments)
+    return steps, removals
+
+
+def test_an_attended_run_runs_in_the_announced_directory_and_leaves_the_controller(
+    qualifier: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    directory = "/qualification/output/1765900000.1"
+    steps, removals = _attended_run(qualifier, tmp_path, monkeypatch, f" {directory}\n")
+    printed = capsys.readouterr().out
+    assert dict(line.split("=", 1) for line in printed.splitlines()[:-1]) == {
+        "GKE_SESSION_NAMESPACE": "hw-s-test",
+        "GKE_GATEWAY_NAMESPACE": "heartwood-sessions",
+        "GKE_GATEWAY_POD": "hw-gw-test",
+        "GKE_GATEWAY_CONTAINER": "gateway",
+        "GKE_CONTROLLER_NAMESPACE": "heartwood-sessions",
+        "GKE_CONTROLLER_POD": "hw-qualification-controller",
+        "GKE_CONTROLLER_CONTAINER": "controller",
+        "GKE_CONTROLLER_ACCOUNT": "hw-gw-test",
+        "GKE_CONTROLLER_IMAGE": _CONTROLLER_IMAGE,
+    }
+    created = steps.index(
+        [*_CONTROLLER_EXEC, qualifier._PYTHON, "-I", "-c", qualifier._MAKE_DIRECTORY, directory]
+    )
+    assert steps.index("create fixture") < created
+    (suite,) = [step for step in steps if isinstance(step, list) and "pytest" in step]
+    assert steps.index(suite) > created
+    environment = [
+        "env",
+        "GITHUB_RUN_ID=1765900000",
+        "GITHUB_RUN_ATTEMPT=1",
+        "GITHUB_SHA=" + "a" * 40,
+        "HW_QUALIFICATION_OUTPUT=" + directory,
+    ]
+    assert suite[: len(_CONTROLLER_EXEC) + len(environment)] == [*_CONTROLLER_EXEC, *environment]
     assert "pythonpath=/opt/qualification /opt/qualification/tests" in suite
     assert suite[suite.index("gke_session_receipt") - 1] == "-p"
     assert f"--junitxml={directory}/junit.xml" in suite
-    (retained,) = [command for command in commands if "tar" in command]
+    (retained,) = [step for step in steps if isinstance(step, list) and "tar" in step]
     assert f"--directory={directory}" in retained
+    # Only the session is removed; the controller stays for the collector.
+    assert removals == [{"launch_attempted": True, "fixture": False}]
 
 
-@pytest.mark.parametrize("text", ["0", "-1", "01", "1.5", "x", "1" * 20])
-def test_a_run_identifier_is_a_positive_integer(qualifier: ModuleType, text: str) -> None:
-    with pytest.raises(argparse.ArgumentTypeError):
-        qualifier._run_id(text)
-    assert qualifier._run_id("1765900000") == 1765900000
+@pytest.mark.parametrize(
+    "announcement",
+    [
+        "",
+        "\n",
+        "/qualification/output/0.1\n",
+        "/qualification/output/7.2\n",
+        "/qualification/output/7\n",
+        "/qualification/other/7.1\n",
+        "/qualification/output/7.1/..\n",
+    ],
+    ids=["closed", "empty", "zero", "other-attempt", "no-attempt", "other-root", "traversal"],
+)
+def test_an_attended_run_refuses_another_directory_and_still_removes_the_session(
+    qualifier: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, announcement: str
+) -> None:
+    steps, removals = _attended_run(
+        qualifier, tmp_path, monkeypatch, announcement, match="announces a directory"
+    )
+    commands = [step for step in steps if isinstance(step, list)]
+    assert not [command for command in commands if qualifier._MAKE_DIRECTORY in command]
+    assert not [command for command in commands if "pytest" in command]
+    assert removals == [{"launch_attempted": True, "fixture": False}]
+
+
+def test_teardown_removes_the_controller_and_the_objects_around_it(
+    qualifier: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        qualifier, "_output", lambda arguments, **_options: commands.append(arguments) or ""
+    )
+    qualifier.teardown(argparse.Namespace(context="gke-test"))
+    namespaced, cluster = commands
+    assert namespaced[:4] == ["kubectl", "--context", "gke-test", "delete"]
+    assert {"pod/hw-qualification-controller", "pod/hw-qualification-launcher"} <= {*namespaced}
+    assert "validatingwebhookconfiguration/hw-qualification-delete-conflict" in cluster
+    assert not [command for command in commands if "session.delete" in command]
 
 
 class _FixtureCluster:
@@ -434,7 +506,7 @@ def test_the_control_plane_proxy_reaches_only_the_webhook_port(
         "registry.test/image@sha256:" + "1" * 64,
     )
     built = {"image_references": references, "worker_interpreter": "/usr/bin/python3"}
-    qualifier._fixture_objects(cluster, launched, built, {"GITHUB_RUN_ID": "9"})
+    qualifier._fixture_objects(cluster, launched, built)
     (policy,) = [
         item
         for item in cluster.applied
@@ -460,7 +532,8 @@ def test_the_control_plane_proxy_reaches_only_the_webhook_port(
         if item["metadata"]["name"] == "hw-qualification-controller"
     ]
     env = {item["name"]: item["value"] for item in controller["spec"]["containers"][0]["env"]}
-    assert env["GITHUB_RUN_ID"] == "9"
+    # An attended run names its run only when the suite starts.
+    assert "GITHUB_RUN_ID" not in env
     assert env["HW_QUALIFICATION_OUTPUT"] == "/qualification/output"
 
 

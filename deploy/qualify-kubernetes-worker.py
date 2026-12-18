@@ -16,8 +16,11 @@ The platform chart is then installed with the references and the repository that
 wrote to `images.json`.
 `run` launches one session through the platform's control service as its researcher on the
 cluster of --context, runs the cases in a pod that holds that session's gateway credentials
-beside the session's gateway pod, and retains the evidence. With --run-id the cases run as
-an attended run of that identifier, as a GKE cluster requires.
+beside the session's gateway pod, retains the evidence, and removes the session and the pod.
+With --attended, as a GKE cluster requires, it prints the session and controller identity
+that the GKE workflow's collector reads, runs the cases in the run directory that the
+collector announces, and removes only the session; `teardown` removes the controller after
+the collection.
 """
 
 from __future__ import annotations
@@ -68,6 +71,7 @@ _PROJECT = "demo"
 _FIXTURE = "hw-qualification-fixture"
 _PROVIDER = "hw-qualification-provider"
 _CONTROLLER = "hw-qualification-controller"
+_CONTAINER = "controller"
 _LAUNCHER = "hw-qualification-launcher"
 # The conflict case labels the Sandbox resource whose deletions this webhook admits; the
 # label and port are _DELETE_CONFLICT_LABEL and _DELETE_CONFLICT_PORT of its case file.
@@ -78,6 +82,8 @@ _PYTHON = "/opt/heartwood/.venv/bin/python"
 _OUTPUT = "/qualification/output"
 # Creates an attended run's directory, which must not exist yet, for the controller only.
 _MAKE_DIRECTORY = "import os,sys;os.mkdir(sys.argv[1],0o700)"
+# The run directory that the GKE collector announces for the first attempt of its run.
+_ANNOUNCED = re.compile(rf"{_OUTPUT}/([1-9][0-9]{{0,18}})\.1")
 # Every image runs on Linux amd64 nodes, whatever the platform of the building host.
 _PLATFORM_FLAG = ("--platform", "linux/amd64")
 # The DaemonSets in kube-system of the network plugins that enforce NetworkPolicy: Calico
@@ -468,7 +474,7 @@ def images(arguments: argparse.Namespace) -> None:
 def _pod(name: str, image: str, cpu: str, **spec: Any) -> dict[str, Any]:  # noqa: ANN401
     """A pod of the controller image that waits for commands and requests ``cpu``."""
     container: dict[str, Any] = {
-        "name": "controller",
+        "name": _CONTAINER,
         "image": image,
         "command": ["/bin/sleep", "7200"],
         "workingDir": "/qualification/output",
@@ -670,13 +676,8 @@ def _fixture_objects(
     cluster: Cluster,
     launched: dict[str, Any],
     built: dict[str, Any],
-    attended: dict[str, str],
 ) -> None:
-    """Create the controller pod and what only the qualification adds around a session.
-
-    ``attended`` holds the controller's environment of an attended run, which names the
-    run, its commit and the output directory of the cases.
-    """
+    """Create the controller pod and what only the qualification adds around a session."""
     namespace, session = launched["namespace"], launched["session"]
     host = f"{_PROVIDER}.{_SESSIONS}.svc.cluster.local"
     rbac = "rbac.authorization.k8s.io"
@@ -871,7 +872,6 @@ def _fixture_objects(
                     "HW_WORKER_INTERPRETER": built["worker_interpreter"],
                     "OPENHANDS_SUPPRESS_BANNER": "1",
                     "LITELLM_LOCAL_MODEL_COST_MAP": "True",
-                    **attended,
                 }.items()
             ],
             volumeMounts=[
@@ -1011,8 +1011,13 @@ def _retain_scheduling_failures(cluster: Cluster, namespace: str, output: Path) 
     )
 
 
-def _remove(cluster: Cluster, namespace: str | None, *, launch_attempted: bool) -> bool:
-    """Remove the fixture's objects and the session; report whether the namespace is gone."""
+def _remove(
+    cluster: Cluster, namespace: str | None, *, launch_attempted: bool, fixture: bool
+) -> bool:
+    """Remove the session, and with ``fixture`` the fixture's objects too.
+
+    Report whether the session namespace is gone.
+    """
     removed = False
     try:
         if launch_attempted:
@@ -1021,30 +1026,73 @@ def _remove(cluster: Cluster, namespace: str | None, *, launch_attempted: bool) 
                 cluster.kubectl("wait", "--for=delete", "namespace/" + namespace, "--timeout=300s")
                 removed = True
     finally:
-        try:
-            cluster.kubectl(
-                "delete",
-                "--namespace",
-                _SESSIONS,
-                "--ignore-not-found",
-                "--wait=false",
-                f"pod/{_CONTROLLER}",
-                f"pod/{_LAUNCHER}",
-                f"service/{_PROVIDER}",
-                f"networkpolicy/{_PROVIDER}",
-                f"secret/{_PROVIDER}",
-                f"secret/{_FIXTURE}",
-                f"serviceaccount/{_FIXTURE}",
-            )
-        finally:
-            cluster.kubectl(
-                "delete",
-                "--ignore-not-found",
-                f"clusterrolebinding/{_FIXTURE}",
-                f"clusterrole/{_FIXTURE}",
-                f"validatingwebhookconfiguration/{_CONFLICT_WEBHOOK}",
-            )
+        if fixture:
+            _remove_fixture(cluster)
     return removed
+
+
+def _remove_fixture(cluster: Cluster) -> None:
+    """Remove the controller and launcher pods and the objects around them."""
+    try:
+        cluster.kubectl(
+            "delete",
+            "--namespace",
+            _SESSIONS,
+            "--ignore-not-found",
+            "--wait=false",
+            f"pod/{_CONTROLLER}",
+            f"pod/{_LAUNCHER}",
+            f"service/{_PROVIDER}",
+            f"networkpolicy/{_PROVIDER}",
+            f"secret/{_PROVIDER}",
+            f"secret/{_FIXTURE}",
+            f"serviceaccount/{_FIXTURE}",
+        )
+    finally:
+        cluster.kubectl(
+            "delete",
+            "--ignore-not-found",
+            f"clusterrolebinding/{_FIXTURE}",
+            f"clusterrole/{_FIXTURE}",
+            f"validatingwebhookconfiguration/{_CONFLICT_WEBHOOK}",
+        )
+
+
+def _print_identity(launched: dict[str, Any], built: dict[str, Any]) -> None:
+    """Print the session and controller identity as the GKE workflow's variables."""
+    account = launched["gateway_service_account"]
+    for name, value in (
+        ("GKE_SESSION_NAMESPACE", launched["namespace"]),
+        ("GKE_GATEWAY_NAMESPACE", _SESSIONS),
+        ("GKE_GATEWAY_POD", account),
+        ("GKE_GATEWAY_CONTAINER", "gateway"),
+        ("GKE_CONTROLLER_NAMESPACE", _SESSIONS),
+        ("GKE_CONTROLLER_POD", _CONTROLLER),
+        ("GKE_CONTROLLER_CONTAINER", _CONTAINER),
+        ("GKE_CONTROLLER_ACCOUNT", account),
+        ("GKE_CONTROLLER_IMAGE", built["image_references"]["controller"]),
+    ):
+        sys.stdout.write(f"{name}={value}\n")
+    sys.stdout.flush()
+
+
+def _announced_directory() -> tuple[int, str]:
+    """Read the run directory that the GKE collector announces from standard input.
+
+    The collector checks that the directory does not exist before it announces it, so
+    the run creates it only afterwards.
+    """
+    sys.stdout.write("Enter the run directory that the collector announces: ")
+    sys.stdout.flush()
+    match = _ANNOUNCED.fullmatch(sys.stdin.readline().strip())
+    if match is None:
+        raise SystemExit(f"The collector announces a directory {_OUTPUT}/RUN.1")
+    return int(match[1]), match[0]
+
+
+def teardown(arguments: argparse.Namespace) -> None:
+    """Remove the controller and the objects around it that an attended run leaves."""
+    _remove_fixture(Cluster(arguments.context))
 
 
 def run(arguments: argparse.Namespace) -> None:
@@ -1059,9 +1107,9 @@ def run(arguments: argparse.Namespace) -> None:
     # The boundary case records the GKE inspection for one attended run, with the node
     # image inventory that the cluster's admission uses.
     if "-gke." in server["gitVersion"] and (
-        arguments.run_id is None or not arguments.runtime_manifests
+        not arguments.attended or not arguments.runtime_manifests
     ):
-        raise SystemExit("A GKE cluster needs --run-id and --runtime-manifests")
+        raise SystemExit("A GKE cluster needs --attended and --runtime-manifests")
     host = json.loads(
         _output(
             [
@@ -1077,17 +1125,7 @@ def run(arguments: argparse.Namespace) -> None:
         "commit": _output(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).strip(),
         "tree_clean": not _output(["git", "-C", str(ROOT), "status", "--porcelain"]).strip(),
     }
-    # An attended run writes its cases below a directory of its own, and the session
-    # receipt plugin records their completion there, as the GKE collector expects.
-    directory, attended = _OUTPUT, {}
-    if arguments.run_id is not None:
-        directory = f"{_OUTPUT}/{arguments.run_id}.1"
-        attended = {
-            "GITHUB_RUN_ID": str(arguments.run_id),
-            "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_SHA": source["commit"],
-            "HW_QUALIFICATION_OUTPUT": directory,
-        }
+    directory, attended, run_id = _OUTPUT, {}, None
     namespace = None
     launch_attempted = False
     completed = False
@@ -1118,14 +1156,30 @@ def run(arguments: argparse.Namespace) -> None:
             "wait", "--namespace", _SESSIONS, "--for=condition=Ready", "--timeout=300s",
             f"pod/{launched['gateway_service_account']}",
         )  # fmt: skip
-        _fixture_objects(cluster, launched, built, attended)
+        _fixture_objects(cluster, launched, built)
         controller = cluster.command("exec", "--namespace", _SESSIONS, _CONTROLLER, "--")
-        if attended:
+        if arguments.attended:
+            # The collector names the run and its directory once the workflow has checked
+            # the controller printed here. The cases write below that directory, and the
+            # session receipt plugin records their completion there.
+            _print_identity(launched, built)
+            run_id, directory = _announced_directory()
+            attended = {
+                "GITHUB_RUN_ID": str(run_id),
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_SHA": source["commit"],
+                "HW_QUALIFICATION_OUTPUT": directory,
+            }
             _output([*controller, _PYTHON, "-I", "-c", _MAKE_DIRECTORY, directory])
         with (output / "qualification.log").open("w") as log:
             returncode = subprocess.run(
                 [
                     *controller,
+                    *(
+                        ["env", *(f"{name}={value}" for name, value in attended.items())]
+                        if attended
+                        else []
+                    ),
                     _PYTHON,
                     "-I",
                     "-B",
@@ -1182,8 +1236,16 @@ def run(arguments: argparse.Namespace) -> None:
             except BaseException:
                 # Diagnostic interruptions must leave the failure and cleanup intact.
                 sys.stderr.write("Worker scheduling diagnostics unavailable\n")
+        if arguments.attended:
+            # The collector reads the attended run's controller after the session is gone.
+            sys.stderr.write("The controller stays; remove it with teardown after collection\n")
         try:
-            removed = _remove(cluster, namespace, launch_attempted=launch_attempted)
+            removed = _remove(
+                cluster,
+                namespace,
+                launch_attempted=launch_attempted,
+                fixture=not arguments.attended,
+            )
         except subprocess.CalledProcessError as error:
             # The evidence records the failed removal; the case error stays the one raised.
             sys.stderr.write(str(error.stderr or ""))
@@ -1214,7 +1276,7 @@ def run(arguments: argparse.Namespace) -> None:
         "invocation": {
             **built["invocation"],
             "context": cluster.context,
-            "run_id": arguments.run_id,
+            "run_id": run_id,
             "output": str(output),
         },
         "requested_model_profile": None,
@@ -1256,15 +1318,8 @@ def run(arguments: argparse.Namespace) -> None:
         )
 
 
-def _run_id(text: str) -> int:
-    """Parse an attended run's identifier, a positive integer without sign or padding."""
-    if not re.fullmatch(r"[1-9][0-9]{0,18}", text):
-        raise argparse.ArgumentTypeError(f"not a positive run identifier: {text}")
-    return int(text)
-
-
 def main() -> None:
-    """Prepare images or run the Kubernetes qualification."""
+    """Prepare images, run the Kubernetes qualification, or remove what an attended run left."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("images", help=images.__doc__)
@@ -1284,13 +1339,16 @@ def main() -> None:
     execute.add_argument("--context", required=True, help="kubectl context of the cluster")
     execute.add_argument("--runtime-manifests", type=Path)
     execute.add_argument(
-        "--run-id",
-        type=_run_id,
-        help="Run the cases as the attended run of this positive identifier",
+        "--attended",
+        action="store_true",
+        help="Run the cases for the GKE collector and leave the controller for teardown",
     )
     execute.set_defaults(function=run)
     for command in (build, execute):
         command.add_argument("--output", required=True, type=Path)
+    remove = commands.add_parser("teardown", help=teardown.__doc__)
+    remove.add_argument("--context", required=True, help="kubectl context of the cluster")
+    remove.set_defaults(function=teardown)
     selected = parser.parse_args()
     try:
         selected.function(selected)

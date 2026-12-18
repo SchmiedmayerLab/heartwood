@@ -1677,7 +1677,7 @@ helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
 `images` verifies the gateway build, packages the gateway image, builds the controller image and pushes both with the worker image to the registry of the kind cluster that `--cluster` names.
 It also copies the supervisor and sandbox runtime images of the OpenShell release to the cluster's registry under their digests, so the cluster pulls every image of a worker from there, and builds and pushes the symbolic link workspace and replacement worker images of the Docker qualification.
 It builds every image for `linux/amd64`, also on a host of another architecture.
-`run` selects the cluster by its `--context`, launches a session through `session.launch` with a console token of its researcher, starts the controller pod with that session's gateway ServiceAccount, runs the cases and removes the session.
+`run` selects the cluster by its `--context`, launches a session through `session.launch` with a console token of its researcher, starts the controller pod with that session's gateway ServiceAccount, runs the cases, and removes the session, the controller and launcher pods and the objects around them.
 The cluster record names the image of the network plugin that runs in `kube-system`: Calico (`calico-node`), Dataplane V2 (`anetd`) or Cilium.
 [Kubernetes Driver Qualification](../documentation/architecture/testing.md#kubernetes-driver-qualification) lists the cases and the evidence.
 
@@ -1692,9 +1692,15 @@ It reads each image's manifest chain from the registry by digest, keeps each man
 The inventory shows which manifests and image configuration the pinned references resolve to for Linux amd64; it does not show what a node has pulled, which the node mode on kind reads from each node's content store.
 At admission the gateway checks each running container's image identifier against the chain of its node's entry, so a worker on a node that joined after the inventory was written is refused until the inventory is written again.
 
-`run --run-id ID` runs the cases as the attended run `ID`, a positive integer that the operator chooses and records.
-The controller gets `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT=1`, the checkout's commit as `GITHUB_SHA`, and the output directory `/qualification/output/ID.1`, and the suite loads `gke_session_receipt`, which writes `session-receipt.json` there when the cases end.
-On a GKE server, `run` requires `--run-id` and `--runtime-manifests`, because the boundary case then records the pod values, the route probes and the metadata control from outside the worker.
+`run --attended` runs the cases for the collector of `.github/workflows/gke-qualification.yml`.
+On a GKE server, `run` requires `--attended` and `--runtime-manifests`, because the boundary case then records the pod values, the route probes and the metadata control from outside the worker.
+Run it from a clean checkout of the candidate commit that the workflow is dispatched for.
+After launching the session and the controller pod, it prints the variables of the `gke-qualification` environment that name them: `GKE_SESSION_NAMESPACE`, `GKE_GATEWAY_NAMESPACE`, `GKE_GATEWAY_POD`, `GKE_GATEWAY_CONTAINER`, `GKE_CONTROLLER_NAMESPACE`, `GKE_CONTROLLER_POD`, `GKE_CONTROLLER_CONTAINER`, `GKE_CONTROLLER_ACCOUNT` and `GKE_CONTROLLER_IMAGE`.
+With these set, the operator dispatches the workflow, whose collector checks the controller and announces the run directory `/qualification/output/RUN.1` of its run `RUN`.
+`run` reads that directory from standard input and refuses any other form, creates it in the controller, and runs the cases there with `GITHUB_RUN_ID=RUN`, `GITHUB_RUN_ATTEMPT=1`, the checkout's commit as `GITHUB_SHA` and the directory as `HW_QUALIFICATION_OUTPUT`.
+The suite loads `gke_session_receipt`, which writes `session-receipt.json` there when the cases end.
+`run` then deletes the session and leaves the controller and launcher pods and the objects around them, so the collector reads the case files from the controller it checked.
+After the collection, `teardown --context CONTEXT` removes them.
 
 ```bash
 output=test-results/kubernetes-qualification/worker
@@ -1709,8 +1715,9 @@ helm --kube-context CONTEXT --namespace heartwood-platform upgrade heartwood-pla
   --set-json "sessions.stagingImages=$(jq --compact-output \
     '[.image_references.worker, .image_references.replacement_worker]' "${output}/images.json")" \
   --wait --timeout 12m
-python3 deploy/qualify-kubernetes-worker.py run --context CONTEXT --run-id ID \
+python3 deploy/qualify-kubernetes-worker.py run --context CONTEXT --attended \
   --runtime-manifests "${output}/runtime-manifests.json" --output "${output}"
+python3 deploy/qualify-kubernetes-worker.py teardown --context CONTEXT
 ```
 
 The conflict case's admission webhook is served by the controller pod.
