@@ -64,6 +64,11 @@ them to the published deployment image, and the ConfigMap ``heartwood-deployment
 the deployed commit and a digest of what a rollout leaves as it is. Without the option it
 removes them.
 
+With ``--qualification``, ``deploy`` also binds ``cluster-admin`` to the service account
+``heartwood-qualification`` of the project, which ``gke_project.py setup
+--qualification`` creates for the GKE qualification workflow, in the ClusterRoleBinding
+``heartwood-qualification``. Without the option it removes that binding.
+
 ``rollout`` runs in such a Job, from the deployment image of a published commit. It reads
 the commit's record of published images from ``HEARTWOOD_ROLLOUT_RECORD`` and the commit
 that the deployment function found deployed from ``HEARTWOOD_ROLLOUT_OVER``. It takes the
@@ -107,7 +112,7 @@ ServiceAccount of its pod.
 
 Usage: gke_deployment.py deploy --project ID --images VALUES [--values FILE]...
            [--dns-zone ZONE --dns-name NAME [--staging-certificate]]
-           [--control-plane-allowlist CIDR]... [--continuous-deployment]
+           [--control-plane-allowlist CIDR]... [--continuous-deployment] [--qualification]
            [--backup [--backup-schedule CRON] [--backup-retain-days DAYS]
            [--restore BACKUP]] [--state-prefix PREFIX] [--yes]
        gke_deployment.py backup --project ID [--state-prefix PREFIX] [--yes]
@@ -149,6 +154,7 @@ from gke_project import (
     CLUSTER,
     DEPLOYMENT_FUNCTION,
     HOURS_PER_MONTH,
+    QUALIFICATION,
     REGION,
     Api,
     Gcloud,
@@ -384,6 +390,8 @@ class Options:
     control_plane_allowlist: tuple[str, ...] = ()
     # Install what the project's deployment function needs to start rollouts.
     continuous_deployment: bool = False
+    # Let the project's GKE qualification identity administer the cluster.
+    qualification: bool = False
     # The text of the record of published images that a rollout installs, and the
     # deployed commit with which the deployment function compared the record's.
     record: str = ""
@@ -1501,6 +1509,47 @@ class Deployment:
                 "rollout until a deployment with the values of publish_images.py values."
             )
 
+    def qualification_binding(self) -> dict[str, Any]:
+        """Return the binding of cluster-admin to the project's qualification identity.
+
+        The qualification installs chart values, launches a session and creates
+        cluster-wide objects around it. Its identity signs in only from the GitHub
+        environment of the qualification, whose reviewers approve each run.
+        """
+        rbac = "rbac.authorization.k8s.io"
+        identity = f"{QUALIFICATION}@{self.options.project}.iam.gserviceaccount.com"
+        return {
+            "apiVersion": f"{rbac}/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {
+                "name": QUALIFICATION,
+                "labels": {"app.kubernetes.io/name": QUALIFICATION},
+            },
+            "roleRef": {"apiGroup": rbac, "kind": "ClusterRole", "name": "cluster-admin"},
+            # GKE names a service account that IAM authenticated by its email.
+            "subjects": [{"apiGroup": rbac, "kind": "User", "name": identity}],
+        }
+
+    def _qualification(self, context: str, work: Path) -> None:
+        """Bind or remove the qualification identity's rights, as the options say."""
+        verb = "apply" if self.options.qualification else "delete"
+        result = self._apply(context, verb, self.qualification_binding(), work)
+        if result.returncode != 0:
+            raise SetupError(
+                f"kubectl {verb} of the ClusterRoleBinding {QUALIFICATION} failed: "
+                f"{result.stderr.strip()}"
+            )
+        if self.options.qualification:
+            self.out(
+                f"GKE qualification: {QUALIFICATION}@{self.options.project}"
+                ".iam.gserviceaccount.com administers the cluster."
+            )
+        elif result.stdout.strip():
+            self.out(
+                f"Removed the ClusterRoleBinding {QUALIFICATION}, because the deployment has "
+                "no --qualification."
+            )
+
     def _prepare_cluster(
         self,
         context: str,
@@ -1708,6 +1757,7 @@ class Deployment:
                 # The recorded commit follows the release before the hold is released, so
                 # no rollout is compared with the commit of the release before.
                 self._continuous_deployment(context, work)
+                self._qualification(context, work)
             finally:
                 if holder is not None:
                     self._release_hold(context, holder, work)
@@ -2964,6 +3014,11 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="install what the project's deployment function needs to start rollouts",
     )
+    deploy.add_argument(
+        "--qualification",
+        action="store_true",
+        help="let the project's GKE qualification identity administer the cluster",
+    )
     deploy.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     commands.add_parser("rollout", help=Deployment.rollout.__doc__)
     others = [
@@ -3034,6 +3089,7 @@ def main(
             restore=arguments.restore,
             control_plane_allowlist=tuple(arguments.control_plane_allowlist),
             continuous_deployment=arguments.continuous_deployment,
+            qualification=arguments.qualification,
         )
     elif arguments.command == "rollout":
         # The Job that runs the rollout is in one cluster and names no project.

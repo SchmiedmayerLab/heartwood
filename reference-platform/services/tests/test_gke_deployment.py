@@ -124,6 +124,8 @@ class FakeCloud:
         self.gateways: dict[str, int | None] = {}
         # The objects of the namespace of rollout Jobs, by kind and name.
         self.deployment_objects: dict[tuple[str, str], dict[str, Any]] = {}
+        # The ClusterRoleBinding of the qualification identity, while it exists.
+        self.qualification_binding: dict[str, Any] | None = None
         # A rollout runs in the cluster and names no context.
         self.in_cluster = False
         # The requests that the API server still admits after an admission policy was created.
@@ -468,6 +470,16 @@ class FakeCloud:
         document = json.loads(Path(_flag(rest, "filename")).read_text())
         if document["kind"] == "ConfigMap":
             return self._config_map(verb, document)
+        if document["kind"] == "ClusterRoleBinding":
+            assert document["metadata"]["name"] == "heartwood-qualification"
+            if verb == "delete":
+                assert rest[-2:] == ["--ignore-not-found", "--wait=false"]
+                found, self.qualification_binding = self.qualification_binding, None
+                deleted = 'clusterrolebinding "heartwood-qualification" deleted\n'
+                return _ok(deleted if found else "")
+            assert verb == "apply"
+            self.qualification_binding = document
+            return _ok()
         assert document["kind"] == "List"
         kinds = [item["kind"] for item in document["items"]]
         if verb == "apply" and kinds == ["Namespace", "Certificate"]:
@@ -747,6 +759,7 @@ def _run(
         state_prefix=arguments.state_prefix,
         control_plane_allowlist=tuple(getattr(arguments, "control_plane_allowlist", [])),
         continuous_deployment=getattr(arguments, "continuous_deployment", False),
+        qualification=getattr(arguments, "qualification", False),
     )
     lines: list[str] = []
     prompt = Prompt(answer, cloud.calls)
@@ -1731,6 +1744,7 @@ def _upgrade(cloud: FakeCloud, tmp_path: Path, *extra: str) -> tuple[int, list[s
         values=(values,),
         control_plane_allowlist=tuple(arguments.control_plane_allowlist),
         continuous_deployment=arguments.continuous_deployment,
+        qualification=arguments.qualification,
     )
     lines: list[str] = []
     deployment = gke_deployment.Deployment(
@@ -2498,6 +2512,40 @@ def test_a_deployment_without_the_option_removes_the_rollout_rights(tmp_path: Pa
     # A run that finds nothing to remove says nothing about it.
     status, lines = _upgrade(cloud, tmp_path)
     assert not any(line.startswith("Removed the namespace") for line in lines)
+
+
+def test_the_qualification_identity_administers_the_cluster_while_the_option_is_given(
+    tmp_path: Path,
+) -> None:
+    cloud = FakeCloud()
+    identity = f"heartwood-qualification@{_PROJECT}.iam.gserviceaccount.com"
+    status, lines, _ = _run(cloud, tmp_path, "deploy", "--qualification")
+    assert status == 0
+    binding = cloud.qualification_binding
+    assert binding is not None
+    assert binding["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "ClusterRole",
+        "name": "cluster-admin",
+    }
+    assert binding["subjects"] == [
+        {"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": identity}
+    ]
+    assert f"GKE qualification: {identity} administers the cluster." in lines
+    # The binding stays across deployments with the option.
+    status, lines = _upgrade(cloud, tmp_path, "--qualification")
+    assert status == 0
+    kept = cloud.qualification_binding
+    assert kept == binding
+    # A deployment without the option removes it and says so once.
+    status, lines = _upgrade(cloud, tmp_path)
+    assert status == 0
+    assert cloud.qualification_binding is None
+    assert any(
+        line.startswith("Removed the ClusterRoleBinding heartwood-qualification") for line in lines
+    )
+    status, lines = _upgrade(cloud, tmp_path)
+    assert not any(line.startswith("Removed the ClusterRoleBinding") for line in lines)
 
 
 def test_a_release_without_a_commit_records_none_and_says_so(tmp_path: Path) -> None:

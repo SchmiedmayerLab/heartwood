@@ -31,6 +31,7 @@ python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
 `--values` takes the chart values of the deployment, such as projects, researchers, administrators, the model route and, without a DNS zone, the console host and the session domain; it can be given more than once.
 `--control-plane-allowlist CIDR` names an IPv4 address range that may connect to the address of the Kubernetes API, as [Control Plane Access](#control-plane-access) describes; it can be given more than once.
 `--continuous-deployment` installs what [rollouts](#rollout) from the project's deployment function need.
+`--qualification` lets the identity of the [GKE qualification](#gke-qualification-from-github) administer the cluster.
 
 The command:
 
@@ -43,7 +44,7 @@ The command:
 7. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, checks the node requirements with `check-node-requirements.sh`, given the pod process limit that the `system` node pool configures, and, under the hold, starts the platform's writers that an interrupted [backup](#backup-on-request) left stopped;
 8. before it upgrades an installed release, waits until the control service stopped every session gateway;
 9. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
-10. with `--continuous-deployment`, installs the namespace `heartwood-deployment` with the rights and admission policies of [rollouts](#rollout) and records the deployed commit; without the option, removes them;
+10. with `--continuous-deployment`, installs the namespace `heartwood-deployment` with the rights and admission policies of [rollouts](#rollout) and records the deployed commit; without the option, removes them; with `--qualification`, binds `cluster-admin` to the qualification identity in the ClusterRoleBinding `heartwood-qualification`; without the option, removes that binding;
 11. deletes the hold;
 12. waits until the platform's deployments are available and its stateful sets are rolled out, the certificate is issued when a DNS zone is given, the Gateway is programmed and its load balancer has the reserved address;
 13. completes a TLS handshake with the console host at the reserved address, and prints the addresses.
@@ -602,13 +603,8 @@ The nodes' service account exists only once the cluster is [deployed](#deploy); 
 The provider names no audience of its own, and the command stops before any change when the pool, the provider or the role is deleted or disabled or the provider names audiences or signing keys of its own.
 What the service account may do in a cluster follows from Kubernetes RBAC alone.
 The qualification installs chart values, launches a session and creates cluster-wide objects around it, which needs the rights of `cluster-admin`.
-Create this binding before a qualification and delete it afterwards:
-
-```bash
-kubectl create clusterrolebinding heartwood-qualification --clusterrole=cluster-admin \
-  --user=heartwood-qualification@PROJECT.iam.gserviceaccount.com
-kubectl delete clusterrolebinding heartwood-qualification
-```
+[`deploy --qualification`](#deploy) binds `cluster-admin` to `heartwood-qualification@PROJECT.iam.gserviceaccount.com` in the ClusterRoleBinding `heartwood-qualification`, which stays between runs, and a deployment without the option removes it.
+Only a job that the environment's required reviewers approved can act as the service account, because the provider accepts only tokens of that environment.
 
 The command ends with the values for the variables of the GitHub environment:
 

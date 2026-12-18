@@ -1951,12 +1951,12 @@ The subject is that of `researcher-one` in `tests/cluster/values-fixtures.yaml`,
 The workflow builds the qualification's images and pushes them to the environment's registry, adds their node inventory and the replacement worker image to the installed release with `helm upgrade --reuse-values`, runs the [attended worker qualification](#worker-qualification-on-other-clusters) and its collector, and removes the controller, also after a failure or a cancellation.
 Before it signs in to Google Cloud, it runs the capable-model drills of each declared route on the runner's Docker, so no cloud credential file exists while they run; the job can still request its GitHub identity token in that step, and the drills keep model actions inside the native worker's containers.
 It retains the artifact `release-qualification-COMMIT` for 90 days.
-Its identity acts in the cluster through the ClusterRoleBinding that [GKE Qualification From GitHub](infrastructure/gke/README.md#gke-qualification-from-github) shows, which exists only while a run needs it.
+Its identity acts in the cluster through the ClusterRoleBinding `heartwood-qualification`, which [`gke_deployment.py deploy --qualification`](infrastructure/gke/README.md#gke-qualification-from-github) creates and keeps.
 
 The runs on one cluster follow this order, because each run checks the installation it finds:
 
-1. Install the platform with the test fixtures and the published image values of the candidate, as [Cluster Tests on GKE](#cluster-tests-on-gke) shows.
-2. Create the ClusterRoleBinding, dispatch the workflow, and delete the binding when the run ends.
+1. Install the platform with the test fixtures and the published image values of the candidate, as [Cluster Tests on GKE](#cluster-tests-on-gke) shows, with `--qualification`.
+2. Dispatch the workflow.
    The run leaves the qualification's staging images and node inventory in the installed values.
 3. Install the published image values again in the same way before `qualify_managed_route.py record`, which refuses an installation whose staging images are not the published worker image alone.
 4. Run `qualify_managed_route.py record` and `run`, as [Managed Route Qualification](#managed-route-qualification) shows.
