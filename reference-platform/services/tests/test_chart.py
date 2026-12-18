@@ -528,7 +528,7 @@ def test_synthetic_researchers_keep_the_subjects_of_the_registry() -> None:
     assert members < subjects
     assert configuration["registry_mode"] == "managed"
     assert configuration["administrators"] == ["6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0001"]
-    assert configuration["console_client"] == "heartwood-console"
+    assert configuration["console"]["client_id"] == "heartwood-console"
 
 
 @pytest.mark.parametrize(
@@ -559,6 +559,15 @@ def test_the_console_client_is_confidential_and_exchanges_for_the_control_servic
     }
     assert console["optionalClientScopes"] == ["svc-control"]
     assert console["redirectUris"] == [f"https://{host}/oauth/callback"]
+    # The control service writes the same addresses into an existing client at each start.
+    configuration = json.loads(
+        _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+    )
+    assert configuration["console"] == {
+        "client_id": "heartwood-console",
+        "redirect_uri": f"https://{host}/oauth/callback",
+        "post_logout_redirect_uri": f"https://{host}/",
+    }
     environment = {
         variable["name"]: variable.get("valueFrom", {}).get("secretKeyRef")
         for variable in _named(objects, "Deployment", "keycloak")["spec"]["template"]["spec"][

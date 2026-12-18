@@ -20,6 +20,17 @@ and consent, the text of the consent page, which shows the scope only when it is
 {{- end }}
 
 {{- /*
+The client of the platform console and the addresses to which Keycloak returns the
+browser after a sign-in and a sign-out, all on console.host, as JSON. The realm file
+creates the client with them, and the control service writes them into the existing
+client at each start, because Keycloak keeps an imported realm.
+*/ -}}
+{{- define "heartwood.consoleClient" -}}
+{{- $host := include "heartwood.consoleHost" . -}}
+{{- dict "client_id" "heartwood-console" "redirect_uri" (printf "https://%s/oauth/callback" $host) "post_logout_redirect_uri" (printf "https://%s/" $host) | toJson -}}
+{{- end }}
+
+{{- /*
 The realm that Keycloak imports at its first start.
 A realm file that lists client scopes replaces the built-in ones, so
 files/keycloak-client-scopes.json holds the built-in scopes of the pinned Keycloak
@@ -51,9 +62,9 @@ release, and the default scope lists below repeat that release's defaults.
 {{- range $service := list "data" "jobs" -}}
 {{- $clients = append $clients (dict "clientId" (printf "heartwood-%s" $service) "bearerOnly" true) -}}
 {{- end -}}
-{{- $consoleHost := include "heartwood.consoleHost" . -}}
+{{- $consoleClient := include "heartwood.consoleClient" . | fromJson -}}
 {{- /* The platform console signs people in with the authorization code flow and PKCE, which Keycloak requires of it, and exchanges their tokens for the control service. */ -}}
-{{- $console := dict "clientId" "heartwood-console" "publicClient" false "secret" "${HEARTWOOD_CONSOLE_CLIENT_SECRET}" "standardFlowEnabled" true "directAccessGrantsEnabled" false "serviceAccountsEnabled" false "redirectUris" (list (printf "https://%s/oauth/callback" $consoleHost)) "attributes" (dict "standard.token.exchange.enabled" "true" "post.logout.redirect.uris" (printf "https://%s/" $consoleHost) "pkce.code.challenge.method" "S256") "defaultClientScopes" $defaults "optionalClientScopes" (list "svc-control") -}}
+{{- $console := dict "clientId" $consoleClient.client_id "publicClient" false "secret" "${HEARTWOOD_CONSOLE_CLIENT_SECRET}" "standardFlowEnabled" true "directAccessGrantsEnabled" false "serviceAccountsEnabled" false "redirectUris" (list $consoleClient.redirect_uri) "attributes" (dict "standard.token.exchange.enabled" "true" "post.logout.redirect.uris" $consoleClient.post_logout_redirect_uri "pkce.code.challenge.method" "S256") "defaultClientScopes" $defaults "optionalClientScopes" (list "svc-control") -}}
 {{- /* With an identity provider, the console's tokens carry the administrators' realm role through an explicit scope mapping and no other role. */ -}}
 {{- if $provider -}}
 {{- $_ := set $console "fullScopeAllowed" false -}}

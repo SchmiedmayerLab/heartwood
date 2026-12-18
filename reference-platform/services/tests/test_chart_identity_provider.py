@@ -505,6 +505,40 @@ def test_an_upgrade_that_changes_the_imported_provider_is_refused(tmp_path: Path
         assert "differs from the one that Keycloak imported" in result.stderr
 
 
+def test_an_upgrade_that_changes_the_console_host_passes_and_restarts_the_control_service(
+    tmp_path: Path,
+) -> None:
+    installed = _render()
+    moved = _render("--set", "console.host=console.moved.example.test")
+    # The control service, not the realm import, brings the console client to a new host.
+    assert (
+        _against_installed(
+            tmp_path,
+            json.dumps(_realm(installed)),
+            "--set",
+            "console.host=console.moved.example.test",
+        ).returncode
+        == 0
+    )
+
+    def control(objects: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
+        workload = _named(objects, "StatefulSet", "heartwood-control")
+        configuration = json.loads(
+            _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
+        )
+        annotations = workload["spec"]["template"]["metadata"]["annotations"]
+        return configuration["console"], annotations["checksum/configuration"]
+
+    (before, before_checksum), (after, after_checksum) = control(installed), control(moved)
+    assert after == {
+        "client_id": "heartwood-console",
+        "redirect_uri": "https://console.moved.example.test/oauth/callback",
+        "post_logout_redirect_uri": "https://console.moved.example.test/",
+    }
+    assert before != after
+    assert before_checksum != after_checksum
+
+
 def test_a_provider_in_the_cluster_is_trusted_and_reached_through_the_platform_ca() -> None:
     objects = _render(
         "--values", str(_PROVIDER), "--set", "keycloak.identityProvider.inCluster=true"

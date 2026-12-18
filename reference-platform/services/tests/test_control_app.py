@@ -37,6 +37,7 @@ from heartwood_platform.control.__main__ import (
     ProjectSettings,
     SessionLimitSettings,
     Settings,
+    apply_console_client,
     load_registry,
 )
 from heartwood_platform.control.administration import Administration
@@ -686,7 +687,11 @@ def test_settings_refuse_duplicate_projects_and_invalid_values(tmp_path: Path) -
             "service": "hw-gateways",
         },
         "projects": [project],
-        "console_client": "heartwood-console",
+        "console": {
+            "client_id": "heartwood-console",
+            "redirect_uri": "https://console.example.test/oauth/callback",
+            "post_logout_redirect_uri": "https://console.example.test/",
+        },
         "synthetic_prices": SYNTHETIC_PRICES,
         "inference": inference,
         "gateways": GATEWAY_VALUES,
@@ -722,11 +727,59 @@ def test_settings_refuse_duplicate_projects_and_invalid_values(tmp_path: Path) -
         {"projects": [{**project, "budgets": {"inference": "-1"}}]},
         {"projects": [{**project, "budgets": {"storage": "1"}}]},
         # The console and the gateways are always configured.
-        {"console_client": None},
+        {"console": None},
+        # Keycloak returns the browser to the console only over HTTPS.
+        {
+            "console": {
+                "client_id": "heartwood-console",
+                "redirect_uri": "http://console.example.test/oauth/callback",
+                "post_logout_redirect_uri": "https://console.example.test/",
+            }
+        },
         {"gateways": None},
     ):
         with pytest.raises(ValueError, match="validation error"):
             Settings.model_validate_json(json.dumps({**settings, **change}))
+
+
+def test_console_client_update_is_retried_until_keycloak_answers() -> None:
+    outcomes: list[Exception | bool] = [
+        httpx.ConnectError("keycloak is starting"),
+        LookupError("heartwood-console"),
+        True,
+    ]
+    waits: list[float] = []
+
+    def apply() -> bool:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    class Stopped(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert timeout is not None
+            waits.append(timeout)
+            return False
+
+    apply_console_client(apply, 10.0, Stopped())
+
+    assert outcomes == []
+    assert waits == [10.0, 10.0]
+
+
+def test_console_client_update_ends_when_the_service_stops() -> None:
+    calls: list[None] = []
+
+    def apply() -> bool:
+        calls.append(None)
+        raise httpx.ConnectError("keycloak is starting")
+
+    stopped = threading.Event()
+    stopped.set()
+    apply_console_client(apply, 10.0, stopped)
+
+    assert len(calls) == 1
 
 
 def test_deletion_during_a_launch_waits_and_then_removes_everything(tmp_path: Path) -> None:

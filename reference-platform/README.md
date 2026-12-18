@@ -115,13 +115,15 @@ It creates the client `heartwood-control` with the role `manage-clients` and the
 `heartwood-cli` has full scope turned off, so its tokens name only the audiences of the requested scopes, such as `hw-proj-<id>`; the default roles of an account created in Keycloak add no `account` audience to them, and a gateway refuses a token with any other audience.
 Keycloak imports the realm at its first start only, so an existing installation keeps full scope on `heartwood-cli` until it is turned off in Keycloak.
 It creates the confidential client `heartwood-console` of the [platform console](#platform-console), with the authorization code flow and required PKCE (S256), the redirect URI `https://<console.host>/oauth/callback`, the post-logout redirect URI `https://<console.host>/`, standard token exchange and the optional scope `svc-control`; Helm generates its secret in the Secret `heartwood-console-keycloak`.
+At each start, the control service writes these two addresses of the current `console.host` into the existing client with its role `manage-clients`, so an upgrade that changes `console.host` also changes them in the realm that Keycloak keeps.
+It tries again every ten seconds while Keycloak does not answer, as during an upgrade that restarts Keycloak, and until it succeeds, a sign-in at the new host fails with `Invalid parameter: redirect_uri`.
 The client scope `svc-console` adds the audience `heartwood-console`, is an optional scope of `heartwood-cli` and shows the text "Act as you in the Heartwood console" on the consent page of a device sign-in.
 Without an [institutional identity provider](#institutional-sign-in), it creates one account for each entry in `researchers`, with the entry's `subject` as the identifier of the account and the subject of its tokens.
 The accounts are synthetic, and `projects[].members` names them by subject.
 Helm generates the password of each account at the first installation and stores it in the Secret `keycloak-researchers` under the user name.
 `files/keycloak-client-scopes.json` holds the built-in client scopes of the pinned Keycloak release, because a realm file that lists client scopes replaces the built-in ones.
 The Job `keycloak-bootstrap` disables the temporary administrator that Keycloak creates at its first start.
-Keycloak skips the import when the realm exists, so a later change to the realm needs a temporary administrator from `kc.sh bootstrap-admin`.
+Keycloak skips the import when the realm exists, so a later change to the realm, other than the console client's addresses, needs a temporary administrator from `kc.sh bootstrap-admin`.
 An account added to `researchers` after the first installation gets a password in the Secret and no account in Keycloak until it is created that way.
 
 A new realm has brute-force detection turned on with a temporary lockout.
@@ -548,6 +550,7 @@ When the operator provides the Gateway, the chart writes `provider_url` but no l
 The operator then adds a listener for Keycloak's host, a route limited to the path prefixes above, a BackendTLSPolicy against the ConfigMap `platform-ca` with the host name `keycloak.heartwood-platform.svc.cluster.local`, and a NetworkPolicy that admits the data plane to Keycloak on port 8443.
 
 Researcher identifiers and the actors of gateway records derive from the issuer, so changing `keycloak.url` on an existing installation separates later records from earlier ones of the same person; set it before the first installation.
+A changed `console.host` reaches the console client in the existing realm through the control service, as [Keycloak Realm](#keycloak-realm) describes.
 
 When the console and the session hosts share a registrable domain, as in the example, they belong to the same site, and `SameSite=Strict` does not keep a session page's requests from carrying the console's cookie.
 The console and the gateways set `__Host-` cookies, which have no `Domain` attribute, so a session host can neither set nor overwrite the console's cookies.

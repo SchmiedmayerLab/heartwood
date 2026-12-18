@@ -8,7 +8,8 @@
 
 The control service authenticates as its own client, whose service account holds the
 role manage-clients, and requests the scope kc-admin-api. It creates one confidential
-client for each project and maintains that client's redirect URIs.
+client for each project and maintains that client's redirect URIs, and it writes the
+configured redirect URIs into the client of the platform console.
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ import httpx
 SERVICE_SCOPES = ("svc-control", "svc-data", "svc-jobs")
 # Seconds before its expiry at which an administration token is replaced.
 _TOKEN_MARGIN = 30.0
+# The client attribute with the post-logout redirect URIs.
+_POST_LOGOUT_REDIRECT_URIS = "post.logout.redirect.uris"
 
 
 def project_client(project: str) -> str:
@@ -164,6 +167,28 @@ class Keycloak:
     def remove_redirect_uri(self, project: str, uri: str) -> None:
         """Remove a redirect URI from the client of a project."""
         self._change_redirect_uris(project, uri, present=False)
+
+    def set_redirect_uris(
+        self, client_id: str, redirect_uri: str, post_logout_redirect_uri: str
+    ) -> bool:
+        """Make a client's only redirect URI and post-logout redirect URI these two.
+
+        Return whether the client changed. Keycloak keeps a realm it imported, so this
+        brings an existing client to addresses that changed since the import.
+        """
+        with self._serialized(client_id):
+            client = self._existing(client_id)
+            attributes = dict(client.get("attributes") or {})
+            if (
+                client.get("redirectUris") == [redirect_uri]
+                and attributes.get(_POST_LOGOUT_REDIRECT_URIS) == post_logout_redirect_uri
+            ):
+                return False
+            attributes[_POST_LOGOUT_REDIRECT_URIS] = post_logout_redirect_uri
+            client["redirectUris"] = [redirect_uri]
+            client["attributes"] = attributes
+            self._request("PUT", f"/clients/{client['id']}", json=client).raise_for_status()
+            return True
 
     def rotate_client_secret(self, project: str) -> None:
         """Replace the secret of the client of a project; the previous one stops working."""

@@ -136,3 +136,66 @@ def test_refused_credentials_raise(server: FakeKeycloak) -> None:
     with pytest.raises(httpx.HTTPStatusError):
         keycloak.ensure_project_client("demo")
     assert server.clients == {}
+
+
+def _imported_console(server: FakeKeycloak, host: str) -> None:
+    """The console client as the realm import created it for an earlier host."""
+    server.clients["uuid-console"] = {
+        "id": "uuid-console",
+        "clientId": "heartwood-console",
+        "publicClient": False,
+        "secret": "console-secret",
+        "redirectUris": [f"https://{host}/oauth/callback"],
+        "attributes": {
+            "standard.token.exchange.enabled": "true",
+            "post.logout.redirect.uris": f"https://{host}/",
+            "pkce.code.challenge.method": "S256",
+        },
+        "optionalClientScopes": ["svc-control"],
+    }
+
+
+def test_console_client_takes_the_redirect_uris_of_a_new_host(server: FakeKeycloak) -> None:
+    _imported_console(server, "console.old.example.test")
+    keycloak = _keycloak(server)
+
+    changed = keycloak.set_redirect_uris(
+        "heartwood-console",
+        "https://console.new.example.test/oauth/callback",
+        "https://console.new.example.test/",
+    )
+
+    assert changed
+    client = server.by_client_id("heartwood-console")
+    assert client["redirectUris"] == ["https://console.new.example.test/oauth/callback"]
+    assert client["attributes"] == {
+        "standard.token.exchange.enabled": "true",
+        "post.logout.redirect.uris": "https://console.new.example.test/",
+        "pkce.code.challenge.method": "S256",
+    }
+    # The rest of the client stays as Keycloak holds it.
+    assert client["secret"] == "console-secret"
+    assert client["optionalClientScopes"] == ["svc-control"]
+
+
+def test_console_client_with_the_configured_redirect_uris_is_not_written(
+    server: FakeKeycloak,
+) -> None:
+    _imported_console(server, "console.example.test")
+    keycloak = _keycloak(server)
+
+    changed = keycloak.set_redirect_uris(
+        "heartwood-console",
+        "https://console.example.test/oauth/callback",
+        "https://console.example.test/",
+    )
+
+    assert not changed
+    assert server.requests == [("GET", "/admin/realms/heartwood/clients")]
+
+
+def test_redirect_uris_of_a_missing_client_raise(server: FakeKeycloak) -> None:
+    with pytest.raises(LookupError):
+        _keycloak(server).set_redirect_uris(
+            "heartwood-console", "https://c.example.test/oauth/callback", "https://c.example.test/"
+        )

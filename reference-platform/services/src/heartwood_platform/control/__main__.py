@@ -96,6 +96,14 @@ class KeycloakSettings(_Settings):
     client_secret_file: Path
 
 
+class ConsoleClientSettings(_Settings):
+    """The Keycloak client of the platform console and its addresses on the console's host."""
+
+    client_id: str = Field(min_length=1)
+    redirect_uri: str = Field(pattern=r"^https://[^/\s]+/\S*$")
+    post_logout_redirect_uri: str = Field(pattern=r"^https://[^/\s]+/\S*$")
+
+
 class IdentityProviderSettings(_Settings):
     """The claims of a realm in which people sign in at an institution's identity provider.
 
@@ -115,6 +123,9 @@ class IdentityProviderSettings(_Settings):
 
 
 _LONGEST_SESSION_SECONDS = 27 * 86_400
+# How long the service waits before it writes the console client's redirect URIs again
+# after a failure.
+_CONSOLE_CLIENT_RETRY_SECONDS = 10.0
 
 
 class SessionLimitSettings(_Settings):
@@ -333,8 +344,9 @@ class Settings(_Settings):
     # With an institution's identity provider, the realm role that also grants the
     # administrator role and the claim of the provider's email address.
     identity_provider: IdentityProviderSettings | None = None
-    # The client of the platform console, whose tokens name the person and no project.
-    console_client: str
+    # The client of the platform console, whose tokens name the person and no project, and
+    # whose redirect URIs the service writes into Keycloak at each start.
+    console: ConsoleClientSettings
     # How long before a decision on a request, or a change that only the administrator
     # role allows, the person may have last entered their password.
     recent_sign_in_seconds: int = Field(default=900, ge=1, le=86_400)
@@ -511,8 +523,14 @@ def _activity_client(settings: ActivityClientSettings, ca_file: Path) -> httpx.C
     return httpx.Client(verify=context, timeout=5)
 
 
-def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, GatewayCuller]:
-    """Assemble the application, and the culler of the gateways it runs, from its configuration."""
+def build(
+    settings: Settings, kubernetes: Kubernetes
+) -> tuple[Starlette, GatewayCuller, Callable[[], bool]]:
+    """Assemble the application and its background work from its configuration.
+
+    The background work is the culler of the gateways it runs and the update of the
+    console client's redirect URIs.
+    """
     ledger = Ledger(settings.database, settings.synthetic_prices.denomination)
     provider = settings.identity_provider
     registry = Registry(
@@ -685,7 +703,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             settings.keycloak.issuer,
             settings.audience,
             keys,
-            console_client=settings.console_client,
+            console_client=settings.console.client_id,
             brokered=BrokeredSignIn(provider.administrator_role, provider.email_claim)
             if provider is not None
             else None,
@@ -739,7 +757,37 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         launched=launches.launched_at,
         update_drain=update_hold.draining,
     )
-    return application, culler
+    console = settings.console
+    return (
+        application,
+        culler,
+        lambda: keycloak.set_redirect_uris(
+            console.client_id, console.redirect_uri, console.post_logout_redirect_uri
+        ),
+    )
+
+
+def apply_console_client(
+    apply: Callable[[], bool], interval: float, stopped: threading.Event
+) -> None:
+    """Write the console client's redirect URIs into Keycloak, retrying until it succeeds.
+
+    Keycloak imports the realm only when it does not exist, so after a change of the
+    console's host the existing client still names the earlier host until this update.
+    Keycloak may still be starting, as after an upgrade that restarts it too.
+    """
+    while True:
+        try:
+            if apply():
+                _LOGGER.info("the console client's redirect URIs are updated")
+            return
+        except (httpx.HTTPError, LookupError) as error:
+            _LOGGER.warning(
+                "the console client's redirect URIs are not written yet and are retried: %s",
+                type(error).__name__,
+            )
+        if stopped.wait(interval):
+            return
 
 
 def main() -> None:
@@ -747,7 +795,13 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     logging.getLogger("uvicorn.access").addFilter(access_without_query)
     settings = Settings.model_validate_json(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    application, culler = build(settings, Kubernetes(in_cluster_client()))
+    application, culler, console_client = build(settings, Kubernetes(in_cluster_client()))
+    threading.Thread(
+        target=apply_console_client,
+        args=(console_client, _CONSOLE_CLIENT_RETRY_SECONDS, threading.Event()),
+        name="console-client",
+        daemon=True,
+    ).start()
     threading.Thread(
         target=culler.run,
         args=(settings.gateways.sweep_seconds, threading.Event()),
