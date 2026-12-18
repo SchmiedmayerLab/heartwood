@@ -266,6 +266,12 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
     assert ignored == set(named) | manual
     assert set(named) | manual <= modules
     assert len(named) == len(set(named))
+    # The update by a rollout runs on a platform that no earlier test changed, and the
+    # removal of every node follows it on the same cluster.
+    assert stages["suspend"] == [
+        prefix + "test_platform_update.py",
+        prefix + "test_suspend_resume.py",
+    ]
     steps = {step["name"]: step for step in job["steps"]}
     create = steps["Create the kind cluster with Calico, Agent Sandbox and Envoy Gateway"]
     assert create["env"]["CLUSTER_OPTION"] == (
@@ -277,6 +283,7 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
         variable = stage.upper().replace("-", "_") + "_TESTS"
         assert f'"${{{variable}}}"' in chart["run"]
     assert 'tests+=(--deselect "${BATCH_RECONCILIATION_TEST#../}")' in chart["run"]
+    assert 'suspend) read -ra tests <<<"${SUSPEND_TESTS}" ;;' in chart["run"]
     assert 'tests=("${END_TO_END_TESTS}" "${BATCH_RECONCILIATION_TEST}")' in chart["run"]
     path, case = job["env"]["BATCH_RECONCILIATION_TEST"].split("::")
     assert path == prefix + "test_gateway_lifetimes.py"

@@ -160,10 +160,11 @@ jobs:
   # the kind values, so the stages run in parallel. A cluster test module that is not
   # named here runs in the platform stage, whose cluster adds a simulated GPU node for
   # the job service tests. The end-to-end stage also tests gateway reconciliation with
-  # a live Funnel task. The suspend stage stops and starts every node of its cluster. The
-  # restore stage copies the platform's state out of its cluster, deletes the cluster and
-  # puts the state into a new one before it installs the chart there. A session worker and
-  # a batch task together exceed a four-CPU node.
+  # a live Funnel task. The suspend stage updates the platform with a rollout and then
+  # stops and starts every node of its cluster. The restore stage copies the platform's
+  # state out of its cluster, deletes the cluster and puts the state into a new one before
+  # it installs the chart there. A session worker and a batch task together exceed a
+  # four-CPU node.
   cluster:
     name: Kubernetes qualification of the ${{ matrix.stage }} stage
     needs: [scope, images]
@@ -198,6 +199,7 @@ jobs:
         --ignore=../tests/cluster/test_platform_commands.py
         --ignore=../tests/cluster/test_console_requests.py
         --ignore=../tests/cluster/test_identity_provider.py
+        --ignore=../tests/cluster/test_platform_update.py
         --ignore=../tests/cluster/test_suspend_resume.py
         --ignore=../tests/cluster/test_restore.py
       HOSTED_TESTS: >-
@@ -213,7 +215,9 @@ jobs:
         ../tests/cluster/test_platform_commands.py
         ../tests/cluster/test_console_requests.py
         ../tests/cluster/test_gateway_lifetimes.py
-      SUSPEND_TESTS: ../tests/cluster/test_suspend_resume.py
+      SUSPEND_TESTS: >-
+        ../tests/cluster/test_platform_update.py
+        ../tests/cluster/test_suspend_resume.py
       RESTORE_TESTS: ../tests/cluster/test_restore.py
       RESTORE_RECORD: ${{ runner.temp }}/restore-record.json
       LIFETIME_TESTS: >-
@@ -430,7 +434,7 @@ jobs:
                 tests+=(-k "not ${LOCAL_ROUTE_TEST##*::}")
                 ;;
               end-to-end) tests=("${END_TO_END_TESTS}" "${BATCH_RECONCILIATION_TEST}") ;;
-              suspend) tests=("${SUSPEND_TESTS}") ;;
+              suspend) read -ra tests <<<"${SUSPEND_TESTS}" ;;
               restore) tests=("${RESTORE_TESTS}" --restore-phase seed --restore-record "${RESTORE_RECORD}") ;;
               gateways)
                 read -ra tests <<<"${GATEWAYS_TESTS}"

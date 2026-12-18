@@ -1536,7 +1536,8 @@ bash reference-platform/cluster/install-chart.sh heartwood --set "images.platfor
   --ignore ../tests/cluster/test_end_to_end.py --ignore ../tests/cluster/test_hosted_gateways.py \
   --ignore ../tests/cluster/test_gateway_lifetimes.py --ignore ../tests/cluster/test_console_sign_in.py \
   --ignore ../tests/cluster/test_console_sessions.py --ignore ../tests/cluster/test_platform_commands.py \
-  --ignore ../tests/cluster/test_console_requests.py --ignore ../tests/cluster/test_suspend_resume.py)
+  --ignore ../tests/cluster/test_console_requests.py --ignore ../tests/cluster/test_platform_update.py \
+  --ignore ../tests/cluster/test_suspend_resume.py)
 bash reference-platform/cluster/delete-cluster.sh heartwood
 ```
 
@@ -1603,7 +1604,12 @@ The tests check the batch job's result in the project's bucket and that the prop
 The second researcher is refused the first researcher's sessions, the dataset of project other and the first researcher's jobs, and the tokens of a demo session reach neither the dataset nor the jobs of project other.
 The session's audit export verifies with the application's verifier and names the researcher by the keyed actor, never by subject or user name, and deleting the session settles its inference reservation.
 A console sign-out ends the researcher's gateway sign-ins within the gateways' check interval.
-`test_suspend_resume.py` runs in the workflow's suspend stage on a cluster of its own, because it removes every node.
+`test_platform_update.py` and `test_suspend_resume.py` run in the workflow's suspend stage on a cluster of their own, because they update the platform and remove every node.
+`test_platform_update.py` runs first.
+The first researcher's session in project demo runs a synthetic agent turn whose approved command runs for two minutes, and `gke_deployment.py rollout` then runs from the test machine with a kubeconfig of the cluster, to a record of the installed images under another commit; an image whose repository is not named as published images are is copied to that name in the cluster's registry first.
+The test installs the record of the deployed commit that `gke_deployment.py deploy --continuous-deployment` writes, and sets a commit on the release when it has none.
+While the rollout holds the platform, the control service refuses a launch and keeps the gateway whose turn runs; once the turn ended, it stops the gateway with the reason `update`, and the rollout upgrades the release.
+The test then checks that the release and the console name the new commit, that every Secret of the release is unchanged, that the hold is gone, that the record names the commit and the rollout's outcome, that the control service may read the hold but not change or delete it, and that a relaunch shows the completed turn and continues the conversation with a new worker.
 The second researcher's session in project demo runs an agent turn whose approved command is still running, and a batch job of the session runs in its executor.
 The test records the state of every store with `tests/cluster/state.py`, stops every node container of the kind cluster and starts them again, and deletes the pods that ran before in the platform, session and job namespaces, so these start anew as on new nodes.
 It waits until none of these earlier pods that was bound to a node is left, a new pod replaces each earlier running pod of the platform's and the jobs' workloads, and every pod of the platform's workloads reports that it is ready again; a pod that is being deleted does not count as ready.
@@ -1897,6 +1903,7 @@ Some tests and steps run only on kind:
 - `test_gateway_lifetimes.py::test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_dispatch` stops the Funnel server and the job service with SIGSTOP from the kind node through `docker exec`.
   On GKE that needs a privileged pod, a debug container on the node or a login to the node, and the tests of a deployed platform use none of these; the test is skipped there with this reason.
 - The observation of published images, which `PUBLISHED_IMAGE_RECORD` enables, reads the image manifests from the content store of each kind node through `docker exec`.
+- `test_platform_update.py` upgrades the installed release with a rollout from the test machine; on GKE, the deployment's own rollout Job does that, as [Rollout](infrastructure/gke/README.md#rollout) describes.
 
 ### Restore on GKE
 
