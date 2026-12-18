@@ -16,19 +16,18 @@ from __future__ import annotations
 import copy
 import json
 import secrets
-import tempfile
 import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 from heartwood_platform.jobs.tes import TesExecutorSpec, TesOutput, TesResources, TesTask
 from identity import (
+    CLUSTER_CA,
     SESSIONS,
     claims,
     delete,
@@ -51,6 +50,8 @@ from jobs import (
 from kube import Cluster
 
 JOBS = "https://heartwood-jobs.heartwood-platform.svc.cluster.local:8443"
+# The API server's address in the cluster.
+_API_SERVER = "https://kubernetes.default.svc"
 # A token closer than this to its expiry is replaced before a call.
 _TOKEN_MARGIN_SECONDS = 60
 _BUCKET = "hw-project-demo"
@@ -673,9 +674,49 @@ _TASK = "0f0e0d0c-0b0a-1009-8807-060504030201"
 _OTHER_TASK = "1f1e1d1c-1b1a-1019-8817-161514131211"
 
 
+@dataclass(frozen=True)
+class Worker:
+    """The tokens of a worker of task ``_TASK``: bound to its pod, and unbound.
+
+    Workers are pods, and the API server's public endpoint may accept only the cloud's own
+    credentials, so the worker's requests go from a probe pod to the API server's address
+    in the cluster.
+    """
+
+    cluster: Cluster
+    pod: str
+    bound: str
+    unbound: str
+
+    def create(self, job: dict[str, Any], *, bound: bool = True) -> str:
+        """Create a Job in a server-side dry run with a token alone; return the error or ''."""
+        namespace = job["metadata"]["namespace"]
+        status, answer = request(
+            self.cluster,
+            self.pod,
+            "POST",
+            f"{_API_SERVER}/apis/batch/v1/namespaces/{namespace}/jobs?dryRun=All",
+            self.bound if bound else self.unbound,
+            job,
+            cacert=CLUSTER_CA,
+        )
+        if 200 <= status < 300:
+            return ""
+        if isinstance(answer, dict) and isinstance(answer.get("message"), str):
+            return f"{status}: {answer['message']}"
+        return f"{status}: {answer}"
+
+
+@pytest.fixture(scope="module")
+def api_probe(cluster: Cluster, probe_image: str) -> Iterator[str]:
+    """A pod from which workers' tokens reach the API server."""
+    with probe(cluster, "hw-probe-worker-api", probe_image) as pod:
+        yield pod
+
+
 @contextmanager
-def _worker_tokens(cluster: Cluster, probe_image: str, namespace: str) -> Iterator[tuple[str, str]]:
-    """Tokens of the worker of task ``_TASK`` in ``namespace``: bound to its pod, and unbound."""
+def _worker(cluster: Cluster, client: str, probe_image: str, namespace: str) -> Iterator[Worker]:
+    """A worker of task ``_TASK`` in ``namespace`` that calls the API server from ``client``."""
     pod = f"{_TASK}-abcde"
     cluster.apply(
         {
@@ -721,56 +762,23 @@ def _worker_tokens(cluster: Cluster, probe_image: str, namespace: str) -> Iterat
             "create", "token", "funnel-worker", f"--namespace={namespace}", "--duration=10m"
         )
         assert unbound.returncode == 0, unbound.stderr
-        yield bound.stdout.strip(), unbound.stdout.strip()
+        yield Worker(cluster, client, bound.stdout.strip(), unbound.stdout.strip())
     finally:
         cluster.kubectl("delete", f"--namespace={namespace}", f"pod/{pod}", "--wait=false")
 
 
 @pytest.fixture(scope="module")
-def worker_token(cluster: Cluster, probe_image: str) -> Iterator[tuple[str, str]]:
-    """Tokens of a worker in project demo, which has no GPU entitlement."""
-    with _worker_tokens(cluster, probe_image, "hw-jobs-demo") as tokens:
-        yield tokens
+def worker(cluster: Cluster, api_probe: str, probe_image: str) -> Iterator[Worker]:
+    """A worker in project demo, which has no GPU entitlement."""
+    with _worker(cluster, api_probe, probe_image, "hw-jobs-demo") as found:
+        yield found
 
 
 @pytest.fixture(scope="module")
-def gpu_worker_token(cluster: Cluster, probe_image: str) -> Iterator[tuple[str, str]]:
-    """Tokens of a worker in project other, which the fixture values give the GPU entitlement."""
-    with _worker_tokens(cluster, probe_image, "hw-jobs-other") as tokens:
-        yield tokens
-
-
-def _as_worker(cluster: Cluster, token: str, job: dict[str, Any]) -> str:
-    """Create a Job in a server-side dry run with the token alone; return the error or ''."""
-    view = cluster.kubectl("config", "view", "--minify", "--raw", "--output=json")
-    assert view.returncode == 0, view.stderr
-    configuration = json.loads(view.stdout)
-    server = configuration["clusters"][0]["cluster"]
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "kubeconfig"
-        path.write_text(
-            json.dumps(
-                {
-                    "apiVersion": "v1",
-                    "kind": "Config",
-                    "clusters": [{"name": "c", "cluster": server}],
-                    "users": [{"name": "worker", "user": {"token": token}}],
-                    "contexts": [{"name": "w", "context": {"cluster": "c", "user": "worker"}}],
-                    "current-context": "w",
-                }
-            )
-        )
-        path.chmod(0o600)
-        import subprocess
-
-        result = subprocess.run(
-            ["kubectl", "--kubeconfig", str(path), "create", "--dry-run=server", "--filename", "-"],
-            input=json.dumps(job),
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-    return "" if result.returncode == 0 else result.stderr
+def gpu_worker(cluster: Cluster, api_probe: str, probe_image: str) -> Iterator[Worker]:
+    """A worker in project other, which the fixture values give the GPU entitlement."""
+    with _worker(cluster, api_probe, probe_image, "hw-jobs-other") as found:
+        yield found
 
 
 def _worker_affinity(task: str) -> dict[str, Any]:
@@ -851,10 +859,8 @@ def _failure_policy_job() -> dict[str, Any]:
     return job
 
 
-def test_a_worker_may_create_an_executor_job_of_its_own_task(
-    cluster: Cluster, worker_token: tuple[str, str]
-) -> None:
-    assert _as_worker(cluster, worker_token[0], _executor_job()) == ""
+def test_a_worker_may_create_an_executor_job_of_its_own_task(worker: Worker) -> None:
+    assert worker.create(_executor_job()) == ""
 
 
 @pytest.mark.parametrize(
@@ -912,9 +918,9 @@ def test_a_worker_may_create_an_executor_job_of_its_own_task(
     ],
 )
 def test_a_worker_may_not_create_any_other_job(
-    cluster: Cluster, worker_token: tuple[str, str], job: dict[str, Any], message: str
+    worker: Worker, job: dict[str, Any], message: str
 ) -> None:
-    assert message in _as_worker(cluster, worker_token[0], job)
+    assert message in worker.create(job)
 
 
 @pytest.mark.parametrize(
@@ -930,11 +936,11 @@ def test_a_worker_may_not_create_any_other_job(
     ],
 )
 def test_a_worker_may_not_let_its_executor_container_restart(
-    cluster: Cluster, worker_token: tuple[str, str], container: dict[str, Any]
+    worker: Worker, container: dict[str, Any]
 ) -> None:
     # The API server keeps a container's own restart policy and rules with the
     # ContainerRestartRules feature, which the kind node version enables by default.
-    assert "run one pod once" in _as_worker(cluster, worker_token[0], _restarting_job(container))
+    assert "run one pod once" in worker.create(_restarting_job(container))
 
 
 _GPU_EXISTS = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
@@ -964,10 +970,10 @@ def _gpu_job(
 
 @pytest.mark.parametrize("toleration", [_GPU_EXISTS, _GPU_EQUAL])
 def test_a_gpu_task_of_an_entitled_project_tolerates_the_gpu_taint(
-    cluster: Cluster, gpu_worker_token: tuple[str, str], toleration: dict[str, Any]
+    gpu_worker: Worker, toleration: dict[str, Any]
 ) -> None:
     job = _gpu_job("hw-jobs-other", [toleration])
-    assert _as_worker(cluster, gpu_worker_token[0], job) == ""
+    assert gpu_worker.create(job) == ""
 
 
 @pytest.mark.parametrize(
@@ -990,28 +996,27 @@ def test_a_gpu_task_of_an_entitled_project_tolerates_the_gpu_taint(
     ],
 )
 def test_an_entitled_project_tolerates_nothing_else(
-    cluster: Cluster,
-    gpu_worker_token: tuple[str, str],
+    gpu_worker: Worker,
     tolerations: list[dict[str, Any]],
     gpus: str | None,
     message: str,
 ) -> None:
     job = _gpu_job("hw-jobs-other", tolerations, gpus)
-    assert message in _as_worker(cluster, gpu_worker_token[0], job)
+    assert message in gpu_worker.create(job)
 
 
 def test_a_project_without_the_gpu_entitlement_does_not_tolerate_the_gpu_taint(
-    cluster: Cluster, worker_token: tuple[str, str]
+    worker: Worker,
 ) -> None:
     job = _gpu_job("hw-jobs-demo", [_GPU_EXISTS])
-    assert "only GPU tasks" in _as_worker(cluster, worker_token[0], job)
+    assert "only GPU tasks" in worker.create(job)
 
 
 def test_a_gpu_task_of_an_entitled_project_selects_the_gpu_nodes(
-    cluster: Cluster, gpu_worker_token: tuple[str, str], gpu_selector: dict[str, str]
+    gpu_worker: Worker, gpu_selector: dict[str, str]
 ) -> None:
     job = _gpu_job("hw-jobs-other", [_GPU_TOLERATION], selector=gpu_selector)
-    assert _as_worker(cluster, gpu_worker_token[0], job) == ""
+    assert gpu_worker.create(job) == ""
 
 
 def other_selector(variant: str, gpu: dict[str, str]) -> dict[str, str]:
@@ -1038,22 +1043,21 @@ def other_selector(variant: str, gpu: dict[str, str]) -> dict[str, str]:
     ],
 )
 def test_an_entitled_project_selects_no_other_nodes(
-    cluster: Cluster,
-    gpu_worker_token: tuple[str, str],
+    gpu_worker: Worker,
     gpu_selector: dict[str, str],
     gpus: str | None,
     selector: str,
 ) -> None:
     tolerations = [_GPU_TOLERATION] if gpus == "1" else []
     job = _gpu_job("hw-jobs-other", tolerations, gpus, other_selector(selector, gpu_selector))
-    assert "scheduling" in _as_worker(cluster, gpu_worker_token[0], job)
+    assert "scheduling" in gpu_worker.create(job)
 
 
 def test_a_project_without_the_gpu_entitlement_does_not_select_the_gpu_nodes(
-    cluster: Cluster, worker_token: tuple[str, str], gpu_selector: dict[str, str]
+    worker: Worker, gpu_selector: dict[str, str]
 ) -> None:
     job = _gpu_job("hw-jobs-demo", [], selector=gpu_selector)
-    assert "scheduling" in _as_worker(cluster, worker_token[0], job)
+    assert "scheduling" in worker.create(job)
 
 
 def _affinity_term(job: dict[str, Any]) -> dict[str, Any]:
@@ -1063,13 +1067,11 @@ def _affinity_term(job: dict[str, Any]) -> dict[str, Any]:
     return term
 
 
-def test_a_worker_job_must_require_its_worker_node(
-    cluster: Cluster, worker_token: tuple[str, str]
-) -> None:
-    assert _as_worker(cluster, worker_token[0], _executor_job()) == ""
+def test_a_worker_job_must_require_its_worker_node(worker: Worker) -> None:
+    assert worker.create(_executor_job()) == ""
     missing = _executor_job()
     del missing["spec"]["template"]["spec"]["affinity"]
-    assert "node of their task's worker pod" in _as_worker(cluster, worker_token[0], missing)
+    assert "node of their task's worker pod" in worker.create(missing)
 
 
 @pytest.mark.parametrize(
@@ -1088,9 +1090,7 @@ def test_a_worker_job_must_require_its_worker_node(
         "preferred",
     ],
 )
-def test_a_worker_job_requires_no_other_pod_affinity(
-    cluster: Cluster, worker_token: tuple[str, str], change: str
-) -> None:
+def test_a_worker_job_requires_no_other_pod_affinity(worker: Worker, change: str) -> None:
     job = _executor_job()
     term = _affinity_term(job)
     labels = term["labelSelector"]["matchLabels"]
@@ -1120,13 +1120,11 @@ def test_a_worker_job_requires_no_other_pod_affinity(
         pod_affinity["preferredDuringSchedulingIgnoredDuringExecution"] = [
             {"weight": 1, "podAffinityTerm": copy.deepcopy(term)}
         ]
-    assert "node of their task's worker pod" in _as_worker(cluster, worker_token[0], job)
+    assert "node of their task's worker pod" in worker.create(job)
 
 
 @pytest.mark.parametrize("kind", ["nodeAffinity", "podAntiAffinity"])
-def test_a_worker_job_has_no_node_or_anti_affinity(
-    cluster: Cluster, worker_token: tuple[str, str], kind: str
-) -> None:
+def test_a_worker_job_has_no_node_or_anti_affinity(worker: Worker, kind: str) -> None:
     job = _executor_job()
     term = copy.deepcopy(_affinity_term(job))
     job["spec"]["template"]["spec"]["affinity"][kind] = (
@@ -1140,23 +1138,19 @@ def test_a_worker_job_has_no_node_or_anti_affinity(
         if kind == "nodeAffinity"
         else {"requiredDuringSchedulingIgnoredDuringExecution": [term]}
     )
-    assert "scheduling" in _as_worker(cluster, worker_token[0], job)
+    assert "scheduling" in worker.create(job)
 
 
-def test_a_worker_may_not_choose_the_selector_of_its_job(
-    cluster: Cluster, worker_token: tuple[str, str]
-) -> None:
+def test_a_worker_may_not_choose_the_selector_of_its_job(worker: Worker) -> None:
     job = _executor_job()
     labels = job["spec"]["template"]["metadata"]["labels"]
     job["spec"]["manualSelector"] = True
     job["spec"]["selector"] = {"matchLabels": labels}
-    assert "choose their selector" in _as_worker(cluster, worker_token[0], job)
+    assert "choose their selector" in worker.create(job)
 
 
-def test_a_worker_token_not_bound_to_its_pod_creates_no_job(
-    cluster: Cluster, worker_token: tuple[str, str]
-) -> None:
-    assert "task of the worker's pod" in _as_worker(cluster, worker_token[1], _executor_job())
+def test_a_worker_token_not_bound_to_its_pod_creates_no_job(worker: Worker) -> None:
+    assert "task of the worker's pod" in worker.create(_executor_job(), bound=False)
 
 
 def test_jobs_namespaces_have_a_quota(cluster: Cluster) -> None:

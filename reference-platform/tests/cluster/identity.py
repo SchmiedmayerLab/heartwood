@@ -9,6 +9,9 @@
 Requests are sent with curl from a probe pod in heartwood-sessions, the namespace of the
 Heartwood gateways. Passwords, client secrets and tokens reach curl through files in the
 probe pod, written over standard input and checked, and never on a command line.
+
+The probe reaches Keycloak at its Service. With a public keycloak.url, Keycloak names that
+host in its links and form actions, and the probe sends them to the Service instead.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ import warnings
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 from kube import PROBE_CA, Cluster
 
@@ -40,6 +43,10 @@ THIRD = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0003"
 FOURTH = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0004"
 EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token"
+# The CA certificates in the probe pods: the platform CA, which Keycloak and the platform's
+# services are verified against, and the cluster CA of the Kubernetes API server.
+PLATFORM_CA = "/etc/platform-ca/ca.crt"
+CLUSTER_CA = "/etc/cluster-ca/ca.crt"
 
 
 @contextmanager
@@ -70,12 +77,15 @@ def probe(
                     "volumeMounts": [
                         {"name": "scratch", "mountPath": "/scratch"},
                         {"name": "platform-ca", "mountPath": "/etc/platform-ca"},
+                        {"name": "cluster-ca", "mountPath": "/etc/cluster-ca"},
                     ],
                 }
             ],
             "volumes": [
                 {"name": "scratch", "emptyDir": {"medium": "Memory"}},
                 {"name": "platform-ca", "configMap": {"name": PROBE_CA}},
+                # Kubernetes publishes the cluster CA in every namespace.
+                {"name": "cluster-ca", "configMap": {"name": "kube-root-ca.crt"}},
             ],
         },
     }
@@ -134,12 +144,17 @@ def private_file(
 
 
 def curl(
-    cluster: Cluster, pod: str, *arguments: str, text_input: str = "", max_time: int = 60
+    cluster: Cluster,
+    pod: str,
+    *arguments: str,
+    text_input: str = "",
+    max_time: int = 60,
+    cacert: str = PLATFORM_CA,
 ) -> str:
     """Run curl in the probe pod and return its output.
 
     Arguments that read standard input (``@-``) read ``text_input`` from a file that
-    is written and checked first.
+    is written and checked first. The server is verified against ``cacert`` alone.
     """
     try:
         with private_file(cluster, pod, text_input) if text_input else nullcontext() as path:
@@ -159,9 +174,8 @@ def curl(
                 "--globoff",
                 "--max-time",
                 str(max_time),
-                # Keycloak is verified against the platform CA alone.
                 "--cacert",
-                "/etc/platform-ca/ca.crt",
+                cacert,
                 *arguments,
             )
     except subprocess.TimeoutExpired:
@@ -186,6 +200,7 @@ def request(
     token: str | None = None,
     body: dict[str, Any] | None = None,
     max_time: int = 60,
+    cacert: str = PLATFORM_CA,
 ) -> tuple[int, Any]:
     """Send a request, with a bearer token and a JSON body when given."""
     headers = ["Accept: application/json, text/event-stream"]
@@ -206,6 +221,7 @@ def request(
             url,
             text_input="" if body is None else json.dumps(body),
             max_time=max_time,
+            cacert=cacert,
         )
     text, _, status = output.rpartition("\n")
     try:
@@ -240,6 +256,37 @@ def researcher(subject: str) -> str:
     """Return the researcher identifier that names a subject in paths and URLs."""
     message = f"{_IDENTIFIERS['issuer']}\0{subject}".encode()
     return f"r{hmac.new(_IDENTIFIERS['key'], message, hashlib.sha256).hexdigest()[:32]}"
+
+
+def in_cluster(url: str) -> str:
+    """Return the address at which the probe reaches a URL that Keycloak named.
+
+    Keycloak names the host of the issuer in its links and form actions. With a public
+    keycloak.url, that host is served by the Gateway with a certificate that the probe does
+    not trust, so a URL at it is sent to Keycloak's Service, where the cookie jar also
+    holds Keycloak's cookies. Other URLs are returned unchanged.
+    """
+    parts = urlsplit(url)
+    public = urlsplit(_IDENTIFIERS["issuer"])
+    if (parts.scheme, parts.netloc) != (public.scheme, public.netloc):
+        return url
+    service = urlsplit(KEYCLOAK)
+    return urlunsplit((service.scheme, service.netloc, parts.path, parts.query, parts.fragment))
+
+
+def keycloak_message(page: str) -> str:
+    """Return the error or feedback text of a Keycloak page, or else its heading."""
+    found = re.findall(
+        r'<div id="kc-error-message">(.*?)</div>|<span[^>]*kc-feedback-text[^>]*>(.*?)</span>',
+        page,
+        re.DOTALL,
+    )
+    texts = [error or feedback for error, feedback in found]
+    if not texts:
+        heading = re.search(r'<h1[^>]*id="kc-page-title"[^>]*>(.*?)</h1>', page, re.DOTALL)
+        texts = [heading.group(1)] if heading else [page[:400]]
+    plain = (html.unescape(re.sub(r"<[^>]+>", " ", text)) for text in texts)
+    return "; ".join(" ".join(text.split()) for text in plain)
 
 
 def secret(cluster: Cluster, namespace: str, name: str, key: str) -> str:
@@ -316,7 +363,7 @@ def approve_device_code(
     whether Keycloak asked for the password.
     """
     cookies = ("--cookie", jar, "--cookie-jar", jar, "--location")
-    page = curl(cluster, pod, *cookies, url)
+    page = curl(cluster, pod, *cookies, in_cluster(url))
     form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
     if form is not None:
         if password is None:
@@ -327,7 +374,7 @@ def approve_device_code(
             *cookies,
             "--data",
             "@-",
-            html.unescape(form.group(1)),
+            in_cluster(html.unescape(form.group(1))),
             text_input=urlencode({"username": username, "password": password}),
         )
     # A public client asks the researcher to grant the requested scopes; the consent
@@ -341,7 +388,7 @@ def approve_device_code(
             *cookies,
             "--data",
             "@-",
-            urljoin(KEYCLOAK, html.unescape(consent.group(1))),
+            in_cluster(urljoin(KEYCLOAK, html.unescape(consent.group(1)))),
             text_input=urlencode({**fields, "accept": "Yes"}),
         )
     return form is not None
@@ -418,9 +465,15 @@ def sign_in(
         parameters["code_challenge"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
         parameters["code_challenge_method"] = "S256"
     query = urlencode(parameters)
-    page = curl(cluster, pod, "--cookie-jar", jar, f"{REALM}/auth?{query}")
+    output = curl(
+        cluster, pod, "--cookie-jar", jar, "--write-out", "\n%{http_code}", f"{REALM}/auth?{query}"
+    )
+    page, _, status_text = output.rpartition("\n")
     form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
-    assert form is not None, page[:400]
+    assert form is not None, (
+        f"Keycloak answered the sign-in of {client_id} with status {status_text} and no "
+        f"login form: {keycloak_message(page)}"
+    )
     if password is None:
         password = secret(cluster, PLATFORM, "keycloak-researchers", username)
     answer = curl(
@@ -434,7 +487,7 @@ def sign_in(
         "@-",
         "--write-out",
         "\n%{redirect_url}",
-        html.unescape(form.group(1)),
+        in_cluster(html.unescape(form.group(1))),
         text_input=urlencode({"username": username, "password": password}),
     )
     cluster.kubectl("exec", f"--namespace={SESSIONS}", pod, "--", "rm", "-f", jar)
