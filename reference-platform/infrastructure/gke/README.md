@@ -292,7 +292,7 @@ python3 reference-platform/tools/gke_deployment.py resume --project PROJECT
 ```
 
 `suspend` removes every node of the cluster and keeps the cluster, the disks of the platform's volumes, the reserved address, the load balancer and every Kubernetes object.
-While a deployment or a rollout holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
+While a deployment, a rollout, a backup or a removal holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
 It shows the project's resources with their estimated cost and the node pools it changes, and asks before it changes anything.
 It then disables autoscaling of every node pool, so the autoscaler cannot add a node to one pool while another is resized, and resizes the pools' managed instance groups to zero through Compute Engine, as the [spend limit](#spend-limit) function resizes them, because GKE's own resize of a node pool to zero has replaced the pool's node instead of removing it.
 It waits until the instance groups hold no instance, and fails when the target size of a group was raised again meanwhile.
@@ -300,7 +300,8 @@ It ends with an inventory of the project, each resource with its estimated cost,
 The cost of what stays continues: the cluster management fee, the disks, the address and the forwarding rule.
 With a [backup plan](#backup-and-restore), `suspend` pauses the plan's schedule, because a cluster without nodes takes no backup, and `resume` continues it; the spend limit function does not pause it, so backups fail until `suspend` runs, which pauses it also when no node is left, or the cluster is resumed.
 
-`resume` shows the project's resources and the estimated cost of the running deployment, and asks before it enables autoscaling of each node pool again with the bounds of the OpenTofu state.
+While a deployment, a rollout, a backup or a removal holds the platform with the [update hold](#update-hold), `resume` stops before it asks and names the holder, because it starts writers that a backup stopped.
+It shows the project's resources and the estimated cost of the running deployment, and asks before it enables autoscaling of each node pool again with the bounds of the OpenTofu state.
 The autoscaler then adds nodes for the platform's pending pods.
 When no node is ready within six minutes, the command resizes the instance groups of each pool whose lower bound is above zero, the `system` pool, to that bound.
 It waits until the platform is healthy as `deploy` does: the deployments are available, the stateful sets are rolled out, the Gateway is programmed with its load balancer at the reserved address, and a TLS handshake with the console host completes.
@@ -361,12 +362,12 @@ python3 reference-platform/tools/gke_deployment.py backup --project PROJECT
 ```
 
 `backup` takes a backup that is exact across the stores.
-While a deployment or a rollout holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
+While a deployment, a rollout, a backup or a removal holds the platform with the [update hold](#update-hold), it stops before it asks and names the holder.
 It takes the update hold itself until the platform's writers run again, so no deployment or rollout starts them while the backup is taken.
 It asks, and then stops the console, the control service, every session's gateway, the job and data services, the model proxy, Keycloak, the object store and PostgreSQL, takes a backup under the plan, checks that it succeeded and holds the Secrets and a volume of every bound claim, starts the platform again and waits until it is healthy.
 The platform is unavailable meanwhile: turns in progress end as after a [suspension](../../README.md#suspension), sessions read as stopped until their researchers launch them again, and a batch task that writes results meanwhile can fail.
 The platform also starts again when the backup fails or the command is interrupted, and the command then deletes that backup, which is not exact; when it cannot, it names the backup.
-Writers that a backup left stopped, for example when its machine stopped, are started by the next `backup`, `deploy` or `resume`.
+Writers that a backup left stopped, for example when its machine stopped, are started by the next `backup`, `deploy`, `resume` or rollout; `deploy` and a rollout start them under their hold.
 The command prints the backup's name and the time at which its retention ends.
 
 ### Restore
@@ -431,7 +432,8 @@ Backups are encrypted at rest with keys that Google manages, and Backup for GKE 
 python3 reference-platform/tools/gke_deployment.py remove --project PROJECT
 ```
 
-While a deployment or a rollout holds the platform with the [update hold](#update-hold), the command stops before it asks and names the holder.
+While a deployment, a rollout, a backup or a removal holds the platform with the [update hold](#update-hold), the command stops before it asks and names the holder.
+After the question it takes the hold itself, with its drain off, when the cluster has an installed release, and keeps it through the final backup of `--keep-backups` and the uninstallation, so no rollout starts the platform's writers again or upgrades the release meanwhile.
 It shows the project's resources with their estimated cost and asks before it deletes anything.
 It then:
 

@@ -52,9 +52,10 @@ and keeps it until the release and the record of the deployed commit are in plac
 it upgrades the release, it switches the drain on and waits until the control service
 stopped every session gateway; a gateway in which work runs is not stopped, and after 30
 minutes the command fails without changing the release. It deletes the hold when it ends.
-A hold of another deployment stops the command, and ``suspend``, ``remove`` and
-``backup`` as well. ``backup`` takes the hold itself, with its drain off, while the
-platform's writers are stopped.
+A hold of another command stops the command, and ``suspend``, ``resume``, ``remove``
+and ``backup`` as well. ``backup`` takes the hold itself, with its drain off, while the
+platform's writers are stopped, and ``remove`` through its final backup and the
+uninstallation.
 
 With ``--continuous-deployment``, ``deploy`` also installs the namespace
 ``heartwood-deployment`` with the ServiceAccount of rollout Jobs, the rights with which
@@ -449,7 +450,7 @@ class Deployment:
             variables["kubernetes_version"] = kubernetes_version
         return [item for name, value in variables.items() for item in ("-var", f"{name}={value}")]
 
-    def _cluster_kubectl(self, context: str) -> platform_backup.Kubectl:
+    def _cluster_kubectl(self, context: str | None) -> platform_backup.Kubectl:
         """Return kubectl for the cluster, as the stop and start of the writers call it."""
         return lambda *arguments: self._captured(*self._kubectl(context, *arguments))
 
@@ -915,7 +916,7 @@ class Deployment:
             expired = False
         if not expired:
             raise RolloutRefusedError(
-                f"Another deployment ({data.get('holder', 'unnamed')}) holds the platform "
+                f"Another command ({data.get('holder', 'unnamed')}) holds the platform "
                 f"for an update until {until}. When that deployment has ended, delete the "
                 f"ConfigMap {HOLD} in {NAMESPACE} and run the command again."
             )
@@ -993,7 +994,7 @@ class Deployment:
                 f"{int(HOLD_LIFETIME.total_seconds()) // 60} minutes after it was taken: {error}"
             )
 
-    def _hold_release(self, context: str, work: Path) -> str | None:
+    def _hold_release(self, context: str, work: Path, command: str = "deploy") -> str | None:
         """Take the update hold of a cluster with an installed release and return its holder.
 
         A cluster without an installed release has no gateway and no rollout, so the run
@@ -1002,7 +1003,7 @@ class Deployment:
         if (self._release(context) or {}).get("status", "") in _NOT_INSTALLED:
             self._expired_hold(context)
             return None
-        return self._take_hold(context, "deploy", work)
+        return self._take_hold(context, command, work)
 
     def _change_hold(
         self, context: str | None, holder: str, data: dict[str, str], work: Path
@@ -1623,6 +1624,9 @@ class Deployment:
                 self._prepare_cluster(context, outputs, work, backup, rendered)
                 # An upgrade of an installed release restarts the platform's services, so
                 # the gateways stop first.
+                # Writers that an interrupted backup left stopped run again before the hold
+                # ends, so no command starts them while a backup that holds the platform runs.
+                platform_backup.start_writers(self._cluster_kubectl(context))
                 if holder is not None and self._release_changes(context, files, outputs, generated):
                     self._drain(context, holder, work)
                 self._recover(context, installed)
@@ -2178,6 +2182,9 @@ class Deployment:
                     f"{registry or 'a registry of published images'}, the registry of the "
                     "installed release."
                 )
+            # The control service, which stops the gateways, may be one of the writers that
+            # an interrupted backup left stopped.
+            platform_backup.start_writers(self._cluster_kubectl(None))
             self._drain(None, holder, work)
             # A release that a removal or a first installation left unfinished is the
             # operator's to finish; a rollout never uninstalls the release.
@@ -2395,7 +2402,28 @@ class Deployment:
         stopped = self._confirm("Delete the deployment? [y/N] ")
         if stopped is not None:
             return stopped
+        with TemporaryDirectory(prefix="heartwood-gke-") as directory:
+            work = Path(directory)
+            # No rollout starts the writers of the final backup again or upgrades the
+            # release while it is uninstalled.
+            holder = self._hold_release(context, work, "remove") if context else None
+            try:
+                self._remove_from_cluster(context, cluster, plan, final)
+            finally:
+                if holder is not None:
+                    self._release_hold(context, holder, work)
+        self._streamed(
+            *self._tofu(
+                "destroy", "-input=false", "-auto-approve", "-lock-timeout=120s", *self._variables()
+            )
+        )
+        return self._removal_inventory(cluster, address)
 
+    def _remove_from_cluster(
+        self, context: str, cluster: str, plan: dict[str, Any] | None, final: bool
+    ) -> None:
+        """Settle the backup plan and remove the platform and the prerequisites."""
+        options = self.options
         # The records of an unfinished restore go first; a backup plan may not be deleted
         # while a restore plan names it.
         restore_plan = self.backups.restore_plan_name(cluster)
@@ -2438,12 +2466,10 @@ class Deployment:
             # Deleting a volume claim deletes its volume and the disk behind it.
             self._wait_for_volumes(context)
             self._streamed("bash", str(CLUSTER_SCRIPTS / "remove-prerequisites.sh"), context)
-        self._streamed(
-            *self._tofu(
-                "destroy", "-input=false", "-auto-approve", "-lock-timeout=120s", *self._variables()
-            )
-        )
 
+    def _removal_inventory(self, cluster: str, address: str) -> int:
+        """Report what the removal left, and return 1 when a resource is left."""
+        options = self.options
         found = self._inventory()
         self.out("")
         self._show_cost(found)
@@ -2699,6 +2725,8 @@ class Deployment:
         self.init()
         outputs, cluster = self._cluster()
         name, location = outputs["cluster_name"], outputs["cluster_location"]
+        # A resumption starts writers that a backup holding the platform has stopped.
+        self._expired_hold(self.credentials(outputs))
         state = json.loads(self._captured(*self._tofu("show", "-json")) or "{}")
         bounds = self._bounds(state)
         pools = {str(pool.get("name")): pool for pool in cluster.get("nodePools") or []}

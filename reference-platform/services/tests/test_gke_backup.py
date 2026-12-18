@@ -1596,6 +1596,49 @@ def test_a_removal_keeps_the_backups_after_a_final_backup(
     assert "No backup plan or backup of the deployment is left." in lines
 
 
+def test_a_removal_holds_the_platform_through_its_final_backup_and_the_uninstallation(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    held: list[bool] = []
+    kubectl, helm = deployed._kubectl, deployed._helm
+
+    def record_scale(arguments: list[str]) -> Any:  # noqa: ANN401
+        if "scale" in arguments:
+            held.append(_HOLD in deployed.config_maps)
+        return kubectl(arguments)
+
+    def record_uninstall(arguments: list[str]) -> Any:  # noqa: ANN401
+        if "uninstall" in arguments:
+            held.append(_HOLD in deployed.config_maps)
+        return helm(arguments)
+
+    deployed._kubectl = record_scale  # type: ignore[method-assign]
+    deployed._helm = record_uninstall  # type: ignore[method-assign]
+    status, lines, _ = _run(deployed, tmp_path, "remove", "--keep-backups")
+    assert status == 0
+    # The writers stop for the final backup and the release is uninstalled under the hold.
+    assert held
+    assert all(held)
+    assert any(line.startswith("Took the update hold") for line in lines)
+    assert deployed.index("create --filename") < deployed.index("scale statefulset postgresql")
+
+
+def test_a_deployment_starts_stopped_writers_before_it_releases_the_hold(
+    deployed: BackupCloud, tmp_path: Path
+) -> None:
+    context = f"gke_{_PROJECT}_{_LOCATION}_{_CLUSTER}"
+
+    def kubectl(*arguments: str) -> str:
+        return str(deployed(["kubectl", "--context", context, *arguments]).stdout)
+
+    platform_backup.stop_writers(kubectl, lambda _: None)
+    deployed.calls.clear()
+    assert _run(deployed, tmp_path, "deploy", "--backup")[0] == 0
+    started = min(i for i, call in enumerate(deployed.calls) if "--replicas=1" in call)
+    released = deployed.index("--raw=/api/v1/namespaces/heartwood-platform/configmaps/")
+    assert deployed.index("create --filename") < started < released
+
+
 def test_a_repeated_removal_takes_no_backup_of_a_cluster_without_the_platform(
     deployed: BackupCloud, tmp_path: Path
 ) -> None:
