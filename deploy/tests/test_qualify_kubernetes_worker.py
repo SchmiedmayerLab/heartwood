@@ -61,6 +61,12 @@ def qualifier(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return module
 
 
+@pytest.fixture
+def calico(qualifier: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the cluster of a run show Calico as its network plugin."""
+    monkeypatch.setattr(qualifier, "_network_plugin", lambda _cluster: "calico-node:1")
+
+
 @pytest.mark.parametrize(
     ("launch_error", "cleanup_error", "reported_error"),
     [
@@ -71,6 +77,7 @@ def qualifier(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
         pytest.param(RuntimeError, SystemExit, RuntimeError, id="exited-cleanup"),
     ],
 )
+@pytest.mark.usefixtures("calico")
 def test_failed_launch_still_deletes_the_session(
     qualifier: ModuleType,
     tmp_path: Path,
@@ -114,6 +121,7 @@ def test_failed_launch_still_deletes_the_session(
 
 
 @pytest.mark.parametrize("cases_failed", [False, True], ids=["passed-cases", "failed-cases"])
+@pytest.mark.usefixtures("calico")
 def test_interrupted_cleanup_propagates_after_running_cases(
     qualifier: ModuleType,
     tmp_path: Path,
@@ -179,6 +187,7 @@ def test_interrupted_cleanup_propagates_after_running_cases(
         pytest.param(SystemExit(2), id="events-exited"),
     ],
 )
+@pytest.mark.usefixtures("calico")
 def test_failed_gateway_wait_still_deletes_the_session(
     qualifier: ModuleType,
     tmp_path: Path,
@@ -378,6 +387,7 @@ def _attended_run(
     monkeypatch.setattr(qualifier, "_remove", remove)
     monkeypatch.setattr(qualifier.subprocess, "run", run)
     monkeypatch.setattr(qualifier, "_retain_scheduling_failures", lambda *_args: None)
+    monkeypatch.setattr(qualifier, "_network_plugin", lambda _cluster: "anetd:1")
     monkeypatch.setattr(qualifier.sys, "stdin", io.StringIO(announcement))
     arguments = _arguments(
         tmp_path, context="gke-test", attended=True, runtime_manifests=tmp_path / "inventory.json"
@@ -586,12 +596,33 @@ def test_the_cluster_record_names_the_network_plugin_that_runs(
     cluster = _RecordCluster(daemonsets)
     if plugin is None:
         with pytest.raises(RuntimeError, match="no known NetworkPolicy plugin"):
-            qualifier._cluster_record(cluster, launched)
+            qualifier._network_plugin(cluster)
         return
-    record = qualifier._cluster_record(cluster, launched)
+    assert qualifier._network_plugin(cluster) == plugin
+    record = qualifier._cluster_record(cluster, launched, plugin)
     assert record["network_plugin"] == plugin
     assert record["cluster"] == "gke-test"
     assert record["kubernetes"] == "v1.36.4-gke.1469000"
+
+
+def test_a_cluster_without_a_known_network_plugin_gets_no_session(
+    qualifier: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "images.json").write_text('{"image_references": {"controller": "test-image"}}')
+    requests: list[list[str]] = []
+
+    def output(arguments: list[str], **_options: object) -> str:
+        requests.append(arguments)
+        if arguments[3:] == ["version", "--output=json"]:
+            return _KIND_VERSION
+        assert arguments[3:5] == ["get", "daemonsets"]
+        return '{"items": [{"metadata": {"name": "kube-proxy"}}]}'
+
+    monkeypatch.setattr(qualifier, "_output", output)
+    monkeypatch.setattr(qualifier, "_launch", lambda *_args: pytest.fail("session launched"))
+    with pytest.raises(RuntimeError, match="no known NetworkPolicy plugin"):
+        qualifier.run(_arguments(tmp_path))
+    assert len(requests) == 2
 
 
 @pytest.mark.parametrize("matches", [True, False], ids=["same-image", "other-image"])

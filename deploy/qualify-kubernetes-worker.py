@@ -913,9 +913,8 @@ def _fixture_objects(
     )
 
 
-def _cluster_record(cluster: Cluster, launched: dict[str, Any]) -> dict[str, Any]:
-    """Describe the cluster and the session namespace the cases ran in."""
-    nodes = cluster.json("nodes")["items"]
+def _network_plugin(cluster: Cluster) -> str:
+    """Return the image of the cluster's NetworkPolicy plugin, which the cases rely on."""
     plugins = [
         item
         for item in cluster.json("daemonsets", "--namespace=kube-system")["items"]
@@ -923,6 +922,13 @@ def _cluster_record(cluster: Cluster, launched: dict[str, Any]) -> dict[str, Any
     ]
     if not plugins:
         raise RuntimeError("The cluster runs no known NetworkPolicy plugin")
+    image: str = plugins[0]["spec"]["template"]["spec"]["containers"][0]["image"]
+    return image
+
+
+def _cluster_record(cluster: Cluster, launched: dict[str, Any], plugin: str) -> dict[str, Any]:
+    """Describe the cluster, its network plugin and the session namespace of the cases."""
+    nodes = cluster.json("nodes")["items"]
     namespace = launched["namespace"]
     pulls = [
         {"object": event["involvedObject"]["name"], "message": event["message"]}
@@ -934,7 +940,7 @@ def _cluster_record(cluster: Cluster, launched: dict[str, Any]) -> dict[str, Any
         "kubernetes": json.loads(cluster.kubectl("version", "--output=json"))["serverVersion"][
             "gitVersion"
         ],
-        "network_plugin": plugins[0]["spec"]["template"]["spec"]["containers"][0]["image"],
+        "network_plugin": plugin,
         "nodes": [
             {
                 "name": node["metadata"]["name"],
@@ -1110,6 +1116,8 @@ def run(arguments: argparse.Namespace) -> None:
         not arguments.attended or not arguments.runtime_manifests
     ):
         raise SystemExit("A GKE cluster needs --attended and --runtime-manifests")
+    # No session is launched on a cluster that does not enforce NetworkPolicy.
+    plugin = _network_plugin(cluster)
     host = json.loads(
         _output(
             [
@@ -1224,7 +1232,7 @@ def run(arguments: argparse.Namespace) -> None:
         ).stdout
         with tarfile.open(fileobj=io.BytesIO(archive)) as retained:
             retained.extractall(output, filter="data")
-        record = _cluster_record(cluster, launched)
+        record = _cluster_record(cluster, launched, plugin)
         (output / "gateway.log").write_text(
             cluster.kubectl("logs", "--namespace", namespace, "openshell-0", "--tail=-1")
         )

@@ -1677,7 +1677,7 @@ helm --kube-context kind-heartwood --namespace heartwood-platform upgrade \
 `images` verifies the gateway build, packages the gateway image, builds the controller image and pushes both with the worker image to the registry of the kind cluster that `--cluster` names.
 It also copies the supervisor and sandbox runtime images of the OpenShell release to the cluster's registry under their digests, so the cluster pulls every image of a worker from there, and builds and pushes the symbolic link workspace and replacement worker images of the Docker qualification.
 It builds every image for `linux/amd64`, also on a host of another architecture.
-`run` selects the cluster by its `--context`, launches a session through `session.launch` with a console token of its researcher, starts the controller pod with that session's gateway ServiceAccount, runs the cases, and removes the session, the controller and launcher pods and the objects around them.
+`run` selects the cluster by its `--context`, checks that a known network plugin runs, launches a session through `session.launch` with a console token of its researcher, starts the controller pod with that session's gateway ServiceAccount, runs the cases, and removes the session, the controller and launcher pods and the objects around them; an attended run, described below, leaves the pods and objects for the GKE collector.
 The cluster record names the image of the network plugin that runs in `kube-system`: Calico (`calico-node`), Dataplane V2 (`anetd`) or Cilium.
 [Kubernetes Driver Qualification](../documentation/architecture/testing.md#kubernetes-driver-qualification) lists the cases and the evidence.
 

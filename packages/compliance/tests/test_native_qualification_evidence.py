@@ -833,6 +833,7 @@ def _start_offline_controller(
     cluster = SimpleNamespace(apply=apply, kubectl=kubectl)
     monkeypatch.setattr(runner, "Cluster", lambda _name: cluster)
     monkeypatch.setattr(runner, "_output", lambda _args: "{}")
+    monkeypatch.setattr(runner, "_network_plugin", lambda _cluster: "calico-node:1")
     monkeypatch.setattr(runner, "_provider_certificate", lambda *_args: {"ca.crt": "fixture"})
     monkeypatch.setattr(runner, "_researcher_password", lambda *_args: "fixture")
     monkeypatch.setattr(
