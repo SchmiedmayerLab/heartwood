@@ -35,7 +35,7 @@ def project_client(project: str) -> str:
 
 
 class Keycloak:
-    """Project client management in one realm."""
+    """Management of the project clients and the console client's addresses in one realm."""
 
     def __init__(
         self,
@@ -169,10 +169,11 @@ class Keycloak:
         self._change_redirect_uris(project, uri, present=False)
 
     def set_redirect_uris(
-        self, client_id: str, redirect_uri: str, post_logout_redirect_uri: str
+        self, client_id: str, *, redirect_uri: str, post_logout_redirect_uri: str
     ) -> bool:
         """Make a client's only redirect URI and post-logout redirect URI these two.
 
+        Every other redirect URI and post-logout redirect URI of the client is removed.
         Return whether the client changed. Keycloak keeps a realm it imported, so this
         brings an existing client to addresses that changed since the import.
         """

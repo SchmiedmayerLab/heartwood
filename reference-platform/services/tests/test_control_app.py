@@ -34,10 +34,12 @@ from fakes import (
 from heartwood_platform.common.kubernetes import Kubernetes
 from heartwood_platform.common.tokens import BrokeredSignIn, ResearcherTokens, ServiceTokens
 from heartwood_platform.control.__main__ import (
+    ConsoleClientSettings,
     ProjectSettings,
     SessionLimitSettings,
     Settings,
-    apply_console_client,
+    StartupWrites,
+    console_client_update,
     load_registry,
 )
 from heartwood_platform.control.administration import Administration
@@ -167,6 +169,7 @@ class Platform:
         chart_projects: tuple[ProjectSettings, ...] | None = None,
         administrators: frozenset[str] = frozenset(),
         brokered: BrokeredSignIn | None = None,
+        ready: Callable[[], bool] = lambda: True,
     ) -> None:
         self.key = SigningKey()
         self.keycloak = FakeKeycloak()
@@ -338,6 +341,7 @@ class Platform:
                 )
                 if brokered is not None
                 else None,
+                ready=ready,
             )
         )
 
@@ -742,44 +746,134 @@ def test_settings_refuse_duplicate_projects_and_invalid_values(tmp_path: Path) -
             Settings.model_validate_json(json.dumps({**settings, **change}))
 
 
-def test_console_client_update_is_retried_until_keycloak_answers() -> None:
+class _Waits(threading.Event):
+    """A stop event that records each wait and never stops."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waits: list[float] = []
+
+    def wait(self, timeout: float | None = None) -> bool:
+        assert timeout is not None
+        self.waits.append(timeout)
+        return False
+
+
+def test_startup_writes_are_retried_with_growing_waits_until_keycloak_answers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    refused = httpx.HTTPStatusError(
+        "refused",
+        request=httpx.Request("PUT", "https://keycloak.example.test/"),
+        response=httpx.Response(403),
+    )
     outcomes: list[Exception | bool] = [
         httpx.ConnectError("keycloak is starting"),
         LookupError("heartwood-console"),
+        refused,
+        RuntimeError("unexpected"),
+        refused,
         True,
     ]
-    waits: list[float] = []
 
-    def apply() -> bool:
+    def write() -> bool:
         outcome = outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
 
-    class Stopped(threading.Event):
-        def wait(self, timeout: float | None = None) -> bool:
-            assert timeout is not None
-            waits.append(timeout)
-            return False
-
-    apply_console_client(apply, 10.0, Stopped())
+    startup = StartupWrites(write, first_wait=5.0, longest_wait=30.0)
+    stopped = _Waits()
+    startup.run(stopped)
 
     assert outcomes == []
-    assert waits == [10.0, 10.0]
+    assert stopped.waits == [5.0, 10.0, 20.0, 30.0, 30.0]
+    assert startup.ready.is_set()
+    warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert "failed with HTTPStatusError 403;" in warnings[2]
+    assert "failed with RuntimeError;" in warnings[3]
 
 
-def test_console_client_update_ends_when_the_service_stops() -> None:
+def test_startup_writes_end_unready_when_the_service_stops() -> None:
     calls: list[None] = []
 
-    def apply() -> bool:
+    def write() -> bool:
         calls.append(None)
         raise httpx.ConnectError("keycloak is starting")
 
     stopped = threading.Event()
     stopped.set()
-    apply_console_client(apply, 10.0, stopped)
+    startup = StartupWrites(write)
+    startup.run(stopped)
 
     assert len(calls) == 1
+    assert not startup.ready.is_set()
+
+
+def test_console_client_update_writes_the_configured_addresses_into_keycloak() -> None:
+    server = FakeKeycloak()
+    server.clients["uuid-console"] = {
+        "id": "uuid-console",
+        "clientId": "heartwood-console",
+        "redirectUris": ["https://console.old.example.test/oauth/callback"],
+        "attributes": {"post.logout.redirect.uris": "https://console.old.example.test/"},
+    }
+    keycloak = Keycloak(server.client(), "heartwood", "heartwood-control", lambda: server.secret)
+    settings = ConsoleClientSettings(
+        client_id="heartwood-console",
+        redirect_uri="https://console.new.example.test/oauth/callback",
+        post_logout_redirect_uri="https://console.new.example.test/",
+    )
+
+    write = console_client_update(keycloak, settings)
+
+    assert write()
+    client = server.by_client_id("heartwood-console")
+    assert client["redirectUris"] == ["https://console.new.example.test/oauth/callback"]
+    assert client["attributes"] == {
+        "post.logout.redirect.uris": "https://console.new.example.test/"
+    }
+    assert not write()
+
+
+@pytest.mark.parametrize(
+    ("redirect_uri", "post_logout_redirect_uri"),
+    [
+        ("http://console.example.test/oauth/callback", "https://console.example.test/"),
+        ("https://*.example.test/oauth/callback", "https://console.example.test/"),
+        ("https://user@console.example.test/oauth/callback", "https://console.example.test/"),
+        ("https://console.example.test:8443/oauth/callback", "https://console.example.test/"),
+        ("https://console.example.test/oauth/callback?x=1", "https://console.example.test/"),
+        ("https://console.example.test/oauth/callback#x", "https://console.example.test/"),
+        ("https://console.example.test/oauth/callback/*", "https://console.example.test/"),
+        ("https://console.example.test/other", "https://console.example.test/"),
+        ("https://console.example.test/oauth/callback", "https://console.example.test/*"),
+        ("https://console.example.test/oauth/callback", "https://console.example.test/?x"),
+        ("https://console.example.test/oauth/callback", "https://console.example.test"),
+        ("https://console.example.test/oauth/callback", "https://other.example.test/"),
+        ("https://Console.example.test/oauth/callback", "https://Console.example.test/"),
+        ("https://console/oauth/callback", "https://console/"),
+    ],
+)
+def test_console_client_settings_refuse_other_addresses(
+    redirect_uri: str, post_logout_redirect_uri: str
+) -> None:
+    with pytest.raises(ValueError, match="validation error"):
+        ConsoleClientSettings(
+            client_id="heartwood-console",
+            redirect_uri=redirect_uri,
+            post_logout_redirect_uri=post_logout_redirect_uri,
+        )
+
+
+def test_the_service_is_unready_until_the_startup_writes_succeeded(tmp_path: Path) -> None:
+    ready = threading.Event()
+    platform = Platform(tmp_path, ready=ready.is_set)
+
+    starting = platform.client.get("/healthz")
+    assert (starting.status_code, starting.json()) == (503, {"status": "starting"})
+    ready.set()
+    assert platform.client.get("/healthz").json() == {"status": "ok"}
 
 
 def test_deletion_during_a_launch_waits_and_then_removes_everything(tmp_path: Path) -> None:

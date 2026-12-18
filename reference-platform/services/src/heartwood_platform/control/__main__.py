@@ -96,12 +96,26 @@ class KeycloakSettings(_Settings):
     client_secret_file: Path
 
 
+# A lowercase DNS name with at least two labels, as the chart accepts for console.host.
+_HOST = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+"
+
+
 class ConsoleClientSettings(_Settings):
-    """The Keycloak client of the platform console and its addresses on the console's host."""
+    """The Keycloak client of the platform console and its addresses on the console's host.
+
+    Both addresses name the same host, without a port, user information, query or
+    fragment, so the client accepts the console's callback and front page and nothing else.
+    """
 
     client_id: str = Field(min_length=1)
-    redirect_uri: str = Field(pattern=r"^https://[^/\s]+/\S*$")
-    post_logout_redirect_uri: str = Field(pattern=r"^https://[^/\s]+/\S*$")
+    redirect_uri: str = Field(pattern=rf"^https://{_HOST}/oauth/callback$")
+    post_logout_redirect_uri: str = Field(pattern=rf"^https://{_HOST}/$")
+
+    @model_validator(mode="after")
+    def _one_host(self) -> Self:
+        if urlsplit(self.redirect_uri).netloc != urlsplit(self.post_logout_redirect_uri).netloc:
+            raise ValueError("the console client's addresses name different hosts")
+        return self
 
 
 class IdentityProviderSettings(_Settings):
@@ -123,9 +137,10 @@ class IdentityProviderSettings(_Settings):
 
 
 _LONGEST_SESSION_SECONDS = 27 * 86_400
-# How long the service waits before it writes the console client's redirect URIs again
-# after a failure.
-_CONSOLE_CLIENT_RETRY_SECONDS = 10.0
+# After a failed write of the console client's redirect URIs, the service waits this long,
+# twice as long after each further failure, up to the longest wait.
+_CONSOLE_CLIENT_FIRST_RETRY_SECONDS = 5.0
+_CONSOLE_CLIENT_LONGEST_RETRY_SECONDS = 120.0
 
 
 class SessionLimitSettings(_Settings):
@@ -523,13 +538,75 @@ def _activity_client(settings: ActivityClientSettings, ca_file: Path) -> httpx.C
     return httpx.Client(verify=context, timeout=5)
 
 
+def console_client_update(
+    keycloak: Keycloak, settings: ConsoleClientSettings
+) -> Callable[[], bool]:
+    """Return the write of the configured redirect URIs into the console client."""
+    return lambda: keycloak.set_redirect_uris(
+        settings.client_id,
+        redirect_uri=settings.redirect_uri,
+        post_logout_redirect_uri=settings.post_logout_redirect_uri,
+    )
+
+
+class StartupWrites:
+    """The writes into Keycloak that the service makes at its start before it is ready.
+
+    Keycloak imports the realm only when it does not exist, so after a change of the
+    console's host the existing client still names the earlier host until ``run`` writes
+    the configured addresses. Keycloak may still be starting, as after an upgrade that
+    restarts it too, so ``run`` tries again after a failure, waiting longer each time.
+    ``ready`` is set once the writes succeeded, and the service reports itself ready only
+    then, so a rollout that cannot write them does not finish.
+    """
+
+    def __init__(
+        self,
+        write: Callable[[], bool],
+        first_wait: float = _CONSOLE_CLIENT_FIRST_RETRY_SECONDS,
+        longest_wait: float = _CONSOLE_CLIENT_LONGEST_RETRY_SECONDS,
+    ) -> None:
+        """Make ``write``, which returns whether it changed the client."""
+        self._write = write
+        self._first_wait = first_wait
+        self._longest_wait = longest_wait
+        self.ready = threading.Event()
+
+    def run(self, stopped: threading.Event) -> None:
+        """Write until it succeeds or ``stopped`` is set."""
+        wait = self._first_wait
+        while True:
+            try:
+                if self._write():
+                    _LOGGER.info("the console client's redirect URIs are updated")
+                self.ready.set()
+                return
+            # Any failure, so that the thread does not end before the writes succeeded.
+            except Exception as error:
+                status = (
+                    f" {error.response.status_code}"
+                    if isinstance(error, httpx.HTTPStatusError)
+                    else ""
+                )
+                _LOGGER.warning(
+                    "writing the console client's redirect URIs failed with %s%s;"
+                    " it is retried in %.0f seconds",
+                    type(error).__name__,
+                    status,
+                    wait,
+                )
+            if stopped.wait(wait):
+                return
+            wait = min(wait * 2, self._longest_wait)
+
+
 def build(
     settings: Settings, kubernetes: Kubernetes
-) -> tuple[Starlette, GatewayCuller, Callable[[], bool]]:
+) -> tuple[Starlette, GatewayCuller, StartupWrites]:
     """Assemble the application and its background work from its configuration.
 
-    The background work is the culler of the gateways it runs and the update of the
-    console client's redirect URIs.
+    The background work is the culler of the gateways it runs and the writes into
+    Keycloak that the service makes at its start.
     """
     ledger = Ledger(settings.database, settings.synthetic_prices.denomination)
     provider = settings.identity_provider
@@ -697,6 +774,7 @@ def build(
             lifetime=timedelta(hours=settings.requests.lifetime_hours),
         ),
     )
+    startup = StartupWrites(console_client_update(keycloak, settings.console))
     application = create_app(
         launches,
         ResearcherTokens(
@@ -744,6 +822,7 @@ def build(
         )
         if provider is not None
         else None,
+        ready=startup.ready.is_set,
     )
     culler = GatewayCuller(
         gateways,
@@ -757,37 +836,7 @@ def build(
         launched=launches.launched_at,
         update_drain=update_hold.draining,
     )
-    console = settings.console
-    return (
-        application,
-        culler,
-        lambda: keycloak.set_redirect_uris(
-            console.client_id, console.redirect_uri, console.post_logout_redirect_uri
-        ),
-    )
-
-
-def apply_console_client(
-    apply: Callable[[], bool], interval: float, stopped: threading.Event
-) -> None:
-    """Write the console client's redirect URIs into Keycloak, retrying until it succeeds.
-
-    Keycloak imports the realm only when it does not exist, so after a change of the
-    console's host the existing client still names the earlier host until this update.
-    Keycloak may still be starting, as after an upgrade that restarts it too.
-    """
-    while True:
-        try:
-            if apply():
-                _LOGGER.info("the console client's redirect URIs are updated")
-            return
-        except (httpx.HTTPError, LookupError) as error:
-            _LOGGER.warning(
-                "the console client's redirect URIs are not written yet and are retried: %s",
-                type(error).__name__,
-            )
-        if stopped.wait(interval):
-            return
+    return application, culler, startup
 
 
 def main() -> None:
@@ -795,11 +844,11 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     logging.getLogger("uvicorn.access").addFilter(access_without_query)
     settings = Settings.model_validate_json(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    application, culler, console_client = build(settings, Kubernetes(in_cluster_client()))
+    application, culler, startup = build(settings, Kubernetes(in_cluster_client()))
     threading.Thread(
-        target=apply_console_client,
-        args=(console_client, _CONSOLE_CLIENT_RETRY_SECONDS, threading.Event()),
-        name="console-client",
+        target=startup.run,
+        args=(threading.Event(),),
+        name="startup-writes",
         daemon=True,
     ).start()
     threading.Thread(

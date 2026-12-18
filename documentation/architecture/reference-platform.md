@@ -167,6 +167,7 @@ Researchers receive no Kubernetes API access.
 - Platform services never forward a researcher's token; they call each other with their own tokens and pass the researcher and project as data.
 - Each project has one confidential Keycloak client, `hw-proj-<project>`, whose secret the control service writes into the Secret of each member's session; only the gateway pod's init container mounts that Secret.
 - The control service holds the Keycloak role `manage-clients` and the LiteLLM master key, and no component keeps a standing Keycloak administrator.
+  With that role it also writes the redirect URIs of the current console host into the client `heartwood-console` at each start, because Keycloak keeps the realm it imported at the first start.
 - Each session has its own LiteLLM worker key, held in the OpenShell provider store of its session and encrypted with a per-session key-encryption key; the control service keeps only its hash.
 - The data service and the job service hold their own object store accounts; copy pods and Funnel workers receive only presigned URLs for single objects, executor pods receive no URL and no network, and the Mountpoint driver holds the dataset reader account outside the worker pod.
 - Helm generates the chart's credentials and the platform CA at the first installation and keeps them on upgrades; the platform CA signs the serving certificates of the platform's HTTPS services.

@@ -161,8 +161,8 @@ def test_console_client_takes_the_redirect_uris_of_a_new_host(server: FakeKeyclo
 
     changed = keycloak.set_redirect_uris(
         "heartwood-console",
-        "https://console.new.example.test/oauth/callback",
-        "https://console.new.example.test/",
+        redirect_uri="https://console.new.example.test/oauth/callback",
+        post_logout_redirect_uri="https://console.new.example.test/",
     )
 
     assert changed
@@ -186,8 +186,8 @@ def test_console_client_with_the_configured_redirect_uris_is_not_written(
 
     changed = keycloak.set_redirect_uris(
         "heartwood-console",
-        "https://console.example.test/oauth/callback",
-        "https://console.example.test/",
+        redirect_uri="https://console.example.test/oauth/callback",
+        post_logout_redirect_uri="https://console.example.test/",
     )
 
     assert not changed
@@ -197,5 +197,7 @@ def test_console_client_with_the_configured_redirect_uris_is_not_written(
 def test_redirect_uris_of_a_missing_client_raise(server: FakeKeycloak) -> None:
     with pytest.raises(LookupError):
         _keycloak(server).set_redirect_uris(
-            "heartwood-console", "https://c.example.test/oauth/callback", "https://c.example.test/"
+            "heartwood-console",
+            redirect_uri="https://c.example.test/oauth/callback",
+            post_logout_redirect_uri="https://c.example.test/",
         )
