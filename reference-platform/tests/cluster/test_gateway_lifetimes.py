@@ -394,10 +394,20 @@ def _launching(gateway: Gateway) -> Iterator[None]:
     done = threading.Event()
     answers: list[tuple[int, Any]] = []
 
+    def relaunch() -> tuple[int, Any]:
+        # A launch's review names the gateway pod, so a pod that changed before the
+        # confirmation makes the review stale, and the launch is reviewed once more.
+        status, answer = gateway.operation("session.launch")
+        if status == 409:
+            status, answer = gateway.operation("session.launch")
+        return status, answer
+
     def repeat() -> None:
         while not done.wait(_RELAUNCH_SECONDS):
             try:
-                answers.append(gateway.operation("session.launch"))
+                # The repeats begin once the first launch created the pod.
+                if gateway.pod_object() is not None:
+                    answers.append(relaunch())
             # Recorded, because an exception in this thread would not fail the test.
             except Exception as error:
                 answers.append((0, f"{type(error).__name__}: {error}"))
