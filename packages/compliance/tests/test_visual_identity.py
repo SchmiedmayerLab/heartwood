@@ -57,7 +57,7 @@ def test_documentation_readme_and_browser_use_the_generated_mark() -> None:
 
 
 def test_shared_color_tokens_govern_the_browser_and_documentation() -> None:
-    browser = _read("packages/webui/src/styles.css")
+    browser = _read("packages/webui/src/foundation.css")
     documentation = _read("documentation/stylesheets/extra.css")
 
     for value in (
