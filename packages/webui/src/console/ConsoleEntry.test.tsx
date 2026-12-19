@@ -7,6 +7,7 @@
  */
 
 import { fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { requestPath } from "../test/projectionFixture";
 import {
@@ -98,6 +99,32 @@ describe("ConsoleEntry", () => {
       "Opening the sign-in.",
     );
     expect(screen.queryByRole("heading", { name: "Not Signed In" })).toBeNull();
+  });
+
+  it("starts one sign-in when strict mode runs the session check twice", async () => {
+    const assign = stubNavigation();
+    mockFetch(answer(401, {}), answer(401, {}));
+    render(
+      <StrictMode>
+        <ConsoleEntry />
+      </StrictMode>,
+    );
+    await vi.waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps a failed sign-in's notice when strict mode runs the check twice", async () => {
+    window.history.replaceState(null, "", "/?sign-in=failed");
+    mockFetch(answer(401, {}), answer(401, {}));
+    render(
+      <StrictMode>
+        <ConsoleEntry />
+      </StrictMode>,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The sign-in did not complete.",
+    );
+    await vi.waitFor(() => expect(window.location.search).toBe(""));
   });
 
   it("stays signed out after a sign-out in this browser", async () => {

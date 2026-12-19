@@ -56,17 +56,16 @@ const repeatedNotice: Notice = {
 };
 
 /**
- * Read and remove the outcome that the sign-in callback adds to the address. A page
- * with an outcome never starts a sign-in by itself, so a failed one cannot repeat.
+ * Read the outcome that the sign-in callback adds to the address. A page with an
+ * outcome never starts a sign-in by itself, so a failed one cannot repeat.
  */
-const takeCallbackOutcome = (): {
+const readCallbackOutcome = (): {
   returned: boolean;
   notice: Notice | null;
 } => {
   const parameters = new URLSearchParams(window.location.search);
   const outcome = parameters.get("sign-in");
   if (outcome === null) return { returned: false, notice: null };
-  window.history.replaceState(null, "", "/");
   return { returned: true, notice: callbackNotices[outcome] ?? null };
 };
 
@@ -149,7 +148,9 @@ export const ConsoleEntry = () => {
   }, [signedOutBySignOut, state.kind]);
 
   useEffect(() => {
-    const callback = takeCallbackOutcome();
+    // The address keeps the outcome until the page acts on it, so an effect that runs
+    // again, as in React's strict mode, reads the same outcome.
+    const callback = readCallbackOutcome();
     const subscription = { active: true };
     void (async () => {
       let next: ConsoleState;
@@ -169,21 +170,24 @@ export const ConsoleEntry = () => {
         } else if (response.status === 401 && callback.returned) {
           next = { kind: "signed-out", notice: callback.notice };
         } else if (response.status === 401) {
-          const automatic = beginAutomaticSignIn();
-          next =
-            automatic === "started" ?
-              { kind: "redirecting" }
-            : {
-                kind: "signed-out",
-                notice: automatic === "repeated" ? repeatedNotice : null,
-              };
+          next = { kind: "redirecting" };
         } else {
           next = { kind: "unavailable" };
         }
       } catch {
         next = { kind: "unavailable" };
       }
+      // Only the effect that is still current records an attempt and acts.
       if (!subscription.active) return;
+      if (callback.returned) window.history.replaceState(null, "", "/");
+      if (next.kind === "redirecting") {
+        const automatic = beginAutomaticSignIn();
+        if (automatic !== "started")
+          next = {
+            kind: "signed-out",
+            notice: automatic === "repeated" ? repeatedNotice : null,
+          };
+      }
       setState(next);
       if (next.kind === "redirecting") window.location.assign(signInPath);
     })();
