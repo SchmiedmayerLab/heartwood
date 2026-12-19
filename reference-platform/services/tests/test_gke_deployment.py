@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import signal
@@ -155,6 +156,13 @@ class FakeCloud:
         self.sizes_reported = True
         # A pool that reports no instance group, while its instances still run.
         self.ungrouped_pool = ""
+        # What helm template renders before the question.
+        self.rendered = "kind: Synthetic\n"
+        # The latest version of each secret in Secret Manager, the data of each Secret in
+        # heartwood-platform, and the standard input of every command that received one.
+        self.manager_secrets: dict[str, str] = {}
+        self.secrets: dict[str, dict[str, str]] = {}
+        self.inputs: list[str] = []
 
     def handshake(self, address: str, host: str, verify: bool) -> str:
         """Answer a TLS handshake with the data plane once its load balancer exists."""
@@ -168,12 +176,16 @@ class FakeCloud:
 
     # Dispatch.
 
-    def __call__(self, arguments: list[str]) -> Any:  # noqa: ANN401
+    def __call__(self, arguments: list[str], text_input: str | None = None) -> Any:  # noqa: ANN401
         self.calls.append(arguments)
         joined = " ".join(arguments)
+        if text_input is not None:
+            self.inputs.append(text_input)
         for key, result in self.failures.items():
             if key in joined:
                 return result
+        if text_input is not None:
+            return self._kubectl_input(arguments, text_input)
         handler = {
             "tofu": self._tofu,
             "gcloud": self._gcloud,
@@ -342,6 +354,13 @@ class FakeCloud:
             return _ok(json.dumps(self._clusters()))
         if command.startswith("logging read"):
             return _fail("denied")
+        if command == "secrets versions access":
+            assert arguments[3] == "latest"
+            assert _flag(arguments, "project") == _PROJECT
+            found = self.manager_secrets.get(_flag(arguments, "secret"))
+            if found is None:
+                return _fail("ERROR: (gcloud.secrets.versions.access) NOT_FOUND: Secret not found")
+            return _ok(found)
         listed = {
             "compute instances list": self._instances,
             "compute disks list": self._disks,
@@ -468,8 +487,30 @@ class FakeCloud:
         self.config_maps[key] = document
         return _ok()
 
+    def _kubectl_input(self, arguments: list[str], text_input: str) -> Any:  # noqa: ANN401
+        """Apply the Secret that a deployment sends on the standard input."""
+        assert arguments[:3] == ["kubectl", "--context", _CONTEXT]
+        assert arguments[3:] == [
+            "apply",
+            "--server-side",
+            "--force-conflicts",
+            "--field-manager=heartwood-gke-deployment",
+            "--filename=-",
+        ]
+        # The namespace exists before the Secret.
+        assert "heartwood-platform" in self.namespaces
+        document = json.loads(text_input)
+        assert document["kind"] == "Secret"
+        assert document["metadata"]["namespace"] == "heartwood-platform"
+        self.secrets[document["metadata"]["name"]] = document["data"]
+        return _ok(f"secret/{document['metadata']['name']} serverside-applied\n")
+
     def _manifest(self, verb: str, rest: list[str]) -> Any:  # noqa: ANN401
         document = json.loads(Path(_flag(rest, "filename")).read_text())
+        if document["kind"] == "Namespace":
+            assert verb == "apply"
+            self.namespaces.add(document["metadata"]["name"])
+            return _ok()
         if document["kind"] == "ConfigMap":
             return self._config_map(verb, document)
         if document["kind"] == "ClusterRoleBinding":
@@ -610,6 +651,13 @@ class FakeCloud:
             return _ok()
         if "rollout status" in joined:
             return _ok()
+        if rest[1:3] == ["get", "secret"]:
+            assert rest[0] == "--namespace=heartwood-platform"
+            assert rest[4] == "--ignore-not-found"
+            assert rest[5].startswith("--output=go-template=")
+            # The template prints a marker and never the value.
+            found = self.secrets.get(rest[3])
+            return _ok("present" if found and found.get("client-secret") else "")
         if rest[:2] == ["get", "persistentvolumes"]:
             items = [{"metadata": {"name": f"pvc-{i}"}} for i in range(self.volumes)]
             return _ok(json.dumps({"items": items}))
@@ -626,7 +674,7 @@ class FakeCloud:
         if arguments[0] == "template":
             # The render before the question needs no cluster.
             assert "--kube-context" not in arguments
-            return _ok("kind: Synthetic\n")
+            return _ok(self.rendered)
         if self.in_cluster:
             assert "--kube-context" not in arguments
             arguments = ["--kube-context", _CONTEXT, *arguments]
@@ -764,6 +812,7 @@ def _run(
         control_plane_allowlist=tuple(getattr(arguments, "control_plane_allowlist", [])),
         continuous_deployment=getattr(arguments, "continuous_deployment", False),
         qualification=getattr(arguments, "qualification", False),
+        provider_client_secret=getattr(arguments, "provider_client_secret", None) or "",
     )
     lines: list[str] = []
     prompt = Prompt(answer, cloud.calls)
@@ -771,6 +820,7 @@ def _run(
         options,
         cloud,
         cloud,
+        feed=cloud,
         ask=prompt,
         out=lines.append,
         sleep=lambda _: None,
@@ -1030,6 +1080,180 @@ def test_main_reports_a_failed_step_and_that_the_command_can_continue(
     error = capsys.readouterr().err
     assert "tofu plan failed" in error
     assert "can be run again" in error
+
+
+# The Keycloak pod's vault volume as the chart renders it with an identity provider.
+_VAULT = """        - name: vault
+          secret:
+            secretName: synthetic-sign-in
+            defaultMode: 0440
+"""
+_SECRET_ID = "synthetic-client-secret"
+_CLIENT_SECRET = "synthetic-value-7f3a9c"
+
+
+def _provider_cloud() -> FakeCloud:
+    cloud = FakeCloud()
+    cloud.rendered = f"kind: Synthetic\n{_VAULT}"
+    # Written with echo, so with a trailing newline.
+    cloud.manager_secrets[_SECRET_ID] = f"{_CLIENT_SECRET}\n"
+    return cloud
+
+
+def _stored(cloud: FakeCloud) -> str:
+    return base64.b64decode(cloud.secrets["synthetic-sign-in"]["client-secret"]).decode()
+
+
+def test_the_client_secret_name_is_read_from_the_rendered_chart() -> None:
+    from test_chart import _TEMPLATE
+
+    provider = Path(__file__).parent / "fixtures" / "identity-provider.yaml"
+    rendered = subprocess.run(
+        [*_TEMPLATE, "--values", str(provider)], check=True, capture_output=True, text=True
+    ).stdout
+    assert gke_deployment._client_secret_name(rendered) == "example-identity-provider"
+    plain = subprocess.run(_TEMPLATE, check=True, capture_output=True, text=True).stdout
+    assert gke_deployment._client_secret_name(plain) == ""
+
+
+def test_a_first_deploy_writes_the_client_secret_from_secret_manager(tmp_path: Path) -> None:
+    cloud = _provider_cloud()
+    status, lines, prompt = _run(cloud, tmp_path, "deploy", "--provider-client-secret", _SECRET_ID)
+    assert status == 0
+    assert _stored(cloud) == _CLIENT_SECRET
+    # The secret is read before the question, so a missing one stops before any change,
+    # and written once the cluster and the namespace exist, before the chart.
+    read = cloud.index("secrets versions access latest")
+    written = cloud.index("--filename=-")
+    assert read < prompt.positions[0] <= cloud.index("apply -input")
+    assert cloud.index("apply -input") < cloud.index("check-node-requirements.sh") < written
+    assert written < cloud.index("upgrade --install heartwood-platform")
+    assert _flag(cloud.calls[read], "secret") == _SECRET_ID
+    # The value reaches kubectl only on its standard input, and no output names it.
+    assert len(cloud.inputs) == 1
+    assert (
+        _CLIENT_SECRET
+        in base64.b64decode(json.loads(cloud.inputs[0])["data"]["client-secret"]).decode()
+    )
+    assert not any(_CLIENT_SECRET in item for call in cloud.calls for item in call)
+    assert not any(_CLIENT_SECRET in line for line in lines)
+
+
+def test_a_rerun_writes_the_same_client_secret_and_changes_nothing_else(tmp_path: Path) -> None:
+    cloud = _provider_cloud()
+    assert _run(cloud, tmp_path, "deploy", "--provider-client-secret", _SECRET_ID)[0] == 0
+    revisions = len(cloud.release)
+    status, lines, prompt = _run(cloud, tmp_path, "deploy", "--provider-client-secret", _SECRET_ID)
+    assert status == 0
+    assert not prompt.questions
+    assert len(cloud.release) == revisions
+    assert _stored(cloud) == _CLIENT_SECRET
+    assert len(cloud.inputs) == 2
+    assert any(line.startswith("No changes") for line in lines)
+
+
+def test_a_provider_without_its_secret_stops_before_the_chart(tmp_path: Path) -> None:
+    cloud = _provider_cloud()
+    with pytest.raises(gke_project.SetupError) as raised:
+        _run(cloud, tmp_path, "deploy")
+    message = str(raised.value)
+    assert "synthetic-sign-in" in message
+    assert "--provider-client-secret" in message
+    assert "Provider Registration" in message
+    # The infrastructure stays, and no chart is installed and no secret read.
+    assert cloud.applied
+    assert not any("upgrade" in call for call in cloud.commands("helm"))
+    assert not any("secrets" in call for call in cloud.commands("gcloud"))
+    assert _HOLD not in cloud.config_maps
+    # A rerun with the option continues.
+    assert _run(cloud, tmp_path, "deploy", "--provider-client-secret", _SECRET_ID)[0] == 0
+    assert _stored(cloud) == _CLIENT_SECRET
+
+
+def test_a_provider_whose_secret_exists_needs_no_option(tmp_path: Path) -> None:
+    cloud = _provider_cloud()
+    cloud.secrets["synthetic-sign-in"] = {"client-secret": "c3ludGhldGlj"}
+    status, _, _ = _run(cloud, tmp_path, "deploy")
+    assert status == 0
+    assert cloud.secrets["synthetic-sign-in"] == {"client-secret": "c3ludGhldGlj"}
+    assert not cloud.inputs
+    assert not any("secrets" in call for call in cloud.commands("gcloud"))
+
+
+def test_a_secret_without_the_client_secret_key_counts_as_missing(tmp_path: Path) -> None:
+    cloud = _provider_cloud()
+    cloud.secrets["synthetic-sign-in"] = {"other": "c3ludGhldGlj"}
+    with pytest.raises(gke_project.SetupError, match="synthetic-sign-in"):
+        _run(cloud, tmp_path, "deploy")
+    assert not any("upgrade" in call for call in cloud.commands("helm"))
+
+
+def test_the_option_without_an_identity_provider_stops_before_any_change(
+    tmp_path: Path,
+) -> None:
+    cloud = FakeCloud()
+    cloud.manager_secrets[_SECRET_ID] = _CLIENT_SECRET
+    with pytest.raises(gke_project.SetupError, match="needs an identity provider"):
+        _run(cloud, tmp_path, "deploy", "--provider-client-secret", _SECRET_ID)
+    assert not cloud.applied
+    assert not any("secrets" in call for call in cloud.commands("gcloud"))
+
+
+@pytest.mark.parametrize("value", ["", "\n"])
+def test_an_empty_client_secret_stops_before_any_change(tmp_path: Path, value: str) -> None:
+    cloud = _provider_cloud()
+    cloud.manager_secrets[_SECRET_ID] = value
+    with pytest.raises(gke_project.SetupError, match="is empty"):
+        _run(cloud, tmp_path, "deploy", "--provider-client-secret", _SECRET_ID)
+    assert not cloud.applied
+
+
+def test_an_unreadable_secret_stops_before_any_change(tmp_path: Path) -> None:
+    cloud = _provider_cloud()
+    with pytest.raises(gke_project.SetupError, match="NOT_FOUND"):
+        _run(cloud, tmp_path, "deploy", "--provider-client-secret", "another-secret")
+    assert not cloud.applied
+
+
+def test_a_secret_id_that_secret_manager_refuses_is_refused(tmp_path: Path) -> None:
+    images = tmp_path / "images.yaml"
+    images.write_text("images: {}\n")
+    with pytest.raises(SystemExit):
+        gke_deployment.parse(
+            [
+                "deploy",
+                "--project",
+                _PROJECT,
+                "--images",
+                str(images),
+                "--provider-client-secret",
+                "projects/x/secrets/y",
+            ]
+        )
+
+
+def test_main_never_shows_the_client_secret_also_when_kubectl_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud = _provider_cloud()
+    encoded = base64.b64encode(_CLIENT_SECRET.encode()).decode()
+    images = tmp_path / "images.yaml"
+    images.write_text("images: {}\n")
+    argv = ["deploy", "--project", _PROJECT, "--images", str(images), "--yes"]
+    argv += ["--provider-client-secret", _SECRET_ID]
+    run = {"run": cloud, "stream": cloud, "feed": cloud, "handshake": cloud.handshake}
+    # An error that quotes the manifest shows neither the value nor its encoding.
+    cloud.failures["--filename=-"] = _fail(f'error: invalid "{encoded}" and "{_CLIENT_SECRET}"')
+    assert gke_deployment.main(argv, sleep=lambda _: None, **run) == 1
+    failed = capsys.readouterr()
+    assert "kubectl apply of the Secret synthetic-sign-in failed" in failed.err
+    del cloud.failures["--filename=-"]
+    assert gke_deployment.main(argv, sleep=lambda _: None, **run) == 0
+    succeeded = capsys.readouterr()
+    assert _stored(cloud) == _CLIENT_SECRET
+    for output in (failed.out, failed.err, succeeded.out, succeeded.err):
+        assert _CLIENT_SECRET not in output
+        assert encoded not in output
 
 
 def test_a_dns_zone_adds_records_certificate_and_public_hosts(tmp_path: Path) -> None:

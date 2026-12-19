@@ -32,16 +32,17 @@ python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
 `--control-plane-allowlist CIDR` names an IPv4 address range that may connect to the address of the Kubernetes API, as [Control Plane Access](#control-plane-access) describes; it can be given more than once.
 `--continuous-deployment` installs what [rollouts](#rollout) from the project's deployment function need.
 `--qualification` lets the identity of the [GKE qualification](#gke-qualification-from-github) administer the cluster.
+`--provider-client-secret SECRET` provides the client secret of an [institutional sign-in](../../README.md#institutional-sign-in) from the secret `SECRET` in the project's Secret Manager, as [Identity Provider Client Secret](#identity-provider-client-secret) describes.
 
 The command:
 
 1. initializes OpenTofu with the state bucket `gs://PROJECT-heartwood-state`, from which another machine can continue, and plans this configuration; the state lies at the bucket's root, or under the object prefix given with `--state-prefix`;
-2. renders the chart with all values, with a stand-in pod range before the first apply, and stops when the chart refuses them;
+2. renders the chart with all values, with a stand-in pod range before the first apply, and stops when the chart refuses them; with `--provider-client-secret`, reads the client secret;
 3. shows the project's resources with their estimated cost, the estimated cost per hour of the deployment once the platform runs and of each GPU node, and the planned changes, and asks before it creates or changes any resource; when the plan has no changes, it first fetches the cluster's credentials into the kubeconfig, which selects the cluster's context, to compare the release;
 4. when the plan changes resources and keeps the cluster that the state names, neither creating nor replacing it, fetches the cluster's credentials into the kubeconfig that `KUBECONFIG` selects and, when the cluster has an installed release, takes the [update hold](#update-hold);
 5. applies the plan and fetches the cluster's credentials;
 6. when the cluster has an installed release, takes the update hold, or renews the hold of step 4 for its whole lifetime;
-7. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, checks the node requirements with `check-node-requirements.sh`, given the pod process limit that the `system` node pool configures, and, under the hold, starts the platform's writers that an interrupted [backup](#backup-on-request) left stopped;
+7. installs the [cluster prerequisites](../../README.md#cluster-prerequisites) with the data plane Service as a load balancer at the reserved address, checks the node requirements with `check-node-requirements.sh`, given the pod process limit that the `system` node pool configures, writes or checks the Secret with the identity provider's client secret when the values name one, and, under the hold, starts the platform's writers that an interrupted [backup](#backup-on-request) left stopped;
 8. before it upgrades an installed release, waits until the control service stopped every session gateway;
 9. installs or upgrades the chart release `heartwood-platform` with `values-gke.yaml`, the image values, the deployment's values and the values that follow from the OpenTofu outputs: the chart's Gateway with the GatewayClass `heartwood`, the namespace and pod labels of the Envoy data plane, and the pod address range as the trusted proxy source;
 10. with `--continuous-deployment`, installs the namespace `heartwood-deployment` with the rights and admission policies of [rollouts](#rollout) and records the deployed commit; without the option, removes them; with `--qualification`, binds `cluster-admin` to the qualification identity in the ClusterRoleBinding `heartwood-qualification`; without the option, removes that binding;
@@ -61,6 +62,18 @@ A release that an interrupted run left pending is rolled back to its last deploy
 OpenTofu releases its state lock when it is interrupted; a lock that remains after a machine stopped is released with `tofu force-unlock` and the lock ID from the error.
 `--yes` skips the question.
 `remove` takes the same `--state-prefix`, and stops before it asks when the state under that prefix holds no resource while the cluster exists.
+
+### Identity Provider Client Secret
+
+When the chart values set `keycloak.identityProvider.clientSecretName`, Keycloak does not start without that Secret in `heartwood-platform`, so the command needs it before it installs the chart.
+With `--provider-client-secret SECRET`, it reads the latest version of the secret `SECRET` in the project's Secret Manager before it asks, which needs the Secret Manager API in the project and `roles/secretmanager.secretAccessor` on that secret for the account that runs it.
+Once the cluster and the namespace exist, it creates or replaces the Secret named by `clientSecretName` with that value under the key `client-secret`, without one trailing newline, with a server-side apply.
+The value passes only through the standard output of `gcloud` and the standard input of `kubectl`, and is in no command line, file, log or OpenTofu state.
+A later run with the option writes the value again, which leaves an unchanged Secret as it is and lets a new version take effect in Keycloak within about a minute.
+
+Without the option, the Secret must exist with the key `client-secret`, created as [Provider Registration](../../README.md#provider-registration) describes or by a [restore](#restore).
+Otherwise the command stops before it installs the chart, names the Secret, and keeps the infrastructure, so a run with the option continues.
+The command refuses `--provider-client-secret` when the values name no identity provider.
 
 ### Credentials
 

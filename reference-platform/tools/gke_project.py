@@ -324,12 +324,16 @@ Api = Callable[[str, str, dict[str, Any] | None], Any]
 COMMAND_TIMEOUT = 30 * 60
 
 
-def run_command(arguments: list[str]) -> Result:
-    """Run a command and capture its output; a command that would ask a question fails."""
+def run_command(arguments: list[str], text_input: str | None = None) -> Result:
+    """Run a command and capture its output; a command that would ask a question fails.
+
+    `text_input` is the command's standard input, which is otherwise empty.
+    """
     try:
         completed = subprocess.run(
             arguments,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if text_input is None else None,
+            input=text_input,
             capture_output=True,
             text=True,
             check=False,

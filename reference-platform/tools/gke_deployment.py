@@ -69,6 +69,17 @@ With ``--qualification``, ``deploy`` also binds ``cluster-admin`` to the service
 --qualification`` creates for the GKE qualification workflow, in the ClusterRoleBinding
 ``heartwood-qualification``. Without the option it removes that binding.
 
+With ``--provider-client-secret SECRET``, ``deploy`` reads the latest version of the secret
+SECRET in the project's Secret Manager before it asks, and, once the cluster exists and
+before it installs the chart, creates or replaces the Secret that
+``keycloak.identityProvider.clientSecretName`` of the chart values names in
+``heartwood-platform`` with that value under the key ``client-secret``, without one
+trailing newline. The value passes only through the standard output of gcloud and the
+standard input of kubectl. Without the option, a deployment whose values name such a
+Secret stops before it installs the chart when the cluster holds no Secret of that name
+with the key; with the option, one whose values name no identity provider stops before
+anything changes.
+
 ``rollout`` runs in such a Job, from the deployment image of a published commit. It reads
 the commit's record of published images from ``HEARTWOOD_ROLLOUT_RECORD`` and the commit
 that the deployment function found deployed from ``HEARTWOOD_ROLLOUT_OVER``. It takes the
@@ -114,7 +125,8 @@ Usage: gke_deployment.py deploy --project ID --images VALUES [--values FILE]...
            [--dns-zone ZONE --dns-name NAME [--staging-certificate]]
            [--control-plane-allowlist CIDR]... [--continuous-deployment] [--qualification]
            [--backup [--backup-schedule CRON] [--backup-retain-days DAYS]
-           [--restore BACKUP]] [--state-prefix PREFIX] [--yes]
+           [--restore BACKUP]] [--provider-client-secret SECRET]
+           [--state-prefix PREFIX] [--yes]
        gke_deployment.py backup --project ID [--state-prefix PREFIX] [--yes]
        gke_deployment.py remove --project ID [--keep-backups | --delete-backups]
            [--state-prefix PREFIX] [--yes]
@@ -126,6 +138,7 @@ Usage: gke_deployment.py deploy --project ID --images VALUES [--values FILE]...
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import io
 import ipaddress
@@ -188,6 +201,10 @@ RELEASE_CHANNEL = "REGULAR"
 # checks, 10 seconds apart, for the restored claims to be bound after each.
 RESTORE_ATTEMPTS = 3
 RESTORE_CHECKS = 12
+# The key of the identity provider's client secret in the operator's Secret, and the field
+# manager with which a deployment writes it.
+CLIENT_SECRET_KEY = "client-secret"
+FIELD_MANAGER = "heartwood-gke-deployment"
 DATA_PLANE = "envoy-gateway-system"
 DATA_PLANE_SERVICE = "heartwood-sessions-gateway"
 CERTIFICATE = "heartwood-public"
@@ -228,6 +245,7 @@ _REPOSITORY = re.compile(r"[a-z0-9]+([.-][a-z0-9]+)*(:[0-9]+)?(/[a-z0-9]+([._-][
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _STATE_PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,200}")
 _DNS_ZONE = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
+_SECRET_ID = re.compile(r"[A-Za-z0-9_-]{1,255}")
 _DNS_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
 
 
@@ -362,6 +380,18 @@ def _mounted_datasets(rendered: str) -> dict[str, str]:
     }
 
 
+def _client_secret_name(rendered: str) -> str:
+    """Return the Secret with the identity provider's client secret that Keycloak mounts.
+
+    The rendered chart names it in the vault volume of the Keycloak pod, which it has only
+    with an identity provider; without one, the name is empty.
+    """
+    found = re.search(
+        r'^ *- name: vault\n *secret:\n *secretName: "?([a-z0-9.-]+)"?$', rendered, re.MULTILINE
+    )
+    return found[1] if found else ""
+
+
 @dataclass(frozen=True)
 class Options:
     """The command line of one run."""
@@ -392,6 +422,8 @@ class Options:
     continuous_deployment: bool = False
     # Let the project's GKE qualification identity administer the cluster.
     qualification: bool = False
+    # The secret in the project's Secret Manager with the identity provider's client secret.
+    provider_client_secret: str = ""
     # The text of the record of published images that a rollout installs, and the
     # deployed commit with which the deployment function compared the record's.
     record: str = ""
@@ -405,6 +437,8 @@ class Deployment:
     options: Options
     run: Runner
     stream: Runner
+    # Runs a command with a text on its standard input and captures its output.
+    feed: Callable[[list[str], str], Result] = run_command
     ask: Callable[[str], str | None] = ask_input
     out: Callable[[str], None] = print
     sleep: Callable[[float], None] = time.sleep
@@ -1557,11 +1591,13 @@ class Deployment:
         work: Path,
         backup: dict[str, Any] | None,
         rendered: str,
+        client_secret: str | None,
     ) -> None:
         """Install the prerequisites and check the nodes before the chart is installed.
 
         A deployment with --restore then restores the backup, and one with a DNS name
-        requests the platform's certificate.
+        requests the platform's certificate. Last, the Secret with the identity provider's
+        client secret is written or checked.
         """
         options = self.options
         prerequisites = [
@@ -1621,6 +1657,105 @@ class Deployment:
                 )
             )
             self._streamed(*self._kubectl(context, "apply", f"--filename={manifest}"))
+        self._provide_client_secret(context, _client_secret_name(rendered), client_secret, work)
+
+    def _read_client_secret(self, name: str) -> str | None:
+        """Return the identity provider's client secret from Secret Manager.
+
+        Without --provider-client-secret, it returns None. One trailing newline, which a
+        secret written with echo ends with, is not part of the client secret. `name` is the
+        Secret that the chart values name for it, empty without an identity provider.
+        """
+        secret = self.options.provider_client_secret
+        if not secret:
+            return None
+        if not name:
+            raise SetupError(
+                "--provider-client-secret needs an identity provider in the chart values, "
+                "with keycloak.identityProvider.alias and clientSecretName; the values name none."
+            )
+        value = self.gcloud.output(
+            "secrets",
+            "versions",
+            "access",
+            "latest",
+            f"--secret={secret}",
+            f"--project={self.options.project}",
+        ).removesuffix("\n")
+        if not value:
+            raise SetupError(
+                f"The latest version of the secret {secret} in Secret Manager is empty."
+            )
+        return value
+
+    def _holds_client_secret(self, context: str, name: str) -> bool:
+        """Return whether the Secret exists with a client secret, without reading its value."""
+        found = self._captured(
+            *self._kubectl(
+                context,
+                f"--namespace={NAMESPACE}",
+                "get",
+                "secret",
+                name,
+                "--ignore-not-found",
+                f'--output=go-template={{{{with .data}}}}{{{{if index . "{CLIENT_SECRET_KEY}"}}}}'
+                "present{{end}}{{end}}",
+            )
+        )
+        return found.strip() == "present"
+
+    def _provide_client_secret(
+        self, context: str, name: str, value: str | None, work: Path
+    ) -> None:
+        """Create or replace the Secret with the identity provider's client secret.
+
+        The manifest with the value goes to kubectl on its standard input. A server-side
+        apply leaves an unchanged Secret as it is and records no copy of the value in an
+        annotation. Without a value, the Secret must exist already, as the operator or a
+        restore created it.
+        """
+        if not name:
+            return
+        if value is None:
+            if self._holds_client_secret(context, name):
+                return
+            raise SetupError(
+                f"The chart values name the Secret {name} in {NAMESPACE} with the identity "
+                f"provider's client secret under the key {CLIENT_SECRET_KEY}, which the "
+                "cluster does not hold, and Keycloak does not start without it. Give "
+                "--provider-client-secret with the secret in Secret Manager, or create the "
+                "Secret as Provider Registration in reference-platform/README.md describes, "
+                "and run deploy again."
+            )
+        namespace = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}}
+        created = self._apply(context, "apply", namespace, work)
+        if created.returncode != 0:
+            raise SetupError(f"kubectl apply of the namespace failed: {created.stderr.strip()}")
+        encoded = base64.b64encode(value.encode()).decode()
+        document = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "Opaque",
+            "metadata": {"name": name, "namespace": NAMESPACE},
+            "data": {CLIENT_SECRET_KEY: encoded},
+        }
+        arguments = self._kubectl(
+            context,
+            "apply",
+            "--server-side",
+            "--force-conflicts",
+            f"--field-manager={FIELD_MANAGER}",
+            "--filename=-",
+        )
+        result = self.feed(arguments, json.dumps(document))
+        if result.returncode != 0:
+            # An error should not name the value, but none is shown if it did.
+            detail = result.stderr.replace(encoded, "[hidden]").replace(value, "[hidden]")
+            raise SetupError(f"kubectl apply of the Secret {name} failed: {detail.strip()}")
+        self.out(
+            f"The Secret {name} holds the client secret of {self.options.provider_client_secret} "
+            "from Secret Manager."
+        )
 
     def deploy(self) -> int:
         """Show the cost, confirm, and run every step of the deployment."""
@@ -1670,6 +1805,7 @@ class Deployment:
             rendered = self._preflight(
                 files, outputs if "pod_address_range" in outputs else None, work
             )
+            client_secret = self._read_client_secret(_client_secret_name(rendered))
             self._show_cost()
             running, scaled = self.planned(shown)
             self.out("")
@@ -1729,7 +1865,7 @@ class Deployment:
                 else:
                     self._renew_hold(context, holder, work)
                 installed = self._release(context)
-                self._prepare_cluster(context, outputs, work, backup, rendered)
+                self._prepare_cluster(context, outputs, work, backup, rendered, client_secret)
                 # An upgrade of an installed release restarts the platform's services, so
                 # the gateways stop first.
                 # Writers that an interrupted backup left stopped run again before the hold
@@ -2936,6 +3072,12 @@ def _retain_days(value: str) -> int:
     return int(value)
 
 
+def _secret_id(value: str) -> str:
+    if not _SECRET_ID.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a Secret Manager secret ID")
+    return value
+
+
 def _dns_name(value: str) -> str:
     # argparse also passes the empty default through this function.
     if value and not _DNS_NAME.fullmatch(value):
@@ -3019,6 +3161,13 @@ def parse(argv: Iterable[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="let the project's GKE qualification identity administer the cluster",
     )
+    deploy.add_argument(
+        "--provider-client-secret",
+        type=_secret_id,
+        metavar="SECRET",
+        help="create the Secret of keycloak.identityProvider.clientSecretName from the latest "
+        "version of this secret in the project's Secret Manager",
+    )
     deploy.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     commands.add_parser("rollout", help=Deployment.rollout.__doc__)
     others = [
@@ -3064,6 +3213,7 @@ def main(
     argv: Iterable[str] | None = None,
     run: Runner = run_command,
     stream: Runner = stream_command,
+    feed: Callable[[list[str], str], Result] = run_command,
     handshake: Callable[[str, str, bool], str] = tls_handshake,
     sleep: Callable[[float], None] = time.sleep,
     api: Api | None = None,
@@ -3090,6 +3240,7 @@ def main(
             control_plane_allowlist=tuple(arguments.control_plane_allowlist),
             continuous_deployment=arguments.continuous_deployment,
             qualification=arguments.qualification,
+            provider_client_secret=arguments.provider_client_secret or "",
         )
     elif arguments.command == "rollout":
         # The Job that runs the rollout is in one cluster and names no project.
@@ -3106,7 +3257,9 @@ def main(
             keep_backups=getattr(arguments, "keep_backups", False),
             delete_backups=getattr(arguments, "delete_backups", False),
         )
-    deployment = Deployment(options, run, stream, handshake=handshake, sleep=sleep, api=api)
+    deployment = Deployment(
+        options, run, stream, feed=feed, handshake=handshake, sleep=sleep, api=api
+    )
     # Kubernetes ends the pod of a rollout Job with SIGTERM, for example when its node is
     # drained. The rollout then stops its command and releases the update hold.
     in_job = arguments.command == "rollout"
