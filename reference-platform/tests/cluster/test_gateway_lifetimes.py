@@ -83,6 +83,8 @@ _BRIEF_MAXIMUM_SECONDS = 420
 _BRIEF_NOTICE_SECONDS = 300
 _DRAIN_GRACE_SECONDS = 60
 _SWEEP_SECONDS = 10
+# How often a launch is repeated while a gateway that keeps only an old review starts.
+_RELAUNCH_SECONDS = 30
 
 
 def _command_script(seconds: int) -> str:
@@ -381,6 +383,35 @@ def test_a_long_agent_turn_without_browser_traffic_is_not_stopped(
     record_property("monotonic_seconds", observed)
 
 
+@contextmanager
+def _launching(gateway: Gateway) -> Iterator[None]:
+    """Launch the gateway again every 30 seconds while the block runs.
+
+    A launch keeps a gateway from an idle or review-limit stop for the idle limit,
+    counted from the launch's answer. The repeated launches keep that hold while a slower
+    cluster takes most of the limit to start the pod and sign the researcher in.
+    """
+    done = threading.Event()
+    answers: list[tuple[int, Any]] = []
+
+    def repeat() -> None:
+        while not done.wait(_RELAUNCH_SECONDS):
+            try:
+                answers.append(gateway.operation("session.launch"))
+            # Recorded, because an exception in this thread would not fail the test.
+            except Exception as error:
+                answers.append((0, f"{type(error).__name__}: {error}"))
+
+    thread = threading.Thread(target=repeat)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
+    assert all(status == 200 for status, _ in answers), answers
+
+
 def test_a_gateway_whose_only_activity_is_an_old_review_stops_and_keeps_it(
     long_checks: LongChecks,
 ) -> None:
@@ -396,10 +427,11 @@ def test_a_gateway_whose_only_activity_is_an_old_review_stops_and_keeps_it(
     stopped = gateway.stopped_by_platform("review-limit", timeout=600)
     assert stopped - opened >= timedelta(seconds=_REVIEW_SECONDS)
     # The next launch shows the same review, which waits for the researcher's decision.
-    # The launch counts as activity for the idle limit of 120 seconds, which outlasts
-    # the launch and this read.
-    gateway.start()
-    assert gateway.wait(pending_group) == group
+    # The launch counts as activity for the idle limit of 120 seconds; repeated launches
+    # hold it until the review is read, however long the gateway takes to start.
+    with _launching(gateway):
+        gateway.start()
+        assert gateway.wait(pending_group) == group
 
 
 def test_the_maximum_duration_stops_a_busy_gateway_after_its_notice(
