@@ -35,6 +35,7 @@ from identity import (
     SECOND,
     SESSIONS,
     THIRD,
+    IssuedTokens,
     SessionTokens,
     claims,
     console_token,
@@ -186,7 +187,7 @@ def _mcp(
 
 
 def _calls(
-    platform: Platform, tokens: SessionTokens | dict[str, str]
+    platform: Platform, tokens: SessionTokens | IssuedTokens
 ) -> dict[str, tuple[int, bool | None]]:
     """Call each service once with a member's tokens: the HTTP status and the tool error."""
     catalog_status, catalog = _mcp(
@@ -282,8 +283,8 @@ def test_a_project_token_cannot_request_roles_or_new_projects(platform: Platform
 def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
     platform: Platform,
 ) -> None:
-    # The third researcher's tokens are read before the removal and kept after it.
-    third = {service: platform.third.tokens[service] for service in _SERVICES}
+    # The third researcher's tokens are issued together before the removal and kept after it.
+    third = platform.third.tokens.issue()
     assert _calls(platform, third) == _ACCEPTED
     assert _calls(platform, platform.first.tokens) == _ACCEPTED
 
@@ -299,7 +300,7 @@ def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
     assert removed["revoked"] is True
     # The tokens were issued before the removal and are still valid.
     now = time.time()
-    for token in third.values():
+    for token in third.tokens.values():
         expiry = claims(token)["exp"]
         assert expiry > now
     assert _calls(platform, third) == {
