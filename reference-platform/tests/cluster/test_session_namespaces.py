@@ -230,7 +230,7 @@ def test_relaunch_keeps_the_namespace_the_key_and_the_running_gateway(
 
     before = state()
     # The certificate Job is removed some time after it finishes. A relaunch after
-    # that applies it again.
+    # that creates it again.
     cluster.kubectl("delete", f"--namespace={namespace}", "job/openshell-certgen", "--wait")
     again = launch_session(cluster, "hw-session-probe", "researcher-one", "demo")
 
