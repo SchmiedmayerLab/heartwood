@@ -21,7 +21,7 @@ import re
 import secrets
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import console
@@ -32,13 +32,12 @@ from identity import (
     CONTROL,
     SECOND,
     SESSIONS,
-    exchange,
+    SessionTokens,
     load_researcher_identifiers,
     probe,
     request,
     researcher,
     secret,
-    sign_in,
 )
 from kube import Cluster
 from test_console_sessions import _offer, _project, _send, _signed_in
@@ -46,11 +45,19 @@ from test_console_sessions import _offer, _project, _send, _signed_in
 
 @dataclass(frozen=True)
 class Agent:
-    """The project token of the second researcher's session in demo, as its gateway holds it."""
+    """The project token of the second researcher's session in demo, as its gateway holds it.
 
-    # The token stays out of the representation, which pytest prints with a failed assertion.
-    token: str = field(repr=False)
+    The module's tests outlast a token's lifetime, so the token is renewed before it expires,
+    as a gateway does.
+    """
+
+    tokens: SessionTokens
     session: str
+
+    @property
+    def token(self) -> str:
+        """The control service token, valid for at least another minute."""
+        return self.tokens["control"]
 
 
 @pytest.fixture(scope="module")
@@ -73,27 +80,17 @@ def agent(cluster: Cluster, pod: str) -> Iterator[Agent]:
         _send(browser, _offer(demo, "session.delete"))
     session = _send(browser, _offer(_project(browser, "demo"), "session.launch"))["session"]
     try:
-        client_secret = secret(cluster, SESSIONS, f"hw-gw-{session}", "keycloak-client-secret")
-        signed_in = sign_in(
+        tokens = SessionTokens(
             cluster,
             pod,
             username="researcher-two",
             client_id="hw-proj-demo",
-            client_secret=client_secret,
+            client_secret=secret(cluster, SESSIONS, f"hw-gw-{session}", "keycloak-client-secret"),
             redirect_uri=f"https://{session}.sessions.heartwood.test/oauth_callback",
+            services=("control",),
         )
-        status, exchanged = exchange(
-            cluster,
-            pod,
-            client_id="hw-proj-demo",
-            client_secret=client_secret,
-            subject_token=signed_in["access_token"],
-            service="control",
-            audience="heartwood-control",
-        )
-        assert status == 200, exchanged.get("error_description")
         _send(browser, _offer(_project(browser, "demo"), "session.stop"))
-        yield Agent(exchanged["access_token"], session)
+        yield Agent(tokens, session)
     finally:
         fresh = _signed_in(cluster, pod, "researcher-two")
         current = _project(fresh, "demo")

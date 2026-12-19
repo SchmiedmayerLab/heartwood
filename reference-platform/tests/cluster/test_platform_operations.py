@@ -25,7 +25,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -35,10 +35,10 @@ from identity import (
     SECOND,
     SESSIONS,
     THIRD,
+    SessionTokens,
     claims,
     console_token,
     delete,
-    exchange,
     launch,
     operation,
     probe,
@@ -46,7 +46,6 @@ from identity import (
     researcher,
     reviewed_operation,
     secret,
-    sign_in,
 )
 from kube import Cluster
 
@@ -57,14 +56,15 @@ _OBJECT = "synthetic-cohort.participants.csv"
 
 @dataclass(frozen=True)
 class Member:
-    """The service tokens of one researcher's session in project demo."""
+    """One researcher's session in project demo and its service tokens.
+
+    The tokens are renewed before they expire, since the fixture and the tests can
+    outlast their lifetime.
+    """
 
     subject: str
     session: str
-    # Tokens stay out of the representation, which pytest prints with a failed assertion.
-    control: str = field(repr=False)
-    data: str = field(repr=False)
-    jobs: str = field(repr=False)
+    tokens: SessionTokens
 
 
 @dataclass(frozen=True)
@@ -82,33 +82,23 @@ class Platform:
         return console_token(self.cluster, self.pod)
 
 
+_SERVICES = ("control", "data", "jobs")
+
+
 def _tokens(cluster: Cluster, pod: str, subject: str, username: str) -> Member:
     launched = launch(cluster, pod, username, "demo")
-    client_secret = secret(
-        cluster, SESSIONS, f"hw-gw-{launched['session']}", "keycloak-client-secret"
-    )
-    signed_in = sign_in(
+    tokens = SessionTokens(
         cluster,
         pod,
         username=username,
         client_id="hw-proj-demo",
-        client_secret=client_secret,
+        client_secret=secret(
+            cluster, SESSIONS, f"hw-gw-{launched['session']}", "keycloak-client-secret"
+        ),
         redirect_uri=launched["redirect_uri"],
+        services=_SERVICES,
     )
-    exchanged = {}
-    for service in ("control", "data", "jobs"):
-        status, answer = exchange(
-            cluster,
-            pod,
-            client_id="hw-proj-demo",
-            client_secret=client_secret,
-            subject_token=signed_in["access_token"],
-            service=service,
-            audience=f"heartwood-{service}",
-        )
-        assert status == 200, answer.get("error_description")
-        exchanged[service] = answer["access_token"]
-    return Member(subject, launched["session"], **exchanged)
+    return Member(subject, launched["session"], tokens)
 
 
 def _email(username: str) -> str:
@@ -195,12 +185,14 @@ def _mcp(
     return request(platform.cluster, platform.pod, "POST", f"{url}/mcp", token, body)
 
 
-def _calls(platform: Platform, member: Member) -> dict[str, tuple[int, bool | None]]:
+def _calls(
+    platform: Platform, tokens: SessionTokens | dict[str, str]
+) -> dict[str, tuple[int, bool | None]]:
     """Call each service once with a member's tokens: the HTTP status and the tool error."""
     catalog_status, catalog = _mcp(
         platform,
         _DATA,
-        member.data,
+        tokens["data"],
         "list_datasets",
         project_id="demo",
         operation_id=str(uuid.uuid4()),
@@ -210,11 +202,13 @@ def _calls(platform: Platform, member: Member) -> dict[str, tuple[int, bool | No
         platform.pod,
         "GET",
         f"{_DATA}/ga4gh/drs/v1/objects/{_OBJECT}",
-        member.data,
+        tokens["data"],
     )
-    jobs_status, jobs = _mcp(platform, _JOBS, member.jobs, "describe_operations", project_id="demo")
+    jobs_status, jobs = _mcp(
+        platform, _JOBS, tokens["jobs"], "describe_operations", project_id="demo"
+    )
     control_status, _ = request(
-        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/launch-context", member.control
+        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/launch-context", tokens["control"]
     )
     return {
         "catalog": (
@@ -236,7 +230,7 @@ _ACCEPTED = {
 
 
 def test_a_project_token_cannot_request_roles_or_new_projects(platform: Platform) -> None:
-    token = platform.third.control
+    token = platform.third.tokens["control"]
     status, answer = _mcp(
         platform, CONTROL, token, "describe_platform_operations", project_id="demo"
     )
@@ -288,8 +282,10 @@ def test_a_project_token_cannot_request_roles_or_new_projects(platform: Platform
 def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
     platform: Platform,
 ) -> None:
-    assert _calls(platform, platform.third) == _ACCEPTED
-    assert _calls(platform, platform.first) == _ACCEPTED
+    # The third researcher's tokens are read before the removal and kept after it.
+    third = {service: platform.third.tokens[service] for service in _SERVICES}
+    assert _calls(platform, third) == _ACCEPTED
+    assert _calls(platform, platform.first.tokens) == _ACCEPTED
 
     status, removed = reviewed_operation(
         platform.cluster,
@@ -303,16 +299,16 @@ def test_a_removed_member_is_refused_by_every_service_with_a_valid_token(
     assert removed["revoked"] is True
     # The tokens were issued before the removal and are still valid.
     now = time.time()
-    for token in (platform.third.control, platform.third.data, platform.third.jobs):
+    for token in third.values():
         expiry = claims(token)["exp"]
         assert expiry > now
-    assert _calls(platform, platform.third) == {
+    assert _calls(platform, third) == {
         "catalog": (200, True),
         "drs": (403, None),
         "jobs": (200, True),
         "control": (403, None),
     }
-    assert _calls(platform, platform.first) == _ACCEPTED
+    assert _calls(platform, platform.first.tokens) == _ACCEPTED
     # The session is revoked: its namespace and gateway Secret are gone.
     namespace = platform.cluster.kubectl("get", "namespace", f"hw-s-{platform.third.session}")
     assert namespace.returncode != 0 or "Terminating" in namespace.stdout
@@ -389,7 +385,7 @@ def test_a_session_requests_an_allocation_that_an_administrator_denies(
     status, proposed = _mcp(
         platform,
         CONTROL,
-        second.control,
+        second.tokens["control"],
         "propose_platform_change",
         project_id="demo",
         tool="submit_platform_change",
@@ -405,7 +401,7 @@ def test_a_session_requests_an_allocation_that_an_administrator_denies(
     status, submitted = _mcp(
         platform,
         CONTROL,
-        second.control,
+        second.tokens["control"],
         "submit_platform_change",
         project_id="demo",
         operation_id=operation,
@@ -429,7 +425,7 @@ def test_a_session_requests_an_allocation_that_an_administrator_denies(
     status, observed = _mcp(
         platform,
         CONTROL,
-        second.control,
+        second.tokens["control"],
         "get_platform_change",
         project_id="demo",
         operation_id=operation,
@@ -451,21 +447,20 @@ def test_a_session_requests_an_allocation_that_an_administrator_denies(
 
 
 def test_a_project_token_makes_no_direct_change_and_reads_no_journal(platform: Platform) -> None:
-    # The module's tokens may have outlived their lifespan on a slower cluster: sign in again.
-    first = _tokens(platform.cluster, platform.pod, FIRST, "researcher-one")
+    first = platform.first.tokens
     body = {"kind": "allocation.set", "project": "demo", "category": "compute", "amount": "60"}
     status, answer = request(
         platform.cluster,
         platform.pod,
         "POST",
         f"{CONTROL}/v1/operations",
-        first.control,
+        first["control"],
         {"operation": body, "proposal_sha256": "0" * 64},
     )
     assert status == 403
     assert answer == {"error": "a project token makes no direct change"}
     status, refused = request(
-        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", first.control
+        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", first["control"]
     )
     assert status == 403
     assert refused == {"error": "the journal needs the administrator role"}

@@ -22,13 +22,12 @@ import pytest
 from identity import (
     CONTROL,
     SESSIONS,
+    SessionTokens,
     delete,
-    exchange,
     launch,
     probe,
     request,
     secret,
-    sign_in,
 )
 from kube import Cluster
 
@@ -42,45 +41,35 @@ _PLAN = (
 
 
 class Researcher:
-    """The first researcher with sessions in both projects and one token for each."""
+    """The first researcher with sessions in both projects and tokens for each.
+
+    The tokens of a project are renewed before they expire, since the module's tests
+    outlast their lifetime.
+    """
 
     def __init__(self, cluster: Cluster, pod: str) -> None:
         self.cluster = cluster
         self.pod = pod
         self.sessions: dict[str, str] = {}
         self.redirect_uris: dict[str, str] = {}
-        self.tokens: dict[str, dict[str, str]] = {}
+        self.tokens: dict[str, SessionTokens] = {}
 
     def launch(self, project: str) -> None:
         """Launch the session with a console token and sign in at its project client."""
         launched = launch(self.cluster, self.pod, "researcher-one", project)
-        client = {
-            "client_id": launched["client_id"],
-            "client_secret": secret(
-                self.cluster, SESSIONS, f"hw-gw-{launched['session']}", "keycloak-client-secret"
-            ),
-        }
-        signed_in = sign_in(
+        self.tokens[project] = SessionTokens(
             self.cluster,
             self.pod,
             username="researcher-one",
+            client_id=launched["client_id"],
+            client_secret=secret(
+                self.cluster, SESSIONS, f"hw-gw-{launched['session']}", "keycloak-client-secret"
+            ),
             redirect_uri=launched["redirect_uri"],
-            **client,
+            services=("control", "data"),
         )
         self.sessions[project] = launched["session"]
         self.redirect_uris[project] = launched["redirect_uri"]
-        self.tokens[project] = {}
-        for service in ("control", "data"):
-            status, exchanged = exchange(
-                self.cluster,
-                self.pod,
-                subject_token=signed_in["access_token"],
-                service=service,
-                audience=f"heartwood-{service}",
-                **client,
-            )
-            assert status == 200, exchanged.get("error_description")
-            self.tokens[project][service] = exchanged["access_token"]
 
     def plan(self, project: str) -> dict[str, Any]:
         """Return the synthetic plan, bound to the launch context of a session."""

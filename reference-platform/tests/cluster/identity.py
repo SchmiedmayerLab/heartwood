@@ -25,6 +25,7 @@ import json
 import re
 import secrets
 import subprocess
+import time
 import warnings
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -44,6 +45,8 @@ THIRD = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0003"
 FOURTH = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0004"
 EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token"
+# Keycloak's access tokens live five minutes; one closer than this to its expiry is replaced.
+_TOKEN_MARGIN_SECONDS = 60
 # The CA certificates in the probe pods: the platform CA, which Keycloak and the platform's
 # services are verified against, and the cluster CA of the Kubernetes API server.
 PLATFORM_CA = "/etc/platform-ca/ca.crt"
@@ -573,6 +576,71 @@ def exchange(
     if audience is not None:
         form["audience"] = audience
     return token_request(cluster, pod, form, basic=(client_id, client_secret) if basic else None)
+
+
+class SessionTokens:
+    """A researcher's tokens for platform services, taken at a session's project client.
+
+    Tests that outlast a token's lifetime read each token here when they use it. The
+    researcher signs in again and exchanges anew once a token is within a minute of
+    its expiry.
+    """
+
+    def __init__(
+        self,
+        cluster: Cluster,
+        pod: str,
+        *,
+        username: str,
+        client_id: str,
+        client_secret: str,
+        redirect_uri: str,
+        services: tuple[str, ...],
+    ) -> None:
+        self._cluster = cluster
+        self._pod = pod
+        self._username = username
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._redirect_uri = redirect_uri
+        self._services = services
+        self._tokens = self._take()
+
+    def _take(self) -> dict[str, str]:
+        signed_in = sign_in(
+            self._cluster,
+            self._pod,
+            username=self._username,
+            client_id=self._client_id,
+            client_secret=self._client_secret,
+            redirect_uri=self._redirect_uri,
+        )
+        tokens = {}
+        for service in self._services:
+            status, exchanged = exchange(
+                self._cluster,
+                self._pod,
+                client_id=self._client_id,
+                client_secret=self._client_secret,
+                subject_token=signed_in["access_token"],
+                service=service,
+                audience=f"heartwood-{service}",
+            )
+            assert status == 200, exchanged.get("error_description")
+            token = exchanged["access_token"]
+            assert isinstance(token, str)
+            tokens[service] = token
+        return tokens
+
+    def __getitem__(self, service: str) -> str:
+        """The token of a service, valid for at least another minute."""
+        if claims(self._tokens[service])["exp"] - _TOKEN_MARGIN_SECONDS <= time.time():
+            self._tokens = self._take()
+        return self._tokens[service]
+
+    def __repr__(self) -> str:
+        # Tokens stay out of the representation, which pytest prints with a failed assertion.
+        return f"SessionTokens({self._username}, {self._client_id})"
 
 
 def console_token(cluster: Cluster, pod: str, username: str = "researcher-one") -> str:
