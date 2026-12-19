@@ -644,10 +644,17 @@ def _job_state(cluster: Cluster, project: str, operation_id: str) -> str:
     return result.stdout.strip()
 
 
-def _send(gateway: Gateway, kind: str, payload: dict[str, Any], answers: list[object]) -> None:
+# A pod deleted without a grace period closes no connection, so the held approval ends at
+# its own bound, past the job service's 30 seconds and the gateway's 60.
+_HELD_APPROVAL_SECONDS = 150
+
+
+def _send(
+    gateway: Gateway, kind: str, payload: dict[str, Any], answers: list[object], max_time: int
+) -> None:
     """Send a command and keep its outcome; a stopped gateway answers no command."""
     try:
-        gateway.command(kind, payload)
+        gateway.command(kind, payload, max_time)
         answers.append("answered")
     except AssertionError as error:
         answers.append(error)
@@ -681,7 +688,13 @@ def test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_di
         answers: list[object] = []
         approval = threading.Thread(
             target=_send,
-            args=(gateway, "approve", {"target_type": "action-set", "target_id": review}, answers),
+            args=(
+                gateway,
+                "approve",
+                {"target_type": "action-set", "target_id": review},
+                answers,
+                _HELD_APPROVAL_SECONDS,
+            ),
         )
         with ExitStack() as frozen:
             # Funnel holds the job service at its executor call, which the job service
@@ -712,7 +725,7 @@ def test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_di
             )
             assert deleted.returncode == 0, deleted.stderr
             poll("the failed pod's removal", lambda: gateway.pod_object() is None, timeout=180)
-            approval.join(timeout=120)
+            approval.join(timeout=_HELD_APPROVAL_SECONDS + 60)
             assert not approval.is_alive()
             assert answers != ["answered"], "the gateway answered the held approval"
             # The next launch starts a new gateway on the session's volume while the job

@@ -396,7 +396,7 @@ class Server:
         assert status == 201, status
         self.conversation = created["session_id"]
 
-    def command(self, kind: str, payload: dict[str, Any]) -> None:
+    def command(self, kind: str, payload: dict[str, Any], max_time: int = 600) -> None:
         body = {
             "schema_version": "heartwood.session-command.v1",
             "command_id": f"{self.conversation}-{kind}-{uuid4().hex}",
@@ -406,7 +406,7 @@ class Server:
             "payload": payload,
         }
         # A command can start the session's worker before it answers.
-        status, _ = self.api("POST", f"/sessions/{self.conversation}/commands", body, max_time=600)
+        status, _ = self.api("POST", f"/sessions/{self.conversation}/commands", body, max_time)
         assert status == 200, status
 
     def snapshot(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
