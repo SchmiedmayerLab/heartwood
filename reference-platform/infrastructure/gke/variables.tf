@@ -163,3 +163,9 @@ variable "backup_retain_days" {
     error_message = "backup_retain_days must be a whole number from 1 to 365."
   }
 }
+
+variable "kept_backup_plan" {
+  description = "Name of a backup plan of this cluster that an earlier removal kept outside the state, which the plan imports; gke_deployment.py sets it."
+  type        = string
+  default     = ""
+}

@@ -328,6 +328,9 @@ class BackupCloud(FakeCloud):
     def _backup_requested(self) -> bool:
         return self.planned.get("backup_enabled") == "true"
 
+    def _importing(self) -> bool:
+        return bool(self.planned.get("kept_backup_plan"))
+
     def _tofu(self, arguments: list[str]) -> Any:  # noqa: ANN401
         command = arguments[1]
         if command == "state" and arguments[2] == "list":
@@ -343,16 +346,22 @@ class BackupCloud(FakeCloud):
             # A state that holds only the backup plan lists every output with the value null.
             return _ok(json.dumps({name: {"value": None} for name in _OUTPUTS}))
         if command == "import":
+            # The command changes the state at once, before any question.
             assert arguments[-2:] == [gke_deployment.PLAN_RESOURCE, _PLAN]
-            assert self._requested(arguments)["backup_enabled"] == "true"
-            assert _PLAN in self.api.plans
             self.plan_in_state = True
             return _ok()
         if command == "plan":
             result = super()._tofu(arguments)
+            if kept := self.planned.get("kept_backup_plan"):
+                assert kept == _PLAN
+                assert self._backup_requested()
+                assert _PLAN in self.api.plans
+                assert not self.plan_in_state
             changed = self._backup_requested() != self.plan_in_state
             return gke_project.Result(2 if changed else result.returncode, "", "")
         if command == "apply" and self._backup_requested():
+            if not self.plan_in_state and _PLAN in self.api.plans and not self._importing():
+                return _fail("Error: backup plan already exists")
             plan = self.api.plans.get(_PLAN) or self.api.add_plan(
                 lastSuccessfulBackupTime=None, protectedNamespaceCount=0
             )
@@ -370,6 +379,9 @@ class BackupCloud(FakeCloud):
         actions = ["no-op"]
         if self._backup_requested() != self.plan_in_state:
             actions = ["create"] if self._backup_requested() else ["delete"]
+        change: dict[str, Any] = {"actions": actions}
+        if self._importing():
+            change = {"actions": ["no-op"], "importing": {"id": _PLAN}}
         if self._backup_requested() or self.plan_in_state:
             resource = {"type": "google_gke_backup_backup_plan", "values": {"name": _CLUSTER}}
             if self._backup_requested():
@@ -378,7 +390,7 @@ class BackupCloud(FakeCloud):
                 {
                     "address": gke_deployment.PLAN_RESOURCE,
                     "type": "google_gke_backup_backup_plan",
-                    "change": {"actions": actions},
+                    "change": change,
                 }
             )
         return plan
@@ -909,14 +921,40 @@ def test_a_kept_plan_is_taken_into_the_state_and_its_schedule_continues(tmp_path
     cloud.api.add_plan(backupSchedule={"cronSchedule": "17 9 * * *", "paused": True})
     status, lines, _ = _run(cloud, tmp_path, "deploy", "--backup")
     assert status == 0
-    assert cloud.index("import") < cloud.index("plan -input")
-    assert f"The backup plan {_PLAN} exists and is taken into the OpenTofu state." in lines
+    imported = f"The backup plan {_PLAN} exists, and the plan imports it into the OpenTofu state."
+    assert imported in lines
+    assert f"  import {gke_deployment.PLAN_RESOURCE}" in lines
+    assert cloud.variables["kept_backup_plan"] == _PLAN
+    assert cloud.plan_in_state
     assert cloud.api.plans[_PLAN]["backupSchedule"]["paused"] is False
     # The plan is in the state now, so the next run imports nothing.
     del cloud.failures["state list"]
-    cloud.calls.clear()
     assert _run(cloud, tmp_path, "deploy", "--backup")[0] == 0
-    assert not any(call.split()[1] == "import" for call in cloud.commands("tofu"))
+    assert "kept_backup_plan" not in cloud.planned
+
+
+def test_a_declined_restore_leaves_the_opentofu_state_as_it_was(tmp_path: Path) -> None:
+    cloud = BackupCloud()
+    cloud.api.add_plan(backupSchedule={"cronSchedule": "17 9 * * *", "paused": True})
+    cloud.api.add_backup("final-1")
+    status, lines, _ = _run(
+        cloud, tmp_path, "deploy", "--backup", "--restore", "final-1", answer="n"
+    )
+    assert status == 0
+    assert "Stopped; nothing changed." in lines
+    assert not cloud.plan_in_state
+    # The plan before the question shows the import, which only the apply performs.
+    assert f"  import {gke_deployment.PLAN_RESOURCE}" in lines
+    assert cloud.planned["kept_backup_plan"] == _PLAN
+    assert [call.split()[1] for call in cloud.commands("tofu")] == [
+        "init",
+        "output",
+        "state",
+        "plan",
+        "show",
+        "output",
+    ]
+    assert not cloud.applied
 
 
 def test_the_cost_before_a_deployment_warns_about_a_stale_backup(
@@ -1363,7 +1401,6 @@ def test_a_restore_brings_the_state_back_before_the_chart_is_installed(
     # The cluster is created at the minor version of the backup's cluster.
     assert lost.variables["kubernetes_version"] == "1.37"
     order = [
-        "import",
         "plan -input",
         "apply -input",
         "install-prerequisites.sh",

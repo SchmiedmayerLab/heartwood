@@ -405,7 +405,7 @@ python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
 The command:
 
 1. reads the backup and stops before any change when it did not succeed, holds no Secrets or volume data, lacks one of the two namespaces or holds no volume of the control service's database or of PostgreSQL;
-2. takes the kept plan into the OpenTofu state and plans the cluster at the Kubernetes minor version of the backup's cluster, because Backup for GKE restores into the backup's minor version or one of up to three minor versions above it; when the release channel no longer offers that version, it plans the lowest offered one in that range, and it stops before any change when the channel offers none;
+2. plans the import of the kept plan into the OpenTofu state, which the apply after the question performs, and plans the cluster at the Kubernetes minor version of the backup's cluster, because Backup for GKE restores into the backup's minor version or one of up to three minor versions above it; when the release channel no longer offers that version, it plans the lowest offered one in that range, and it stops before any change when the channel offers none;
 3. shows the cost, the changes and the backup with its time, and asks;
 4. creates the cluster and installs the prerequisites as `deploy` does;
 5. stops when the cluster already holds the release or a volume claim of the platform, or runs a minor version below the backup's or more than three above it; Backup for GKE refuses the restore into a version that it does not support;
@@ -728,7 +728,7 @@ A notification is accepted for 30 minutes after it was sent and its invocation c
 | APIs | Compute Engine and Kubernetes Engine, left enabled on removal |
 
 The configuration creates no service account keys.
-Variables in `variables.tf` set the project, region, zone, cluster name, machine types, autoscaler bounds, pod process limit, the control plane allowlist, the optional DNS zone and name, the Kubernetes minor version at which the cluster is created, and the backup plan with its schedule and retention.
+Variables in `variables.tf` set the project, region, zone, cluster name, machine types, autoscaler bounds, pod process limit, the control plane allowlist, the optional DNS zone and name, the Kubernetes minor version at which the cluster is created, and the backup plan with its schedule and retention and a kept plan to import.
 The chart values for this cluster are in `../../chart/heartwood-platform/values-gke.yaml`.
 
 ## Cost Check

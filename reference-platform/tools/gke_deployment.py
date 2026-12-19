@@ -475,7 +475,7 @@ class Deployment:
     def _tofu(self, *arguments: str) -> list[str]:
         return ["tofu", f"-chdir={INFRASTRUCTURE}", *arguments]
 
-    def _variables(self, kubernetes_version: str = "") -> list[str]:
+    def _variables(self, kubernetes_version: str = "", kept_plan: str = "") -> list[str]:
         options = self.options
         variables = {
             "project_id": options.project,
@@ -491,6 +491,8 @@ class Deployment:
             variables["backup_retain_days"] = str(options.backup_retain_days)
         if kubernetes_version:
             variables["kubernetes_version"] = kubernetes_version
+        if kept_plan:
+            variables["kept_backup_plan"] = kept_plan
         return [item for name, value in variables.items() for item in ("-var", f"{name}={value}")]
 
     def _cluster_kubectl(self, context: str | None) -> platform_backup.Kubectl:
@@ -1776,8 +1778,7 @@ class Deployment:
             # keeps its own, and a rerun reads no offered versions.
             created = "cluster_name" in self.outputs()
             version = _backup_minor(backup) if created else self._cluster_version(backup)
-        if options.backup:
-            self._adopt_plan(version)
+        kept_plan = self._kept_plan() if options.backup else ""
         with TemporaryDirectory(prefix="heartwood-gke-") as directory:
             work = Path(directory)
             plan_file = work / "plan"
@@ -1788,7 +1789,7 @@ class Deployment:
                     "-lock-timeout=120s",
                     "-detailed-exitcode",
                     f"-out={plan_file}",
-                    *self._variables(version),
+                    *self._variables(version, kept_plan),
                 )
             )
             if plan.returncode not in (0, 2):
@@ -1828,13 +1829,17 @@ class Deployment:
                 change
                 for change in shown.get("resource_changes", [])
                 if change.get("change", {}).get("actions") not in (["no-op"], ["read"])
+                or change.get("change", {}).get("importing")
             ]
             self.out("")
             self.out(f"OpenTofu changes: {len(changes)} resource(s).")
             if infrastructure_changes and not changes:
                 self.out("  the outputs of the configuration change")
             for change in changes:
-                actions = "/".join(change["change"]["actions"])
+                importing = ["import"] if change["change"].get("importing") else []
+                actions = "/".join(
+                    [*importing, *(a for a in change["change"]["actions"] if a != "no-op")]
+                )
                 self.out(f"  {actions} {change.get('address', '')}")
             action = "install or upgrade" if release_changes else "unchanged"
             self.out(f"Helm release {RELEASE}: {action}.")
@@ -1958,30 +1963,22 @@ class Deployment:
         name = self.backups.plan_name(cluster)
         return next((plan for plan in found.plans if plan.get("name") == name), None)
 
-    def _adopt_plan(self, kubernetes_version: str) -> None:
-        """Take a backup plan that an earlier removal kept into the OpenTofu state.
+    def _kept_plan(self) -> str:
+        """Return the backup plan that an earlier removal kept, or "" without one.
 
         The plan is named after the cluster, so the configuration would otherwise try to
-        create a plan that exists.
+        create a plan that exists. The OpenTofu plan imports it, so the state changes only
+        with the confirmed apply.
         """
         name = self.backups.plan_name(CLUSTER)
         # Before the first apply there is no state to list, and the command fails.
         listed = self.run(self._tofu("state", "list"))
         if listed.returncode == 0 and PLAN_RESOURCE in listed.stdout.split():
-            return
+            return ""
         if self.backups.plan(name) is None:
-            return
-        self.out(f"The backup plan {name} exists and is taken into the OpenTofu state.")
-        self._streamed(
-            *self._tofu(
-                "import",
-                "-input=false",
-                "-lock-timeout=120s",
-                *self._variables(kubernetes_version),
-                PLAN_RESOURCE,
-                name,
-            )
-        )
+            return ""
+        self.out(f"The backup plan {name} exists, and the plan imports it into the OpenTofu state.")
+        return name
 
     def _cluster_version(self, backup: dict[str, Any]) -> str:
         """Return the Kubernetes minor version at which a restore creates the cluster.
