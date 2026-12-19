@@ -450,6 +450,13 @@ def test_realm_import_holds_scopes_and_no_credential(objects: list[dict[str, Any
     for scope in project_scopes:
         assert scope == project_scope_representation(scope["name"].removeprefix("project-"))
         assert scope["name"] in clients["heartwood-cli"]["optionalClientScopes"]
+    # Keycloak lets the control service, which lacks manage-realm, write only the
+    # protocol mapper types that the realm allows client administrators.
+    allowed = realm["attributes"]["allowedProtocolMapperTypesForClientAdministrators"]
+    assert set(allowed.split(",")) == {
+        mapper["protocolMapper"]
+        for mapper in project_scope_representation("added")["protocolMappers"]
+    }
     account, *researchers = realm["users"]
     assert account["clientRoles"] == {"realm-management": ["manage-clients"]}
     # Each password is a reference to the environment of Keycloak, never a value.

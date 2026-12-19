@@ -97,7 +97,13 @@ minute. A successful sign-in or twelve hours without a failure reset the count. 
 lockout is temporary, so failures from someone else cannot disable an account for good.
 */ -}}
 {{- $bruteForce := dict "bruteForceProtected" true "permanentLockout" false "maxTemporaryLockouts" 0 "bruteForceStrategy" "MULTIPLE" "failureFactor" 5 "waitIncrementSeconds" 60 "maxFailureWaitSeconds" 900 "maxDeltaTimeSeconds" 43200 "quickLoginCheckMilliSeconds" 1000 "minimumQuickLoginWaitSeconds" 60 -}}
-{{- $realm := merge (dict "realm" "heartwood" "enabled" true "verifyEmail" .Values.keycloak.verifyEmail "clientScopes" $scopes "defaultDefaultClientScopes" (list "role_list" "saml_organization" "AuthnContextClassRef" "profile" "email" "roles" "web-origins" "acr" "basic") "defaultOptionalClientScopes" (list "offline_access" "address" "phone" "microprofile-jwt" "organization") "clients" $clients "users" $users) $bruteForce -}}
+{{- /*
+Keycloak lets an administrator without manage-realm, such as the control service with
+manage-clients, write only the protocol mapper types this attribute lists. The control
+service creates the scope of a project added later with its audience mapper.
+*/ -}}
+{{- $realmAttributes := dict "allowedProtocolMapperTypesForClientAdministrators" "oidc-audience-mapper" -}}
+{{- $realm := merge (dict "realm" "heartwood" "enabled" true "attributes" $realmAttributes "verifyEmail" .Values.keycloak.verifyEmail "clientScopes" $scopes "defaultDefaultClientScopes" (list "role_list" "saml_organization" "AuthnContextClassRef" "profile" "email" "roles" "web-origins" "acr" "basic") "defaultOptionalClientScopes" (list "offline_access" "address" "phone" "microprofile-jwt" "organization") "clients" $clients "users" $users) $bruteForce -}}
 {{- if $provider -}}
 {{- $realm = merge $realm (omit $provider "emailMapper") -}}
 {{- end -}}
