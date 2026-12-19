@@ -433,6 +433,10 @@ describe("ConsoleEntry", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "The sign-out did not complete.",
     );
+    // The session is still live, so a later visit may sign in by itself again.
+    expect(
+      window.localStorage.getItem("heartwood-console-signed-out"),
+    ).toBeNull();
     expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible();
   });
 

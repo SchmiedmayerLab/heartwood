@@ -267,6 +267,7 @@ export const ConsoleEntry = () => {
         });
       } else {
         // The console refused the sign-out, so the session is still live.
+        recordSignIn();
         setState((current) =>
           current.kind === "signed-in" ?
             {
