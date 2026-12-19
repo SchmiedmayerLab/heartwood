@@ -93,3 +93,8 @@
   margin: 0 0 12px;
   line-height: 1.5;
 }
+
+/* The base theme's password visibility button has no icon in this theme. */
+.heartwood-password-toggle {
+  display: none;
+}

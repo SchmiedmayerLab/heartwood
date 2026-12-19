@@ -6,16 +6,25 @@
  * SPDX-License-Identifier: MIT
  */
 
-// Build the stylesheet and script of the Keycloak login theme and write them into the
-// chart, which ships the theme to Keycloak in a ConfigMap. Keycloak serves theme files
-// under a path that changes only with its own version and lets browsers keep them for
-// 30 days, so each file name carries a hash of its content and theme.properties names
-// the current files. With --check, fail when the committed files differ from a build.
+// Build the Keycloak login theme's stylesheet and script and write them into the chart,
+// which ships the theme to Keycloak in a ConfigMap. The class lists of theme.properties
+// that stand for Grove's Button, Input and Label are taken from the markup that those
+// components render, so the theme follows a change of the console's components.
+// Keycloak serves theme files under a path that changes only with its own version and
+// lets browsers keep them for 30 days, so each built file's name carries a hash of its
+// content and theme.properties names the current files. Every class that the theme's
+// templates and theme.properties name must be defined by the stylesheet. With --check,
+// fail when the committed files differ from a build.
 
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 
+import { Button } from "@schmiedmayerlab/grove-design-system/components/Button";
+import { Input } from "@schmiedmayerlab/grove-design-system/components/Input";
+import { Label } from "@schmiedmayerlab/grove-design-system/components/Label";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { build } from "vite";
 
 const packageDirectory = resolve(dirname(resolve(process.argv[1])), "..");
@@ -30,7 +39,63 @@ const outputs = [
   { built: "css/theme.css", directory: "css", key: "styles" },
   { built: "js/theme.js", directory: "js", key: "scripts" },
 ];
+// Classes of the templates that no rule styles: hooks for Keycloak's scripts and
+// markup that only carries the console's structure.
+const unstyled = new Set(["heartwood-mark"]);
 const checkOnly = process.argv.includes("--check");
+
+/** The class list of a component's rendered root element. */
+const classes = (component, props = {}, ...children) => {
+  const markup = renderToStaticMarkup(
+    createElement(component, props, ...children),
+  );
+  const match = /^<[a-z]+[^>]* class="([^"]*)"/.exec(markup);
+  if (match === null) throw new Error(`${markup} has no class attribute.`);
+  return match[1].split(/\s+/).filter(Boolean);
+};
+
+/** Replace the value of a `key = value` line of theme.properties. */
+const setProperty = (text, key, value) => {
+  const line = new RegExp(`^${key} ?=.*$`, "m");
+  if (!line.test(text)) throw new Error(`theme.properties has no ${key} line.`);
+  // The spaces around = keep each class name a separate word for the Tailwind scan.
+  return text.replace(line, value ? `${key} = ${value}` : `${key} =`);
+};
+
+// The shared classes of both button variants form kcButtonClass; each variant adds its own.
+const primaryButton = classes(Button, {}, "x");
+const outlineButton = classes(Button, { variant: "outline" }, "x");
+const sharedButton = primaryButton.filter((name) =>
+  outlineButton.includes(name),
+);
+const derived = {
+  kcButtonClass: sharedButton,
+  kcButtonPrimaryClass: primaryButton.filter(
+    (name) => !sharedButton.includes(name),
+  ),
+  kcButtonDefaultClass: outlineButton.filter(
+    (name) => !sharedButton.includes(name),
+  ),
+  kcInputClass: classes(Input),
+  kcLabelClass: classes(Label, {}, "x"),
+};
+
+const committedProperties = await readFile(properties, "utf8");
+let themeProperties = committedProperties;
+for (const [key, names] of Object.entries(derived))
+  themeProperties = setProperty(themeProperties, key, names.join(" "));
+// The stylesheet build scans theme.properties for the class names it needs, so a
+// changed component's classes are written, or reported, before the build.
+if (themeProperties !== committedProperties) {
+  if (checkOnly) {
+    console.error(
+      "The Keycloak theme's component classes are stale; run npm run keycloak-theme:\n  " +
+        relative(repositoryRoot, properties),
+    );
+    process.exit(1);
+  }
+  await writeFile(properties, themeProperties);
+}
 
 await build({
   root: packageDirectory,
@@ -39,22 +104,51 @@ await build({
 });
 
 const expected = new Map();
-let themeProperties = await readFile(properties, "utf8");
+let stylesheet = "";
 for (const output of outputs) {
   const content = await readFile(
     join(packageDirectory, "dist-keycloak-theme", output.built),
     "utf8",
   );
+  if (output.directory === "css") stylesheet = content;
   const hash = createHash("sha256").update(content).digest("hex").slice(0, 12);
   const [name, extension] = output.built.split("/")[1].split(".");
   const file = `${output.directory}/${name}-${hash}.${extension}`;
   expected.set(join(login, "resources", file), content);
-  const line = new RegExp(`^${output.key}=.*$`, "m");
-  if (!line.test(themeProperties))
-    throw new Error(`theme.properties has no ${output.key} line.`);
-  themeProperties = themeProperties.replace(line, `${output.key}=${file}`);
+  themeProperties = themeProperties.replace(
+    new RegExp(`^${output.key}=.*$`, "m"),
+    `${output.key}=${file}`,
+  );
 }
 expected.set(properties, themeProperties);
+
+// Every class of the templates and of theme.properties needs a rule of the stylesheet,
+// so a renamed console class or a removed utility fails here.
+const named = new Set();
+for (const name of await readdir(login)) {
+  if (!name.endsWith(".ftl")) continue;
+  const template = await readFile(join(login, name), "utf8");
+  for (const [, value] of template.matchAll(/class="([^"]*)"/g))
+    for (const word of value.replace(/\$\{[^}]*\}/g, " ").split(/\s+/))
+      if (word) named.add(word);
+}
+for (const [, value] of themeProperties.matchAll(/^kc\w* ?= ?(.*)$/gm))
+  for (const word of value.split(/\s+/)) if (word) named.add(word);
+const escaped = (name) =>
+  name.replace(/[^a-zA-Z0-9_-]/g, (character) => `\\${character}`);
+const undefinedClasses = [...named].filter(
+  (name) =>
+    !unstyled.has(name) &&
+    !new RegExp(`\\.${escaped(escaped(name))}(?![a-zA-Z0-9_\\\\-])`).test(
+      stylesheet,
+    ),
+);
+if (undefinedClasses.length > 0) {
+  console.error(
+    `The Keycloak theme names classes that its stylesheet does not define:\n  ${undefinedClasses.join("\n  ")}`,
+  );
+  process.exit(1);
+}
 
 // The files that a build writes, and any earlier build's files that it replaces.
 const present = new Map();
@@ -66,7 +160,7 @@ for (const output of outputs) {
     present.set(path, await readFile(path, "utf8"));
   }
 }
-present.set(properties, await readFile(properties, "utf8"));
+present.set(properties, committedProperties);
 
 const stale = [...expected].filter(
   ([path, content]) => present.get(path) !== content,

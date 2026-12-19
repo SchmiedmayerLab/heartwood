@@ -112,6 +112,7 @@ Keycloak's pages and emails use the Heartwood login and email themes, which give
 The themes are the files under `files/keycloak-theme`, which the ConfigMap `keycloak-theme` mounts at `/opt/keycloak/themes/heartwood` in the upstream Keycloak image, and the realm import sets them as the realm's `loginTheme` and `emailTheme`.
 The login theme replaces Keycloak's page frame and the pages of its sign-in, device sign-in, consent, sign-out, error and information steps, and keeps Keycloak's other pages and messages, so error texts and other languages stay Keycloak's.
 Its stylesheet and script are built from the web interface package with `npm run keycloak-theme`, which names each file by a hash of its content, because Keycloak lets browsers cache theme files for 30 days under a path that changes only with its own version.
+The same command writes the class lists of the theme's buttons, fields and labels from the markup of Grove's Button, Input and Label, and fails when a template or `theme.properties` names a class that the stylesheet does not define; the Web UI workflow runs it with `--check`, so a change of the console's components or styles that the theme does not follow fails there.
 A changed theme restarts Keycloak, which caches the theme's templates.
 Keycloak imports the realm only at its first start, so a realm that exists keeps Keycloak's own themes until an administrator sets `loginTheme` and `emailTheme` to `heartwood` through the admin API.
 
