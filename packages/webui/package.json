@@ -16,6 +16,8 @@
     "dev": "vite --host 127.0.0.1",
     "duplicates:check": "jscpd --config ../../.jscpd.json --no-colors --no-tips ../../packages/*/src",
     "format:check": "prettier --check .",
+    "keycloak-theme": "node scripts/keycloak-theme.mjs",
+    "keycloak-theme:check": "node scripts/keycloak-theme.mjs --check",
     "license:check": "node scripts/check-licenses.mjs",
     "lint": "eslint .",
     "preview": "vite preview --host 127.0.0.1",

@@ -42,6 +42,12 @@ SPDX-License-Identifier: MIT
 **Authorization Domain**
 : A Terra access restriction that limits a workspace and its data to members of named groups.
 
+**Backup for GKE**
+: A Google Cloud service that stores the Kubernetes objects and Persistent Disk snapshots of selected namespaces of a GKE cluster outside the cluster and restores them into a cluster; the Kubernetes reference platform can use it as an option of its GKE deployment.
+
+**Backup plan**
+: The Backup for GKE resource that names the cluster, the namespaces, the schedule and the retention of a series of backups.
+
 **Calico**
 : A Kubernetes network plugin that enforces NetworkPolicy; the Kubernetes cluster stage installs it on kind.
 
@@ -50,6 +56,9 @@ SPDX-License-Identifier: MIT
 
 **Carina**
 : Stanford's research-computing platform using project storage and Slurm-managed compute.
+
+**cert-manager**
+: A Kubernetes controller that requests and renews certificates, here from Let's Encrypt, and stores them in Secrets.
 
 **ChatGPT subscription connection**
 : Account-based access to supported Codex models through OpenHands, separate from OpenAI API billing and API keys.
@@ -72,6 +81,9 @@ SPDX-License-Identifier: MIT
 **Credential placeholder**
 : A stand-in value the sandbox's inference transport substitutes for the real provider credential, so the worker never holds that credential.
 
+**Crash consistency**
+: The property of a volume backup that holds what was on the disk at one moment, as after a loss of power; a database recovers from it as from a crash, and several volumes backed up this way need not show the same moment.
+
 **Cross-site request forgery (CSRF)**
 : An attack in which another page makes a browser send a request with the cookies of a site where the person is signed in; the platform console refuses such requests by their origin and a per-session token.
 
@@ -89,6 +101,9 @@ SPDX-License-Identifier: MIT
 
 **Device-code sign-in**
 : An OAuth flow in which one interface displays a short-lived code that the user enters on a separate provider sign-in page.
+
+**DNS-01 challenge**
+: A certificate challenge in which a certificate authority, such as Let's Encrypt, checks control of a domain through a TXT record in its DNS zone; a wildcard certificate needs it.
 
 **Docker**
 : Container software; the managed worker's reference driver launches sandboxes through a local Docker socket.
@@ -132,6 +147,9 @@ SPDX-License-Identifier: MIT
 **Hugging Face**
 : A model repository service used by Heartwood to inspect public metadata and download supported model artifacts.
 
+**Identity brokering**
+: Sign-in in which one identity provider, such as the Kubernetes reference platform's Keycloak, sends the person to another provider, such as an institution's sign-in service, and issues its own tokens from the answer.
+
 **Ingress**
 : The validated network route through which a browser or API client reaches the Heartwood gateway, such as direct loopback, a Jupyter proxy, or an explicitly trusted platform proxy.
 
@@ -161,6 +179,9 @@ SPDX-License-Identifier: MIT
 
 **kind**
 : Kubernetes in Docker, a tool that runs a Kubernetes cluster in containers; continuous integration uses it for the Kubernetes cluster stage.
+
+**Konnectivity**
+: A proxy through which a Kubernetes control plane reaches nodes and pods; on GKE its `konnectivity-agent` pods in `kube-system` carry the control plane's connections, such as admission webhook calls, to pods.
 
 **Kubernetes pod**
 : The unit in which a Kubernetes cluster runs one or more containers that share a network identity and volumes; the OpenShell Kubernetes driver runs each sandbox as a workload pod and a supervisor pod.
@@ -279,11 +300,17 @@ SPDX-License-Identifier: MIT
 **Quantization**
 : A lower-precision model representation, such as AWQ, GPTQ, or FP8, used to reduce memory and storage requirements.
 
+**Realm role**
+: A role that Keycloak grants to accounts of a realm and lists in their tokens; on the Kubernetes reference platform, the role `heartwood-administrator` grants the administrator role of the control service.
+
 **Reconciliation**
 : Settling a worker attempt whose outcome is uncertain, such as after a gateway stop, by observing the sandbox outside the worker and recording revocation or keeping the attempt fenced.
 
 **Records service**
 : The deployment-owned storage service that retains signed audit checkpoints outside the project.
+
+**Relying party**
+: An application registered at an OpenID Connect provider that receives its sign-ins, such as the reference platform's Keycloak at an institution's provider.
 
 **Research MCP server**
 : An MCP server at a deployment-approved origin that the gateway calls as a client; its selected tools reach a worker as client tools, and every call is an outside operation.
@@ -296,6 +323,9 @@ SPDX-License-Identifier: MIT
 
 **Responses API**
 : OpenAI's current API shape for model responses, tool calls, and related agent interactions.
+
+**Restore plan**
+: The Backup for GKE resource that names the backup plan, the target cluster and what restores of that plan bring back; the reference platform's deployment tool creates one for a restore and deletes it afterwards.
 
 **Result release**
 : A separate researcher decision that discloses an outside operation's result, by exact content, to the worker and its model route.
@@ -320,6 +350,9 @@ SPDX-License-Identifier: MIT
 
 **Server-sent events (SSE)**
 : A one-way HTTP event stream from the gateway to an interface; Heartwood reconnects using an explicit event cursor.
+
+**Service account impersonation**
+: A Google Cloud mechanism in which a signed-in account that holds the Service Account Token Creator role on a service account obtains short-lived credentials of that service account, so no service account key is needed.
 
 **SHA-256**
 : A cryptographic hash function Heartwood uses to verify that model files and other artifacts have not changed.
@@ -362,6 +395,12 @@ SPDX-License-Identifier: MIT
 
 **Worker attempt**
 : One gateway-issued launch of a managed worker, journaled with its identity, image, and policy before the sandbox is created and moved through `prepared`, `active`, `fenced`, and `revoked`.
+
+**Workload Identity**
+: The GKE mechanism through which a Kubernetes service account acts as a Google service account without a key.
+
+**Workload identity federation**
+: The Google Cloud mechanism through which a workload outside Google Cloud, such as a GitHub Actions job, exchanges a token of its own identity provider for short-lived Google credentials without a service account key; a workload identity pool and its provider state which tokens are accepted.
 
 **Workload prediction**
 : One revision of a research plan's elements, such as exploration, batch, and inference work, with their quantities, runtime profiles, assumptions, and uncertainty, which a platform prices into an estimate.

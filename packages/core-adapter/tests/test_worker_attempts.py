@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from threading import Event
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -41,6 +43,7 @@ from heartwood.core_adapter.worker_attempts import (
     WorkerAttemptRecord,
     WorkerControlPlane,
     WorkerControlPlaneError,
+    WorkerControlPlaneRemoval,
     WorkerRevocationEvidence,
     WorkerRuntimeBinding,
     current_worker_attempt,
@@ -980,3 +983,146 @@ def test_legacy_attempt_is_fenced_and_reconciliation_against_it_is_refused(
     service.revoke_worker(lambda record: _revocation(record.intent.attempt_id))
     revoked = _record(service)
     assert (revoked.phase, revoked.schema_version) == ("revoked", "heartwood.worker-attempt.v1")
+
+
+_RESTORED_CONTROL_PLANE = WorkerControlPlane(
+    control_plane_sha256="3" * 64, container_runtime_sha256="4" * 64
+)
+
+
+def _removal(completed_at: str) -> WorkerControlPlaneRemoval:
+    return WorkerControlPlaneRemoval(
+        reason="restored-from-backup",
+        backup="projects/synthetic/backups/manual-1",
+        backup_completed_at=datetime.fromisoformat(completed_at),
+    )
+
+
+def _removed(
+    record: WorkerAttemptRecord,
+    completed_at: str = "2999-01-01T00:00:00Z",
+    control_plane: WorkerControlPlane = _RESTORED_CONTROL_PLANE,
+) -> WorkerRevocationEvidence:
+    return WorkerRevocationEvidence(
+        attempt_id=record.intent.attempt_id,
+        sandbox_id=record.runtime.sandbox_id if record.runtime else None,
+        observer_id="synthetic-restored-control-plane",
+        evidence_sha256="e" * 64,
+        outcome="control-plane-removed",
+        removal=_removal(completed_at),
+        control_plane=control_plane,
+    )
+
+
+def test_removal_evidence_names_the_statement_and_another_control_plane(
+    service: SessionService,
+) -> None:
+    _activate(service)
+    fenced = _record(service).model_copy(update={"phase": "fenced"})
+    evidence = _removed(fenced)
+    revoked = WorkerAttemptRecord(
+        phase="revoked", intent=fenced.intent, runtime=fenced.runtime, revocation=evidence
+    )
+    assert revoked.revocation == evidence
+    with pytest.raises(ValidationError, match="platform statement"):
+        WorkerRevocationEvidence.model_validate({**evidence.model_dump(), "removal": None})
+    with pytest.raises(ValidationError, match="platform statement"):
+        WorkerRevocationEvidence.model_validate({**evidence.model_dump(), "control_plane": None})
+    with pytest.raises(ValidationError, match="platform statement"):
+        WorkerRevocationEvidence.model_validate({**evidence.model_dump(), "outcome": "revoked"})
+    with pytest.raises(ValidationError, match="its own removal"):
+        WorkerAttemptRecord(
+            phase="revoked",
+            intent=fenced.intent,
+            runtime=fenced.runtime,
+            revocation=_removed(fenced, control_plane=_CONTROL_PLANE),
+        )
+    with pytest.raises(ValidationError, match="another runtime"):
+        WorkerAttemptRecord(
+            phase="revoked",
+            intent=fenced.intent,
+            runtime=fenced.runtime,
+            revocation=evidence.model_copy(update={"sandbox_id": "other-worker"}),
+        )
+    with pytest.raises(ValidationError, match="names its control plane"):
+        WorkerAttemptRecord(
+            schema_version="heartwood.worker-attempt.v1",
+            phase="revoked",
+            intent=fenced.intent.model_copy(update={"control_plane": None}),
+            runtime=fenced.runtime,
+            revocation=evidence,
+        )
+
+
+def test_a_restore_revokes_an_active_attempt_of_the_removed_control_plane(
+    service: SessionService,
+) -> None:
+    _activate(service)
+    attempt = _record(service).intent.attempt_id
+    before = len(service.replay_events())
+    evidence = service.revoke_worker(_removed)
+    # The fence and the revocation are appended; the earlier history stays as it was.
+    events = service.replay_events()
+    assert [event.payload["phase"] for event in events[before:]] == ["fenced", "revoked"]
+    revoked = current_worker_attempt(events)
+    assert revoked is not None
+    assert (revoked.phase, revoked.intent.attempt_id) == ("revoked", attempt)
+    assert revoked.revocation == evidence
+    assert evidence.outcome == "control-plane-removed"
+
+
+def test_a_restore_statement_never_covers_an_attempt_prepared_after_its_backup(
+    service: SessionService,
+) -> None:
+    _activate(service)
+    with pytest.raises(WorkerControlPlaneError, match="not prepared before the backup"):
+        service.revoke_worker(lambda record: _removed(record, "2026-01-01T00:00:00Z"))
+    assert _record(service).phase == "fenced"
+    # A record appended past the check fails replay.
+    fenced = _record(service)
+    forged = WorkerAttemptRecord(
+        phase="revoked",
+        intent=fenced.intent,
+        runtime=fenced.runtime,
+        revocation=_removed(fenced, "2026-01-01T00:00:00Z"),
+    )
+    with service._command_lock:
+        service._record_event(
+            EventKind.WORKER_ATTEMPT_RECORDED,
+            cast(dict[str, JsonValue], forged.model_dump(mode="json")),
+        )
+    with pytest.raises(WorkerControlPlaneError, match="not prepared before the backup"):
+        current_worker_attempt(service.replay_events())
+
+
+def test_a_restore_statement_compares_only_zoned_journal_times() -> None:
+    intent = WorkerAttemptIntent(
+        project_id=_PROJECT,
+        session_id="session-main",
+        attempt_id=uuid4(),
+        conversation_id=uuid4(),
+        image_digest=_IMAGE,
+        gateway_policy_sha256="a" * 64,
+        sandbox_policy_sha256="b" * 64,
+        input_manifest_sha256="c" * 64,
+        control_plane=_CONTROL_PLANE,
+    )
+    prepared = WorkerAttemptRecord(phase="prepared", intent=intent)
+    fenced = WorkerAttemptRecord(phase="fenced", intent=intent)
+    revoked = WorkerAttemptRecord(
+        phase="revoked", intent=intent, revocation=_removed(fenced, "2026-01-01T00:00:00Z")
+    )
+    journal = _journal(
+        *(
+            (
+                EventKind.WORKER_ATTEMPT_RECORDED,
+                cast(dict[str, JsonValue], record.model_dump(mode="json")),
+            )
+            for record in (prepared, fenced, revoked)
+        )
+    )
+    # Prepared exactly at the time the backup completed, so the statement covers it.
+    assert current_worker_attempt(journal) == revoked
+    unzoned = (journal[0].model_copy(update={"occurred_at": "2026-01-01T00:00:00"}), *journal[1:])
+    with pytest.raises(WorkerControlPlaneError, match="not prepared before the backup"):
+        current_worker_attempt(unzoned)

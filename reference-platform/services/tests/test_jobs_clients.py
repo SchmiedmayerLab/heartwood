@@ -111,13 +111,14 @@ def test_presigned_urls_name_only_a_store_that_serves_https() -> None:
         StoreObjects("http://versitygw.example.test:7070", "us-east-1", {}, httpx.Client())
 
 
-def _store(handle: httpx.MockTransport) -> StoreObjects:
+def _store(handle: httpx.MockTransport, sleeps: list[float] | None = None) -> StoreObjects:
     return StoreObjects(
         "https://versitygw.example.test:7070",
         "us-east-1",
         {"demo": ProjectBucket("hw-project-demo", Credentials("jobs-demo", "secret"))},
         httpx.Client(transport=handle),
         clock=lambda: _NOW,
+        sleep=(sleeps if sleeps is not None else []).append,
     )
 
 
@@ -173,6 +174,40 @@ def test_inputs_are_existing_project_objects_read_through_short_urls() -> None:
         "/hw-project-demo/datasets/cohort/other.csv",
         "/hw-project-demo/datasets/results/count.txt",
     ]
+
+
+def test_an_input_check_is_sent_once_more_after_a_transport_or_server_error() -> None:
+    replies: list[httpx.Response | Exception] = []
+    sent: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.method)
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    sleeps: list[float] = []
+    store = _store(httpx.MockTransport(handle), sleeps)
+    replies[:] = [httpx.ConnectError("reset"), httpx.Response(200)]
+    assert urlsplit(store.input_url("demo", "cohort.data.csv", 900)).path.endswith("/data.csv")
+    replies[:] = [httpx.Response(503), httpx.Response(404)]
+    with pytest.raises(ObjectNotFoundError):
+        store.input_url("demo", "cohort.data.csv", 900)
+    replies[:] = [httpx.Response(502), httpx.Response(503)]
+    with pytest.raises(httpx.HTTPStatusError):
+        store.input_url("demo", "cohort.data.csv", 900)
+    replies[:] = [httpx.ReadTimeout("slow"), httpx.ReadTimeout("slow")]
+    with pytest.raises(httpx.ReadTimeout):
+        store.input_url("demo", "cohort.data.csv", 900)
+    assert (sent, sleeps) == (["HEAD"] * 8, [0.5] * 4)
+    # A refusal or a missing object is an answer, so it is not asked again.
+    sent.clear()
+    for status in (403, 404):
+        replies[:] = [httpx.Response(status)]
+        with pytest.raises(ObjectNotFoundError):
+            store.input_url("demo", "cohort.data.csv", 900)
+    assert (sent, sleeps) == (["HEAD"] * 2, [0.5] * 4)
 
 
 def test_outputs_go_below_the_results_prefix_of_the_operation() -> None:
@@ -250,6 +285,7 @@ def _settings(**changes: object) -> dict[str, object]:
     "changes",
     [
         {"images": ["registry.example.test/task:latest"]},
+        # The enforcement waits for the executor's report of an unscheduled task.
         {"reconcile_seconds": 300},
         {"start_deadline_seconds": 7 * 24 * 3600},
         # Presigned URLs never travel in plain HTTP.

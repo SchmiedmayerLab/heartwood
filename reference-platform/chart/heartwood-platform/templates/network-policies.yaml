@@ -76,6 +76,31 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+    {{- if and .Values.keycloak.identityProvider.alias .Values.keycloak.identityProvider.inCluster }}
+    # Keycloak calls an identity provider in the cluster, which can be a realm of Keycloak
+    # itself, as the synthetic provider of the cluster tests is.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "heartwood.selector" (dict "context" . "component" "keycloak") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8443
+    {{- end }}
+    {{- if include "heartwood.keycloakHost" . }}
+    {{- $gateways := .Values.control.gateways }}
+    # The Gateway data plane forwards the browser's requests to Keycloak's public host.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "control.gateways.dataPlane.namespace must name the namespace of the Gateway data plane" $gateways.dataPlane.namespace }}
+          podSelector:
+            matchLabels:
+              {{- $gateways.dataPlane.podLabels | toYaml | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8443
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

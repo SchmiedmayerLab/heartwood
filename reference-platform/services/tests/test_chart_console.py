@@ -14,6 +14,7 @@ import subprocess
 from typing import Any
 
 import pytest
+import yaml
 from cryptography import x509
 from heartwood_platform.console.__main__ import Settings
 from test_chart import _CHART, _TEMPLATE, _named
@@ -111,6 +112,41 @@ def test_the_console_configuration_is_valid_and_holds_no_credential(
     assert control["recent_sign_in_seconds"] == 60
     # The settings name the client secret's file; they admit no other field.
     assert str(settings.keycloak.client_secret_file).startswith("/etc/heartwood-console/")
+
+
+def test_the_console_reports_the_deployment_of_the_values() -> None:
+    def deployment(*arguments: str) -> dict[str, Any]:
+        output = subprocess.run(
+            [*_TEMPLATE, "--values", str(_CHART / "values-kind.yaml"), *arguments],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        text = _named(
+            [item for item in yaml.safe_load_all(output) if item is not None],
+            "ConfigMap",
+            "heartwood-console",
+        )["data"]["configuration.json"]
+        return Settings.model_validate_json(text).deployment.model_dump()
+
+    assert deployment() == {"commit": "", "preview": False}
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    assert deployment(
+        "--set-string", f"deployment.commit={commit}", "--set", "deployment.preview=true"
+    ) == {"commit": commit, "preview": True}
+    refused = subprocess.run(
+        [
+            *_TEMPLATE,
+            "--values",
+            str(_CHART / "values-kind.yaml"),
+            "--set-string",
+            "deployment.commit=main",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    assert "deployment" in refused.stderr
 
 
 def test_the_console_route_reaches_its_service_over_verified_tls(

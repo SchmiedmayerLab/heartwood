@@ -14,7 +14,7 @@ accepts only a token for itself, from the client of a project the researcher is 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -41,7 +41,8 @@ class Client:
     """A project client with the secret and redirect URI of one session."""
 
     client_id: str
-    client_secret: str
+    # The secret stays out of the representation, which pytest prints with a failed assertion.
+    client_secret: str = field(repr=False)
     redirect_uri: str
     session: str
 
@@ -153,8 +154,10 @@ def test_project_client_exchanges_for_one_service_audience(
     assert token["aud"] == "heartwood-control"
     assert token["azp"] == "hw-proj-demo"
     assert token["sub"] == FIRST
-    assert token["exp"] <= claims(researcher["access_token"])["exp"]
-    assert "refresh_token" not in exchanged
+    expiry = claims(researcher["access_token"])["exp"]
+    assert token["exp"] <= expiry
+    refreshable = "refresh_token" in exchanged
+    assert not refreshable, "the exchange issued a refresh token"
 
     status, context = platform.launch_context(exchanged["access_token"])
     assert status == 200, context
@@ -182,7 +185,8 @@ def test_another_project_client_cannot_exchange_the_token(
         platform.other, researcher["access_token"], "control", "heartwood-control"
     )
     assert status in {400, 403}
-    assert "access_token" not in refused
+    issued = "access_token" in refused
+    assert not issued, "the refused exchange issued a token"
 
 
 def test_control_service_refuses_a_token_for_another_service(
@@ -192,7 +196,8 @@ def test_control_service_refuses_a_token_for_another_service(
         platform.demo, researcher["access_token"], "data", "heartwood-data"
     )
     assert status == 200, exchanged.get("error_description")
-    assert claims(exchanged["access_token"])["aud"] == "heartwood-data"
+    audience = claims(exchanged["access_token"])["aud"]
+    assert audience == "heartwood-data"
 
     status, _ = platform.launch_context(exchanged["access_token"])
     assert status == 401
@@ -205,7 +210,8 @@ def test_exchanged_token_names_the_project_of_its_client(platform: Platform) -> 
         platform.other, tokens["access_token"], "control", "heartwood-control"
     )
     assert status == 200, exchanged.get("error_description")
-    assert claims(exchanged["access_token"])["azp"] == "hw-proj-other"
+    authorized = claims(exchanged["access_token"])["azp"]
+    assert authorized == "hw-proj-other"
     status, context = platform.launch_context(exchanged["access_token"])
     assert status == 200, context
     assert context["project_id"] == "other"
@@ -215,7 +221,8 @@ def test_exchanged_token_names_the_project_of_its_client(platform: Platform) -> 
 def test_registry_refuses_a_researcher_outside_the_project(platform: Platform) -> None:
     """Keycloak lets any account sign in to a project client; the registry decides."""
     tokens = platform.sign_in("researcher-two", platform.other)
-    assert claims(tokens["access_token"])["sub"] == SECOND
+    subject = claims(tokens["access_token"])["sub"]
+    assert subject == SECOND
     status, exchanged = platform.exchange(
         platform.other, tokens["access_token"], "control", "heartwood-control"
     )
@@ -256,4 +263,5 @@ def test_command_line_token_is_exchanged_by_the_project_client(platform: Platfor
         platform.other, tokens["access_token"], "control", "heartwood-control", basic=True
     )
     assert status in {400, 403}, (status, refused.get("error"))
-    assert "access_token" not in refused
+    issued = "access_token" in refused
+    assert not issued, "the refused exchange issued a token"

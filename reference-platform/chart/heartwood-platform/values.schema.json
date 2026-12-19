@@ -296,10 +296,130 @@
       "properties": {
         "url": {
           "type": "string",
-          "pattern": "^(https://[^/]+)?$"
+          "pattern": "^(https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?)?$"
         },
         "verifyEmail": {
           "type": "boolean"
+        },
+        "identityProvider": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "alias": {
+              "type": "string",
+              "pattern": "^([a-z][a-z0-9-]{0,62})?$"
+            },
+            "displayName": {
+              "type": "string",
+              "maxLength": 255,
+              "pattern": "^[^\\p{Cc}\\p{Cf}\\p{Cs}${}]*$"
+            },
+            "issuer": {
+              "type": "string",
+              "pattern": "^(https://[^\\s/?#${}]+(/[^\\s?#${}]*)?)?$"
+            },
+            "authorizationUrl": {
+              "type": "string",
+              "pattern": "^(https://[^\\s/?#${}]+(/[^\\s?#${}]*)?)?$"
+            },
+            "tokenUrl": {
+              "type": "string",
+              "pattern": "^(https://[^\\s/?#${}]+(/[^\\s?#${}]*)?)?$"
+            },
+            "userInfoUrl": {
+              "type": "string",
+              "pattern": "^(https://[^\\s/?#${}]+(/[^\\s?#${}]*)?)?$"
+            },
+            "jwksUrl": {
+              "type": "string",
+              "pattern": "^(https://[^\\s/?#${}]+(/[^\\s?#${}]*)?)?$"
+            },
+            "clientId": {
+              "type": "string",
+              "maxLength": 255,
+              "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}]*$"
+            },
+            "clientSecretName": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)?$"
+            },
+            "scopes": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[\\x21\\x23\\x25-\\x5b\\x5d-\\x7a\\x7c\\x7e]+$"
+              }
+            },
+            "administrators": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "claim",
+                "values"
+              ],
+              "properties": {
+                "claim": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255,
+                  "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}]+$"
+                },
+                "values": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}]([^\\p{Cc}\\p{Cf}\\p{Cs}${}]*[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}])?$"
+                  }
+                }
+              }
+            },
+            "administratorGroups": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "claim",
+                "values"
+              ],
+              "properties": {
+                "claim": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255,
+                  "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}]+$"
+                },
+                "values": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "pattern": "^[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}]([^\\p{Cc}\\p{Cf}\\p{Cs}${}]*[^\\s\\p{Cc}\\p{Cf}\\p{Cs}\\p{Z}${}])?$"
+                  }
+                }
+              }
+            },
+            "emailDomains": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+              }
+            },
+            "inCluster": {
+              "type": "boolean"
+            }
+          }
+        },
+        "sessionMaxSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 2592000
         }
       }
     },
@@ -569,7 +689,8 @@
                 "name",
                 "namespace",
                 "className",
-                "listener"
+                "listener",
+                "certificateSecret"
               ],
               "properties": {
                 "create": {
@@ -589,6 +710,10 @@
                 "listener": {
                   "type": "string",
                   "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+                },
+                "certificateSecret": {
+                  "type": "string",
+                  "pattern": "^([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)?$"
                 }
               }
             },
@@ -617,6 +742,12 @@
               "items": {
                 "type": "string",
                 "minLength": 1
+              }
+            },
+            "clusterServiceAnnotations": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
               }
             },
             "resources": {
@@ -996,6 +1127,7 @@
         "spendWriteSeconds",
         "settleWaitSeconds",
         "requestTimeoutSeconds",
+        "connectTimeoutSeconds",
         "syntheticModel",
         "localModel"
       ],
@@ -1117,6 +1249,11 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 86400
+        },
+        "connectTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
         },
         "syntheticModel": {
           "type": "object",
@@ -1318,6 +1455,24 @@
         },
         "resources": {
           "type": "object"
+        }
+      }
+    },
+    "deployment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "preview"
+      ],
+      "properties": {
+        "commit": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40})?$",
+          "description": "The commit whose published images the installation runs, or empty."
+        },
+        "preview": {
+          "type": "boolean"
         }
       }
     }

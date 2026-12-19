@@ -302,9 +302,8 @@ def test_a_proposal_states_the_effects_of_each_kind(platform: Platform) -> None:
     assert created.json()["effects"] == [
         "Project fresh is created without members, with the billing attribution grant-f and"
         " the policy policy-1.",
-        "A project created at run time has no bucket, datasets, client scope project-fresh or"
-        " job policy, and a session in it launches only after its inference budget has an"
-        " allocation.",
+        "A project created at run time has no bucket, datasets or job policy, and a session in"
+        " it launches only after its inference budget has an allocation.",
     ]
     allocated = _propose(platform, _ADMIN, _ALLOCATE)
     assert allocated.json()["effects"] == [

@@ -6,12 +6,20 @@
 
 # Every main commit is qualified and attested: this workflow has no concurrency group,
 # so a newer commit never cancels or replaces the run of an earlier one.
+# A manual run on another branch can publish that commit's images for tests of the branch,
+# after approval in the branch-images environment. Only main attests qualification evidence
+# and stage receipts.
 name: Native Qualification
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish_branch_images:
+        description: Publish the images of a commit on a branch other than main, after approval.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -60,10 +68,27 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: test-results/native-qualification/SHA256SUMS
+  # The images of a commit on another branch are published only after a required reviewer
+  # of the branch-images environment approves the run. The approval job runs no repository code.
+  branch-images-approval:
+    name: Approve Publishing Branch Images
+    needs: native-qualification
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish_branch_images &&
+      github.ref != 'refs/heads/main' && startsWith(github.ref, 'refs/heads/')
+    runs-on: ubuntu-24.04
+    environment: branch-images
+    permissions: {}
+    steps:
+      - name: Name the approved commit
+        run: echo "Publishing the images of ${GITHUB_SHA} from ${GITHUB_REF}"
   publish-images:
     name: Publish Platform Images
-    needs: [native-qualification, evidence-attestation]
-    if: github.ref == 'refs/heads/main'
+    needs: [native-qualification, evidence-attestation, branch-images-approval]
+    if: >-
+      !cancelled() && needs.native-qualification.result == 'success' &&
+      ((github.ref == 'refs/heads/main' && needs.evidence-attestation.result == 'success') ||
+      needs.branch-images-approval.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     # A manual run of the same commit waits, so two runs never push the same tags at once.
@@ -103,10 +128,12 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # A record of images from a branch other than main names that branch.
       - name: Push the images under the commit tag
         run: >-
           python3 reference-platform/tools/publish_images.py push test-results/built-images.json
           --registry "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" --output test-results/published-images.json
+          --source-ref "${GITHUB_REF}"
       - name: Record the published digests
         id: record
         run: |
@@ -133,7 +160,9 @@ jobs:
   image-attestation:
     name: Attest Published Subject ${{ matrix.subject }}
     needs: publish-images
-    if: github.ref == 'refs/heads/main'
+    # publish-images always has a skipped ancestor, which would skip a job without a status
+    # function in its condition.
+    if: ${{ !cancelled() && needs.publish-images.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       attestations: write
@@ -141,7 +170,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        subject: [worker, runtime, hosted-gateway, sandbox-gateway, platform-services, funnel, litellm, record]
+        subject: [worker, runtime, hosted-gateway, sandbox-gateway, platform-services, funnel, litellm, deployment, record]
     steps:
       - name: Attest the build provenance of the subject
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
@@ -152,6 +181,7 @@ jobs:
   verify-published-images:
     name: Verify the published platform images
     needs: image-attestation
+    if: ${{ !cancelled() && needs.image-attestation.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -181,7 +211,8 @@ jobs:
           record=test-results/published-images.json
           jq --exit-status --arg commit "${GITHUB_SHA}" '.commit == $commit' "${record}"
           python3 reference-platform/tools/publish_images.py values "${record}" \
-            --repository "${GITHUB_REPOSITORY}" --output test-results/published-values.yaml
+            --repository "${GITHUB_REPOSITORY}" --source-ref "${GITHUB_REF}" \
+            --output test-results/published-values.yaml
           # Cluster nodes and researchers pull these images without registry credentials.
           anonymous="$(mktemp -d)"
           jq --raw-output '.images[] | .repository + "@" + .digest' "${record}" |
@@ -199,7 +230,9 @@ jobs:
   stage-receipt:
     name: Attest published image stage receipts
     needs: kubernetes-qualification
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      !cancelled() && needs.kubernetes-qualification.result == 'success' &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: read

@@ -11,6 +11,10 @@ kind: Secret
 metadata:
   name: postgresql
   namespace: {{ .Release.Namespace }}
+  annotations:
+    # The image that wrote the data directory of the volume. A restore of the volume
+    # and this Secret into a new cluster is refused with another image.
+    heartwood.platform/postgresql-image: {{ .Values.images.postgresql | quote }}
   labels:
     {{- include "heartwood.labels" . | nindent 4 }}
 type: Opaque

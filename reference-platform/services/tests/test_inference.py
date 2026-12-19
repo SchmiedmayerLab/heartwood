@@ -34,7 +34,14 @@ from heartwood_platform.control.inference import (
     SessionRoute,
     request_headroom,
 )
-from heartwood_platform.control.litellm import InferenceGatewayError, LiteLLM, Spend, key_hash
+from heartwood_platform.control.litellm import (
+    UNKNOWN_KEY_DETAIL,
+    InferenceGatewayError,
+    LiteLLM,
+    Spend,
+    UnknownKeyError,
+    key_hash,
+)
 from heartwood_platform.control.openshell import (
     OpenShellProviders,
     ProviderBinding,
@@ -124,7 +131,7 @@ class FakeProxy:
         if request.url.path == "/heartwood/keys/drain":
             token = body["key"]
             if token not in self.keys:
-                return httpx.Response(404)
+                return httpx.Response(404, json={"detail": "The worker key does not exist"})
             entry = self.keys[token]
             entry["blocked"] = True
             if token in self.pending or entry["spend"] != entry["live"]:
@@ -413,6 +420,10 @@ class Route:
 @pytest.fixture
 def route(tmp_path: Path) -> Route:
     return Route(tmp_path)
+
+
+def _worker(route: Route, token: str) -> bool:
+    return bool(route.proxy.keys[token]["metadata"]["purpose"] == "worker")
 
 
 def test_the_headroom_is_the_largest_cost_of_one_request() -> None:
@@ -848,18 +859,85 @@ def test_settlement_waits_when_a_stream_outlasts_equal_spend_readings(route: Rou
     assert route.sleeps == [5, 5]
 
 
-def test_settlement_keeps_the_record_of_an_unmeasured_missing_worker_key(route: Route) -> None:
+def test_settlement_charges_the_whole_budget_of_a_worker_key_the_proxy_does_not_have(
+    route: Route,
+) -> None:
     route.inference.prepare("abc", "demo", Decimal("0.006"), _ROUTE)
     token, _ = route.worker_key()
-    route.litellm.delete_key(token)
+    # The proxy's database is from before the session's first launch.
+    route.proxy.keys.clear()
 
-    with pytest.raises(InferenceGatewayError, match="keys/drain with 404"):
-        route.inference.settle("abc")
+    budget = Decimal("0.006") - _HEADROOM
+    assert route.inference.settle("abc") == Spend(budget, budget)
 
+    # The key cannot be created afterwards, and a restart keeps the settlement.
+    assert token in route.proxy.fenced
     reopened = route.configured(_MODELS)
-    assert not reopened.settled("abc")
-    with pytest.raises(InferenceGatewayError, match="keys/drain with 404"):
-        reopened.settle("abc")
+    assert reopened.settled("abc")
+    assert reopened.settle("abc") == Spend(budget, budget)
+
+
+def test_a_launch_replaces_a_worker_key_the_proxy_does_not_have_with_nothing_to_spend(
+    route: Route,
+) -> None:
+    route.inference.prepare("abc", "demo", Decimal("0.006"), _ROUTE)
+    old, _ = route.worker_key()
+    # A restore into a new cluster: the proxy's database is from before the session's
+    # first launch, and the session's new OpenShell gateway has no provider.
+    route.proxy.keys.clear()
+    route.openshell.providers.clear()
+
+    files = route.inference.prepare("abc", "demo", Decimal("0.006"), _ROUTE)
+
+    new, key = route.worker_key()
+    assert new != old
+    assert old in route.proxy.fenced
+    assert key["max_budget"] == 0
+    assert key_hash(route.openshell.providers["platform-route"]) == new
+    assert key_hash(files["model-discovery-key"]) in route.proxy.keys
+    # The session's deletion settles the lost key's whole budget as an estimate.
+    budget = Decimal("0.006") - _HEADROOM
+    assert route.inference.settle("abc") == Spend(budget, budget)
+
+
+def test_an_unknown_successor_of_an_interrupted_rotation_is_settled_within_the_budget(
+    route: Route,
+) -> None:
+    route.inference.prepare("abc", "demo", Decimal("0.006"), _ROUTE)
+    old, _ = route.worker_key()
+    route.proxy.spend(old, "0.001")
+    route.openshell.fail = "provider update"
+    with pytest.raises(ProviderError):
+        route.inference.rotate("abc", "demo", _ROUTE)
+    # The proxy's database is from before the rotation created the successor.
+    successor = next(token for token in route.proxy.keys if token != old and _worker(route, token))
+    del route.proxy.keys[successor]
+
+    budget = Decimal("0.006") - _HEADROOM
+    assert route.inference.settle("abc") == Spend(budget, budget - Decimal("0.001"))
+    assert successor in route.proxy.fenced
+
+
+def test_another_failure_of_the_drain_keeps_the_record_of_an_unmeasured_worker_key(
+    route: Route,
+) -> None:
+    route.inference.prepare("abc", "demo", Decimal("0.006"), _ROUTE)
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/heartwood/keys/drain":
+            return httpx.Response(503)
+        return route.proxy.handler(request)
+
+    failing = LiteLLM(
+        httpx.Client(
+            base_url="https://litellm.test:4000", transport=httpx.MockTransport(unavailable)
+        ),
+        lambda: _MASTER,
+    )
+    route.litellm = failing
+    with pytest.raises(InferenceGatewayError, match="keys/drain with 503"):
+        route.configured(_MODELS).settle("abc")
+    assert not route.configured(_MODELS).settled("abc")
 
 
 def test_rotation_carries_the_spending_and_replaces_the_provider_credential(route: Route) -> None:
@@ -1614,3 +1692,32 @@ def test_a_drain_reply_names_its_estimated_part(
             proxy.drain_key("a" * 64)
     else:
         assert proxy.drain_key("a" * 64) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "unknown"),
+    [
+        (httpx.Response(404, json={"detail": "The worker key does not exist"}), True),
+        # A proxy without the route answers 404 as well, and names no key.
+        (httpx.Response(404, json={"detail": "Not Found"}), False),
+        (httpx.Response(404, text="not found"), False),
+        (httpx.Response(404, json=["The worker key does not exist"]), False),
+    ],
+)
+def test_only_the_drain_routes_own_answer_reports_an_unknown_key(
+    answer: httpx.Response, unknown: bool
+) -> None:
+    client = httpx.Client(
+        base_url="https://litellm.test", transport=httpx.MockTransport(lambda _: answer)
+    )
+    proxy = LiteLLM(client, lambda: _MASTER)
+    with pytest.raises(InferenceGatewayError) as raised:
+        proxy.drain_key("a" * 64)
+    assert isinstance(raised.value, UnknownKeyError) == unknown
+
+
+def test_the_unknown_key_detail_is_the_one_that_the_drain_route_answers() -> None:
+    # The proxy image installs the route; its answer for a missing key is the contract.
+    source = Path(__file__).resolve().parents[2] / "images" / "litellm" / "proxy_routes.py"
+    answer = f'raise HTTPException(404, "{UNKNOWN_KEY_DETAIL}")'
+    assert answer in source.read_text(encoding="utf-8")

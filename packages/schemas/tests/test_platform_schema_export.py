@@ -81,7 +81,7 @@ def test_usage_summary_schema_is_a_current_content_free_artifact() -> None:
         == (ProjectUsageSummary.model_json_schema(mode="serialization")["properties"])
     )
     index = platform_contract_index(documents)
-    assert index["contract_version"] == "0.3.0"
+    assert index["contract_version"] == "0.4.0"
     artifact = next(item for item in index["artifacts"] if item["path"] == schema_name)
     assert artifact["maturity"] == "current"
     validator = Draft202012Validator(schema)
@@ -113,7 +113,7 @@ def test_gateway_activity_messages_are_current_artifacts_with_valid_examples() -
     examples = Path(__file__).parents[3] / "fixtures/synthetic/platform-contract"
     for schema_name, pattern in (
         ("gateway-activity.schema.json", "gateway-activity.*.json"),
-        ("gateway-drain-request.schema.json", "gateway-drain-request.json"),
+        ("gateway-drain-request.schema.json", "gateway-drain-request*.json"),
         ("gateway-drain.schema.json", "gateway-drain.*.json"),
     ):
         assert index[schema_name]["maturity"] == "current"

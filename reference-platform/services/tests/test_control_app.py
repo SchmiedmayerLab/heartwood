@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import secrets
 import threading
 from collections.abc import Callable
@@ -32,12 +33,16 @@ from fakes import (
     TokenReviews,
 )
 from heartwood_platform.common.kubernetes import Kubernetes
-from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
+from heartwood_platform.common.tokens import BrokeredSignIn, ResearcherTokens, ServiceTokens
 from heartwood_platform.control.__main__ import (
+    ConsoleClientSettings,
     ProjectSettings,
     SessionLimitSettings,
     Settings,
+    StartupWrites,
+    console_client_update,
     load_registry,
+    startup_write,
 )
 from heartwood_platform.control.administration import Administration
 from heartwood_platform.control.app import create_app
@@ -51,7 +56,7 @@ from heartwood_platform.control.invitations import InvitationPolicy, Invitations
 from heartwood_platform.control.journal import Journal
 from heartwood_platform.control.keycloak import Keycloak
 from heartwood_platform.control.launch import LaunchService, session_holder
-from heartwood_platform.control.litellm import LiteLLM, Spend
+from heartwood_platform.control.litellm import InferenceGatewayError, LiteLLM, Spend
 from heartwood_platform.control.openshell import OpenShellProviders, ProviderRoute
 from heartwood_platform.control.operations import Operations
 from heartwood_platform.control.prices import PriceSheet
@@ -61,6 +66,7 @@ from heartwood_platform.control.registry import NotAMemberError, Project, Regist
 from heartwood_platform.control.requests import RequestLimits, Requests
 from heartwood_platform.control.researchers import read_key, researcher_id
 from heartwood_platform.control.sessions import ProvisionedSession, Sessions, SessionSettings
+from heartwood_platform.control.update_hold import UpdateHold
 from httpx2 import Response
 from starlette.testclient import TestClient
 from test_gateway_certificates import issuer_directory, synthetic_authority
@@ -164,6 +170,8 @@ class Platform:
         limits: Callable[[str], SessionLimits] | None = None,
         chart_projects: tuple[ProjectSettings, ...] | None = None,
         administrators: frozenset[str] = frozenset(),
+        brokered: BrokeredSignIn | None = None,
+        ready: Callable[[], bool] = lambda: True,
     ) -> None:
         self.key = SigningKey()
         self.keycloak = FakeKeycloak()
@@ -266,6 +274,9 @@ class Platform:
             ),
             gateways=pods,
             limits=project_limits,
+            update_hold=UpdateHold(
+                Kubernetes(self.kubernetes.client()), "heartwood-platform", clock=lambda: _NOW
+            ).held,
         )
         self.journal = Journal(directory / "control.sqlite3")
         # The time of platform requests, invitations and session projections.
@@ -287,6 +298,7 @@ class Platform:
             clock=lambda: _NOW,
             invitations=self.invitations,
             configured_projects=configured_projects,
+            project_created=keycloak.ensure_project_scope,
         )
         self.requests = Requests(
             self.registry,
@@ -301,7 +313,11 @@ class Platform:
             create_app(
                 launches,
                 ResearcherTokens(
-                    ISSUER, AUDIENCE, self.key.key_set, console_client="heartwood-console"
+                    ISSUER,
+                    AUDIENCE,
+                    self.key.key_set,
+                    console_client="heartwood-console",
+                    brokered=brokered,
                 ),
                 prices,
                 self.ledger,
@@ -321,6 +337,14 @@ class Platform:
                     pods,
                     clock=lambda: _NOW,
                 ),
+                administrator_roles=(
+                    lambda caller: self.registry.record_administrator_role(
+                        caller.subject, holds=caller.administrator_role, issued_at=caller.issued_at
+                    )
+                )
+                if brokered is not None
+                else None,
+                ready=ready,
             )
         )
 
@@ -476,8 +500,12 @@ def test_relaunch_reuses_the_session_and_researchers_share_the_project_client(
     secret = platform.kubernetes.kind("Secret", "heartwood-sessions")[f"hw-gw-{first['session']}"]
     assert secret["data"]["gateway-tls.key"] != key
     assert platform.launch(_ALICE, "demo")["session"] != first["session"]
-    assert len(platform.keycloak.clients) == 1
+    assert len(platform.keycloak.project_clients()) == 1
     assert len(platform.keycloak.by_client_id("hw-proj-demo")["redirectUris"]) == 2
+    # The launch offers the project's scope to the command line client.
+    assert platform.keycloak.by_client_id("heartwood-cli")["optionalClientScopes"] == [
+        "project-demo"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -495,7 +523,7 @@ def test_launch_outside_the_registry_is_refused_and_changes_nothing(
     response = platform.operate(subject, "session.launch", project)
 
     assert response.status_code == status
-    assert platform.keycloak.clients == {}
+    assert platform.keycloak.project_clients() == {}
     assert platform.registry.session_ids() == []
     assert platform.kubernetes.calls == []
 
@@ -516,7 +544,7 @@ def test_calls_need_an_accepted_token(platform: Platform, headers: dict[str, str
     assert platform.confirm(operation, headers=headers).status_code == 401
     assert platform.client.get("/v1/projects", headers=headers).status_code == 401
     assert platform.client.get("/v1/launch-context", headers=headers).status_code == 401
-    assert platform.keycloak.clients == {}
+    assert platform.keycloak.project_clients() == {}
 
 
 def test_launch_context_follows_the_token_and_the_registry(platform: Platform) -> None:
@@ -593,9 +621,17 @@ def test_deletion_before_key_creation_blocks_reservation_and_provisioning_on_rel
     assert response.status_code == 503
     assert "the session is being deleted" in response.text
     assert platform.ledger.held(holder) is None
-    # The proposal and its confirmation each observe the gateway incarnation.
+    # The proposal and its confirmation each observe the gateway incarnation, and the
+    # launch reads the update hold before it prepares anything; it ends before the
+    # second reading.
     pod = f"/api/v1/namespaces/heartwood-sessions/pods/hw-gw-{session}"
-    assert platform.kubernetes.calls == [*kubernetes_calls, ("GET", pod), ("GET", pod)]
+    hold = "/api/v1/namespaces/heartwood-platform/configmaps/heartwood-update-hold"
+    assert platform.kubernetes.calls == [
+        *kubernetes_calls,
+        ("GET", pod),
+        ("GET", pod),
+        ("GET", hold),
+    ]
 
 
 def test_keycloak_failure_is_reported_as_an_unavailable_component(
@@ -662,7 +698,11 @@ def test_settings_refuse_duplicate_projects_and_invalid_values(tmp_path: Path) -
             "service": "hw-gateways",
         },
         "projects": [project],
-        "console_client": "heartwood-console",
+        "console": {
+            "client_id": "heartwood-console",
+            "redirect_uri": "https://console.example.test/oauth/callback",
+            "post_logout_redirect_uri": "https://console.example.test/",
+        },
         "synthetic_prices": SYNTHETIC_PRICES,
         "inference": inference,
         "gateways": GATEWAY_VALUES,
@@ -698,11 +738,286 @@ def test_settings_refuse_duplicate_projects_and_invalid_values(tmp_path: Path) -
         {"projects": [{**project, "budgets": {"inference": "-1"}}]},
         {"projects": [{**project, "budgets": {"storage": "1"}}]},
         # The console and the gateways are always configured.
-        {"console_client": None},
+        {"console": None},
+        # Keycloak returns the browser to the console only over HTTPS.
+        {
+            "console": {
+                "client_id": "heartwood-console",
+                "redirect_uri": "http://console.example.test/oauth/callback",
+                "post_logout_redirect_uri": "https://console.example.test/",
+            }
+        },
         {"gateways": None},
     ):
         with pytest.raises(ValueError, match="validation error"):
             Settings.model_validate_json(json.dumps({**settings, **change}))
+
+
+class _Waits(threading.Event):
+    """A stop event that records each wait and never stops."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waits: list[float] = []
+
+    def wait(self, timeout: float | None = None) -> bool:
+        assert timeout is not None
+        self.waits.append(timeout)
+        return False
+
+
+def test_startup_writes_are_retried_with_growing_waits_until_keycloak_answers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    refused = httpx.HTTPStatusError(
+        "refused",
+        request=httpx.Request("PUT", "https://keycloak.example.test/"),
+        response=httpx.Response(403),
+    )
+    outcomes: list[Exception | None] = [
+        httpx.ConnectError("keycloak is starting"),
+        LookupError("heartwood-console"),
+        refused,
+        RuntimeError("unexpected"),
+        refused,
+        None,
+    ]
+
+    def write() -> None:
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            raise outcome
+
+    startup = StartupWrites(write, first_wait=5.0, longest_wait=30.0)
+    stopped = _Waits()
+    startup.run(stopped)
+
+    assert outcomes == []
+    assert stopped.waits == [5.0, 10.0, 20.0, 30.0, 30.0]
+    assert startup.ready.is_set()
+    warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert "failed with ConnectError;" in warnings[0]
+    assert "failed with LookupError heartwood-console;" in warnings[1]
+    assert "failed with HTTPStatusError 403;" in warnings[2]
+    assert "failed with RuntimeError;" in warnings[3]
+
+
+def test_startup_writes_end_unready_when_the_service_stops() -> None:
+    calls: list[None] = []
+
+    def write() -> None:
+        calls.append(None)
+        raise httpx.ConnectError("keycloak is starting")
+
+    stopped = threading.Event()
+    stopped.set()
+    startup = StartupWrites(write)
+    startup.run(stopped)
+
+    assert len(calls) == 1
+    assert not startup.ready.is_set()
+
+
+def test_console_client_update_writes_the_configured_addresses_into_keycloak() -> None:
+    server = FakeKeycloak()
+    server.clients["uuid-console"] = {
+        "id": "uuid-console",
+        "clientId": "heartwood-console",
+        "redirectUris": ["https://console.old.example.test/oauth/callback"],
+        "attributes": {"post.logout.redirect.uris": "https://console.old.example.test/"},
+    }
+    keycloak = Keycloak(server.client(), "heartwood", "heartwood-control", lambda: server.secret)
+    settings = ConsoleClientSettings(
+        client_id="heartwood-console",
+        redirect_uri="https://console.new.example.test/oauth/callback",
+        post_logout_redirect_uri="https://console.new.example.test/",
+    )
+
+    write = console_client_update(keycloak, settings)
+
+    assert write()
+    client = server.by_client_id("heartwood-console")
+    assert client["redirectUris"] == ["https://console.new.example.test/oauth/callback"]
+    assert client["attributes"] == {
+        "post.logout.redirect.uris": "https://console.new.example.test/"
+    }
+    assert not write()
+
+
+def test_startup_write_creates_the_scope_of_every_registry_project() -> None:
+    server = FakeKeycloak()
+    server.clients["uuid-console"] = {
+        "id": "uuid-console",
+        "clientId": "heartwood-console",
+        "redirectUris": ["https://console.example.test/oauth/callback"],
+        "attributes": {"post.logout.redirect.uris": "https://console.example.test/"},
+    }
+    keycloak = Keycloak(server.client(), "heartwood", "heartwood-control", lambda: server.secret)
+    settings = ConsoleClientSettings(
+        client_id="heartwood-console",
+        redirect_uri="https://console.example.test/oauth/callback",
+        post_logout_redirect_uri="https://console.example.test/",
+    )
+
+    startup_write(keycloak, settings, lambda: ["added", "demo"], lambda _project: set())()
+
+    assert sorted(server.created_scopes) == ["project-added", "project-demo"]
+    assert server.by_client_id("heartwood-cli")["optionalClientScopes"] == [
+        "project-added",
+        "project-demo",
+    ]
+
+
+def _console_settings(server: FakeKeycloak) -> ConsoleClientSettings:
+    server.clients["uuid-console"] = {
+        "id": "uuid-console",
+        "clientId": "heartwood-console",
+        "redirectUris": ["https://console.example.test/oauth/callback"],
+        "attributes": {"post.logout.redirect.uris": "https://console.example.test/"},
+    }
+    return ConsoleClientSettings(
+        client_id="heartwood-console",
+        redirect_uri="https://console.example.test/oauth/callback",
+        post_logout_redirect_uri="https://console.example.test/",
+    )
+
+
+def test_startup_write_keeps_only_the_callbacks_of_the_registry_sessions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server = FakeKeycloak()
+    settings = _console_settings(server)
+    keycloak = Keycloak(server.client(), "heartwood", "heartwood-control", lambda: server.secret)
+    for project in ("demo", "other"):
+        keycloak.ensure_project_client(project)
+    current = "https://a.sessions.new.example.test/oauth_callback"
+    for uri in (
+        # The callback of the same session on the session domain before a change.
+        "https://a.sessions.old.example.test/oauth_callback",
+        current,
+        # The callback of a session that the registry no longer holds.
+        "https://gone.sessions.new.example.test/oauth_callback",
+    ):
+        keycloak.add_redirect_uri("demo", uri)
+    keycloak.add_redirect_uri("other", "https://b.sessions.new.example.test/oauth_callback")
+    callbacks = {
+        "demo": {current, "https://stopped.sessions.new.example.test/oauth_callback"},
+        "other": {"https://b.sessions.new.example.test/oauth_callback"},
+    }
+
+    with caplog.at_level(logging.INFO):
+        startup_write(keycloak, settings, lambda: ["demo", "other"], callbacks.__getitem__)()
+
+    assert server.by_client_id("hw-proj-demo")["redirectUris"] == [current]
+    assert server.by_client_id("hw-proj-other")["redirectUris"] == [
+        "https://b.sessions.new.example.test/oauth_callback"
+    ]
+    messages = [record.getMessage() for record in caplog.records]
+    assert "the client of project demo loses redirect URIs of no session" in messages
+    assert not any("project other loses" in message for message in messages)
+
+
+def test_startup_write_removes_the_callbacks_of_an_earlier_session_domain(
+    platform: Platform,
+) -> None:
+    running = platform.launch(_BOB, "demo")
+    stopped = platform.launch(_ALICE, "demo")
+    assert platform.operate(_ALICE, "session.stop", "demo").status_code == 200
+    client = platform.keycloak.by_client_id("hw-proj-demo")
+    earlier = f"https://{running['session']}.sessions.old.example.test/oauth_callback"
+    client["redirectUris"] = sorted([*client["redirectUris"], earlier])
+    keycloak = Keycloak(
+        platform.keycloak.client(), "heartwood", "heartwood-control", lambda: "control-secret"
+    )
+
+    assert platform.launches.redirect_uris("demo") == {
+        running["redirect_uri"],
+        stopped["redirect_uri"],
+    }
+    startup_write(
+        keycloak,
+        _console_settings(platform.keycloak),
+        platform.registry.project_ids,
+        platform.launches.redirect_uris,
+    )()
+
+    # The stopped session gains no callback until its next launch.
+    assert platform.keycloak.by_client_id("hw-proj-demo")["redirectUris"] == [
+        running["redirect_uri"]
+    ]
+
+
+def test_startup_write_fails_while_a_project_client_cannot_be_written() -> None:
+    server = FakeKeycloak()
+    settings = _console_settings(server)
+    keycloak = Keycloak(server.client(), "heartwood", "heartwood-control", lambda: server.secret)
+    keycloak.ensure_project_client("demo")
+    keycloak.add_redirect_uri("demo", "https://a.sessions.old.example.test/oauth_callback")
+    client = server.by_client_id("hw-proj-demo")
+    # Keycloak refuses the update of the client.
+    original = server._admin
+
+    def refused(
+        method: str,
+        parts: list[str],
+        query: httpx.QueryParams,
+        body: Any,  # noqa: ANN401
+    ) -> httpx.Response:
+        if method == "PUT" and parts == ["clients", client["id"]]:
+            return httpx.Response(503)
+        return original(method, parts, query, body)
+
+    server._admin = refused  # type: ignore[method-assign]
+    startup = StartupWrites(
+        startup_write(keycloak, settings, lambda: ["demo"], lambda _project: set())
+    )
+    stopped = threading.Event()
+    stopped.set()
+    startup.run(stopped)
+
+    # The service stays unready, so /healthz answers 503.
+    assert not startup.ready.is_set()
+    assert client["redirectUris"] == ["https://a.sessions.old.example.test/oauth_callback"]
+
+
+@pytest.mark.parametrize(
+    ("redirect_uri", "post_logout_redirect_uri"),
+    [
+        ("http://console.example.test/oauth/callback", "https://console.example.test/"),
+        ("https://*.example.test/oauth/callback", "https://console.example.test/"),
+        ("https://user@console.example.test/oauth/callback", "https://console.example.test/"),
+        ("https://console.example.test:8443/oauth/callback", "https://console.example.test/"),
+        ("https://console.example.test/oauth/callback?x=1", "https://console.example.test/"),
+        ("https://console.example.test/oauth/callback#x", "https://console.example.test/"),
+        ("https://console.example.test/oauth/callback/*", "https://console.example.test/"),
+        ("https://console.example.test/other", "https://console.example.test/"),
+        ("https://console.example.test/oauth/callback", "https://console.example.test/*"),
+        ("https://console.example.test/oauth/callback", "https://console.example.test/?x"),
+        ("https://console.example.test/oauth/callback", "https://console.example.test"),
+        ("https://console.example.test/oauth/callback", "https://other.example.test/"),
+        ("https://Console.example.test/oauth/callback", "https://Console.example.test/"),
+        ("https://console/oauth/callback", "https://console/"),
+    ],
+)
+def test_console_client_settings_refuse_other_addresses(
+    redirect_uri: str, post_logout_redirect_uri: str
+) -> None:
+    with pytest.raises(ValueError, match="validation error"):
+        ConsoleClientSettings(
+            client_id="heartwood-console",
+            redirect_uri=redirect_uri,
+            post_logout_redirect_uri=post_logout_redirect_uri,
+        )
+
+
+def test_the_service_is_unready_until_the_startup_writes_succeeded(tmp_path: Path) -> None:
+    ready = threading.Event()
+    platform = Platform(tmp_path, ready=ready.is_set)
+
+    starting = platform.client.get("/healthz")
+    assert (starting.status_code, starting.json()) == (503, {"status": "starting"})
+    ready.set()
+    assert platform.client.get("/healthz").json() == {"status": "ok"}
 
 
 def test_deletion_during_a_launch_waits_and_then_removes_everything(tmp_path: Path) -> None:
@@ -946,7 +1261,7 @@ def test_deleting_the_session_of_an_identifier_that_names_nobody_changes_nothing
     assert response.status_code == 404
     assert response.json() == {"error": "no such researcher"}
     assert platform.kubernetes.calls == []
-    assert platform.keycloak.clients == {}
+    assert platform.keycloak.project_clients() == {}
 
 
 def test_an_identifier_that_two_subjects_share_names_neither(tmp_path: Path) -> None:
@@ -1035,7 +1350,35 @@ def test_only_jobs_can_access_job_budgets(platform: Platform, token: str) -> Non
         assert (
             platform.client.request(method, endpoint, json=body, headers=headers).status_code == 401
         )
+    assert platform.client.get(path[: -len("/op")], headers=headers).status_code == 401
     assert platform.ledger.balances("demo")[0].revision == 1
+
+
+def test_jobs_list_the_held_job_reservations_of_one_project(platform: Platform) -> None:
+    headers = {"Authorization": "Bearer jobs-token"}
+    body = {"runtime_profile_ref": "synthetic-batch-small", "seconds": 60}
+    platform.ledger.synchronize(
+        [
+            Allocation("demo", "compute", Decimal(1)),
+            Allocation("demo", "inference", Decimal(5)),
+            Allocation("demo-2", "compute", Decimal(1)),
+        ]
+    )
+    platform.launch(_BOB, "demo")
+    for project, operation in (("demo", "first"), ("demo", "second"), ("demo-2", "other")):
+        path = f"/v1/projects/{project}/job-reservations/{operation}"
+        assert platform.client.put(path, json=body, headers=headers).status_code == 200
+    settlement = "/v1/projects/demo/job-reservations/first/settlement"
+    assert platform.client.post(settlement, json=body, headers=headers).status_code == 200
+
+    def held(project: str) -> object:
+        path = f"/v1/projects/{project}/job-reservations"
+        return platform.client.get(path, headers=headers).json()
+
+    # Neither a settled job, a session nor a project whose name starts alike is listed.
+    assert held("demo") == {"operations": ["second"]}
+    assert held("demo-2") == {"operations": ["other"]}
+    assert held("empty") == {"operations": []}
 
 
 def test_job_accounting_replays_at_the_original_rate(platform: Platform) -> None:
@@ -1196,6 +1539,36 @@ def test_mount_recovery_and_replacement_use_distinct_session_claims(tmp_path: Pa
     assert replacement["namespace"] != namespace
     assert replacement["project_data"]["claim_uid"] != launch["project_data"]["claim_uid"]
     assert replacement["project_data"]["content_sha256"] == new.version
+
+
+def test_a_start_goes_on_when_a_revoked_session_without_access_cannot_be_settled(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = platform.launch(_BOB, "demo")
+    assert platform.kubernetes.kind("Pod", "heartwood-sessions")
+    platform.registry.synchronize([Project("demo", "grant-demo", "policy-1", frozenset({_ALICE}))])
+    settle = platform.inference.settle
+
+    def unavailable(_: str) -> Spend:
+        raise InferenceGatewayError("the proxy answered /heartwood/keys/drain with 503")
+
+    monkeypatch.setattr(platform.inference, "settle", unavailable)
+    # The start does not fail: the gateway and the namespace are gone.
+    platform.launches.reconcile_grants()
+    assert f"/api/v1/namespaces/{launch['namespace']}" not in platform.kubernetes.objects
+    assert not platform.kubernetes.kind("Pod", "heartwood-sessions")
+    # The session stays marked with its reservation, and nobody can launch it.
+    assert platform.registry.session_ids() == [launch["session"]]
+    assert platform.ledger.held(session_holder(launch["session"])) is not None
+    platform.registry.synchronize(
+        [Project("demo", "grant-demo", "policy-1", frozenset({_ALICE, _BOB}))]
+    )
+    assert platform.operate(_BOB, "session.launch", "demo").status_code == 503
+
+    monkeypatch.setattr(platform.inference, "settle", settle)
+    platform.launches.reconcile_grants()
+    assert platform.registry.session_ids() == []
+    assert platform.ledger.held(session_holder(launch["session"])) is None
 
 
 def test_dataset_revocation_retires_namespace_before_binding_cleanup_and_retries(

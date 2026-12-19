@@ -57,6 +57,10 @@ SPDX-License-Identifier: MIT
 {{- $modelRoute := dict "profile_id" $route.profileId "model" $workerModel "endpoint" (printf "%s/v1/chat/completions" $litellm) "provider" $route.provider "placeholder_env" $route.placeholderEnv "binaries" $route.binaries "data_handling" $handling -}}
 {{- $inference := dict "session_reservation" .Values.control.inference.sessionReservation "litellm_url" $litellm "master_key_file" "/etc/heartwood-control/litellm/master-key" "models" $routeModels "settle_wait_seconds" .Values.inference.settleWaitSeconds "openshell_cli" "/usr/local/bin/openshell" -}}
 {{- $hosted := dict "data_url" (printf "https://heartwood-data.%s.svc.cluster.local:8443" .Release.Namespace) "control_url" (printf "https://heartwood-control.%s.svc.cluster.local:8443" .Release.Namespace) "worker" $hostedWorker "model_route" $modelRoute "session_check_seconds" .Values.control.sessionCheckSeconds -}}
+{{- /* With a public issuer, gateways still reach Keycloak in the cluster, with the platform CA. */ -}}
+{{- if .Values.keycloak.url -}}
+{{- $_ := set $hosted "provider_url" (printf "https://%s:8443/realms/heartwood" (include "heartwood.keycloakService" .)) -}}
+{{- end -}}
 {{- /* The job service runs when the chart has projects. */ -}}
 {{- if .Values.projects -}}
 {{- $_ := set $hosted "jobs_url" (printf "https://heartwood-jobs.%s.svc.cluster.local:8443" .Release.Namespace) -}}
@@ -70,7 +74,11 @@ SPDX-License-Identifier: MIT
 {{- $gatewayTls := dict "issuer_directory" "/var/run/heartwood-control/gateway-issuer" "service" (include "heartwood.gatewayService" .) -}}
 {{- /* Only the job service reserves and settles the compute budgets of batch tasks. */ -}}
 {{- $jobCallers := list (printf "system:serviceaccount:%s:heartwood-jobs" .Release.Namespace) -}}
-{{- $configuration := dict "gateway_tls" $gatewayTls "project_data" $projectData "tls" $tls "hosted" $hosted "synthetic_prices" $syntheticPrices "sessions" $sessions "platform_id" .Values.control.platformId "database" "/var/lib/heartwood-control/control.sqlite3" "audience" "heartwood-control" "operator_callers" .Values.control.operatorCallers "context_callers" $contextCallers "job_callers" $jobCallers "researcher_id_key_file" "/etc/heartwood-control/researcher-ids/key" "inference" $inference "keycloak" $keycloak "projects" $projects "registry_mode" .Values.control.registryMode "administrators" .Values.control.administrators "console_client" "heartwood-console" "recent_sign_in_seconds" .Values.control.recentSignInSeconds "requests" (dict "waiting_per_session" .Values.control.requests.waitingPerSession "waiting_per_requester" .Values.control.requests.waitingPerRequester "lifetime_hours" .Values.control.requests.lifetimeHours) "invitations" (dict "lifetime_hours" .Values.control.invitations.lifetimeHours) -}}
+{{- $configuration := dict "gateway_tls" $gatewayTls "project_data" $projectData "tls" $tls "hosted" $hosted "synthetic_prices" $syntheticPrices "sessions" $sessions "platform_id" .Values.control.platformId "database" "/var/lib/heartwood-control/control.sqlite3" "audience" "heartwood-control" "operator_callers" .Values.control.operatorCallers "context_callers" $contextCallers "job_callers" $jobCallers "researcher_id_key_file" "/etc/heartwood-control/researcher-ids/key" "inference" $inference "keycloak" $keycloak "projects" $projects "registry_mode" .Values.control.registryMode "administrators" .Values.control.administrators "console" (include "heartwood.consoleClient" . | fromJson) "recent_sign_in_seconds" .Values.control.recentSignInSeconds "requests" (dict "waiting_per_session" .Values.control.requests.waitingPerSession "waiting_per_requester" .Values.control.requests.waitingPerRequester "lifetime_hours" .Values.control.requests.lifetimeHours) "invitations" (dict "lifetime_hours" .Values.control.invitations.lifetimeHours) -}}
+{{- /* With an identity provider, its claims grant the administrator role at each sign-in, and invitations take its email address. */ -}}
+{{- if .Values.keycloak.identityProvider.alias -}}
+{{- $_ := set $configuration "identity_provider" (dict "administrator_role" (include "heartwood.administratorRole" .) "email_claim" (include "heartwood.providerEmailClaim" .) "role_lifetime_seconds" (int .Values.keycloak.sessionMaxSeconds)) -}}
+{{- end -}}
 {{- $gateways := .Values.control.gateways -}}
 {{- $parent := $gateways.gateway -}}
 {{- $activity := dict "certificate_file" "/etc/heartwood-control/activity/tls.crt" "key_file" "/etc/heartwood-control/activity/tls.key" "ca_file" "/etc/heartwood-control/activity/ca.crt" -}}
@@ -115,7 +123,11 @@ data:
 # service's operations, projections and launch contexts instead of their subjects.
 # Replacing it renames every researcher, so records and sessions under the earlier
 # names do not match them. An existing Secret keeps its value on upgrade, and
-# uninstalling the chart leaves it in place.
+# uninstalling the chart leaves it in place. The identifiers also follow from the issuer,
+# which the Secret records, and an installation with another issuer is refused.
+{{- with lookup "v1" "Secret" .Release.Namespace "heartwood-researcher-ids" }}
+{{- include "heartwood.recordedIssuer" (dict "context" $ "recorded" (get (.metadata.annotations | default dict) "heartwood.platform/issuer")) }}
+{{- end }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -123,6 +135,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   annotations:
     helm.sh/resource-policy: keep
+    heartwood.platform/issuer: {{ include "heartwood.issuer" . | quote }}
   labels:
     {{- include "heartwood.labels" . | nindent 4 }}
 type: Opaque

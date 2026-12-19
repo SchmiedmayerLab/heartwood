@@ -243,7 +243,7 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
     job = _workflow("kubernetes-qualification.yml")["jobs"]["cluster"]
     stages = {
         stage: job["env"][stage.upper().replace("-", "_") + "_TESTS"].split()
-        for stage in ("platform", "hosted", "end-to-end", "gateways")
+        for stage in ("platform", "hosted", "end-to-end", "gateways", "suspend", "restore")
     }
     modules = {path.name for path in (_ROOT / "reference-platform/tests/cluster").glob("test_*.py")}
     prefix = "../tests/cluster/"
@@ -251,7 +251,7 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
     ignored = {item.removeprefix("--ignore=" + prefix) for item in platform[1:]}
     named = [
         item.removeprefix(prefix)
-        for stage in ("hosted", "end-to-end", "gateways")
+        for stage in ("hosted", "end-to-end", "gateways", "suspend", "restore")
         for item in stages[stage]
     ]
 
@@ -261,9 +261,17 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
     # The platform stage runs every module that another stage does not.
     assert platform[0] == "../tests/cluster"
     assert all(item.startswith("--ignore=" + prefix) for item in platform[1:])
-    assert ignored == set(named)
-    assert set(named) <= modules
+    # The identity provider stage needs its own installation and runs outside the workflow.
+    manual = {"test_identity_provider.py"}
+    assert ignored == set(named) | manual
+    assert set(named) | manual <= modules
     assert len(named) == len(set(named))
+    # The update by a rollout runs on a platform that no earlier test changed, and the
+    # removal of every node follows it on the same cluster.
+    assert stages["suspend"] == [
+        prefix + "test_platform_update.py",
+        prefix + "test_suspend_resume.py",
+    ]
     steps = {step["name"]: step for step in job["steps"]}
     create = steps["Create the kind cluster with Calico, Agent Sandbox and Envoy Gateway"]
     assert create["env"]["CLUSTER_OPTION"] == (
@@ -275,6 +283,7 @@ def test_each_cluster_test_module_runs_in_exactly_one_stage() -> None:
         variable = stage.upper().replace("-", "_") + "_TESTS"
         assert f'"${{{variable}}}"' in chart["run"]
     assert 'tests+=(--deselect "${BATCH_RECONCILIATION_TEST#../}")' in chart["run"]
+    assert 'suspend) read -ra tests <<<"${SUSPEND_TESTS}" ;;' in chart["run"]
     assert 'tests=("${END_TO_END_TESTS}" "${BATCH_RECONCILIATION_TEST}")' in chart["run"]
     path, case = job["env"]["BATCH_RECONCILIATION_TEST"].split("::")
     assert path == prefix + "test_gateway_lifetimes.py"
@@ -369,6 +378,45 @@ def test_full_gateway_lifetimes_require_protected_main_and_published_images(
     assert output.exists() is passes
     if passes:
         assert output.read_text() == "required=true\n"
+
+
+@pytest.mark.parametrize(
+    ("job", "step"),
+    [
+        ("images", "Require the published record for this commit"),
+        ("cluster", "Select the verified platform images"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("record", "passes"),
+    [
+        ({"commit": _COMMIT}, True),
+        ({"commit": "2" * 40}, False),
+        ({"commit": _COMMIT, "source_ref": "refs/heads/topic"}, False),
+    ],
+)
+def test_published_images_are_installed_only_from_a_main_record(
+    tmp_path: Path, job: str, step: str, record: dict[str, str], passes: bool
+) -> None:
+    steps = _workflow("kubernetes-qualification.yml")["jobs"][job]["steps"]
+    (script,) = (item["run"] for item in steps if item.get("name") == step)
+    for directory in ("test-results", "test-results/kubernetes-qualification"):
+        (tmp_path / directory).mkdir(parents=True, exist_ok=True)
+        (tmp_path / directory / "published-images.json").write_text(
+            json.dumps(record | {"images": {}})
+        )
+    completed = subprocess.run(
+        ["bash", "-e", "-c", script],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "GITHUB_SHA": _COMMIT,
+            "GITHUB_ENV": str(tmp_path / "env"),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (completed.returncode == 0) is passes
 
 
 @pytest.mark.parametrize(

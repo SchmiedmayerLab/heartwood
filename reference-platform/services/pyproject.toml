@@ -57,7 +57,14 @@ python_version = "3.12"
 strict = true
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
-files = ["src", "tests", "../tools", "../tests"]
+files = [
+    "src",
+    "tests",
+    "../tools",
+    "../tests",
+    "../infrastructure/gke/spend-limit",
+    "../infrastructure/gke/deployment",
+]
 # The gateway tests run in the application workspace, which has the gateway.
 exclude = ["^\\.\\./tests/gateway/"]
 
@@ -65,5 +72,5 @@ exclude = ["^\\.\\./tests/gateway/"]
 minversion = "8.0"
 addopts = "-ra --strict-markers --strict-config --import-mode=importlib"
 testpaths = ["tests"]
-# Lets the tests import their helper modules.
-pythonpath = ["tests", "../tests/cluster"]
+# Lets the tests import their helper modules and the tools.
+pythonpath = ["tests", "../tests/cluster", "../tools"]

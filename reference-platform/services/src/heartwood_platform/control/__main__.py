@@ -15,9 +15,10 @@ import ssl
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import urlsplit
@@ -30,7 +31,12 @@ from starlette.applications import Starlette
 from heartwood_platform.common.kubernetes import Kubernetes, in_cluster_client
 from heartwood_platform.common.serving import TlsSettings, access_without_query, serve
 from heartwood_platform.common.subjects import Subject
-from heartwood_platform.common.tokens import ResearcherTokens, ServiceTokens
+from heartwood_platform.common.tokens import (
+    BrokeredSignIn,
+    ConsoleUser,
+    ResearcherTokens,
+    ServiceTokens,
+)
 from heartwood_platform.control.administration import Administration
 from heartwood_platform.control.app import create_app
 from heartwood_platform.control.budgets import Allocation, Category, Ledger
@@ -57,7 +63,7 @@ from heartwood_platform.control.inference import (
 )
 from heartwood_platform.control.invitations import InvitationPolicy, Invitations
 from heartwood_platform.control.journal import Journal
-from heartwood_platform.control.keycloak import Keycloak
+from heartwood_platform.control.keycloak import Keycloak, failure
 from heartwood_platform.control.launch import LaunchService
 from heartwood_platform.control.litellm import LiteLLM
 from heartwood_platform.control.openshell import OpenShellProviders, ProviderRoute
@@ -68,7 +74,11 @@ from heartwood_platform.control.projection import Projections
 from heartwood_platform.control.registry import Project, Registry
 from heartwood_platform.control.requests import RequestLimits, Requests
 from heartwood_platform.control.researchers import read_key, researcher_id
+from heartwood_platform.control.restore_record import RestoreRecord
 from heartwood_platform.control.sessions import ApiServerAddress, Sessions, SessionSettings
+from heartwood_platform.control.update_hold import UpdateHold
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class _Settings(BaseModel):
@@ -87,7 +97,51 @@ class KeycloakSettings(_Settings):
     client_secret_file: Path
 
 
+# A lowercase DNS name with at least two labels, as the chart accepts for console.host.
+_HOST = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+"
+
+
+class ConsoleClientSettings(_Settings):
+    """The Keycloak client of the platform console and its addresses on the console's host.
+
+    Both addresses name the same host, without a port, user information, query or
+    fragment, so the client accepts the console's callback and front page and nothing else.
+    """
+
+    client_id: str = Field(min_length=1)
+    redirect_uri: str = Field(pattern=rf"^https://{_HOST}/oauth/callback$")
+    post_logout_redirect_uri: str = Field(pattern=rf"^https://{_HOST}/$")
+
+    @model_validator(mode="after")
+    def _one_host(self) -> Self:
+        if urlsplit(self.redirect_uri).netloc != urlsplit(self.post_logout_redirect_uri).netloc:
+            raise ValueError("the console client's addresses name different hosts")
+        return self
+
+
+class IdentityProviderSettings(_Settings):
+    """The claims of a realm in which people sign in at an institution's identity provider.
+
+    Without these settings the realm has local accounts: a console token's email counts
+    with its ``email_verified`` claim, and only ``administrators`` hold that role.
+    """
+
+    # The realm role that the provider's claims grant at each sign-in and that grants the
+    # administrator role, named in a console token's realm_access.roles.
+    administrator_role: str = Field(min_length=1)
+    # The claim of a console token with the email address the provider released at the
+    # sign-in, which counts as verified.
+    email_claim: str = Field(min_length=1)
+    # The longest a Keycloak sign-in lasts, the realm's SSO session maximum: a recorded
+    # realm role counts for this long after the token that named it.
+    role_lifetime_seconds: int = Field(ge=60, le=2_592_000)
+
+
 _LONGEST_SESSION_SECONDS = 27 * 86_400
+# After a failure of its writes into Keycloak at the start, the service waits this long,
+# twice as long after each further failure, up to the longest wait.
+_STARTUP_FIRST_RETRY_SECONDS = 5.0
+_STARTUP_LONGEST_RETRY_SECONDS = 30.0
 
 
 class SessionLimitSettings(_Settings):
@@ -303,8 +357,12 @@ class Settings(_Settings):
     registry_mode: Literal["managed", "values"] = "managed"
     # Subjects that the operator grants the administrator role, in both modes.
     administrators: frozenset[Subject] = frozenset()
-    # The client of the platform console, whose tokens name the person and no project.
-    console_client: str
+    # With an institution's identity provider, the realm role that also grants the
+    # administrator role and the claim of the provider's email address.
+    identity_provider: IdentityProviderSettings | None = None
+    # The client of the platform console, whose tokens name the person and no project, and
+    # whose redirect URIs the service writes into Keycloak at each start.
+    console: ConsoleClientSettings
     # How long before a decision on a request, or a change that only the administrator
     # role allows, the person may have last entered their password.
     recent_sign_in_seconds: int = Field(default=900, ge=1, le=86_400)
@@ -414,20 +472,41 @@ def _inference(settings: Settings, ca_file: Path) -> ManagedInference:
     )
 
 
+def _record_role(registry: Registry, caller: ConsoleUser, identifier: Callable[[str], str]) -> None:
+    """Record a console token's realm role, and log a change of the administrator role.
+
+    The log names the researcher identifier, never the subject or the token.
+    """
+    changed = registry.record_administrator_role(
+        caller.subject, holds=caller.administrator_role, issued_at=caller.issued_at
+    )
+    if changed is not None:
+        _LOGGER.info(
+            "researcher %s %s the administrator role through the identity provider",
+            identifier(caller.subject),
+            "gained" if changed else "lost",
+        )
+
+
 def load_registry(
     registry: Registry,
     ledger: Ledger,
     projects: tuple[ProjectSettings, ...],
     administrators: frozenset[str],
+    *,
+    administrator_role: bool = False,
 ) -> frozenset[str]:
     """Apply the chart values at start: administrators always, projects as the mode says.
 
     In the values mode the projects, members, owners and budgets replace the registry's at
     every start; in the managed mode they seed it once. The configured project identifiers
-    stay reserved for the chart in either mode.
+    stay reserved for the chart in either mode. Without ``administrator_role``, no realm
+    role grants the administrator role, so the administrators it granted are forgotten.
     """
     configured_projects = frozenset(project.id for project in projects)
     registry.set_administrators(administrators)
+    if not administrator_role:
+        registry.clear_administrator_roles()
     if not registry.needs_seed():
         return configured_projects
     registry.synchronize(
@@ -460,15 +539,119 @@ def _activity_client(settings: ActivityClientSettings, ca_file: Path) -> httpx.C
     return httpx.Client(verify=context, timeout=5)
 
 
-def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, GatewayCuller]:
-    """Assemble the application, and the culler of the gateways it runs, from its configuration."""
+def console_client_update(
+    keycloak: Keycloak, settings: ConsoleClientSettings
+) -> Callable[[], bool]:
+    """Return the write of the configured redirect URIs into the console client."""
+    return lambda: keycloak.set_redirect_uris(
+        settings.client_id,
+        redirect_uri=settings.redirect_uri,
+        post_logout_redirect_uri=settings.post_logout_redirect_uri,
+    )
+
+
+def startup_write(
+    keycloak: Keycloak,
+    console: ConsoleClientSettings,
+    project_ids: Callable[[], list[str]],
+    session_redirect_uris: Callable[[str], Collection[str]],
+) -> Callable[[], None]:
+    """Return the writes into Keycloak at the start of the service.
+
+    They write the console client's redirect URIs and create the client scope of every
+    project in the registry, which Keycloak's imported realm lacks for a project added
+    after the first installation. They also reduce the redirect URIs of each project's
+    client to the callbacks of the project's sessions in the registry on the current
+    session domain, so a callback of an earlier session domain, which no stop or removal
+    of a session removes, does not stay valid.
+    """
+    update_console = console_client_update(keycloak, console)
+
+    def write() -> None:
+        if update_console():
+            _LOGGER.info("the console client's redirect URIs are updated")
+        for project in project_ids():
+            if keycloak.ensure_project_scope(project):
+                _LOGGER.info("the command line client gains the scope of project %s", project)
+            if keycloak.keep_redirect_uris(project, partial(session_redirect_uris, project)):
+                _LOGGER.info("the client of project %s loses redirect URIs of no session", project)
+
+    return write
+
+
+class StartupWrites:
+    """The writes into Keycloak that the service makes at its start before it is ready.
+
+    Keycloak imports the realm only when it does not exist, so after a change of the
+    console's host the existing client still names the earlier host, and a project added
+    since has no client scope, until ``run`` writes them. After a change of the session
+    domain, the project clients keep the callbacks of the earlier domain until ``run``
+    removes them. Keycloak may still be starting,
+    as after an upgrade that restarts it too, so ``run`` tries again after a failure,
+    waiting longer each time.
+    ``ready`` is set once the writes succeeded, and the service reports itself ready only
+    then, so a rollout that cannot write them does not finish.
+    """
+
+    def __init__(
+        self,
+        write: Callable[[], None],
+        first_wait: float = _STARTUP_FIRST_RETRY_SECONDS,
+        longest_wait: float = _STARTUP_LONGEST_RETRY_SECONDS,
+    ) -> None:
+        """Make the writes of ``write``."""
+        self._write = write
+        self._first_wait = first_wait
+        self._longest_wait = longest_wait
+        self.ready = threading.Event()
+
+    def run(self, stopped: threading.Event) -> None:
+        """Write until it succeeds or ``stopped`` is set."""
+        wait = self._first_wait
+        while True:
+            try:
+                self._write()
+                self.ready.set()
+                return
+            # Any failure, so that the thread does not end before the writes succeeded.
+            except Exception as error:
+                _LOGGER.warning(
+                    "the writes into Keycloak at the start failed with %s;"
+                    " they are retried in %.0f seconds",
+                    failure(error),
+                    wait,
+                )
+            if stopped.wait(wait):
+                return
+            wait = min(wait * 2, self._longest_wait)
+
+
+def build(
+    settings: Settings, kubernetes: Kubernetes
+) -> tuple[Starlette, GatewayCuller, StartupWrites]:
+    """Assemble the application and its background work from its configuration.
+
+    The background work is the culler of the gateways it runs and the writes into
+    Keycloak that the service makes at its start.
+    """
     ledger = Ledger(settings.database, settings.synthetic_prices.denomination)
-    registry = Registry(settings.database, managed=settings.registry_mode == "managed")
+    provider = settings.identity_provider
+    registry = Registry(
+        settings.database,
+        managed=settings.registry_mode == "managed",
+        role_lifetime=timedelta(seconds=provider.role_lifetime_seconds)
+        if provider is not None
+        else None,
+    )
     journal = Journal(settings.database)
     # A changed or removed journal entry stops the service before it serves.
     journal.verify()
     configured_projects = load_registry(
-        registry, ledger, settings.projects, settings.administrators
+        registry,
+        ledger,
+        settings.projects,
+        settings.administrators,
+        administrator_role=provider is not None,
     )
     client = httpx.Client(
         base_url=settings.keycloak.url,
@@ -543,6 +726,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             configured.activity.subject(),
             configured.activity.ca_file.read_text(encoding="utf-8"),
         ),
+        restore=RestoreRecord(kubernetes, namespaces.control_namespace).read,
     )
     project_data = (
         None
@@ -561,6 +745,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
     issuer = settings.keycloak.issuer
     # The launch writes the end that the culler enforces, from the same limits.
     limits = project_limits(configured, settings.projects)
+    update_hold = UpdateHold(kubernetes, namespaces.control_namespace)
     launches = LaunchService(
         registry,
         keycloak,
@@ -579,6 +764,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         ),
         gateways=gateways,
         limits=limits,
+        update_hold=update_hold.held,
     )
     launches.reconcile_grants()
     # Running gateways keep their pods across a restart of the control service.
@@ -601,6 +787,7 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         ),
         recent_sign_in=timedelta(seconds=settings.recent_sign_in_seconds),
         configured_projects=configured_projects,
+        project_created=keycloak.ensure_project_scope,
     )
     requests = Requests(
         registry,
@@ -614,13 +801,19 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             lifetime=timedelta(hours=settings.requests.lifetime_hours),
         ),
     )
+    startup = StartupWrites(
+        startup_write(keycloak, settings.console, registry.project_ids, launches.redirect_uris)
+    )
     application = create_app(
         launches,
         ResearcherTokens(
             settings.keycloak.issuer,
             settings.audience,
             keys,
-            console_client=settings.console_client,
+            console_client=settings.console.client_id,
+            brokered=BrokeredSignIn(provider.administrator_role, provider.email_claim)
+            if provider is not None
+            else None,
         ),
         settings.synthetic_prices,
         ledger,
@@ -651,6 +844,14 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
             gateways,
         ),
         requests=requests,
+        administrator_roles=(
+            lambda caller: _record_role(
+                registry, caller, lambda subject: researcher_id(issuer, subject, researcher_key)
+            )
+        )
+        if provider is not None
+        else None,
+        ready=startup.ready.is_set,
     )
     culler = GatewayCuller(
         gateways,
@@ -662,8 +863,9 @@ def build(settings: Settings, kubernetes: Kubernetes) -> tuple[Starlette, Gatewa
         limits,
         operations,
         launched=launches.launched_at,
+        update_drain=update_hold.draining,
     )
-    return application, culler
+    return application, culler, startup
 
 
 def main() -> None:
@@ -671,7 +873,13 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     logging.getLogger("uvicorn.access").addFilter(access_without_query)
     settings = Settings.model_validate_json(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    application, culler = build(settings, Kubernetes(in_cluster_client()))
+    application, culler, startup = build(settings, Kubernetes(in_cluster_client()))
+    threading.Thread(
+        target=startup.run,
+        args=(threading.Event(),),
+        name="startup-writes",
+        daemon=True,
+    ).start()
     threading.Thread(
         target=culler.run,
         args=(settings.gateways.sweep_seconds, threading.Event()),

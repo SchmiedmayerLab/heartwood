@@ -13,6 +13,7 @@ from typing import Annotated, Literal, Self
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 __all__ = [
+    "DrainPurpose",
     "DrainReason",
     "GatewayActivity",
     "GatewayDrainRequest",
@@ -26,6 +27,7 @@ _Seconds = Annotated[int, Field(ge=0, strict=True)]
 _Limit = Annotated[int, Field(ge=0, le=2_592_000, strict=True)]
 _IdleLimit = Annotated[int, Field(ge=1, le=2_592_000, strict=True)]
 
+type DrainPurpose = Literal["idle", "update"]
 type DrainReason = Literal[
     "command",
     "agent-turn",
@@ -108,19 +110,37 @@ class GatewayDrainRequest(_ActivityRecord):
     """A platform's request to close session command admission, ``POST /platform/drain``."""
 
     schema_version: Literal["heartwood.gateway-drain-request.v1"]
-    idle_limit_seconds: _IdleLimit = Field(
+    purpose: DrainPurpose = Field(
         description=(
-            "The project's idle limit: the gateway drains only when it measured at least this "
-            "much idle time itself."
-        )
+            "`idle` drains a gateway that is idle under the project's limits. `update` drains "
+            "a gateway before the platform is updated: only work that a stop would end keeps "
+            "it busy, which leaves out open reviews, open event streams and recent activity."
+        ),
+    )
+    idle_limit_seconds: _IdleLimit | None = Field(
+        default=None,
+        description=(
+            "The project's idle limit, required for `idle`: the gateway drains only when it "
+            "measured at least this much idle time itself."
+        ),
     )
     review_limit_seconds: _Limit | None = Field(
         default=None,
         description=(
-            "The project's review limit: open reviews older than this do not keep the gateway "
-            "busy. Without it, every open review does."
+            "The project's review limit, for `idle`: open reviews older than this do not keep "
+            "the gateway busy. Without it, every open review does."
         ),
     )
+
+    @model_validator(mode="after")
+    def _limits_of_the_purpose(self) -> Self:
+        if self.purpose == "idle" and self.idle_limit_seconds is None:
+            raise ValueError("an idle drain names the idle limit")
+        if self.purpose == "update" and (
+            self.idle_limit_seconds is not None or self.review_limit_seconds is not None
+        ):
+            raise ValueError("an update drain names no limit")
+        return self
 
 
 class GatewayDrainResult(_ActivityRecord):

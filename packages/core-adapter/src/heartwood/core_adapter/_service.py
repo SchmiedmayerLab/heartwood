@@ -113,7 +113,7 @@ from heartwood.core_adapter.worker_attempts import (
     WorkerRuntimeBinding,
     current_worker_attempt,
     gateway_policy_sha256,
-    validate_worker_transition,
+    validate_worker_record,
 )
 from heartwood.core_adapter.workflow_review import validate_parallel_review_plan
 from heartwood.core_adapter.workflow_runtime import (
@@ -1079,6 +1079,11 @@ class SessionService:
             return stale
         return outcome[0][0]
 
+    @property
+    def closed(self) -> bool:
+        """Return whether the service is closed, so it records nothing more."""
+        return self._closed
+
     def close(self, *, record_closure: bool = True) -> None:
         """Release backend resources once the command in progress has completed.
 
@@ -1460,7 +1465,7 @@ class SessionService:
         return current
 
     def _record_worker_transition_locked(self, record: WorkerAttemptRecord) -> None:
-        validate_worker_transition(current_worker_attempt(self.replay_events()), record)
+        validate_worker_record(self.replay_events(), record)
         self._record_event(
             EventKind.WORKER_ATTEMPT_RECORDED,
             cast(dict[str, JsonValue], record.model_dump(mode="json")),

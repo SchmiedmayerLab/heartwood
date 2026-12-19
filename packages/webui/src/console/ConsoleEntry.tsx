@@ -9,6 +9,11 @@
 import { Button } from "@schmiedmayerlab/grove-design-system/components/Button";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HeartwoodMark } from "../components/HeartwoodMark";
+import {
+  beginAutomaticSignIn,
+  recordSignIn,
+  recordSignOut,
+} from "./automaticSignIn";
 import { ConsoleAdministration } from "./ConsoleAdministration";
 import { ConsoleProjects } from "./ConsoleProjects";
 
@@ -23,6 +28,7 @@ interface Notice {
 
 type ConsoleState =
   | { kind: "loading" }
+  | { kind: "redirecting" }
   | { kind: "signed-out"; notice: Notice | null }
   | {
       kind: "signed-in";
@@ -32,24 +38,33 @@ type ConsoleState =
     }
   | { kind: "unavailable" };
 
+// A failed sign-in, and an automatic sign-in of this tab that came back without a
+// session, after which the page waits.
+const failedNotice: Notice = {
+  tone: "warning",
+  text: "The sign-in did not complete. Sign in again to continue.",
+};
+
 const callbackNotices: Record<string, Notice> = {
-  failed: {
-    tone: "warning",
-    text: "The sign-in did not complete. Sign in again to continue.",
-  },
+  failed: failedNotice,
   unavailable: {
     tone: "warning",
     text: "The identity provider could not be reached. Try to sign in again later.",
   },
 };
 
-/** Read and remove the outcome that the sign-in callback adds to the address. */
-const takeCallbackNotice = (): Notice | null => {
+/**
+ * Read the outcome that the sign-in callback adds to the address. A page with an
+ * outcome never starts a sign-in by itself, so a failed one cannot repeat.
+ */
+const readCallbackOutcome = (): {
+  returned: boolean;
+  notice: Notice | null;
+} => {
   const parameters = new URLSearchParams(window.location.search);
   const outcome = parameters.get("sign-in");
-  if (outcome === null) return null;
-  window.history.replaceState(null, "", "/");
-  return callbackNotices[outcome] ?? null;
+  if (outcome === null) return { returned: false, notice: null };
+  return { returned: true, notice: callbackNotices[outcome] ?? null };
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -66,7 +81,53 @@ const readJson = async (
   }
 };
 
+/** What the console reports about the installation without a sign-in. */
+interface Deployment {
+  commit: string | null;
+  preview: boolean;
+  // Whether Keycloak delegates sign-in to an institution's identity provider.
+  identityProvider: boolean | null;
+}
+
+/** Ask once for the installation's commit and whether it is a development preview. */
+const useDeployment = (): Deployment | null => {
+  const [deployment, setDeployment] = useState<Deployment | null>(null);
+  useEffect(() => {
+    const subscription = { active: true };
+    void (async () => {
+      try {
+        const response = await fetch("/api/deployment", {
+          headers: { Accept: "application/json" },
+        });
+        const body = await readJson(response);
+        if (subscription.active && response.ok)
+          setDeployment({
+            commit:
+              (
+                typeof body.commit === "string" &&
+                /^[0-9a-f]{40}$/.test(body.commit)
+              ) ?
+                body.commit
+              : null,
+            preview: body.preview === true,
+            identityProvider:
+              typeof body.identity_provider === "boolean" ?
+                body.identity_provider
+              : null,
+          });
+      } catch {
+        // Without an answer the page shows nothing about the installation.
+      }
+    })();
+    return () => {
+      subscription.active = false;
+    };
+  }, []);
+  return deployment;
+};
+
 export const ConsoleEntry = () => {
+  const deployment = useDeployment();
   const [state, setState] = useState<ConsoleState>({ kind: "loading" });
   const [signingOut, setSigningOut] = useState(false);
   // After a sign-out, focus moves to the heading of the page's new state.
@@ -84,8 +145,20 @@ export const ConsoleEntry = () => {
     }
   }, [signedOutBySignOut, state.kind]);
 
+  // A page restored from the back-forward cache, such as after Back from the sign-in,
+  // checks the session again instead of showing its state from before.
   useEffect(() => {
-    const notice = takeCallbackNotice();
+    const restored = (event: PageTransitionEvent) => {
+      if (event.persisted) window.location.reload();
+    };
+    window.addEventListener("pageshow", restored);
+    return () => window.removeEventListener("pageshow", restored);
+  }, []);
+
+  useEffect(() => {
+    // The address keeps the outcome until the page acts on it, so an effect that runs
+    // again, as in React's strict mode, reads the same outcome.
+    const callback = readCallbackOutcome();
     const subscription = { active: true };
     void (async () => {
       let next: ConsoleState;
@@ -96,20 +169,35 @@ export const ConsoleEntry = () => {
         });
         const body = await readJson(response);
         if (response.ok && typeof body.csrf_token === "string") {
+          recordSignIn();
           next = {
             kind: "signed-in",
             name: typeof body.name === "string" ? body.name : null,
             csrfToken: body.csrf_token,
           };
+        } else if (response.status === 401 && callback.returned) {
+          next = { kind: "signed-out", notice: callback.notice };
         } else if (response.status === 401) {
-          next = { kind: "signed-out", notice };
+          next = { kind: "redirecting" };
         } else {
           next = { kind: "unavailable" };
         }
       } catch {
         next = { kind: "unavailable" };
       }
-      if (subscription.active) setState(next);
+      // Only the effect that is still current records an attempt and acts.
+      if (!subscription.active) return;
+      if (callback.returned) window.history.replaceState(null, "", "/");
+      if (next.kind === "redirecting") {
+        const automatic = beginAutomaticSignIn();
+        if (automatic !== "started")
+          next = {
+            kind: "signed-out",
+            notice: automatic === "repeated" ? failedNotice : null,
+          };
+      }
+      setState(next);
+      if (next.kind === "redirecting") window.location.assign(signInPath);
     })();
     return () => {
       subscription.active = false;
@@ -133,6 +221,9 @@ export const ConsoleEntry = () => {
 
   const signOut = useCallback(async (csrfToken: string) => {
     setSigningOut(true);
+    // Recorded before the request, so a sign-out whose answer is lost does not lead to
+    // an automatic sign-in at the next visit; the next session forgets it.
+    recordSignOut();
     try {
       const response = await fetch("/api/sign-out", {
         method: "POST",
@@ -176,6 +267,7 @@ export const ConsoleEntry = () => {
         });
       } else {
         // The console refused the sign-out, so the session is still live.
+        recordSignIn();
         setState((current) =>
           current.kind === "signed-in" ?
             {
@@ -201,9 +293,31 @@ export const ConsoleEntry = () => {
         <HeartwoodMark size={28} />
         <h1>Heartwood Console</h1>
       </header>
+      {deployment?.preview === true && (
+        <p className="console-entry-notice" role="note">
+          Development preview. This installation holds synthetic and open data
+          only and is updated without notice.
+          {deployment.commit !== null && (
+            <>
+              {" "}
+              It runs commit{" "}
+              <code title={deployment.commit}>
+                {deployment.commit.slice(0, 12)}
+              </code>
+              .
+            </>
+          )}
+        </p>
+      )}
       {state.kind === "loading" && (
         <p className="console-entry-text" role="status">
           Checking your sign-in.
+        </p>
+      )}
+      {state.kind === "redirecting" && (
+        <p className="console-entry-text" role="status">
+          Opening the sign-in. If it does not open,{" "}
+          <a href={signInPath}>sign in</a>.
         </p>
       )}
       {state.kind === "unavailable" && (
@@ -237,7 +351,11 @@ export const ConsoleEntry = () => {
             </p>
           )}
           <p className="console-entry-text">
-            Sign in with your platform account.
+            {deployment?.identityProvider === true ?
+              "Sign in with your institution's account."
+            : deployment?.identityProvider === false ?
+              "Sign in with your platform account."
+            : "Sign in to continue."}
           </p>
           <div className="console-entry-actions">
             <Button asChild>
@@ -283,7 +401,12 @@ export const ConsoleEntry = () => {
           </div>
           <p className="console-entry-hint">
             Decisions on requests and administrator changes need a recent
-            sign-in. Sign in again to enter your password.
+            sign-in.
+            {deployment?.identityProvider === true ?
+              " Sign in again to confirm it with your institution."
+            : deployment?.identityProvider === false ?
+              " Sign in again to enter your password."
+            : null}
           </p>
         </section>
       )}

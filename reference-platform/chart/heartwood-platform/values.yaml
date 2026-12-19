@@ -40,7 +40,10 @@ images:
 storageClassName: ""
 
 # Synthetic projects of the registry. Each project gets an object store bucket and a
-# Keycloak client scope project-<id> that the command line client can request.
+# Keycloak client scope project-<id> that the command line client can request. The realm
+# import creates the scopes at the first installation, and the control service creates
+# the scope of every project of its registry, which takes an entry added later only with
+# control.registryMode values.
 # members lists the Keycloak subject identifiers of the researchers of a project, and
 # owners those of its owners.
 # datasets lists the project's synthetic or open datasets in the data catalog. Each file
@@ -128,6 +131,10 @@ control:
       namespace: ""
       className: ""
       listener: https
+      # A kubernetes.io/tls Secret in the release namespace that every listener of the
+      # chart's Gateway presents instead of the certificate of the platform CA. It holds
+      # a certificate for *.<sessionDomain>, console.host and the host of keycloak.url.
+      certificateSecret: ""
     # The pods of the Gateway data plane, which alone reach a gateway's web port.
     dataPlane:
       namespace: ""
@@ -135,6 +142,11 @@ control:
     # The addresses from which the data plane connects, whose proxy headers the gateways
     # accept.
     trustedProxySources: []
+    # The annotations that the cluster itself adds to every new Service, for example
+    # through a mutating webhook of the cloud provider. The control service creates its
+    # Services without annotations, and admission accepts a new Service of the control
+    # service only without annotations or with exactly these.
+    clusterServiceAnnotations: {}
     resources:
       requests:
         cpu: 100m
@@ -207,6 +219,16 @@ console:
       memory: 128Mi
     limits:
       memory: 256Mi
+
+# What the console reports about the installation at GET /api/deployment, without a
+# sign-in.
+deployment:
+  # The commit whose published images the installation runs.
+  # reference-platform/tools/publish_images.py values writes it next to the image pins.
+  commit: ""
+  # The console shows that the installation is a development preview, for an
+  # installation that follows a branch and holds synthetic and open data.
+  preview: false
 
 # Synthetic prices of the control service's estimates, for development and tests.
 # They are not the prices of any provider.
@@ -340,7 +362,12 @@ inference:
   # maxInputTokens and maxOutputTokens bound one request; the largest cost of one
   # request is the headroom that each session's key budget leaves to its reservation.
   # litellmParams are the model's LiteLLM parameters, such as model and api_base, and
-  # apiKeySecret names a Secret key that LiteLLM sends as the model's API key.
+  # apiKeySecret names a Secret key that LiteLLM sends as the model's API key. The model's
+  # LiteLLM provider, the prefix of model or custom_llm_provider, is one of openai,
+  # hosted_vllm, anthropic, bedrock, vertex_ai and gemini, whose model calls
+  # connectTimeoutSeconds bounds; of vertex_ai only the Gemini and partner models, which
+  # LiteLLM serves over HTTP. The proxy checks this at its start, which the chart cannot
+  # fully mirror.
   # environment adds variables from Secrets to the LiteLLM container, for parameters
   # that read os.environ/NAME, such as the credentials of a hosted model.
   models: []
@@ -375,6 +402,18 @@ inference:
   # that reaches it is ended and, without usage from the model, charged the largest
   # cost of one request to its model.
   requestTimeoutSeconds: 600
+  # The longest time one call of LiteLLM may take to obtain a connection, once per attempt
+  # of its router, before it fails as a refused connection fails. It covers the name
+  # resolution, with a 5-second timeout per query in the image, every address of the host,
+  # the TLS handshake, and the wait for a free connection of LiteLLM's pool of 500 per host
+  # and 1000 in all; a call that waits longer for a free connection fails as a failed
+  # request. A model backend whose network drops connection attempts then fails within
+  # this bound instead of the request timeout; an established connection keeps
+  # requestTimeoutSeconds for the answer. It bounds every call of LiteLLM's aiohttp
+  # transport, not only those to model backends; the credential exchanges of vertex_ai and
+  # bedrock keep the timeouts of their libraries. The chart refuses a value that is not
+  # below requestTimeoutSeconds.
+  connectTimeoutSeconds: 10
   # A deterministic model for tests, served by the platform services image.
   syntheticModel:
     enabled: false
@@ -402,12 +441,67 @@ postgresql:
   storage: 2Gi
 
 keycloak:
-  # Public HTTPS URL of Keycloak and the base of every token issuer.
+  # Public HTTPS URL of Keycloak and the base of every token issuer, without a path.
   # Empty selects the in-cluster Service URL, served with the certificate of the platform CA.
+  # With a URL and control.gateways.gateway.create, the chart's Gateway serves its host,
+  # which lies outside control.gateways.sessionDomain, on port 443. Researcher
+  # identifiers derive from the issuer, so changing it separates earlier records.
   url: ""
   # Whether the realm verifies email addresses, which needs an SMTP server configured in
   # the realm. Changes after initial import must also be applied to the realm.
   verifyEmail: false
+  # With an identity provider, the longest a Keycloak sign-in lasts, in seconds, whatever
+  # its activity: the realm's SSO session maximum. It also bounds how long a person keeps
+  # the administrator role after leaving the provider's group, and how long the control
+  # service lists a person as an administrator after the last token that named the role.
+  # Without a provider, the realm keeps Keycloak's default of 36000.
+  sessionMaxSeconds: 36000
+  # One OpenID Connect identity provider, such as an institution's sign-in service, to
+  # which Keycloak delegates every sign-in. With an alias, the realm has no local
+  # accounts and no password form, researchers must be empty, and the sign-in page goes
+  # to the provider; without one, the realm keeps the local accounts of researchers.
+  # verifyEmail must then be false.
+  # Keycloak imports these values with the realm at its first start only. The provider
+  # registers the redirect URI
+  # https://<host of keycloak.url>/realms/heartwood/broker/<alias>/endpoint.
+  identityProvider:
+    # Name of the provider in the realm and in its redirect URI.
+    alias: ""
+    # Name of the provider on Keycloak's pages, such as its error pages.
+    displayName: ""
+    # The provider's issuer and endpoints, from its discovery document.
+    issuer: ""
+    authorizationUrl: ""
+    tokenUrl: ""
+    userInfoUrl: ""
+    jwksUrl: ""
+    # The client of the platform at the provider. The client authenticates with
+    # client_secret_basic and PKCE (S256).
+    clientId: ""
+    # A Secret in the release namespace, created by the operator, that holds the client
+    # secret under the key client-secret. Keycloak reads it from a file at each use.
+    clientSecretName: ""
+    scopes: [openid, profile, email]
+    # Whether the provider runs in the cluster and serves a certificate of the platform CA,
+    # as the synthetic provider of the cluster tests does: Keycloak then trusts the
+    # platform CA and may call its own Service. A provider outside the cluster uses a
+    # publicly trusted certificate.
+    inCluster: false
+    # The domains of the email addresses that the platform takes from the provider, such
+    # as example.org; empty takes any address. An address in another domain counts as no
+    # address, so its owner can redeem no invitation.
+    emailDomains: []
+    # People who hold the administrator role from their first sign-in, named by a claim
+    # of the provider that the provider assigns and a person cannot change, such as sub.
+    # A dot in a claim name names a nested claim.
+    administrators:
+      claim: sub
+      values: []
+    # Groups whose members hold the administrator role, named in a claim that lists a
+    # person's groups. The role follows the membership at each sign-in.
+    administratorGroups:
+      claim: groups
+      values: []
 
 versitygw:
   storage: 5Gi
@@ -458,7 +552,10 @@ jobs:
   workspaceStorage: 1Gi
   # Task images the platform runs, by digest. An empty list denies every task.
   taskImages: []
-  # Seconds a task may wait to start before the job service cancels it.
+  # Seconds a task's Funnel worker may wait to start, including the time to add a node to
+  # an autoscaled pool. A task whose worker pod no node took within it fails as not
+  # schedulable; the job service cancels a task that did not start for another reason no
+  # earlier than 60 seconds after the deadline, at its next refresh after that.
   startDeadlineSeconds: 600
   # ResourceQuota of each project's jobs namespace. The chart adds the GPU quota
   # requests.nvidia.com/gpu from the GPU entitlement and the limits below.

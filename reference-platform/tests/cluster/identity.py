@@ -9,6 +9,10 @@
 Requests are sent with curl from a probe pod in heartwood-sessions, the namespace of the
 Heartwood gateways. Passwords, client secrets and tokens reach curl through files in the
 probe pod, written over standard input and checked, and never on a command line.
+
+The probe reaches Keycloak at its Service. With a public keycloak.url, Keycloak names that
+host in its links, redirects and form actions, and the helpers here send each of them to
+the Service instead.
 """
 
 from __future__ import annotations
@@ -21,11 +25,13 @@ import json
 import re
 import secrets
 import subprocess
+import time
 import warnings
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 from kube import PROBE_CA, Cluster
 
@@ -40,6 +46,12 @@ THIRD = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0003"
 FOURTH = "6d1f7c0a-51a4-4d0b-9c1e-0c5a6e2f0004"
 EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token"
+# Keycloak's access tokens live five minutes; one closer than this to its expiry is replaced.
+_TOKEN_MARGIN_SECONDS = 60
+# The CA certificates in the probe pods: the platform CA, which Keycloak and the platform's
+# services are verified against, and the cluster CA of the Kubernetes API server.
+PLATFORM_CA = "/etc/platform-ca/ca.crt"
+CLUSTER_CA = "/etc/cluster-ca/ca.crt"
 
 
 @contextmanager
@@ -70,12 +82,15 @@ def probe(
                     "volumeMounts": [
                         {"name": "scratch", "mountPath": "/scratch"},
                         {"name": "platform-ca", "mountPath": "/etc/platform-ca"},
+                        {"name": "cluster-ca", "mountPath": "/etc/cluster-ca"},
                     ],
                 }
             ],
             "volumes": [
                 {"name": "scratch", "emptyDir": {"medium": "Memory"}},
                 {"name": "platform-ca", "configMap": {"name": PROBE_CA}},
+                # Kubernetes publishes the cluster CA in every namespace.
+                {"name": "cluster-ca", "configMap": {"name": "kube-root-ca.crt"}},
             ],
         },
     }
@@ -134,12 +149,17 @@ def private_file(
 
 
 def curl(
-    cluster: Cluster, pod: str, *arguments: str, text_input: str = "", max_time: int = 60
+    cluster: Cluster,
+    pod: str,
+    *arguments: str,
+    text_input: str = "",
+    max_time: int = 60,
+    cacert: str = PLATFORM_CA,
 ) -> str:
     """Run curl in the probe pod and return its output.
 
     Arguments that read standard input (``@-``) read ``text_input`` from a file that
-    is written and checked first.
+    is written and checked first. The server is verified against ``cacert`` alone.
     """
     try:
         with private_file(cluster, pod, text_input) if text_input else nullcontext() as path:
@@ -159,9 +179,8 @@ def curl(
                 "--globoff",
                 "--max-time",
                 str(max_time),
-                # Keycloak is verified against the platform CA alone.
                 "--cacert",
-                "/etc/platform-ca/ca.crt",
+                cacert,
                 *arguments,
             )
     except subprocess.TimeoutExpired:
@@ -186,6 +205,7 @@ def request(
     token: str | None = None,
     body: dict[str, Any] | None = None,
     max_time: int = 60,
+    cacert: str = PLATFORM_CA,
 ) -> tuple[int, Any]:
     """Send a request, with a bearer token and a JSON body when given."""
     headers = ["Accept: application/json, text/event-stream"]
@@ -206,6 +226,7 @@ def request(
             url,
             text_input="" if body is None else json.dumps(body),
             max_time=max_time,
+            cacert=cacert,
         )
     text, _, status = output.rpartition("\n")
     try:
@@ -240,6 +261,37 @@ def researcher(subject: str) -> str:
     """Return the researcher identifier that names a subject in paths and URLs."""
     message = f"{_IDENTIFIERS['issuer']}\0{subject}".encode()
     return f"r{hmac.new(_IDENTIFIERS['key'], message, hashlib.sha256).hexdigest()[:32]}"
+
+
+def in_cluster(url: str) -> str:
+    """Return the address at which the probe reaches a URL that Keycloak named.
+
+    Keycloak names the host of the issuer in its links and form actions. With a public
+    keycloak.url, that host is served by the Gateway with a certificate that the probe does
+    not trust, so a URL at it is sent to Keycloak's Service, where the cookie jar also
+    holds Keycloak's cookies. Other URLs are returned unchanged.
+    """
+    parts = urlsplit(url)
+    public = urlsplit(_IDENTIFIERS["issuer"])
+    if (parts.scheme, parts.netloc) != (public.scheme, public.netloc):
+        return url
+    service = urlsplit(KEYCLOAK)
+    return urlunsplit((service.scheme, service.netloc, parts.path, parts.query, parts.fragment))
+
+
+def keycloak_message(page: str) -> str:
+    """Return the error or feedback text of a Keycloak page, or else its heading."""
+    found = re.findall(
+        r'<div id="kc-error-message">(.*?)</div>|<span[^>]*kc-feedback-text[^>]*>(.*?)</span>',
+        page,
+        re.DOTALL,
+    )
+    texts = [error or feedback for error, feedback in found]
+    if not texts:
+        heading = re.search(r'<h1[^>]*id="kc-page-title"[^>]*>(.*?)</h1>', page, re.DOTALL)
+        texts = [heading.group(1)] if heading else [page[:400]]
+    plain = (html.unescape(re.sub(r"<[^>]+>", " ", text)) for text in texts)
+    return "; ".join(" ".join(text.split()) for text in plain)
 
 
 def secret(cluster: Cluster, namespace: str, name: str, key: str) -> str:
@@ -301,6 +353,43 @@ def token_request(
     return int(status), body
 
 
+# The most requests that one Keycloak page with its redirects may take.
+_KEYCLOAK_REQUESTS = 10
+
+
+def _keycloak_page(
+    cluster: Cluster, pod: str, jar: str, url: str, form: dict[str, str] | None = None
+) -> str:
+    """Request a Keycloak page with the cookie ``jar`` and follow its redirects by hand.
+
+    Each hop goes to ``in_cluster`` of its URL, so a redirect to a public keycloak.url
+    reaches Keycloak's Service with the cookies of the Service's host. A form is sent with
+    the first request only, as a browser follows a 302 or 303 after a post with a GET;
+    Keycloak answers these flows with neither 307 nor 308, which would repeat the post.
+    """
+    for _ in range(_KEYCLOAK_REQUESTS):
+        target = in_cluster(url)
+        output = curl(
+            cluster,
+            pod,
+            "--cookie",
+            jar,
+            "--cookie-jar",
+            jar,
+            "--write-out",
+            "\n%{redirect_url}",
+            *(["--data", "@-"] if form is not None else []),
+            target,
+            text_input=urlencode(form) if form is not None else "",
+        )
+        page, _, location = output.rpartition("\n")
+        if not location:
+            return page
+        url = urljoin(target, location)
+        form = None
+    raise AssertionError(f"Keycloak still redirected after {_KEYCLOAK_REQUESTS} requests")
+
+
 def approve_device_code(
     cluster: Cluster,
     pod: str,
@@ -315,34 +404,29 @@ def approve_device_code(
     A browser with a live Keycloak session confirms it without the password. Returns
     whether Keycloak asked for the password.
     """
-    cookies = ("--cookie", jar, "--cookie-jar", jar, "--location")
-    page = curl(cluster, pod, *cookies, url)
+    page = _keycloak_page(cluster, pod, jar, url)
     form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
     if form is not None:
         if password is None:
             password = secret(cluster, PLATFORM, "keycloak-researchers", username)
-        page = curl(
+        page = _keycloak_page(
             cluster,
             pod,
-            *cookies,
-            "--data",
-            "@-",
+            jar,
             html.unescape(form.group(1)),
-            text_input=urlencode({"username": username, "password": password}),
+            {"username": username, "password": password},
         )
     # A public client asks the researcher to grant the requested scopes; the consent
     # form has a relative action and a hidden code.
     consent = re.search(r'<form[^>]*action="([^"]*login-actions/consent[^"]*)"', page)
     if consent is not None:
         fields = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page))
-        curl(
+        _keycloak_page(
             cluster,
             pod,
-            *cookies,
-            "--data",
-            "@-",
+            jar,
             urljoin(KEYCLOAK, html.unescape(consent.group(1))),
-            text_input=urlencode({**fields, "accept": "Yes"}),
+            {**fields, "accept": "Yes"},
         )
     return form is not None
 
@@ -362,7 +446,7 @@ def device_sign_in(
     jar = f"/scratch/{secrets.token_hex(8)}.cookies"
     try:
         # A browser without a Keycloak session asks for the password.
-        assert approve_device_code(
+        asked = approve_device_code(
             cluster,
             pod,
             grant["verification_uri_complete"],
@@ -370,6 +454,7 @@ def device_sign_in(
             username=username,
             password=password,
         )
+        assert asked
     finally:
         cluster.kubectl("exec", f"--namespace={SESSIONS}", pod, "--", "rm", "-f", jar)
     status, tokens = token_request(
@@ -418,9 +503,15 @@ def sign_in(
         parameters["code_challenge"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
         parameters["code_challenge_method"] = "S256"
     query = urlencode(parameters)
-    page = curl(cluster, pod, "--cookie-jar", jar, f"{REALM}/auth?{query}")
+    output = curl(
+        cluster, pod, "--cookie-jar", jar, "--write-out", "\n%{http_code}", f"{REALM}/auth?{query}"
+    )
+    page, _, status_text = output.rpartition("\n")
     form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', page)
-    assert form is not None, page[:400]
+    assert form is not None, (
+        f"Keycloak answered the sign-in of {client_id} with status {status_text} and no "
+        f"login form: {keycloak_message(page)}"
+    )
     if password is None:
         password = secret(cluster, PLATFORM, "keycloak-researchers", username)
     answer = curl(
@@ -434,7 +525,7 @@ def sign_in(
         "@-",
         "--write-out",
         "\n%{redirect_url}",
-        html.unescape(form.group(1)),
+        in_cluster(html.unescape(form.group(1))),
         text_input=urlencode({"username": username, "password": password}),
     )
     cluster.kubectl("exec", f"--namespace={SESSIONS}", pod, "--", "rm", "-f", jar)
@@ -488,6 +579,92 @@ def exchange(
     return token_request(cluster, pod, form, basic=(client_id, client_secret) if basic else None)
 
 
+@dataclass(frozen=True)
+class IssuedTokens:
+    """Service tokens issued together, which are not renewed."""
+
+    # Tokens stay out of the representation, which pytest prints with a failed assertion.
+    tokens: dict[str, str] = field(repr=False)
+
+    def __getitem__(self, service: str) -> str:
+        return self.tokens[service]
+
+
+class SessionTokens:
+    """A researcher's tokens for platform services, taken at a session's project client.
+
+    Tests that outlast a token's lifetime read each token here when they use it. The
+    researcher signs in again and exchanges anew once a token is within a minute of
+    its expiry. Each sign-in and exchange runs inside ``around``, such as a launch of a
+    stopped session, since the project client has a session's redirect URI only while
+    the session is launched.
+    """
+
+    def __init__(
+        self,
+        cluster: Cluster,
+        pod: str,
+        *,
+        username: str,
+        client_id: str,
+        client_secret: str,
+        redirect_uri: str,
+        services: tuple[str, ...],
+        around: Callable[[], AbstractContextManager[object]] = nullcontext,
+    ) -> None:
+        self._cluster = cluster
+        self._pod = pod
+        self._username = username
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._redirect_uri = redirect_uri
+        self._services = services
+        self._around = around
+        self._tokens = self._take()
+
+    def _take(self) -> dict[str, str]:
+        with self._around():
+            signed_in = sign_in(
+                self._cluster,
+                self._pod,
+                username=self._username,
+                client_id=self._client_id,
+                client_secret=self._client_secret,
+                redirect_uri=self._redirect_uri,
+            )
+            tokens = {}
+            for service in self._services:
+                status, exchanged = exchange(
+                    self._cluster,
+                    self._pod,
+                    client_id=self._client_id,
+                    client_secret=self._client_secret,
+                    subject_token=signed_in["access_token"],
+                    service=service,
+                    audience=f"heartwood-{service}",
+                )
+                assert status == 200, exchanged.get("error_description")
+                token = exchanged["access_token"]
+                assert isinstance(token, str)
+                tokens[service] = token
+        return tokens
+
+    def __getitem__(self, service: str) -> str:
+        """The token of a service, valid for at least another minute."""
+        if claims(self._tokens[service])["exp"] - _TOKEN_MARGIN_SECONDS <= time.time():
+            self._tokens = self._take()
+        return self._tokens[service]
+
+    def issue(self) -> IssuedTokens:
+        """Sign in again now and return a new token of each service, issued together."""
+        self._tokens = self._take()
+        return IssuedTokens(dict(self._tokens))
+
+    def __repr__(self) -> str:
+        # Tokens stay out of the representation, which pytest prints with a failed assertion.
+        return f"SessionTokens({self._username}, {self._client_id})"
+
+
 def console_token(cluster: Cluster, pod: str, username: str = "researcher-one") -> str:
     """Sign a researcher in at the console client and exchange for the control service.
 
@@ -515,7 +692,8 @@ def console_token(cluster: Cluster, pod: str, username: str = "researcher-one") 
     )
     assert status == 200, answer.get("error_description")
     token = answer["access_token"]
-    assert claims(token)["azp"] == "heartwood-console"
+    authorized = claims(token)["azp"]
+    assert authorized == "heartwood-console"
     assert isinstance(token, str)
     return token
 

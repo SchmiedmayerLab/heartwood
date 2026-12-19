@@ -158,7 +158,8 @@ def test_an_operator_rotates_the_project_client_secret(server: Server) -> None:
     assert status == 200, answer
     assert server.session in answer["sessions"]
     current = _client_secret(cluster, server.name)
-    assert current != previous
+    rotated = current != previous
+    assert rotated, "the project client secret was not rotated"
     # Keycloak refuses the previous secret after the rotation.
     tokens = sign_in(
         cluster,

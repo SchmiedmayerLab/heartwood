@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
@@ -25,7 +26,8 @@ import pytest
 from fakes import SigningKey
 from heartwood_platform.common.tokens import ResearcherTokens
 from heartwood_platform.control.budgets import Allocation
-from heartwood_platform.jobs.app import MCP_PATH, create_jobs_app
+from heartwood_platform.jobs import app
+from heartwood_platform.jobs.app import MCP_PATH, UNAVAILABLE, create_jobs_app
 from heartwood_platform.jobs.objects import DRS_ID, ObjectNotFoundError
 from heartwood_platform.jobs.platform import (
     BudgetAmount,
@@ -38,6 +40,7 @@ from heartwood_platform.jobs.platform import (
 from heartwood_platform.jobs.records import Records
 from heartwood_platform.jobs.service import (
     OPERATION_TAG,
+    SCHEDULING_REPORT_SECONDS,
     JobService,
     ProjectPolicy,
     ServiceSettings,
@@ -414,7 +417,7 @@ def test_a_repeated_operation_identifier_returns_the_existing_task(
 def test_urls_expire_shortly_after_the_task_needs_them(jobs: tuple[Jobs, TestClient]) -> None:
     service, client = jobs
     service.observe(client, "create_task", task())
-    assert service.objects.expiries == [("input", _DEADLINE + 300), ("output", _DEADLINE + 900)]
+    assert service.objects.expiries == [("input", _DEADLINE + 360), ("output", _DEADLINE + 960)]
 
 
 @pytest.mark.parametrize(
@@ -436,6 +439,64 @@ def test_calls_for_another_project_or_without_membership_are_refused(
     ):
         assert message in service.error(client, tool, arguments, headers=service.headers(**headers))
     assert all(not executor.tasks for executor in service.executors.values())
+
+
+def test_an_unavailable_control_service_is_logged_by_name(
+    jobs: tuple[Jobs, TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, client = jobs
+
+    def unavailable(*_: object) -> str:
+        request = httpx.Request("POST", "https://control.test/v1/projects/demo/launch-context")
+        raise httpx.HTTPStatusError(
+            "bad gateway", request=request, response=httpx.Response(502, request=request)
+        )
+
+    monkeypatch.setattr(FakeContexts, "context", unavailable)
+    with caplog.at_level(logging.WARNING, logger=app.__name__):
+        assert service.error(client, "describe_operations", {"project_id": "demo"}) == UNAVAILABLE
+    assert [record.getMessage() for record in caplog.records if record.name == app.__name__] == [
+        "the control service is unavailable: HTTPStatusError with HTTP status 502"
+    ]
+
+
+def test_an_unavailable_store_is_logged_by_host_without_its_presigned_url(
+    jobs: tuple[Jobs, TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, client = jobs
+
+    def unavailable(*_: object) -> str:
+        request = httpx.Request("HEAD", "https://store.example.test/demo/x?X-Amz-Signature=sig")
+        raise httpx.ReadTimeout("no reply", request=request)
+
+    monkeypatch.setattr(service.objects, "input_url", unavailable)
+    with caplog.at_level(logging.WARNING, logger=app.__name__):
+        assert service.error(client, "create_task", task()) == UNAVAILABLE
+    assert [record.getMessage() for record in caplog.records if record.name == app.__name__] == [
+        "the component at store.example.test is unavailable: ReadTimeout"
+    ]
+
+
+def test_an_unavailable_component_without_a_request_is_logged_as_such(
+    jobs: tuple[Jobs, TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, client = jobs
+
+    def unavailable(*_: object) -> str:
+        raise httpx.DecodingError("invalid reply")
+
+    monkeypatch.setattr(service.objects, "input_url", unavailable)
+    with caplog.at_level(logging.WARNING, logger=app.__name__):
+        assert service.error(client, "create_task", task()) == UNAVAILABLE
+    assert [record.getMessage() for record in caplog.records if record.name == app.__name__] == [
+        "a platform component is unavailable: DecodingError"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -568,11 +629,17 @@ def test_a_task_that_does_not_start_in_time_is_cancelled_and_failed(
 ) -> None:
     service, client = jobs
     service.observe(client, "create_task", task())
-    service.now = _START + timedelta(seconds=_DEADLINE + 1)
-    observed = service.observe(client, "get_task", {"project_id": "demo", "operation_id": "op-1"})
+    status = {"project_id": "demo", "operation_id": "op-1"}
+    # The service waits beyond the deadline for the executor's report of an unscheduled task.
+    service.now = _START + timedelta(seconds=_DEADLINE + SCHEDULING_REPORT_SECONDS)
+    assert service.observe(client, "get_task", status).status == "queued"
+    assert service.executors["demo"].cancelled == []
+    service.now = _START + timedelta(seconds=_DEADLINE + SCHEDULING_REPORT_SECONDS + 1)
+    observed = service.observe(client, "get_task", status)
 
     assert observed.status == "failed"
-    assert observed.limitations[0] == f"The task did not start within {_DEADLINE} seconds."
+    waited = _DEADLINE + SCHEDULING_REPORT_SECONDS
+    assert observed.limitations[0] == f"The task did not start within {waited} seconds."
     assert service.executors["demo"].cancelled == ["task-0000"]
     balance = service.control.ledger.balances("demo")[0]
     assert balance.reserved == balance.spent == 0
@@ -683,6 +750,14 @@ def test_reconciliation_cancels_tasks_that_no_operation_recorded(
         ("EXECUTOR_ERROR", (), 3),
         ("SYSTEM_ERROR", ("download failed url='https://store/x?X-Amz-Signature=secret'",), None),
         ("SYSTEM_ERROR", ("execution owner Pod abc is missing",), None),
+        (
+            "SYSTEM_ERROR",
+            (
+                "level='error' msg='Kubernetes job in FAILED state' "
+                "error='worker pod scheduling timed out'",
+            ),
+            None,
+        ),
     ],
 )
 def test_failures_are_explained_without_passing_on_executor_logs(
@@ -706,6 +781,8 @@ def test_failures_are_explained_without_passing_on_executor_logs(
         assert "exited with code 3" in text
     elif "download" in logs[0]:
         assert "input could not be downloaded" in text
+    elif "scheduling timed out" in logs[0]:
+        assert "The task's worker could not be scheduled on any node" in text
     else:
         assert "worker of the task was lost" in text
 
@@ -887,7 +964,7 @@ def test_an_unfinished_enforced_cancellation_is_sent_again(
     executor = service.executors["demo"]
     calls: list[str] = []
     monkeypatch.setattr(executor, "cancel", calls.append)
-    service.now = _START + timedelta(seconds=_DEADLINE + 1)
+    service.now = _START + timedelta(seconds=_DEADLINE + SCHEDULING_REPORT_SECONDS + 1)
     status = {"project_id": "demo", "operation_id": "op-1"}
     assert service.observe(client, "get_task", status).status == "failed"
     service.observe(client, "get_task", status)
@@ -1279,3 +1356,151 @@ def test_loss_after_restart_settles_only_observed_attempt_intervals(tmp_path: Pa
             assert balance.spent == Decimal("0.006")
             assert balance.revision == held.revision + 1
             restarted.now += timedelta(seconds=60)
+
+
+def test_a_task_lost_long_after_it_stopped_is_charged_to_its_run_time_limit_at_most(
+    tmp_path: Path,
+) -> None:
+    jobs = Jobs(tmp_path)
+    args = {"project_id": "demo", "operation_id": "op-1"}
+    with TestClient(jobs.app) as client:
+        jobs.observe(client, "create_task", task())
+        jobs.now = _START + timedelta(seconds=30)
+        jobs.executors["demo"].advance(
+            "task-0000",
+            "RUNNING",
+            TesTaskLog(start_time=(_START + timedelta(seconds=20)).isoformat()),
+        )
+        assert jobs.observe(client, "get_task", args).status == "running"
+    # The records are restored into a new cluster days later, whose executor has no task.
+    restored = Jobs(tmp_path)
+    restored.now = _START + timedelta(days=3)
+    restored.service.reconcile("demo")
+    with TestClient(restored.app) as client:
+        observed = restored.observe(client, "get_task", args)
+    assert observed.status == "failed"
+    assert "The executor no longer has the task." in observed.limitations
+    assert any("0.18 USD for 600 seconds of run time" in item for item in observed.limitations)
+    balance = restored.control.ledger.balances("demo")[0]
+    assert (balance.reserved, balance.spent) == (Decimal(0), Decimal("0.18"))
+
+
+def test_a_lost_retry_is_charged_within_the_run_time_limit_of_the_task(tmp_path: Path) -> None:
+    jobs = Jobs(tmp_path)
+    args = {"project_id": "demo", "operation_id": "op-1"}
+    with TestClient(jobs.app) as client:
+        jobs.observe(client, "create_task", task())
+        jobs.now = _START + timedelta(seconds=400)
+        jobs.executors["demo"].advance(
+            "task-0000",
+            "RUNNING",
+            TesTaskLog(
+                start_time=_START.isoformat(),
+                end_time=(_START + timedelta(seconds=300)).isoformat(),
+            ),
+            TesTaskLog(start_time=(_START + timedelta(seconds=350)).isoformat()),
+        )
+        assert jobs.observe(client, "get_task", args).status == "running"
+        del jobs.executors["demo"].tasks["task-0000"]
+        jobs.now = _START + timedelta(days=3)
+        observed = jobs.observe(client, "get_task", args)
+    # 300 seconds of the first attempt, and the second from 350 to the limit at 600.
+    assert any("for 550 seconds of run time" in item for item in observed.limitations)
+
+
+def test_asking_about_an_operation_the_records_lack_releases_its_reservation(
+    jobs: tuple[Jobs, TestClient],
+) -> None:
+    service, client = jobs
+    # The ledger is from a later time than the records: it holds the reservation of a
+    # submission that the records do not have.
+    service.budgets.reserve("demo", "lost", JobUsage("synthetic-batch-small", 600))
+    assert service.control.ledger.balances("demo")[0].reserved == Decimal("0.18")
+
+    observed = service.observe(client, "get_task", {"project_id": "demo", "operation_id": "lost"})
+
+    assert observed.status == "failed"
+    assert observed.limitations == ("The service never received this operation.",)
+    balance = service.control.ledger.balances("demo")[0]
+    assert (balance.reserved, balance.spent) == (Decimal(0), Decimal(0))
+    assert "not received" in service.error(client, "create_task", task("lost"))
+    assert service.executors["demo"].tasks == {}
+
+
+def test_an_unknown_operation_is_not_failed_for_good_while_the_ledger_is_unavailable(
+    jobs: tuple[Jobs, TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, client = jobs
+    settle = service.budgets.settle
+
+    def unavailable(*_: object) -> JobSettlement:
+        raise httpx.ConnectError("no route")
+
+    monkeypatch.setattr(service.budgets, "settle", unavailable)
+    arguments = {"project_id": "demo", "operation_id": "late"}
+    assert "unavailable" in service.error(client, "get_task", arguments)
+    monkeypatch.setattr(service.budgets, "settle", settle)
+    # Nothing was recorded, so the operation can still arrive.
+    assert service.observe(client, "create_task", task("late")).status == "queued"
+
+
+def test_reconciliation_releases_a_reservation_that_no_record_holds(tmp_path: Path) -> None:
+    jobs = Jobs(tmp_path)
+    jobs.budgets.reserve("demo", "lost", JobUsage("synthetic-batch-small", 600))
+    with TestClient(jobs.app) as client:
+        jobs.observe(client, "create_task", task("open"))
+        assert jobs.control.ledger.balances("demo")[0].reserved == Decimal("0.36")
+
+        jobs.service.reconcile("demo")
+
+        # The open submission keeps its reservation, and the other one is released and
+        # cannot be submitted afterwards.
+        assert jobs.budgets.held("demo") == ["open"]
+        balance = jobs.control.ledger.balances("demo")[0]
+        assert (balance.reserved, balance.spent) == (Decimal("0.18"), Decimal(0))
+        assert jobs.observe(client, "create_task", task("lost")).status == "denied"
+    assert jobs.executors["demo"].tasks.keys() == {"task-0000"}
+
+
+def test_reconciliation_settles_again_when_the_ledger_is_older_than_a_settled_record(
+    tmp_path: Path,
+) -> None:
+    jobs = Jobs(tmp_path)
+    args = {"project_id": "demo", "operation_id": "op-1"}
+    with TestClient(jobs.app) as client:
+        jobs.observe(client, "create_task", task())
+        # The ledger's backup is from this time, with the reservation held.
+        backup = (tmp_path / "control.sqlite3").read_bytes()
+        jobs.executors["demo"].advance(
+            "task-0000",
+            "COMPLETE",
+            TesTaskLog(
+                start_time=_START.isoformat(), end_time=(_START + timedelta(seconds=25)).isoformat()
+            ),
+        )
+        settled = jobs.observe(client, "get_task", args)
+    assert jobs.control.ledger.balances("demo")[0].spent == Decimal("0.0075")
+    (tmp_path / "control.sqlite3").write_bytes(backup)
+    restored = Jobs(tmp_path)
+    assert restored.control.ledger.balances("demo")[0].reserved == Decimal("0.18")
+
+    for _ in range(2):
+        restored.service.reconcile("demo")
+        balance = restored.control.ledger.balances("demo")[0]
+        assert (balance.reserved, balance.spent) == (Decimal(0), Decimal("0.0075"))
+    with TestClient(restored.app) as client:
+        assert restored.observe(client, "get_task", args).limitations == settled.limitations
+
+
+def test_reconciliation_goes_on_when_the_held_reservations_cannot_be_listed(
+    jobs: tuple[Jobs, TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, client = jobs
+    service.observe(client, "create_task", task())
+
+    def unavailable(_: str) -> list[str]:
+        raise httpx.ConnectError("no route")
+
+    monkeypatch.setattr(service.budgets, "held", unavailable)
+    assert service.service.reconcile("demo") == []
+    assert service.control.ledger.balances("demo")[0].reserved == Decimal("0.18")

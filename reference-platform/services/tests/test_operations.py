@@ -338,6 +338,11 @@ def test_the_applied_changes_reach_the_registry_and_the_ledger(platform_demo: Pl
     )
     assert created.status_code == 200
     assert platform.registry.has_project("fresh")
+    # The command line client can request a token for the created project.
+    assert "project-fresh" in platform.keycloak.created_scopes
+    assert (
+        "project-fresh" in platform.keycloak.by_client_id("heartwood-cli")["optionalClientScopes"]
+    )
     assert _run(
         platform,
         _ADMIN,
@@ -965,3 +970,25 @@ def test_only_a_console_token_names_the_command_line_interface(
     response = platform.confirm({"kind": "session.launch", "project": "demo"}, headers=headers)
     assert response.status_code == 400
     assert platform.journal.entries() == []
+
+
+def test_a_created_project_stays_applied_when_its_scope_cannot_be_created(
+    platform_demo: Platform, caplog: pytest.LogCaptureFixture
+) -> None:
+    platform = platform_demo
+    del platform.keycloak.clients["uuid-cli"]
+
+    created = _run(
+        platform,
+        _ADMIN,
+        kind="project.create",
+        project="fresh",
+        billing_attribution_ref="grant-f",
+        policy_ref="policy-1",
+    )
+
+    assert created.status_code == 200
+    assert platform.registry.has_project("fresh")
+    assert platform.journal.entries()[-1]["outcome"] == "applied"
+    assert "the setup of the created project fresh failed" in caplog.text
+    assert "LookupError heartwood-cli" in caplog.text

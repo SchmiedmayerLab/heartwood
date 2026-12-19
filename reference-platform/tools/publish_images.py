@@ -8,18 +8,26 @@
 
 ``build`` builds the worker, runtime and hosted gateway images with
 ``images/worker/build-candidate-images.sh``, packages the sandbox gateway image from a
-verified gateway build, and builds the platform services, Funnel and LiteLLM images, each as
-``heartwood-<name>:publish``.
+verified gateway build, and builds the platform services, Funnel, LiteLLM and deployment
+images, each as ``heartwood-<name>:publish``. The deployment image runs the rollout of
+the commit's chart in a cluster; no chart value names it.
 It needs no registry credential.
 ``push`` pushes each image to ``REGISTRY/heartwood-<name>:sha-<commit>``, refuses to
 replace a tag that already exists, and writes a record with the digest of each push.
 ``values`` verifies the attestations of a record and of each image in it with
-``gh attestation verify`` and writes chart values that pin the images by digest.
+``gh attestation verify`` and writes chart values that pin the images by digest and name
+the commit in ``deployment.commit``, which the console reports.
+
+A record of images published from main has no ``source_ref`` field. A record of images
+published from another branch names that branch's ref in ``source_ref``. ``push`` and
+``values`` take the ref with ``--source-ref``, which defaults to main, and ``values``,
+``read_record`` and ``parse_record`` accept a record only from the ref they are given.
 
 Usage: publish_images.py build --commit COMMIT --wheels DIRECTORY
            --gateway-artifacts DIRECTORY --output BUILD
-       publish_images.py push BUILD --registry REGISTRY --output RECORD
+       publish_images.py push BUILD --registry REGISTRY --output RECORD [--source-ref REF]
        publish_images.py values RECORD [--output VALUES] [--repository OWNER/NAME]
+           [--source-ref REF]
 """
 
 from __future__ import annotations
@@ -35,9 +43,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[2]
+# The repository root. A copy of this file outside the repository, such as the one that the
+# deployment function carries for the checks of a record, lies less deep and builds nothing.
+_PATH = Path(__file__).resolve()
+ROOT = _PATH.parents[2] if len(_PATH.parents) > 2 else _PATH.parent
 VALUES = ROOT / "reference-platform/chart/heartwood-platform/values-published.yaml"
 WORKFLOW = ".github/workflows/native-qualification.yml"
+MAIN = "refs/heads/main"
+# The image of the rollout Job, which runs outside the chart's release.
+DEPLOYMENT = "deployment"
 IMAGES = (
     "worker",
     "runtime",
@@ -46,12 +60,14 @@ IMAGES = (
     "platform-services",
     "funnel",
     "litellm",
+    DEPLOYMENT,
 )
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _REGISTRY = re.compile(r"[a-z0-9]+([.-][a-z0-9]+)*(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+")
 _PYTHON = "/opt/heartwood/.venv/bin/python"
 _PUSHED = re.compile(r"digest: (sha256:[0-9a-f]{64}) ")
+_BRANCH = re.compile(r"refs/heads/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 _HEADER = """\
 # This source file is part of the Heartwood open-source project
 #
@@ -63,10 +79,21 @@ _HEADER = """\
 # digest. reference-platform/tools/publish_images.py values wrote this file from that
 # run's record after it verified the attestations of the record and of each image.
 """
+_BRANCH_HEADER = """\
+# The images were published from {source_ref} for tests of that branch.
+# Release workflows accept only images published from main.
+"""
 
 
 class RecordError(Exception):
     """A record of published images is incomplete or malformed."""
+
+
+def source_ref(ref: str) -> str:
+    """Return a branch ref that images may be published from, or raise RecordError."""
+    if not _BRANCH.fullmatch(ref) or ".." in ref:
+        raise RecordError(f"{ref} is not the ref of a branch")
+    return ref
 
 
 def _output(arguments: list[str]) -> str:
@@ -153,6 +180,17 @@ def build_images(wheels: Path, artifacts: Path, commit: str, work: Path) -> None
             str(ROOT / "reference-platform/images/litellm"),
         ]
     )
+    _run(
+        [
+            "docker",
+            "build",
+            "--file",
+            str(ROOT / "reference-platform/images/deployment/Dockerfile"),
+            "--tag",
+            "heartwood-deployment:publish",
+            str(ROOT),
+        ]
+    )
 
 
 def interpreter(worker: str) -> str:
@@ -203,8 +241,11 @@ def _registry_digest(reference: str) -> str | None:
 def _push_image(local: str, reference: str) -> str:
     """Push a local image under a reference and return the digest the push reported."""
     _run(["docker", "tag", local, reference])
-    output = _output(["docker", "push", reference])
+    result = subprocess.run(["docker", "push", reference], capture_output=True, text=True)
+    output = result.stdout
     print(output, end="")
+    if result.returncode != 0:
+        raise RecordError(f"the push of {reference} failed: {result.stderr.strip()}")
     pushed = _PUSHED.findall(output)
     if not pushed:
         raise RecordError(f"the push of {reference} reported no digest")
@@ -257,20 +298,43 @@ def publish(arguments: argparse.Namespace) -> None:
     commit, registry = built["commit"], arguments.registry
     if not _COMMIT.fullmatch(commit) or not _REGISTRY.fullmatch(registry):
         raise RecordError("the commit is a full SHA-1 and the registry a lowercase repository path")
+    ref = source_ref(arguments.source_ref)
     record = {
         "commit": commit,
         "images": push(registry, commit),
         "worker_interpreter": built["worker_interpreter"],
     }
+    if ref != MAIN:
+        record["source_ref"] = ref
     arguments.output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    read_record(arguments.output)
+    read_record(arguments.output, ref)
 
 
-def read_record(path: Path) -> dict[str, Any]:
-    """Read a record and require every image by digest under the commit's tag."""
-    record = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(record, dict) or set(record) != {"commit", "images", "worker_interpreter"}:
-        raise RecordError("the record has other fields than commit, images and worker_interpreter")
+def read_record(path: Path, ref: str = MAIN) -> dict[str, Any]:
+    """Read a record of images published from a ref and require each by its commit tag's digest.
+
+    A record from main has no source_ref field, so a record from another branch is
+    accepted only by a call that names that branch.
+    """
+    return parse_record(path.read_text(encoding="utf-8"), ref)
+
+
+def parse_record(text: str | bytes, ref: str = MAIN) -> dict[str, Any]:
+    """Check the text of a record as read_record checks a record file, and return the record."""
+    ref = source_ref(ref)
+    record = json.loads(text)
+    required = {"commit", "images", "worker_interpreter"}
+    if not isinstance(record, dict) or not required <= set(record) <= {*required, "source_ref"}:
+        raise RecordError(
+            "the record has other fields than commit, images, source_ref and worker_interpreter"
+        )
+    if record.get("source_ref") == MAIN:
+        raise RecordError("a record from main has no source_ref")
+    recorded = record.get("source_ref", MAIN)
+    if recorded != ref:
+        raise RecordError(
+            f"the record is from {recorded}, and only a record from {ref} is accepted"
+        )
     commit, images = record["commit"], record["images"]
     if not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
         raise RecordError("the record's commit is not a full SHA-1")
@@ -294,8 +358,8 @@ def read_record(path: Path) -> dict[str, Any]:
     return record
 
 
-def verify_attestation(subject: str, repository: str, commit: str) -> None:
-    """Require a provenance attestation of a subject by the main-branch run of a commit."""
+def verify_attestation(subject: str, repository: str, commit: str, ref: str) -> None:
+    """Require a provenance attestation of a subject by the run of a commit on a branch."""
     _run(
         [
             "gh",
@@ -307,36 +371,60 @@ def verify_attestation(subject: str, repository: str, commit: str) -> None:
             "--signer-workflow",
             f"{repository}/{WORKFLOW}",
             "--source-ref",
-            "refs/heads/main",
+            ref,
             "--source-digest",
             commit,
         ]
     )
 
 
-def values(record: dict[str, Any]) -> str:
-    """Return chart values that pin every image of a record by digest."""
+def chart_pins(record: dict[str, Any]) -> dict[str, str]:
+    """Return each chart value that a record sets, by the value's dotted name.
+
+    The values pin each image of the chart by digest and name the record's commit in
+    deployment.commit.
+    """
     pinned = {
         name: f"{image['repository']}@{image['digest']}" for name, image in record["images"].items()
     }
-    return _HEADER.format(commit=record["commit"]) + "\n".join(
+    return {
+        "images.platformServices": pinned["platform-services"],
+        "images.openshellGateway": pinned["sandbox-gateway"],
+        "images.hostedGateway": pinned["hosted-gateway"],
+        "images.modelRuntime": pinned["runtime"],
+        "images.funnel": pinned["funnel"],
+        "images.litellm": pinned["litellm"],
+        "control.worker.image": pinned["worker"],
+        "deployment.commit": record["commit"],
+    }
+
+
+def values(record: dict[str, Any]) -> str:
+    """Return chart values that pin every image of a record by digest and name its commit."""
+    pins = chart_pins(record)
+    header = _HEADER.format(commit=record["commit"])
+    if "source_ref" in record:
+        header += _BRANCH_HEADER.format(source_ref=record["source_ref"])
+    return header + "\n".join(
         [
             "images:",
-            f"  platformServices: {pinned['platform-services']}",
-            f"  openshellGateway: {pinned['sandbox-gateway']}",
-            f"  hostedGateway: {pinned['hosted-gateway']}",
-            f"  modelRuntime: {pinned['runtime']}",
-            f"  funnel: {pinned['funnel']}",
-            f"  litellm: {pinned['litellm']}",
+            *(
+                f"  {name.removeprefix('images.')}: {reference}"
+                for name, reference in pins.items()
+                if name.startswith("images.")
+            ),
             "control:",
             "  worker:",
-            f"    image: {pinned['worker']}",
+            f"    image: {pins['control.worker.image']}",
             "  modelRoute:",
             "    binaries:",
             f"      - {json.dumps(record['worker_interpreter'])}",
             "sessions:",
             "  stagingImages:",
-            f"    - {pinned['worker']}",
+            f"    - {pins['control.worker.image']}",
+            "deployment:",
+            # Quoted, because a commit of digits alone would be read as a number.
+            f"  commit: {json.dumps(pins['deployment.commit'])}",
             "",
         ]
     )
@@ -344,20 +432,24 @@ def values(record: dict[str, Any]) -> str:
 
 def pin(
     arguments: argparse.Namespace,
-    verify: Callable[[str, str, str], None] = verify_attestation,
+    verify: Callable[[str, str, str, str], None] = verify_attestation,
 ) -> None:
     """Verify a record and each image in it and write the chart values that pin them."""
-    record = read_record(arguments.record)
+    ref = source_ref(arguments.source_ref)
+    # The chart's values file pins only images published from main.
+    if ref != MAIN and VALUES.parent in arguments.output.resolve().parents:
+        raise RecordError(f"write the values of {ref} to a file outside the chart with --output")
+    record = read_record(arguments.record, ref)
     # Verification is by digest, so the repositories are bound to the attesting owner here.
     owner = arguments.repository.partition("/")[0].lower()
     for name, image in record["images"].items():
         if image["repository"] != f"ghcr.io/{owner}/heartwood-{name}":
             raise RecordError(f"the record's {name} image is not under ghcr.io/{owner}")
     # The record's attestation covers the worker's interpreter, which no image attests.
-    verify(str(arguments.record), arguments.repository, record["commit"])
+    verify(str(arguments.record), arguments.repository, record["commit"], ref)
     for image in record["images"].values():
         reference = f"oci://{image['repository']}@{image['digest']}"
-        verify(reference, arguments.repository, record["commit"])
+        verify(reference, arguments.repository, record["commit"], ref)
     arguments.output.write_text(values(record), encoding="utf-8")
 
 
@@ -377,10 +469,12 @@ def main() -> int:
     pushed.add_argument("build", type=Path)
     pushed.add_argument("--registry", required=True, help="such as ghcr.io/OWNER")
     pushed.add_argument("--output", required=True, type=Path)
+    pushed.add_argument("--source-ref", default=MAIN, help="the branch the images are from")
     pinned = commands.add_parser("values", help=pin.__doc__)
     pinned.add_argument("record", type=Path)
     pinned.add_argument("--output", type=Path, default=VALUES)
     pinned.add_argument("--repository", default="SchmiedmayerLab/heartwood")
+    pinned.add_argument("--source-ref", default=MAIN, help="the branch the images are from")
     arguments = parser.parse_args()
     try:
         {"build": build, "build-services": build_services, "push": publish, "values": pin}[

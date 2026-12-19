@@ -26,7 +26,7 @@ class GatewayDrainedError(GatewayClosedError):
     def __init__(
         self,
         detail: str = (
-            "the platform is stopping this idle gateway and accepts no commands; "
+            "the platform is stopping this gateway and accepts no commands; "
             "send the command again after the session restarts"
         ),
     ) -> None:
@@ -37,7 +37,7 @@ class GatewayDrainedError(GatewayClosedError):
 
 
 _TRANSFER_REFUSED = (
-    "the platform is stopping this idle gateway and starts no model download or transfer; "
+    "the platform is stopping this gateway and starts no model download or transfer; "
     "start it again after the session restarts"
 )
 

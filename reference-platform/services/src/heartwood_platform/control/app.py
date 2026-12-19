@@ -155,13 +155,21 @@ def _bearer(request: Request) -> str:
     return token
 
 
-def _caller(researchers: ResearcherTokens, request: Request) -> Researcher | ConsoleUser:
+def _caller(
+    researchers: ResearcherTokens,
+    request: Request,
+    administrator_roles: Callable[[ConsoleUser], object] | None,
+) -> Researcher | ConsoleUser:
     """Return the caller of a researcher or console token, with the console's interface.
 
     The console names the command line client in ``X-Heartwood-Interface``, which only a
     console token may carry; the journal records it, and it grants nothing.
+    ``administrator_roles`` records whether a console token names the administrators'
+    realm role, before anything is decided with the registry.
     """
     caller = researchers.verify_caller(_bearer(request))
+    if administrator_roles is not None and isinstance(caller, ConsoleUser):
+        administrator_roles(caller)
     reported = request.headers.getlist(INTERFACE_HEADER)
     if not reported:
         return caller
@@ -187,6 +195,8 @@ def create_app(
     operations: Operations | None = None,
     requests: Requests | None = None,
     administration: Administration | None = None,
+    administrator_roles: Callable[[ConsoleUser], object] | None = None,
+    ready: Callable[[], bool] = lambda: True,
 ) -> Starlette:
     """Build the application around the launch service, the prices and the verifiers.
 
@@ -202,7 +212,9 @@ def create_app(
     accepts and decides platform requests; without it, none are offered.
     ``administration`` answers a console token with the projects, members and
     budgets the person may see and the changes offered to them; operation proposals come
-    with ``operations``.
+    with ``operations``. ``administrator_roles`` records, for each console token, whether
+    it names the realm role that grants the administrator role; without it, no realm role
+    grants it. ``/healthz`` answers HTTP 503 until ``ready`` returns true.
     """
     if prices.denomination != ledger.denomination:
         raise ValueError("Price sheet and ledger denominations differ")
@@ -267,6 +279,8 @@ def create_app(
         )
 
     def health(_: Request) -> Response:
+        if not ready():
+            return JSONResponse({"status": "starting"}, status_code=503)
         return JSONResponse({"status": "ok"})
 
     def rotate(request: Request) -> Response:
@@ -319,7 +333,7 @@ def create_app(
     def operation(request: Request, body: bytes) -> Response:
         if operations is None:
             raise AuthenticationError("no platform operations are offered")
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         confirmed = ConfirmOperation.model_validate_json(body)
         result = operations.run(
             confirmed.operation, caller, proposal_sha256=confirmed.proposal_sha256
@@ -336,14 +350,14 @@ def create_app(
     def propose_operation(request: Request, body: bytes) -> Response:
         if operations is None:
             raise AuthenticationError("no platform operations are offered")
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         operation = _PLATFORM_OPERATION.validate_json(body)
         return JSONResponse(operations.propose(operation, caller))
 
     def administered(request: Request) -> Response:
         if administration is None:
             raise AuthenticationError("no administration is offered")
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         if not isinstance(caller, ConsoleUser):
             return _error(403, "the administration of a person needs a console token")
         try:
@@ -355,7 +369,7 @@ def create_app(
         return JSONResponse(document.model_dump(mode="json"))
 
     def own_projects(request: Request) -> Response:
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         if not isinstance(caller, ConsoleUser):
             return _error(403, "the projects of a person need a console token")
         try:
@@ -370,7 +384,7 @@ def create_app(
     def journal(request: Request) -> Response:
         if operations is None:
             raise AuthenticationError("no platform operations are offered")
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         if not isinstance(caller, ConsoleUser) or not operations.is_administrator(caller.subject):
             return _error(403, "the journal needs the administrator role")
         entries = operations.journal_entries()
@@ -383,7 +397,7 @@ def create_app(
 
     def request_kinds(request: Request) -> Response:
         service = offered_requests()
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         project = _PROJECT_ID.validate_python(request.path_params["project"])
         return JSONResponse(
             {
@@ -396,13 +410,13 @@ def create_app(
 
     def propose_request(request: Request, body: bytes) -> Response:
         service = offered_requests()
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         proposed = service.propose(caller, ProposalBody.model_validate_json(body))
         return JSONResponse(proposed.model_dump(mode="json"))
 
     def submit_request(request: Request, body: bytes) -> Response:
         service = offered_requests()
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         submitted = service.submit(caller, SubmissionBody.model_validate_json(body))
         return JSONResponse(service.json(submitted, reveal=isinstance(caller, ConsoleUser)))
 
@@ -420,7 +434,7 @@ def create_app(
 
     def observe_request(request: Request) -> Response:
         service = offered_requests()
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         operation_id = _REQUEST_OPERATION_ID.validate_python(request.path_params["operation"])
         project = request.query_params.get("project_id")
         return observed_json(
@@ -435,7 +449,7 @@ def create_app(
 
     def withdraw_request(request: Request, body: bytes) -> Response:
         service = offered_requests()
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         return observed_json(
             service,
             service.withdraw(caller, WithdrawalBody.model_validate_json(body)),
@@ -444,7 +458,7 @@ def create_app(
 
     def pending_requests(request: Request) -> Response:
         service = offered_requests()
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         own = request.query_params.getlist("own")
         if own not in ([], ["true"], ["false"]):
             return _error(422, "own must be true or false")
@@ -463,7 +477,7 @@ def create_app(
 
     def decide_request(request: Request, body: bytes) -> Response:
         service = offered_requests()
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         sequence = _REQUEST.validate_python(request.path_params["request"])
         decided, reported = service.decide(caller, sequence, DecisionBody.model_validate_json(body))
         return JSONResponse({**service.json(decided), **reported})
@@ -471,7 +485,7 @@ def create_app(
     def open_invitations(request: Request) -> Response:
         if operations is None:
             raise AuthenticationError("no invitations are offered")
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         project = _PROJECT_ID.validate_python(request.path_params["project"])
         return JSONResponse(
             {
@@ -492,7 +506,7 @@ def create_app(
     def redeem_invitation(request: Request, body: bytes) -> Response:
         if operations is None or operations.invitations is None:
             raise AuthenticationError("no invitations are offered")
-        caller = _caller(researchers, request)
+        caller = _caller(researchers, request, administrator_roles)
         redeemed = operations.invitations.redeem(caller, RedemptionBody.model_validate_json(body))
         return JSONResponse(redeemed)
 
@@ -566,6 +580,14 @@ def create_app(
             )
         return JSONResponse(reservation_body(reservation))
 
+    def held_jobs(request: Request) -> Response:
+        if jobs is None:
+            raise AuthenticationError("no service may reserve job budgets")
+        jobs.verify(_bearer(request))
+        prefix = job_holder(_PROJECT_ID.validate_python(request.path_params["project"]), "")
+        held = [holder.removeprefix(prefix) for holder in ledger.held_by(prefix)]
+        return JSONResponse({"operations": held})
+
     def settle_job(request: Request, body: bytes) -> Response:
         project, operation, usage = job_request(request, body, settlement=True)
         settled = ledger.settle_once(project, job_holder(project, operation), usage.seconds)
@@ -618,6 +640,7 @@ def create_app(
             Route("/v1/requests/operations/{operation}", handled(observe_request)),
             Route("/v1/requests/{request}/decision", bounded(decide_request), methods=["POST"]),
             Route("/v1/projects/{project}/job-quotes", bounded(quote_job), methods=["POST"]),
+            Route("/v1/projects/{project}/job-reservations", handled(held_jobs)),
             Route(
                 "/v1/projects/{project}/job-reservations/{operation}",
                 bounded(reserve_job),

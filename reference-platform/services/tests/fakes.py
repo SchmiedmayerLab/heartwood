@@ -184,8 +184,14 @@ class FakeKeycloak:
 
     def __init__(self, secret: str = "control-secret") -> None:
         self.secret = secret
-        self.clients: dict[str, dict[str, Any]] = {}
+        # The command line client, which the realm import creates.
+        self.clients: dict[str, dict[str, Any]] = {
+            "uuid-cli": {"id": "uuid-cli", "clientId": "heartwood-cli", "optionalClientScopes": []}
+        }
         self.scopes = {f"scope-{name}": name for name in ("svc-control", "svc-data", "svc-jobs")}
+        # Client scopes created through the admin API, by name.
+        self.created_scopes: dict[str, dict[str, Any]] = {}
+        self._created_clients = 0
         self.token_requests: list[dict[str, str]] = []
         self.requests: list[tuple[str, str]] = []
         self.update_delay = 0.0
@@ -196,6 +202,10 @@ class FakeKeycloak:
     def client(self) -> httpx.Client:
         transport = httpx.MockTransport(self._handle)
         return httpx.Client(transport=transport, base_url="https://keycloak.example.test")
+
+    def project_clients(self) -> dict[str, dict[str, Any]]:
+        """Return the clients that the control service created, by identifier."""
+        return {key: client for key, client in self.clients.items() if key != "uuid-cli"}
 
     def by_client_id(self, client_id: str) -> dict[str, Any]:
         (found,) = [c for c in self.clients.values() if c["clientId"] == client_id]
@@ -224,6 +234,13 @@ class FakeKeycloak:
         query: httpx.QueryParams,
         body: Any,  # noqa: ANN401
     ) -> httpx.Response:
+        if parts == ["client-scopes"] and method == "POST":
+            with self._lock:
+                if body["name"] in self.scopes.values():
+                    return httpx.Response(409)
+                self.scopes[f"scope-{body['name']}"] = body["name"]
+                self.created_scopes[body["name"]] = body
+            return httpx.Response(201)
         if parts == ["client-scopes"]:
             scopes = [{"id": key, "name": name} for key, name in self.scopes.items()]
             return httpx.Response(200, json=scopes)
@@ -236,7 +253,8 @@ class FakeKeycloak:
             with self._lock:
                 if any(c["clientId"] == body["clientId"] for c in self.clients.values()):
                     return httpx.Response(409)
-                identifier = f"uuid-{len(self.clients) + 1}"
+                self._created_clients += 1
+                identifier = f"uuid-{self._created_clients}"
                 self.clients[identifier] = {**body, "id": identifier, "optionalClientScopes": []}
             return httpx.Response(201)
         identifier = parts[1]
@@ -351,6 +369,13 @@ class FakeKubernetes:
                 return httpx.Response(415)
             applied = json.loads(request.content)
             existing = self.objects.get(path, {})
+            if (
+                applied.get("kind") == "Job"
+                and existing
+                and applied["spec"]["template"] != existing["spec"]["template"]
+            ):
+                # The pod template of a Job is immutable.
+                return httpx.Response(422)
             merged = {**existing, **applied}
             if "metadata" in existing:
                 # Server-side apply merges labels and annotations.

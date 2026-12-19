@@ -174,7 +174,8 @@ def test_openshell_gateway_is_ready_with_its_own_key_and_client_bundle(
     gateway = _json(cluster, "statefulset", "openshell", f"--namespace={namespace}")
     assert gateway["status"]["readyReplicas"] == 1
     key = _json(cluster, "secret", "openshell-kek", f"--namespace={namespace}")
-    assert len(base64.b64decode(base64.b64decode(key["data"]["key-encryption-key"]))) == 32
+    length = len(base64.b64decode(base64.b64decode(key["data"]["key-encryption-key"])))
+    assert length == 32
 
     secret = _json(cluster, "secret", launch["gateway_service_account"], f"--namespace={_SESSIONS}")
     files = {name: base64.b64decode(value).decode() for name, value in secret["data"].items()}
@@ -200,18 +201,16 @@ def test_openshell_gateway_is_ready_with_its_own_key_and_client_bundle(
     platform_ca = _json(cluster, "configmap", "platform-ca", f"--namespace={_PLATFORM}")
     assert files["platform-ca.crt"] == platform_ca["data"]["ca.crt"]
     actor_key = _json(cluster, "secret", "heartwood-actor-key", f"--namespace={_PLATFORM}")
-    assert files["actor-key"] == base64.b64decode(actor_key["data"]["actor-key"]).decode()
+    same = files["actor-key"] == base64.b64decode(actor_key["data"]["actor-key"]).decode()
+    assert same, "the gateway's actor key differs from the platform's"
     assert json.loads(files["launch.json"]) == launch
     bundle = _json(cluster, "secret", "openshell-client-tls", f"--namespace={namespace}")
     assert files["openshell-tls.crt"] == base64.b64decode(bundle["data"]["tls.crt"]).decode()
     assert launch["openshell_endpoint"] == f"https://openshell.{namespace}.svc.cluster.local:8080"
-    for credential in (
-        files["keycloak-client-secret"],
-        files["openshell-tls.key"],
-        files["actor-key"],
-        files["model-discovery-key"],
-    ):
-        assert credential not in json.dumps(launch)
+    launched = json.dumps(launch)
+    for name in ("keycloak-client-secret", "openshell-tls.key", "actor-key", "model-discovery-key"):
+        exposed = files[name] in launched
+        assert not exposed, f"launch.json holds {name}"
 
 
 def test_relaunch_keeps_the_namespace_the_key_and_the_running_gateway(
@@ -231,7 +230,7 @@ def test_relaunch_keeps_the_namespace_the_key_and_the_running_gateway(
 
     before = state()
     # The certificate Job is removed some time after it finishes. A relaunch after
-    # that applies it again.
+    # that creates it again.
     cluster.kubectl("delete", f"--namespace={namespace}", "job/openshell-certgen", "--wait")
     again = launch_session(cluster, "hw-session-probe", "researcher-one", "demo")
 

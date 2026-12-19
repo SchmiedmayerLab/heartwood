@@ -17,6 +17,8 @@ COPY funnel/go.mod funnel/go.sum ./
 # Modules are verified against go.sum.
 RUN --mount=type=cache,target=/go/pkg/mod go mod download && go mod verify
 COPY funnel/ ./
+# The job service explains a task whose worker pod stayed unscheduled by this system log.
+RUN grep -qF '"error": "worker pod scheduling timed out"' internal/compute/kubernetes/reconcile.go
 ARG FUNNEL_VERSION
 ARG FUNNEL_REVISION
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \

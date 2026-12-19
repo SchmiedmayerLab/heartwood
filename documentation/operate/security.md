@@ -402,6 +402,7 @@ A request that carries both the session cookie and an `Authorization` header is 
 The command line client sends a bearer token whose `aud` is exactly `heartwood-console`, as a string or a one-element list, whose authorized party is `heartwood-cli` and whose `typ` is `Bearer`.
 A token that also names a project's client or `account` is refused, so a token that a gateway accepts never reaches the console, and the reverse.
 The console exchanges the session's access token, or the bearer token, for a token of the control service with the scope `svc-control`, and the control service authorizes every call.
+`GET /api/deployment` needs no sign-in and answers with the commit of the installation's published images, whether the installation is a development preview and whether Keycloak delegates sign-in to an identity provider, and with nothing about a person or a project.
 Every response carries `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Strict-Transport-Security: max-age=31536000`; API and sign-in answers carry `Cache-Control: no-store`.
 
 ### Console Projects and Sessions
@@ -448,6 +449,9 @@ When the answer to an invitation approval is lost, the page does not send the ap
 
 The control service refuses a decision on a request, and a change that only the administrator role allows, when the exchanged token's `auth_time` is older than `control.recentSignInSeconds`, and journals each refused request it receives; a browser attempt that the console asks again after a refresh can therefore write two refused entries.
 For a browser session, the console then refreshes its tokens and asks once more when the new token carries a later sign-in time, and otherwise answers with the URL of a fresh sign-in, which asks Keycloak for the password with `max_age=0`.
+When Keycloak delegates sign-in to an institution's identity provider, as Institutional Sign-In in `reference-platform/README.md` describes, `auth_time` is the time of the last password entry at the provider, and Keycloak refuses every answer of the provider without it.
+A fresh sign-in then sends `prompt=login` and a `max_age` of `control.recentSignInSeconds` instead, which Keycloak forwards, refusing the provider's answer when its `auth_time` is older, so a provider that ignores `prompt=login` and `max_age` ends the fresh sign-in with an error once its last authentication is older than the bound.
+The bound follows the provider's clock, and the control service refuses an `auth_time` more than a minute ahead of its own.
 `auth_time` is a property of the Keycloak session: a password entry in any client of the session, such as a fresh sign-in in another tab, makes every token of that session recent at its next refresh or exchange.
 A stolen console cookie or refresh token therefore passes the bound as soon as the person enters the password anywhere in that session.
 The bound limits how long after a password entry a decision can happen; it does not bind the decision to the device where the password was entered.
@@ -463,7 +467,7 @@ On Linux, a process running as the same user can access that user's unlocked Sec
 Use `--ephemeral` to keep a routine command's sign-in in process memory.
 The CLI requires one of these operating system stores for persistence and has no plaintext fallback.
 CLI `sign-out` removes the local refresh credential for the connection.
-Console sign-out ends the identity provider's session.
+Console sign-out ends the Keycloak session; an institution's identity provider to which Keycloak delegates sign-in keeps its own session.
 A launch, stop, deletion or decision is sent only after the person types `yes` at a terminal, and is refused when standard input is not a terminal; no option skips the confirmation.
 Every decision starts a new device grant and keeps its tokens in process memory.
 Before a decision, the command asks the person to confirm the code in a private window or a browser without a session, because a device sign-in in a browser with a live Keycloak session gives a token with that session's sign-in time; the control service's bound then refuses an old one, and the command prints the console's fresh sign-in.
@@ -490,6 +494,16 @@ The controller can therefore read every Secret of the installation, among them t
 It can also change the mutable fields of a gateway pod, such as its container image or the labels that its session Service selects; the admission policy `heartwood-control-gateways` confines only what the control service's account creates and updates, so it does not apply to the controller's changes to gateway pods.
 The controller is trusted for the whole platform.
 With another Gateway implementation, the rights of its controller apply instead.
+
+### Platform Backups
+
+A backup of the reference platform's state holds the Secrets of the namespace `heartwood-platform` and every volume of the platform.
+It contains the Keycloak database with its credentials and signing keys, the LiteLLM master key and virtual keys, the key of the platform CA, the actor key, the researcher identifier key, the operator's Secrets, the project data in the object store and every session's home volume.
+Whoever can restore a backup into a cluster administers that platform and reads its data, so access to backups needs the protection of the deployment's most sensitive credentials.
+On GKE, access is the roles of Backup for GKE in the project, as the section Protection of Backups of `reference-platform/infrastructure/gke/README.md` describes.
+A restore returns members, users, client secrets, model keys and Keycloak sessions as they were at the backup: a member who was removed afterwards is a member again, and a secret that was rotated afterwards has its earlier value.
+After a restore, repeat the removals and rotations made since the backup.
+The copy that the cluster tests' `volume_copy.py` writes holds the same content in the clear and is for test clusters with synthetic data only.
 
 ## Model Content
 

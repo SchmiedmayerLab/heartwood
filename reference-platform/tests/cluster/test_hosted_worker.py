@@ -117,6 +117,9 @@ def test_an_approved_tool_call_runs_in_the_worker_through_the_model_route(
     )
     assert json.loads(pods.stdout)["items"], pods.stderr
     if record := os.environ.get("PUBLISHED_IMAGE_RECORD"):
+        # The observation reads the image manifests from the content store of each kind
+        # node, which is a Docker container.
+        assert cluster.on_kind, "published images are observed only on kind nodes"
         # The approval pauses the worker while all six production containers are running.
         subprocess.run(
             [
@@ -326,7 +329,8 @@ def test_a_rotated_key_fails_the_attached_worker_and_reaches_the_next_one(
     )
     assert status == 200, answer
     assert answer == {"session": demo.session}
-    assert secret(cluster, SESSIONS, account, "model-discovery-key") != discovery
+    rotated = secret(cluster, SESSIONS, account, "model-discovery-key") != discovery
+    assert rotated, "the gateway's model discovery key was not rotated"
 
     before = len(demo.events())
     demo.command("chat", {"prompt": "Record the synthetic value after the rotation."})
@@ -416,12 +420,32 @@ def _stop_other_servers(server: _CaseServer) -> None:
             Server(server.browser, project["project_id"], session=session["session_id"]).stop()
 
 
+# The models of the fixture values, which the failure cases stop, withdraw or interrupt.
+_FIXTURE_MODELS = {_MODEL, LOCAL}
+
+
+def synthetic_models(configuration: dict[str, Any]) -> bool:
+    """Whether the control service's configuration routes only the fixture models."""
+    models = configuration["inference"]["models"]
+    return {model["name"] for model in models} == _FIXTURE_MODELS
+
+
+def _require_synthetic_deployment(cluster: Cluster) -> None:
+    """Refuse a failure case on a platform that serves other models than the fixtures."""
+    config = cluster.kubectl(
+        "get", f"--namespace={PLATFORM}", "configmap/heartwood-control", "--output=json"
+    )
+    assert config.returncode == 0, "Could not read the control service's configuration"
+    configuration = json.loads(json.loads(config.stdout)["data"]["configuration.json"])
+    if not synthetic_models(configuration):
+        raise AssertionError("Hosted failure cases require the synthetic fixture models")
+
+
 @contextmanager
 def _case_server(
     browser: Browser, subject: str, project: str, *, retain_session: bool = False
 ) -> Iterator[_CaseServer]:
-    if not browser.cluster.context.startswith("kind-"):
-        raise AssertionError("Hosted failure cases require the synthetic kind deployment")
+    _require_synthetic_deployment(browser.cluster)
     server = _CaseServer(browser, project, subject=subject)
     _stop_other_servers(server)
     with _owned_server(server, retain_session=retain_session) as started:
@@ -650,7 +674,7 @@ def test_a_revoked_model_is_refused_in_the_next_hosted_worker(
     # A launch refreshes the session key. Withdraw its model access before the
     # next conversation launches a worker. The discovery key and saved model still
     # select the original route, so the refusal must occur on inference.
-    assert cluster.context.startswith("kind-")
+    _require_synthetic_deployment(cluster)
     restrict = """
 import json, sqlite3, ssl, sys
 from pathlib import Path

@@ -10,33 +10,20 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import importlib.util
+import importlib
 import io
 import json
 import os
 import re
 import tarfile
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
-_TOOLS = Path(__file__).resolve().parents[2] / "tools"
+prepare_funnel = importlib.import_module("prepare_funnel")
+
 _FUNNEL = Path(__file__).resolve().parents[2] / "images" / "funnel"
 
-
-def _load() -> ModuleType:
-    specification = importlib.util.spec_from_file_location(
-        "prepare_funnel", _TOOLS / "prepare_funnel.py"
-    )
-    assert specification is not None
-    assert specification.loader is not None
-    module = importlib.util.module_from_spec(specification)
-    specification.loader.exec_module(module)
-    return module
-
-
-prepare_funnel = _load()
 
 _TREE: dict[str, tuple[int | str, bytes]] = {
     "License.txt": (0o644, b"Synthetic license\n"),

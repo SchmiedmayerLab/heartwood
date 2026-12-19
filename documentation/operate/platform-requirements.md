@@ -173,6 +173,8 @@ The cluster and its nodes:
 | A network plugin that enforces ingress and egress NetworkPolicy | The worker's network confinement is the driver's NetworkPolicies. The Kubernetes API does not report enforcement, so run a blocked-connection control with a reachable control on the cluster. |
 | The Agent Sandbox controller with the `sandboxes.agents.x-k8s.io` resource | The driver creates each sandbox as a Sandbox resource. |
 | A kubelet process limit for each pod (`podPidsLimit`) | A pod does not show a process limit, so admission cannot read one. |
+| Node kernels with Landlock ABI version 3 or newer: Linux 6.2 or later with Landlock enabled | The sandbox confines the worker's file access with Landlock; without it, the sandbox's worker does not start. |
+| Cluster DNS served by pods labelled `k8s-app=kube-dns` in `kube-system`, with no node-local DNS cache in the path | The platform's egress policies admit DNS only to those pods; through a node-local cache, a pod under these policies cannot resolve names. |
 | Nodes with cgroup v2 | The container runtime then gives each container a private cgroup namespace, which a pod does not show. |
 | The container runtime's default AppArmor profile or SELinux policy on every node | The pods carry no profile field; the `restricted` Pod Security level refuses an unconfined profile. |
 | A registry from which the nodes pull the worker image and the OpenShell supervisor and sandbox runtime images by digest | The manifest names the worker image as `image_repository` and `image_digest`, and admission compares the digest each container runs with the manifest. |
@@ -228,6 +230,7 @@ For each main-branch commit that passes native qualification and whose native ev
 | `ghcr.io/schmiedmayerlab/heartwood-platform-services` | The control, data and job services of the reference platform | `images.platformServices` |
 | `ghcr.io/schmiedmayerlab/heartwood-funnel` | Funnel with its recorded patches | `images.funnel` |
 | `ghcr.io/schmiedmayerlab/heartwood-litellm` | The platform inference proxy built from the pinned LiteLLM release | `images.litellm` |
+| `ghcr.io/schmiedmayerlab/heartwood-deployment` | The chart of the reference platform with Helm, kubectl and the deployment tools, which upgrades a release from inside its cluster | None |
 
 The workflow pushes each image once under the tag `sha-<commit>` and refuses to replace an existing tag.
 Registry tags can be moved by anyone with write access to the package, so a deployment names each image by digest.
@@ -252,6 +255,12 @@ gh attestation verify "oci://${image}@${digest}" --repo SchmiedmayerLab/heartwoo
 `--signer-workflow`, `--source-ref` and `--source-digest` require that the Native Qualification workflow attested the digest in a run of the main branch at that commit, as for the [qualification evidence](../architecture/testing.md#native-qualification-evidence).
 The attestation establishes where and from which commit the image came; the run's qualification evidence establishes what was tested.
 Deploy the verified reference `${image}@${digest}`, never the tag.
+
+A manual run of the workflow on another branch with the input `publish_branch_images` publishes the images of that branch's commit to the same repositories under the same `sha-<commit>` tag, after approval in the `branch-images` environment, so a test cluster can pull them by digest.
+The images of a branch commit are public once published.
+Their attestations name the branch's ref, so the verification above with `--source-ref refs/heads/main` refuses them, and the record `published-images-<commit>` names the branch in its `source_ref` field.
+Such a run attests no native qualification evidence and no stage receipts, and release creation accepts only images published from main.
+It fails when the commit's tags exist, as a manual run on main does, so a branch run at a commit of main whose images are not yet published takes that commit's tags and its main run then fails.
 
 ### Sandbox Gateway
 

@@ -6,32 +6,18 @@
 
 from __future__ import annotations
 
-import importlib.util
+import importlib
 import json
-import sys
 import tomllib
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
 import yaml
 
+tool = importlib.import_module("render_openshell")
+
 _PLATFORM = Path(__file__).resolve().parents[2]
-
-
-def _tool() -> ModuleType:
-    path = _PLATFORM / "tools" / "render_openshell.py"
-    spec = importlib.util.spec_from_file_location("render_openshell", path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-tool = _tool()
 
 
 def _committed() -> list[dict[str, Any]]:

@@ -39,6 +39,12 @@ CONFIGURE = "/usr/local/libexec/heartwood-hosted-configure"
 _DEPLOYMENT = "/etc/heartwood/deployment"
 _ROUTES = "gateway.networking.k8s.io"
 _USER = 10001
+# A stopping gateway revokes its session's worker before it ends. With the Kubernetes
+# driver, the calls of a revocation take at most about 405 seconds: 15 to connect, 90 to
+# delete the sandbox, 90 to observe its absence, 90 for the absence of its pods and 60 each
+# for the removal of its staging pod and its claims. The pod has this long before it is
+# killed.
+STOP_GRACE_SECONDS = 420
 # The callback path of a gateway served at the root of its origin.
 CALLBACK_PATH = "/oauth_callback"
 # The mounts of the gateway container and its init container: the init container copies
@@ -84,8 +90,9 @@ class GatewayPodSettings:
     init_resources: dict[str, dict[str, str]]
     storage_capacity: str
     storage_class: str | None = None
-    # How long a launch waits for the previous pod of a session to disappear.
-    removal_timeout_seconds: float = 120.0
+    # How long a launch waits for the previous pod of a session to disappear, longer than
+    # the pod's grace period.
+    removal_timeout_seconds: float = 480.0
     # The ConfigMap with the platform CA certificate as ca.crt in the namespace, against
     # which the Gateway data plane verifies each gateway.
     ca_config_map: str = "platform-ca"
@@ -115,6 +122,23 @@ class RunningGateway:
     # The pod failed or exited and serves nothing until the next launch replaces it.
     finished: bool = False
     terminating: bool = False
+    # The gateway container started at some time, so work can have run in it.
+    started: bool = True
+
+
+def _started(pod: dict[str, Any]) -> bool:
+    """Return whether a pod's gateway container runs or ran at some time."""
+    for status in pod.get("status", {}).get("containerStatuses", []):
+        if status.get("name") != "gateway":
+            continue
+        state = status.get("state", {})
+        return bool(
+            "running" in state
+            or "terminated" in state
+            or status.get("lastState")
+            or status.get("restartCount")
+        )
+    return False
 
 
 def claim_name(session: str) -> str:
@@ -263,6 +287,7 @@ class GatewayPods:
                 "hostname": account,
                 "subdomain": settings.service,
                 "restartPolicy": "Always",
+                "terminationGracePeriodSeconds": STOP_GRACE_SECONDS,
                 "securityContext": {
                     "runAsNonRoot": True,
                     "runAsUser": _USER,
@@ -401,13 +426,17 @@ class GatewayPods:
                 raise SessionError("the previous gateway pod of the session is still stopping")
             self._sleep(1.0)
 
-    def start(self, session: str) -> None:
-        """Create what is missing of a session's gateway and leave a running pod as it is."""
+    def start(self, session: str) -> bool:
+        """Create what is missing of a session's gateway and leave a running pod as it is.
+
+        Return whether this call created the pod.
+        """
         kubernetes = self._kubernetes
         kubernetes.create(self.claim(session))
         self._replace_finished(session)
-        kubernetes.create(self.pod(session))
+        created = kubernetes.create(self.pod(session))
         self.restore(session)
+        return created
 
     def restore(self, session: str) -> None:
         """Apply the Service, backend TLS and route of a gateway, without touching its pod."""
@@ -424,6 +453,15 @@ class GatewayPods:
         """Return the UID of the active gateway pod, if present."""
         pod = ReviewedGateway.from_pod(self.pod_object(session))
         return None if pod.terminating else pod.uid
+
+    def has_started(self, gateway: RunningGateway) -> bool:
+        """Return whether a listed gateway pod has started its container by now.
+
+        A pod that is gone or was replaced counts as started, so nothing is decided for
+        it without asking the gateway that runs now.
+        """
+        pod = self.pod_object(gateway.session)
+        return pod is None or pod["metadata"]["uid"] != gateway.uid or _started(pod)
 
     def started_at(self, session: str) -> datetime | None:
         """Return when the cluster created a session's pod, if a launch would keep it."""
@@ -486,6 +524,7 @@ class GatewayPods:
                     datetime.fromisoformat(metadata["creationTimestamp"]),
                     finished=pod.get("status", {}).get("phase") in _FINISHED,
                     terminating=terminating,
+                    started=_started(pod),
                 )
             )
         return running

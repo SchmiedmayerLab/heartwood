@@ -33,7 +33,11 @@ from heartwood_platform.common.tokens import ResearcherTokens
 from heartwood_platform.console.__main__ import Settings
 from heartwood_platform.console.app import create_app
 from heartwood_platform.console.oidc import Keycloak
-from heartwood_platform.console.sessions import SESSION_COOKIE, SIGN_IN_COOKIE, Sessions
+from heartwood_platform.console.sessions import (
+    SESSION_COOKIE,
+    SIGN_IN_COOKIE,
+    Sessions,
+)
 from httpx2 import Response
 from starlette.testclient import TestClient
 
@@ -228,7 +232,14 @@ class Console:
         return self.client.post(path, content=json.dumps(body), headers=sent)
 
 
-def _console(directory: Path, *, maximum: int = 1000) -> Console:
+def _console(
+    directory: Path,
+    *,
+    maximum: int = 1000,
+    brokered_max_age: int | None = None,
+    commit: str | None = None,
+    preview: bool = False,
+) -> Console:
     static = directory / "static"
     (static / "assets").mkdir(parents=True)
     (static / "console.html").write_text("<!doctype html><title>Heartwood</title>")
@@ -254,6 +265,7 @@ def _console(directory: Path, *, maximum: int = 1000) -> Console:
         origin=ORIGIN,
         control_audience="heartwood-control",
         maximum=maximum,
+        brokered_max_age=brokered_max_age,
         clock=clock,
     )
     application = create_app(
@@ -263,6 +275,9 @@ def _console(directory: Path, *, maximum: int = 1000) -> Console:
         origin=ORIGIN,
         end_session_url=_END_SESSION,
         static_directory=static,
+        commit=commit,
+        preview=preview,
+        identity_provider=brokered_max_age is not None,
     )
     return Console(
         keycloak,
@@ -308,6 +323,7 @@ def test_the_sign_in_sets_a_short_lived_lax_transaction_cookie_for_the_console_h
     assert query["scope"] == ["openid"]
     assert query["response_type"] == ["code"]
     assert "max_age" not in query
+    assert "prompt" not in query
     assert {"state", "nonce", "code_challenge"} <= set(query)
     cookie = _set_cookies(started)[SIGN_IN_COOKIE]
     attributes = [item.strip() for item in cookie.split(";")[1:]]
@@ -319,8 +335,24 @@ def test_a_fresh_sign_in_asks_for_the_password_and_other_values_are_refused(
     console: Console,
 ) -> None:
     started = console.client.get("/oauth/sign-in", params={"fresh": "1"})
-    assert parse_qs(urlsplit(started.headers["location"]).query)["max_age"] == ["0"]
+    query = parse_qs(urlsplit(started.headers["location"]).query)
+    assert query["max_age"] == ["0"]
+    assert "prompt" not in query
     assert console.client.get("/oauth/sign-in", params={"fresh": "yes"}).status_code == 400
+
+
+def test_a_fresh_sign_in_through_a_provider_asks_it_for_the_password(tmp_path: Path) -> None:
+    # Keycloak forwards max_age and prompt to the provider and refuses an answer whose
+    # auth_time is older than max_age; max_age=0 would refuse every answer that takes a
+    # second.
+    console = _console(tmp_path, brokered_max_age=900)
+    started = console.client.get("/oauth/sign-in", params={"fresh": "1"})
+    query = parse_qs(urlsplit(started.headers["location"]).query)
+    assert (query["max_age"], query["prompt"]) == (["900"], ["login"])
+    started = console.client.get("/oauth/sign-in")
+    query = parse_qs(urlsplit(started.headers["location"]).query)
+    assert "max_age" not in query
+    assert "prompt" not in query
 
 
 def test_the_callback_sets_a_strict_session_cookie_without_lifetime(console: Console) -> None:
@@ -353,6 +385,25 @@ def test_documents_load_without_the_cookie_and_the_page_asks_for_the_session(
     session = console.client.get("/api/session")
     assert session.status_code == 200
     assert set(session.json()) == {"name", "csrf_token"}
+
+
+def test_the_deployment_is_reported_without_a_sign_in(tmp_path: Path) -> None:
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    with _console(tmp_path / "preview", commit=commit, preview=True).client as client:
+        answer = client.get("/api/deployment")
+        assert answer.status_code == 200
+        assert answer.json() == {"commit": commit, "preview": True, "identity_provider": False}
+        assert answer.headers["cache-control"] == "no-store"
+        assert client.post("/api/deployment").status_code == 405
+    with _console(tmp_path / "unknown").client as client:
+        assert client.get("/api/deployment").json() == {
+            "commit": None,
+            "preview": False,
+            "identity_provider": False,
+        }
+    # The page words a recent sign-in for an institution's provider without a password.
+    with _console(tmp_path / "brokered", brokered_max_age=300).client as client:
+        assert client.get("/api/deployment").json()["identity_provider"] is True
 
 
 def test_a_second_callback_replaces_the_browsers_session(console: Console) -> None:
@@ -1039,6 +1090,28 @@ def test_the_console_origin_is_an_https_origin_without_a_path(origin: str) -> No
     with pytest.raises(ValueError, match="https origin"):
         Settings.model_validate(settings)
     assert Settings.model_validate({**settings, "origin": ORIGIN}).origin == ORIGIN
+
+
+def test_the_deployment_commit_of_the_settings_is_a_full_commit_or_empty(tmp_path: Path) -> None:
+    text = (tmp_path / "unused").as_posix()
+    settings = {
+        "origin": ORIGIN,
+        "keycloak": {
+            "url": "https://keycloak:8443",
+            "issuer": ISSUER,
+            "realm": "heartwood",
+            "client_id": _CLIENT,
+            "client_secret_file": text,
+            "command_line_client": "heartwood-cli",
+        },
+        "control": {"url": "https://heartwood-control:8443", "audience": "heartwood-control"},
+        "ca_file": text,
+        "tls": {"certificate_file": text, "key_file": text},
+        "static_directory": text,
+    }
+    assert Settings.model_validate(settings).deployment.commit == ""
+    with pytest.raises(ValueError, match="commit"):
+        Settings.model_validate({**settings, "deployment": {"commit": "main"}})
 
 
 def test_access_log_lines_leave_out_the_query() -> None:

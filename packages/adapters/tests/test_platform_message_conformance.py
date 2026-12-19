@@ -281,6 +281,7 @@ def test_optimized_cli_preserves_cross_field_validation(tmp_path: Path) -> None:
     [
         ("gateway-activity.schema.json", "gateway-activity.review.json"),
         ("gateway-drain-request.schema.json", "gateway-drain-request.json"),
+        ("gateway-drain-request.schema.json", "gateway-drain-request.update.json"),
         ("gateway-drain.schema.json", "gateway-drain.busy.json"),
     ],
 )

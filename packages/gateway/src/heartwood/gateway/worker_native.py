@@ -29,6 +29,7 @@ from heartwood.core_adapter.worker_attempts import (
     WorkerAttemptRecord,
     WorkerControlPlane,
     WorkerControlPlaneError,
+    WorkerControlPlaneRemoval,
     WorkerGatewayCapabilityError,
     WorkerGatewayReport,
     WorkerRevocationEvidence,
@@ -129,7 +130,12 @@ def require_gateway_capabilities(settings: WorkerDeployment, project: ProjectCon
 def native_worker_reconciler(
     settings: WorkerDeployment, project: ProjectContext
 ) -> WorkerReconciler:
-    """Revoke attempts whose gateway process ended, only on the infrastructure that ran them."""
+    """Revoke attempts whose gateway process ended, only on the infrastructure that ran them.
+
+    An attempt that ran on other infrastructure is revoked only when the deployment
+    manifest states that a restore removed that infrastructure; the session then records
+    the statement, which covers only attempts prepared before the restored backup.
+    """
 
     def reconcile(record: WorkerAttemptRecord) -> WorkerRevocationEvidence:
         if record.phase != "fenced" or record.intent.project_id != project.project_id:
@@ -140,10 +146,13 @@ def native_worker_reconciler(
             raise WorkerControlPlaneError(
                 "worker attempt does not record the control plane and runtime it ran on"
             )
-        if record.intent.control_plane != _control_plane(control, project):
-            raise WorkerControlPlaneError(
-                "worker attempt ran on another sandbox control plane or container runtime"
-            )
+        current = _control_plane(control, project)
+        if record.intent.control_plane != current:
+            if settings.control_plane_removal is None:
+                raise WorkerControlPlaneError(
+                    "worker attempt ran on another sandbox control plane or container runtime"
+                )
+            return _removal_evidence(settings, record, current, settings.control_plane_removal)
         control.connect()
         try:
             volumes = _attempt_volumes(settings, project, record.intent)
@@ -358,6 +367,37 @@ def _revocation_evidence(
         evidence_sha256=hashlib.sha256(payload.encode()).hexdigest(),
         outcome="revoked" if sandbox_id is not None else "not-created",
         gateway=gateway,
+    )
+
+
+def _removal_evidence(
+    settings: WorkerDeployment,
+    record: WorkerAttemptRecord,
+    current: WorkerControlPlane,
+    removal: WorkerControlPlaneRemoval,
+) -> WorkerRevocationEvidence:
+    """Record the platform's statement that the attempt's infrastructure no longer exists."""
+    sandbox_id = record.runtime.sandbox_id if record.runtime else None
+    payload = json.dumps(
+        {
+            "attempt": str(record.intent.attempt_id),
+            "sandbox": sandbox_id,
+            "attempt_control_plane": record.intent.control_plane.model_dump(mode="json")
+            if record.intent.control_plane
+            else None,
+            "control_plane": current.model_dump(mode="json"),
+            "removal": removal.model_dump(mode="json"),
+        },
+        sort_keys=True,
+    )
+    return WorkerRevocationEvidence(
+        attempt_id=record.intent.attempt_id,
+        sandbox_id=sandbox_id,
+        observer_id="native-" + settings.gateway,
+        evidence_sha256=hashlib.sha256(payload.encode()).hexdigest(),
+        outcome="control-plane-removed",
+        removal=removal,
+        control_plane=current,
     )
 
 

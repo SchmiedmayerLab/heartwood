@@ -142,6 +142,24 @@ class ActivityState:
             reasons.append("recent-activity")
         return tuple(reasons)
 
+    def update_reasons(self) -> tuple[DrainReason, ...]:
+        """Return the work that a stop for a platform update would end.
+
+        Open reviews and outside operations with an unknown outcome stay in the session
+        journals for the next launch, and an open event stream or recent activity is no
+        work in progress, so none of them keeps the gateway busy.
+        """
+        reasons: list[DrainReason] = []
+        if self.commands:
+            reasons.append("command")
+        if self.running_turns:
+            reasons.append("agent-turn")
+        if self.outside_operations.submitting:
+            reasons.append("outside-operation")
+        if self.model_transfers:
+            reasons.append("model-transfer")
+        return tuple(reasons)
+
     def _idle_seconds(self) -> int:
         return int(max(0.0, self.observed_at - self.last_activity_at))
 

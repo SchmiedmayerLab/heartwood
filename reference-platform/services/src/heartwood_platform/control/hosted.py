@@ -22,6 +22,7 @@ import hashlib
 import json
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -31,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from heartwood.schemas import PlatformLaunchContext
 from heartwood_platform.control.inference import RouteModel
 from heartwood_platform.control.project_data import ProjectDataVolume
+from heartwood_platform.control.restore_record import Restore
 
 _DEPLOYMENT = "/etc/heartwood/deployment"
 # The OpenShell workspace of the session's workers, in which its provider lives and to
@@ -100,6 +102,12 @@ class HostedGatewaySettings(_Settings):
     data_url: str | None = Field(default=None, pattern=r"^https://[^/\s]+$")
     # The job service's HTTPS origin, whose job tools researchers may enable.
     jobs_url: str | None = Field(default=None, pattern=r"^https://[^/\s]+$")
+    # The HTTPS base URL at which gateways reach Keycloak's discovery document, tokens and
+    # keys when it differs from the issuer, such as the in-cluster address of a Keycloak
+    # whose issuer is public. Browsers still go to the issuer.
+    provider_url: str | None = Field(
+        default=None, max_length=2048, pattern=r"^https://[^/\s?#@]+(/[^\s?#]*)?$"
+    )
     worker: HostedWorkerSettings
     model_route: ModelRouteSettings
     # How often each gateway asks Keycloak whether the browser sign-ins in use still hold.
@@ -235,12 +243,15 @@ class HostedGateway:
         sandbox: str,
         models: tuple[RouteModel, ...],
         activity: ActivityListener,
+        restore: Callable[[], Restore | None] = lambda: None,
     ) -> None:
         """Configure gateways for ``issuer`` and the OpenShell images of the sessions.
 
         ``models`` are the models of the route, which the manifest declares. Each gateway
-        serves the activity listener that ``activity`` describes.
+        serves the activity listener that ``activity`` describes. ``restore`` returns the
+        restore that created the cluster, which each manifest states to its gateway.
         """
+        self._restore = restore
         self._settings = settings
         self._activity = activity
         self._models = models
@@ -325,6 +336,7 @@ class HostedGateway:
         # Pods reference the worker by digest alone, so a tag in the reference is dropped.
         path, slash, name = repository.rpartition("/")
         repository = f"{path}{slash}{name.partition(':')[0]}"
+        restore = self._restore()
         manifest = "\n".join(
             [
                 _table(
@@ -355,6 +367,11 @@ class HostedGateway:
                     "identity",
                     {
                         "issuer": self._issuer,
+                        **(
+                            {"provider_url": settings.provider_url}
+                            if settings.provider_url is not None
+                            else {}
+                        ),
                         "client_id": client_id,
                         "client_secret_file": f"{_DEPLOYMENT}/client-secret",
                         "actor_key_file": f"{_DEPLOYMENT}/actor-key",
@@ -401,6 +418,20 @@ class HostedGateway:
                     "worker.inputs",
                     {"schema_version": "heartwood.worker-inputs.v1", "files": []},
                 ),
+                # The gateway records the revocation of workers that ran in the backup's
+                # cluster, which the restore replaced.
+                ""
+                if restore is None
+                else _table(
+                    "worker.control_plane_removal",
+                    {
+                        "reason": "restored-from-backup",
+                        "backup": restore.backup,
+                        "backup_completed_at": restore.backup_completed_at.astimezone(UTC)
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                    },
+                ),
                 # The session's read-only copy of the project's data, which admission checks.
                 ""
                 if project_data is None
@@ -412,6 +443,11 @@ class HostedGateway:
                         "project": launch_context.project_id,
                         "content_sha256": project_data.content_sha256,
                         "mount_path": project_data.mount_path,
+                        **(
+                            {}
+                            if project_data.sub_path is None
+                            else {"sub_path": project_data.sub_path}
+                        ),
                     },
                 ),
                 _table(

@@ -11,16 +11,20 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from pydantic import ValidationError
 
 from heartwood.core_adapter.worker_attempts import (
     WorkerAttemptError,
     WorkerAttemptLease,
+    WorkerAttemptRecord,
     WorkerControlPlaneError,
+    WorkerControlPlaneRemoval,
 )
 from heartwood.gateway import ProjectContext, ProjectStateError, worker_native
 from heartwood.gateway.worker_control import REQUIRED_GATEWAY_CAPABILITIES, NativeWorkerControl
@@ -188,7 +192,12 @@ def test_launch_stages_creates_and_admits_through_the_kubernetes_driver(
             "containers": {
                 "agent": {
                     "volume_mounts": [
-                        {"name": mount, "mount_path": "/" + mount, "read_only": True}
+                        {
+                            "name": mount,
+                            "mount_path": "/" + mount,
+                            "read_only": True,
+                            "sub_path": mount,
+                        }
                         for mount in ("inputs", "skills")
                     ]
                 }
@@ -282,6 +291,68 @@ def test_reconciliation_observes_only_the_cluster_and_namespace_that_ran_the_att
         kubernetes.record("fenced", runtime)
     )
     assert evidence.outcome == "revoked"
+    assert kubernetes.removed == ["sandbox-1"]
+
+
+def test_a_restored_platform_records_the_removal_of_the_attempts_cluster(
+    kubernetes: _Kubernetes,
+) -> None:
+    runtime = kubernetes.attempt.launch(kubernetes.intent)
+    removal = WorkerControlPlaneRemoval(
+        reason="restored-from-backup",
+        backup="synthetic-backup",
+        backup_completed_at=datetime(2026, 1, 2, tzinfo=UTC),
+    )
+    restored = KubernetesWorkerDeployment.model_validate(
+        {**kubernetes.kubernetes.model_dump(), "control_plane_removal": removal.model_dump()}
+    )
+    # A statement must name the time zone of the backup's completion.
+    for unzoned in ("2026-01-02T00:00:00", "yesterday"):
+        with pytest.raises(ValidationError):
+            KubernetesWorkerDeployment.model_validate(
+                {
+                    **kubernetes.kubernetes.model_dump(),
+                    "control_plane_removal": {
+                        **removal.model_dump(),
+                        "backup_completed_at": unzoned,
+                    },
+                }
+            )
+    reconcile = worker_native.native_worker_reconciler(restored, kubernetes.project)
+    # The attempt ran in another cluster, which the statement declares removed.
+    kubernetes.cluster = "8" * 64
+    evidence = reconcile(kubernetes.record("fenced", runtime))
+    assert evidence.outcome == "control-plane-removed"
+    assert evidence.removal == removal
+    assert evidence.sandbox_id == runtime.sandbox_id
+    assert evidence.control_plane is not None
+    assert evidence.control_plane.container_runtime_sha256 == "8" * 64
+    # Nothing of the current cluster is observed or removed for it.
+    assert kubernetes.sandboxes.running
+    assert kubernetes.removed == []
+    revoked = WorkerAttemptRecord.model_validate(
+        {
+            "phase": "revoked",
+            "intent": kubernetes.intent,
+            "runtime": runtime,
+            "revocation": evidence,
+        }
+    )
+    assert revoked.revocation == evidence
+    # An attempt that names no infrastructure is never covered by the statement.
+    legacy = WorkerAttemptRecord.model_validate(
+        {
+            "schema_version": "heartwood.worker-attempt.v1",
+            "phase": "fenced",
+            "intent": kubernetes.intent.model_copy(update={"control_plane": None}),
+            "runtime": runtime,
+        }
+    )
+    with pytest.raises(WorkerControlPlaneError, match="does not record"):
+        reconcile(legacy)
+    # An attempt of the current cluster is observed as without the statement.
+    kubernetes.cluster = "9" * 64
+    assert reconcile(kubernetes.record("fenced", runtime)).outcome == "revoked"
     assert kubernetes.removed == ["sandbox-1"]
 
 
@@ -616,6 +687,7 @@ _PROJECT_DATA = {
     "project": "demo",
     "content_sha256": "e" * 64,
     "mount_path": "/data",
+    "sub_path": "data",
 }
 
 
@@ -658,6 +730,7 @@ def test_project_data_is_attached_read_only_and_bound_into_the_input_identity(
         plain,
         _with_project_data(prepared.kubernetes, content_sha256="f" * 64),
         _with_project_data(prepared.kubernetes, claim_uid="6f1b8c2e-0000-4b5c-9e8f-0a1b2c3d4e5f"),
+        _with_project_data(prepared.kubernetes, sub_path=None),
     ):
         attempt = worker_native._NativeWorkerAttempt(changed, request)
         identities.add(attempt.plan().input_manifest_sha256)
@@ -665,7 +738,7 @@ def test_project_data_is_attached_read_only_and_bound_into_the_input_identity(
         assert release is not None
         release()
     # Each declaration of project data yields its own input identity.
-    assert len(identities) == 4
+    assert len(identities) == 5
     runtime = prepared.attempt.launch(prepared.intent)
     config = _as_dict(prepared.sandboxes.spec.template.driver_config)["kubernetes"]
     assert config["volumes"][-1] == {
@@ -676,6 +749,7 @@ def test_project_data_is_attached_read_only_and_bound_into_the_input_identity(
         "name": "project-data",
         "mount_path": "/data",
         "read_only": True,
+        "sub_path": "data",
     }
     assert "/data" in prepared.sandboxes.spec.policy.filesystem.read_only
     prepared.attempt.revoke(prepared.record("fenced", runtime))

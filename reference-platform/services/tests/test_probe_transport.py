@@ -13,12 +13,12 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from subprocess import CompletedProcess
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import test_project_data as probes
-from identity import curl, private_file
+from identity import SessionTokens, curl, private_file
 from kube import Cluster
 from test_estimates import Researcher
 
@@ -136,7 +136,9 @@ def test_one_removal_on_each_failure_path(stage: str) -> None:
 def researcher() -> Researcher:
     state = Researcher(Mock(spec=Cluster), "probe")
     state.sessions["demo"] = "session"
-    state.tokens["demo"] = {"data": "synthetic"}
+    tokens = MagicMock(spec=SessionTokens)
+    tokens.__getitem__.side_effect = {"data": "synthetic"}.__getitem__
+    state.tokens["demo"] = tokens
     return state
 
 

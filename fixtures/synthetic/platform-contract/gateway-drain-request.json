@@ -1,5 +1,6 @@
 {
   "schema_version": "heartwood.gateway-drain-request.v1",
+  "purpose": "idle",
   "idle_limit_seconds": 3600,
   "review_limit_seconds": 86400
 }

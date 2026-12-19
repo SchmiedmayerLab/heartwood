@@ -75,6 +75,9 @@ def candidate_images(published: Path, commit: str) -> dict[str, str]:
     record = json.loads(published.read_text())
     if record["commit"] != commit:
         raise ValueError("published image record describes another commit")
+    # Only a record of images published from another branch names a source ref.
+    if "source_ref" in record:
+        raise ValueError("published image record is not from main")
     chart = Path("reference-platform/chart/heartwood-platform/files/openshell-session.json")
     configs = json.loads(chart.read_text())["items"]
     (gateway,) = (

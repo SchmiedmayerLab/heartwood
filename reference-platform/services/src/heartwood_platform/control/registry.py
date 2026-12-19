@@ -7,7 +7,9 @@
 """The project registry: projects, their members and roles, and the sessions of researchers.
 
 A member of a project is a researcher or an owner of it. Administrators are a platform
-role that the operator grants by subject in the chart values. In the managed mode the
+role that the operator grants by subject in the chart values, or that the identity
+provider's claims grant at each sign-in through a realm role, which the registry records
+from the person's console tokens. In the managed mode the
 chart values seed projects and members once, and later changes are platform operations;
 in the values mode the chart values replace them at every start.
 """
@@ -16,10 +18,11 @@ from __future__ import annotations
 
 import secrets
 import sqlite3
-from collections.abc import Iterable, Iterator
+import time
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -50,6 +53,14 @@ CREATE TABLE IF NOT EXISTS member (
 ) STRICT;
 CREATE TABLE IF NOT EXISTS administrator (
     subject TEXT PRIMARY KEY
+) STRICT;
+-- The latest console token of each person in a realm whose identity provider grants the
+-- administrator role: when it was issued, in seconds since the epoch, and whether it named
+-- the administrators' realm role.
+CREATE TABLE IF NOT EXISTS role_administrator (
+    subject TEXT PRIMARY KEY,
+    issued_at INTEGER NOT NULL,
+    holds INTEGER NOT NULL CHECK (holds IN (0, 1))
 ) STRICT;
 CREATE TABLE IF NOT EXISTS registry_seed (
     id INTEGER PRIMARY KEY CHECK (id = 1)
@@ -117,16 +128,26 @@ class RegistryState:
     The decision, the change and its journal entry see one state and commit together.
     """
 
-    def __init__(self, connection: sqlite3.Connection, *, managed: bool) -> None:
-        """Read and change the registry through an open transaction."""
+    def __init__(
+        self, connection: sqlite3.Connection, *, managed: bool, role_cutoff: int = 0
+    ) -> None:
+        """Read and change the registry through an open transaction.
+
+        ``role_cutoff`` is the earliest issue time, in seconds since the epoch, of a token
+        whose realm role still counts.
+        """
         self.connection = connection
         # Whether projects, members and roles change at runtime, or follow the chart values.
         self.managed = managed
+        self.role_cutoff = role_cutoff
 
     def is_administrator(self, subject: str) -> bool:
-        """Return whether the operator granted a subject the administrator role."""
+        """Return whether a subject holds the administrator role by the values or a realm role."""
         row = self.connection.execute(
-            "SELECT 1 FROM administrator WHERE subject = ?", (subject,)
+            "SELECT 1 FROM administrator WHERE subject = ?"
+            " UNION SELECT 1 FROM role_administrator"
+            " WHERE subject = ? AND holds = 1 AND issued_at >= ?",
+            (subject, subject, self.role_cutoff),
         ).fetchone()
         return row is not None
 
@@ -134,7 +155,11 @@ class RegistryState:
         """Return the subjects that hold the administrator role."""
         return [
             row[0]
-            for row in self.connection.execute("SELECT subject FROM administrator ORDER BY 1")
+            for row in self.connection.execute(
+                "SELECT subject FROM administrator UNION SELECT subject FROM role_administrator"
+                " WHERE holds = 1 AND issued_at >= ? ORDER BY 1",
+                (self.role_cutoff,),
+            )
         ]
 
     def owners(self, project: str) -> list[str]:
@@ -252,13 +277,25 @@ class RegistryState:
 class Registry:
     """Projects, members, administrators and sessions in one SQLite database."""
 
-    def __init__(self, path: Path, *, managed: bool = True) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        managed: bool = True,
+        role_lifetime: timedelta | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         """Open the database at a path and create its tables.
 
         ``managed`` selects the managed mode; otherwise the registry follows the chart values.
+        ``role_lifetime`` is how long after its token a recorded realm role counts, the
+        longest a Keycloak sign-in lasts; without it, a recorded role counts until a later
+        token without it.
         """
         self._path = path
         self.managed = managed
+        self._role_lifetime = role_lifetime
+        self._clock = clock
         with self._transaction() as connection:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(member)")}
             if columns and not {"role", "since"} <= columns:
@@ -274,7 +311,12 @@ class Registry:
     def change(self) -> Iterator[RegistryState]:
         """Open one write transaction for deciding and applying a platform operation."""
         with self._transaction() as connection:
-            yield RegistryState(connection, managed=self.managed)
+            yield RegistryState(connection, managed=self.managed, role_cutoff=self._role_cutoff())
+
+    def _role_cutoff(self) -> int:
+        if self._role_lifetime is None:
+            return 0
+        return int(self._clock() - self._role_lifetime.total_seconds())
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -351,6 +393,62 @@ class Registry:
                 "INSERT INTO administrator VALUES (?)", [(subject,) for subject in named]
             )
 
+    def record_administrator_role(
+        self, subject: str, *, holds: bool, issued_at: int
+    ) -> bool | None:
+        """Record whether a person's console token, issued at ``issued_at``, names the realm role.
+
+        The identity provider's claims set the realm role at each sign-in, so the record
+        follows the person's sign-ins. A token issued before the recorded one changes
+        nothing, so a replayed older token cannot restore a role that a later one lacked,
+        and records older than the role lifetime are removed. A subject that the values
+        name keeps the administrator role either way. Returns whether the subject now holds
+        the role through the realm role when that changed, and None otherwise.
+        """
+        if self._recorded(subject, holds=holds, issued_at=issued_at):
+            return None
+        with self._transaction() as connection:
+            cutoff = self._role_cutoff()
+            before = connection.execute(
+                "SELECT issued_at, holds FROM role_administrator WHERE subject = ?", (subject,)
+            ).fetchone()
+            if before is not None and _superseded(before, holds=holds, issued_at=issued_at):
+                return None
+            held = before is not None and before[1] == 1 and before[0] >= cutoff
+            now = holds and issued_at >= cutoff
+            if held != now:
+                _advance_revision(connection)
+            connection.execute(
+                "INSERT INTO role_administrator VALUES (?, ?, ?) ON CONFLICT (subject)"
+                " DO UPDATE SET issued_at = excluded.issued_at, holds = excluded.holds",
+                (subject, issued_at, int(holds)),
+            )
+            connection.execute("DELETE FROM role_administrator WHERE issued_at < ?", (cutoff,))
+        return now if held != now else None
+
+    def _recorded(self, subject: str, *, holds: bool, issued_at: int) -> bool:
+        """Return whether a token changes nothing, read without the write lock.
+
+        Most console requests carry the token that is recorded already, so they take no
+        write transaction; a token that may change the record is decided again under it.
+        """
+        connection = sqlite3.connect(self._path, timeout=30)
+        try:
+            before = connection.execute(
+                "SELECT issued_at, holds FROM role_administrator WHERE subject = ?", (subject,)
+            ).fetchone()
+        finally:
+            connection.close()
+        return before is not None and _superseded(before, holds=holds, issued_at=issued_at)
+
+    def clear_administrator_roles(self) -> None:
+        """Forget every realm-role record, for a realm without the administrators' realm role."""
+        with self._transaction() as connection:
+            if connection.execute("SELECT 1 FROM role_administrator").fetchone() is None:
+                return
+            _advance_revision(connection)
+            connection.execute("DELETE FROM role_administrator")
+
     def subjects(self) -> list[str]:
         """Return every subject that is a member of a project or holds a session."""
         with self._transaction() as connection:
@@ -366,6 +464,11 @@ class Registry:
         with self._transaction() as connection:
             row = connection.execute("SELECT 1 FROM project WHERE id = ?", (project,)).fetchone()
         return row is not None
+
+    def project_ids(self) -> list[str]:
+        """Return the identifiers of all projects."""
+        with self._transaction() as connection:
+            return [row[0] for row in connection.execute("SELECT id FROM project ORDER BY id")]
 
     def projects_of(self, subject: str) -> list[Project]:
         """Return the projects that a subject is a member of."""
@@ -494,6 +597,18 @@ class Registry:
 def _revision(connection: sqlite3.Connection) -> int:
     row = connection.execute("SELECT revision FROM registry_revision WHERE id = 1").fetchone()
     return 0 if row is None else int(row[0])
+
+
+def _superseded(before: tuple[int, int], *, holds: bool, issued_at: int) -> bool:
+    """Return whether the recorded token wins over one issued at ``issued_at``.
+
+    A token issued earlier changes nothing, nor does one that repeats the record. Of two
+    tokens issued in the same second, the one without the role wins.
+    """
+    recorded_at, recorded_holds = before
+    if issued_at != recorded_at:
+        return issued_at < recorded_at
+    return recorded_holds == int(holds) or not recorded_holds
 
 
 def _advance_revision(connection: sqlite3.Connection) -> None:

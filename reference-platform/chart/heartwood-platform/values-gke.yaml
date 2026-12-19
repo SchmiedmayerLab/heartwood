@@ -17,10 +17,17 @@ sessions:
     parameters:
       type: pd-balanced
 
-# GPU tasks select the spot NVIDIA L4 node pool, whose nodes carry the taint
-# nvidia.com/gpu=present:NoSchedule. A GPU task's worker and executor both run on one
-# node of that pool, because they share the task's ReadWriteOnce workspace claim.
+# GPU tasks select the NVIDIA L4 node pool, whose nodes carry the taint
+# nvidia.com/gpu=present:NoSchedule, with spot or on-demand nodes as gpu_provisioning of
+# the OpenTofu configuration sets. A GPU task's worker and executor both run on one node
+# of that pool, because they share the task's ReadWriteOnce workspace claim.
 gpu:
   nodeSelector:
     cloud.google.com/gke-accelerator: nvidia-l4
-    cloud.google.com/gke-spot: "true"
+
+control:
+  gateways:
+    # GKE adds this annotation to every new Service of a VPC-native cluster. It takes
+    # effect only for a Service that an Ingress names.
+    clusterServiceAnnotations:
+      cloud.google.com/neg: '{"ingress":true}'

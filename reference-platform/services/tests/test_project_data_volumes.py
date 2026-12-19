@@ -119,10 +119,12 @@ def test_a_successful_copy_makes_the_claim_attachable_and_removes_the_job(
 
     claim = fixture.claim()
     assert volume.model_dump() == {
-        "claim_name": "hw-project-data-aaaaaaaaaaaaaaaa",
+        "claim_name": "hw-project-volume-aaaaaaaaaaaaaaaa",
         "claim_uid": claim["metadata"]["uid"],
         "content_sha256": "a" * 64,
         "mount_path": "/data",
+        # Workers mount the directory the copy fills, not the file system's root.
+        "sub_path": "data",
         "objects": 2,
     }
     assert claim["metadata"]["labels"] == {
@@ -168,6 +170,9 @@ def test_the_copy_job_runs_restricted_without_credentials(fixture: Fixture) -> N
         "readOnlyRootFilesystem": True,
     }
     assert "env" not in container
+    # The copy fills the data directory of the volume it mounts.
+    assert container["args"][-1] == "/volume"
+    assert {"name": "data", "mountPath": "/volume"} in container["volumeMounts"]
     assert {volume["name"]: set(volume) - {"name"} for volume in pod["volumes"]} == {
         "plan": {"secret"},
         "ca": {"configMap"},
@@ -201,7 +206,27 @@ def test_an_unchanged_catalog_reuses_the_filled_claim(fixture: Fixture) -> None:
     first = fixture.fill()
     second = fixture.fill()
     assert first == second
+    assert second.sub_path == "data"
     assert len(fixture.created(_JOBS)) == 1
+
+
+def test_a_complete_claim_with_objects_at_its_root_is_copied_anew_and_removed(
+    fixture: Fixture,
+) -> None:
+    # A complete claim of the same content under another name, with its objects at the root.
+    fixture.kubernetes.job_outcomes = ["Complete", "Complete"]
+    earlier = fixture.fill()
+    root_layout = f"hw-project-data-{'a' * 16}"
+    claim = fixture.kubernetes.objects.pop(f"{_CLAIMS}/{earlier.claim_name}")
+    claim["metadata"]["name"] = root_layout
+    fixture.kubernetes.objects[f"{_CLAIMS}/{root_layout}"] = claim
+    current = fixture.fill()
+    assert current.claim_name == earlier.claim_name != root_layout
+    assert current.sub_path == "data"
+    assert len(fixture.created(_JOBS)) == 2
+    assert list(fixture.kubernetes.kind("PersistentVolumeClaim", _NAMESPACE)) == [
+        current.claim_name
+    ]
 
 
 def test_a_failed_copy_is_run_again_with_new_urls(fixture: Fixture) -> None:
@@ -224,6 +249,29 @@ def test_three_failed_copies_fail_the_launch_and_leave_the_claim_unattachable(
     # The next launch completes the volume.
     assert fixture.fill() is not None
     assert fixture.claim()["metadata"]["labels"]["openshell.ai/sandbox-attachable"] == "true"
+
+
+def test_failed_copies_refuse_a_new_volume_and_keep_a_session_with_a_complete_one(
+    fixture: Fixture,
+) -> None:
+    fixture.kubernetes.job_outcomes = ["Complete"]
+    first = fixture.fill()
+    assert first is not None
+    # Every further copy of the content fails, as while the object store lacks an object.
+    fixture.kubernetes.job_outcomes = ["Failed", "Failed", "Failed"]
+    other = ("fedcba9876543210", "hw-s-fedcba9876543210", "researcher-2", "demo")
+    with pytest.raises(SessionError, match="could not be copied"):
+        fixture.project_data.fill(*other)
+    claims = f"/api/v1/namespaces/{other[1]}/persistentvolumeclaims"
+    incomplete = fixture.kubernetes.objects[f"{claims}/{claim_name(fixture.data.content)}"]
+    assert "openshell.ai/sandbox-attachable" not in incomplete["metadata"]["labels"]
+    # The session whose volume is complete launches without a copy.
+    jobs = len(fixture.created(_JOBS))
+    assert fixture.fill() == first
+    assert len(fixture.created(_JOBS)) == jobs
+    # Once a copy succeeds again, the refused launch completes.
+    fixture.kubernetes.job_outcomes = ["Complete"]
+    assert fixture.project_data.fill(*other) is not None
 
 
 def test_a_catalog_change_during_the_copy_fails_the_launch(fixture: Fixture) -> None:

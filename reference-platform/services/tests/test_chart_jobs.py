@@ -243,6 +243,22 @@ def test_the_job_service_configuration_matches_the_executors(
         assert project.store.bucket == f"hw-project-{project.id}"
 
 
+def test_the_executors_report_a_task_that_no_node_takes_within_the_start_deadline(
+    objects: list[dict[str, Any]],
+) -> None:
+    config_map = _named(objects, "ConfigMap", "heartwood-jobs", "heartwood-platform")
+    settings = Settings.model_validate_json(config_map["data"]["configuration.json"])
+    for project in settings.projects:
+        kubernetes = _server_config(objects, project.id)["Kubernetes"]
+        # The Funnel server fails a task whose worker pod stays unscheduled this long.
+        assert kubernetes["Timeout"] == {"duration": f"{settings.start_deadline_seconds}s"}
+        # The job service waits four reconcile periods for that report.
+        assert kubernetes["ReconcileRate"] == "15s"
+    changed = _render_gpu_project("--set", "jobs.startDeadlineSeconds=900")
+    kubernetes = _server_config(changed, "synthetic")["Kubernetes"]
+    assert kubernetes["Timeout"] == {"duration": "900s"}
+
+
 def test_the_job_service_is_reached_by_gateways_and_uses_no_api_token(
     objects: list[dict[str, Any]],
 ) -> None:
@@ -449,10 +465,7 @@ _GPU_PROJECT = (
     'projects=[{"id":"synthetic","billingAttributionRef":"synthetic-grant",'
     '"policyRef":"synthetic-policy","gpu":true}]'
 )
-_GKE_SELECTOR = {
-    "cloud.google.com/gke-accelerator": "nvidia-l4",
-    "cloud.google.com/gke-spot": "true",
-}
+_GKE_SELECTOR = {"cloud.google.com/gke-accelerator": "nvidia-l4"}
 
 
 def _render_gpu_project(*arguments: str) -> list[dict[str, Any]]:
@@ -537,3 +550,25 @@ def test_schema_refuses_gpu_tolerations() -> None:
     )
     assert result.returncode != 0
     assert "tolerations" in result.stderr
+
+
+def test_the_unschedulable_task_installation_selects_no_node_with_a_short_deadline() -> None:
+    cluster = Path(__file__).resolve().parents[2] / "tests" / "cluster"
+    output = subprocess.run(
+        [
+            *_TEMPLATE,
+            "--values",
+            str(cluster / "values-fixtures.yaml"),
+            "--values",
+            str(_CHART / "values-kind.yaml"),
+            "--values",
+            str(cluster / "values-unschedulable-task.yaml"),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    objects = [item for item in yaml.safe_load_all(output) if item is not None]
+    kubernetes = _server_config(objects, "other")["Kubernetes"]
+    assert kubernetes["Timeout"] == {"duration": "30s"}
+    assert kubernetes["NodeSelector"]["heartwood.platform/no-such-node"] == "true"

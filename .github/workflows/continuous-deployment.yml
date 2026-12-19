@@ -1,0 +1,87 @@
+# This source file is part of the Heartwood open-source project
+#
+# SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+
+# Deploys a commit of main, whose images the Native Qualification workflow published and
+# verified, to the dev environment of the reference platform. The GitHub environment dev
+# admits only the main branch, and the deployment function of dev decides whether the
+# commit is deployed.
+name: Continuous Deployment
+
+on:
+  # Every run of the Native Qualification workflow on main, once it ended. A run whose
+  # verification of the published images did not pass is passed over, and a run whose
+  # other jobs failed afterwards is deployed.
+  workflow_run:
+    workflows: [Native Qualification]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full commit on main whose images were published.
+        required: true
+        type: string
+      run:
+        description: Native Qualification run that published and verified the images of the commit.
+        required: true
+        type: string
+      dry_run:
+        description: Check the request without starting a rollout.
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  published:
+    name: Find the published commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      commit: ${{ steps.published.outputs.commit }}
+      run: ${{ steps.published.outputs.run }}
+      verified: ${{ steps.published.outputs.verified }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Check that the run published and verified the images of the commit
+        id: published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          COMMIT: ${{ inputs.commit || github.event.workflow_run.head_sha }}
+          RUN: ${{ inputs.run || github.event.workflow_run.id }}
+          AUTOMATIC: ${{ github.event_name == 'workflow_run' }}
+        run: |
+          options=()
+          if [[ "${AUTOMATIC}" == true ]]; then options+=(--skip-unpublished); fi
+          python3 reference-platform/tools/platform_deployment.py published \
+            --repository "${GITHUB_REPOSITORY}" --run "${RUN}" --commit "${COMMIT}" "${options[@]}"
+  dev:
+    name: Dev
+    needs: published
+    if: needs.published.outputs.verified == 'true'
+    uses: ./.github/workflows/platform-deployment.yml
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+      id-token: write
+    with:
+      environment: dev
+      preview: true
+      commit: ${{ needs.published.outputs.commit }}
+      run: ${{ needs.published.outputs.run }}
+      # A run that follows the Native Qualification workflow deploys, and ends without
+      # an error when a newer commit was deployed meanwhile.
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      allow_superseded: ${{ github.event_name == 'workflow_run' }}

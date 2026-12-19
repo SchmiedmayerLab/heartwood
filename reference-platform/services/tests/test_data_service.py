@@ -382,12 +382,18 @@ def test_copy_writes_verified_objects_readable_by_every_user(tmp_path: Path) -> 
     tmp_path.chmod(0o777)
     (tmp_path / "lost+found").mkdir()
     (tmp_path / "leftover").write_text("from a failed job")
+    (tmp_path / "data" / "removed").mkdir(parents=True)
+    (tmp_path / "data" / "removed" / "partial.csv").write_text("from a failed job")
     copy(_copy_plan(_CONTENT), _store(_CONTENT), tmp_path)
-    written = tmp_path / "synthetic-cohort" / "participants.csv"
+    data = tmp_path / "data"
+    written = data / "synthetic-cohort" / "participants.csv"
     assert written.read_bytes() == _CONTENT["participants.csv"]
     assert written.stat().st_mode & 0o777 == 0o644
-    assert (tmp_path / "synthetic-cohort").stat().st_mode & 0o777 == 0o755
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["lost+found", "synthetic-cohort"]
+    assert (data / "synthetic-cohort").stat().st_mode & 0o777 == 0o755
+    assert data.stat().st_mode & 0o777 == 0o755
+    # Workers mount the data directory, which holds the datasets and nothing else.
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["data", "lost+found"]
+    assert [path.name for path in data.iterdir()] == ["synthetic-cohort"]
     assert tmp_path.stat().st_mode & 0o777 == 0o777
 
 
@@ -396,7 +402,7 @@ def test_copy_preserves_files_with_partial_suffixes(tmp_path: Path) -> None:
 
     copy(_copy_plan(objects), _store(objects), tmp_path)
 
-    dataset = tmp_path / "synthetic-cohort"
+    dataset = tmp_path / "data" / "synthetic-cohort"
     assert {path.name: path.read_bytes() for path in dataset.iterdir()} == objects
 
 
@@ -407,7 +413,7 @@ def test_copy_failure_keeps_verified_partial_suffixed_object(tmp_path: Path) -> 
     with pytest.raises(CopyError, match="checksum"):
         copy(_copy_plan(objects), _store(served), tmp_path)
 
-    dataset = tmp_path / "synthetic-cohort"
+    dataset = tmp_path / "data" / "synthetic-cohort"
     assert {path.name: path.read_bytes() for path in dataset.iterdir()} == {
         "report.csv.partial": objects["report.csv.partial"]
     }
@@ -437,6 +443,59 @@ def test_copy_refuses_a_plan_whose_objects_do_not_match_its_digest(tmp_path: Pat
     plan = _copy_plan(_CONTENT).model_copy(update={"content_sha256": "0" * 64})
     with pytest.raises(CopyError, match="content digest"):
         copy(plan, _store(_CONTENT), tmp_path)
+
+
+def test_a_copy_fails_on_an_object_that_the_store_does_not_hold(tmp_path: Path) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("participants.csv"):
+            return httpx.Response(404)
+        return httpx.Response(200, content=_CONTENT[request.url.path.rsplit("/", 1)[-1]])
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    with pytest.raises(CopyError, match=r"participants\.csv: the object store answered 404"):
+        copy(_copy_plan(_CONTENT), client, tmp_path)
+    # No partial file of the missing object is left in the volume.
+    assert not list(tmp_path.rglob("*participants*"))
+
+
+def test_seeding_again_writes_an_object_that_the_store_lost(tmp_path: Path) -> None:
+    for name, value in {"root-access": "root", "root-secret": "s"}.items():
+        (tmp_path / name).write_text(value)
+    files = {"first": b"one", "second": b"two"}
+    for name, content in files.items():
+        (tmp_path / name).write_bytes(content)
+    settings = SeedSettings(
+        endpoint="https://versitygw:7070",
+        region="us-east-1",
+        ca_file=tmp_path / "ca.crt",
+        root_access_key_file=tmp_path / "root-access",
+        root_secret_key_file=tmp_path / "root-secret",
+        objects=tuple(
+            SeedObject(
+                bucket="hw-project-demo",
+                key=f"datasets/synthetic-cohort/{name}",
+                file=tmp_path / name,
+                sha256=hashlib.sha256(content).hexdigest(),
+            )
+            for name, content in files.items()
+        ),
+    )
+    store: dict[str, bytes] = {}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        store[request.url.path] = request.content
+        return httpx.Response(200)
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    seed(settings, client, lambda: _NOW)
+    complete = dict(store)
+    # The store's volume is restored from a time before the second object was written,
+    # and holds other bytes under the first. The seeding of the next installation
+    # brings both to the catalog's content.
+    del store["/hw-project-demo/datasets/synthetic-cohort/second"]
+    store["/hw-project-demo/datasets/synthetic-cohort/first"] = b"earlier"
+    seed(settings, client, lambda: _NOW)
+    assert store == complete
 
 
 def test_seeding_writes_each_object_and_no_policy(tmp_path: Path) -> None:

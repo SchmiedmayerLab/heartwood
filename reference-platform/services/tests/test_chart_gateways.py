@@ -12,6 +12,7 @@ import base64
 import json
 import ssl
 import subprocess
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -213,6 +214,7 @@ def test_the_admission_policies_pin_the_session_routes(objects: list[dict[str, A
     ]
     assert "request.operation == 'CREATE'" in annotations
     assert "object.metadata.?annotations == oldObject.metadata.?annotations" in annotations
+    assert "!has(object.metadata.annotations))" in annotations
     pods = _named(objects, "ValidatingAdmissionPolicy", "heartwood-control-gateways")
     (condition,) = pods["spec"]["matchConditions"]
     assert condition["expression"].endswith(":heartwood-control'")
@@ -220,6 +222,23 @@ def test_the_admission_policies_pin_the_session_routes(objects: list[dict[str, A
     assert "'HOME'" in pod_text
     scope = _named(objects, "ValidatingAdmissionPolicy", "heartwood-control-scope")
     assert "'httproutes'" in json.dumps(scope["spec"]["validations"])
+
+
+def test_a_new_service_may_carry_the_annotations_the_cluster_adds() -> None:
+    # GKE adds an annotation to every new Service, which the rule would otherwise refuse.
+    routes = _named(
+        _render("values-gke.yaml"), "ValidatingAdmissionPolicy", "heartwood-session-routes"
+    )
+    (annotations,) = [
+        validation["expression"]
+        for validation in routes["spec"]["validations"]
+        if "annotations" in validation["expression"]
+    ]
+    assert (
+        "(!has(object.metadata.annotations) || (variables.resource == 'services'"
+        ' && object.metadata.annotations == {"cloud.google.com/neg":"{\\"ingress\\":true}"}))'
+    ) in annotations
+    assert "object.metadata.?annotations == oldObject.metadata.?annotations" in annotations
 
 
 def test_a_project_carries_its_session_limits() -> None:
@@ -262,11 +281,13 @@ def test_the_launch_and_the_culler_use_the_same_session_limits(
     text = _named(objects, "ConfigMap", "heartwood-control")["data"]["configuration.json"]
     settings = ControlSettings.model_validate_json(text)
     calls: dict[str, tuple[tuple[object, ...], dict[str, object]]] = {}
+    made: dict[str, MagicMock] = {}
 
     def recorder(name: str) -> Callable[..., MagicMock]:
         def record(*args: object, **kwargs: object) -> MagicMock:
             calls[name] = (args, kwargs)
-            return MagicMock()
+            made[name] = MagicMock()
+            return made[name]
 
         return record
 
@@ -301,9 +322,37 @@ def test_the_launch_and_the_culler_use_the_same_session_limits(
     monkeypatch.setattr(Path, "read_text", lambda _path, **_kwargs: "")
     monkeypatch.setattr(ActivityClientSettings, "subject", lambda _self: "CN=heartwood-control")
 
-    control_main.build(settings, MagicMock())
+    _, _, startup = control_main.build(settings, MagicMock())
 
     limits = cast(Callable[[str], SessionLimits], calls["LaunchService"][1]["limits"])
     assert calls["GatewayCuller"][0][3] is limits
     assert limits("demo").notice_seconds == 300
     assert limits("idle").idle_seconds == 120
+    # The service is ready once the start-up writes succeeded, and a created project gets
+    # its client scope.
+    keycloak, registry = made["Keycloak"], made["Registry"]
+    ensure_project_scope: MagicMock = keycloak.ensure_project_scope
+    assert calls["create_app"][1]["ready"] == startup.ready.is_set
+    assert calls["Operations"][1]["project_created"] is ensure_project_scope
+    registry.project_ids.return_value = ["demo", "idle"]
+    keycloak.set_redirect_uris.return_value = False
+    ensure_project_scope.return_value = False
+    startup.run(threading.Event())
+    assert startup.ready.is_set()
+    keycloak.set_redirect_uris.assert_called_once_with(
+        "heartwood-console",
+        redirect_uri=settings.console.redirect_uri,
+        post_logout_redirect_uri=settings.console.post_logout_redirect_uri,
+    )
+    assert [call.args for call in ensure_project_scope.call_args_list] == [
+        ("demo",),
+        ("idle",),
+    ]
+    # Each project's client keeps the callbacks of the project's sessions alone.
+    keep_redirect_uris: MagicMock = keycloak.keep_redirect_uris
+    assert [call.args[0] for call in keep_redirect_uris.call_args_list] == ["demo", "idle"]
+    made["LaunchService"].redirect_uris.return_value = {"https://a.example.test/oauth_callback"}
+    assert keep_redirect_uris.call_args_list[1].args[1]() == {
+        "https://a.example.test/oauth_callback"
+    }
+    made["LaunchService"].redirect_uris.assert_called_once_with("idle")

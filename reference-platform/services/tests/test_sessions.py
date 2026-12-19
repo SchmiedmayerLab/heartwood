@@ -203,6 +203,27 @@ def test_sandbox_images_are_pulled_from_the_configured_repository(platform: Plat
         assert text.count(f"registry.example.test/mirror/{name}@{digest}") == 1
 
 
+def test_a_relaunch_after_a_gateway_image_change_keeps_the_earlier_certificate_job(
+    platform: Platform,
+) -> None:
+    platform.provision("abc123")
+    updated = "registry.example.test/openshell-gateway@sha256:" + "2" * 64
+    platform.sessions = Sessions(
+        Kubernetes(platform.api.client()),
+        dataclasses.replace(platform.settings, openshell_gateway_image=updated),
+        lambda: platform.active,
+        sleep=platform._sleep,
+        clock=lambda: platform.now,
+    )
+
+    platform.provision("abc123")
+
+    job = platform.api.kind("Job", "hw-s-abc123")["openshell-certgen"]
+    assert job["spec"]["template"]["spec"]["containers"][0]["image"] == _IMAGE
+    gateway = platform.api.kind("StatefulSet", "hw-s-abc123")["openshell"]
+    assert updated in json.dumps(gateway["spec"]["template"])
+
+
 def test_staging_pods_get_a_service_account_without_a_token(platform: Platform) -> None:
     platform.provision("abc123")
 

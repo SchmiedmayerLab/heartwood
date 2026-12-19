@@ -123,9 +123,10 @@ Platform services take no claim of Heartwood as authority: they verify each toke
 | `heartwood-sessions` | Chart | One volume claim per researcher and project, and the gateway pod, Service, `BackendTLSPolicy` and `HTTPRoute` of each running session |
 | `hw-s-<session>` | Control service, at the first launch | The session's OpenShell gateway, its sandboxes, staging and copy pods, and the attempt and project data claims |
 | `hw-jobs-<project>` | Chart, with the Funnel executor | One project's Funnel server, worker Jobs and executor Jobs |
-| `agent-sandbox-system` | Cluster setup; `reference-platform/cluster/create-cluster.sh` on kind | Agent Sandbox controller |
-| `envoy-gateway-system` | Cluster setup; `reference-platform/cluster/create-cluster.sh` on kind | Envoy Gateway controller and the data plane of the chart's Gateway |
+| `agent-sandbox-system` | Cluster setup; `reference-platform/cluster/install-prerequisites.sh` | Agent Sandbox controller |
+| `envoy-gateway-system` | Cluster setup; `reference-platform/cluster/install-prerequisites.sh` | Envoy Gateway controller and the data plane of the chart's Gateway |
 | `mount-s3` | Operator, with the Mountpoint S3 CSI driver | Mountpoint pods of dataset volumes |
+| `heartwood-deployment` | Operator on GKE, with `gke_deployment.py deploy --continuous-deployment` | The rollout Job of an update, its ServiceAccount and the record of the deployed commit |
 
 Every namespace that the chart or the control service creates denies ingress by default, and each component admits only its named callers; `agent-sandbox-system`, `envoy-gateway-system` and `mount-s3` carry no such policy from the platform.
 Session and jobs namespaces also deny egress by default and enforce the restricted Pod Security level.
@@ -152,6 +153,9 @@ Kubernetes RBAC cannot name namespaces that are created at run time, so the plat
 | OpenShell certificate Job `openshell-certgen` | Secrets `get` and `create` in its own namespace, for the session's PKI | Namespace boundary |
 | Envoy Gateway controller, on kind | Cluster-wide reads of Secrets, ConfigMaps, Services and Gateway API objects and reads, patches and updates of pods, from its release manifest | None for gateway pods, whose policy confines the control service's account only |
 | Funnel server and workers | Roles in their project's jobs namespace | `heartwood-funnel-worker-jobs` binds each worker's Jobs to its own task, claim and executor shape |
+| Rollout Job `heartwood-deployer`, on GKE with continuous deployment | `cluster-admin`, because it upgrades the chart with its cluster-wide roles and policies | `heartwood-rollout-jobs` and `heartwood-rollout-pods` admit in `heartwood-deployment` only the Job `heartwood-rollout` with the published deployment image by digest and the image's own command, and `heartwood-rollout-connections` refuses to everyone the subresources `pods/exec`, `pods/attach`, `pods/portforward` and `pods/proxy` of every pod in `heartwood-deployment` |
+| GKE qualification identity `heartwood-qualification`, a Google Cloud service account outside the cluster, on GKE with `deploy --qualification` | `cluster-admin` through the standing ClusterRoleBinding `heartwood-qualification`, because the qualification installs chart values, launches a session and creates cluster-wide objects around it | No admission policy. Its workload identity provider accepts only tokens of the repository and owner by numeric identifier, from the environment `gke-qualification`, on `refs/heads/main`, of the workflow `.github/workflows/gke-qualification.yml`; the environment's required reviewers decide which runs start, and the workflow stops unless the environment requires reviewers, does not let administrators bypass them, and one of them approved the run |
+| Deployment function, a Google Cloud service account outside the cluster | Creates, reads and deletes the Job `heartwood-rollout` and reads the ConfigMap `heartwood-deployment`, in `heartwood-deployment` only | `heartwood-rollout-jobs` and `heartwood-rollout-pods` |
 
 No principal holds `pods/ephemeralcontainers`, `pods/attach` or `pods/portforward` in a session namespace, for the reasons in [Kubernetes Worker Path](../operate/platform-requirements.md#kubernetes-worker-path).
 Researchers receive no Kubernetes API access.
@@ -164,11 +168,14 @@ Researchers receive no Kubernetes API access.
 - Platform services never forward a researcher's token; they call each other with their own tokens and pass the researcher and project as data.
 - Each project has one confidential Keycloak client, `hw-proj-<project>`, whose secret the control service writes into the Secret of each member's session; only the gateway pod's init container mounts that Secret.
 - The control service holds the Keycloak role `manage-clients` and the LiteLLM master key, and no component keeps a standing Keycloak administrator.
+  With that role it also writes the redirect URIs of the current console host into the client `heartwood-console` and creates the client scope `project-<id>` of each project of its registry for `heartwood-cli`, because Keycloak keeps the realm it imported at the first start.
+  At the same start it removes from each project client every redirect URI other than the callbacks of the project's sessions on the current session domain, so a callback of an earlier session domain does not stay valid.
 - Each session has its own LiteLLM worker key, held in the OpenShell provider store of its session and encrypted with a per-session key-encryption key; the control service keeps only its hash.
 - The data service and the job service hold their own object store accounts; copy pods and Funnel workers receive only presigned URLs for single objects, executor pods receive no URL and no network, and the Mountpoint driver holds the dataset reader account outside the worker pod.
 - Helm generates the chart's credentials and the platform CA at the first installation and keeps them on upgrades; the platform CA signs the serving certificates of the platform's HTTPS services.
 - The control service creates each session's key-encryption key and model keys, and an issuing CA, created again at each start of the control service, from which it signs each gateway's certificate.
 - Keycloak generates the project client secrets, and the OpenShell certificate Job creates each session's OpenShell PKI.
+- A backup of the platform's state holds the Secrets of the platform's namespace and every volume, so it holds the credentials above except those of session namespaces; a restore brings them back, and each launch issues the credentials of a session namespace again.
 
 ## Main Flows
 
@@ -190,7 +197,24 @@ The control service checks each running gateway's [activity report](../operate/p
 Before a stop it asks the gateway to drain, and a `busy` answer defers an idle stop; at the maximum duration the gateway stops after a bounded drain grace whatever it answers.
 The gateway's manifest names the end of the maximum duration, so the researcher's interfaces show a notice before it.
 Each stop is a `session.stop` journal entry with the platform as actor.
+While a deployment, a rollout or another command holds the platform with the update hold, the control service launches no session, and once the hold's drain is on, it stops each gateway in which no command, agent turn, outside submission or model transfer runs; the session's volume stays, and the researcher launches the session again after the update.
 After a restart the control service applies the Services and routes of running gateways again and leaves their pods running.
+
+### Platform Updates
+
+An update of an installed release starts with the update hold, a ConfigMap in `heartwood-platform` with an expiry and a drain switch.
+While it is in force, the control service launches no session; once its drain is on, the service also stops each gateway in which no command, agent turn, outside submission or model transfer runs, with the session's volume kept.
+The deployment holds the platform while it changes the cluster with OpenTofu, its prerequisites and the release, switches the drain on only before an upgrade, waits until no gateway pod is left, upgrades the release with Helm and deletes the hold; when a gateway still runs work after 30 minutes, it deletes the hold and leaves the release as it is.
+The hold is also the lock between the commands that take it, which are a deployment, a rollout, a backup, a resumption and a removal, because its creation fails while one exists.
+The operator's `gke_deployment.py deploy` and the rollout Job of continuous deployment follow the same steps; `reference-platform/infrastructure/gke/README.md` describes both.
+The rollout Job runs Helm inside the cluster from the published deployment image of the commit, so the chart's lookups keep the generated credentials and the platform CA, and it changes only the image pins and the commit of the release's values.
+
+On GKE, a workflow that follows the publishing workflow deploys each commit of `main` whose published images were verified to the development environment, without a manual step.
+A deployment function in the cluster's project starts the rollout Job.
+It accepts a commit only with the commit's record of published images and an attestation that Sigstore verifies for the publishing workflow on `main`, only with the record's digests, and only when the commit is ahead of the deployed one and no rollout runs.
+The function's access policy names only the deployment identity, and a workload identity pool lets only the deployment workflow of the repository, called by the continuous deployment workflow in the environment's GitHub environment, act as that identity ([workload identity federation](../reference/glossary.md)), so no stored credential and no connection from GitHub to the Kubernetes API is needed.
+The workflow's job sends the request, asks the function until the rollout ended, and then asks the console, which reports the commit it runs at `GET /api/deployment` without a sign-in.
+The protection rules of the GitHub environment decide who and what may deploy; the workflow and the function check only what is deployed.
 
 ### Token Exchange
 
@@ -207,6 +231,7 @@ The control service changes projects, members, roles, allocations and sessions t
 - A project token of a session's gateway names the researcher and the project of its client and makes no direct change.
 
 A project member is a researcher or an owner, and the operator grants the administrator role by subject in the chart values.
+When Keycloak delegates sign-in to an institution's identity provider, the provider's claims also grant it at each sign-in, through a realm role that the console token names and the registry records.
 Administrators create projects and set allocations, owners and administrators invite and remove members and set project roles, and members launch, stop and delete their own sessions, administrators any session.
 In the managed mode, the default, the chart values seed the registry once and operations and invitations change it afterwards; in the values mode the chart values replace it at every start and only session operations are offered.
 
@@ -217,7 +242,7 @@ Keycloak imports the chart's `keycloak.verifyEmail` setting into the realm at fi
 The control service checks the verified email claim in the token independently of the realm setting.
 Owners and administrators list and revoke open invitations.
 An issuer who still has owner or administrator access can rotate the code of an open invitation in place.
-A person signs in at the console client and redeems the code with a token whose verified email matches the named address.
+A person signs in at the console client and redeems the code with a token whose verified email matches the named address; with an institution's identity provider, the verified address is the one that the provider released at the sign-in.
 The token's subject becomes a member in the same registry transaction.
 Invitations expire, and failed redemptions are limited per subject.
 
@@ -270,7 +295,7 @@ The attempt's infrastructure identity is a SHA-256 digest over the API server ad
 The data service lists each project's datasets with DRS identifiers, sizes and SHA-256 checksums; the bytes live in the project's versitygw bucket.
 A project has one of two data paths for interactive sessions:
 
-- **Copied data.** At launch the control service asks the data service for presigned URLs, runs a copy Job in the session namespace that verifies each checksum, and labels the filled claim so the driver attaches it to the session's sandboxes; failed copies are retried with new URLs.
+- **Copied data.** At launch the control service asks the data service for presigned URLs, runs a copy Job in the session namespace that verifies each checksum and writes the objects to the volume's `data` directory, and labels the filled claim so the driver attaches it to the session's sandboxes, which mount only that directory; failed copies are retried with new URLs.
 - **Mounted dataset version.** An operator grants one verified version of one dataset to a project, named by the digest of its content manifest.
   The control service creates a read-only Mountpoint volume of that version's prefix for the session's claim `hw-mounted-data`, the bucket policy seals the version against writes and deletes, and the worker holds no store credential and no route to the store.
 
@@ -293,6 +318,7 @@ The [platform job operations](../operate/platform-contract.md#platform-job-opera
 The worker calls its model through the OpenShell supervisor, which replaces a placeholder with the session's LiteLLM key and sends the request to LiteLLM.
 The key lists the route's models and only the routes `/v1/chat/completions` and `/v1/models`, has a budget, and allows one request at a time.
 LiteLLM verifies in-cluster model runtimes against the platform CA and sends each runtime its API key, which the synthetic model and `llama-server` require.
+LiteLLM bounds each attempt to connect to a model backend apart from the time a model may take to answer, so a request to an unreachable backend fails after its router's attempts of at most that bound each, with the same error whether the cluster network refuses the connection or drops it.
 The gateway lists models with a separate discovery key that may only list them.
 
 ### Estimates and Budgets
@@ -327,6 +353,8 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Operation journal | Hash-chained entries in the control service's database, written in the transaction that decides an operation and verified at each start | A changed or removed entry before the newest is detected with the functions that the session audit log uses; the journal is not signed, so a party that can write the database can rewrite it or remove its newest entries |
 | Member invitations | Single-use codes shown once to the issuer, stored as digests and redeemable with a console token whose verified email matches the named address | The console token supplies the verified address without a Keycloak user lookup, so the control service keeps only `manage-clients`; the code stays out of session responses and the journal |
 | Platform requests | Changes that another person decides, proposed against the registry state they depend on and recorded by the control service until submission | The token limits the kinds available, and the stored proposal lets the control service refuse a submission if the state it depends on has changed |
+| Institutional sign-in | Keycloak delegates every sign-in to one OpenID Connect provider (identity brokering), with a browser flow that has no password form, no local researcher accounts, every required action disabled and the provider's `auth_time` as the sign-in time | Keycloak stays the issuer, so the console, the gateways, the services and token exchange stay unchanged, and accounts, passwords and second factors stay with the institution |
+| Administrators by provider claims | Keycloak mappers set the realm role `heartwood-administrator` from the provider's claims at each sign-in, and the control service records it from each console token, with the token's issue time and for at most the realm's session maximum, next to the administrators of the values | Named people hold the role from their first sign-in without a Keycloak subject known in advance, a group grants and removes it, and every decision still reads one registry and writes one journal |
 | Membership checks | The data and job services ask the control service on each call, the catalog tools through the launch context | A removed member is refused at once, without waiting for the expiry of tokens that Keycloak issued earlier |
 | Object store | versitygw in the cluster on kind and on GKE | One chart path and no cloud storage API or cloud identity in platform services |
 | Large datasets | Read-only Mountpoint volumes of granted, sealed versions; copy at launch for small data | Large data is not copied per session, the reader credential stays outside the worker pod, and a session reads one immutable version |
@@ -336,6 +364,10 @@ Heartwood reads budgets with `get_budgets` and links them to its approval record
 | Databases | SQLite on a volume for each platform service, one replica; PostgreSQL only for Keycloak and LiteLLM | Reservations are single transactions without a further database service |
 | Certificates | A platform CA that Helm generates, with a name-constrained issuing CA for gateway certificates | TLS between the services, the Gateway data plane and the gateways without a certificate controller; PostgreSQL connections stay inside its network policy |
 | Network policy | A network plugin that enforces NetworkPolicy; Calico on kind, Dataplane V2 on GKE | Worker confinement depends on enforced policies |
+| Backup and restore | The backup service of the cluster's platform backs up the volumes and Secrets of two namespaces; a restore brings back volume claims, Secrets and the realm file into a new cluster, and the chart and the control service create everything else. On GKE this is Backup for GKE, an option of the deployment | The chart stays free of a backup controller and of cloud APIs; no pod, Job or sandbox returns from a backup, so no turn or approved action runs again, and the restore states in a ConfigMap that the backup's cluster is gone, so gateways record the revocation of the workers that ran there; session and job namespaces are created again, so the backup covers two namespaces for any number of sessions |
+| Backup consistency | Scheduled backups run while the platform runs and are consistent for each store; a backup on request stops the platform's writers first. The services settle a reservation, a worker key or a revocation that the stores of a scheduled backup disagree on | Hooks of the backup service cannot stop every writer at one moment, gateway pods have no controller for them, and a stopped backup costs a few minutes without the platform |
+| Rollout from GitHub | An IAM-protected function validates the request and starts a rollout Job in the cluster from a published image of the commit; the Job runs Helm | The chart creates its credentials and its CA with lookups at installation, which only Helm in the cluster keeps; the workflow holds no Kubernetes credential, the function holds no right beyond one Job and one ConfigMap, and the Job installs only images of the installed release's registry |
+| Update of running sessions | An update hold with a drain for the update, and a stop that keeps each session's volume | A rollout ends no command, agent turn, outside submission or model transfer, and the researcher continues on the same volume after a launch |
 | Images | Pinned by digest in the chart values; the values schema refuses a reference without one | The cluster runs exactly the qualified images, as [Published Images](../operate/platform-requirements.md#published-images) describes |
 
 ## Related Pages

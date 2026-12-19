@@ -29,6 +29,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 
 from heartwood_platform.common.kubernetes import Kubernetes
 from heartwood_platform.control.sessions import SessionError
+from heartwood_platform.data.copy import DATA_DIRECTORY
 
 _SESSION_LABEL = "heartwood.platform/session"
 _PROJECT_LABEL = "heartwood.platform/project"
@@ -95,6 +96,8 @@ class ProjectDataVolume(BaseModel):
     claim_uid: str
     content_sha256: str
     mount_path: str
+    # The directory of the volume that workers mount, if not its root.
+    sub_path: str | None = None
     objects: int
 
 
@@ -118,8 +121,12 @@ class _Plan(BaseModel):
 
 
 def claim_name(content_sha256: str) -> str:
-    """Return the name of the claim that holds the content with this digest."""
-    return f"hw-project-data-{content_sha256[:16]}"
+    """Return the name of the claim that holds the content with this digest.
+
+    The objects lie below the volume's data directory. A claim whose objects lie at its
+    root has another name, so a launch never reuses it.
+    """
+    return f"hw-project-volume-{content_sha256[:16]}"
 
 
 class ProjectData:
@@ -251,7 +258,7 @@ class ProjectData:
                                     "heartwood_platform.data.copy",
                                     "/etc/heartwood-copy/plan/plan.json",
                                     "/etc/heartwood-copy/ca/ca.crt",
-                                    "/data",
+                                    "/volume",
                                 ],
                                 "securityContext": {
                                     "allowPrivilegeEscalation": False,
@@ -270,7 +277,7 @@ class ProjectData:
                                         "mountPath": "/etc/heartwood-copy/ca",
                                         "readOnly": True,
                                     },
-                                    {"name": "data", "mountPath": "/data"},
+                                    {"name": "data", "mountPath": "/volume"},
                                 ],
                             }
                         ],
@@ -546,6 +553,9 @@ class ProjectData:
                 if self._run_copy(namespace, session, plan):
                     break
             else:
+                # A session that holds a complete volume of this content launched above
+                # without a copy. The copy verifies every object, so no volume is completed
+                # without an object that the object store does not hold.
                 raise SessionError("the project data could not be copied")
             kubernetes.apply(
                 {
@@ -570,6 +580,7 @@ class ProjectData:
             claim_uid=claim["metadata"]["uid"],
             content_sha256=plan.content_sha256,
             mount_path=self._settings.mount_path,
+            sub_path=DATA_DIRECTORY,
             objects=len(plan.objects),
         )
 

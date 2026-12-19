@@ -52,6 +52,9 @@ jobs:
       - name: Check generated API contracts
         working-directory: packages/webui
         run: npm run contracts:check
+      - name: Check the built Keycloak theme files
+        working-directory: packages/webui
+        run: npm run keycloak-theme:check
       - name: Check formatting
         working-directory: packages/webui
         run: npm run format:check

@@ -61,9 +61,15 @@ class Proxy:
         self.master = secret(cluster, PLATFORM, "litellm", "master-key")
 
     def call(
-        self, key: str, method: str, path: str, body: dict[str, Any] | None = None
+        self,
+        key: str,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        max_time: int = 60,
     ) -> tuple[int, Any]:
-        return request(self.cluster, self.pod, method, f"{LITELLM}{path}", key, body)
+        return request(self.cluster, self.pod, method, f"{LITELLM}{path}", key, body, max_time)
 
     def generate(
         self, models: list[str], routes: list[str], budget: float, *, worker: bool = False
@@ -83,7 +89,12 @@ class Proxy:
         return key
 
     def chat(
-        self, key: str, model: str = SYNTHETIC, *, max_tokens: int | None = None
+        self,
+        key: str,
+        model: str = SYNTHETIC,
+        *,
+        max_tokens: int | None = None,
+        max_time: int = 60,
     ) -> tuple[int, Any]:
         body: dict[str, object] = {
             "model": model,
@@ -91,7 +102,7 @@ class Proxy:
         }
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
-        return self.call(key, "POST", "/v1/chat/completions", body)
+        return self.call(key, "POST", "/v1/chat/completions", body, max_time=max_time)
 
 
 @pytest.fixture(scope="module")
@@ -208,9 +219,11 @@ def test_a_key_beyond_its_budget_is_refused_and_its_spending_is_recorded(proxy: 
     key = proxy.generate([SYNTHETIC], WORKER_ROUTES, 0.002)
     token = _hash(key)
     try:
-        assert proxy.chat(key)[0] == 200
+        first = proxy.chat(key)[0]
+        assert first == 200
         # The second request is admitted below the budget and ends above it.
-        assert proxy.chat(key)[0] == 200
+        second = proxy.chat(key)[0]
+        assert second == 200
         status, answer = proxy.chat(key)
         assert status == 422, answer
         assert answer["error"]["type"] == "budget_exceeded"
@@ -230,11 +243,13 @@ def test_a_key_beyond_its_budget_is_refused_and_its_spending_is_recorded(proxy: 
             proxy.master, "POST", "/key/update", {"key": token, "max_budget": spend}
         )
         assert status == 200
-        assert proxy.chat(key)[0] == 422
+        refused = proxy.chat(key)[0]
+        assert refused == 422
     finally:
         status, _ = proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})
     assert status == 200
-    assert proxy.chat(key)[0] == 401
+    deleted = proxy.chat(key)[0]
+    assert deleted == 401
 
 
 def test_worker_key_drain_waits_for_an_admitted_stream(proxy: Proxy) -> None:
@@ -284,8 +299,10 @@ def test_worker_key_drain_waits_for_an_admitted_stream(proxy: Proxy) -> None:
             assert isinstance(body, str)
             assert "data: [DONE]" in body
 
-        assert _expect_recorded_spend(proxy, _hash(worker), 0.00125) == 0
-        assert _expect_recorded_spend(proxy, _hash(release_key), 0.00125) == 0
+        worker_spend = _expect_recorded_spend(proxy, _hash(worker), 0.00125)
+        assert worker_spend == 0
+        release_spend = _expect_recorded_spend(proxy, _hash(release_key), 0.00125)
+        assert release_spend == 0
     finally:
         keys = [_hash(worker), _hash(release_key)]
         proxy.call(proxy.master, "POST", "/key/delete", {"keys": keys})
@@ -427,7 +444,8 @@ def test_an_estimate_not_yet_applied_counts_against_the_key_budget(proxy: Proxy)
         status, answer = proxy.chat(worker)
         assert status == 422, answer
         assert answer["error"]["type"] == "budget_exceeded"
-        assert _expect_recorded_spend(proxy, token, _WORST_CASE) > 0
+        recorded = _expect_recorded_spend(proxy, token, _WORST_CASE)
+        assert recorded > 0
     finally:
         proxy.call(proxy.master, "POST", "/key/delete", {"keys": [token]})
 
@@ -485,7 +503,8 @@ def test_a_relaunch_replaces_the_discovery_key(proxy: Proxy, launched: dict[str,
         return secret(proxy.cluster, SESSIONS, account, "model-discovery-key")
 
     second = relaunch()
-    assert second != first
+    replaced = second != first
+    assert replaced, "the launch kept the gateway's model discovery key"
     # A gateway started before the launch keeps its key until the next launch.
     assert proxy.call(first, "GET", "/v1/models")[0] == 200
     third = relaunch()
@@ -561,7 +580,8 @@ def test_a_worker_request_carries_the_declared_output_limit_and_nothing_else(pro
         }
         status, _ = proxy.call(worker, "POST", "/v1/chat/completions?model=local-model", body)
         assert status == 400
-        assert _request_rows(proxy, token) == 1
+        rows = _request_rows(proxy, token)
+        assert rows == 1
         logs = proxy.cluster.kubectl(
             "logs", f"--namespace={PLATFORM}", "deployment/synthetic-model"
         ).stdout
