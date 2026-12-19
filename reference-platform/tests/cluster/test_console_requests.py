@@ -21,12 +21,13 @@ import re
 import secrets
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import console
 import pytest
-from browser import Browser
+from browser import Browser, poll
 from console import CONSOLE
 from identity import (
     CONTROL,
@@ -67,12 +68,32 @@ def pod(cluster: Cluster, probe_image: str) -> Iterator[str]:
         yield name
 
 
+@contextmanager
+def _launched(cluster: Cluster, pod: str) -> Iterator[None]:
+    """Launch the second researcher's stopped session in demo for the block, then stop it."""
+    browser = _signed_in(cluster, pod, "researcher-two")
+
+    def launch_offer() -> dict[str, Any] | None:
+        # A session that is still stopping offers no launch.
+        project = _project(browser, "demo")
+        kinds = {offer["operation"]["kind"] for offer in project["operations"]}
+        return _offer(project, "session.launch") if "session.launch" in kinds else None
+
+    _send(browser, poll("the launch offer of the stopped session", launch_offer, timeout=180))
+    try:
+        yield
+    finally:
+        _send(browser, _offer(_project(browser, "demo"), "session.stop"))
+
+
 @pytest.fixture(scope="module")
 def agent(cluster: Cluster, pod: str) -> Iterator[Agent]:
     """Launch the second researcher's session and take its gateway's project token.
 
     The session is stopped once the token is taken, because a request needs the session
-    but not its running gateway, and it is deleted at the end.
+    but not its running gateway, and it is deleted at the end. A stop removes the
+    session's redirect URI from the project client, so each renewal of the token
+    launches the session again for its sign-in and stops it afterwards.
     """
     browser = _signed_in(cluster, pod, "researcher-two")
     demo = _project(browser, "demo")
@@ -80,16 +101,18 @@ def agent(cluster: Cluster, pod: str) -> Iterator[Agent]:
         _send(browser, _offer(demo, "session.delete"))
     session = _send(browser, _offer(_project(browser, "demo"), "session.launch"))["session"]
     try:
+        client_secret = secret(cluster, SESSIONS, f"hw-gw-{session}", "keycloak-client-secret")
+        _send(browser, _offer(_project(browser, "demo"), "session.stop"))
         tokens = SessionTokens(
             cluster,
             pod,
             username="researcher-two",
             client_id="hw-proj-demo",
-            client_secret=secret(cluster, SESSIONS, f"hw-gw-{session}", "keycloak-client-secret"),
+            client_secret=client_secret,
             redirect_uri=f"https://{session}.sessions.heartwood.test/oauth_callback",
             services=("control",),
+            around=lambda: _launched(cluster, pod),
         )
-        _send(browser, _offer(_project(browser, "demo"), "session.stop"))
         yield Agent(tokens, session)
     finally:
         fresh = _signed_in(cluster, pod, "researcher-two")

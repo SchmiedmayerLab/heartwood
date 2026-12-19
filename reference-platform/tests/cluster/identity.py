@@ -27,8 +27,9 @@ import secrets
 import subprocess
 import time
 import warnings
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit
 
@@ -578,12 +579,25 @@ def exchange(
     return token_request(cluster, pod, form, basic=(client_id, client_secret) if basic else None)
 
 
+@dataclass(frozen=True)
+class IssuedTokens:
+    """Service tokens issued together, which are not renewed."""
+
+    # Tokens stay out of the representation, which pytest prints with a failed assertion.
+    tokens: dict[str, str] = field(repr=False)
+
+    def __getitem__(self, service: str) -> str:
+        return self.tokens[service]
+
+
 class SessionTokens:
     """A researcher's tokens for platform services, taken at a session's project client.
 
     Tests that outlast a token's lifetime read each token here when they use it. The
     researcher signs in again and exchanges anew once a token is within a minute of
-    its expiry.
+    its expiry. Each sign-in and exchange runs inside ``around``, such as a launch of a
+    stopped session, since the project client has a session's redirect URI only while
+    the session is launched.
     """
 
     def __init__(
@@ -596,6 +610,7 @@ class SessionTokens:
         client_secret: str,
         redirect_uri: str,
         services: tuple[str, ...],
+        around: Callable[[], AbstractContextManager[object]] = nullcontext,
     ) -> None:
         self._cluster = cluster
         self._pod = pod
@@ -604,32 +619,34 @@ class SessionTokens:
         self._client_secret = client_secret
         self._redirect_uri = redirect_uri
         self._services = services
+        self._around = around
         self._tokens = self._take()
 
     def _take(self) -> dict[str, str]:
-        signed_in = sign_in(
-            self._cluster,
-            self._pod,
-            username=self._username,
-            client_id=self._client_id,
-            client_secret=self._client_secret,
-            redirect_uri=self._redirect_uri,
-        )
-        tokens = {}
-        for service in self._services:
-            status, exchanged = exchange(
+        with self._around():
+            signed_in = sign_in(
                 self._cluster,
                 self._pod,
+                username=self._username,
                 client_id=self._client_id,
                 client_secret=self._client_secret,
-                subject_token=signed_in["access_token"],
-                service=service,
-                audience=f"heartwood-{service}",
+                redirect_uri=self._redirect_uri,
             )
-            assert status == 200, exchanged.get("error_description")
-            token = exchanged["access_token"]
-            assert isinstance(token, str)
-            tokens[service] = token
+            tokens = {}
+            for service in self._services:
+                status, exchanged = exchange(
+                    self._cluster,
+                    self._pod,
+                    client_id=self._client_id,
+                    client_secret=self._client_secret,
+                    subject_token=signed_in["access_token"],
+                    service=service,
+                    audience=f"heartwood-{service}",
+                )
+                assert status == 200, exchanged.get("error_description")
+                token = exchanged["access_token"]
+                assert isinstance(token, str)
+                tokens[service] = token
         return tokens
 
     def __getitem__(self, service: str) -> str:
@@ -637,6 +654,11 @@ class SessionTokens:
         if claims(self._tokens[service])["exp"] - _TOKEN_MARGIN_SECONDS <= time.time():
             self._tokens = self._take()
         return self._tokens[service]
+
+    def issue(self) -> IssuedTokens:
+        """Sign in again now and return a new token of each service, issued together."""
+        self._tokens = self._take()
+        return IssuedTokens(dict(self._tokens))
 
     def __repr__(self) -> str:
         # Tokens stay out of the representation, which pytest prints with a failed assertion.
