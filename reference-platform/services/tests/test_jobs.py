@@ -481,6 +481,24 @@ def test_an_unavailable_store_is_logged_by_host_without_its_presigned_url(
     ]
 
 
+def test_an_unavailable_component_without_a_request_is_logged_as_such(
+    jobs: tuple[Jobs, TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service, client = jobs
+
+    def unavailable(*_: object) -> str:
+        raise httpx.DecodingError("invalid reply")
+
+    monkeypatch.setattr(service.objects, "input_url", unavailable)
+    with caplog.at_level(logging.WARNING, logger=app.__name__):
+        assert service.error(client, "create_task", task()) == UNAVAILABLE
+    assert [record.getMessage() for record in caplog.records if record.name == app.__name__] == [
+        "a platform component is unavailable: DecodingError"
+    ]
+
+
 @pytest.mark.parametrize(
     "claims",
     [{"aud": "heartwood-control"}, {"azp": "heartwood-cli"}, {"exp": 1}, {"iss": "https://x"}],

@@ -200,14 +200,14 @@ def test_an_input_check_is_sent_once_more_after_a_transport_or_server_error() ->
     replies[:] = [httpx.ReadTimeout("slow"), httpx.ReadTimeout("slow")]
     with pytest.raises(httpx.ReadTimeout):
         store.input_url("demo", "cohort.data.csv", 900)
-    assert (sent, len(sleeps)) == (["HEAD"] * 8, 4)
+    assert (sent, sleeps) == (["HEAD"] * 8, [0.5] * 4)
     # A refusal or a missing object is an answer, so it is not asked again.
     sent.clear()
     for status in (403, 404):
         replies[:] = [httpx.Response(status)]
         with pytest.raises(ObjectNotFoundError):
             store.input_url("demo", "cohort.data.csv", 900)
-    assert (sent, len(sleeps)) == (["HEAD"] * 2, 4)
+    assert (sent, sleeps) == (["HEAD"] * 2, [0.5] * 4)
 
 
 def test_outputs_go_below_the_results_prefix_of_the_operation() -> None:

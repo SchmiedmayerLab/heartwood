@@ -51,7 +51,8 @@ JOBS = "https://heartwood-jobs.heartwood-platform.svc.cluster.local:8443"
 # The API server's address in the cluster.
 _API_SERVER = "https://kubernetes.default.svc"
 _BUCKET = "hw-project-demo"
-# The statuses after which an operation does not change.
+# The statuses after which an operation does not change. "unknown" is not among them: it
+# stands for the executor's UNKNOWN state, which a later report of the executor replaces.
 _FINAL = {"completed", "failed", "cancelled", "denied"}
 # Time beyond the start deadline for the job service to fail a task that did not start,
 # which it does 60 seconds after the deadline on the next status call.

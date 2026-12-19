@@ -97,7 +97,11 @@ class StoreObjects:
         )
 
     def _head(self, url: str) -> httpx.Response:
-        """Send a HEAD request, once more after a transport error or a server error."""
+        """Send a HEAD request, once more after a transport error or a server error.
+
+        A submission checks its inputs under the project's lock, which one input then
+        holds for up to about 10.5 seconds: two timeouts of 5 seconds and the pause.
+        """
         try:
             response = self._client.head(url)
         except httpx.TransportError:
