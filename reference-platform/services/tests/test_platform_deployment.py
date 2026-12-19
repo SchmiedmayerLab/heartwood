@@ -24,7 +24,6 @@ platform_deployment = importlib.import_module("platform_deployment")
 publish_images = importlib.import_module("publish_images")
 
 _ROOT = Path(__file__).resolve().parents[3]
-_TOOLS = _ROOT / "reference-platform/tools"
 _REPOSITORY = "example-owner/heartwood"
 _COMMIT = "b" * 40
 _RUN = "4242"
