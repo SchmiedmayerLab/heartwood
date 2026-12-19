@@ -15,6 +15,7 @@ tool, a submission tool, a status tool and a cancellation tool that names its ta
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -52,6 +53,7 @@ from heartwood_platform.jobs.service import (
 
 MCP_PATH = "/mcp"
 UNAVAILABLE = "a platform component is unavailable"
+_LOGGER = logging.getLogger(__name__)
 _READ_ONLY = ToolAnnotations(
     read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
 )
@@ -63,6 +65,23 @@ _SUBMIT = ToolAnnotations(
 _CANCEL = ToolAnnotations(
     read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
 )
+
+
+def _unavailable(error: httpx.HTTPError, component: str | None = None) -> ToolError:
+    """Log which component failed and how, and return the error that the caller sees.
+
+    The log names the component and never the URL, because store URLs are presigned.
+    """
+    if component is None:
+        try:
+            component = f"the component at {error.request.url.host}"
+        except RuntimeError:
+            component = "a platform component"
+    failure = type(error).__name__
+    if isinstance(error, httpx.HTTPStatusError):
+        failure += f" with HTTP status {error.response.status_code}"
+    _LOGGER.warning("%s is unavailable: %s", component, failure)
+    return ToolError(UNAVAILABLE)
 
 
 class _ExchangedTokens(TokenVerifier):
@@ -109,8 +128,8 @@ def create_jobs_app(
             raise ToolError("not a member of the project") from None
         except NoSessionError:
             raise ToolError("no session in the project") from None
-        except httpx.HTTPError:
-            raise ToolError(UNAVAILABLE) from None
+        except httpx.HTTPError as error:
+            raise _unavailable(error, "the control service") from None
         return Caller(subject, project, context)
 
     def handled[T](call: Callable[[], T]) -> T:
@@ -118,8 +137,8 @@ def create_jobs_app(
             return call()
         except InvalidRequestError as error:
             raise ToolError(str(error)) from None
-        except httpx.HTTPError:
-            raise ToolError(UNAVAILABLE) from None
+        except httpx.HTTPError as error:
+            raise _unavailable(error) from None
 
     @server.tool(annotations=_READ_ONLY)
     def describe_operations(project_id: str) -> PlatformOperationCapabilities:
