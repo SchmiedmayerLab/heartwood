@@ -55,6 +55,11 @@ _API_SERVER = "https://kubernetes.default.svc"
 # A token closer than this to its expiry is replaced before a call.
 _TOKEN_MARGIN_SECONDS = 60
 _BUCKET = "hw-project-demo"
+# The statuses after which an operation does not change.
+_FINAL = {"completed", "failed", "cancelled", "denied"}
+# Time beyond the start deadline for the job service to fail a task that did not start,
+# which it does 60 seconds after the deadline on the next status call.
+_START_MARGIN_SECONDS = 120
 
 
 class Researcher:
@@ -143,6 +148,10 @@ class Researcher:
             observed = self.observe(project, "get_task", {"operation_id": operation})
             if observed["status"] in statuses:
                 return observed
+            assert observed["status"] not in _FINAL, (
+                observed["status"],
+                observed.get("limitations"),
+            )
             assert time.monotonic() < deadline, observed
             time.sleep(3)
 
@@ -353,7 +362,8 @@ def gpu_nodes(cluster: Cluster, gpu_selector: dict[str, str]) -> GpuNodes:
     """The GPU nodes that the installed gpu.nodeSelector selects."""
     selector = gpu_selector
     if not cluster.on_kind:
-        return GpuNodes(cluster, selector, None, 900)
+        # A task that does not start within the deadline fails, so a longer wait gains nothing.
+        return GpuNodes(cluster, selector, None, _start_deadline(cluster) + _START_MARGIN_SECONDS)
     assert selector == _KIND_GPU_SELECTOR, selector
     result = cluster.kubectl("get", "nodes", f"--selector={_SIMULATED_GPU}=true", "--output=json")
     assert result.returncode == 0, result.stderr
