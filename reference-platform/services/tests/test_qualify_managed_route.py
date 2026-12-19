@@ -9,40 +9,22 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import importlib
 import json
 import secrets
 import subprocess
-import sys
 from decimal import Decimal
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
 import yaml
 
-_TOOLS = Path(__file__).resolve().parents[2] / "tools"
+publishing = importlib.import_module("publish_images")
+qualifier = importlib.import_module("qualify_managed_route")
+
 _CHART = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
 _KEY = f"route-test-{secrets.token_hex(12)}"
-
-
-def _load() -> ModuleType:
-    specification = importlib.util.spec_from_file_location(
-        "qualify_managed_route", _TOOLS / "qualify_managed_route.py"
-    )
-    assert specification is not None
-    assert specification.loader is not None
-    module = importlib.util.module_from_spec(specification)
-    # Dataclasses look up their module by name.
-    sys.modules[specification.name] = module
-    specification.loader.exec_module(module)
-    return module
-
-
-qualifier = _load()
-# Loading the tool makes its sibling modules importable.
-publishing = sys.modules["publish_images"]
 
 
 def _route(**changes: Any) -> Any:  # noqa: ANN401

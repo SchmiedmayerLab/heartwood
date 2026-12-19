@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.util
+import importlib
 import io
 import json
 import sys
@@ -19,10 +19,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from email.message import Message
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
+
+gke_project = importlib.import_module("gke_project")
 
 _TOOLS = Path(__file__).resolve().parents[2] / "tools"
 _PROJECT = "synthetic-project"
@@ -36,20 +37,6 @@ _LIMIT_EMAIL = f"heartwood-spend-limit{_SUFFIX}"
 _AGENT = f"serviceAccount:service-{_NUMBER}@gcp-sa-pubsub.iam.gserviceaccount.com"
 _TOKEN = "synthetic-access-token"
 _BILLING = "billingAccounts/000000-000000-000000"
-
-
-def _load() -> ModuleType:
-    specification = importlib.util.spec_from_file_location("gke_project", _TOOLS / "gke_project.py")
-    assert specification is not None
-    assert specification.loader is not None
-    module = importlib.util.module_from_spec(specification)
-    # Dataclasses look up their module while the module runs.
-    sys.modules["gke_project"] = module
-    specification.loader.exec_module(module)
-    return module
-
-
-gke_project = _load()
 
 
 def _flag(arguments: list[str], name: str) -> str:

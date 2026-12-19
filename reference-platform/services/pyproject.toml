@@ -73,4 +73,4 @@ minversion = "8.0"
 addopts = "-ra --strict-markers --strict-config --import-mode=importlib"
 testpaths = ["tests"]
 # Lets the tests import their helper modules.
-pythonpath = ["tests", "../tests/cluster"]
+pythonpath = ["tests", "../tests/cluster", "../tools"]

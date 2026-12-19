@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import base64
-import importlib.util
+import importlib
 import json
 import signal
 import socket
@@ -19,11 +19,13 @@ import sys
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
 import yaml
+
+gke_deployment = importlib.import_module("gke_deployment")
+gke_project = importlib.import_module("gke_project")
 
 _TOOLS = Path(__file__).resolve().parents[2] / "tools"
 _PROJECT = "synthetic-project"
@@ -50,21 +52,6 @@ def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "create_connection", refuse)
 
 
-def _load(name: str) -> ModuleType:
-    if str(_TOOLS) not in sys.path:
-        sys.path.insert(0, str(_TOOLS))
-    specification = importlib.util.spec_from_file_location(name, _TOOLS / f"{name}.py")
-    assert specification is not None
-    assert specification.loader is not None
-    module = importlib.util.module_from_spec(specification)
-    # Dataclasses look up their module while the module runs.
-    sys.modules[name] = module
-    specification.loader.exec_module(module)
-    return module
-
-
-gke_project = sys.modules.get("gke_project") or _load("gke_project")
-gke_deployment = _load("gke_deployment")
 Result = gke_project.Result
 _NOW = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 

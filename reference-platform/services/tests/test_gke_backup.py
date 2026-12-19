@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import re
 import subprocess
@@ -28,14 +29,13 @@ from test_gke_deployment import (
     Prompt,
     _fail,
     _helm_steps,
-    _load,
     _ok,
     gke_deployment,
     gke_project,
 )
 
-platform_backup = sys.modules["platform_backup"]
-gke_backup = sys.modules.get("gke_backup") or _load("gke_backup")
+gke_backup = importlib.import_module("gke_backup")
+platform_backup = importlib.import_module("platform_backup")
 SetupError = gke_project.SetupError
 
 _API = "https://gkebackup.googleapis.com/v1/"

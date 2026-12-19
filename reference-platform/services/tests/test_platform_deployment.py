@@ -9,17 +9,19 @@ function and console."""
 
 from __future__ import annotations
 
-import importlib.util
+import importlib
 import json
 import socket
-import sys
 from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
 import yaml
+
+gke_project = importlib.import_module("gke_project")
+platform_deployment = importlib.import_module("platform_deployment")
+publish_images = importlib.import_module("publish_images")
 
 _ROOT = Path(__file__).resolve().parents[3]
 _TOOLS = _ROOT / "reference-platform/tools"
@@ -30,23 +32,6 @@ _FUNCTION = "https://heartwood-deployment-abc123-uc.a.run.app"
 _CONSOLE = "https://dev.heartwood.example.org"
 _ISSUER = "https://id.dev.heartwood.example.org/realms/heartwood"
 _TOKENS = {"DEPLOYMENT_ID_TOKEN": "identity-token", "GITHUB_TOKEN": "github-token"}
-
-
-def _load() -> ModuleType:
-    if str(_TOOLS) not in sys.path:
-        sys.path.insert(0, str(_TOOLS))
-    specification = importlib.util.spec_from_file_location(
-        "platform_deployment", _TOOLS / "platform_deployment.py"
-    )
-    assert specification is not None
-    assert specification.loader is not None
-    module = importlib.util.module_from_spec(specification)
-    specification.loader.exec_module(module)
-    return module
-
-
-platform_deployment = _load()
-publish_images = sys.modules["publish_images"]
 
 
 def _record(commit: str = _COMMIT) -> dict[str, Any]:
@@ -733,7 +718,6 @@ def test_the_trigger_deploys_dev_from_a_verified_run() -> None:
     for step in published["steps"]:
         assert "${{" not in step.get("run", "")
     # The cloud's trust names this workflow file and the environment of the job.
-    gke_project = _load_tool("gke_project")
     assert gke_project.DEPLOYMENT_WORKFLOW == ".github/workflows/platform-deployment.yml"
     assert gke_project.DEPLOYMENT_ENVIRONMENTS["dev"][1] == (
         ".github/workflows/continuous-deployment.yml"
@@ -772,15 +756,3 @@ def test_every_native_qualification_run_on_main_is_followed_by_a_deployment() ->
     assert "conclusion" not in json.dumps(workflow)
     assert dev["with"]["run"] == "${{ needs.published.outputs.run }}"
     assert dev["with"]["allow_superseded"] == "${{ github.event_name == 'workflow_run' }}"
-
-
-def _load_tool(name: str) -> ModuleType:
-    specification = importlib.util.spec_from_file_location(
-        f"{name}_for_workflows", _TOOLS / f"{name}.py"
-    )
-    assert specification is not None
-    assert specification.loader is not None
-    module = importlib.util.module_from_spec(specification)
-    sys.modules[f"{name}_for_workflows"] = module
-    specification.loader.exec_module(module)
-    return module

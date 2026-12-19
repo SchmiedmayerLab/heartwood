@@ -9,35 +9,22 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import importlib
 import json
 import subprocess
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
 import yaml
+
+publish_images = importlib.import_module("publish_images")
 
 _TOOLS = Path(__file__).resolve().parents[2] / "tools"
 _CHART = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
 _COMMIT = "0123456789abcdef0123456789abcdef01234567"
 _REGISTRY = "ghcr.io/example-owner"
 _BRANCH = "refs/heads/branch-image-publishing"
-
-
-def _load() -> ModuleType:
-    specification = importlib.util.spec_from_file_location(
-        "publish_images", _TOOLS / "publish_images.py"
-    )
-    assert specification is not None
-    assert specification.loader is not None
-    module = importlib.util.module_from_spec(specification)
-    specification.loader.exec_module(module)
-    return module
-
-
-publish_images = _load()
 
 
 def _digest(index: int) -> str:
