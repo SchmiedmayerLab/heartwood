@@ -9,6 +9,11 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { requestPath } from "../test/projectionFixture";
+import {
+  attemptWindowMilliseconds,
+  beginAutomaticSignIn,
+  recordSignOut,
+} from "./automaticSignIn";
 import { ConsoleEntry } from "./ConsoleEntry";
 import { followSystemTheme } from "./systemTheme";
 
@@ -65,23 +70,141 @@ const mockFetch = (...answers: Array<Response | Error>) => {
   return fetchMock;
 };
 
+// The browser's navigation, which jsdom does not perform.
+const stubNavigation = (search = "") => {
+  const assign = vi.fn();
+  vi.stubGlobal("location", { assign, search });
+  return assign;
+};
+
 afterEach(() => {
   installation.deployment = { commit: null, preview: false };
   vi.unstubAllGlobals();
+  window.localStorage.clear();
+  window.sessionStorage.clear();
+  vi.restoreAllMocks();
   window.history.replaceState(null, "", "/");
 });
 
 describe("ConsoleEntry", () => {
-  it("offers the sign-in when the console has no session", async () => {
+  it("goes straight to the sign-in when the console has no session", async () => {
+    const assign = stubNavigation();
+    mockFetch(answer(401, { error: "not signed in" }));
+    render(<ConsoleEntry />);
+    await vi.waitFor(() =>
+      expect(assign).toHaveBeenCalledWith("/oauth/sign-in"),
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Opening the sign-in.",
+    );
+    expect(screen.queryByRole("heading", { name: "Not Signed In" })).toBeNull();
+  });
+
+  it("stays signed out after a sign-out in this browser", async () => {
+    const assign = stubNavigation();
+    recordSignOut();
     mockFetch(answer(401, { error: "not signed in" }));
     render(<ConsoleEntry />);
     const link = await screen.findByRole("link", { name: "Sign in" });
     expect(link).toHaveAttribute("href", "/oauth/sign-in");
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("does not repeat an automatic sign-in that returned without a session", async () => {
+    const assign = stubNavigation();
+    mockFetch(answer(401, {}));
+    const first = render(<ConsoleEntry />);
+    await vi.waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    first.unmount();
+    // The sign-in came back to the page, but the browser kept no session.
+    mockFetch(answer(401, {}));
+    render(<ConsoleEntry />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The sign-in did not complete. Sign in again to continue.",
+    );
+    expect(screen.getByRole("link", { name: "Sign in" })).toBeVisible();
+    expect(assign).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts no sign-in by itself when it cannot record the attempt", async () => {
+    const assign = stubNavigation();
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage is blocked");
+    });
+    mockFetch(answer(401, {}));
+    render(<ConsoleEntry />);
+    expect(await screen.findByRole("link", { name: "Sign in" })).toBeVisible();
+    expect(assign).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+
+  it("never starts a sign-in after the callback reported a failed one", async () => {
+    const assign = stubNavigation("?sign-in=failed");
+    mockFetch(answer(401, {}));
+    render(<ConsoleEntry />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The sign-in did not complete.",
+    );
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("starts no sign-in when the provider is unavailable", async () => {
+    const assign = stubNavigation("?sign-in=unavailable");
+    mockFetch(answer(401, {}));
+    render(<ConsoleEntry />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The identity provider could not be reached.",
+    );
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("words the sign-in for an institution's identity provider", async () => {
+    installation.deployment = {
+      commit: null,
+      preview: false,
+      identity_provider: true,
+    };
+    recordSignOut();
+    mockFetch(answer(401, {}));
+    const signedOut = render(<ConsoleEntry />);
+    expect(
+      await screen.findByText("Sign in with your institution's account."),
+    ).toBeVisible();
+    signedOut.unmount();
+    mockFetch(answer(200, { name: null, csrf_token: "csrf-1" }));
+    render(<ConsoleEntry />);
+    expect(
+      await screen.findByText(
+        /Sign in again to confirm it with your institution\./,
+      ),
+    ).toBeVisible();
+    expect(document.body).not.toHaveTextContent("password");
+  });
+
+  it("words the sign-in for local accounts with their password", async () => {
+    installation.deployment = {
+      commit: null,
+      preview: false,
+      identity_provider: false,
+    };
+    recordSignOut();
+    mockFetch(answer(401, {}));
+    const signedOut = render(<ConsoleEntry />);
+    expect(
+      await screen.findByText("Sign in with your platform account."),
+    ).toBeVisible();
+    signedOut.unmount();
+    mockFetch(answer(200, { name: null, csrf_token: "csrf-1" }));
+    render(<ConsoleEntry />);
+    expect(
+      await screen.findByText(/Sign in again to enter your password\./),
+    ).toBeVisible();
   });
 
   it("shows a development preview with its commit, also without a sign-in", async () => {
     const commit = "0123456789abcdef0123456789abcdef01234567";
     installation.deployment = { commit, preview: true };
+    recordSignOut();
     mockFetch(answer(401, { error: "not signed in" }));
     render(<ConsoleEntry />);
     const note = await screen.findByRole("note");
@@ -95,6 +218,7 @@ describe("ConsoleEntry", () => {
       commit: "0123456789abcdef0123456789abcdef01234567",
       preview: false,
     };
+    recordSignOut();
     mockFetch(answer(401, {}));
     const first = render(<ConsoleEntry />);
     await screen.findByRole("link", { name: "Sign in" });
@@ -109,6 +233,7 @@ describe("ConsoleEntry", () => {
 
   it("shows a preview without a commit when the installation names none", async () => {
     installation.deployment = { commit: null, preview: true };
+    recordSignOut();
     mockFetch(answer(401, {}));
     render(<ConsoleEntry />);
     const note = await screen.findByRole("note");
@@ -127,6 +252,7 @@ describe("ConsoleEntry", () => {
   });
 
   it("shows the signed-in person with sign-out and a fresh sign-in", async () => {
+    recordSignOut();
     const fetchMock = mockFetch(
       answer(200, { name: "Synthetic Researcher", csrf_token: "csrf-1" }),
       answer(200, { signed_out: true }),
@@ -153,12 +279,19 @@ describe("ConsoleEntry", () => {
         expect.anything(),
       );
     });
+    // A session clears an earlier sign-out of this browser.
+    expect(
+      window.localStorage.getItem("heartwood-console-signed-out"),
+    ).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     expect(
       await screen.findByText(
         "You signed out of the console and of your session gateways.",
       ),
     ).toBeVisible();
+    expect(window.localStorage.getItem("heartwood-console-signed-out")).toBe(
+      "1",
+    );
     // The heading takes the focus in an effect after the signed-out page renders.
     await vi.waitFor(() =>
       expect(
@@ -243,11 +376,36 @@ describe("ConsoleEntry", () => {
   });
 
   it("reports a console that answers with an error", async () => {
+    const assign = stubNavigation();
     mockFetch(answer(503, { error: "the identity provider is unavailable" }));
     render(<ConsoleEntry />);
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "The Console Is Unavailable",
     );
+    expect(assign).not.toHaveBeenCalled();
+  });
+});
+
+describe("beginAutomaticSignIn", () => {
+  it("allows one automatic sign-in of a tab within the window", () => {
+    expect(beginAutomaticSignIn(1_000_000)).toBe("started");
+    expect(beginAutomaticSignIn(1_000_001)).toBe("repeated");
+    // A clock that moved back also counts as within the window.
+    expect(beginAutomaticSignIn(999_000)).toBe("repeated");
+    expect(beginAutomaticSignIn(1_000_000 + attemptWindowMilliseconds)).toBe(
+      "started",
+    );
+  });
+
+  it("starts nothing after a sign-out until the next session", () => {
+    recordSignOut();
+    expect(beginAutomaticSignIn()).toBe("signed-out");
+  });
+
+  it("reports storage that keeps no attempt", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => undefined);
+    expect(beginAutomaticSignIn()).toBe("unavailable");
+    vi.restoreAllMocks();
   });
 });
 

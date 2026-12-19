@@ -151,6 +151,7 @@ def build(settings: Settings) -> ASGIApp:
         static_directory=settings.static_directory,
         commit=settings.deployment.commit or None,
         preview=settings.deployment.preview,
+        identity_provider=settings.identity_provider is not None,
     )
 
 

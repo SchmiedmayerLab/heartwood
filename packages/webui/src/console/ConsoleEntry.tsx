@@ -9,6 +9,11 @@
 import { Button } from "@schmiedmayerlab/grove-design-system/components/Button";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HeartwoodMark } from "../components/HeartwoodMark";
+import {
+  beginAutomaticSignIn,
+  recordSignIn,
+  recordSignOut,
+} from "./automaticSignIn";
 import { ConsoleAdministration } from "./ConsoleAdministration";
 import { ConsoleProjects } from "./ConsoleProjects";
 
@@ -23,6 +28,7 @@ interface Notice {
 
 type ConsoleState =
   | { kind: "loading" }
+  | { kind: "redirecting" }
   | { kind: "signed-out"; notice: Notice | null }
   | {
       kind: "signed-in";
@@ -43,13 +49,25 @@ const callbackNotices: Record<string, Notice> = {
   },
 };
 
-/** Read and remove the outcome that the sign-in callback adds to the address. */
-const takeCallbackNotice = (): Notice | null => {
+// An automatic sign-in of this tab came back without a session, so the page waits.
+const repeatedNotice: Notice = {
+  tone: "warning",
+  text: "The sign-in did not complete. Sign in again to continue.",
+};
+
+/**
+ * Read and remove the outcome that the sign-in callback adds to the address. A page
+ * with an outcome never starts a sign-in by itself, so a failed one cannot repeat.
+ */
+const takeCallbackOutcome = (): {
+  returned: boolean;
+  notice: Notice | null;
+} => {
   const parameters = new URLSearchParams(window.location.search);
   const outcome = parameters.get("sign-in");
-  if (outcome === null) return null;
+  if (outcome === null) return { returned: false, notice: null };
   window.history.replaceState(null, "", "/");
-  return callbackNotices[outcome] ?? null;
+  return { returned: true, notice: callbackNotices[outcome] ?? null };
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -70,6 +88,8 @@ const readJson = async (
 interface Deployment {
   commit: string | null;
   preview: boolean;
+  // Whether Keycloak delegates sign-in to an institution's identity provider.
+  identityProvider: boolean | null;
 }
 
 /** Ask once for the installation's commit and whether it is a development preview. */
@@ -93,6 +113,10 @@ const useDeployment = (): Deployment | null => {
                 body.commit
               : null,
             preview: body.preview === true,
+            identityProvider:
+              typeof body.identity_provider === "boolean" ?
+                body.identity_provider
+              : null,
           });
       } catch {
         // Without an answer the page shows nothing about the installation.
@@ -125,7 +149,7 @@ export const ConsoleEntry = () => {
   }, [signedOutBySignOut, state.kind]);
 
   useEffect(() => {
-    const notice = takeCallbackNotice();
+    const callback = takeCallbackOutcome();
     const subscription = { active: true };
     void (async () => {
       let next: ConsoleState;
@@ -136,20 +160,32 @@ export const ConsoleEntry = () => {
         });
         const body = await readJson(response);
         if (response.ok && typeof body.csrf_token === "string") {
+          recordSignIn();
           next = {
             kind: "signed-in",
             name: typeof body.name === "string" ? body.name : null,
             csrfToken: body.csrf_token,
           };
+        } else if (response.status === 401 && callback.returned) {
+          next = { kind: "signed-out", notice: callback.notice };
         } else if (response.status === 401) {
-          next = { kind: "signed-out", notice };
+          const automatic = beginAutomaticSignIn();
+          next =
+            automatic === "started" ?
+              { kind: "redirecting" }
+            : {
+                kind: "signed-out",
+                notice: automatic === "repeated" ? repeatedNotice : null,
+              };
         } else {
           next = { kind: "unavailable" };
         }
       } catch {
         next = { kind: "unavailable" };
       }
-      if (subscription.active) setState(next);
+      if (!subscription.active) return;
+      setState(next);
+      if (next.kind === "redirecting") window.location.assign(signInPath);
     })();
     return () => {
       subscription.active = false;
@@ -188,6 +224,7 @@ export const ConsoleEntry = () => {
       const endSession =
         typeof body.end_session_url === "string" ? body.end_session_url : null;
       if (body.signed_out === true) {
+        recordSignOut();
         setSignedOutBySignOut(true);
         setState({
           kind: "signed-out",
@@ -201,6 +238,7 @@ export const ConsoleEntry = () => {
         (response.ok || response.status === 503)
       ) {
         const redirect = response.ok ? endSession : null;
+        recordSignOut();
         providerRedirectRef.current = redirect;
         setSignedOutBySignOut(true);
         setState({
@@ -262,6 +300,11 @@ export const ConsoleEntry = () => {
           Checking your sign-in.
         </p>
       )}
+      {state.kind === "redirecting" && (
+        <p className="console-entry-text" role="status">
+          Opening the sign-in.
+        </p>
+      )}
       {state.kind === "unavailable" && (
         <section className="console-entry-section" role="alert">
           <h2>The Console Is Unavailable</h2>
@@ -293,7 +336,11 @@ export const ConsoleEntry = () => {
             </p>
           )}
           <p className="console-entry-text">
-            Sign in with your platform account.
+            {deployment?.identityProvider === true ?
+              "Sign in with your institution's account."
+            : deployment?.identityProvider === false ?
+              "Sign in with your platform account."
+            : "Sign in to continue."}
           </p>
           <div className="console-entry-actions">
             <Button asChild>
@@ -339,7 +386,12 @@ export const ConsoleEntry = () => {
           </div>
           <p className="console-entry-hint">
             Decisions on requests and administrator changes need a recent
-            sign-in. Sign in again to enter your password.
+            sign-in.
+            {deployment?.identityProvider === true ?
+              " Sign in again to confirm it with your institution."
+            : deployment?.identityProvider === false ?
+              " Sign in again to enter your password."
+            : null}
           </p>
         </section>
       )}

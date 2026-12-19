@@ -277,6 +277,7 @@ def _console(
         static_directory=static,
         commit=commit,
         preview=preview,
+        identity_provider=brokered_max_age is not None,
     )
     return Console(
         keycloak,
@@ -391,11 +392,18 @@ def test_the_deployment_is_reported_without_a_sign_in(tmp_path: Path) -> None:
     with _console(tmp_path / "preview", commit=commit, preview=True).client as client:
         answer = client.get("/api/deployment")
         assert answer.status_code == 200
-        assert answer.json() == {"commit": commit, "preview": True}
+        assert answer.json() == {"commit": commit, "preview": True, "identity_provider": False}
         assert answer.headers["cache-control"] == "no-store"
         assert client.post("/api/deployment").status_code == 405
     with _console(tmp_path / "unknown").client as client:
-        assert client.get("/api/deployment").json() == {"commit": None, "preview": False}
+        assert client.get("/api/deployment").json() == {
+            "commit": None,
+            "preview": False,
+            "identity_provider": False,
+        }
+    # The page words a recent sign-in for an institution's provider without a password.
+    with _console(tmp_path / "brokered", brokered_max_age=300).client as client:
+        assert client.get("/api/deployment").json()["identity_provider"] is True
 
 
 def test_a_second_callback_replaces_the_browsers_session(console: Console) -> None:

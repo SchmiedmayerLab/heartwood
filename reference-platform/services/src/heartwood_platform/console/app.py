@@ -8,16 +8,16 @@
 
 Documents and static assets load without the session cookie and carry no data; the page
 asks ``GET /api/session`` for the sign-in. ``GET /api/deployment`` answers without a
-sign-in with the commit that the installation runs and whether it is a development
-preview. The session cookie is ``SameSite=Strict``, and
-every state-changing request with it also needs the console's ``Origin``, a JSON body and
-the session's CSRF token, because pages of sibling hosts on the same site still send
-such a cookie. The command line client sends a bearer token whose audience is only the
-console, which the console exchanges like a session's token and forwards with the
-interface ``cli`` for the control service's journal. The console API forwards
-the person's projects and sessions, decisions, platform operations and the list of waiting
-requests to the control service, which authorizes every call; the console adds no rule of
-its own.
+sign-in with the commit that the installation runs, whether it is a development preview
+and whether Keycloak delegates sign-in to an identity provider. The session cookie is
+``SameSite=Strict``, and every state-changing request with it also needs the console's
+``Origin``, a JSON body and the session's CSRF token, because pages of sibling hosts on
+the same site still send such a cookie. The command line client sends a bearer token
+whose audience is only the console, which the console exchanges like a session's token
+and forwards with the interface ``cli`` for the control service's journal. The console
+API forwards the person's projects and sessions, decisions, platform operations and the
+list of waiting requests to the control service, which authorizes every call; the
+console adds no rule of its own.
 """
 
 from __future__ import annotations
@@ -136,6 +136,7 @@ def create_app(
     static_directory: Path,
     commit: str | None = None,
     preview: bool = False,
+    identity_provider: bool = False,
 ) -> ASGIApp:
     """Build the console for ``origin``, forwarding the console API to ``control``.
 
@@ -144,7 +145,8 @@ def create_app(
     Keycloak's end-session request, to which a browser goes when the console holds no
     session to end. ``static_directory`` holds the built console page and its assets.
     ``commit`` is the commit whose published images the installation runs, and ``preview``
-    whether the installation is a development preview; both are public.
+    whether the installation is a development preview, and ``identity_provider`` whether
+    Keycloak delegates every sign-in to an identity provider; all three are public.
     """
     fresh_sign_in_url = f"{origin}{SIGN_IN_PATH}?fresh=1"
 
@@ -164,7 +166,9 @@ def create_app(
         return json_response({"status": "ok"})
 
     def deployment(_: Request) -> Response:
-        return json_response({"commit": commit, "preview": preview})
+        return json_response(
+            {"commit": commit, "preview": preview, "identity_provider": identity_provider}
+        )
 
     def document(_: Request) -> Response:
         return FileResponse(static_directory / _DOCUMENT, headers={"cache-control": "no-cache"})
