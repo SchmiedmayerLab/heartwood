@@ -206,15 +206,16 @@ def test_an_old_sign_in_is_refused_until_a_fresh_one(cluster: Cluster, pod: str)
     bound = _bound(cluster)
     browser = Browser(cluster, pod, "researcher-one")
     _served(browser)
+    waiting = _waiting_request(cluster, pod)
+    decision = f"/api/requests/{waiting}/decision"
+    # A command line token of the administrator, taken before the bound passes.
+    device = device_sign_in(cluster, pod, username="researcher-one", scope="openid svc-console")
+    # The bound runs from this sign-in, so the slower steps above come before it.
     console.sign_in(browser)
     status, answer = console.change(
         browser, "/api/operations", console.review(browser, _ALLOCATION), csrf=console.csrf(browser)
     )
     assert status == 200, answer
-    waiting = _waiting_request(cluster, pod)
-    decision = f"/api/requests/{waiting}/decision"
-    # A command line token of the administrator, taken before the bound passes.
-    device = device_sign_in(cluster, pod, username="researcher-one", scope="openid svc-console")
     confirmation = console.review(browser, _ALLOCATION)
     time.sleep(bound + 2)
     status, answer = console.change(
