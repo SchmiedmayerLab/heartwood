@@ -222,7 +222,6 @@ The platform is registered at the provider as a [relying party](../documentation
 The provider's `sub` identifies a person's account in the realm, so a subject that changes, such as a pairwise subject after a change of the redirect URI's host, gives the person a new account.
 
 The client secret stays out of the chart values: the operator creates the Secret before the installation, with a command that reads the secret without showing it and writes it without a trailing newline.
-On GKE, `gke_deployment.py deploy --provider-client-secret SECRET` creates it from Secret Manager in the run that creates the cluster, as [Identity Provider Client Secret](infrastructure/gke/README.md#identity-provider-client-secret) describes.
 
 ```bash
 printf 'Client secret: '; stty -echo; IFS= read -r secret; stty echo; printf '\n'
@@ -230,6 +229,8 @@ printf '%s' "${secret}" | kubectl --namespace heartwood-platform create secret g
   --from-file=client-secret=/dev/stdin
 unset secret
 ```
+
+On GKE, `gke_deployment.py deploy --provider-client-secret SECRET` creates it from Secret Manager in the run that creates the cluster, as [Identity Provider Client Secret](infrastructure/gke/README.md#identity-provider-client-secret) describes.
 
 Keycloak reads the secret from its file vault (`KC_VAULT=file`) at each use, so the secret is in no chart value, Helm release, ConfigMap, realm file or Keycloak database row.
 The Keycloak pod mounts the Secret and does not start without it.

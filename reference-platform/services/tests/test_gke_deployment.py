@@ -1131,11 +1131,13 @@ def test_a_first_deploy_writes_the_client_secret_from_secret_manager(tmp_path: P
     assert _flag(cloud.calls[read], "secret") == _SECRET_ID
     # The value reaches kubectl only on its standard input, and no output names it.
     assert len(cloud.inputs) == 1
+    sent = json.loads(cloud.inputs[0])["data"]["client-secret"]
+    assert base64.b64decode(sent).decode() == _CLIENT_SECRET
+    assert not any(_CLIENT_SECRET in item or sent in item for call in cloud.calls for item in call)
     assert (
-        _CLIENT_SECRET
-        in base64.b64decode(json.loads(cloud.inputs[0])["data"]["client-secret"]).decode()
+        f"Secret synthetic-sign-in: written from the secret {_SECRET_ID} in Secret Manager."
+        in lines
     )
-    assert not any(_CLIENT_SECRET in item for call in cloud.calls for item in call)
     assert not any(_CLIENT_SECRET in line for line in lines)
 
 

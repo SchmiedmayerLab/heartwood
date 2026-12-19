@@ -1253,6 +1253,12 @@ def test_malformed_json_ends_with_a_message_and_the_status_line() -> None:
     assert lines[-1] == "Nothing changed; the spend limit was not checked."
 
 
+def test_a_command_receives_its_text_input_and_otherwise_an_empty_input() -> None:
+    echo = [sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read())"]
+    assert gke_project.run_command(echo, "synthetic input").stdout == "synthetic input"
+    assert gke_project.run_command(echo).stdout == ""
+
+
 def test_a_missing_command_is_reported_without_a_traceback() -> None:
     result = gke_project.run_command(["heartwood-command-that-does-not-exist"])
 

@@ -1749,7 +1749,8 @@ class Deployment:
         )
         result = self.feed(arguments, json.dumps(document))
         if result.returncode != 0:
-            # An error should not name the value, but none is shown if it did.
+            # kubectl's error does not quote the manifest; the value and its encoding are
+            # removed in case it does.
             detail = result.stderr.replace(encoded, "[hidden]").replace(value, "[hidden]")
             raise SetupError(f"kubectl apply of the Secret {name} failed: {detail.strip()}")
         self.out(
@@ -1831,6 +1832,11 @@ class Deployment:
                 self.out(f"  {actions} {change.get('address', '')}")
             action = "install or upgrade" if release_changes else "unchanged"
             self.out(f"Helm release {RELEASE}: {action}.")
+            if client_secret is not None:
+                self.out(
+                    f"Secret {_client_secret_name(rendered)}: written from the secret "
+                    f"{options.provider_client_secret} in Secret Manager."
+                )
             if backup:
                 self.out(
                     f"Restore: the volume claims, the Secrets and the realm file of the backup "
