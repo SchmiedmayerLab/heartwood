@@ -50,16 +50,23 @@ _ISSUER = "https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/hea
 _POSTGRESQL = "registry.example.test/postgres@sha256:" + "1" * 64
 _PLATFORM, _SESSIONS = "heartwood-platform", "heartwood-sessions"
 _SERVICES_IMAGE = "registry.example.test/services@sha256:" + "0" * 64
-# The outputs of the OpenTofu configuration.
-_OUTPUTS = (
-    "cluster_name",
-    "cluster_location",
-    "system_node_pool",
-    "gateway_address",
-    "pod_address_range",
-    "pod_pids_limit",
-    "dns01_service_account",
-)
+# The outputs of a state that holds only the backup plan: those that follow from the
+# cluster and its network have no value.
+_PLAN_ONLY_OUTPUTS = {
+    **dict.fromkeys(
+        [
+            "cluster_name",
+            "cluster_location",
+            "workload_pool",
+            "system_node_pool",
+            "gpu_node_pool",
+            "pod_address_range",
+            "gateway_address",
+        ]
+    ),
+    "pod_pids_limit": 4096,
+    "dns01_service_account": "",
+}
 _CLAIMS = {
     (_PLATFORM, "data-heartwood-control-0"),
     (_PLATFORM, "data-postgresql-0"),
@@ -343,13 +350,8 @@ class BackupCloud(FakeCloud):
             self.plan_in_state = False
             return _ok()
         if command == "output" and self.plan_in_state and not self.applied:
-            # A state that holds only the backup plan lists every output with the value null.
-            return _ok(json.dumps({name: {"value": None} for name in _OUTPUTS}))
-        if command == "import":
-            # The command changes the state at once, before any question.
-            assert arguments[-2:] == [gke_deployment.PLAN_RESOURCE, _PLAN]
-            self.plan_in_state = True
-            return _ok()
+            outputs = {name: {"value": value} for name, value in _PLAN_ONLY_OUTPUTS.items()}
+            return _ok(json.dumps(outputs))
         if command == "plan":
             result = super()._tofu(arguments)
             if kept := self.planned.get("kept_backup_plan"):
@@ -381,7 +383,8 @@ class BackupCloud(FakeCloud):
             actions = ["create"] if self._backup_requested() else ["delete"]
         change: dict[str, Any] = {"actions": actions}
         if self._importing():
-            change = {"actions": ["no-op"], "importing": {"id": _PLAN}}
+            # The import also adds the label that the provider sets on what it manages.
+            change = {"actions": ["update"], "importing": {"id": _PLAN}}
         if self._backup_requested() or self.plan_in_state:
             resource = {"type": "google_gke_backup_backup_plan", "values": {"name": _CLUSTER}}
             if self._backup_requested():
@@ -923,7 +926,7 @@ def test_a_kept_plan_is_taken_into_the_state_and_its_schedule_continues(tmp_path
     assert status == 0
     imported = f"The backup plan {_PLAN} exists, and the OpenTofu plan imports it into the state."
     assert imported in lines
-    assert f"  import {gke_deployment.PLAN_RESOURCE}" in lines
+    assert f"  import/update {gke_deployment.PLAN_RESOURCE}" in lines
     assert cloud.variables["kept_backup_plan"] == _PLAN
     assert cloud.plan_in_state
     assert cloud.api.plans[_PLAN]["backupSchedule"]["paused"] is False
@@ -944,7 +947,7 @@ def test_a_declined_restore_leaves_the_opentofu_state_as_it_was(tmp_path: Path) 
     assert "Stopped; nothing changed." in lines
     assert not cloud.plan_in_state
     # The plan before the question shows the import, which only the apply performs.
-    assert f"  import {gke_deployment.PLAN_RESOURCE}" in lines
+    assert f"  import/update {gke_deployment.PLAN_RESOURCE}" in lines
     assert cloud.planned["kept_backup_plan"] == _PLAN
     assert [call.split()[1] for call in cloud.commands("tofu")] == [
         "init",
