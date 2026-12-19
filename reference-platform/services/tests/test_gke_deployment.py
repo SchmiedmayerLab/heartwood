@@ -15,7 +15,6 @@ import signal
 import socket
 import ssl
 import subprocess
-import sys
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,6 +25,7 @@ import yaml
 
 gke_deployment = importlib.import_module("gke_deployment")
 gke_project = importlib.import_module("gke_project")
+publish_images = importlib.import_module("publish_images")
 
 _TOOLS = Path(__file__).resolve().parents[2] / "tools"
 _PROJECT = "synthetic-project"
@@ -2876,7 +2876,6 @@ def test_the_fingerprint_follows_the_files_a_rollout_leaves_as_they_are(
 
 
 def _record() -> dict[str, Any]:
-    publish = sys.modules["publish_images"]
     return {
         "commit": "f" * 40,
         "images": {
@@ -2885,7 +2884,7 @@ def _record() -> dict[str, Any]:
                 "tag": "sha-" + "f" * 40,
                 "digest": "sha256:" + f"{index + 1:x}" * 64,
             }
-            for index, name in enumerate(publish.IMAGES)
+            for index, name in enumerate(publish_images.IMAGES)
         },
         "worker_interpreter": "/opt/heartwood/python/bin/python3.12",
     }

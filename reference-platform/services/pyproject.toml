@@ -72,5 +72,5 @@ exclude = ["^\\.\\./tests/gateway/"]
 minversion = "8.0"
 addopts = "-ra --strict-markers --strict-config --import-mode=importlib"
 testpaths = ["tests"]
-# Lets the tests import their helper modules.
+# Lets the tests import their helper modules and the tools.
 pythonpath = ["tests", "../tests/cluster", "../tools"]
