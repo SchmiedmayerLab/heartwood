@@ -168,6 +168,12 @@ _REQUIRED_ACTIONS = {
 }
 
 
+def test_a_provider_keeps_the_heartwood_themes(brokered: list[dict[str, Any]]) -> None:
+    # Keycloak's error pages of a failed or conflicting sign-in show the platform's look.
+    realm = _realm(brokered)
+    assert (realm["loginTheme"], realm["emailTheme"]) == ("heartwood", "heartwood")
+
+
 def test_a_provider_disables_every_required_action(brokered: list[dict[str, Any]]) -> None:
     actions = _realm(brokered)["requiredActions"]
     assert {action["alias"] for action in actions} == _REQUIRED_ACTIONS

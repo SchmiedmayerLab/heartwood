@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from collections.abc import Iterator
 from typing import Any
 from urllib.parse import urlencode
@@ -168,3 +169,17 @@ def test_control_client_receives_an_administration_token_for_its_realm(cluster: 
     assert claims["iss"] == f"{_KEYCLOAK}/realms/heartwood"
     assert f"{_KEYCLOAK}/admin/realms/heartwood" in claims["aud"]
     assert "kc-admin-api" in claims["scope"].split()
+
+
+def test_keycloak_pages_show_the_heartwood_theme(cluster: Cluster) -> None:
+    # The device sign-in page is public; its stylesheet and script are the theme's own.
+    page = _curl(cluster, f"{_KEYCLOAK}/realms/heartwood/device")
+    assert '<main class="console-entry">' in page
+    stylesheet = re.search(
+        r'href="(/resources/[^"]+/login/heartwood/css/theme-[0-9a-f]{12}\.css)"', page
+    )
+    script = re.search(r'src="(/resources/[^"]+/login/heartwood/js/theme-[0-9a-f]{12}\.js)"', page)
+    assert stylesheet is not None, page
+    assert script is not None, page
+    assert ".console-entry" in _curl(cluster, f"{_KEYCLOAK}{stylesheet[1]}")
+    assert "prefers-color-scheme" in _curl(cluster, f"{_KEYCLOAK}{script[1]}")

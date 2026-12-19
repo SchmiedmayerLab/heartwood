@@ -1,0 +1,95 @@
+/*
+ * This source file is part of the Heartwood open-source project
+ *
+ * SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+/* The stylesheet of the Keycloak login theme: the console's Grove styles, tokens and page
+   frame, with the utilities that the theme's templates and theme.properties name. */
+@import "tailwindcss" source(none);
+@import "@schmiedmayerlab/grove-design-system/tailwind.css";
+@import "@schmiedmayerlab/grove-design-system/base.css";
+@import "../foundation.css";
+@import "../console/console.css";
+
+@source "../../../../reference-platform/chart/heartwood-platform/files/keycloak-theme/login";
+
+.console-entry-section a:not([class]),
+.heartwood-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.console-entry-section a:not([class]):focus-visible,
+.heartwood-link:focus-visible {
+  outline: 2px solid var(--color-ring);
+  outline-offset: 2px;
+}
+
+.console-entry-notice-warning a:not([class]) {
+  color: inherit;
+}
+
+/* Forms: the fields of the console's change forms. */
+.heartwood-form {
+  display: grid;
+  gap: 16px;
+  max-width: 24rem;
+}
+
+.heartwood-field {
+  display: grid;
+  gap: 8px;
+}
+
+.heartwood-field-error {
+  color: var(--color-destructive-foreground);
+  font-size: 0.875rem;
+}
+
+.heartwood-form-options {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.875rem;
+}
+
+.heartwood-form-options label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.heartwood-form .console-entry-actions,
+.heartwood-form .console-entry-notice {
+  margin: 0;
+}
+
+.heartwood-code-input {
+  font-family: SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.heartwood-list {
+  display: grid;
+  gap: 4px;
+  margin: 0 0 12px;
+  padding-left: 20px;
+  list-style: disc;
+  line-height: 1.5;
+}
+
+/* Text of the base theme's pages that the theme does not replace. */
+.console-entry-section .instruction,
+.console-entry-section > p:not([class]) {
+  margin: 0 0 12px;
+  line-height: 1.5;
+}

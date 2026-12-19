@@ -108,6 +108,13 @@ A `keycloak.url` with another host name needs a listener certificate for that na
 With a `keycloak.url`, the control service writes `provider_url` with Keycloak's in-cluster address `https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/heartwood` into each gateway's `[identity]` table, so a gateway reads discovery, tokens and keys there with the platform CA and sends the browser to the public issuer.
 The other platform services call Keycloak at its in-cluster address in any case and compare only the issuer.
 
+Keycloak's pages and emails use the Heartwood login and email themes, which give them the platform console's look in the system's light or dark appearance.
+The themes are the files under `files/keycloak-theme`, which the ConfigMap `keycloak-theme` mounts at `/opt/keycloak/themes/heartwood` in the upstream Keycloak image, and the realm import sets them as the realm's `loginTheme` and `emailTheme`.
+The login theme replaces Keycloak's page frame and the pages of its sign-in, device sign-in, consent, sign-out, error and information steps, and keeps Keycloak's other pages and messages, so error texts and other languages stay Keycloak's.
+Its stylesheet and script are built from the web interface package with `npm run keycloak-theme`, which names each file by a hash of its content, because Keycloak lets browsers cache theme files for 30 days under a path that changes only with its own version.
+A changed theme restarts Keycloak, which caches the theme's templates.
+Keycloak imports the realm only at its first start, so a realm that exists keeps Keycloak's own themes until an administrator sets `loginTheme` and `emailTheme` to `heartwood` through the admin API.
+
 ### Keycloak Realm
 
 The realm import creates the client scopes `svc-control`, `svc-data` and `svc-jobs`, each with one audience, and one scope `project-<id>` with the audience `hw-proj-<id>` for each project, an optional scope of `heartwood-cli`.
@@ -234,7 +241,7 @@ The console, the session gateways and the command line's device sign-in all use 
 Keycloak calls the provider's token, userinfo and key endpoints from its pod, so the cluster's egress needs to reach the provider.
 
 A person's first sign-in creates an account from the provider's claims, with the user name from `preferred_username`, or else the email address or the subject, and shows no form, also when the provider releases no email address or name.
-When another account has the same user name or email address, the sign-in ends on a Keycloak page that says that a user with that email address already exists and suggests linking it in the account management, which the platform does not offer; the operator then finds the account that the provider gave the same address.
+When another account has the same user name or email address, the sign-in ends on a Keycloak page that says that an account with that email address already exists and that an administrator can resolve the conflict; the operator then finds the account that the provider gave the same address.
 At each sign-in, Keycloak takes the names and the email address from the provider again; when the provider's address of a person changes to one that another account holds, that person's sign-in ends with an error until the other account changes.
 Every required action of the realm is disabled, so no account sets a password, a second factor, a profile value or an email address in Keycloak, also not through `kc_action` in an authorization request.
 Password attempts happen at the provider, which throttles them; Keycloak's brute-force detection covers the password form of a local account that [Restoring Access](#restoring-access) creates.
@@ -657,7 +664,7 @@ An invitation is valid for `control.invitations.lifetimeHours`, 72 by default.
 `invitation.revoke` with the `invitation` identifier revokes an open invitation of the project, for its owners and administrators, and `GET /v1/projects/{project}/invitations` lists the open ones to them with their identifier, role, `email_bound`, inviter and expiry, without codes or addresses.
 
 Keycloak imports the chart's `keycloak.verifyEmail` realm setting at first installation.
-With `true`, the realm needs an SMTP server, which the chart does not configure, to send verification mail.
+With `true`, the realm needs an SMTP server, which the chart does not configure, to send verification mail, which uses the Heartwood email theme of [Keycloak](#keycloak).
 On a realm with verification mail disabled, a user can redeem an invitation once an administrator has marked their address as verified.
 With an [institutional identity provider](#email-addresses), the address is the one that the provider released at the sign-in.
 

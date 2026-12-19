@@ -9,9 +9,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -24,6 +26,7 @@ from heartwood_platform.control.__main__ import Settings
 from heartwood_platform.control.keycloak import project_scope_representation
 
 _CHART = Path(__file__).resolve().parents[2] / "chart" / "heartwood-platform"
+_THEME = _CHART / "files" / "keycloak-theme"
 _DIGEST = re.compile(r"^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$")
 _TEMPLATE = ["helm", "template", "heartwood-platform", str(_CHART)]
 _TEMPLATE += ["--namespace", "heartwood-platform"]
@@ -502,6 +505,89 @@ def test_realm_import_holds_scopes_and_no_credential(objects: list[dict[str, Any
     # A command line token names only the audiences of its scopes, such as one project's
     # client, and no client of the default roles, which every gateway would refuse.
     assert clients["heartwood-cli"]["fullScopeAllowed"] is False
+
+
+def _theme_files(directory: Path) -> dict[str, str]:
+    return {
+        path.relative_to(directory).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_keycloak_shows_the_heartwood_themes_of_the_chart(objects: list[dict[str, Any]]) -> None:
+    realm = json.loads(
+        _named(objects, "ConfigMap", "keycloak-realm")["data"]["heartwood-realm.json"]
+    )
+    assert realm["loginTheme"] == "heartwood"
+    assert realm["emailTheme"] == "heartwood"
+    # Every file of the themes reaches Keycloak at its path in the theme directory.
+    data = _named(objects, "ConfigMap", "keycloak-theme")["data"]
+    pod = _named(objects, "Deployment", "keycloak")["spec"]["template"]["spec"]
+    (volume,) = [volume for volume in pod["volumes"] if volume["name"] == "theme"]
+    mounted = {item["path"]: data[item["key"]] for item in volume["configMap"]["items"]}
+    files = _theme_files(_THEME)
+    assert {"login/theme.properties", "email/theme.properties"} <= set(files)
+    assert mounted == {path: content.rstrip("\n") for path, content in files.items()}
+    # A ConfigMap holds at most 1 MiB.
+    assert sum(len(content.encode()) for content in data.values()) < 1024 * 1024
+    (container,) = pod["containers"]
+    (mount,) = [mount for mount in container["volumeMounts"] if mount["name"] == "theme"]
+    assert mount == {
+        "name": "theme",
+        "mountPath": "/opt/keycloak/themes/heartwood",
+        "readOnly": True,
+    }
+    # Keycloak runs in production mode, which caches themes and templates; no setting
+    # turns that off.
+    assert container["args"][0] == "start"
+    assert not [
+        variable for variable in container["env"] if variable["name"].startswith("KC_SPI_THEME")
+    ]
+
+
+def test_the_login_theme_names_its_files_by_their_content() -> None:
+    # Keycloak lets browsers keep a theme file for 30 days under a path that changes only
+    # with its version, so a changed stylesheet or script needs a new file name.
+    login = _THEME / "login"
+    lines = (login / "theme.properties").read_text().splitlines()
+    pairs = [line.partition("=") for line in lines if line and not line.startswith("#")]
+    properties = {key.strip(): value.strip() for key, _, value in pairs}
+    for key, directory in (("styles", "css"), ("scripts", "js")):
+        (name,) = properties[key].split()
+        content = (login / "resources" / name).read_bytes()
+        stem = name.removeprefix(f"{directory}/").rsplit(".", 1)[0]
+        assert stem == f"theme-{hashlib.sha256(content).hexdigest()[:12]}"
+        assert sorted(path.name for path in (login / "resources" / directory).iterdir()) == [
+            name.removeprefix(f"{directory}/")
+        ]
+
+
+def test_a_changed_theme_restarts_keycloak(tmp_path: Path) -> None:
+    # Keycloak caches the theme's templates until it restarts.
+    chart = tmp_path / "heartwood-platform"
+    shutil.copytree(_CHART, chart)
+    # The email theme has a file of the same name, which must not hide the change.
+    template = chart / "files" / "keycloak-theme" / "login" / "template.ftl"
+    template.write_text(template.read_text() + "<#-- changed -->\n")
+
+    def checksum(path: Path) -> str:
+        command = [path.as_posix() if part == str(_CHART) else part for part in _TEMPLATE]
+        output = subprocess.run(
+            [*command, "--values", str(path / "values-kind.yaml")],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        objects = [item for item in yaml.safe_load_all(output) if item is not None]
+        workload = _named(objects, "Deployment", "keycloak")["spec"]["template"]
+        annotation: str = workload["metadata"]["annotations"]["checksum/theme"]
+        return annotation
+
+    unchanged = checksum(_CHART)
+    # An upgrade without a change of the theme leaves Keycloak running.
+    assert checksum(_CHART) == unchanged
+    assert checksum(chart) != unchanged
 
 
 def test_the_realm_locks_out_guessing_and_grants_no_password_tokens(

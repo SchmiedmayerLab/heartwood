@@ -64,14 +64,14 @@ release, and the default scope lists below repeat that release's defaults.
 {{- end -}}
 {{- $consoleClient := include "heartwood.consoleClient" . | fromJson -}}
 {{- /* The platform console signs people in with the authorization code flow and PKCE, which Keycloak requires of it, and exchanges their tokens for the control service. */ -}}
-{{- $console := dict "clientId" $consoleClient.client_id "publicClient" false "secret" "${HEARTWOOD_CONSOLE_CLIENT_SECRET}" "standardFlowEnabled" true "directAccessGrantsEnabled" false "serviceAccountsEnabled" false "redirectUris" (list $consoleClient.redirect_uri) "attributes" (dict "standard.token.exchange.enabled" "true" "post.logout.redirect.uris" $consoleClient.post_logout_redirect_uri "pkce.code.challenge.method" "S256") "defaultClientScopes" $defaults "optionalClientScopes" (list "svc-control") -}}
+{{- $console := dict "clientId" $consoleClient.client_id "name" "Heartwood Console" "publicClient" false "secret" "${HEARTWOOD_CONSOLE_CLIENT_SECRET}" "standardFlowEnabled" true "directAccessGrantsEnabled" false "serviceAccountsEnabled" false "redirectUris" (list $consoleClient.redirect_uri) "attributes" (dict "standard.token.exchange.enabled" "true" "post.logout.redirect.uris" $consoleClient.post_logout_redirect_uri "pkce.code.challenge.method" "S256") "defaultClientScopes" $defaults "optionalClientScopes" (list "svc-control") -}}
 {{- /* With an identity provider, the console's tokens carry the administrators' realm role through an explicit scope mapping and no other role. */ -}}
 {{- if $provider -}}
 {{- $_ := set $console "fullScopeAllowed" false -}}
 {{- end -}}
 {{- $clients = append $clients $console -}}
 {{- /* The command line client signs in with the device authorization grant, for one project or, with svc-console, for the console. Without full scope, its tokens name only the audiences of the requested scopes, such as one project's client, and no client of the user's default roles, such as account. */ -}}
-{{- $clients = append $clients (dict "clientId" "heartwood-cli" "publicClient" true "fullScopeAllowed" false "standardFlowEnabled" false "directAccessGrantsEnabled" false "attributes" (dict "oauth2.device.authorization.grant.enabled" "true") "defaultClientScopes" $defaults "optionalClientScopes" (append $projectScopes "svc-console")) -}}
+{{- $clients = append $clients (dict "clientId" "heartwood-cli" "name" "Heartwood command line" "publicClient" true "fullScopeAllowed" false "standardFlowEnabled" false "directAccessGrantsEnabled" false "attributes" (dict "oauth2.device.authorization.grant.enabled" "true") "defaultClientScopes" $defaults "optionalClientScopes" (append $projectScopes "svc-console")) -}}
 {{- /*
 Keycloak creates the built-in client admin-cli of a new realm with the password grant
 unless the realm file lists it, and creates the other built-in clients either way, none
@@ -103,7 +103,8 @@ manage-clients, write only the protocol mapper types this attribute lists. The c
 service creates the scope of a project added later with its audience mapper.
 */ -}}
 {{- $realmAttributes := dict "allowedProtocolMapperTypesForClientAdministrators" "oidc-audience-mapper" -}}
-{{- $realm := merge (dict "realm" "heartwood" "enabled" true "attributes" $realmAttributes "verifyEmail" .Values.keycloak.verifyEmail "clientScopes" $scopes "defaultDefaultClientScopes" (list "role_list" "saml_organization" "AuthnContextClassRef" "profile" "email" "roles" "web-origins" "acr" "basic") "defaultOptionalClientScopes" (list "offline_access" "address" "phone" "microprofile-jwt" "organization") "clients" $clients "users" $users) $bruteForce -}}
+{{- /* The Heartwood themes of templates/keycloak.yaml give Keycloak's pages and emails the console's look. */ -}}
+{{- $realm := merge (dict "realm" "heartwood" "displayName" "Heartwood" "loginTheme" "heartwood" "emailTheme" "heartwood" "enabled" true "attributes" $realmAttributes "verifyEmail" .Values.keycloak.verifyEmail "clientScopes" $scopes "defaultDefaultClientScopes" (list "role_list" "saml_organization" "AuthnContextClassRef" "profile" "email" "roles" "web-origins" "acr" "basic") "defaultOptionalClientScopes" (list "offline_access" "address" "phone" "microprofile-jwt" "organization") "clients" $clients "users" $users) $bruteForce -}}
 {{- if $provider -}}
 {{- $realm = merge $realm (omit $provider "emailMapper") -}}
 {{- end -}}
