@@ -44,14 +44,20 @@ const outputs = [
 const unstyled = new Set(["heartwood-mark"]);
 const checkOnly = process.argv.includes("--check");
 
-/** The class list of a component's rendered root element. */
-const classes = (component, props = {}, ...children) => {
+const entities = { amp: "&", quot: '"', "#x27": "'", lt: "<", gt: ">" };
+
+/** The class list of a component's rendered root element, which must be `tag`. */
+const classes = (tag, component, props = {}, ...children) => {
   const markup = renderToStaticMarkup(
     createElement(component, props, ...children),
   );
-  const match = /^<[a-z]+[^>]* class="([^"]*)"/.exec(markup);
-  if (match === null) throw new Error(`${markup} has no class attribute.`);
-  return match[1].split(/\s+/).filter(Boolean);
+  const match = /^<([a-z]+)[^>]* class="([^"]*)"/.exec(markup);
+  if (match?.[1] !== tag)
+    throw new Error(`${markup} is no ${tag} element with a class attribute.`);
+  return match[2]
+    .replace(/&(amp|quot|#x27|lt|gt);/g, (_, name) => entities[name])
+    .split(/\s+/)
+    .filter(Boolean);
 };
 
 /** Replace the value of a `key = value` line of theme.properties. */
@@ -59,12 +65,12 @@ const setProperty = (text, key, value) => {
   const line = new RegExp(`^${key} ?=.*$`, "m");
   if (!line.test(text)) throw new Error(`theme.properties has no ${key} line.`);
   // The spaces around = keep each class name a separate word for the Tailwind scan.
-  return text.replace(line, value ? `${key} = ${value}` : `${key} =`);
+  return text.replace(line, () => (value ? `${key} = ${value}` : `${key} =`));
 };
 
 // The shared classes of both button variants form kcButtonClass; each variant adds its own.
-const primaryButton = classes(Button, {}, "x");
-const outlineButton = classes(Button, { variant: "outline" }, "x");
+const primaryButton = classes("button", Button, {}, "x");
+const outlineButton = classes("button", Button, { variant: "outline" }, "x");
 const sharedButton = primaryButton.filter((name) =>
   outlineButton.includes(name),
 );
@@ -76,8 +82,8 @@ const derived = {
   kcButtonDefaultClass: outlineButton.filter(
     (name) => !sharedButton.includes(name),
   ),
-  kcInputClass: classes(Input),
-  kcLabelClass: classes(Label, {}, "x"),
+  kcInputClass: classes("input", Input),
+  kcLabelClass: classes("label", Label, {}, "x"),
 };
 
 const committedProperties = await readFile(properties, "utf8");
@@ -117,35 +123,64 @@ for (const output of outputs) {
   expected.set(join(login, "resources", file), content);
   themeProperties = themeProperties.replace(
     new RegExp(`^${output.key}=.*$`, "m"),
-    `${output.key}=${file}`,
+    () => `${output.key}=${file}`,
   );
 }
 expected.set(properties, themeProperties);
 
 // Every class of the templates and of theme.properties needs a rule of the stylesheet,
-// so a renamed console class or a removed utility fails here.
+// so a removed utility or theme rule fails here. A console class needs its rule in
+// console.css and a use in ConsoleEntry.tsx, the console page whose frame and notices
+// the theme repeats, because theme.css names some of them in its own selectors.
 const named = new Set();
+const keys = new Set();
 for (const name of await readdir(login)) {
   if (!name.endsWith(".ftl")) continue;
   const template = await readFile(join(login, name), "utf8");
   for (const [, value] of template.matchAll(/class="([^"]*)"/g))
     for (const word of value.replace(/\$\{[^}]*\}/g, " ").split(/\s+/))
       if (word) named.add(word);
+  for (const [, key] of template.matchAll(/properties\.(kc\w+)/g))
+    keys.add(key);
 }
+// A property that a template names but theme.properties lacks renders as no class.
+const missingKeys = [...keys].filter(
+  (key) => !new RegExp(`^${key} ?=`, "m").test(themeProperties),
+);
+if (missingKeys.length > 0) {
+  console.error(
+    `The Keycloak theme's templates name properties that theme.properties lacks:\n  ${missingKeys.join("\n  ")}`,
+  );
+  process.exit(1);
+}
+const consoleStyles = await readFile(
+  join(packageDirectory, "src/console/console.css"),
+  "utf8",
+);
+const consolePage = await readFile(
+  join(packageDirectory, "src/console/ConsoleEntry.tsx"),
+  "utf8",
+);
+const word = (name) =>
+  `${name.replace(/[^a-zA-Z0-9_-]/g, (character) => `\\${character}`)}(?![a-zA-Z0-9_-])`;
 for (const [, value] of themeProperties.matchAll(/^kc\w* ?= ?(.*)$/gm))
   for (const word of value.split(/\s+/)) if (word) named.add(word);
 const escaped = (name) =>
   name.replace(/[^a-zA-Z0-9_-]/g, (character) => `\\${character}`);
-const undefinedClasses = [...named].filter(
-  (name) =>
-    !unstyled.has(name) &&
-    !new RegExp(`\\.${escaped(escaped(name))}(?![a-zA-Z0-9_\\\\-])`).test(
-      stylesheet,
-    ),
-);
+const undefinedClasses = [...named].filter((name) => {
+  if (unstyled.has(name)) return false;
+  if (name.startsWith("console-"))
+    return !(
+      new RegExp(`\\.${word(name)}`).test(consoleStyles) &&
+      new RegExp(`(?<![a-zA-Z0-9_-])${word(name)}`).test(consolePage)
+    );
+  return !new RegExp(`\\.${escaped(escaped(name))}(?![a-zA-Z0-9_\\\\-])`).test(
+    stylesheet,
+  );
+});
 if (undefinedClasses.length > 0) {
   console.error(
-    `The Keycloak theme names classes that its stylesheet does not define:\n  ${undefinedClasses.join("\n  ")}`,
+    `The Keycloak theme names classes that its stylesheet, or for a console class console.css and ConsoleEntry.tsx, do not define:\n  ${undefinedClasses.join("\n  ")}`,
   );
   process.exit(1);
 }
