@@ -19,16 +19,18 @@ HEARTWOOD_TURN_SECONDS set how long; by default 360 and 840 seconds, several idl
 limits. Both start together, so the two checks overlap, and the turn outlasts the idle
 stop of the first researcher's gateway after its streams close.
 
-In project other, a stop while the job service holds an approved submission leaves the
-outside operation submitting. The test freezes the project's Funnel server and then the
-job service from the kind node with SIGSTOP, so the submission waits at a known point,
-and checks that the next launch records the operation as unknown before the next command
-reaches the worker. That test runs only on kind: it signals the processes from the node,
-which a kind node offers as a Docker container. On a managed cluster that would take a
-privileged pod, a debug container on the node or a login to the node, which the tests of a
-deployed platform do not use. Blocking the traffic with a NetworkPolicy would let the job
-service's request time out instead of holding it, and the Kubernetes API has no pause of a
-process.
+In project other, a gateway pod that fails while the job service holds an approved
+submission leaves the outside operation submitting. The test freezes the project's Funnel
+server and then the job service from the kind node with SIGSTOP, so the submission waits
+at a known point, deletes the gateway pod without a grace period, and checks that the next
+launch records the operation as unknown before the next command reaches the worker. A
+stop would not leave it submitting: within its grace period the gateway waits out its
+bound on the job service's answer and records the outcome as unknown itself. That test
+runs only on kind: it signals the processes from the node, which a kind node offers as a
+Docker container. On a managed cluster that would take a privileged pod, a debug
+container on the node or a login to the node, which the tests of a deployed platform do
+not use. Blocking the traffic with a NetworkPolicy would let the job service's request
+time out instead of holding it, and the Kubernetes API has no pause of a process.
 """
 
 from __future__ import annotations
@@ -698,7 +700,18 @@ def test_the_next_launch_reconciles_an_operation_left_submitting_before_a_new_di
             frozen.enter_context(_frozen(cluster, PLATFORM, "heartwood-jobs-0", "jobs"))
             held.close()
             stopped = gateway.uid()
-            gateway.stop()
+            # The pod fails as a node failure would end it, before the gateway can record
+            # an outcome; the gateway pod has no controller that would restart it.
+            deleted = cluster.kubectl(
+                "delete",
+                f"--namespace={SESSIONS}",
+                "pod",
+                gateway.name,
+                "--grace-period=0",
+                "--force",
+            )
+            assert deleted.returncode == 0, deleted.stderr
+            poll("the failed pod's removal", lambda: gateway.pod_object() is None, timeout=180)
             approval.join(timeout=120)
             assert not approval.is_alive()
             assert answers != ["answered"], "the gateway answered the held approval"
