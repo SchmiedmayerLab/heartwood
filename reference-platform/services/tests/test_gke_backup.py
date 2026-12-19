@@ -921,7 +921,7 @@ def test_a_kept_plan_is_taken_into_the_state_and_its_schedule_continues(tmp_path
     cloud.api.add_plan(backupSchedule={"cronSchedule": "17 9 * * *", "paused": True})
     status, lines, _ = _run(cloud, tmp_path, "deploy", "--backup")
     assert status == 0
-    imported = f"The backup plan {_PLAN} exists, and the plan imports it into the OpenTofu state."
+    imported = f"The backup plan {_PLAN} exists, and the OpenTofu plan imports it into the state."
     assert imported in lines
     assert f"  import {gke_deployment.PLAN_RESOURCE}" in lines
     assert cloud.variables["kept_backup_plan"] == _PLAN

@@ -340,7 +340,7 @@ resource "google_gke_backup_backup_plan" "platform" {
 # A plan that an earlier removal kept outside the state is imported by the plan that
 # creates the new cluster, so the state changes only when that plan is applied.
 import {
-  for_each = var.kept_backup_plan == "" ? toset([]) : toset([var.kept_backup_plan])
+  for_each = toset(compact([var.kept_backup_plan]))
   to       = google_gke_backup_backup_plan.platform[0]
   id       = each.value
 }

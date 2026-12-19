@@ -24,10 +24,10 @@ prerequisites and values are unchanged asks nothing and reports no changes.
 With ``--backup``, the deployment has a backup plan of Backup for GKE, which takes
 scheduled backups of the namespaces ``heartwood-platform`` and ``heartwood-sessions``
 while the platform runs. The option is given on every run of such a deployment; a run
-that would delete the plan stops. A plan that an earlier removal kept is taken into the
-OpenTofu state, so a new cluster continues it. ``backup`` asks, stops the platform's
-writers, takes a backup under the plan, checks that it holds the Secrets and every volume,
-and starts the platform again.
+that would delete the plan stops. A plan that an earlier removal kept is imported into
+the OpenTofu state by the confirmed apply, so a new cluster continues it. ``backup``
+asks, stops the platform's writers, takes a backup under the plan, checks that it holds
+the Secrets and every volume, and starts the platform again.
 
 ``deploy --restore BACKUP`` restores a backup of the deployment's plan into a new cluster.
 It reads the backup and refuses one that failed or lacks Secrets, volumes or a namespace,
@@ -1977,7 +1977,7 @@ class Deployment:
             return ""
         if self.backups.plan(name) is None:
             return ""
-        self.out(f"The backup plan {name} exists, and the plan imports it into the OpenTofu state.")
+        self.out(f"The backup plan {name} exists, and the OpenTofu plan imports it into the state.")
         return name
 
     def _cluster_version(self, backup: dict[str, Any]) -> str:
