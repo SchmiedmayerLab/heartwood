@@ -69,7 +69,7 @@ When the chart values set `keycloak.identityProvider.clientSecretName`, Keycloak
 With `--provider-client-secret SECRET`, it reads the latest version of the secret `SECRET` in the project's Secret Manager before it asks, which needs the Secret Manager API in the project and `roles/secretmanager.secretAccessor` on that secret for the account that runs the command, such as `heartwood-operator`; `gke_project.py setup` grants neither.
 Once the cluster and the namespace exist, it creates or replaces the Secret named by `clientSecretName` with that value under the key `client-secret`, without one trailing newline, with a server-side apply.
 The value passes only through the standard output of `gcloud` and the standard input of `kubectl`, and is in no command line, file, log or OpenTofu state.
-A later run with the option writes the value again, which leaves an unchanged Secret as it is and lets a new version take effect in Keycloak within about a minute.
+A later run with the option writes the value again, also without a question when nothing else changes, which leaves an unchanged Secret as it is and lets a new version take effect in Keycloak within about a minute.
 
 Without the option, the Secret must exist with the key `client-secret`, created as [Provider Registration](../../README.md#provider-registration) describes or by a [restore](#restore).
 Otherwise the command stops before it installs the chart, names the Secret, and keeps the infrastructure, so a run with the option continues.
