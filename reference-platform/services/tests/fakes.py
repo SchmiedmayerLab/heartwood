@@ -369,6 +369,13 @@ class FakeKubernetes:
                 return httpx.Response(415)
             applied = json.loads(request.content)
             existing = self.objects.get(path, {})
+            if (
+                applied.get("kind") == "Job"
+                and existing
+                and applied["spec"]["template"] != existing["spec"]["template"]
+            ):
+                # The pod template of a Job is immutable.
+                return httpx.Response(422)
             merged = {**existing, **applied}
             if "metadata" in existing:
                 # Server-side apply merges labels and annotations.

@@ -408,7 +408,11 @@ class Sessions:
             # The service's ClusterRole authorizes these, so a refusal is final.
             kubernetes.create(_role_binding(namespace, role, subject))
         for document in self._openshell_objects(namespace):
-            self._bound(bound, partial(kubernetes.apply, document))
+            # The pod template of a Job cannot change. The certificate Job of an earlier
+            # launch, which can name the gateway image of an earlier release, stays until
+            # its time to live ends; its certificates serve this launch as well.
+            write = kubernetes.create if document["kind"] == "Job" else kubernetes.apply
+            self._bound(bound, partial(write, document))
         self._apply_node_reader(session)
         kubernetes.create(
             {
