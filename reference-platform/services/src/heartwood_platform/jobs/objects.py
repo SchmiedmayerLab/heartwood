@@ -100,7 +100,7 @@ class StoreObjects:
         """Send a HEAD request, once more after a transport error or a server error.
 
         A submission checks its inputs under the project's lock, which one input then
-        holds for up to about 10.5 seconds: two timeouts of 5 seconds and the pause.
+        holds for up to two HEAD requests with the store client's timeout and the pause.
         """
         try:
             response = self._client.head(url)
