@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from textual.containers import Vertical
+from textual.css.query import NoMatches
 from textual.pilot import Pilot
 from textual.widgets import Input, OptionList, RichLog, Static, TabbedContent, Tree
 
@@ -75,6 +76,15 @@ from heartwood.schemas import (
 )
 from heartwood.schemas.review import ReviewCandidate, ReviewProposals
 from heartwood.session import EventKind, JsonValue
+
+
+def _log_text(app: HeartwoodTerminalApp, selector: str) -> str:
+    """Return a log's text, or nothing while its tab has not mounted it yet."""
+    try:
+        log = app.query_one(selector, RichLog)
+    except NoMatches:
+        return ""
+    return "".join(line.text for line in log.lines)
 
 
 async def _wait_for_tui(
@@ -960,10 +970,7 @@ def test_textual_terminal_inspects_files_and_changes_without_a_local_reducer(
             tree.action_select_cursor()
             await _wait_for_tui(
                 pilot,
-                lambda: (
-                    "answer = 42"
-                    in "".join(line.text for line in app.query_one("#file-preview", RichLog).lines)
-                ),
+                lambda: "answer = 42" in _log_text(app, "#file-preview"),
                 description="the selected file preview",
             )
 
@@ -982,12 +989,7 @@ def test_textual_terminal_inspects_files_and_changes_without_a_local_reducer(
             )
             await _wait_for_tui(
                 pilot,
-                lambda: (
-                    "answer = 42"
-                    in "".join(
-                        line.text for line in app.query_one("#change-preview", RichLog).lines
-                    )
-                ),
+                lambda: "answer = 42" in _log_text(app, "#change-preview"),
                 description="the selected change preview",
             )
 
@@ -996,12 +998,8 @@ def test_textual_terminal_inspects_files_and_changes_without_a_local_reducer(
             await _wait_for_tui(
                 pilot,
                 lambda: (
-                    "answer = 43"
-                    in "".join(line.text for line in app.query_one("#file-preview", RichLog).lines)
-                    and "answer = 43"
-                    in "".join(
-                        line.text for line in app.query_one("#change-preview", RichLog).lines
-                    )
+                    "answer = 43" in _log_text(app, "#file-preview")
+                    and "answer = 43" in _log_text(app, "#change-preview")
                 ),
                 description="the preserved file and change selections after refresh",
             )
@@ -1014,14 +1012,8 @@ def test_textual_terminal_inspects_files_and_changes_without_a_local_reducer(
                 await _wait_for_tui(
                     pilot,
                     lambda: (
-                        "Read failed."
-                        in "".join(
-                            line.text for line in app.query_one("#file-preview", RichLog).lines
-                        )
-                        and "Diff failed."
-                        in "".join(
-                            line.text for line in app.query_one("#change-preview", RichLog).lines
-                        )
+                        "Read failed." in _log_text(app, "#file-preview")
+                        and "Diff failed." in _log_text(app, "#change-preview")
                     ),
                     description="the refreshed previews to report their read failures",
                 )
