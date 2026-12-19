@@ -451,19 +451,21 @@ def test_a_session_requests_an_allocation_that_an_administrator_denies(
 
 
 def test_a_project_token_makes_no_direct_change_and_reads_no_journal(platform: Platform) -> None:
+    # The module's tokens may have outlived their lifespan on a slower cluster: sign in again.
+    first = _tokens(platform.cluster, platform.pod, FIRST, "researcher-one")
     body = {"kind": "allocation.set", "project": "demo", "category": "compute", "amount": "60"}
     status, answer = request(
         platform.cluster,
         platform.pod,
         "POST",
         f"{CONTROL}/v1/operations",
-        platform.first.control,
+        first.control,
         {"operation": body, "proposal_sha256": "0" * 64},
     )
     assert status == 403
     assert answer == {"error": "a project token makes no direct change"}
     status, refused = request(
-        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", platform.first.control
+        platform.cluster, platform.pod, "GET", f"{CONTROL}/v1/journal", first.control
     )
     assert status == 403
     assert refused == {"error": "the journal needs the administrator role"}
