@@ -29,6 +29,7 @@ import console
 import pytest
 from browser import Browser, poll
 from console import CONSOLE
+from heartwood_platform.control.gateways import GatewayPodSettings
 from identity import (
     CONTROL,
     SECOND,
@@ -79,7 +80,16 @@ def _launched(cluster: Cluster, pod: str) -> Iterator[None]:
         kinds = {offer["operation"]["kind"] for offer in project["operations"]}
         return _offer(project, "session.launch") if "session.launch" in kinds else None
 
-    _send(browser, poll("the launch offer of the stopped session", launch_offer, timeout=180))
+    # A pod stopped while it starts can stay terminating for its grace period, which the
+    # control service's own wait for a previous pod's removal outlasts.
+    _send(
+        browser,
+        poll(
+            "the launch offer of the stopped session",
+            launch_offer,
+            timeout=GatewayPodSettings.removal_timeout_seconds,
+        ),
+    )
     try:
         yield
     finally:
