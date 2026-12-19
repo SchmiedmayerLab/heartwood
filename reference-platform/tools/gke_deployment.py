@@ -553,9 +553,15 @@ class Deployment:
         )
 
     def outputs(self) -> dict[str, Any]:
-        """Return the outputs of the OpenTofu state, empty when it has none."""
+        """Return the outputs of the OpenTofu state that have a value, empty when it has none.
+
+        A state that holds only the backup plan, with the cluster gone, lists every output
+        with the value null, so an output that is present has a value.
+        """
         found = json.loads(self._captured(*self._tofu("output", "-json")) or "{}")
-        return {name: entry.get("value") for name, entry in found.items()}
+        return {
+            name: entry["value"] for name, entry in found.items() if entry.get("value") is not None
+        }
 
     def credentials(self, outputs: dict[str, Any], restore: bool = False) -> str:
         """Fetch the cluster's credentials into the kubeconfig and return its context.

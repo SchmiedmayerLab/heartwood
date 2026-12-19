@@ -661,6 +661,11 @@ class FakeCloud:
         if arguments[0] == "template":
             # The render before the question needs no cluster.
             assert "--kube-context" not in arguments
+            # The chart's schema refuses a trusted proxy source that is not a string.
+            generated = Path(arguments[arguments.index("--set-json") - 1])
+            sources = json.loads(generated.read_text())["control"]["gateways"]
+            if not all(isinstance(item, str) for item in sources["trustedProxySources"]):
+                return _fail("/control/gateways/trustedProxySources/0: got null, want string")
             return _ok(self.rendered)
         if self.in_cluster:
             assert "--kube-context" not in arguments

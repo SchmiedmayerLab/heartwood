@@ -50,6 +50,16 @@ _ISSUER = "https://keycloak.heartwood-platform.svc.cluster.local:8443/realms/hea
 _POSTGRESQL = "registry.example.test/postgres@sha256:" + "1" * 64
 _PLATFORM, _SESSIONS = "heartwood-platform", "heartwood-sessions"
 _SERVICES_IMAGE = "registry.example.test/services@sha256:" + "0" * 64
+# The outputs of the OpenTofu configuration.
+_OUTPUTS = (
+    "cluster_name",
+    "cluster_location",
+    "system_node_pool",
+    "gateway_address",
+    "pod_address_range",
+    "pod_pids_limit",
+    "dns01_service_account",
+)
 _CLAIMS = {
     (_PLATFORM, "data-heartwood-control-0"),
     (_PLATFORM, "data-postgresql-0"),
@@ -329,6 +339,9 @@ class BackupCloud(FakeCloud):
             assert arguments[-1] == gke_deployment.PLAN_RESOURCE
             self.plan_in_state = False
             return _ok()
+        if command == "output" and self.plan_in_state and not self.applied:
+            # A state that holds only the backup plan lists every output with the value null.
+            return _ok(json.dumps({name: {"value": None} for name in _OUTPUTS}))
         if command == "import":
             assert arguments[-2:] == [gke_deployment.PLAN_RESOURCE, _PLAN]
             assert self._requested(arguments)["backup_enabled"] == "true"
@@ -1564,6 +1577,24 @@ def test_a_repeated_restore_reads_no_offered_versions_once_the_cluster_exists(
     assert _restore(lost, tmp_path)[0] == 0
     assert not any("get-server-config" in call for call in lost.commands("gcloud"))
     assert lost.variables["kubernetes_version"] == "1.36"
+
+
+def test_a_state_that_holds_only_the_backup_plan_is_restored_into_a_new_cluster(
+    lost: BackupCloud, tmp_path: Path
+) -> None:
+    # An apply that stopped after it took the kept plan into the state left no cluster.
+    lost.plan_in_state = True
+    lost.offered = ["1.38.1-gke.1000000", "1.37.5-gke.1200000"]
+    lost.master_version = "1.37.5-gke.1200000"
+    assert _restore(lost, tmp_path)[0] == 0
+    # The outputs without a value name no cluster, so the offered versions are read.
+    assert any("get-server-config" in call for call in lost.commands("gcloud"))
+    assert lost.variables["kubernetes_version"] == "1.37"
+    # The render before the question takes the stand-in pod range.
+    cloud = BackupCloud()
+    cloud.api.add_plan(backupSchedule={"cronSchedule": "17 9 * * *", "paused": True})
+    cloud.plan_in_state = True
+    assert _run(cloud, tmp_path, "deploy", "--backup")[0] == 0
 
 
 def test_the_release_channel_is_the_one_of_the_opentofu_configuration() -> None:
