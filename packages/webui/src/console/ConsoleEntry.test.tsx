@@ -127,6 +127,45 @@ describe("ConsoleEntry", () => {
     await vi.waitFor(() => expect(window.location.search).toBe(""));
   });
 
+  it("offers the sign-in while it opens and checks again after Back", async () => {
+    const reload = vi.fn();
+    const assign = vi.fn();
+    vi.stubGlobal("location", { assign, reload, search: "" });
+    mockFetch(answer(401, {}));
+    render(<ConsoleEntry />);
+    await vi.waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("link", { name: "sign in" })).toHaveAttribute(
+      "href",
+      "/oauth/sign-in",
+    );
+    // The browser restores the page from its back-forward cache.
+    window.dispatchEvent(
+      new PageTransitionEvent("pageshow", { persisted: false }),
+    );
+    expect(reload).not.toHaveBeenCalled();
+    window.dispatchEvent(
+      new PageTransitionEvent("pageshow", { persisted: true }),
+    );
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("remembers a sign-out whose answer is lost", async () => {
+    const assign = stubNavigation();
+    mockFetch(
+      answer(200, { name: null, csrf_token: "csrf-1" }),
+      new Error("offline"),
+    );
+    render(<ConsoleEntry />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "could not check your sign-in",
+    );
+    expect(window.localStorage.getItem("heartwood-console-signed-out")).toBe(
+      "1",
+    );
+    expect(assign).not.toHaveBeenCalled();
+  });
+
   it("stays signed out after a sign-out in this browser", async () => {
     const assign = stubNavigation();
     recordSignOut();
@@ -360,6 +399,9 @@ describe("ConsoleEntry", () => {
     await vi.waitFor(() =>
       expect(assign).toHaveBeenCalledWith("https://idp.test/logout"),
     );
+    expect(window.localStorage.getItem("heartwood-console-signed-out")).toBe(
+      "1",
+    );
   });
 
   it("reports a sign-out that could not end the provider session", async () => {
@@ -458,6 +500,8 @@ describe("followSystemTheme", () => {
   });
 
   it("returns to the sign-in when the console no longer knows the session", async () => {
+    const assign = vi.fn();
+    vi.stubGlobal("location", { assign, search: "" });
     vi.stubGlobal(
       "fetch",
       vi.fn((input: RequestInfo | URL) =>
@@ -473,5 +517,6 @@ describe("followSystemTheme", () => {
       "Your console session ended. Sign in again to continue.",
     );
     expect(screen.getByRole("link", { name: "Sign in" })).toBeVisible();
+    expect(assign).not.toHaveBeenCalled();
   });
 });

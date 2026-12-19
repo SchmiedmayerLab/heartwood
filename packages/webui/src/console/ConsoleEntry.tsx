@@ -38,21 +38,19 @@ type ConsoleState =
     }
   | { kind: "unavailable" };
 
+// A failed sign-in, and an automatic sign-in of this tab that came back without a
+// session, after which the page waits.
+const failedNotice: Notice = {
+  tone: "warning",
+  text: "The sign-in did not complete. Sign in again to continue.",
+};
+
 const callbackNotices: Record<string, Notice> = {
-  failed: {
-    tone: "warning",
-    text: "The sign-in did not complete. Sign in again to continue.",
-  },
+  failed: failedNotice,
   unavailable: {
     tone: "warning",
     text: "The identity provider could not be reached. Try to sign in again later.",
   },
-};
-
-// An automatic sign-in of this tab came back without a session, so the page waits.
-const repeatedNotice: Notice = {
-  tone: "warning",
-  text: "The sign-in did not complete. Sign in again to continue.",
 };
 
 /**
@@ -147,6 +145,16 @@ export const ConsoleEntry = () => {
     }
   }, [signedOutBySignOut, state.kind]);
 
+  // A page restored from the back-forward cache, such as after Back from the sign-in,
+  // checks the session again instead of showing its state from before.
+  useEffect(() => {
+    const restored = (event: PageTransitionEvent) => {
+      if (event.persisted) window.location.reload();
+    };
+    window.addEventListener("pageshow", restored);
+    return () => window.removeEventListener("pageshow", restored);
+  }, []);
+
   useEffect(() => {
     // The address keeps the outcome until the page acts on it, so an effect that runs
     // again, as in React's strict mode, reads the same outcome.
@@ -185,7 +193,7 @@ export const ConsoleEntry = () => {
         if (automatic !== "started")
           next = {
             kind: "signed-out",
-            notice: automatic === "repeated" ? repeatedNotice : null,
+            notice: automatic === "repeated" ? failedNotice : null,
           };
       }
       setState(next);
@@ -213,6 +221,9 @@ export const ConsoleEntry = () => {
 
   const signOut = useCallback(async (csrfToken: string) => {
     setSigningOut(true);
+    // Recorded before the request, so a sign-out whose answer is lost does not lead to
+    // an automatic sign-in at the next visit; the next session forgets it.
+    recordSignOut();
     try {
       const response = await fetch("/api/sign-out", {
         method: "POST",
@@ -228,7 +239,6 @@ export const ConsoleEntry = () => {
       const endSession =
         typeof body.end_session_url === "string" ? body.end_session_url : null;
       if (body.signed_out === true) {
-        recordSignOut();
         setSignedOutBySignOut(true);
         setState({
           kind: "signed-out",
@@ -242,7 +252,6 @@ export const ConsoleEntry = () => {
         (response.ok || response.status === 503)
       ) {
         const redirect = response.ok ? endSession : null;
-        recordSignOut();
         providerRedirectRef.current = redirect;
         setSignedOutBySignOut(true);
         setState({
@@ -306,7 +315,8 @@ export const ConsoleEntry = () => {
       )}
       {state.kind === "redirecting" && (
         <p className="console-entry-text" role="status">
-          Opening the sign-in.
+          Opening the sign-in. If it does not open,{" "}
+          <a href={signInPath}>sign in</a>.
         </p>
       )}
       {state.kind === "unavailable" && (
