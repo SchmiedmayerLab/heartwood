@@ -104,3 +104,5 @@ def test_the_fixtures_install_with_the_gke_values() -> None:
     assert projects == {f"hw-jobs-{name}" for name in ("demo", "other", "small", "idle", "brief")}
     attempts = _named(objects, "StorageClass", "heartwood-attempt")
     assert attempts["provisioner"] == "pd.csi.storage.gke.io"
+    console_policy = _named(objects, "BackendTrafficPolicy", "heartwood-console")
+    assert console_policy["spec"]["timeout"]["http"]["connectionIdleTimeout"] == "3s"
