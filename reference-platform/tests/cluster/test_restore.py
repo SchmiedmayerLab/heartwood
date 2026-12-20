@@ -19,7 +19,8 @@ volume_copy.py, on GKE with gke_deployment.py and Backup for GKE.
 
 The verify phase, --restore-phase verify, runs against the new cluster with the same
 record. The stores hold the same rows apart from the job's final state and its settled
-reservation with its budget's revision, the claims of the platform's two namespaces have
+reservation with its budget's revision, and the object store's backup of its accounts,
+which the chart's installation rewrites. The claims of the platform's two namespaces have
 their names, and the stopped session's home volume has its files. Sign-in works. Both
 sessions launch again on their journals and home volumes; the formerly running one gets
 a new worker key that carries the spending of the earlier key, shows the interrupted
@@ -73,6 +74,11 @@ _STOPPED_RESEARCHER = "researcher-one"
 # The parts of the state in which the start on restored state changes rows, as checked
 # below. A restored claim has a new volume, so claims are compared by their names.
 _CHANGING = {"control/budget", "control/reservation", "jobs/operation", "claims"}
+# The installation of the chart updates each account of the object store with its restored
+# secret. That leaves the accounts as they were, but each update rewrites the store's backup
+# of its accounts with the accounts before the update, which can differ from those before
+# the last change of an account in the first cluster.
+_ACCOUNTS_BACKUP = state.Change(changed=frozenset({state.row_key(state.IAM_BACKUP)}))
 _STATE_NAMESPACES = (PLATFORM, SESSIONS)
 
 
@@ -297,7 +303,11 @@ def test_verify_the_stores_match_the_backup(
     job = exact["job"]
     found = state.differences(exact["snapshot"], restored["snapshot"])
     described = state.describe(found)
-    assert set(found) <= _CHANGING, described
+    assert set(found) <= _CHANGING | {"objects"}, described
+    assert found.get("objects", _ACCOUNTS_BACKUP) == _ACCOUNTS_BACKUP, described
+    # The backup holds the restored accounts, which the updates left unchanged.
+    objects = restored["snapshot"]["objects"]
+    assert objects[state.row_key(state.IAM_BACKUP)] == objects[state.row_key("iam/users.json")]
     # The job that ran at the backup reached its final state, and its reservation was
     # settled, which counts a revision of its budget; the allocation stays.
     assert found["jobs/operation"] == state.Change(
@@ -391,16 +401,19 @@ def test_verify_the_running_session_launches_with_a_key_that_carries_the_spendin
     saved = exact["running"]
     key = saved["key"]
     assert _session_state(running) == "stopped"
-    assert _worker_key(cluster, saved["session"])[0] == key["token"]
+    kept = _worker_key(cluster, saved["session"])[0] == key["token"]
+    assert kept, "the stopped session's worker key changed"
     running.start()
     assert running.session == saved["session"]
     token, budget, carried = _worker_key(cluster, saved["session"])
     # The session's new OpenShell gateway has no provider, so the launch replaced the key.
-    assert token != key["token"]
+    replaced = token != key["token"]
+    assert replaced, "the launch kept the session's worker key"
     assert budget == Decimal(key["budget"])
     assert carried == Decimal(key["carried"]) + Decimal(key["spend"])
     keys = _proxy_keys(cluster)
-    assert key["token"] not in keys
+    removed = key["token"] not in keys
+    assert removed, "the proxy still holds the session's earlier key"
     spend, remaining = keys[token]
     assert spend == 0
     assert remaining is not None
@@ -417,19 +430,22 @@ def test_verify_the_session_shows_the_interrupted_turn_on_its_journal(
         attempts = events_of(events, "worker_attempt.recorded")
         return (events, projection) if attempts[-1]["payload"]["phase"] == "revoked" else None
 
-    # The new gateway revokes the worker that ran the turn, and the turn reads as interrupted.
+    # The worker that ran the turn is revoked once, and no other worker starts. An exact
+    # backup stops the session's gateway, which records the revocation before the copy.
     events, projection = poll("the revocation of the earlier worker", revoked, timeout=300)
-    gateway = running.pod_object()
-    assert gateway is not None
-    started = datetime.fromisoformat(gateway["metadata"]["creationTimestamp"])
-    (revocation, *_) = [
-        event
-        for event in reversed(events_of(events, "worker_attempt.recorded"))
-        if event["payload"]["phase"] == "revoked"
-    ]
-    assert datetime.fromisoformat(revocation["occurred_at"]) >= started, revocation
-    # The journal holds every event from before the backup, in order.
+    # The journal holds every event from the seed, in order.
     assert events[: len(saved["events"])] == saved["events"]
+    *_, ran = events_of(saved["events"], "worker_attempt.recorded")
+    assert ran["payload"]["phase"] == "active"
+    attempt = ran["payload"]["intent"]["attempt_id"]
+    later = events_of(events[len(saved["events"]) :], "worker_attempt.recorded")
+    assert [
+        (item["payload"]["phase"], item["payload"]["intent"]["attempt_id"]) for item in later
+    ] == [
+        ("fenced", attempt),
+        ("revoked", attempt),
+    ]
+    # The turn reads as interrupted.
     assert projection["lifecycle"]["status"] == "error"
     (action,) = [item for item in projection["actions"] if item["groupId"] == saved["group"]]
     assert (action["decision"], action["state"]) == ("approved", "outcome-unknown")
