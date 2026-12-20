@@ -7,7 +7,7 @@ SPDX-License-Identifier: MIT
 # Release Guide
 
 A release is created by the **Create Release** workflow from the exact current `main` commit after that commit's required checks pass.
-Versions use strict Semantic Versioning without a `v` prefix, such as `0.7.0` or `0.7.0-beta.1`.
+Versions use strict Semantic Versioning without a `v` prefix, such as `0.7.1` or `0.7.1-beta.1`.
 
 ## Prepare a Release
 
@@ -17,6 +17,8 @@ Versions use strict Semantic Versioning without a `v` prefix, such as `0.7.0` or
 4. Start **Create Release** from `main` with the exact version.
    When `deploy/release-model-routes.toml` lists a host or a managed route, also give the repository artifact ID of the reviewed GKE and managed drill records and the SHA-256 of that artifact ZIP.
 5. Review the draft release: generated notes, assets, checksums, qualification evidence, and target commit.
+   For GKE, compare the commit and producer in `agent-safety-drills.json` with the reviewed qualification run and inspect the host cases and managed route outcomes.
+   The GKE host's `published_images_sha256` must match the SHA-256 of `published-images.json` inside `published-image-evidence.tar.gz`.
 6. Create and push a signed, annotated tag for the reviewed commit.
    Set `VERSION` to the workflow's version and `CANDIDATE_SHA` to the full commit SHA shown in the draft.
 
@@ -47,6 +49,7 @@ When it lists any, the workflow checks the selected GKE qualification artifact a
 Dispatch a new qualification run if an earlier attempt failed.
 For the `gke` host, the release verifies the native GKE suite and matches its inspected pods and route probes to the host record.
 It verifies the observed runtime identities against the candidate chart and the separately attested worker image.
+The workflow rejects a different image publication even when the commit and worker digest match.
 When both lists are empty, the workflow takes no qualification artifact.
 The release asset `agent-safety-drills.json` records the synthetic drill outcomes, the verified host observations and the outcomes for every declared managed route.
 Pull-request runs are not attested.
@@ -78,7 +81,8 @@ Review the replacement draft before approving publication.
 | `SHA256SUMS` | Checksums of the native archive and the vLLM wheel |
 | Qualification evidence | `native-qualification-evidence.tar.gz`, the commit's native qualification evidence with its `SHA256SUMS`, and `native-qualification-evidence.sigstore.jsonl`, its attestation bundle, verified as described in [Native Qualification Evidence](../architecture/testing.md#native-qualification-evidence) |
 | `gateway-lifetime-evidence.tar.gz` | Full-duration stream and turn test results, release commit and workflow attempt, and the signed image publication record used by the tests |
-| `agent-safety-drills.json` | The [agent safety drill](../architecture/testing.md#agent-safety-drills) results of that evidence for every supported model route |
+| `agent-safety-drills.json` | [Agent safety drill](../architecture/testing.md#agent-safety-drills) results by model route, GKE case outcomes, verified container identities, image publication checksum and producer artifact identity |
+| `published-image-evidence.tar.gz` | The attested image publication record, stage receipt and verified image observations for the platform, hosted and worker stages |
 | Image tags | `VERSION`, `VERSION-gpu-nvidia`, `VERSION-terra`, and `VERSION-terra-gpu-nvidia`, promoted from the commit's candidate images |
 | Documentation | The `VERSION` path of the versioned site |
 
@@ -89,8 +93,8 @@ A prerelease is marked as a GitHub prerelease and never becomes `latest`.
 
 ## Stable and Preview Documentation
 
-A stable version such as `0.7.0` moves the `stable` alias and the documentation root to it.
-A prerelease such as `0.7.0-beta.1` moves the `preview` alias without changing the root.
+A stable version such as `0.7.1` moves the `stable` alias and the documentation root to it.
+A prerelease such as `0.7.1-beta.1` moves the `preview` alias without changing the root.
 Documentation is published only for the latest release of its channel, and republishing a version with different content is rejected.
 
 See [Support and Compatibility](../operate/support.md) for the maintained release line and pre-1.0 change policy.

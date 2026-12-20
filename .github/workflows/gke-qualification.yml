@@ -15,6 +15,18 @@ on:
         description: Successful Native Qualification run that published this candidate
         required: true
         type: string
+      platform_project:
+        description: Platform project identifier of the attended session's launch context
+        required: true
+        type: string
+      researcher_subject:
+        description: Subject of the researcher who launches the attended session
+        required: true
+        type: string
+      researcher_issuer:
+        description: Issuer of that researcher's tokens
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -25,37 +37,51 @@ permissions:
 jobs:
   qualify:
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1 && inputs.candidate == github.sha
-    runs-on: [self-hosted, linux, x64, heartwood-gke-qualification]
+    runs-on: ubuntu-24.04
     environment: gke-qualification
     concurrency:
       group: gke-qualification
       cancel-in-progress: false
-    timeout-minutes: 180
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      # Also reads the environment's protection rules and the run's approvals.
+      actions: read
+      attestations: read
+      packages: read
+      # The job's identity token, which workload identity federation exchanges.
+      id-token: write
+    # The credential file of the sign-in lies in the workspace, outside the checkout,
+    # which the qualification requires to be clean.
+    defaults:
+      run:
+        working-directory: source
     env:
       PYTHONDONTWRITEBYTECODE: "1"
-      CLOUDSDK_CORE_ACCOUNT: ${{ vars.GKE_CLOUD_ACCOUNT }}
       CLOUD_PROJECT: ${{ vars.GKE_PROJECT }}
       CLOUD_LOCATION: ${{ vars.GKE_LOCATION }}
       CLOUD_CLUSTER: ${{ vars.GKE_CLUSTER }}
-      KUBE_IDENTITY: ${{ vars.GKE_KUBE_IDENTITY }}
-      PLATFORM_PROJECT: ${{ vars.GKE_PLATFORM_PROJECT }}
-      RESEARCHER_ISSUER: ${{ vars.GKE_RESEARCHER_ISSUER }}
-      RESEARCHER_SUBJECT: ${{ vars.GKE_RESEARCHER_SUBJECT }}
-      SESSION_NAMESPACE: ${{ vars.GKE_SESSION_NAMESPACE }}
-      GATEWAY_NAMESPACE: ${{ vars.GKE_GATEWAY_NAMESPACE }}
-      GATEWAY_POD: ${{ vars.GKE_GATEWAY_POD }}
-      GATEWAY_CONTAINER: ${{ vars.GKE_GATEWAY_CONTAINER }}
-      CONTROLLER_NAMESPACE: ${{ vars.GKE_CONTROLLER_NAMESPACE }}
-      CONTROLLER_POD: ${{ vars.GKE_CONTROLLER_POD }}
-      CONTROLLER_CONTAINER: ${{ vars.GKE_CONTROLLER_CONTAINER }}
-      CONTROLLER_ACCOUNT: ${{ vars.GKE_CONTROLLER_ACCOUNT }}
-      CONTROLLER_IMAGE: ${{ vars.GKE_CONTROLLER_IMAGE }}
+      KUBE_IDENTITY: ${{ vars.QUALIFICATION_SERVICE_ACCOUNT }}
+      REGISTRY: ${{ vars.QUALIFICATION_REGISTRY }}
+      PLATFORM_PROJECT: ${{ inputs.platform_project }}
+      RESEARCHER_SUBJECT: ${{ inputs.researcher_subject }}
+      RESEARCHER_ISSUER: ${{ inputs.researcher_issuer }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
+          path: source
           submodules: true
           persist-credentials: false
+      # The workload identity provider admits every job of this environment's workflow on
+      # main; the environment's required reviewers limit which runs start. Right after the
+      # checkout, the job stops unless the environment requires reviewers, does not let
+      # administrators bypass them, and one of them approved this run. The artifact keeps
+      # the line that describes the approval.
+      - name: Check the review of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 deploy/gke_qualification.py review --review "$RUNNER_TEMP/gke-review.txt"
       - name: Select the candidate publication
         env:
           NATIVE_RUN: ${{ inputs.native_run }}
@@ -79,29 +105,139 @@ jobs:
             --source-ref refs/heads/main --source-digest "$GITHUB_SHA"
           PYTHONPATH=reference-platform/tools python3 -c 'from pathlib import Path; import sys; from publish_images import read_record; read_record(Path(sys.argv[1]))' "$root/published-images.json"
           jq -e --arg sha "$GITHUB_SHA" '.commit == $sha' "$root/published-images.json" >/dev/null
+          echo "PUBLICATION_SHA256=$(sha256sum "$root/published-images.json" | cut -d' ' -f1)" >> "$GITHUB_ENV"
           gh run download "$NATIVE_RUN" -n "worker-gateway-candidate-$GITHUB_SHA" -D "$root/gateway"
           gh run download "$NATIVE_RUN" -n "records-tools-$GITHUB_SHA" -D "$root/records"
-          jq -er '.images | (.worker,.runtime) | .repository + "@" + .digest' "$root/published-images.json" |
+          jq -er '.images | (.worker,.runtime,."sandbox-gateway") | .repository + "@" + .digest' "$root/published-images.json" |
             while read -r image; do docker pull --platform linux/amd64 "$image"; done
-      - name: Bind the deployed project and inspect the attended suite
-        run: |
-          set -euo pipefail
-          : "${CLOUDSDK_CORE_ACCOUNT:?}" "${CLOUD_PROJECT:?}" "${CLOUD_LOCATION:?}" "${CLOUD_CLUSTER:?}" "${KUBE_IDENTITY:?}"
-          : "${PLATFORM_PROJECT:?}" "${RESEARCHER_SUBJECT:?}" "${RESEARCHER_ISSUER:?}" "${SESSION_NAMESPACE:?}"
-          : "${GATEWAY_NAMESPACE:?}" "${GATEWAY_POD:?}" "${GATEWAY_CONTAINER:?}"
-          : "${CONTROLLER_NAMESPACE:?}" "${CONTROLLER_ACCOUNT:?}" "${CONTROLLER_IMAGE:?}"
-          : "${CONTROLLER_POD:?}" "${CONTROLLER_CONTAINER:?}"
-          PYTHONPATH=deploy python3 -c 'from gke_qualification import declared_routes; declared_routes()'
-          gcloud container clusters get-credentials "$CLOUD_CLUSTER" --project "$CLOUD_PROJECT" --location "$CLOUD_LOCATION" --dns-endpoint
-          python3 deploy/gke_qualification.py bind --directory "$RUN_ROOT"
-          python3 deploy/gke_controller_records.py
+      # The drills run on the runner's Docker before the job signs in to Google Cloud, so no
+      # cloud credential file exists while they run. The step can still request the job's
+      # identity token; model actions stay inside the native worker's containers.
       - name: Run the declared managed model profiles
         env:
           ROUTE_PROFILES: ${{ vars.GKE_ROUTE_PROFILES }}
           ROUTE_CREDENTIALS: ${{ secrets.GKE_ROUTE_CREDENTIALS }}
         run: python3 deploy/gke_managed_routes.py
+      # Workload identity federation: the job's identity token is exchanged for the
+      # qualification identity. No key is stored; the credential file refers to the job's
+      # token, and the action removes it when the job ends.
+      - name: Sign in to Google Cloud as the qualification identity
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.QUALIFICATION_SERVICE_ACCOUNT }}
+      # The runner's Google Cloud CLI comes without the credential plugin of GKE, which
+      # renews the cluster token from the sign-in during runs of more than an hour.
+      - name: Install the Google Cloud CLI with the GKE credential plugin
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          version: 594.0.1
+          install_components: gke-gcloud-auth-plugin
+      - name: Connect to the cluster and the qualification registry
+        run: |
+          set -euo pipefail
+          : "${CLOUD_PROJECT:?}" "${CLOUD_LOCATION:?}" "${CLOUD_CLUSTER:?}" "${KUBE_IDENTITY:?}" "${REGISTRY:?}"
+          : "${PLATFORM_PROJECT:?}" "${RESEARCHER_SUBJECT:?}" "${RESEARCHER_ISSUER:?}"
+          PYTHONPATH=deploy python3 -c 'from gke_qualification import declared_routes; declared_routes()'
+          gcloud container clusters get-credentials "$CLOUD_CLUSTER" --project "$CLOUD_PROJECT" --location "$CLOUD_LOCATION" --dns-endpoint
+          # The identity needs cluster-admin, which deploy --qualification binds; without it
+          # the job stops here, before it builds images. The drills ran before the sign-in.
+          allowed=$(kubectl auth can-i '*' '*' --all-namespaces 2>"$RUN_ROOT/can-i.log") || true
+          if [[ "$allowed" != yes ]]; then
+            if [[ "$allowed" == no* ]]; then
+              echo "::error::$KUBE_IDENTITY may not administer the cluster; run gke_deployment.py deploy with --qualification." >&2
+            else
+              echo "::error::kubectl could not check whether $KUBE_IDENTITY may administer the cluster." >&2
+            fi
+            printf '%s\n' "$allowed" >&2
+            cat "$RUN_ROOT/can-i.log" >&2
+            exit 1
+          fi
+          echo "KUBE_CONTEXT=$(kubectl config current-context)" >> "$GITHUB_ENV"
+          gcloud auth configure-docker "${REGISTRY%%/*}" --quiet
+      - name: Build the qualification images and read their node inventory
+        run: |
+          set -euo pipefail
+          ref() { jq -er --arg name "$1" '.images[$name] | .repository + "@" + .digest' "$RUN_ROOT/published-images.json"; }
+          worker="$RUN_ROOT/kubernetes-worker"
+          python3 deploy/qualify-kubernetes-worker.py images --registry "$REGISTRY" \
+            --published-gateway "$(ref sandbox-gateway)" --worker-image "$(ref worker)" \
+            --runtime-image "$(ref runtime)" --gateway-artifacts "$RUN_ROOT/gateway" --output "$worker"
+          python3 reference-platform/tools/oci_identity.py --context "$KUBE_CONTEXT" --from-registry \
+            --images "$worker/images.json" --output "$worker/runtime-manifests.json"
+      - name: Admit the qualification images on the installed platform
+        run: python3 deploy/gke_qualification.py admit --directory "$RUN_ROOT"
+      # The attended run launches the session and the controller, prints their identity and
+      # waits for the run directory. The collector checks the controller and announces the
+      # directory, which reaches the attended run through a pipe, and reads the cases once
+      # their receipt exists. Closing the pipe without a directory ends the attended run,
+      # which then deletes its session.
+      - name: Run the attended worker qualification and collect its cases
+        run: |
+          set -euo pipefail
+          worker="$RUN_ROOT/kubernetes-worker"
+          pipe="$RUN_ROOT/announcement"
+          mkfifo -m 600 "$pipe"
+          python3 -u deploy/qualify-kubernetes-worker.py run --context "$KUBE_CONTEXT" --attended \
+            --runtime-manifests "$worker/runtime-manifests.json" --output "$worker" \
+            < "$pipe" > "$RUN_ROOT/attended.out" &
+          attended=$!
+          exec 3> "$pipe"
+          collector=
+          finish() {
+            status=$?
+            exec 3>&-
+            if [[ -n "$collector" ]]; then kill "$collector" 2>/dev/null || true; fi
+            wait "$attended" 2>/dev/null || true
+            cat "$RUN_ROOT/attended.out" || true
+            cat "$RUN_ROOT/collector.out" 2>/dev/null || true
+            if (( status )) && [[ -f "$worker/qualification.log" ]]; then
+              tail -n 200 "$worker/qualification.log"
+            fi
+          }
+          trap finish EXIT
+          until grep -q '^Enter the run directory' "$RUN_ROOT/attended.out"; do
+            kill -0 "$attended" 2>/dev/null || { echo "The attended run ended before its cases" >&2; exit 1; }
+            sleep 5
+          done
+          while IFS='=' read -r name value; do
+            case "$name" in
+              GKE_SESSION_NAMESPACE | GKE_GATEWAY_NAMESPACE | GKE_GATEWAY_POD | GKE_GATEWAY_CONTAINER | \
+                GKE_CONTROLLER_NAMESPACE | GKE_CONTROLLER_POD | GKE_CONTROLLER_CONTAINER | \
+                GKE_CONTROLLER_ACCOUNT | GKE_CONTROLLER_IMAGE)
+                export "${name#GKE_}=$value" ;;
+            esac
+          done < <(grep -E '^GKE_[A-Z_]+=[^[:space:]]+$' "$RUN_ROOT/attended.out")
+          : "${SESSION_NAMESPACE:?}" "${GATEWAY_NAMESPACE:?}" "${GATEWAY_POD:?}" "${GATEWAY_CONTAINER:?}"
+          : "${CONTROLLER_NAMESPACE:?}" "${CONTROLLER_POD:?}" "${CONTROLLER_CONTAINER:?}"
+          : "${CONTROLLER_ACCOUNT:?}" "${CONTROLLER_IMAGE:?}"
+          python3 deploy/gke_qualification.py bind --directory "$RUN_ROOT"
+          python3 -u deploy/gke_controller_records.py > "$RUN_ROOT/collector.out" &
+          collector=$!
+          announced='^Awaiting the attended suite in /qualification/output/[1-9][0-9]*\.1 '
+          until directory=$(grep -m 1 -oE "$announced" "$RUN_ROOT/collector.out"); do
+            kill -0 "$collector" 2>/dev/null || { echo "The collector ended before its announcement" >&2; exit 1; }
+            sleep 5
+          done
+          directory=${directory#Awaiting the attended suite in }
+          printf '%s\n' "${directory% }" >&3
+          exec 3>&-
+          # The attended run ends after it deleted the session; the collector then checks
+          # that the namespace is gone.
+          wait "$attended"
+          wait "$collector"
+          collector=
+          python3 deploy/gke_qualification.py verify --directory "$RUN_ROOT"
+      # Also deletes the session of an attended run that a cancellation or a failure
+      # stopped before it deleted the session itself.
+      - name: Remove the attended run's controller and any session it left
+        if: always() && env.KUBE_CONTEXT != ''
+        run: python3 deploy/qualify-kubernetes-worker.py teardown --context "$KUBE_CONTEXT"
+      - name: Restore the original platform admission settings
+        if: always() && env.KUBE_CONTEXT != ''
+        run: python3 deploy/gke_qualification.py restore --directory "$RUN_ROOT"
       - name: Assemble the verified release qualification
-        run: python3 deploy/gke_qualification.py assemble --directory "$RUN_ROOT"
+        run: python3 deploy/gke_qualification.py assemble --directory "$RUN_ROOT" --review "$RUNNER_TEMP/gke-review.txt"
       - name: Retain the candidate qualification
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

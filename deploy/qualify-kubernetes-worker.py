@@ -1038,7 +1038,8 @@ def _remove(
         if launch_attempted:
             _launch(cluster, "session.delete")
             if namespace is not None:
-                cluster.kubectl("wait", "--for=delete", "namespace/" + namespace, "--timeout=300s")
+                # GKE removes the pods and volume claims of a namespace within minutes.
+                cluster.kubectl("wait", "--for=delete", "namespace/" + namespace, "--timeout=540s")
                 removed = True
     finally:
         if fixture:

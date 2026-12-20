@@ -1657,12 +1657,13 @@ _IMAGES = {
 _PINS = {role: row["image"] for role, row in _IMAGES.items()}
 
 
-def _host_record() -> dict[str, Any]:
+def _host_record(published_images_sha256: str = "a" * 64) -> dict[str, Any]:
     containers = copy.deepcopy(_IMAGES)
     return {
         "host": "gke",
         "run_id": 18,
         "run_attempt": 1,
+        "published_images_sha256": published_images_sha256,
         "release_version": "0.5.1",
         "commit": _COMMIT,
         "workload": {
@@ -1791,7 +1792,11 @@ def _release_workspace(
                     "worker": {
                         "repository": _PINS["agent"].split("@")[0],
                         "digest": _PINS["agent"].split("@")[1],
-                    }
+                    },
+                    "runtime": {
+                        "repository": "example.invalid/runtime",
+                        "digest": "sha256:" + "5" * 64,
+                    },
                 },
             }
         )
@@ -1807,8 +1812,9 @@ def _release_workspace(
             "model": "openai/approved-model",
         },
     )
-    _host_suite(evidence, records / "gke-native", _host_record())
-    (records / "gke.json").write_text(json.dumps(_host_record()))
+    host = _host_record(_digest(published))
+    _host_suite(evidence, records / "gke-native", host)
+    (records / "gke.json").write_text(json.dumps(host))
     archive = Path(shutil.make_archive(str(tmp_path / "managed-drills"), "zip", records))
     environment = {
         "GITHUB_REPOSITORY_ID": "1",
@@ -1958,7 +1964,7 @@ def test_release_states_drill_results_of_its_verified_evidence_per_model_route(
         {"case": name, "outcome": "passed"}
         for name in sorted(evidence.EXPECTED_CASES["synthetic-kubernetes"])
     ]
-    expected_host = _host_record()
+    expected_host = _host_record(_digest(tmp_path / "published.json"))
     for role in ("workload", "supervisor"):
         for row in expected_host[role]["containers"].values():
             row["manifest_digest"] = row["image_id"].split("@")[1]
@@ -2118,7 +2124,7 @@ def test_consistent_scenarios_from_another_workflow_run_are_refused(
     assert not (workspace / "dist" / _DRILL_ASSET).exists()
 
 
-@pytest.mark.parametrize("field", ["commit", "source_ref", "worker_digest"])
+@pytest.mark.parametrize("field", ["commit", "source_ref", "worker_digest", "runtime_digest"])
 def test_release_checks_the_independent_published_image_record(
     evidence: ModuleType, tmp_path: Path, field: str
 ) -> None:
@@ -2129,6 +2135,8 @@ def test_release_checks_the_independent_published_image_record(
         record["commit"] = _OTHER_COMMIT
     elif field == "source_ref":
         record["source_ref"] = "refs/heads/topic"
+    elif field == "runtime_digest":
+        record["images"]["runtime"]["digest"] = "sha256:" + "f" * 64
     else:
         record["images"]["worker"]["digest"] = "sha256:" + "f" * 64
     published.write_text(json.dumps(record))
@@ -2136,6 +2144,8 @@ def test_release_checks_the_independent_published_image_record(
     assert completed.returncode != 0
     if field == "source_ref":
         assert "published image record is not from main" in completed.stderr
+    elif field == "runtime_digest":
+        assert "different image publication" in completed.stderr
     assert not (workspace / "dist" / _DRILL_ASSET).exists()
 
 
@@ -2271,6 +2281,7 @@ def test_gke_managed_routes_run_nothing_without_declared_routes(
         "incomplete-teardown",
         "unobserved-tool",
         "other-run",
+        "unreviewed",
     ],
 )
 def test_gke_producer_artifact_reaches_release_consumer(
@@ -2320,11 +2331,6 @@ def test_gke_producer_artifact_reaches_release_consumer(
     ).mapping()
     manifest = producer.read(managed / evidence.MANIFEST)
     publication = producer.read(Path(environment["PUBLISHED"]))
-    publication["images"]["runtime"] = {
-        "repository": "example.invalid/runtime",
-        "digest": "sha256:" + "5" * 64,
-    }
-    producer.write(Path(environment["PUBLISHED"]), publication)
     manifest["invocation"] = {}
     for role, image in publication["images"].items():
         ref = image["repository"] + "@" + image["digest"]
@@ -2368,6 +2374,7 @@ def test_gke_producer_artifact_reaches_release_consumer(
         "0.5.1",
         19 if change == "other-run" else 18,
         ("openai/approved-model@approved-provider.example",),
+        "" if change == "unreviewed" else _APPROVED + "\n",
     )
     if change != "complete":
         with pytest.raises((ValueError, KeyError)):
@@ -2385,6 +2392,7 @@ def test_gke_producer_artifact_reaches_release_consumer(
             assert "managed infrastructure cleanup did not complete" in rejected.stderr
         return
     producer.assemble(*arguments)
+    assert (target / "review.txt").read_text() == _APPROVED + "\n"
     assert "action_decisions" not in producer.read(target / "route-1" / producer.MODEL)
     archive = Path(shutil.make_archive(str(tmp_path / "produced"), "zip", target))
     environment.update(
@@ -2530,7 +2538,7 @@ def test_attended_controller_collection_verifies_source_execution_and_cleanup(
     )
     generation = 0
 
-    def transport(*args: str) -> bytes:
+    def transport(*args: str, timeout: int = 60) -> bytes:
         nonlocal generation
         if args[0] == "git":
             return _COMMIT.encode() if "rev-parse" in args else b""
@@ -2604,6 +2612,10 @@ def test_attended_controller_collection_verifies_source_execution_and_cleanup(
         if "kube-system" in args:
             return b'{"metadata":{"uid":"system-uid"}}'
         assert "namespace" in args or "wait" in args
+        if "wait" in args:
+            # The wait outlasts the attended run's own nine-minute wait for the deletion.
+            assert args[-1] == "--timeout=900s"
+            assert timeout > 900
         return b"namespace/session" if change == "cleanup" else b""
 
     monkeypatch.setattr(collector, "command", transport)
@@ -2813,10 +2825,12 @@ esac
     calls = (tmp_path / "calls").read_text().splitlines()
     if change in {"push", "workflow_dispatch"}:
         assert completed.returncode == 0, completed.stderr
+        digest = hashlib.sha256((tmp_path / "publication").read_bytes()).hexdigest()
+        assert f"PUBLICATION_SHA256={digest}" in (tmp_path / "env").read_text().splitlines()
         assert calls[1:] == ["run download", "attestation verify", "run download", "run download"]
         assert (tmp_path / "pulls").read_text().splitlines() == [
             f"pull --platform linux/amd64 {images[name]['repository']}@{images[name]['digest']}"
-            for name in ("worker", "runtime")
+            for name in ("worker", "runtime", "sandbox-gateway")
         ]
     else:
         assert completed.returncode != 0
@@ -2825,6 +2839,101 @@ esac
             assert calls[1:] == ["run download", "attestation verify"]
         else:
             assert len(calls) == 1
+
+
+_ATTENDED_IDENTITY = {
+    "GKE_SESSION_NAMESPACE": "hw-s-0123456789abcdef",
+    "GKE_GATEWAY_NAMESPACE": "heartwood-sessions",
+    "GKE_GATEWAY_POD": "hw-gw-0123456789abcdef",
+    "GKE_GATEWAY_CONTAINER": "gateway",
+    "GKE_CONTROLLER_NAMESPACE": "heartwood-sessions",
+    "GKE_CONTROLLER_POD": "hw-qualification-controller",
+    "GKE_CONTROLLER_CONTAINER": "controller",
+    "GKE_CONTROLLER_ACCOUNT": "hw-gw-0123456789abcdef",
+    "GKE_CONTROLLER_IMAGE": "registry.example/controller@sha256:" + "c" * 64,
+}
+
+
+@pytest.mark.parametrize(
+    "change", ["complete", "attended-fails", "collector-fails", "cases-fail", "collection-fails"]
+)
+def test_gke_attended_run_receives_the_collector_announcement(tmp_path: Path, change: str) -> None:
+    workflow = _workflow("gke-qualification.yml")
+    script = next(
+        step["run"]
+        for step in workflow["jobs"]["qualify"]["steps"]
+        if step.get("name") == "Run the attended worker qualification and collect its cases"
+    )
+    identity = "".join(f"{name}={value}\\n" for name, value in _ATTENDED_IDENTITY.items())
+    python = tmp_path / "python3"
+    python.write_text(f"""#!/bin/bash
+[[ "$1" == -u ]] && shift
+case "$1" in
+  deploy/qualify-kubernetes-worker.py)
+    [[ "$*" == *" run --context gke_context --attended "* ]] || exit 9
+    [[ "$EXAMPLE" == attended-fails ]] && exit 3
+    printf '{identity}'
+    printf 'Enter the run directory that the collector announces: '
+    read -r directory || {{ echo closed > "$FIXTURE/attended"; exit 4; }}
+    echo "$directory" > "$FIXTURE/attended"
+    [[ "$EXAMPLE" == cases-fail ]] && exit 5
+    exit 0 ;;
+  deploy/gke_qualification.py)
+    env | grep -E '^(SESSION_NAMESPACE|GATEWAY_POD|CONTROLLER_IMAGE)=' | sort > "$FIXTURE/bound" ;;
+  deploy/gke_controller_records.py)
+    [[ "$EXAMPLE" == collector-fails ]] && exit 6
+    echo "Awaiting the attended suite in /qualification/output/18.1 on the selected controller"
+    until [[ -s "$FIXTURE/attended" ]]; do /bin/sleep 0.05; done
+    # The suite of a failed attended run never completes.
+    [[ "$EXAMPLE" == cases-fail ]] && while :; do /bin/sleep 0.05; done
+    [[ "$EXAMPLE" == collection-fails ]] && exit 7
+    echo collected > "$FIXTURE/collected" ;;
+  *) exit 8 ;;
+esac
+""")
+    sleep = tmp_path / "sleep"
+    sleep.write_text("#!/bin/bash\n/bin/sleep 0.05\n")
+    python.chmod(0o755)
+    sleep.chmod(0o755)
+    root = tmp_path / "run"
+    root.mkdir()
+    completed = subprocess.run(
+        ["bash", "-c", script],
+        cwd=_ROOT,
+        stdin=subprocess.DEVNULL,
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "RUN_ROOT": str(root),
+            "KUBE_CONTEXT": "gke_context",
+            "FIXTURE": str(tmp_path),
+            "EXAMPLE": change,
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    attended = tmp_path / "attended"
+    if change == "complete":
+        assert completed.returncode == 0, completed.stderr
+        assert attended.read_text() == "/qualification/output/18.1\n"
+        assert (tmp_path / "bound").read_text().splitlines() == [
+            f"CONTROLLER_IMAGE={_ATTENDED_IDENTITY['GKE_CONTROLLER_IMAGE']}",
+            f"GATEWAY_POD={_ATTENDED_IDENTITY['GKE_GATEWAY_POD']}",
+            f"SESSION_NAMESPACE={_ATTENDED_IDENTITY['GKE_SESSION_NAMESPACE']}",
+        ]
+        assert (tmp_path / "collected").is_file()
+        return
+    assert completed.returncode != 0
+    assert not (tmp_path / "collected").exists()
+    if change == "attended-fails":
+        assert not (tmp_path / "bound").exists()
+        assert not attended.exists()
+    elif change == "collector-fails":
+        # Without an announcement the attended run reads the closed pipe and ends, which
+        # deletes its session.
+        assert attended.read_text() == "closed\n"
+    else:
+        assert attended.read_text() == "/qualification/output/18.1\n"
 
 
 def test_published_native_build_inputs_need_no_run_owned_tags(
@@ -2844,3 +2953,249 @@ def test_published_native_build_inputs_need_no_run_owned_tags(
     assert commands == []
     assert build_reference("candidate:local", "local-image-id", "run:worker") == "run:worker"
     assert commands == [["docker", "tag", "local-image-id", "run:worker"]]
+
+
+_REVIEWED_ENVIRONMENT = {
+    "name": "gke-qualification",
+    "can_admins_bypass": False,
+    "protection_rules": [
+        {
+            "type": "required_reviewers",
+            "prevent_self_review": False,
+            "reviewers": [{"type": "User", "reviewer": {"login": "owner", "id": 1}}],
+        },
+        {"type": "branch_policy"},
+    ],
+}
+_APPROVAL = {
+    "state": "approved",
+    "environments": [{"name": "gke-qualification"}],
+    "user": {"login": "owner"},
+    "comment": "",
+}
+_APPROVED = (
+    "Approved in gke-qualification by owner; self-review is allowed, "
+    "and administrators may not bypass the review."
+)
+
+
+@pytest.mark.parametrize(
+    ("change", "refusal"),
+    [
+        ("approved", None),
+        ("mixed", None),
+        ("self-review-refused", None),
+        ("no-rule", "requires no reviewers"),
+        ("no-reviewers", "requires no reviewers"),
+        ("other-environment", "requires no reviewers"),
+        ("bypass-allowed", "lets administrators bypass"),
+        ("bypass-unstated", "lets administrators bypass"),
+        ("no-approval", "No reviewer approved this run"),
+        ("rejected", "No reviewer approved this run"),
+        ("approved-elsewhere", "No reviewer approved this run"),
+        ("null-user", "No reviewer approved this run"),
+    ],
+)
+def test_gke_qualification_runs_only_after_a_required_review(
+    monkeypatch: pytest.MonkeyPatch, change: str, refusal: str | None
+) -> None:
+    monkeypatch.syspath_prepend(str(_ROOT / "deploy"))
+    producer = importlib.import_module("gke_qualification")
+    environment: dict[str, Any] = copy.deepcopy(_REVIEWED_ENVIRONMENT)
+    approvals: list[dict[str, Any]] = [copy.deepcopy(_APPROVAL)]
+    expected = _APPROVED
+    if change == "mixed":
+        rejected = {**copy.deepcopy(_APPROVAL), "state": "rejected", "user": {"login": "other"}}
+        approvals = [rejected, *approvals]
+    elif change == "self-review-refused":
+        environment["protection_rules"][0]["prevent_self_review"] = True
+        expected = expected.replace("self-review is allowed", "self-review is refused")
+    elif change == "no-rule":
+        environment["protection_rules"] = [{"type": "branch_policy"}]
+    elif change == "no-reviewers":
+        environment["protection_rules"][0]["reviewers"] = []
+    elif change == "other-environment":
+        environment["name"] = "dev"
+    elif change == "bypass-allowed":
+        environment["can_admins_bypass"] = True
+    elif change == "bypass-unstated":
+        del environment["can_admins_bypass"]
+    elif change == "no-approval":
+        approvals = []
+    elif change == "rejected":
+        approvals[0]["state"] = "rejected"
+    elif change == "approved-elsewhere":
+        approvals[0]["environments"] = [{"name": "release"}]
+    elif change == "null-user":
+        approvals[0]["user"] = None
+    if refusal is None:
+        assert producer.review(environment, approvals) == expected
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            producer.review(environment, approvals)
+
+
+def _qualify_steps() -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = _workflow("gke-qualification.yml")["jobs"]["qualify"]["steps"]
+    return steps
+
+
+def _step(name: str) -> dict[str, Any]:
+    return next(step for step in _qualify_steps() if step.get("name") == name)
+
+
+def test_gke_admission_is_restored_before_evidence_is_assembled() -> None:
+    steps = _qualify_steps()
+    admit = _step("Admit the qualification images on the installed platform")
+    collect = _step("Run the attended worker qualification and collect its cases")
+    teardown = _step("Remove the attended run's controller and any session it left")
+    restore = _step("Restore the original platform admission settings")
+    assemble = _step("Assemble the verified release qualification")
+    order = [steps.index(step) for step in (admit, collect, teardown, restore, assemble)]
+    assert order == sorted(order)
+    assert "gke_qualification.py admit" in admit["run"]
+    assert collect["run"].index('wait "$collector"') < collect["run"].index(
+        "gke_qualification.py verify"
+    )
+    assert restore["if"] == "always() && env.KUBE_CONTEXT != ''"
+    assert "gke_qualification.py restore" in restore["run"]
+    assert "continue-on-error" not in restore
+
+
+def test_gke_qualification_job_runs_only_once_for_the_candidate_on_main() -> None:
+    job = _workflow("gke-qualification.yml")["jobs"]["qualify"]
+    assert job["if"] == (
+        "github.ref == 'refs/heads/main' && github.run_attempt == 1 "
+        "&& inputs.candidate == github.sha"
+    )
+    assert job["environment"] == "gke-qualification"
+    assert "continue-on-error" not in job
+    review = _step("Check the review of the run")
+    assert "if" not in review
+    assert "continue-on-error" not in review
+
+
+def test_gke_review_check_reads_the_environment_and_the_run_with_the_job_token(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "environment.json").write_text(json.dumps(_REVIEWED_ENVIRONMENT))
+    (tmp_path / "approvals.json").write_text("[]")
+    gh = tmp_path / "gh"
+    gh.write_text("""#!/bin/bash
+set -eu
+echo "$*" >> "$FIXTURE/calls"
+case "$2" in
+  repos/example/heartwood/environments/gke-qualification) cat "$FIXTURE/environment.json" ;;
+  repos/example/heartwood/actions/runs/18/approvals) cat "$FIXTURE/approvals.json" ;;
+  *) exit 1 ;;
+esac
+""")
+    gh.chmod(0o755)
+    names = [step.get("name") for step in _qualify_steps()]
+    # The review is checked right after the checkout, before the drills and the sign-in.
+    assert names.index("Check the review of the run") == 1
+    step = _step("Check the review of the run")
+    assert step["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    assemble = _step("Assemble the verified release qualification")
+    assert '--review "$RUNNER_TEMP/gke-review.txt"' in step["run"]
+    assert '--review "$RUNNER_TEMP/gke-review.txt"' in assemble["run"]
+
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-c", step["run"]],
+            cwd=_ROOT,
+            stdin=subprocess.DEVNULL,
+            env={
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "GITHUB_REPOSITORY": "example/heartwood",
+                "GITHUB_RUN_ID": "18",
+                "RUNNER_TEMP": str(tmp_path),
+                "FIXTURE": str(tmp_path),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            capture_output=True,
+            text=True,
+        )
+
+    refused = run()
+    assert refused.returncode != 0
+    assert "No reviewer approved this run" in refused.stderr
+    assert not (tmp_path / "gke-review.txt").exists()
+    (tmp_path / "approvals.json").write_text(json.dumps([_APPROVAL]))
+    approved = run()
+    assert approved.returncode == 0, approved.stderr
+    assert approved.stdout == _APPROVED + "\n"
+    assert (tmp_path / "gke-review.txt").read_text() == _APPROVED + "\n"
+
+
+@pytest.mark.parametrize("answer", ["yes", "no", "error"])
+def test_gke_connection_stops_before_the_images_without_cluster_administration(
+    tmp_path: Path, answer: str
+) -> None:
+    names = [step.get("name") for step in _qualify_steps()]
+    connect = "Connect to the cluster and the qualification registry"
+    assert names.index(connect) < names.index(
+        "Build the qualification images and read their node inventory"
+    )
+    gcloud = tmp_path / "gcloud"
+    gcloud.write_text('#!/bin/bash\necho "$*" >> "$FIXTURE/gcloud.log"\n')
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text("""#!/bin/bash
+case "$*" in
+  "config current-context") echo gke_context ;;
+  "auth can-i * * --all-namespaces")
+    case "$EXAMPLE" in
+      yes) echo yes ;;
+      no) echo no; echo "Warning: the identity holds no binding" >&2; exit 1 ;;
+      *) echo "Unable to connect to the server: timeout" >&2; exit 1 ;;
+    esac ;;
+  *) exit 9 ;;
+esac
+""")
+    gcloud.chmod(0o755)
+    kubectl.chmod(0o755)
+    (tmp_path / "python3").symlink_to(sys.executable)
+    root = tmp_path / "run"
+    root.mkdir()
+    completed = subprocess.run(
+        ["bash", "-c", _step(connect)["run"]],
+        cwd=_ROOT,
+        stdin=subprocess.DEVNULL,
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "CLOUD_PROJECT": "project",
+            "CLOUD_LOCATION": "us-central1-a",
+            "CLOUD_CLUSTER": "cluster",
+            "KUBE_IDENTITY": "qualification@project.iam.gserviceaccount.com",
+            "REGISTRY": "us-central1-docker.pkg.dev/project/heartwood-qualification",
+            "PLATFORM_PROJECT": "demo",
+            "RESEARCHER_SUBJECT": "subject",
+            "RESEARCHER_ISSUER": "https://keycloak.example/realms/heartwood",
+            "GITHUB_ENV": str(tmp_path / "env"),
+            "RUN_ROOT": str(root),
+            "FIXTURE": str(tmp_path),
+            "EXAMPLE": answer,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        capture_output=True,
+        text=True,
+    )
+    exported = (tmp_path / "env").read_text() if (tmp_path / "env").exists() else ""
+    docker = "auth configure-docker" in (tmp_path / "gcloud.log").read_text()
+    if answer == "yes":
+        assert completed.returncode == 0, completed.stderr
+        assert exported == "KUBE_CONTEXT=gke_context\n"
+        assert docker
+        return
+    assert completed.returncode != 0
+    assert "KUBE_CONTEXT" not in exported
+    assert not docker
+    if answer == "no":
+        assert (
+            "may not administer the cluster; run gke_deployment.py deploy with --qualification"
+            in (completed.stderr)
+        )
+        assert "the identity holds no binding" in completed.stderr
+    else:
+        assert "kubectl could not check" in completed.stderr
+        assert "Unable to connect to the server: timeout" in completed.stderr

@@ -30,6 +30,8 @@ from qualification_evidence import (
 )
 
 PYTHON = "/opt/heartwood/.venv/bin/python"
+# How long the collector waits for the session namespace to disappear.
+NAMESPACE_DELETION_SECONDS = 900
 SOURCES = {
     **{
         f"/opt/qualification/tests/{p.name}": p
@@ -59,9 +61,9 @@ SOURCES = {
 }
 
 
-def command(*args: str) -> bytes:
+def command(*args: str, timeout: int = 60) -> bytes:
     """Read one bounded command result."""
-    return subprocess.check_output(args, timeout=60)
+    return subprocess.check_output(args, timeout=timeout)
 
 
 def collect(root: Path) -> None:
@@ -84,7 +86,7 @@ def collect(root: Path) -> None:
             or spec["image"] != env["CONTROLLER_IMAGE"]
             or not status["ready"]
         ):
-            raise ValueError("qualification controller differs from protected configuration")
+            raise ValueError("qualification controller differs from the attended run's identity")
         return live["metadata"]["uid"], status["containerID"], live["spec"]["nodeName"]
 
     def remote(code: str, *args: str) -> bytes:
@@ -167,11 +169,19 @@ def collect(root: Path) -> None:
     if before != identity() or json.loads(remote(hash_code, *SOURCES)) != expected:
         raise ValueError("controller identity or code changed during qualification")
     # Namespace retirement is performed by its owner. A replacement of the same name is ambiguous.
+    # The attended run deletes the session after the cases and waits up to nine minutes for
+    # its namespace, whose pods and volume claims GKE removes within minutes; this wait
+    # outlasts that one.
     if command(
         "kubectl", "get", "namespace", binding["namespace"], "--ignore-not-found", "-oname"
     ).strip():
         command(
-            "kubectl", "wait", "--for=delete", "namespace/" + binding["namespace"], "--timeout=45s"
+            "kubectl",
+            "wait",
+            "--for=delete",
+            "namespace/" + binding["namespace"],
+            f"--timeout={NAMESPACE_DELETION_SECONDS}s",
+            timeout=NAMESPACE_DELETION_SECONDS + 60,
         )
     if command(
         "kubectl", "get", "namespace", binding["namespace"], "--ignore-not-found", "-oname"

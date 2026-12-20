@@ -5,5 +5,5 @@
 # Reference hosts and capable-model routes for which every release states its qualification
 # and agent safety drill results. Routes are named MODEL@HOST as qualification evidence
 # records them. A listed host or route requires the reviewed GKE qualification artifact.
-routes = []
-hosts = []
+routes = ["openai/claude-sonnet-5-5@aiapi-prod.stanford.edu"]
+hosts = ["gke"]

@@ -102,7 +102,7 @@ from heartwood.session import CommandKind, EventKind, SessionEvent, validate_ses
 
 __all__ = ["__version__", "main"]
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 _PROG = "heartwood"
 
