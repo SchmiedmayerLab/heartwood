@@ -38,6 +38,12 @@ from the token prices of the model's runtime profile in syntheticPrices.
 {{- fail (printf "syntheticPrices has no inference runtime profile %s with input and output token prices" $model.name) -}}
 {{- end -}}
 {{- $parameters := deepCopy ($model.litellmParams | default dict) -}}
+{{- /* The providers whose calls the proxy's connect bound covers; the proxy checks the same list at its start. */ -}}
+{{- $covered := list "anthropic" "bedrock" "gemini" "hosted_vllm" "openai" "vertex_ai" -}}
+{{- $provider := $parameters.custom_llm_provider | default (regexFind "^[^/]+/" (toString $parameters.model) | trimSuffix "/") -}}
+{{- if not (has $provider $covered) -}}
+{{- fail (printf "inference.models %s must name its LiteLLM provider as a model prefix, one of %s, whose calls the connect bound covers" $model.name (join ", " $covered)) -}}
+{{- end -}}
 {{- if $model.apiKeySecret -}}
 {{- $_ := set $parameters "api_key" (printf "os.environ/HW_MODEL_KEY_%d" $index) -}}
 {{- end -}}
@@ -50,6 +56,9 @@ from the token prices of the model's runtime profile in syntheticPrices.
 {{- regexReplaceAll "(_cost_per_token): [\"']([0-9.]+)[\"']" (dict "model_list" $models "general_settings" $general "litellm_settings" $settings | toYaml) "${1}: ${2}" -}}
 {{- end -}}
 {{- $image := required "images.litellm must name the platform LiteLLM image by digest" .Values.images.litellm -}}
+{{- if ge (int .Values.inference.connectTimeoutSeconds) (int .Values.inference.requestTimeoutSeconds) -}}
+{{- fail "inference.connectTimeoutSeconds must be below inference.requestTimeoutSeconds, which bounds the whole call" -}}
+{{- end -}}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -173,6 +182,9 @@ spec:
             # The platform's bound on one worker request; the proxy refuses to start without it.
             - name: HEARTWOOD_WORKER_REQUEST_TIMEOUT_SECONDS
               value: {{ .Values.inference.requestTimeoutSeconds | quote }}
+            # The bound on connecting to a model backend; the proxy refuses to start without it.
+            - name: HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS
+              value: {{ .Values.inference.connectTimeoutSeconds | quote }}
             {{- range $index, $model := .Values.inference.models }}
             {{- with $model.apiKeySecret }}
             - name: HW_MODEL_KEY_{{ $index }}

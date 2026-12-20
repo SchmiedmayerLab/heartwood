@@ -74,8 +74,16 @@ OPERATION_TAG = "heartwood-operation"
 # Seconds after which a submission whose creation reply was lost and whose task cannot be
 # found counts as not accepted.
 SUBMISSION_GRACE_SECONDS = 120
-# Seconds that a presigned URL stays valid beyond the latest moment the task needs it.
-URL_MARGIN_SECONDS = 300
+# Seconds that the service waits beyond the start deadline for the executor's own report
+# that no node took the task's worker pod, four of the Funnel server's reconcile periods
+# of 15 seconds, before it cancels the task as not started.
+SCHEDULING_REPORT_SECONDS = 60
+# Seconds that a presigned URL stays valid beyond the start deadline: the wait for the
+# executor's report and up to 300 seconds until the service's next refresh cancels the task.
+URL_MARGIN_SECONDS = 300 + SCHEDULING_REPORT_SECONDS
+# The executor's system log of a task whose worker pod no node took within the start
+# deadline, the Funnel server's Kubernetes.Timeout.
+_UNSCHEDULED = "worker pod scheduling timed out"
 # Pages of tasks read in one listing, of 100 tasks each.
 MAX_PAGES = 100
 # The longest description and data scope of a proposal.
@@ -264,11 +272,20 @@ def _attempt_times(previous: AttemptTimes, view: TesTaskView, now: datetime) -> 
 
 
 def _run_seconds(record: Operation) -> int:
-    """Sum attempt durations, closing only the last open attempt at termination or loss."""
+    """Sum attempt durations, closing only the last open attempt at termination or loss.
+
+    The executor reported no end of an open attempt, so it ends when the service observed
+    the termination or the loss, and no later than the task's start plus its run time
+    limit. The observation of a lost task can lie long after the task stopped, as when the
+    records are restored into a new cluster.
+    """
     elapsed = timedelta()
     for index, (start, end) in enumerate(record.attempts):
         if end is None and index == len(record.attempts) - 1:
             end = record.ended_at
+            if end is not None and record.started_at is not None:
+                limit = timedelta(seconds=record.max_runtime_seconds)
+                end = min(end, record.started_at + limit)
         if start is not None and end is not None and end > start:
             elapsed += end - start
     return math.ceil(elapsed.total_seconds())
@@ -302,6 +319,11 @@ def _outcome(view: TesTaskView) -> str | None:
             return "The task image could not be pulled."
         if "is missing" in system:
             return "The worker of the task was lost."
+        if _UNSCHEDULED in system:
+            return (
+                "The task's worker could not be scheduled on any node before the start "
+                "deadline, as when no node with the requested resources became available."
+            )
         return "The executor reported a system error."
     if view.state == "PREEMPTED":
         return "The task was preempted."
@@ -659,6 +681,10 @@ class JobService:
         with self._locks[caller.project]:
             record = self._records.get(caller.project, operation_id)
             if record is None:
+                # The ledger can hold a reservation that these records do not know, as
+                # when it was restored from a later backup than they were. The identifier
+                # is failed for good only once the ledger has ended it.
+                self._budgets.settle(caller.project, operation_id, self._usage(0, 0))
                 record = Operation(
                     project=caller.project,
                     operation_id=operation_id,
@@ -867,9 +893,11 @@ class JobService:
             return record
         failure = None
         if record.started_at is None:
-            if now - record.created_at > timedelta(seconds=self._settings.start_deadline_seconds):
-                deadline = self._settings.start_deadline_seconds
-                failure = f"The task did not start within {deadline} seconds."
+            # The executor reports a task that no node took, so the service waits for that
+            # report before it cancels a task that did not start for another reason.
+            waited = self._settings.start_deadline_seconds + SCHEDULING_REPORT_SECONDS
+            if now - record.created_at > timedelta(seconds=waited):
+                failure = f"The task did not start within {waited} seconds."
         elif now - record.started_at > timedelta(seconds=record.max_runtime_seconds):
             failure = (
                 f"The task exceeded its run time limit of {record.max_runtime_seconds} seconds."
@@ -912,7 +940,9 @@ class JobService:
         no record and is cancelled. The listing runs without the project's lock, and each
         task and record is then handled under it, so calls of the project wait for one
         step at most. One task or record that fails is logged and the others are still
-        reconciled. Return the identifiers of the cancelled tasks.
+        reconciled. A reservation that the ledger still holds for an operation without a
+        record or with a settled one is settled again. Return the identifiers of the
+        cancelled tasks.
         """
         cancelled: list[str] = []
         executor = self._executors[project]
@@ -965,7 +995,43 @@ class JobService:
                         self._refresh(record)
             except Exception:
                 _LOGGER.exception("refreshing %s of %s failed", listed.operation_id, project)
+        self._release_ended(project)
         return cancelled
+
+    def _release_ended(self, project: str) -> None:
+        """Settle the held reservations of operations that these records do not keep open.
+
+        A submission is recorded before it reserves and marked settled after the ledger
+        settled it, so the ledger holds such a reservation only when it and the records
+        come from different times, as after a restore from a backup that was taken while
+        the platform ran. An operation without a record never ran as far as these records
+        know and is settled at no run time, which also refuses a later submission of it.
+        A settled operation is settled again with its recorded run time.
+        """
+        try:
+            held = self._budgets.held(project)
+        except httpx.HTTPError:
+            _LOGGER.warning("could not list the held reservations of %s", project)
+            return
+        for operation_id in held:
+            try:
+                with self._locks[project]:
+                    record = self._records.get(project, operation_id)
+                    if record is not None and not record.settled:
+                        continue
+                    _LOGGER.warning(
+                        "settling the reservation of %s of %s, which no open operation holds",
+                        operation_id,
+                        project,
+                    )
+                    usage = (
+                        self._usage(0, 0)
+                        if record is None
+                        else self._usage(record.gpu_count, _run_seconds(record))
+                    )
+                    self._budgets.settle(project, operation_id, usage)
+            except Exception:
+                _LOGGER.exception("settling %s of %s failed", operation_id, project)
 
     # Observations.
 

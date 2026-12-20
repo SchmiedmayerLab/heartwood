@@ -14,6 +14,7 @@ import io
 import json
 import sys
 import urllib.error
+from datetime import UTC, datetime
 from email.message import Message
 from pathlib import Path
 from types import ModuleType
@@ -406,6 +407,7 @@ def test_a_first_run_sets_everything_up_once_and_a_second_run_writes_nothing() -
         "roles/storage.objectAdmin",
         "roles/resourcemanager.projectIamAdmin",
         "roles/pubsub.publisher",
+        "roles/gkebackup.viewer",
     }
     enabled = [entry for entry in project.writes if entry[0] == "enable"]
     assert len(enabled) == 1
@@ -695,6 +697,30 @@ def test_an_http_error_message_does_not_contain_the_token() -> None:
 
     assert "403" in str(raised.value)
     assert _TOKEN not in str(raised.value)
+
+
+def test_a_refused_access_token_is_read_again_once() -> None:
+    project = FakeProject()
+    answers = [401, 200, 401, 401]
+
+    def opener(request: Any, timeout: float) -> _Response:  # noqa: ANN401
+        assert timeout > 0
+        status = answers.pop(0)
+        if status != 200:
+            raise urllib.error.HTTPError(
+                request.full_url, status, "Unauthorized", Message(), io.BytesIO(b"expired")
+            )
+        return _Response(b'{"backupPlans": []}')
+
+    api = gke_project.google_api(_PROJECT, gke_project.Gcloud(project), opener)
+    # A run that outlives its token reads a new one and repeats the request.
+    assert api("GET", "https://gkebackup.googleapis.com/v1/x", None) == {"backupPlans": []}
+    assert len(project.calls) == 2
+    # A token that is refused twice fails the request.
+    with pytest.raises(gke_project.SetupError, match="answered 401"):
+        api("GET", "https://gkebackup.googleapis.com/v1/x", None)
+    assert len(project.calls) == 3
+    assert answers == []
 
 
 def test_a_budget_is_created_when_missing_and_other_budgets_stay() -> None:
@@ -1147,7 +1173,7 @@ def test_the_cost_check_prints_totals_and_the_latest_cost_line() -> None:
             return gke_project.Result(0, json.dumps([entry]), "")
         return project(arguments)
 
-    assert gke_project.cost(_PROJECT, gke_project.Gcloud(runner), lines.append) == 0
+    assert gke_project.cost(_PROJECT, gke_project.Gcloud(runner), project.api, lines.append) == 0
 
     assert "Total: 0.1340 USD per hour, 96.49 USD per 30 days." in lines
     assert "Not estimated and not included: 1 resource." in lines
@@ -1280,3 +1306,192 @@ def test_a_caller_receives_no_dns_role_when_the_zone_grant_is_in_place() -> None
     assert _setup(project, dns_zone="heartwood") == 0
 
     assert "roles/dns.admin" not in _granted(project, _CALLER)
+
+
+def test_the_operator_manages_backups_only_for_a_deployment_with_backups() -> None:
+    project = FakeProject()
+    assert _setup(project, backup=True, budget=None) == 0
+    assert {"roles/gkebackup.viewer", "roles/gkebackup.admin"} <= _granted(project, _OPERATOR)
+    assert "gkebackup.googleapis.com" in project.enabled
+    project.writes.clear()
+    assert _setup(project, backup=True, budget=None) == 0
+    assert project.writes == []
+
+    # A setup without the option removes the management role and keeps the listing.
+    lines: list[str] = []
+    assert _setup(project, lines, budget=None) == 0
+    assert project.writes == [("project removal", _OPERATOR, "roles/gkebackup.admin")]
+    assert any("which only a deployment with backups needs" in line for line in lines)
+    held = gke_project._roles_of(project.policy or {}, _OPERATOR)
+    assert "roles/gkebackup.viewer" in held
+    assert "roles/gkebackup.admin" not in held
+
+
+_PLAN = f"projects/{_PROJECT}/locations/us-central1/backupPlans/heartwood-reference"
+_NOW = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+
+
+def _plan(**fields: Any) -> dict[str, Any]:  # noqa: ANN401
+    return {
+        "name": _PLAN,
+        "state": "READY",
+        "createTime": "2026-12-01T00:00:00.123456789Z",
+        "backupSchedule": {"cronSchedule": "17 9 * * *"},
+        "protectedNamespaceCount": 2,
+        "lastSuccessfulBackupTime": "2026-12-17T09:21:40Z",
+        "backups": [
+            {
+                "name": f"{_PLAN}/backups/a",
+                "sizeBytes": str(3 * 2**30),
+                "state": "FAILED",
+                "createTime": "2026-12-16T09:17:00Z",
+            },
+            {
+                "name": f"{_PLAN}/backups/b",
+                "sizeBytes": str(2**30),
+                "state": "SUCCEEDED",
+                "createTime": "2026-12-17T09:17:00Z",
+                "completeTime": "2026-12-17T09:21:40Z",
+            },
+        ],
+        **fields,
+    }
+
+
+def test_the_estimate_prices_the_namespaces_and_the_storage_of_a_backup_plan() -> None:
+    plan, stored = gke_project.estimate([], [], [], [], [], [_plan()])
+    assert plan.description.startswith("Backup plan heartwood-reference (us-central1, 2 namespaces")
+    # 9.00 USD per namespace and month, and 0.045 USD per GiB and month.
+    assert plan.hourly == pytest.approx(2 * 9.00 / 730)
+    assert round(plan.hourly or 0, 4) == 0.0247
+    assert "2 backups of heartwood-reference, 4.00 GiB stored" in stored.description
+    assert stored.hourly == pytest.approx(4 * 0.045 / 730)
+    # A deactivated plan is not charged for namespaces, and a plan without a backup has none.
+    assert gke_project.estimate([], [], [], [], [], [_plan(deactivated=True)])[0].hourly == 0
+    empty = _plan(protectedNamespaceCount=None, backups=[])
+    assert [item.hourly for item in gke_project.estimate([], [], [], [], [], [empty])] == [0, 0]
+    elsewhere = _plan(name=_PLAN.replace("us-central1", "europe-west4"))
+    assert gke_project.estimate([], [], [], [], [], [elsewhere])[0].hourly is None
+
+
+@pytest.mark.parametrize(
+    ("schedule", "since", "until", "expected"),
+    [
+        ("17 9 * * *", "2026-12-17T09:21:00", "2026-12-18T09:16:00", 0),
+        ("17 9 * * *", "2026-12-17T09:21:00", "2026-12-18T09:17:00", 1),
+        ("17 9 * * *", "2026-12-15T09:21:00", "2026-12-17T12:00:00", 2),
+        ("17 9 * * *", "2026-01-01T00:00:00", "2026-12-17T12:00:00", 2),
+        ("*/10 * * * *", "2026-12-17T11:45:00", "2026-12-17T12:00:00", 2),
+        ("0 3 * * 0", "2026-12-06T03:00:00", "2026-12-17T12:00:00", 1),
+        ("0 3 1 * 7", "2026-11-30T00:00:00", "2026-12-07T12:00:00", 2),
+        ("30 2 1-7 1,7 *", "2026-01-08T00:00:00", "2026-12-17T12:00:00", 2),
+        ("5/20 4 * * *", "2026-12-17T00:00:00", "2026-12-17T04:30:00", 2),
+    ],
+)
+def test_scheduled_times_are_counted_between_two_moments(
+    schedule: str, since: str, until: str, expected: int
+) -> None:
+    first = datetime.fromisoformat(since).replace(tzinfo=UTC)
+    last = datetime.fromisoformat(until).replace(tzinfo=UTC)
+    assert gke_project.scheduled_times(schedule, first, last) == expected
+
+
+@pytest.mark.parametrize(
+    "schedule", ["daily", "17 9 * *", "61 9 * * *", "17 9 * JAN *", "5-1 * * * *"]
+)
+def test_a_schedule_outside_the_evaluated_form_is_not_counted(schedule: str) -> None:
+    assert gke_project.scheduled_times(schedule, _NOW, _NOW) is None
+
+
+def test_the_state_of_a_backup_plan_names_what_needs_attention() -> None:
+    described = gke_project.plan_state(_plan(), _NOW)
+    assert described == [
+        "Backup plan heartwood-reference: state READY, schedule 17 9 * * *, 2 backups, "
+        "last successful backup 2026-12-17T09:21:40+00:00.",
+        "  b: SUCCEEDED, completed 2026-12-17T09:21:40Z",
+        "  a: FAILED, completed not yet",
+    ]
+    stale = gke_project.plan_state(_plan(lastSuccessfulBackupTime="2026-12-15T09:21:40Z"), _NOW)
+    assert "no backup succeeded since the last two scheduled times" in stale[-1]
+    # A plan that never succeeded counts from its creation.
+    never = gke_project.plan_state(_plan(lastSuccessfulBackupTime=None), _NOW)
+    assert "last successful backup none" in never[0]
+    assert "WARNING" in never[-1]
+    paused = _plan(backupSchedule={"cronSchedule": "17 9 * * *", "paused": True})
+    assert "the schedule is paused" in gke_project.plan_state(paused, _NOW)[-1]
+    assert "deactivated" in gke_project.plan_state(_plan(deactivated=True), _NOW)[-1]
+    failed = gke_project.plan_state(_plan(state="FAILED", stateReason="no agent"), _NOW)
+    assert failed[1] == "  State reason: no agent"
+    # Only the three newest backups are named.
+    many = [
+        {"name": f"{_PLAN}/backups/{n}", "createTime": f"2026-12-0{n}T00:00:00Z"}
+        for n in range(1, 6)
+    ]
+    names = [
+        line.split(":")[0].strip()
+        for line in gke_project.plan_state(_plan(backups=many), _NOW)[1:4]
+    ]
+    assert names == ["5", "4", "3"]
+
+
+def _backup_api(plans: list[dict[str, Any]], unreachable: bool = False) -> Any:  # noqa: ANN401
+    def api(method: str, url: str, body: dict[str, Any] | None) -> Any:  # noqa: ANN401
+        assert (method, body) == ("GET", None)
+        path = url.removeprefix("https://gkebackup.googleapis.com/v1/")
+        if path == f"projects/{_PROJECT}/locations/-/backupPlans":
+            listed = [
+                {key: value for key, value in plan.items() if key != "backups"} for plan in plans
+            ]
+            return {
+                "backupPlans": listed,
+                **({"unreachable": ["europe-west4"]} if unreachable else {}),
+            }
+        (plan,) = [plan for plan in plans if path == f"{plan['name']}/backups"]
+        return {"backups": plan["backups"]}
+
+    return api
+
+
+def test_the_inventory_lists_backup_plans_with_their_backups_when_the_api_is_enabled() -> None:
+    project = FakeProject()
+    gcloud = gke_project.Gcloud(project)
+    # Without the API, the project holds no plan and nothing is requested.
+    assert gke_project.inventory(_PROJECT, gcloud, project.api).plans == []
+    assert project.requests == []
+    project.enabled.add("gkebackup.googleapis.com")
+    found = gke_project.inventory(_PROJECT, gcloud, _backup_api([_plan()]))
+    assert [plan["name"] for plan in found.plans] == [_PLAN]
+    assert len(found.plans[0]["backups"]) == 2
+
+
+def test_an_inventory_that_cannot_list_every_backup_plan_fails() -> None:
+    project = FakeProject()
+    project.enabled.add("gkebackup.googleapis.com")
+    gcloud = gke_project.Gcloud(project)
+
+    def denied(method: str, url: str, _: dict[str, Any] | None) -> Any:  # noqa: ANN401
+        raise gke_project.SetupError(f"{method} {url} answered 403: denied")
+
+    for api in (denied, _backup_api([_plan()], unreachable=True)):
+        with pytest.raises(gke_project.SetupError, match=r"roles/gkebackup\.viewer"):
+            gke_project.inventory(_PROJECT, gcloud, api)
+
+
+def test_the_cost_check_shows_the_plans_and_warns_about_a_stale_backup() -> None:
+    project = FakeProject()
+    project.enabled.add("gkebackup.googleapis.com")
+    lines: list[str] = []
+    plan = _plan(lastSuccessfulBackupTime="2026-12-14T09:21:40Z")
+
+    def runner(arguments: list[str]) -> Any:  # noqa: ANN401
+        if arguments[1:3] == ["logging", "read"]:
+            return gke_project.Result(1, "", "denied")
+        return project(arguments)
+
+    gke_project.cost(
+        _PROJECT, gke_project.Gcloud(runner), _backup_api([plan]), lines.append, now=lambda: _NOW
+    )
+    text = "\n".join(lines)
+    assert "Backup plan heartwood-reference (us-central1, 2 namespaces" in text
+    assert "Total: 0.0249 USD per hour" in text
+    assert "WARNING: no backup succeeded since the last two scheduled times" in text

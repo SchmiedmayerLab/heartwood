@@ -152,7 +152,10 @@ jobs:
   # the kind values, so the stages run in parallel. A cluster test module that is not
   # named here runs in the platform stage, whose cluster adds a simulated GPU node for
   # the job service tests. The end-to-end stage also tests gateway reconciliation with
-  # a live Funnel task. A session worker and a batch task together exceed a four-CPU node.
+  # a live Funnel task. The suspend stage stops and starts every node of its cluster. The
+  # restore stage copies the platform's state out of its cluster, deletes the cluster and
+  # puts the state into a new one before it installs the chart there. A session worker and
+  # a batch task together exceed a four-CPU node.
   cluster:
     name: Kubernetes qualification of the ${{ matrix.stage }} stage
     needs: [scope, images]
@@ -161,9 +164,9 @@ jobs:
       hosted: ${{ steps.receipt.outputs.hosted }}
       worker: ${{ steps.receipt.outputs.worker }}
     if: needs.scope.outputs.required == 'true'
-    # The worker and routine gateways drills need room for sandbox pods alongside the platform.
+    # The worker, suspend, restore and routine gateways drills need room for sandbox pods alongside the platform.
     runs-on: >-
-      ${{ (matrix.stage == 'end-to-end' || matrix.stage == 'worker' || (matrix.stage == 'gateways' && !inputs.release-lifetimes))
+      ${{ (matrix.stage == 'end-to-end' || matrix.stage == 'suspend' || matrix.stage == 'restore' || matrix.stage == 'worker' || (matrix.stage == 'gateways' && !inputs.release-lifetimes))
       && 'heartwood-ubuntu-large' || 'ubuntu-24.04' }}
     timeout-minutes: ${{ matrix.stage == 'gateways' && (inputs.release-lifetimes && 210 || 75) || 60 }}
     strategy:
@@ -171,7 +174,7 @@ jobs:
       matrix:
         stage: >-
           ${{ inputs.release-lifetimes && fromJSON('["gateways"]')
-          || fromJSON('["platform","hosted","end-to-end","gateways","worker"]') }}
+          || fromJSON('["platform","hosted","end-to-end","gateways","suspend","restore","worker"]') }}
     env:
       QUALIFICATION_STAGE: ${{ matrix.stage }}
       RELEASE_LIFETIMES: ${{ inputs.release-lifetimes }}
@@ -187,6 +190,8 @@ jobs:
         --ignore=../tests/cluster/test_platform_commands.py
         --ignore=../tests/cluster/test_console_requests.py
         --ignore=../tests/cluster/test_identity_provider.py
+        --ignore=../tests/cluster/test_suspend_resume.py
+        --ignore=../tests/cluster/test_restore.py
       HOSTED_TESTS: >-
         ../tests/cluster/test_hosted_recovery.py
         ../tests/cluster/test_hosted_worker.py
@@ -200,6 +205,8 @@ jobs:
         ../tests/cluster/test_platform_commands.py
         ../tests/cluster/test_console_requests.py
         ../tests/cluster/test_gateway_lifetimes.py
+      SUSPEND_TESTS: ../tests/cluster/test_suspend_resume.py
+      RESTORE_TESTS: ../tests/cluster/test_restore.py
       LIFETIME_TESTS: >-
         ../tests/cluster/test_gateway_lifetimes.py::test_event_streams_stay_open_through_the_route
         ../tests/cluster/test_gateway_lifetimes.py::test_a_long_agent_turn_without_browser_traffic_is_not_stopped
@@ -414,6 +421,8 @@ jobs:
                 tests+=(-k "not ${LOCAL_ROUTE_TEST##*::}")
                 ;;
               end-to-end) tests=("${END_TO_END_TESTS}" "${BATCH_RECONCILIATION_TEST}") ;;
+              suspend) tests=("${SUSPEND_TESTS}") ;;
+              restore) tests=("${RESTORE_TESTS}" --restore-phase seed --restore-record "${RUNNER_TEMP}/restore-record.json") ;;
               gateways)
                 read -ra tests <<<"${GATEWAYS_TESTS}"
                 tests+=(--deselect "${BATCH_RECONCILIATION_TEST#../}")
@@ -431,6 +440,36 @@ jobs:
           uv run pytest -c pyproject.toml --rootdir=.. "${tests[@]}" \
             --cluster-context kind-heartwood --staging-image "${WORKER_IMAGE}" -o junit_family=xunit1 \
             --junitxml ../../test-results/kubernetes-qualification/platform-chart.xml
+      # The copy holds the platform's Secrets, so it stays in the runner's temporary directory.
+      # The cluster's registry outlives its cluster, so the new cluster pulls the same images,
+      # and the chart is installed with the values of the first installation.
+      - name: Copy the state, replace the cluster and put the state back
+        if: matrix.stage == 'restore'
+        run: |
+          copy="${RUNNER_TEMP}/platform-copy"
+          helm --kube-context kind-heartwood --namespace heartwood-platform get values \
+            heartwood-platform --output json > "${RUNNER_TEMP}/restore-values.json"
+          python3 reference-platform/tests/cluster/volume_copy.py save --context kind-heartwood \
+            --directory "${copy}"
+          kind delete cluster --name heartwood
+          bash reference-platform/cluster/create-cluster.sh heartwood
+          python3 reference-platform/tests/cluster/volume_copy.py restore --context kind-heartwood \
+            --directory "${copy}"
+          bash reference-platform/cluster/install-chart.sh heartwood \
+            --values "${RUNNER_TEMP}/restore-values.json"
+      - name: Verify the restored platform
+        if: matrix.stage == 'restore'
+        working-directory: reference-platform/services
+        run: |
+          while :; do
+            kubectl --context kind-heartwood --namespace heartwood-platform logs --follow \
+              --timestamps pod/heartwood-control-0 || true
+            sleep 2
+          done >> ../../test-results/kubernetes-qualification/control-restored.log 2>&1 &
+          uv run pytest -c pyproject.toml --rootdir=.. "${RESTORE_TESTS}" --restore-phase verify \
+            --restore-record "${RUNNER_TEMP}/restore-record.json" --cluster-context kind-heartwood \
+            --staging-image "${WORKER_IMAGE}" -o junit_family=xunit1 \
+            --junitxml ../../test-results/kubernetes-qualification/restore-verify.xml
       - name: Verify and package the full gateway lifetime results
         if: inputs.release-lifetimes
         run: |
@@ -492,7 +531,7 @@ jobs:
             ../tests/cluster/test_hosted_worker.py::test_the_gateway_discovers_the_route_models_with_its_discovery_key \
             ../tests/cluster/test_hosted_worker.py::test_an_approved_tool_call_runs_in_the_worker_through_the_model_route
       - name: Retain observed published image identities
-        if: inputs.published-images && matrix.stage != 'end-to-end' && matrix.stage != 'gateways'
+        if: inputs.published-images && contains(fromJSON('["platform","hosted","worker"]'), matrix.stage)
         id: observed
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -502,7 +541,7 @@ jobs:
           retention-days: 90
       - name: Record the uploaded observation ID
         id: receipt
-        if: inputs.published-images && matrix.stage != 'end-to-end' && matrix.stage != 'gateways'
+        if: inputs.published-images && contains(fromJSON('["platform","hosted","worker"]'), matrix.stage)
         env:
           ARTIFACT_ID: ${{ steps.observed.outputs.artifact-id }}
         run: |

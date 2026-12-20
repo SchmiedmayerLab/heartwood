@@ -39,6 +39,20 @@ upgrade does not rotate it. Arguments: context, name, key.
 {{- end }}
 
 {{- /*
+Refuses an installation whose issuer differs from the one that an earlier installation
+recorded on the Secret of the researcher identifier key. The control service derives the
+researcher identifiers from the issuer and the key, so another issuer names every
+researcher anew, also when the Secret was restored from a backup. Arguments: context,
+recorded.
+*/ -}}
+{{- define "heartwood.recordedIssuer" -}}
+{{- $issuer := include "heartwood.issuer" .context -}}
+{{- if and .recorded (ne .recorded $issuer) -}}
+{{- fail (printf "the issuer of the realm's tokens is %s, and the Secret heartwood-researcher-ids records %s. The researcher identifiers follow from the issuer, so the records and sessions of every researcher would no longer match. Install with the keycloak.url of the earlier installation. To change the issuer and give every researcher a new identifier, remove the annotation heartwood.platform/issuer from the Secret and upgrade." $issuer .recorded) -}}
+{{- end -}}
+{{- end }}
+
+{{- /*
 The headless Service of the Heartwood gateway pods. A gateway pod has the host name
 hw-gw-<session> under it, and its serving certificate carries that name.
 */ -}}

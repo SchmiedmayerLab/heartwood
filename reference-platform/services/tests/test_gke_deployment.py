@@ -66,6 +66,10 @@ def _fail(stderr: str = "failed", status: int = 1) -> Any:  # noqa: ANN401
     return Result(status, "", stderr)
 
 
+def _group_name(pool: str) -> str:
+    return f"gke-{_CLUSTER}-{pool}-grp"
+
+
 def _flag(arguments: list[str], name: str) -> str:
     prefix = f"--{name}="
     return next(item.removeprefix(prefix) for item in arguments if item.startswith(prefix))
@@ -92,6 +96,23 @@ class FakeCloud:
         self.release_values: dict[str, Any] = {
             "console": {"host": "console.sessions.heartwood.test"}
         }
+        # Each node pool's autoscaling and its one instance group's target size and
+        # instances; the system pool runs one node.
+        self.pools: dict[str, dict[str, Any]] = {
+            "system": {"enabled": True, "bounds": (1, 3), "target": 1, "instances": 1},
+            "gpu-l4-spot": {"enabled": True, "bounds": (0, 1), "target": 0, "instances": 0},
+        }
+        # Whether the autoscaler adds a system node for the pending pods once autoscaling
+        # is enabled, and the instance listings that still show a removed instance.
+        self.autoscaler_adds = True
+        self.removal_listings = 0
+        # A pool whose target size something raises again after a resize to zero, whether
+        # a resized group's instances join the cluster, and whether groups report a size.
+        self.raised_pool = ""
+        self.nodes_join = True
+        self.sizes_reported = True
+        # A pool that reports no instance group, while its instances still run.
+        self.ungrouped_pool = ""
 
     def handshake(self, address: str, host: str, verify: bool) -> str:
         """Answer a TLS handshake with the data plane once its load balancer exists."""
@@ -144,7 +165,9 @@ class FakeCloud:
             Path(next(a for a in arguments if a.startswith("-out=")).removeprefix("-out=")).touch()
             return Result(0 if self.applied and self.planned == self.variables else 2, "", "")
         if command == "show" and len(arguments) == 3:
-            return _ok(json.dumps({"values": self._plan()["planned_values"]}))
+            # The state, whose node pools hold the configured bounds.
+            plan = self._plan() if self.applied else {"planned_values": {}}
+            return _ok(json.dumps({"values": plan["planned_values"]}))
         if command == "show":
             return _ok(json.dumps(self._plan()))
         if command == "apply":
@@ -226,7 +249,24 @@ class FakeCloud:
             assert self.applied
             return _ok()
         if command == "container clusters describe":
-            return _ok(_CLUSTER) if self.applied else _fail("not found")
+            if not self.applied:
+                return _fail("not found")
+            return _ok(
+                json.dumps(self._clusters()[0]) if "--format=json" in arguments else _CLUSTER
+            )
+        if command == "container clusters update":
+            pool = self.pools[_flag(arguments, "node-pool")]
+            pool["enabled"] = "--enable-autoscaling" in arguments
+            if pool["enabled"]:
+                pool["bounds"] = (
+                    int(_flag(arguments, "min-nodes")),
+                    int(_flag(arguments, "max-nodes")),
+                )
+                if self.autoscaler_adds and pool["bounds"][0] and not pool["instances"]:
+                    pool["target"] = pool["instances"] = pool["bounds"][0]
+            return _ok()
+        if command == "compute instance-groups managed":
+            return self._group(arguments[3], arguments[4], arguments)
         if command == "container clusters list":
             return _ok(json.dumps(self._clusters()))
         if command.startswith("logging read"):
@@ -241,9 +281,34 @@ class FakeCloud:
             return _ok(json.dumps(listed[command]()))
         raise AssertionError(f"unexpected gcloud {arguments}")
 
+    def _group(self, verb: str, name: str, arguments: list[str]) -> Any:  # noqa: ANN401
+        assert _flag(arguments, "zone") == _LOCATION
+        assert _flag(arguments, "project") == _PROJECT
+        (pool,) = [item for key, item in self.pools.items() if _group_name(key) == name]
+        if verb == "describe":
+            group = {"name": name, "targetSize": pool["target"]}
+            if not self.sizes_reported:
+                del group["targetSize"]
+            return _ok(json.dumps(group))
+        if verb == "resize":
+            pool["target"] = int(_flag(arguments, "size"))
+            if _group_name(self.raised_pool) == name:
+                pool["target"] = 1
+            if (pool["target"] or not self.removal_listings) and self.nodes_join:
+                pool["instances"] = pool["target"]
+            return _ok()
+        if verb == "list-instances":
+            if not pool["target"] and pool["instances"]:
+                self.removal_listings -= 1
+                if self.removal_listings <= 0:
+                    pool["instances"] = 0
+            return _ok(json.dumps([{"instance": name} for _ in range(pool["instances"])]))
+        raise AssertionError(f"unexpected instance group command {arguments}")
+
     def _clusters(self) -> list[dict[str, Any]]:
         if not self.applied or self.cluster_gone:
             return []
+        prefix = f"https://www.googleapis.com/compute/v1/projects/{_PROJECT}/zones/{_LOCATION}"
         return [
             {
                 "name": _CLUSTER,
@@ -252,10 +317,20 @@ class FakeCloud:
                 "masterAuth": {"clusterCaCertificate": "synthetic-ca"},
                 "nodePools": [
                     {
-                        "name": "system",
+                        "name": name,
                         "config": {"machineType": "t2d-standard-8"},
-                        "autoscaling": {"enabled": True, "minNodeCount": 1, "maxNodeCount": 3},
+                        "autoscaling": {
+                            "enabled": pool["enabled"],
+                            "minNodeCount": pool["bounds"][0],
+                            "maxNodeCount": pool["bounds"][1],
+                        }
+                        if pool["enabled"]
+                        else {},
+                        "instanceGroupUrls": []
+                        if name == self.ungrouped_pool
+                        else [f"{prefix}/instanceGroupManagers/{_group_name(name)}"],
                     }
+                    for name, pool in self.pools.items()
                 ],
             }
         ]
@@ -265,15 +340,17 @@ class FakeCloud:
             return []
         return [
             {
-                "name": f"gke-{_CLUSTER}-system-1",
+                "name": f"gke-{_CLUSTER}-{name}-{index}",
                 "machineType": "zones/us-central1-a/machineTypes/t2d-standard-8",
                 "zone": "zones/us-central1-a",
                 "status": "RUNNING",
                 "labels": {
                     "goog-k8s-cluster-name": _CLUSTER,
-                    "goog-k8s-node-pool-name": "system",
+                    "goog-k8s-node-pool-name": name,
                 },
             }
+            for name, pool in self.pools.items()
+            for index in range(pool["instances"])
         ]
 
     def _disks(self) -> list[dict[str, Any]]:
@@ -311,6 +388,19 @@ class FakeCloud:
         if rest[:2] == ["get", "namespaces"]:
             items = [{"metadata": {"name": name}} for name in sorted(self.namespaces)]
             return _ok(json.dumps({"items": items}))
+        if rest[:2] == ["get", "nodes"]:
+            ready = {"type": "Ready", "status": "True"}
+            count = sum(pool["instances"] for pool in self.pools.values())
+            nodes = [{"status": {"conditions": [ready]}} for _ in range(count)]
+            return _ok(json.dumps({"items": nodes}))
+        if "get statefulsets" in joined:
+            return _ok("heartwood-control heartwood-data postgresql")
+        if rest[1] == "get" and rest[2] in ("deployment", "statefulset"):
+            # A writer by name, which no backup left stopped.
+            assert "--ignore-not-found" in rest
+            return _ok()
+        if "rollout status" in joined:
+            return _ok()
         if rest[:2] == ["get", "persistentvolumes"]:
             items = [{"metadata": {"name": f"pvc-{i}"}} for i in range(self.volumes)]
             return _ok(json.dumps({"items": items}))
@@ -423,7 +513,7 @@ def _run(
         sleep=lambda _: None,
         handshake=cloud.handshake,
     )
-    status = deployment.deploy() if command == "deploy" else deployment.remove()
+    status = getattr(deployment, command)()
     return status, lines, prompt
 
 
@@ -1113,3 +1203,233 @@ def test_a_plan_that_changes_only_outputs_says_so(tmp_path: Path) -> None:
     _, lines, _ = _run(cloud, tmp_path, "deploy")
     assert "OpenTofu changes: 0 resource(s)." in lines
     assert "  the outputs of the configuration change" in lines
+
+
+# Suspend and resume.
+
+
+def _deployed(tmp_path: Path) -> FakeCloud:
+    cloud = FakeCloud()
+    assert _run(cloud, tmp_path, "deploy")[0] == 0
+    cloud.calls.clear()
+    return cloud
+
+
+def test_suspension_resizes_every_pool_to_zero_and_finds_no_node(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    status, lines, prompt = _run(cloud, tmp_path, "suspend")
+    assert status == 0
+    assert prompt.questions == ["Suspend the cluster's nodes? [y/N] "]
+    gcloud = cloud.commands("gcloud")
+    # The cost and the pools are shown before anything changes.
+    assert cloud.index("compute instances list") < cloud.index("--no-enable-autoscaling")
+    for pool in ("system", "gpu-l4-spot"):
+        assert any(f"--node-pool={pool} --no-enable-autoscaling" in call for call in gcloud)
+        assert any(f"resize {_group_name(pool)} --size=0" in call for call in gcloud)
+        assert f"  {pool}" in lines
+        assert cloud.pools[pool]["target"] == 0
+    # Autoscaling of every pool is off before any group is resized, so the autoscaler
+    # cannot add a node to a pool for the pods of another.
+    disabled = [i for i, call in enumerate(cloud.calls) if "--no-enable-autoscaling" in call]
+    resized = [i for i, call in enumerate(cloud.calls) if "resize" in call]
+    assert len(disabled) == len(resized) == 2
+    assert max(disabled) < min(resized)
+    assert lines[-1] == f"No node of the cluster {_CLUSTER} is left."
+    # The cluster and its volumes stay.
+    assert not cloud.commands("helm")
+    assert not [call for call in cloud.commands("tofu") if " destroy" in call]
+
+
+def test_a_declined_suspension_changes_nothing(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    status, lines, _ = _run(cloud, tmp_path, "suspend", answer="n")
+    assert status == 0
+    assert lines[-1] == "Stopped; nothing changed."
+    assert not [call for call in cloud.commands("gcloud") if " update " in call or "resize" in call]
+    assert cloud.pools["system"]["instances"] == 1
+
+
+def test_a_repeated_suspension_asks_nothing_and_checks_again(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    assert _run(cloud, tmp_path, "suspend")[0] == 0
+    cloud.calls.clear()
+    status, lines, prompt = _run(cloud, tmp_path, "suspend")
+    assert status == 0
+    assert prompt.questions == []
+    assert not [call for call in cloud.commands("gcloud") if " update " in call or "resize" in call]
+    assert any("list-instances" in call for call in cloud.commands("gcloud"))
+    assert lines[-1] == f"No node of the cluster {_CLUSTER} is left."
+
+
+def test_the_suspension_waits_until_the_instances_are_gone(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.removal_listings = 4
+    assert _run(cloud, tmp_path, "suspend")[0] == 0
+    listings = [call for call in cloud.commands("gcloud") if "list-instances" in call]
+    assert len([call for call in listings if _group_name("system") in call]) == 4
+
+
+def test_an_instance_that_stays_fails_the_suspension(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.removal_listings = 1000
+    with pytest.raises(gke_project.SetupError, match="still hold an instance"):
+        _run(cloud, tmp_path, "suspend")
+
+
+def test_a_target_size_raised_again_fails_the_suspension(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.raised_pool = "system"
+    with pytest.raises(gke_project.SetupError, match="was raised"):
+        _run(cloud, tmp_path, "suspend")
+
+
+def test_a_node_of_a_pool_without_an_instance_group_fails_the_suspension(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.ungrouped_pool = "system"
+    status, lines, _ = _run(cloud, tmp_path, "suspend")
+    assert status == 1
+    assert lines[-1] == f"These nodes of the cluster are left: gke-{_CLUSTER}-system-0"
+
+
+def test_a_suspension_interrupted_before_the_resize_resizes_on_the_next_run(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    # The earlier run disabled autoscaling of every pool and stopped before the resize.
+    for pool in cloud.pools.values():
+        pool["enabled"] = False
+    status, lines, prompt = _run(cloud, tmp_path, "suspend")
+    assert status == 0
+    assert prompt.questions == ["Suspend the cluster's nodes? [y/N] "]
+    gcloud = cloud.commands("gcloud")
+    assert not [call for call in gcloud if " update " in call]
+    assert [call for call in gcloud if "resize" in call] == [
+        f"compute instance-groups managed resize {_group_name('system')} --size=0 "
+        f"--zone={_LOCATION} --project={_PROJECT}"
+    ]
+    assert "  system" in lines
+    assert lines[-1] == f"No node of the cluster {_CLUSTER} is left."
+
+
+def _suspended(tmp_path: Path) -> FakeCloud:
+    cloud = _deployed(tmp_path)
+    assert _run(cloud, tmp_path, "suspend")[0] == 0
+    cloud.calls.clear()
+    return cloud
+
+
+def test_resumption_restores_the_state_bounds_and_waits_until_healthy(tmp_path: Path) -> None:
+    cloud = _suspended(tmp_path)
+    status, lines, prompt = _run(cloud, tmp_path, "resume")
+    assert status == 0
+    assert prompt.questions == ["Resume the cluster's nodes? [y/N] "]
+    gcloud = cloud.commands("gcloud")
+    assert any(
+        "--node-pool=system --enable-autoscaling --min-nodes=1 --max-nodes=3" in call
+        for call in gcloud
+    )
+    assert any(
+        "--node-pool=gpu-l4-spot --enable-autoscaling --min-nodes=0 --max-nodes=1" in call
+        for call in gcloud
+    )
+    assert "  system: from 1 to 3 nodes" in lines
+    # The autoscaler added the system node, so no instance group was resized.
+    assert not [call for call in gcloud if "resize" in call]
+    # Health as after a deployment, ending with the TLS handshake.
+    assert cloud.index("--enable-autoscaling") < cloud.index("rollout status")
+    assert cloud.calls[-1][0] == "tls"
+    assert lines[-1] == f"The platform is healthy. Kubernetes context: {_CONTEXT}"
+
+
+def test_resumption_resizes_the_system_group_when_no_node_joins(tmp_path: Path) -> None:
+    cloud = _suspended(tmp_path)
+    cloud.autoscaler_adds = False
+    status, lines, _ = _run(cloud, tmp_path, "resume")
+    assert status == 0
+    resizes = [call for call in cloud.commands("gcloud") if "resize" in call]
+    # Only the pool with a lower bound above zero receives a node.
+    assert len(resizes) == 1
+    assert f"resize {_group_name('system')} --size=1" in resizes[0]
+    node_checks = [
+        call for call in cloud.commands("kubectl") if call.endswith("get nodes --output=json")
+    ]
+    assert len(node_checks) == gke_deployment.NODE_WAIT_ATTEMPTS + 1
+    assert f"No node joined; the instance group {_group_name('system')} is resized to 1." in lines
+
+
+def test_resumption_restores_the_state_bounds_of_a_pool_with_other_bounds(
+    tmp_path: Path,
+) -> None:
+    cloud = _deployed(tmp_path)
+    cloud.pools["system"]["bounds"] = (2, 5)
+    status, lines, prompt = _run(cloud, tmp_path, "resume")
+    assert status == 0
+    assert prompt.questions == ["Resume the cluster's nodes? [y/N] "]
+    updates = [call for call in cloud.commands("gcloud") if " update " in call]
+    assert len(updates) == 1
+    assert "--node-pool=system --enable-autoscaling --min-nodes=1 --max-nodes=3" in updates[0]
+    assert "  system: from 1 to 3 nodes" in lines
+    assert cloud.pools["system"]["bounds"] == (1, 3)
+
+
+def test_a_declined_resumption_changes_nothing(tmp_path: Path) -> None:
+    cloud = _suspended(tmp_path)
+    status, lines, _ = _run(cloud, tmp_path, "resume", answer=None)
+    assert status == 1
+    assert lines[-1] == "Stopped; nothing changed."
+    assert not [call for call in cloud.commands("gcloud") if " update " in call]
+
+
+def test_resuming_a_running_cluster_asks_nothing_and_checks_health(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    status, _, prompt = _run(cloud, tmp_path, "resume")
+    assert status == 0
+    assert prompt.questions == []
+    assert not [call for call in cloud.commands("gcloud") if " update " in call or "resize" in call]
+    assert cloud.calls[-1][0] == "tls"
+
+
+@pytest.mark.parametrize("command", ["suspend", "resume"])
+def test_a_state_without_a_cluster_stops_before_any_change(tmp_path: Path, command: str) -> None:
+    cloud = FakeCloud()
+    with pytest.raises(gke_project.SetupError, match="holds no cluster; check --state-prefix"):
+        _run(cloud, tmp_path, command, "--state-prefix", "other")
+    assert not cloud.commands("kubectl")
+
+
+def test_main_runs_the_suspension_without_a_question_with_yes(tmp_path: Path) -> None:
+    cloud = _deployed(tmp_path)
+    status = gke_deployment.main(
+        ["suspend", "--project", _PROJECT, "--yes"],
+        run=cloud,
+        stream=cloud,
+        handshake=cloud.handshake,
+        sleep=lambda _: None,
+    )
+    assert status == 0
+    assert all(pool["instances"] == 0 for pool in cloud.pools.values())
+
+
+def test_a_resumption_without_a_node_after_the_resize_fails(tmp_path: Path) -> None:
+    cloud = _suspended(tmp_path)
+    cloud.autoscaler_adds = False
+    cloud.nodes_join = False
+    with pytest.raises(
+        gke_project.SetupError, match=f"No node of the cluster {_CLUSTER} became ready"
+    ):
+        _run(cloud, tmp_path, "resume")
+    # The platform's health is not checked without a node.
+    assert not [call for call in cloud.commands("kubectl") if "rollout status" in call]
+
+
+@pytest.mark.parametrize("command", ["suspend", "resume"])
+def test_an_instance_group_without_a_target_size_fails_the_command(
+    tmp_path: Path, command: str
+) -> None:
+    cloud = _suspended(tmp_path) if command == "resume" else _deployed(tmp_path)
+    cloud.autoscaler_adds = False
+    cloud.sizes_reported = False
+    with pytest.raises(gke_project.SetupError, match="reports no target size"):
+        _run(cloud, tmp_path, command)

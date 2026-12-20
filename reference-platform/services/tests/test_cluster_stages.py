@@ -57,6 +57,13 @@ def test_the_other_stages_run_the_tests_of_the_workflow() -> None:
     assert [arguments[0] for arguments in gateways] == environment["GATEWAYS_TESTS"].split()
     assert gateways[-1][1:] == ["--deselect", batch.removeprefix("../")]
     assert _arguments("identity-provider") == [["../tests/cluster/test_identity_provider.py"]]
+    assert _arguments("suspend") == [[environment["SUSPEND_TESTS"].strip()]]
+    # The workflow runs the two phases of the restore test around its copy of the state.
+    restore = environment["RESTORE_TESTS"].strip()
+    workflow = _WORKFLOW.read_text(encoding="utf-8")
+    for phase in ("seed", "verify"):
+        assert _arguments(f"restore-{phase}") == [[restore, "--restore-phase", phase]]
+        assert f'"${{RESTORE_TESTS}}" --restore-phase {phase}' in workflow
     observed = _WORKFLOW.read_text(encoding="utf-8")
     (worker,) = _arguments("worker")
     assert all(test in observed for test in worker)
@@ -69,6 +76,10 @@ def _options() -> argparse.Namespace:
         staging_image="registry.example.test/worker@sha256:" + "0" * 64,
         time_limit=30,
         wrapper=None,
+        suspend_command=None,
+        resume_command=None,
+        restore_record=None,
+        restore_stores_only=False,
     )
 
 
@@ -82,6 +93,17 @@ def test_each_process_names_the_cluster_and_writes_its_own_report(tmp_path: Path
     assert "--cluster-context gke_project_zone_cluster --cluster-profile gke" in text
     assert f"--staging-image {options.staging_image}" in text
     assert f"--junitxml {tmp_path / 'test_example.xml'}" in text
+    assert "--suspend-command" not in command
+
+
+def test_the_node_removal_commands_reach_each_process(tmp_path: Path) -> None:
+    options = _options()
+    options.suspend_command = "python3 gke_deployment.py suspend --project synthetic --yes"
+    options.resume_command = "python3 gke_deployment.py resume --project synthetic --yes"
+    unit = run_stage.Unit("test_suspend_resume", ("../tests/cluster/test_suspend_resume.py",))
+    command = run_stage.command(unit, options, tmp_path)
+    assert command[command.index("--suspend-command") + 1] == options.suspend_command
+    assert command[command.index("--resume-command") + 1] == options.resume_command
 
 
 @pytest.mark.parametrize(
@@ -109,6 +131,18 @@ def test_the_stage_fails_unless_every_file_passes(
     assert (output / "test_example.log").exists()
     if outcome == "time limit":
         assert "TIME LIMIT" in (output / "test_example.log").read_text(encoding="utf-8")
+
+
+def test_the_record_of_the_restore_test_reaches_each_process(tmp_path: Path) -> None:
+    options = _options()
+    options.restore_record = "/tmp/restore-record.json"
+    options.restore_stores_only = True
+    (unit,) = run_stage.units("restore-verify")
+    command = run_stage.command(unit, options, tmp_path)
+    assert command[command.index("--restore-phase") + 1] == "verify"
+    assert command[command.index("--restore-record") + 1] == options.restore_record
+    assert "--restore-stores-only" in command
+    assert f"--junitxml {tmp_path / 'test_restore_verify.xml'}" in " ".join(command)
 
 
 def test_an_unknown_stage_is_refused() -> None:

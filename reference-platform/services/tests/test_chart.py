@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import re
 import subprocess
@@ -1030,6 +1031,50 @@ def test_one_value_bounds_worker_requests_and_litellm_model_calls() -> None:
     assert refused.returncode != 0
 
 
+def test_a_separate_value_bounds_connections_to_model_backends() -> None:
+    def bound(*arguments: str) -> object:
+        output = subprocess.run(
+            [*_TEMPLATE, "--values", str(_CHART / "values-gke.yaml"), *arguments],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        objects = [item for item in yaml.safe_load_all(output) if item is not None]
+        deployment = _named(objects, "Deployment", "litellm")["spec"]["template"]["spec"]
+        (container,) = deployment["containers"]
+        environment = {item["name"]: item.get("value") for item in container["env"]}
+        # LiteLLM's own settings keep the request timeout for its model calls.
+        assert _litellm(objects)["litellm_settings"]["request_timeout"] == 600
+        return environment["HEARTWOOD_MODEL_CONNECT_TIMEOUT_SECONDS"]
+
+    assert bound() == "10"
+    assert bound("--set", "inference.connectTimeoutSeconds=12") == "12"
+    assert bound("--set", "inference.connectTimeoutSeconds=599") == "599"
+    refused = subprocess.run(
+        [*_TEMPLATE, "--set", "inference.connectTimeoutSeconds=0"],
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    # The connect bound must be below the request timeout, which bounds the whole call.
+    for connect, request in ((45, 45), (60, 45)):
+        refused = subprocess.run(
+            [
+                *_TEMPLATE,
+                "--values",
+                str(_CHART / "values-kind.yaml"),
+                "--set",
+                f"inference.connectTimeoutSeconds={connect}",
+                "--set",
+                f"inference.requestTimeoutSeconds={request}",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert refused.returncode != 0
+        assert "connectTimeoutSeconds must be below" in refused.stderr
+
+
 def test_litellm_forwards_no_client_headers_to_models() -> None:
     # The proxy passes a caller's headers, such as anthropic-beta, to a model only when
     # forwarding is enabled for all models or for a model group.
@@ -1335,3 +1380,33 @@ def test_realm_email_verification_is_independent_of_invitation_settings(verify: 
     )
     assert realm["verifyEmail"] is verify
     assert configuration["invitations"] == {"lifetime_hours": 72}
+
+
+def test_litellm_models_use_only_providers_that_the_connect_bound_covers() -> None:
+    def render(*arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [*_TEMPLATE, "--values", str(_CHART / "values-kind.yaml"), *arguments],
+            capture_output=True,
+            text=True,
+        )
+
+    spec = importlib.util.spec_from_file_location(
+        "model_connections", _CHART.parents[1] / "images" / "litellm" / "model_connections.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    connections = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(connections)
+    model = "inference.models[0].litellmParams.model"
+    for provider in connections.COVERED_PROVIDERS:
+        assert render("--set", f"{model}={provider}/synthetic-coder").returncode == 0, provider
+    for refused in (
+        ("--set", f"{model}=aiohttp_openai/synthetic-coder"),
+        ("--set", f"{model}=synthetic-coder"),
+        ("--set", "inference.models[0].litellmParams.custom_llm_provider=aiohttp_openai"),
+    ):
+        result = render(*refused)
+        assert result.returncode != 0
+        # The chart names exactly the providers that the proxy checks at its start.
+        covered = ", ".join(sorted(connections.COVERED_PROVIDERS))
+        assert f"one of {covered}, whose calls the connect bound covers" in result.stderr

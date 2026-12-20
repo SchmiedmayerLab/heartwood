@@ -99,6 +99,9 @@ class JobBudgets(Protocol):
         cannot tell whether a reservation reached the budget.
         """
 
+    def held(self, project: str) -> list[str]:
+        """Return the operations of a project whose reservations the budget still holds."""
+
 
 class ControlContexts:
     """Launch contexts from the control service's registry."""
@@ -198,6 +201,23 @@ class ControlBudgets:
             f"{quote(operation_id, safe='')}"
         )
         return self._amount(self._call("PUT", path, usage))
+
+    def held(self, project: str) -> list[str]:
+        """Return the operations of a project whose reservations the ledger still holds."""
+        response = self._client.get(
+            f"/v1/projects/{quote(project, safe='')}/job-reservations",
+            headers={"Authorization": f"Bearer {self._token()}"},
+        )
+        response.raise_for_status()
+        try:
+            operations = response.json()["operations"]
+        except (ValueError, KeyError, TypeError) as error:
+            raise httpx.DecodingError("invalid list of held reservations") from error
+        if not isinstance(operations, list) or not all(
+            isinstance(item, str) for item in operations
+        ):
+            raise httpx.DecodingError("invalid list of held reservations")
+        return operations
 
     def settle(self, project: str, operation_id: str, usage: JobUsage) -> JobSettlement:
         """Record what the task used and release the rest of its reservation."""

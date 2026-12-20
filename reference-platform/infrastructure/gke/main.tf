@@ -83,6 +83,12 @@ resource "google_container_cluster" "platform" {
     dns_cache_config {
       enabled = false
     }
+
+    # The agent of Backup for GKE, which takes the backups of the plan below and carries
+    # out restores.
+    gke_backup_agent_config {
+      enabled = var.backup_enabled
+    }
   }
 
   release_channel {
@@ -92,13 +98,20 @@ resource "google_container_cluster" "platform" {
   # Without initial_node_count and node_config the cluster has no default node pool,
   # which GKE supports from 1.36.4-gke.1469000; every node belongs to the node pools
   # below. GKE resolves the minor version to a patch that the release channel offers.
-  min_master_version = "1.36"
+  min_master_version = var.kubernetes_version
 
   # Nodes have public addresses to pull images from GHCR without Cloud NAT, and the
   # control plane endpoint accepts authenticated requests from any address.
 
   # The documented removal procedure deletes the cluster with `tofu destroy`.
   deletion_protection = false
+
+  lifecycle {
+    # The version applies when the cluster is created. Afterwards the release channel
+    # upgrades the cluster, and a cluster that a restore created at a later minor
+    # version keeps it.
+    ignore_changes = [min_master_version]
+  }
 }
 
 resource "google_container_node_pool" "system" {
@@ -255,4 +268,46 @@ resource "google_service_account_iam_member" "dns01" {
   service_account_id = google_service_account.dns01[0].name
   role               = "roles/iam.workloadIdentityUser"
   member             = "serviceAccount:${google_container_cluster.platform.workload_identity_config[0].workload_pool}[cert-manager/cert-manager]"
+}
+
+# With backup_enabled, Backup for GKE takes scheduled backups of the two namespaces that
+# hold the platform's state: the Kubernetes objects with the Secrets, and a Persistent
+# Disk snapshot of each volume. The backups lie outside the cluster, in the cluster's
+# region. Session namespaces and job namespaces are outside the plan, because the
+# platform creates them again. Restores are created by gke_deployment.py, which also
+# takes the backups for which the platform is stopped.
+resource "google_gke_backup_backup_plan" "platform" {
+  count = var.backup_enabled ? 1 : 0
+
+  name     = var.cluster_name
+  location = var.region
+  # The path of the cluster, written out so that it is known before the cluster exists
+  # and a plan that outlived an earlier cluster of this name is kept.
+  cluster = "projects/${var.project_id}/locations/${var.zone}/clusters/${var.cluster_name}"
+
+  backup_config {
+    include_volume_data = true
+    include_secrets     = true
+
+    selected_namespaces {
+      namespaces = ["heartwood-platform", "heartwood-sessions"]
+    }
+  }
+
+  backup_schedule {
+    cron_schedule = var.backup_cron_schedule
+    paused        = false
+  }
+
+  retention_policy {
+    backup_retain_days = var.backup_retain_days
+  }
+
+  depends_on = [google_container_cluster.platform]
+
+  lifecycle {
+    # gke_deployment.py pauses the schedule for a suspension, a restore and a removal
+    # that keeps the backups, and continues it once the platform runs.
+    ignore_changes = [backup_schedule[0].paused]
+  }
 }

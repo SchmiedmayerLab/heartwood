@@ -51,7 +51,7 @@ from heartwood_platform.control.invitations import InvitationPolicy, Invitations
 from heartwood_platform.control.journal import Journal
 from heartwood_platform.control.keycloak import Keycloak
 from heartwood_platform.control.launch import LaunchService, session_holder
-from heartwood_platform.control.litellm import LiteLLM, Spend
+from heartwood_platform.control.litellm import InferenceGatewayError, LiteLLM, Spend
 from heartwood_platform.control.openshell import OpenShellProviders, ProviderRoute
 from heartwood_platform.control.operations import Operations
 from heartwood_platform.control.prices import PriceSheet
@@ -1047,7 +1047,35 @@ def test_only_jobs_can_access_job_budgets(platform: Platform, token: str) -> Non
         assert (
             platform.client.request(method, endpoint, json=body, headers=headers).status_code == 401
         )
+    assert platform.client.get(path[: -len("/op")], headers=headers).status_code == 401
     assert platform.ledger.balances("demo")[0].revision == 1
+
+
+def test_jobs_list_the_held_job_reservations_of_one_project(platform: Platform) -> None:
+    headers = {"Authorization": "Bearer jobs-token"}
+    body = {"runtime_profile_ref": "synthetic-batch-small", "seconds": 60}
+    platform.ledger.synchronize(
+        [
+            Allocation("demo", "compute", Decimal(1)),
+            Allocation("demo", "inference", Decimal(5)),
+            Allocation("demo-2", "compute", Decimal(1)),
+        ]
+    )
+    platform.launch(_BOB, "demo")
+    for project, operation in (("demo", "first"), ("demo", "second"), ("demo-2", "other")):
+        path = f"/v1/projects/{project}/job-reservations/{operation}"
+        assert platform.client.put(path, json=body, headers=headers).status_code == 200
+    settlement = "/v1/projects/demo/job-reservations/first/settlement"
+    assert platform.client.post(settlement, json=body, headers=headers).status_code == 200
+
+    def held(project: str) -> object:
+        path = f"/v1/projects/{project}/job-reservations"
+        return platform.client.get(path, headers=headers).json()
+
+    # Neither a settled job, a session nor a project whose name starts alike is listed.
+    assert held("demo") == {"operations": ["second"]}
+    assert held("demo-2") == {"operations": ["other"]}
+    assert held("empty") == {"operations": []}
 
 
 def test_job_accounting_replays_at_the_original_rate(platform: Platform) -> None:
@@ -1208,6 +1236,36 @@ def test_mount_recovery_and_replacement_use_distinct_session_claims(tmp_path: Pa
     assert replacement["namespace"] != namespace
     assert replacement["project_data"]["claim_uid"] != launch["project_data"]["claim_uid"]
     assert replacement["project_data"]["content_sha256"] == new.version
+
+
+def test_a_start_goes_on_when_a_revoked_session_without_access_cannot_be_settled(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = platform.launch(_BOB, "demo")
+    assert platform.kubernetes.kind("Pod", "heartwood-sessions")
+    platform.registry.synchronize([Project("demo", "grant-demo", "policy-1", frozenset({_ALICE}))])
+    settle = platform.inference.settle
+
+    def unavailable(_: str) -> Spend:
+        raise InferenceGatewayError("the proxy answered /heartwood/keys/drain with 503")
+
+    monkeypatch.setattr(platform.inference, "settle", unavailable)
+    # The start does not fail: the gateway and the namespace are gone.
+    platform.launches.reconcile_grants()
+    assert f"/api/v1/namespaces/{launch['namespace']}" not in platform.kubernetes.objects
+    assert not platform.kubernetes.kind("Pod", "heartwood-sessions")
+    # The session stays marked with its reservation, and nobody can launch it.
+    assert platform.registry.session_ids() == [launch["session"]]
+    assert platform.ledger.held(session_holder(launch["session"])) is not None
+    platform.registry.synchronize(
+        [Project("demo", "grant-demo", "policy-1", frozenset({_ALICE, _BOB}))]
+    )
+    assert platform.operate(_BOB, "session.launch", "demo").status_code == 503
+
+    monkeypatch.setattr(platform.inference, "settle", settle)
+    platform.launches.reconcile_grants()
+    assert platform.registry.session_ids() == []
+    assert platform.ledger.held(session_holder(launch["session"])) is None
 
 
 def test_dataset_revocation_retires_namespace_before_binding_cleanup_and_retries(

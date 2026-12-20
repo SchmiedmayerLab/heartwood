@@ -21,6 +21,8 @@ from pydantic import AnyHttpUrl, SecretStr
 
 from heartwood.core_adapter import (
     BackendConfirmationRequestEvent,
+    BackendErrorCode,
+    BackendErrorEvent,
     BackendLifecycle,
     BackendLifecycleEvent,
     FileSessionStore,
@@ -49,7 +51,11 @@ from heartwood.gateway._openhands_sdk import (
     OpenHandsSdkError,
     WorkerConversationContext,
 )
-from heartwood.gateway._session_projection import SessionProjection, project_session
+from heartwood.gateway._session_projection import (
+    SessionLifecycle,
+    SessionProjection,
+    project_session,
+)
 from heartwood.gateway._worker_events import AdmittedWorkerWorkspace
 from heartwood.gateway.worker_sessions import WorkerSessionPlan, WorkerSessionRequest
 from heartwood.schemas import PolicyProfile
@@ -141,6 +147,15 @@ class Platform:
         return WorkerSessionPlan(
             "sha256:" + "a" * 64, "b" * 64, "c" * 64, launch, connect, revoke, _CONTROL_PLANE
         )
+
+
+def _waiting_for(event: Event) -> Callable[[], None]:
+    """Return a release preparation that waits up to ten seconds for the event."""
+
+    def wait() -> None:
+        event.wait(10)
+
+    return wait
 
 
 def configured_gateway(
@@ -1220,6 +1235,486 @@ def test_revoked_worker_is_replaced_by_the_next_command_without_a_restart(
     assert platform.calls.count("revoke") == 2
 
 
+@pytest.mark.parametrize("left", ["run", "nothing"])
+def test_a_workflow_start_replaces_a_revoked_workers_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: str
+) -> None:
+    _open_worker_only(monkeypatch)
+    platform = Platform()
+    gateway = configured_gateway(tmp_path, platform)
+    service = gateway._service("session-worker")
+    backend = service.backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    lease = backend._worker_context().workspace.attempt
+    backend._event_sink(
+        (
+            BackendLifecycleEvent(
+                lifecycle=BackendLifecycle.RUNNING if left == "run" else BackendLifecycle.IDLE,
+                source_event_id="lifecycle",
+            ),
+        )
+    )
+    start = SessionCommand(
+        command_id="workflow-after-revocation",
+        session_id="session-worker",
+        kind=CommandKind.WORKFLOW,
+        created_at="2026-01-01T00:00:00Z",
+        payload={
+            "action": "start",
+            "workflow_id": "dataset-readiness",
+            "inputs": {"dataset": "cohort"},
+            "output_directory": "results",
+        },
+    )
+    try:
+        lease.fence()
+        assert _settles(service, "revoked")
+        gateway.handle(start)
+        # The workflow start replaces the revoked worker's service and closes its backend.
+        assert gateway._services.get("session-worker") is not service
+        assert not service.store.owns_writer
+        assert backend._closed
+        outcome = gateway.session_projection(session_id="session-worker").last_command_outcome
+        assert outcome is not None
+        assert (outcome.command_id, outcome.status) == ("workflow-after-revocation", "rejected")
+        # A workflow start runs no turn, so no worker is launched for it.
+        assert platform.calls.count("launch") == 1
+        if left == "run":
+            # No worker continues the revoked worker's run, and the refusal says why.
+            assert outcome.message == (
+                "the revoked worker's run did not settle; continue in a new session"
+            )
+        else:
+            # A replacement could start, so the start is checked as any start is.
+            assert outcome.message == "Start a research workflow in a new session"
+    finally:
+        gateway.stop()
+
+
+def test_a_command_to_an_unrecoverable_session_waits_for_its_reconciliation(
+    tmp_path: Path,
+) -> None:
+    gateway = configured_gateway(tmp_path, Platform())
+    backend = gateway._service("session-worker").backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    backend._worker_context()
+    backend._event_sink((BackendErrorEvent(error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN),))
+    _end_without_revocation(gateway)
+    started, release = Event(), Event()
+    reconciler = Reconciler()
+
+    def slow(record: WorkerAttemptRecord) -> WorkerRevocationEvidence:
+        started.set()
+        assert release.wait(timeout=10)
+        return reconciler(record)
+
+    relaunch = Platform()
+    successor = SessionGateway(
+        project=gateway.project,
+        worker_plan_factory=relaunch.prepare,
+        worker_reconciler=slow,
+        env={},
+    )
+    relaunch.gateway = successor
+    thread = Thread(target=successor.reconcile_workers)
+    thread.start()
+    try:
+        assert started.wait(timeout=10)
+        projection = successor.session_projection(session_id="session-worker")
+        assert projection.lifecycle.status == SessionLifecycle.ERROR
+        assert not projection.lifecycle.can_steer
+        # The reconciliation holds the session's records, so the refusal waits for it.
+        with pytest.raises(SessionRecoveryError, match="retry shortly"):
+            _chat(successor, "chat-during-reconciliation")
+        release.set()
+        thread.join(timeout=10)
+        _chat(successor, "chat-after-reconciliation")
+        outcome = successor.session_projection(session_id="session-worker").last_command_outcome
+        assert outcome is not None
+        assert (outcome.command_id, outcome.status) == ("chat-after-reconciliation", "rejected")
+    finally:
+        release.set()
+        thread.join(timeout=10)
+        successor.stop()
+
+
+@pytest.mark.parametrize("kind", ["chat", "workflow"])
+def test_a_command_waits_for_the_reconciliation_of_an_earlier_attempt(
+    tmp_path: Path, kind: str
+) -> None:
+    gateway = configured_gateway(tmp_path, Platform())
+    backend = gateway._service("session-worker").backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    backend._worker_context()
+    _end_without_revocation(gateway)
+    started, release = Event(), Event()
+    reconciler = Reconciler()
+
+    def slow(record: WorkerAttemptRecord) -> WorkerRevocationEvidence:
+        started.set()
+        assert release.wait(timeout=10)
+        return reconciler(record)
+
+    relaunch = Platform()
+    successor = SessionGateway(
+        project=gateway.project,
+        worker_plan_factory=relaunch.prepare,
+        worker_reconciler=slow,
+        env={},
+    )
+    relaunch.gateway = successor
+    thread = Thread(target=successor.reconcile_workers)
+    thread.start()
+    command = SessionCommand(
+        command_id=f"{kind}-during-reconciliation",
+        session_id="session-worker",
+        kind=CommandKind(kind),
+        created_at="2026-01-01T00:00:00Z",
+        payload={"prompt": "Continue."}
+        if kind == "chat"
+        else {
+            "action": "start",
+            "workflow_id": "dataset-readiness",
+            "inputs": {"dataset": "cohort"},
+            "output_directory": "results",
+        },
+    )
+    try:
+        assert started.wait(timeout=10)
+        with pytest.raises(SessionRecoveryError, match="retry shortly"):
+            successor.handle(command)
+        assert relaunch.calls == []
+    finally:
+        release.set()
+        thread.join(timeout=10)
+        successor.stop()
+
+
+def test_a_command_to_an_unrecoverable_session_waits_for_an_unobserved_revocation(
+    tmp_path: Path,
+) -> None:
+    gateway = configured_gateway(tmp_path, Platform())
+    backend = gateway._service("session-worker").backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    backend._worker_context()
+    backend._event_sink((BackendErrorEvent(error_code=BackendErrorCode.ACTION_OUTCOME_UNKNOWN),))
+    _end_without_revocation(gateway)
+    reconciler = Reconciler()
+    reconciler.fail = True
+    successor = _successor(gateway, reconciler)
+    try:
+        assert successor.reconcile_workers() == {"session-worker": "worker-revocation"}
+        projection = successor.session_projection(session_id="session-worker")
+        assert projection.lifecycle.status == SessionLifecycle.ERROR
+        assert not projection.lifecycle.can_steer
+        journal = FileSessionStore(successor.sessions_root, "session-worker").replay_events()
+        # Until the revocation is observed, the session records no command.
+        with pytest.raises(SessionRecoveryError, match="control plane answers"):
+            _chat(successor, "chat-before-revocation")
+        after = FileSessionStore(successor.sessions_root, "session-worker").replay_events()
+        assert after == journal
+    finally:
+        successor.stop()
+
+
+def test_an_audit_export_after_a_failed_close_is_recorded_by_the_cached_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _open_worker_only(monkeypatch)
+    monkeypatch.setattr("heartwood.gateway._gateway._RELEASE_WAIT_SECONDS", 0.2)
+    gateway = configured_gateway(tmp_path, Platform())
+    service = gateway._service("session-worker")
+    backend = service.backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    lease = backend._worker_context().workspace.attempt
+    worker = gateway._worker_sessions[id(service)]
+    assert worker._plan is not None
+    release = Event()
+    released: list[bool] = []
+
+    def fail_release() -> None:
+        # The first release fails once it may continue; the close at the end succeeds.
+        release.wait(10)
+        released.append(True)
+        if len(released) == 1:
+            raise RuntimeError("synthetic native client shutdown failure")
+
+    worker._plan = replace(worker._plan, release_preparation=fail_release)
+    try:
+        lease.fence()
+        assert _settles(service, "revoked")
+        with pytest.raises(SessionRecoveryError, match="still closing its earlier worker"):
+            _chat(gateway, "chat-after-revocation")
+        release.set()
+        deadline = monotonic() + 10
+        while worker.closing and monotonic() < deadline:
+            sleep(0.01)
+        assert not worker.wait_closed(0)
+        # The failed close leaves the service owned, so it records the export itself.
+        result = gateway.handle(
+            SessionCommand(
+                command_id="export-after-failed-close",
+                session_id="session-worker",
+                kind=CommandKind.AUDIT_EXPORT,
+                created_at="2026-01-01T00:00:00Z",
+                payload={},
+            )
+        )
+        assert EventKind.AUDIT_EXPORT_RECORDED in [event.kind for event in result.events]
+        assert gateway._services["session-worker"] is service
+    finally:
+        release.set()
+        gateway.stop()
+
+
+def test_a_workflow_start_waits_for_an_unobserved_revocation(tmp_path: Path) -> None:
+    gateway = configured_gateway(tmp_path, Platform())
+    backend = gateway._service("session-worker").backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    backend._worker_context()
+    _end_without_revocation(gateway)
+    reconciler = Reconciler()
+    reconciler.fail = True
+    successor = _successor(gateway, reconciler)
+    try:
+        assert successor.reconcile_workers() == {"session-worker": "worker-revocation"}
+        journal = FileSessionStore(successor.sessions_root, "session-worker").replay_events()
+        with pytest.raises(SessionRecoveryError, match="control plane answers"):
+            successor.handle(
+                SessionCommand(
+                    command_id="workflow-before-revocation",
+                    session_id="session-worker",
+                    kind=CommandKind.WORKFLOW,
+                    created_at="2026-01-01T00:00:00Z",
+                    payload={
+                        "action": "start",
+                        "workflow_id": "dataset-readiness",
+                        "inputs": {"dataset": "cohort"},
+                        "output_directory": "results",
+                    },
+                )
+            )
+        after = FileSessionStore(successor.sessions_root, "session-worker").replay_events()
+        assert after == journal
+    finally:
+        successor.stop()
+
+
+def test_an_interrupted_session_records_its_refusal_while_the_revoked_workers_close_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _open_worker_only(monkeypatch)
+    platform = Platform()
+    gateway = configured_gateway(tmp_path, platform)
+    service = gateway._service("session-worker")
+    backend = service.backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    lease = backend._worker_context().workspace.attempt
+    worker = gateway._worker_sessions[id(service)]
+    assert worker._plan is not None
+    failing = Event()
+    failing.set()
+    releases: list[bool] = []
+
+    def release_preparation() -> None:
+        releases.append(True)
+        if failing.is_set():
+            raise RuntimeError("synthetic native client shutdown failure")
+
+    worker._plan = replace(worker._plan, release_preparation=release_preparation)
+    backend._event_sink(
+        (BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING, source_event_id="running"),)
+    )
+    try:
+        lease.fence()
+        assert _settles(service, "revoked")
+        for index in range(3):
+            # Every close fails, so the cached service keeps the session's records and
+            # records each refusal; no command is answered as retryable forever, and the
+            # close is not retried for it.
+            command_id = f"pause-while-close-fails-{index}"
+            gateway.handle(
+                SessionCommand(
+                    command_id=command_id,
+                    session_id="session-worker",
+                    kind=CommandKind.PAUSE,
+                    created_at="2026-01-01T00:00:00Z",
+                    payload={},
+                )
+            )
+            assert worker.close_failed
+            assert gateway._services["session-worker"] is service
+            outcome = gateway.session_projection(session_id="session-worker").last_command_outcome
+            assert outcome is not None
+            assert (outcome.command_id, outcome.status) == (command_id, "rejected")
+            assert outcome.message == (
+                "the revoked worker's run did not settle; continue in a new session"
+            )
+        assert platform.calls.count("launch") == 1
+        assert len(releases) == 1
+    finally:
+        failing.clear()
+        gateway.stop()
+    assert worker.wait_closed(0)
+
+
+def test_an_interrupted_session_replaces_a_service_that_closed_before_its_close_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _open_worker_only(monkeypatch)
+    gateway = configured_gateway(tmp_path, Platform())
+    service = gateway._service("session-worker")
+    backend = service.backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    lease = backend._worker_context().workspace.attempt
+    worker = gateway._worker_sessions[id(service)]
+    backend._event_sink(
+        (BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING, source_event_id="running"),)
+    )
+    release_writer = service.store.release_writer
+    failures: list[bool] = []
+
+    def failing_release_writer() -> None:
+        release_writer()
+        if not failures:
+            failures.append(True)
+            raise RuntimeError("synthetic failure after the service closed")
+
+    monkeypatch.setattr(service.store, "release_writer", failing_release_writer)
+
+    def pause(command_id: str) -> None:
+        gateway.handle(
+            SessionCommand(
+                command_id=command_id,
+                session_id="session-worker",
+                kind=CommandKind.PAUSE,
+                created_at="2026-01-01T00:00:00Z",
+                payload={},
+            )
+        )
+
+    try:
+        lease.fence()
+        assert _settles(service, "revoked")
+        # The close fails after the service closed, so that service records nothing more.
+        with pytest.raises(SessionRecoveryError, match="still closing its earlier worker"):
+            pause("pause-during-failed-close")
+        assert failures
+        assert service.closed
+        assert not worker.close_failed
+        # The next command replaces it, and a service without a backend records the refusal.
+        pause("pause-after-failed-close")
+        assert gateway._services.get("session-worker") is not service
+        outcome = gateway.session_projection(session_id="session-worker").last_command_outcome
+        assert outcome is not None
+        assert (outcome.command_id, outcome.status) == ("pause-after-failed-close", "rejected")
+    finally:
+        gateway.stop()
+
+
+def test_an_audit_export_waits_a_bounded_time_for_a_revoked_worker_to_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _open_worker_only(monkeypatch)
+    monkeypatch.setattr("heartwood.gateway._gateway._RELEASE_WAIT_SECONDS", 0.2)
+    platform = Platform()
+    gateway = configured_gateway(tmp_path, platform)
+    service = gateway._service("session-worker")
+    backend = service.backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    lease = backend._worker_context().workspace.attempt
+    worker = gateway._worker_sessions[id(service)]
+    assert worker._plan is not None
+    release = Event()
+    worker._plan = replace(worker._plan, release_preparation=_waiting_for(release))
+    export = SessionCommand(
+        command_id="export-during-close",
+        session_id="session-worker",
+        kind=CommandKind.AUDIT_EXPORT,
+        created_at="2026-01-01T00:00:00Z",
+        payload={},
+    )
+    try:
+        lease.fence()
+        assert _settles(service, "revoked")
+        # A command retires the revoked worker's service, whose close outlasts the command.
+        with pytest.raises(SessionRecoveryError, match="still closing its earlier worker"):
+            _chat(gateway, "chat-after-revocation")
+        # The closing service still holds the session's records, so the export is refused
+        # as retryable once its bounded wait ends.
+        with pytest.raises(SessionRecoveryError, match="still closing its earlier worker"):
+            gateway.handle(export)
+        # A close that ends within the wait lets the export be recorded.
+        monkeypatch.setattr("heartwood.gateway._gateway._RELEASE_WAIT_SECONDS", 10.0)
+        timer = Timer(0.2, release.set)
+        timer.start()
+        result = gateway.handle(export)
+        timer.join()
+        assert worker.wait_closed(0)
+        assert EventKind.AUDIT_EXPORT_RECORDED in [event.kind for event in result.events]
+    finally:
+        release.set()
+        gateway.stop()
+
+
+def test_a_command_to_an_interrupted_session_waits_for_the_revoked_worker_to_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _open_worker_only(monkeypatch)
+    monkeypatch.setattr("heartwood.gateway._gateway._RELEASE_WAIT_SECONDS", 0.2)
+    platform = Platform()
+    gateway = configured_gateway(tmp_path, platform)
+    service = gateway._service("session-worker")
+    backend = service.backend
+    assert isinstance(backend, OpenHandsSdkBackend)
+    assert backend._worker_context is not None
+    lease = backend._worker_context().workspace.attempt
+    worker = gateway._worker_sessions[id(service)]
+    assert worker._plan is not None
+    release = Event()
+    worker._plan = replace(worker._plan, release_preparation=_waiting_for(release))
+    backend._event_sink(
+        (BackendLifecycleEvent(lifecycle=BackendLifecycle.RUNNING, source_event_id="running"),)
+    )
+    pause = SessionCommand(
+        command_id="pause-after-revocation",
+        session_id="session-worker",
+        kind=CommandKind.PAUSE,
+        created_at="2026-01-01T00:00:00Z",
+        payload={},
+    )
+    try:
+        lease.fence()
+        assert _settles(service, "revoked")
+        # The revoked worker's service still holds the session's records while it closes,
+        # so the command is refused as retryable instead of opening them a second time.
+        with pytest.raises(SessionRecoveryError, match="still closing its earlier worker"):
+            gateway.handle(pause)
+        assert bool(service.store.owns_writer)
+        release.set()
+        assert worker.wait_closed(10)
+        gateway.handle(pause)
+        assert backend._closed
+        outcome = gateway.session_projection(session_id="session-worker").last_command_outcome
+        assert outcome is not None
+        assert (outcome.command_id, outcome.status) == ("pause-after-revocation", "rejected")
+        assert outcome.message == (
+            "the revoked worker's run did not settle; continue in a new session"
+        )
+    finally:
+        release.set()
+        gateway.stop()
+
+
 @pytest.mark.parametrize("left", ["run", "review"])
 def test_revoked_worker_with_open_work_reports_why_no_replacement_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: str
@@ -1247,7 +1742,11 @@ def test_revoked_worker_with_open_work_reports_why_no_replacement_starts(
     try:
         lease.fence()
         assert _settles(service, "revoked")
-        expected = "run did not settle" if left == "run" else "still awaits review"
+        expected = (
+            "the revoked worker's run did not settle"
+            if left == "run"
+            else "an action proposed by the revoked worker still awaits review"
+        )
         projection = gateway.session_projection(session_id="session-worker")
         # A read neither replaces nor closes the revoked worker's service.
         assert gateway._services["session-worker"] is service
@@ -1269,11 +1768,36 @@ def test_revoked_worker_with_open_work_reports_why_no_replacement_starts(
             )
         )
         assert platform.calls.count("launch") == 1
+        # The command replaces the revoked worker's service and closes its backend, and the
+        # refusal names the work that keeps a replacement from starting.
+        assert gateway._services.get("session-worker") is not service
+        assert not service.store.owns_writer
+        assert backend._closed
         record = _retained(gateway)
         assert (record.phase, record.intent) == ("revoked", lease.intent)
         refused = gateway.session_projection(session_id="session-worker")
         assert refused.researcher_notice is not None
         assert expected in refused.researcher_notice.detail
+        outcome = refused.last_command_outcome
+        assert outcome is not None
+        assert (outcome.command_id, outcome.status) == (f"{command}-after-revocation", "rejected")
+        assert outcome.message == f"{expected}; continue in a new session"
+        # No worker continues the revoked worker's work, and nothing offers to continue it.
+        assert refused.lifecycle.status == SessionLifecycle.ERROR
+        assert refused.available_commands == ()
+        assert refused.pending_approval is None
+        gateway.handle(
+            SessionCommand(
+                command_id=f"chat-after-revocation-{left}",
+                session_id="session-worker",
+                kind=CommandKind.CHAT,
+                created_at="2026-01-01T00:00:00Z",
+                payload={"prompt": "Continue."},
+            )
+        )
+        assert platform.calls.count("launch") == 1
+        events = service.store.read_events()
+        assert not [event for event in events if event.kind == EventKind.ACTION_DISPATCH_STARTED]
     finally:
         gateway.stop()
 
@@ -1492,7 +2016,14 @@ def test_revocation_recorded_by_a_failed_close_still_admits_a_replacement(
             assert gateway._settle_releases_locked() == ("session-worker",)
         assert gateway._services["session-worker"] is service
         assert _retained(gateway).phase == "revoked"
+        failed = worker.close_failed
+        assert failed
+        # The session can continue, so the command closes the service again instead of
+        # recording a refusal with it, and admits a replacement once that close succeeds.
         _chat(gateway, "chat-after-failed-close")
+        assert len(released) == 2
+        assert worker.wait_closed(0)
+        assert not worker.close_failed
         assert gateway._services["session-worker"] is not service
         assert not service.store.owns_writer
         assert platform.calls.count("launch") == 2

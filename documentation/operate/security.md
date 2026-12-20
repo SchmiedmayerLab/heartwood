@@ -494,6 +494,16 @@ It can also change the mutable fields of a gateway pod, such as its container im
 The controller is trusted for the whole platform.
 With another Gateway implementation, the rights of its controller apply instead.
 
+### Platform Backups
+
+A backup of the reference platform's state holds the Secrets of the namespace `heartwood-platform` and every volume of the platform.
+It contains the Keycloak database with its credentials and signing keys, the LiteLLM master key and virtual keys, the key of the platform CA, the actor key, the researcher identifier key, the operator's Secrets, the project data in the object store and every session's home volume.
+Whoever can restore a backup into a cluster administers that platform and reads its data, so access to backups needs the protection of the deployment's most sensitive credentials.
+On GKE, access is the roles of Backup for GKE in the project, as the section Protection of Backups of `reference-platform/infrastructure/gke/README.md` describes.
+A restore returns members, users, client secrets, model keys and Keycloak sessions as they were at the backup: a member who was removed afterwards is a member again, and a secret that was rotated afterwards has its earlier value.
+After a restore, repeat the removals and rotations made since the backup.
+The copy that the cluster tests' `volume_copy.py` writes holds the same content in the clear and is for test clusters with synthetic data only.
+
 ## Model Content
 
 Prompts, selected project content, tool results and summaries go to the active model route.

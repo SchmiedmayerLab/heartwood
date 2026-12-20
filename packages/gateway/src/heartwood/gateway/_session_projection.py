@@ -716,13 +716,15 @@ class _SessionReduction:
     subagents: dict[str, ProjectionSubagent] = field(default_factory=dict)
     worker_attempts: set[str] = field(default_factory=set)
     worker_revoked: bool = False
+    worker_interrupted: bool = False
+    """The current worker was revoked with a run, pause or review that no worker can continue."""
     # Cumulative usage reported by the current worker, and the sum left by replaced ones.
     attempt_usage: dict[str, ProjectionUsage] = field(default_factory=dict)
     replaced_usage: dict[str, ProjectionUsage] = field(default_factory=dict)
 
     @property
     def recoverable(self) -> bool:
-        return not (self.session.fatal or self.integrity_failed)
+        return not (self.session.fatal or self.integrity_failed or self.worker_interrupted)
 
 
 def _reduce_session(
@@ -738,6 +740,10 @@ def _reduce_session(
         if reduce_event is not None:
             reduce_event(reduction, event)
     activity = reduction.session.activity()
+    # A replacement worker starts a new conversation, so a run, pause or review that a
+    # revoked worker left open ends there: it reads as an error, and its unfinished actions
+    # have an unknown outcome.
+    reduction.worker_interrupted = reduction.worker_revoked and not activity.settled
     lifecycle_error_recoverable = reduction.recoverable
     run_status = _run_lifecycle(activity, recoverable=lifecycle_error_recoverable)
     _settle_actions(reduction, activity, run_status)
@@ -1579,7 +1585,7 @@ def _settle_actions(
             )
             for tool_call_id, action in reduction.actions.items()
         }
-    if activity.fatal or reduction.integrity_failed:
+    if activity.fatal or reduction.integrity_failed or reduction.worker_interrupted:
         reduction.actions = {
             tool_call_id: (
                 action.model_copy(

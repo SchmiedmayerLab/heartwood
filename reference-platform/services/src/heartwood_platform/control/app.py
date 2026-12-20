@@ -577,6 +577,14 @@ def create_app(
             )
         return JSONResponse(reservation_body(reservation))
 
+    def held_jobs(request: Request) -> Response:
+        if jobs is None:
+            raise AuthenticationError("no service may reserve job budgets")
+        jobs.verify(_bearer(request))
+        prefix = job_holder(_PROJECT_ID.validate_python(request.path_params["project"]), "")
+        held = [holder.removeprefix(prefix) for holder in ledger.held_by(prefix)]
+        return JSONResponse({"operations": held})
+
     def settle_job(request: Request, body: bytes) -> Response:
         project, operation, usage = job_request(request, body, settlement=True)
         settled = ledger.settle_once(project, job_holder(project, operation), usage.seconds)
@@ -629,6 +637,7 @@ def create_app(
             Route("/v1/requests/operations/{operation}", handled(observe_request)),
             Route("/v1/requests/{request}/decision", bounded(decide_request), methods=["POST"]),
             Route("/v1/projects/{project}/job-quotes", bounded(quote_job), methods=["POST"]),
+            Route("/v1/projects/{project}/job-reservations", handled(held_jobs)),
             Route(
                 "/v1/projects/{project}/job-reservations/{operation}",
                 bounded(reserve_job),

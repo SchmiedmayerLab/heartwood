@@ -33,6 +33,7 @@ from heartwood.gateway._action_presentation import (
 from heartwood.gateway._session_projection import (
     ProjectionOutsideOperationActionDetails,
     ProjectionOutsideResultActionDetails,
+    SessionLifecycle,
     project_session,
     project_session_activity,
 )
@@ -525,6 +526,52 @@ def test_retained_outside_authorization_blocks_a_replacement_worker(
     assert notice is not None
     assert notice.code == "worker-replacement-unavailable"
     assert "outside operation" in notice.detail
+
+
+def test_a_retained_outside_approval_stays_withdrawable_after_an_interrupted_run(
+    proposal: ExternalActionProposal,
+) -> None:
+    approval = ExternalActionDecision(
+        command_id="synthetic-approval",
+        actor_id="researcher",
+        decision="approved",
+        decided_at=_NOW,
+        proposal_sha256=proposal.sha256,
+    )
+    running = SessionEvent(
+        event_id="event-3",
+        session_id="synthetic-session",
+        sequence=3,
+        kind=EventKind.AGENT_LIFECYCLE_UPDATED,
+        occurred_at=_NOW.isoformat(),
+        payload={"status": "running"},
+    )
+    revoked = SessionEvent(
+        event_id="event-4",
+        session_id="synthetic-session",
+        sequence=4,
+        kind=EventKind.WORKER_ATTEMPT_RECORDED,
+        occurred_at=_NOW.isoformat(),
+        payload={"phase": "revoked", "intent": {"attempt_id": str(proposal.worker.attempt_id)}},
+    )
+    events = (
+        _source(proposal),
+        _event(ExternalActionRecord(phase="proposed", proposal=proposal), 1),
+        _event(ExternalActionRecord(phase="authorized", proposal=proposal, decision=approval), 2),
+        running,
+        revoked,
+    )
+
+    projection = project_session(events, session_id="synthetic-session")
+
+    # No worker continues the revoked worker's run, and the withdrawal of the retained
+    # approval, which sends nothing, is the only command the session still offers.
+    assert projection.lifecycle.status == SessionLifecycle.ERROR
+    assert not projection.lifecycle.can_steer
+    retained = projection.pending_approval
+    assert retained is not None
+    assert (retained.group_id, retained.decision) == (proposal.group_id, "approved")
+    assert projection.available_commands == ("deny",)
 
 
 @pytest.mark.parametrize("backend", ["running", "unknown-outcome"])
