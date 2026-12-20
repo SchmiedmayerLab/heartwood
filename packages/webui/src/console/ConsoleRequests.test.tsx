@@ -172,12 +172,12 @@ describe("ConsoleRequests", () => {
     });
     expect(screen.getByRole("heading", { name: "Requests" })).toHaveFocus();
     // The decision asks for the list again, which no longer holds the request.
-    expect(sent(fetchMock, "/api/requests")).toHaveLength(2);
     await vi.waitFor(() =>
       expect(
         screen.queryByRole("region", { name: "Allocation in demo" }),
       ).toBeNull(),
     );
+    expect(sent(fetchMock, "/api/requests")).toHaveLength(2);
     // The person's own decision is not reported as withdrawn by somebody else.
     expect(screen.queryByText(/no longer waits/)).toBeNull();
   });
