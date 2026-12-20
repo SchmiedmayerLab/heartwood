@@ -172,8 +172,11 @@ from gke_project import (
     CLUSTER,
     DEPLOYMENT_FUNCTION,
     HOURS_PER_MONTH,
+    NODES,
     QUALIFICATION,
     REGION,
+    REGISTRY,
+    REGISTRY_READER,
     Api,
     Gcloud,
     Inventory,
@@ -1815,8 +1818,69 @@ class Deployment:
             "subjects": [{"apiGroup": rbac, "kind": "User", "name": identity}],
         }
 
+    def _qualification_node_reader(self) -> None:
+        """Grant read access to the verified dedicated nodes of the qualification cluster."""
+        outputs, cluster = self._cluster()
+        expected = f"{NODES}@{self.options.project}.iam.gserviceaccount.com"
+        pools = cluster.get("nodePools")
+        if (
+            outputs.get("cluster_name") != CLUSTER
+            or cluster.get("name") != CLUSTER
+            or cluster.get("location") != outputs.get("cluster_location")
+            or not self._same_cluster(cluster)
+            or not isinstance(pools, list)
+            or not pools
+            or not all(
+                isinstance(pool, dict)
+                and isinstance(pool.get("config"), dict)
+                and pool["config"].get("serviceAccount") == expected
+                for pool in pools
+            )
+        ):
+            raise SetupError("Cannot verify the dedicated qualification cluster node identities.")
+        member = f"serviceAccount:{expected}"
+        resource = [REGISTRY, f"--location={REGION}", f"--project={self.options.project}"]
+
+        def granted() -> bool:
+            policy = self.gcloud.json("artifacts", "repositories", "get-iam-policy", *resource)
+            if not isinstance(policy, dict) or not isinstance(policy.get("bindings", []), list):
+                raise SetupError("Cannot verify the qualification repository policy.")
+            for binding in policy.get("bindings", []):
+                if (
+                    not isinstance(binding, dict)
+                    or not isinstance(binding.get("role"), str)
+                    or not isinstance(binding.get("members"), list)
+                    or not all(isinstance(member, str) for member in binding["members"])
+                ):
+                    raise SetupError("Cannot verify the qualification repository policy.")
+            return any(
+                isinstance(binding, dict)
+                and binding.get("role") == REGISTRY_READER
+                and "condition" not in binding
+                and isinstance(binding.get("members"), list)
+                and member in binding["members"]
+                for binding in policy.get("bindings", [])
+            )
+
+        if not granted():
+            self.gcloud.output(
+                "artifacts",
+                "repositories",
+                "add-iam-policy-binding",
+                *resource,
+                f"--member={member}",
+                f"--role={REGISTRY_READER}",
+                "--condition=None",
+            )
+            self.gcloud.changed()
+            if not granted():
+                raise SetupError("The qualification node registry reader grant was not verified.")
+        self.out("The dedicated cluster nodes can read the qualification repository.")
+
     def _qualification(self, context: str, work: Path) -> None:
         """Bind or remove the qualification identity's rights, as the options say."""
+        if self.options.qualification:
+            self._qualification_node_reader()
         verb = "apply" if self.options.qualification else "delete"
         result = self._apply(context, verb, self.qualification_binding(), work)
         if result.returncode != 0:
@@ -2053,6 +2117,16 @@ class Deployment:
             # Without infrastructure changes the cluster exists, and its release shows
             # whether the chart or its values changed.
             outputs = self.outputs()
+            retained_qualification_cluster = (
+                options.qualification and "cluster_name" in outputs and _keeps_cluster(shown)
+            )
+            if retained_qualification_cluster:
+                # Check unrefreshed ownership before getting credentials or changing endpoints.
+                _, retained_live = self._cluster()
+                if not self._same_cluster(retained_live):
+                    raise SetupError(
+                        "Cannot verify the retained qualification cluster before apply."
+                    )
             release_changes = True
             if not infrastructure_changes:
                 context = self.credentials(outputs)
@@ -2145,6 +2219,7 @@ class Deployment:
                     "turns and tasks that ran then are not restored."
                 )
             if options.qualification:
+                self.out(f"GKE qualification: grant {NODES} read access to {REGISTRY} if absent.")
                 self.out(f"GKE qualification: grant {QUALIFICATION} cluster-admin access.")
             if infrastructure_changes or release_changes or tls_changes or options.qualification:
                 stopped = self._confirm("Create or change these resources? [y/N] ")
@@ -2161,6 +2236,13 @@ class Deployment:
                     # creates, or one that the plan replaces; the hold belongs only to a
                     # cluster that the plan keeps.
                     if "cluster_name" in outputs and _keeps_cluster(shown):
+                        if retained_qualification_cluster:
+                            # Recheck ownership before credentials or the update hold.
+                            _, retained_live = self._cluster()
+                            if not self._same_cluster(retained_live):
+                                raise SetupError(
+                                    "Cannot verify the retained qualification cluster before apply."
+                                )
                         context = self.credentials(outputs, restore=True)
                         holder = self._hold_release(context, work)
                     self._streamed(

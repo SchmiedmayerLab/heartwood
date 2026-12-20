@@ -46,8 +46,10 @@ accepts only tokens of that environment's qualification workflow on main, the id
 the project's clusters and write to the Artifact Registry repository
 ``heartwood-qualification``, and that repository for the qualification's own test images,
 whose images are deleted 14 days after they were pushed and which the service account of
-the cluster's nodes may read once the cluster is deployed. It prints the values for the
-variables of the GitHub environment. No key is created.
+the cluster's nodes may read once the cluster is deployed. The operator receives a
+custom policy-management role on that qualification repository only, so an approved
+qualification deployment grants the dedicated node account reader access after creation.
+Setup prints the values for the GitHub environment. No key is created.
 
 ``cost`` lists the clusters, VMs, disks, addresses, forwarding rules, backup plans and
 backups of a project with an estimated cost per hour from list prices, the state of each
@@ -161,6 +163,11 @@ QUALIFICATION_ROLE = "heartwoodQualification"
 REGISTRY = "heartwood-qualification"
 REGISTRY_WRITER = "roles/artifactregistry.writer"
 REGISTRY_READER = "roles/artifactregistry.reader"
+REGISTRY_POLICY_ROLE = "heartwoodQualificationRegistryPolicyManager"
+REGISTRY_POLICY_PERMISSIONS = (
+    "artifactregistry.repositories.getIamPolicy",
+    "artifactregistry.repositories.setIamPolicy",
+)
 REGISTRY_CLEANUP = "delete-after-14-days"
 REGISTRY_POLICIES = [
     {
@@ -173,6 +180,7 @@ REGISTRY_POLICIES = [
 ROLE_TITLES = {
     DEPLOYMENT_ROLE: "Heartwood deployment function",
     QUALIFICATION_ROLE: "Heartwood GKE qualification",
+    REGISTRY_POLICY_ROLE: "Heartwood qualification registry policy manager",
 }
 WORKLOAD_IDENTITY_USER = "roles/iam.workloadIdentityUser"
 INVOKER = "roles/run.invoker"
@@ -677,7 +685,6 @@ class Survey:
     # service account of the cluster's nodes exists.
     registry: dict[str, Any] | None = None
     registry_policy: dict[str, Any] = field(default_factory=dict)
-    nodes: bool = False
     apis: list[str] = field(default_factory=list)
     new_accounts: list[str] = field(default_factory=list)
     project_grants: list[Grant] = field(default_factory=list)
@@ -880,7 +887,6 @@ class Setup:
         self.deployment_ready = False
         # Whether the qualification's environment can sign in, and whether in addition the
         # cluster's nodes can pull from its registry.
-        self.qualification_signin = False
         self.qualification_ready = False
 
     # Survey, before any change.
@@ -1126,7 +1132,13 @@ class Setup:
                     raise SetupError(f"Custom role {name} has an unexpected identity.")
                 if item.get("deleted") or item.get("stage") != "GA":
                     unusable.append(f"role {name}")
-                self._role_permissions(item, name)
+                permissions = self._role_permissions(item, name)
+                if name == REGISTRY_POLICY_ROLE and permissions != sorted(
+                    REGISTRY_POLICY_PERMISSIONS
+                ):
+                    raise SetupError(
+                        f"Custom role {name} differs from its required policy permissions."
+                    )
             if unusable:
                 raise SetupError(
                     f"The {' and the '.join(unusable)} of the project is deleted or disabled; "
@@ -1142,20 +1154,23 @@ class Setup:
                     )
         registry: dict[str, Any] | None = None
         registry_policy: dict[str, Any] = {}
-        nodes = False
         if options.qualification:
-            nodes = gcloud.succeeds(
-                "iam",
-                "service-accounts",
-                "describe",
-                _account_email(NODES, project),
-                f"--project={project}",
-            )
-            # Fails like a missing repository while the Artifact Registry API is disabled.
-            registry = gcloud.optional_json(
-                "artifacts", "repositories", "describe", *self._registry()
-            )
+            # Discover the repository again after enabling its API. An access denial
+            # is not evidence that a repository or its existing policy is absent.
+            if "artifactregistry.googleapis.com" in enabled:
+                registry = self._optional_resource(
+                    f"https://artifactregistry.googleapis.com/v1/projects/{project}"
+                    f"/locations/{REGION}/repositories/{REGISTRY}",
+                    "qualification repository",
+                )
             if registry is not None:
+                if (
+                    registry.get("format") != "DOCKER"
+                    or registry.get("mode", "STANDARD_REPOSITORY") != "STANDARD_REPOSITORY"
+                ):
+                    raise SetupError(
+                        "The qualification repository is not a standard Docker repository."
+                    )
                 registry_policy = (
                     gcloud.json("artifacts", "repositories", "get-iam-policy", *self._registry())
                     or {}
@@ -1186,7 +1201,6 @@ class Setup:
             roles=roles,
             registry=registry,
             registry_policy=registry_policy,
-            nodes=nodes,
         )
         self._plan(survey)
         return survey
@@ -1203,7 +1217,7 @@ class Setup:
         options = self.options
         return [
             *([DEPLOYMENT_ROLE] if options.deployment is not None else []),
-            *([QUALIFICATION_ROLE] if options.qualification else []),
+            *([QUALIFICATION_ROLE, REGISTRY_POLICY_ROLE] if options.qualification else []),
         ]
 
     def _pool(self) -> list[str]:
@@ -1244,9 +1258,10 @@ class Setup:
 
     def _role_current(self, survey: Survey, name: str) -> bool:
         found = survey.roles.get(name)
-        return found is not None and self._role_permissions(found, name) == sorted(
-            CONNECT_PERMISSIONS
+        permissions = (
+            REGISTRY_POLICY_PERMISSIONS if name == REGISTRY_POLICY_ROLE else CONNECT_PERMISSIONS
         )
+        return found is not None and self._role_permissions(found, name) == sorted(permissions)
 
     def _cleanup_current(self, survey: Survey) -> bool:
         """Return whether the repository deletes images of any tag after 14 days.
@@ -1410,10 +1425,10 @@ class Setup:
                 )
             )
             # The cluster's nodes pull the test images from this repository alone.
-            wanted_grants = [Grant(identity, REGISTRY_WRITER)]
-            if survey.nodes:
-                nodes = f"serviceAccount:{_account_email(NODES, project)}"
-                wanted_grants.append(Grant(nodes, REGISTRY_READER))
+            wanted_grants = [
+                Grant(identity, REGISTRY_WRITER),
+                Grant(operator, f"projects/{project}/roles/{REGISTRY_POLICY_ROLE}"),
+            ]
             survey.registry_grants = [
                 grant for grant in wanted_grants if not _holds(survey.registry_policy, grant)
             ]
@@ -1570,7 +1585,12 @@ class Setup:
         for name in self._roles():
             if not self._role_current(survey, name):
                 verb = "create" if survey.roles.get(name) is None else "update"
-                changes.append(f"{verb} the role {name} with {' and '.join(CONNECT_PERMISSIONS)}")
+                permissions = (
+                    REGISTRY_POLICY_PERMISSIONS
+                    if name == REGISTRY_POLICY_ROLE
+                    else CONNECT_PERMISSIONS
+                )
+                changes.append(f"{verb} the role {name} with {' and '.join(permissions)}")
         if options.qualification:
             if survey.registry is None:
                 changes.append(
@@ -1584,11 +1604,10 @@ class Setup:
                 f"grant {grant.describe()} on the repository {REGISTRY}"
                 for grant in survey.registry_grants
             )
-            if not survey.nodes:
-                changes.append(
-                    f"grant no role to the nodes: {_account_email(NODES, self.project)} does not "
-                    "exist; deploy the cluster and run the setup again"
-                )
+            changes.append(
+                "The verified node account receives repository read access during an "
+                "operator qualification deployment"
+            )
         if options.deployment is not None:
             changes.append(
                 f"deploy the function {DEPLOYMENT} where it is missing or differs, and let only "
@@ -2079,6 +2098,9 @@ class Setup:
             if self._role_current(survey, name):
                 continue
             verb = "create" if survey.roles.get(name) is None else "update"
+            permissions = (
+                REGISTRY_POLICY_PERMISSIONS if name == REGISTRY_POLICY_ROLE else CONNECT_PERMISSIONS
+            )
             gcloud.output(
                 "iam",
                 "roles",
@@ -2086,12 +2108,12 @@ class Setup:
                 name,
                 f"--project={project}",
                 f"--title={ROLE_TITLES[name]}",
-                f"--permissions={','.join(CONNECT_PERMISSIONS)}",
+                f"--permissions={','.join(permissions)}",
                 "--stage=GA",
                 "--quiet",
             )
             gcloud.changed()
-            self.out(f"The role {name} holds {' and '.join(CONNECT_PERMISSIONS)}.")
+            self.out(f"The role {name} holds {' and '.join(permissions)}.")
 
     def _github_variables(self, environment: str, variables: dict[str, str]) -> None:
         """Print and optionally save nonsecret settings for a separately approved GitHub update."""
@@ -2192,13 +2214,27 @@ class Setup:
                 "repositories",
                 "add-iam-policy-binding",
                 *self._registry(),
-                f"--member={grant.member}",
-                f"--role={grant.role}",
+                *grant.command(),
             )
             gcloud.changed()
             self.out(f"Granted {grant.describe()} on the repository {REGISTRY}.")
-        self.qualification_signin = True
-        self.qualification_ready = survey.nodes
+        policy = gcloud.json("artifacts", "repositories", "get-iam-policy", *self._registry()) or {}
+        expected = [
+            Grant(f"serviceAccount:{_account_email(QUALIFICATION, project)}", REGISTRY_WRITER),
+            Grant(
+                f"serviceAccount:{self.operator}",
+                f"projects/{project}/roles/{REGISTRY_POLICY_ROLE}",
+            ),
+        ]
+        if not all(_holds(policy, grant) for grant in expected):
+            raise SetupError(
+                "The qualification repository's required direct grants are not verified."
+            )
+        self.qualification_ready = True
+        self.out(
+            "An operator qualification deployment will verify the node account "
+            "and grant registry read access."
+        )
         self._github_variables(
             QUALIFICATION_ENVIRONMENT,
             {
@@ -2411,6 +2447,8 @@ class Setup:
                 metadata_apis.add("iam.googleapis.com")
             if self.options.dns_zone_domain:
                 metadata_apis.add(DNS_SERVICE)
+            if self.options.qualification:
+                metadata_apis.add("artifactregistry.googleapis.com")
             if metadata_apis.intersection(survey.apis):
                 # Disabled APIs can hide existing persistent resources. Resolve metadata
                 # after the approved enablement and before any creation or policy write.
@@ -2464,14 +2502,6 @@ class Setup:
         if self.options.qualification:
             if self.qualification_ready:
                 self.out(f"The environment {QUALIFICATION_ENVIRONMENT} can sign in to the project.")
-            elif self.qualification_signin:
-                self.out(
-                    f"The environment {QUALIFICATION_ENVIRONMENT} can sign in to the project, but "
-                    f"the cluster's nodes can NOT pull from {REGISTRY}: "
-                    f"{_account_email(NODES, self.project)} does not exist; deploy the cluster "
-                    "and run the command again."
-                )
-                status = 1
             else:
                 self.out(
                     f"The environment {QUALIFICATION_ENVIRONMENT} can NOT sign in to the project; "

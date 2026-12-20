@@ -262,7 +262,7 @@ class FakeProject:
 
     def _bind_registry(self, arguments: list[str]) -> Any:  # noqa: ANN401
         self._registry(arguments)
-        assert not any(item.startswith("--condition") for item in arguments)
+        assert "--condition=None" in arguments
         member, role = _flag(arguments, "member"), _flag(arguments, "role")
         self.registry_policy["bindings"].append({"role": role, "members": [member]})
         self._write("registry binding", member, role)
@@ -333,6 +333,7 @@ class FakeProject:
         assert name in {
             "heartwoodDeploymentFunction",
             "heartwoodQualification",
+            gke_project.REGISTRY_POLICY_ROLE,
             *gke_project.TLS_ROLES,
         }
         assert arguments[2] == ("create" if name not in self.roles else "update")
@@ -543,6 +544,14 @@ class FakeProject:
 
     def api(self, method: str, url: str, body: dict[str, Any] | None) -> Any:  # noqa: ANN401
         self.requests.append((method, url, body))
+        if (
+            url
+            == f"https://artifactregistry.googleapis.com/v1/projects/{_PROJECT}/locations/us-central1/repositories/heartwood-qualification"
+        ):
+            assert method == "GET"
+            if self.registry is None:
+                raise gke_project.ApiError("repository missing", 404)
+            return self.registry
         for prefix, records in (
             (
                 f"https://secretmanager.googleapis.com/v1/projects/{_PROJECT}/secrets/",
@@ -2363,7 +2372,12 @@ def test_a_qualification_setup_creates_the_trust_the_identity_and_the_registry()
             "name": f"projects/{_PROJECT}/roles/heartwoodQualification",
             "stage": "GA",
             "includedPermissions": ["container.clusters.connect", "container.clusters.get"],
-        }
+        },
+        gke_project.REGISTRY_POLICY_ROLE: {
+            "name": f"projects/{_PROJECT}/roles/{gke_project.REGISTRY_POLICY_ROLE}",
+            "stage": "GA",
+            "includedPermissions": list(gke_project.REGISTRY_POLICY_PERMISSIONS),
+        },
     }
     assert _QUALIFICATION_EMAIL in project.accounts
     # The identity holds the custom role on the project and writes to the repository only.
@@ -2378,12 +2392,11 @@ def test_a_qualification_setup_creates_the_trust_the_identity_and_the_registry()
         "",
     ) in project.writes
     assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes
-    # The nodes read this repository alone and hold no project role for it.
-    assert (
-        "registry binding",
-        _NODES,
-        "roles/artifactregistry.reader",
-    ) in project.writes
+    manager = f"projects/{_PROJECT}/roles/{gke_project.REGISTRY_POLICY_ROLE}"
+    assert ("registry binding", _OPERATOR, manager) in project.writes
+    assert manager not in _granted(project, _OPERATOR)
+    # Setup does not assume a node identity from its name; deployment verifies and binds it.
+    assert not any(entry[:2] == ("registry binding", _NODES) for entry in project.writes)
     assert _granted(project, _NODES) == set()
     assert project.registry == {
         "format": "DOCKER",
@@ -2458,7 +2471,11 @@ def test_deployments_and_the_qualification_share_the_pool_with_a_provider_each()
         "heartwood": _CONDITION,
         "heartwood-qualification": _QUALIFICATION_CONDITION,
     }
-    assert set(project.roles) == {"heartwoodDeploymentFunction", "heartwoodQualification"}
+    assert set(project.roles) == {
+        "heartwoodDeploymentFunction",
+        "heartwoodQualification",
+        gke_project.REGISTRY_POLICY_ROLE,
+    }
     assert lines[-2:] == [
         "The deployment function for the environment dev is deployed.",
         "The environment gke-qualification can sign in to the project.",
@@ -2479,24 +2496,20 @@ def test_a_registry_that_only_reports_its_cleanup_is_set_to_delete() -> None:
     assert [entry[0] for entry in project.writes] == ["cleanup"]
 
 
-def test_a_qualification_setup_before_the_cluster_exists_fails_until_the_nodes_can_read() -> None:
+def test_qualification_setup_before_cluster_delegates_future_node_access() -> None:
     project = FakeProject(roles=("roles/owner",))
     project.accounts.clear()
     lines: list[str] = []
-    assert _setup(project, lines, qualification=True, budget=None) == 1
-    assert "grant no role to the nodes" in "\n".join(lines)
+    assert _setup(project, lines, qualification=True, budget=None) == 0
+    assert "repository read access during an operator qualification deployment" in "\n".join(lines)
     assert any(line.startswith("  QUALIFICATION_REGISTRY") for line in lines)
-    assert lines[-1] == (
-        "The environment gke-qualification can sign in to the project, but the cluster's "
-        "nodes can NOT pull from heartwood-qualification: "
-        f"heartwood-reference-nodes{_SUFFIX} does not exist; deploy the cluster and run the "
-        "command again."
-    )
-    # Once the cluster is deployed, a second run grants the nodes their read access.
-    project.accounts.add(f"heartwood-reference-nodes{_SUFFIX}")
+    assert lines[-1] == "The environment gke-qualification can sign in to the project."
+    manager = f"projects/{_PROJECT}/roles/{gke_project.REGISTRY_POLICY_ROLE}"
+    assert ("registry binding", _OPERATOR, manager) in project.writes
+    assert not any(entry[:2] == ("registry binding", _NODES) for entry in project.writes)
     project.writes.clear()
     assert _setup(project, qualification=True, budget=None) == 0
-    assert project.writes == [("registry binding", _NODES, "roles/artifactregistry.reader")]
+    assert project.writes == []
 
 
 def test_a_cleanup_policy_of_another_age_is_set_again() -> None:
@@ -2625,14 +2638,18 @@ def test_the_first_registry_binding_waits_after_the_cleanup_policy_changed() -> 
     assert ("registry binding", _QUALIFICATION, "roles/artifactregistry.writer") in project.writes
 
 
-def test_the_nodes_binding_waits_after_the_identity_binding_on_the_registry() -> None:
+def test_the_operator_registry_policy_binding_waits_after_the_identity_binding() -> None:
     project = _qualified_project()
     project.registry_policy["bindings"] = []
-    _refuse_once(project, "_bind_registry", lambda arguments: f"--member={_NODES}" in arguments)
+    _refuse_once(project, "_bind_registry", lambda arguments: f"--member={_OPERATOR}" in arguments)
     lines: list[str] = []
     assert _setup(project, lines, qualification=True, budget=None) == 0
     _waited_once(project, lines, "gcloud artifacts repositories")
-    assert ("registry binding", _NODES, "roles/artifactregistry.reader") in project.writes
+    assert (
+        "registry binding",
+        _OPERATOR,
+        f"projects/{_PROJECT}/roles/{gke_project.REGISTRY_POLICY_ROLE}",
+    ) in project.writes
 
 
 def test_the_provider_of_a_new_pool_waits_until_the_pool_is_found() -> None:
@@ -2878,11 +2895,20 @@ def test_deployment_role_metadata_denial_stops_before_setup_mutations() -> None:
 def test_existing_matching_deployment_and_qualification_roles_do_not_grant_role_admin() -> None:
     project = FakeProject()
     project.enabled.add("iam.googleapis.com")
-    for name in ("heartwoodDeploymentFunction", "heartwoodQualification"):
+    for name in (
+        "heartwoodDeploymentFunction",
+        "heartwoodQualification",
+        gke_project.REGISTRY_POLICY_ROLE,
+    ):
+        permissions = (
+            gke_project.REGISTRY_POLICY_PERMISSIONS
+            if name == gke_project.REGISTRY_POLICY_ROLE
+            else gke_project.CONNECT_PERMISSIONS
+        )
         project.roles[name] = {
             "name": f"projects/{_PROJECT}/roles/{name}",
             "stage": "GA",
-            "includedPermissions": list(gke_project.CONNECT_PERMISSIONS),
+            "includedPermissions": list(permissions),
         }
     assert _setup(project, deployment="dev", qualification=True, budget=None) == 0
     assert "roles/iam.roleAdmin" not in _granted(project, _CALLER)
@@ -3018,3 +3044,16 @@ def test_variable_file_comparison_preserves_different_line_endings(tmp_path: Pat
     path.write_bytes(different)
     assert _setup(project, **options) == 1
     assert path.read_bytes() == different
+
+
+def test_setup_refuses_conflicting_registry_policy_manager_role() -> None:
+    project = FakeProject()
+    project.enabled.add("iam.googleapis.com")
+    name = gke_project.REGISTRY_POLICY_ROLE
+    project.roles[name] = {
+        "name": f"projects/{_PROJECT}/roles/{name}",
+        "stage": "GA",
+        "includedPermissions": ["artifactregistry.repositories.delete"],
+    }
+    assert _setup(project, qualification=True, budget=None) == 1
+    assert project.writes == []

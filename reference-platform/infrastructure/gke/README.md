@@ -615,6 +615,7 @@ With `--qualification`, a further line states whether the qualification's GitHub
 | Tokens of the workload identity pool `github` with the environment `gke-qualification` | `roles/iam.workloadIdentityUser`, with `--qualification` | `heartwood-qualification` |
 | `heartwood-qualification` | The custom role `heartwoodQualification` with `container.clusters.get` and `container.clusters.connect`, with `--qualification` | Project |
 | `heartwood-qualification` | `roles/artifactregistry.writer`, with `--qualification` | The repository `heartwood-qualification` |
+| `heartwood-operator` | Custom role `heartwoodQualificationRegistryPolicyManager` with repository IAM read and update permissions, with `--qualification` | The repository `heartwood-qualification` |
 | `heartwood-reference-nodes`, the nodes' service account that OpenTofu creates | `roles/artifactregistry.reader`, with `--qualification` | The repository `heartwood-qualification` |
 | Signed-in account | `roles/iam.workloadIdentityPoolAdmin` and `roles/artifactregistry.admin` with `--qualification`, when it is not Owner | Project |
 
@@ -622,7 +623,7 @@ If a selected setup feature needs to create or update a custom role and the sign
 
 With its own roles, the operator can create and change clusters, node pools, VMs, networks, disks and load balancers, create service accounts, enable APIs, read logs, and list, read and write objects in the OpenTofu state bucket.
 Setup replaces the operator's unconditional project-wide DNS grant with the managed-zone grant and removes unconditional backup management when explicitly requested with `--no-backup`. It reports other legacy unconditional storage, IAM and secret grants for separate cleanup after verifying scoped access.
-Its own conditional Project IAM Admin grant lets it grant and revoke only the GKE node role on the project. With public TLS setup it may manage the policy of the dedicated certificate secret. Its other roles do not let it grant other project roles, create or delete buckets, change DNS zones other than the zone of `--dns-zone`, or change billing.
+Its own conditional Project IAM Admin grant lets it grant and revoke only the GKE node role on the project. With public TLS setup it may manage the policy of the dedicated certificate secret. With qualification setup it may manage the policy of the disposable qualification repository. Its other roles do not let it grant other project roles, create or delete buckets, change DNS zones other than the zone of `--dns-zone`, or change billing.
 These limits apply to the operator's own roles only.
 Service Account Admin and Service Account User on the project let the operator act as every service account of the project and use that account's roles, so its effective access includes the roles of all service accounts in the project.
 In many projects, the Compute Engine default service account holds Editor, and the operator can then use Editor through it.
@@ -672,6 +673,8 @@ After a change to `deployment/` or to the checks of a record in `publish_images.
 
 ### GKE Qualification From GitHub
 
+Project setup prepares the qualification repository and grants the operator policy management on that repository only. During `deploy --qualification`, the operator verifies the owned cluster and dedicated node service account, grants repository reader access to that identity, and checks it before admitting the qualification identity to the cluster. A cluster rebuild does not require another administrator setup to restore the nodes' read access.
+
 `setup --qualification` lets the [GKE qualification workflow](../../../.github/workflows/gke-qualification.yml) sign in to this project from the GitHub environment `gke-qualification`, without a stored credential.
 The workflow qualifies a release candidate on the project's cluster, as [Release Qualification on GKE](../../README.md#release-qualification-on-gke) describes.
 The command creates:
@@ -686,7 +689,7 @@ The provider accepts a token only under this condition, which the command shows 
 assertion.repository_id == '1292868982' && assertion.repository_owner_id == '286150337' && assertion.environment == 'gke-qualification' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main' && assertion.workflow_ref == 'SchmiedmayerLab/heartwood/.github/workflows/gke-qualification.yml@refs/heads/main'
 ```
 
-The nodes' service account exists only once the cluster is [deployed](#deploy); before that the command grants it nothing, states that the nodes cannot pull from the repository, and exits with a non-zero status, so run it again after the deployment and after a deployment that created the cluster anew.
+The nodes' service account is created by [deployment](#deploy), which verifies the cluster and grants that identity read access to the repository before admitting qualification. Project setup can complete before the cluster exists.
 The provider names no audience of its own, and the command stops before any change when the pool, the provider or the role is deleted or disabled or the provider names audiences or signing keys of its own.
 What the service account may do in a cluster follows from Kubernetes RBAC alone.
 The qualification installs chart values, launches a session and creates cluster-wide objects around it, which needs the rights of `cluster-admin`.

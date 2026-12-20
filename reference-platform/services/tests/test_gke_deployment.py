@@ -115,6 +115,8 @@ class FakeCloud:
         self.deployment_objects: dict[tuple[str, str], dict[str, Any]] = {}
         # The ClusterRoleBinding of the qualification identity, while it exists.
         self.qualification_binding: dict[str, Any] | None = None
+        self.registry_policy: dict[str, Any] = {"etag": "synthetic", "bindings": []}
+        self.node_identity = f"{_CLUSTER}-nodes@{_PROJECT}.iam.gserviceaccount.com"
         # Whether the API server refuses the binding's creation and deletion.
         self.qualification_binding_refused = False
         self.secret_manager = False
@@ -352,6 +354,23 @@ class FakeCloud:
             return _ok(json.dumps(self._clusters()))
         if command.startswith("logging read"):
             return _fail("denied")
+        if command == "artifacts repositories get-iam-policy":
+            assert arguments[3] == "heartwood-qualification"
+            assert _flag(arguments, "project") == _PROJECT
+            return _ok(json.dumps(self.registry_policy))
+        if command == "artifacts repositories add-iam-policy-binding":
+            assert arguments[3] == "heartwood-qualification"
+            assert _flag(arguments, "project") == _PROJECT
+            assert _flag(arguments, "member") == f"serviceAccount:{self.node_identity}"
+            assert _flag(arguments, "role") == "roles/artifactregistry.reader"
+            assert "--condition=None" in arguments
+            self.registry_policy["bindings"].append(
+                {
+                    "role": "roles/artifactregistry.reader",
+                    "members": [f"serviceAccount:{self.node_identity}"],
+                }
+            )
+            return _ok()
         if command == "secrets versions access":
             assert arguments[3] == "latest"
             assert _flag(arguments, "project") == _PROJECT
@@ -406,7 +425,10 @@ class FakeCloud:
                 "nodePools": [
                     {
                         "name": name,
-                        "config": {"machineType": "t2d-standard-8"},
+                        "config": {
+                            "machineType": "t2d-standard-8",
+                            "serviceAccount": self.node_identity,
+                        },
                         "autoscaling": {
                             "enabled": pool["enabled"],
                             "minNodeCount": pool["bounds"][0],
@@ -3858,3 +3880,80 @@ def test_a_declined_deploy_leaves_an_endpoint_that_is_off_unchanged(tmp_path: Pa
     assert not cloud.dns_access
     assert not [call for call in cloud.calls if "--enable-dns-access" in call]
     assert not [call for call in cloud.calls if "get-credentials" in call]
+
+
+def test_qualification_grants_registry_access_before_cluster_admin(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy", "--qualification")
+    assert cloud.registry_policy["bindings"] == [
+        {
+            "role": "roles/artifactregistry.reader",
+            "members": [f"serviceAccount:{cloud.node_identity}"],
+        }
+    ]
+    assert cloud.index("artifacts repositories add-iam-policy-binding") < cloud.index(
+        "apply-heartwood-qualification.json"
+    )
+    cloud.calls.clear()
+    _run(cloud, tmp_path, "deploy", "--qualification")
+    assert not any(
+        "artifacts repositories add-iam-policy-binding" in line for line in cloud.commands("gcloud")
+    )
+
+
+def test_qualification_refuses_unexpected_node_identity(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.node_identity = "unrelated@example.test"
+    with pytest.raises(gke_project.SetupError, match="node identities"):
+        _run(cloud, tmp_path, "deploy", "--qualification")
+    assert cloud.qualification_binding is None
+    assert cloud.registry_policy["bindings"] == []
+
+
+def test_qualification_registry_policy_denial_prevents_cluster_admin(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.failures["artifacts repositories get-iam-policy"] = _fail("permission denied")
+    with pytest.raises(gke_project.SetupError):
+        _run(cloud, tmp_path, "deploy", "--qualification")
+    assert cloud.qualification_binding is None
+    assert not any(
+        "artifacts repositories add-iam-policy-binding" in line for line in cloud.commands("gcloud")
+    )
+
+
+def test_qualification_registry_grant_preserves_existing_conditional_policy(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    member = f"serviceAccount:{cloud.node_identity}"
+    conditional = {
+        "role": "roles/artifactregistry.reader",
+        "members": [member],
+        "condition": {"expression": "request.time < timestamp('2030-01-01T00:00:00Z')"},
+    }
+    cloud.registry_policy["bindings"] = [conditional]
+    _run(cloud, tmp_path, "deploy", "--qualification")
+    assert cloud.registry_policy["bindings"] == [
+        conditional,
+        {"role": "roles/artifactregistry.reader", "members": [member]},
+    ]
+
+
+@pytest.mark.parametrize("infrastructure_change", [False, True])
+def test_qualification_refuses_replacement_before_refreshing_owned_cluster_state(
+    tmp_path: Path,
+    infrastructure_change: bool,
+) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    replaced = cloud._clusters()
+    replaced[0]["masterAuth"]["clusterCaCertificate"] = "replacement"
+    cloud._clusters = lambda: replaced  # type: ignore[method-assign]
+    cloud.dns_access = not infrastructure_change
+    cloud.calls.clear()
+    with pytest.raises(gke_project.SetupError, match="retained qualification cluster"):
+        _run(cloud, tmp_path, "deploy", "--qualification")
+    assert not any(" apply " in command for command in cloud.commands("tofu"))
+    assert not any("clusters update" in command for command in cloud.commands("gcloud"))
+    assert not cloud.commands("kubectl")
+    assert cloud.dns_access is not infrastructure_change
+    assert cloud.registry_policy["bindings"] == []
+    assert cloud.qualification_binding is None
