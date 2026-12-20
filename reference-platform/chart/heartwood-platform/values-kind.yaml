@@ -6,6 +6,9 @@
 
 # Chart values for the kind cluster that reference-platform/cluster creates.
 
+deployment:
+  testFixtures: true
+
 # The members are the subject identifiers of synthetic researchers. The third researcher
 # is a member of demo only, so a cluster test can remove it, and the fourth is a member
 # of no project. Each project has the session limits of its tests: demo, other and small

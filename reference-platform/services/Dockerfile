@@ -32,6 +32,9 @@ COPY reference-platform/services/src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable
 
+COPY reference-platform/tools/gke_tls_material.py reference-platform/tools/gke_tls_store.py \
+     reference-platform/tools/gke_tls_renew.py /opt/heartwood-platform/tools/
+
 # The console's page and its assets, which hold no data and need no sign-in.
 COPY --from=webui-build /src/packages/webui/dist-console /opt/heartwood-platform/console
 

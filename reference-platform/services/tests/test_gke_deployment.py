@@ -45,6 +45,7 @@ _ACCOUNT = f"{_CLUSTER}-dns01@{_PROJECT}.iam.gserviceaccount.com"
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
     """Refuse every network connection, so no test reaches a real address."""
+    monkeypatch.setattr(gke_deployment.gke_tls_access, "check_access", lambda *_, **__: None)
 
     def refuse(*_: Any, **__: Any) -> Any:  # noqa: ANN401
         raise AssertionError("a test tried to open a network connection")
@@ -116,6 +117,7 @@ class FakeCloud:
         self.qualification_binding: dict[str, Any] | None = None
         # Whether the API server refuses the binding's creation and deletion.
         self.qualification_binding_refused = False
+        self.secret_manager = False
         # A rollout runs in the cluster and names no context.
         self.in_cluster = False
         # The requests that the API server still admits after an admission policy was created.
@@ -147,6 +149,7 @@ class FakeCloud:
         self.rendered = "kind: Synthetic\n"
         # The latest version of each secret in Secret Manager, the data of each Secret in
         # heartwood-platform, and the standard input of every command that received one.
+        self.public_tls: dict[str, Any] | None = None
         self.manager_secrets: dict[str, str] = {}
         self.secrets: dict[str, dict[str, str]] = {}
         self.inputs: list[str] = []
@@ -302,7 +305,10 @@ class FakeCloud:
     def _gcloud(self, arguments: list[str]) -> Any:  # noqa: ANN401
         command = " ".join(arguments[:3])
         if command.startswith("services list"):
-            return _ok("compute.googleapis.com\ncontainer.googleapis.com\n")
+            return _ok(
+                "compute.googleapis.com\ncontainer.googleapis.com\n"
+                + ("secretmanager.googleapis.com\n" if self.secret_manager else "")
+            )
         if command == "container clusters get-credentials":
             assert self.applied
             if not self.dns_access:
@@ -483,6 +489,11 @@ class FakeCloud:
     def _kubectl_input(self, arguments: list[str], text_input: str) -> Any:  # noqa: ANN401
         """Apply the Secret that a deployment sends on the standard input."""
         assert arguments[:3] == ["kubectl", "--context", _CONTEXT]
+        if arguments[3:] == ["create", "--filename=-"]:
+            assert self.public_tls is None
+            assert "heartwood-platform" in self.namespaces
+            self.public_tls = json.loads(text_input)
+            return _ok()
         assert arguments[3:] == [
             "apply",
             "--server-side",
@@ -549,6 +560,26 @@ class FakeCloud:
             assert arguments[:2] == ["--context", _CONTEXT]
             rest = arguments[2:]
         joined = " ".join(rest)
+        if rest[:2] == ["get", "clusterrolebinding"]:
+            return _ok("binding" if self.qualification_binding else "")
+        if rest[:2] == ["get", "crd"]:
+            return _ok("crd" if hasattr(self, "certificate") else "")
+        if rest[1:3] == ["get", "certificates.cert-manager.io"]:
+            return _ok(
+                json.dumps(self.certificate)
+                if self.certificate["metadata"]["name"] == rest[3]
+                else ""
+            )
+        if rest[0] == "--namespace=cert-manager" and rest[1:3] == ["get", "deployment"]:
+            return _ok(
+                json.dumps(
+                    {"spec": {"replicas": 1, "selector": {"matchLabels": {"app": "cert-manager"}}}}
+                )
+            )
+        if rest[0] == "--namespace=cert-manager" and rest[1:3] == ["get", "pods"]:
+            return _ok()
+        if rest[1:3] == ["create", "job"] and rest[-1] == "--from=cronjob/heartwood-public-tls":
+            return _ok()
         if rest[:2] == ["create", "--dry-run=server"]:
             # A Job of another shape, which the admission policy refuses once the API
             # server enforces it, some requests after the policy was created.
@@ -647,6 +678,9 @@ class FakeCloud:
         if rest[1:3] == ["get", "secret"]:
             assert rest[0] == "--namespace=heartwood-platform"
             assert rest[4] == "--ignore-not-found"
+            if rest[3] == "heartwood-public-tls":
+                assert rest[5] == "--output=json"
+                return _ok(json.dumps(self.public_tls) if self.public_tls else "")
             assert rest[5].startswith("--output=go-template=")
             # The template prints a marker and never the value.
             found = self.secrets.get(rest[3])
@@ -708,6 +742,10 @@ class FakeCloud:
                 for i, item in enumerate(arguments)
                 if item == "--values"
             ]
+            if "--install" in arguments:
+                generated = json.loads(self.values[-1])
+                if "deployment" in generated:
+                    self.release_values["deployment"].update(generated["deployment"])
             description = _flag(arguments, "description")
             entry: dict[str, Any] = {"description": description}
             if "--reset-then-reuse-values" in arguments:
@@ -806,6 +844,7 @@ def _run(
         dns_zone=getattr(arguments, "dns_zone", ""),
         dns_name=getattr(arguments, "dns_name", ""),
         staging_certificate=getattr(arguments, "staging_certificate", False),
+        initialize_certificate=getattr(arguments, "initialize_certificate", False),
         state_prefix=arguments.state_prefix,
         control_plane_allowlist=tuple(getattr(arguments, "control_plane_allowlist", [])),
         continuous_deployment=getattr(arguments, "continuous_deployment", False),
@@ -845,7 +884,7 @@ def test_a_first_deploy_runs_every_step_in_order_after_showing_the_cost(tmp_path
         "--for=condition=Available",
         "gateway/heartwood-sessions",
         "get service heartwood-sessions-gateway",
-        "tls",
+        f"tls {_ADDRESS}",
     ]
     positions = [cloud.index(step) for step in order]
     assert positions == sorted(positions)
@@ -1114,6 +1153,13 @@ def test_the_client_secret_name_is_read_from_the_rendered_chart() -> None:
     assert gke_deployment._client_secret_name(plain) == ""
 
 
+def test_provider_cannot_copy_retained_certificate(tmp_path: Path) -> None:
+    cloud = _provider_cloud()
+    with pytest.raises(gke_project.SetupError, match="reserved"):
+        _run(cloud, tmp_path, "deploy", "--provider-client-secret", "heartwood-public-tls")
+    assert not any("secrets versions access" in " ".join(call) for call in cloud.calls)
+
+
 def test_a_first_deploy_writes_the_client_secret_from_secret_manager(tmp_path: Path) -> None:
     cloud = _provider_cloud()
     status, lines, prompt = _run(cloud, tmp_path, "deploy", "--provider-client-secret", _SECRET_ID)
@@ -1256,6 +1302,247 @@ def test_main_never_shows_the_client_secret_also_when_kubectl_fails(
         assert encoded not in output
 
 
+class RetainedCertificate:
+    """The verified pair returned by Secret Manager, without any private material."""
+
+    def __init__(self) -> None:
+        self.pair: dict[str, str] | None = {
+            "tls.crt": "public",
+            "tls.key": "synthetic-tls-material",
+        }
+        self.confirmed = 0
+
+    def load(self) -> dict[str, str] | None:
+        return self.pair
+
+    def confirm(self, data: dict[str, str] | None) -> None:
+        assert data == self.pair
+        self.confirmed += 1
+
+    def save(self, data: dict[str, str]) -> None:
+        self.pair = data
+
+
+@pytest.fixture
+def tls_store(monkeypatch: pytest.MonkeyPatch) -> RetainedCertificate:
+    store = RetainedCertificate()
+    monkeypatch.setattr(gke_deployment.Deployment, "_tls_store", lambda *_: store)
+    monkeypatch.setattr(gke_deployment.gke_tls_material, "reusable", lambda *_: True)
+    return store
+
+
+def test_bootstrap_precedes_certificate_and_never_overwrites_renewal(
+    tmp_path: Path, tls_store: RetainedCertificate
+) -> None:
+    cloud = FakeCloud()
+    dns = ["--dns-zone", "heartwood", "--dns-name", "dev.example.org"]
+    _run(cloud, tmp_path, "deploy", *dns)
+    assert cloud.public_tls is not None
+    assert cloud.public_tls["data"] == tls_store.pair
+    assert tls_store.confirmed == 1
+    assert cloud.index("create --filename=-") < cloud.index("certificate.json")
+    assert "synthetic-tls-material" not in str(cloud.calls)
+    cloud.public_tls["data"]["tls.crt"] = "renewed"
+    cloud.calls.clear()
+    _run(cloud, tmp_path, "deploy", *dns)
+    assert not any("create --filename=-" in " ".join(call) for call in cloud.calls)
+    assert tls_store.pair == {"tls.crt": "renewed", "tls.key": "synthetic-tls-material"}
+    _run(cloud, tmp_path, "remove", "--yes")
+    assert tls_store.confirmed == 2
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["--qualification"],
+        ["--dns-zone", "heartwood", "--dns-name", "dev.example.org", "--staging-certificate"],
+    ],
+)
+def test_fixture_access_is_checked_before_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    cloud = FakeCloud()
+
+    cloud.secret_manager = True
+
+    def refuse(project: str, _api: object, *, trusted: bool) -> None:
+        assert project == _PROJECT
+        assert not trusted
+        raise gke_project.SetupError("grant remains")
+
+    monkeypatch.setattr(gke_deployment.gke_tls_access, "check_access", refuse)
+    with pytest.raises(gke_project.SetupError, match="grant remains"):
+        _run(cloud, tmp_path, "deploy", *args)
+    assert not cloud.applied
+    assert not cloud.qualification_binding
+
+
+def test_qualification_rechecks_access_before_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = FakeCloud()
+
+    def check(_project: str, _api: object, *, trusted: bool) -> None:
+        assert not trusted
+        if cloud.applied:
+            raise gke_project.SetupError("grant restored")
+
+    monkeypatch.setattr(gke_deployment.gke_tls_access, "check_access", check)
+    with pytest.raises(gke_project.SetupError, match="grant restored"):
+        _run(cloud, tmp_path, "deploy", "--qualification")
+    assert not cloud.qualification_binding
+
+
+def test_qualification_binding_blocks_bootstrap(
+    tmp_path: Path, tls_store: RetainedCertificate
+) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy", "--qualification")
+    with pytest.raises(gke_project.SetupError, match="Remove qualification"):
+        _run(cloud, tmp_path, "deploy", "--dns-zone", "heartwood", "--dns-name", "dev.example.org")
+    assert not tls_store.confirmed
+    assert not cloud.public_tls
+
+
+@pytest.mark.usefixtures("tls_store")
+def test_writer_is_checked_before_success(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    cloud.failures["--for=condition=Complete job/heartwood-tls-check-"] = _fail("writer failed")
+    with pytest.raises(gke_project.SetupError, match="writer failed"):
+        _run(cloud, tmp_path, "deploy", "--dns-zone", "heartwood", "--dns-name", "dev.example.org")
+    with pytest.raises(gke_project.SetupError, match="writer failed"):
+        _run(cloud, tmp_path, "deploy", "--dns-zone", "heartwood", "--dns-name", "dev.example.org")
+    assert cloud.index("--from=cronjob/heartwood-public-tls") < cloud.index(
+        "--for=condition=Complete job/"
+    )
+
+
+def test_trust_dependencies_checked_even_for_first_issuance(
+    tmp_path: Path, tls_store: RetainedCertificate, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = FakeCloud()
+    tls_store.pair = None
+
+    def unavailable() -> None:
+        raise RuntimeError
+
+    monkeypatch.setattr(gke_deployment.gke_tls_material, "check_dependencies", unavailable)
+    with pytest.raises(gke_project.SetupError, match="Check the public TLS"):
+        _run(
+            cloud,
+            tmp_path,
+            "deploy",
+            "--dns-zone",
+            "heartwood",
+            "--dns-name",
+            "dev.example.org",
+            "--initialize-certificate",
+        )
+    assert not cloud.applied
+
+
+def test_missing_retained_certificate_requires_explicit_first_issuance(
+    tmp_path: Path, tls_store: RetainedCertificate
+) -> None:
+    cloud = FakeCloud()
+    tls_store.pair = None
+    with pytest.raises(gke_project.SetupError, match="initialize-certificate"):
+        _run(cloud, tmp_path, "deploy", "--dns-zone", "heartwood", "--dns-name", "dev.example.org")
+    assert not any("apply" in call for call in cloud.commands("tofu"))
+
+
+def test_missing_live_tls_requires_confirmation_even_without_release_change(
+    tmp_path: Path, tls_store: RetainedCertificate
+) -> None:
+    cloud = FakeCloud()
+    dns = ["--dns-zone", "heartwood", "--dns-name", "dev.example.org"]
+    _run(cloud, tmp_path, "deploy", *dns)
+    cloud.public_tls = None
+    _, _, prompt = _run(cloud, tmp_path, "deploy", *dns, answer="n")
+    assert prompt.questions
+    assert cloud.public_tls is None
+    assert tls_store.confirmed == 1
+
+
+def test_removal_stops_if_public_tls_cannot_be_confirmed(
+    tmp_path: Path, tls_store: RetainedCertificate, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy", "--dns-zone", "heartwood", "--dns-name", "dev.example.org")
+
+    def refuse(_: object) -> None:
+        raise RuntimeError("synthetic-tls-material")
+
+    monkeypatch.setattr(tls_store, "confirm", refuse)
+    cloud.calls.clear()
+    with pytest.raises(gke_project.SetupError, match="Cannot confirm") as caught:
+        _run(cloud, tmp_path, "remove", "--yes")
+    assert cloud.index("deployment/cert-manager --replicas=0") < cloud.index(
+        "deployment/cert-manager --replicas=1"
+    )
+    assert "synthetic-tls-material" not in str(caught.value)
+    assert not any("destroy" in call or "uninstall" in call for call in cloud.calls)
+
+
+@pytest.mark.usefixtures("tls_store")
+@pytest.mark.parametrize("missing", [True, False])
+def test_removal_requires_the_production_secret(tmp_path: Path, *, missing: bool) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy", "--dns-zone", "heartwood", "--dns-name", "dev.example.org")
+    assert cloud.public_tls
+    if missing:
+        cloud.public_tls = None
+    else:
+        cloud.public_tls["metadata"]["annotations"]["cert-manager.io/issuer-name"] = (
+            "letsencrypt-staging"
+        )
+    cloud.calls.clear()
+    with pytest.raises(gke_project.SetupError, match="TLS"):
+        _run(cloud, tmp_path, "remove", "--yes")
+    assert not any("destroy" in call or "uninstall" in call for call in cloud.calls)
+
+
+def test_failed_removal_restarts_issuer(tmp_path: Path, tls_store: RetainedCertificate) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy", "--dns-zone", "heartwood", "--dns-name", "dev.example.org")
+    cloud.failures["uninstall heartwood-platform"] = _fail("uninstall failed")
+    with pytest.raises(gke_project.SetupError, match="uninstall failed"):
+        _run(cloud, tmp_path, "remove", "--yes")
+    assert tls_store.confirmed == 2
+    assert cloud.index("uninstall heartwood-platform") < cloud.index(
+        "deployment/cert-manager --replicas=1"
+    )
+
+
+def test_existing_fixture_release_blocks_public_bootstrap(
+    tmp_path: Path, tls_store: RetainedCertificate
+) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    with pytest.raises(gke_project.SetupError, match="Remove the test"):
+        _run(cloud, tmp_path, "deploy", "--dns-zone", "heartwood", "--dns-name", "dev.example.org")
+    assert tls_store.confirmed == 0
+    assert cloud.public_tls is None
+
+
+def test_staging_uses_isolated_secret_and_no_production_store(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(
+        cloud,
+        tmp_path,
+        "deploy",
+        "--dns-zone",
+        "heartwood",
+        "--dns-name",
+        "dev.example.org",
+        "--staging-certificate",
+    )
+    assert cloud.certificate["spec"]["secretName"] == "heartwood-public-tls-staging"
+    assert cloud.public_tls is None
+
+
+@pytest.mark.usefixtures("tls_store")
 def test_a_dns_zone_adds_records_certificate_and_public_hosts(tmp_path: Path) -> None:
     cloud = FakeCloud()
     status, lines, _ = _run(
@@ -1314,6 +1601,16 @@ def test_the_staging_certificate_comes_from_the_staging_issuer(tmp_path: Path) -
         ["--dns-name", "dev.example.org"],
         ["--dns-zone", "heartwood", "--dns-name", "Dev.Example.org"],
         ["--staging-certificate"],
+        ["--initialize-certificate"],
+        ["--dns-zone", "heartwood", "--dns-name", "dev.example.org", "--qualification"],
+        [
+            "--dns-zone",
+            "heartwood",
+            "--dns-name",
+            "dev.example.org",
+            "--initialize-certificate",
+            "--staging-certificate",
+        ],
         ["--dns-zone", "Heartwood", "--dns-name", "dev.example.org"],
     ],
 )
@@ -1552,16 +1849,16 @@ def test_the_chart_renders_with_the_generated_cluster_values(tmp_path: Path) -> 
     assert "10.20.0.0/16" in output
 
 
-def test_switching_the_certificate_issuer_counts_as_a_change(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("tls_store")
+def test_switching_to_staging_requires_removing_the_trusted_installation(tmp_path: Path) -> None:
     cloud = FakeCloud()
     dns = ["--dns-zone", "heartwood", "--dns-name", "dev.example.org"]
     _run(cloud, tmp_path, "deploy", *dns)
     cloud.calls.clear()
-    status, lines, prompt = _run(cloud, tmp_path, "deploy", *dns, "--staging-certificate")
-    assert status == 0
-    assert len(prompt.questions) == 1
-    assert "Helm release heartwood-platform: install or upgrade." in lines
-    assert cloud.certificate["spec"]["issuerRef"]["name"] == "letsencrypt-staging"
+    with pytest.raises(gke_project.SetupError, match="trusted installation"):
+        _run(cloud, tmp_path, "deploy", *dns, "--staging-certificate")
+    assert cloud.certificate["spec"]["issuerRef"]["name"] == "letsencrypt"
+    assert not any("install-prerequisites.sh" in " ".join(c) for c in cloud.calls)
 
 
 def test_a_volume_disk_labelled_with_the_cluster_counts_in_any_namespace(tmp_path: Path) -> None:
@@ -1591,6 +1888,7 @@ def test_the_last_health_step_is_a_tls_handshake_with_the_console_host(tmp_path:
     ) in lines
 
 
+@pytest.mark.usefixtures("tls_store")
 def test_a_public_certificate_is_verified_and_a_staging_one_is_not(tmp_path: Path) -> None:
     dns = ["--dns-zone", "heartwood", "--dns-name", "dev.example.org"]
     cloud = FakeCloud()
@@ -1705,6 +2003,7 @@ def test_an_operator_certificate_is_named_as_its_source(tmp_path: Path) -> None:
     assert any("from the operator's Secret, was not verified" in line for line in lines)
 
 
+@pytest.mark.usefixtures("tls_store")
 def test_an_untrusted_certificate_is_reported_as_a_trust_store_failure(tmp_path: Path) -> None:
     cloud = FakeCloud()
     failure = ssl.SSLCertVerificationError(1, "certificate verify failed")
@@ -1715,18 +2014,15 @@ def test_an_untrusted_certificate_is_reported_as_a_trust_store_failure(tmp_path:
         _run(cloud, tmp_path, "deploy", *dns)
 
 
-def test_a_removal_skips_the_cluster_steps_of_a_cluster_in_error(tmp_path: Path) -> None:
+@pytest.mark.parametrize("state", ["ERROR", "STOPPING", "PROVISIONING"])
+def test_removal_refuses_an_unverifiable_cluster(tmp_path: Path, state: str) -> None:
     cloud = FakeCloud()
     _run(cloud, tmp_path, "deploy")
-    # An interrupted first apply left a cluster that failed before it ran anything.
-    cloud.balancer = False
-    cloud.cluster_status = "ERROR"
+    cloud.cluster_status = state
     cloud.calls.clear()
-    status, lines, _ = _run(cloud, tmp_path, "remove", "--yes")
-    assert status == 0
-    assert f"The cluster {_CLUSTER} is ERROR; the steps in the cluster are skipped." in lines
-    assert cloud.commands("kubectl") == []
-    assert any("destroy" in call for call in cloud.commands("tofu"))
+    with pytest.raises(gke_project.SetupError, match="Cannot verify the TLS Secret"):
+        _run(cloud, tmp_path, "remove", "--yes")
+    assert not any("destroy" in call for call in cloud.commands("tofu"))
 
 
 def test_a_missing_tool_is_named_in_the_error(tmp_path: Path) -> None:
@@ -2458,6 +2754,11 @@ def test_a_plan_that_creates_or_replaces_the_cluster_holds_only_the_new_one(
     # plan replaces; neither is asked for credentials or held before the apply.
     cloud = _deployed(tmp_path)
     cloud.cluster_actions = actions
+    if "delete" in actions:
+        with pytest.raises(gke_project.SetupError, match="replace the cluster"):
+            _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
+        assert not any("apply" in call for call in cloud.commands("tofu"))
+        return
     status, lines, _ = _run(cloud, tmp_path, "deploy", *_ALLOWLIST)
     assert status == 0
     apply = cloud.index("apply -input=false")
@@ -2654,7 +2955,11 @@ def test_continuous_deployment_installs_the_rollout_rights_and_records_the_commi
     }
     assert f"Deployed commit: {_COMMIT}" in lines
     # The record of the commit follows the release at once, before the health checks.
-    assert cloud.index("upgrade --install") < cloud.index("apply --filename") < cloud.index("tls")
+    assert (
+        cloud.index("upgrade --install")
+        < cloud.index("apply --filename")
+        < cloud.index(f"tls {_ADDRESS}")
+    )
     # A container of the Job or of a pod runs nothing but the image's own command.
     for name in ("heartwood-rollout-jobs", "heartwood-rollout-pods"):
         rules = " ".join(
@@ -2772,6 +3077,15 @@ def test_a_deployment_without_the_option_removes_the_rollout_rights(tmp_path: Pa
     assert not any(line.startswith("Removed the namespace") for line in lines)
 
 
+def test_qualification_alone_requires_confirmation(tmp_path: Path) -> None:
+    cloud = FakeCloud()
+    _run(cloud, tmp_path, "deploy")
+    _, lines, prompt = _run(cloud, tmp_path, "deploy", "--qualification", answer="n")
+    assert prompt.questions
+    assert any("cluster-admin access" in line for line in lines)
+    assert cloud.qualification_binding is None
+
+
 def test_the_qualification_identity_administers_the_cluster_while_the_option_is_given(
     tmp_path: Path,
 ) -> None:
@@ -2871,6 +3185,9 @@ def test_the_deployment_image_holds_everything_the_fingerprint_and_the_rollout_r
                 "gke_deployment.py",
                 "gke_project.py",
                 "gke_backup.py",
+                "gke_tls_store.py",
+                "gke_tls_access.py",
+                "gke_tls_material.py",
                 "platform_backup.py",
                 "publish_images.py",
             )
@@ -3007,6 +3324,16 @@ def test_a_rollout_upgrades_the_release_with_the_last_values_and_the_records_pin
     assert lines[-1] == "The platform runs commit " + "f" * 40 + "."
     # The rollout runs no tool of the operator's machine.
     assert {call[0] for call in cloud.calls} == {"kubectl", "helm", "sleep"}
+
+
+def test_a_trusted_rollout_checks_the_new_renewal_writer(tmp_path: Path) -> None:
+    cloud = _installed(tmp_path)
+    cloud.release_values["deployment"]["certificateProject"] = _PROJECT
+    cloud.failures["--for=condition=Complete job/heartwood-tls-check-"] = _fail("writer failed")
+    deployment, _ = _roll_out(cloud)
+    with pytest.raises(gke_project.SetupError, match="writer failed"):
+        deployment.rollout()
+    assert _rollout_outcome(cloud)["outcome"] == "failed"
 
 
 @pytest.mark.parametrize("interrupted", [True, False])

@@ -27,7 +27,7 @@ python3 reference-platform/tools/gke_deployment.py deploy --project PROJECT \
   --images values-published.yaml --values deployment.yaml
 ```
 
-`--images` takes the chart values that pin the platform images by digest, as `python3 reference-platform/tools/publish_images.py values RECORD` writes them from the verified record of a published commit.
+`--images` takes the chart values that pin the platform images by digest, as `python3 reference-platform/tools/publish_images.py values RECORD` writes them from the verified record of a published commit. The image file follows the deployment values so its pins and commit take precedence.
 `--values` takes the chart values of the deployment, such as projects, researchers, administrators, the model route and, without a DNS zone, the console host and the session domain; it can be given more than once.
 `--control-plane-allowlist CIDR` names an IPv4 address range that may connect to the address of the Kubernetes API, as [Control Plane Access](#control-plane-access) describes; it can be given more than once.
 `--continuous-deployment` installs what [rollouts](#rollout) from the project's deployment function need.
@@ -54,14 +54,15 @@ In the handshake, a certificate from Let's Encrypt must be trusted by the machin
 
 Before it changes a cluster that it keeps, the command reads the release through the cluster's Kubernetes API and, when one is installed, takes the update hold, so it stops without a change when that API does not answer.
 
-A second run with the same inputs asks nothing and reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
+With `--qualification` the command always asks before it grants cluster administration, unless given `--yes`.
+Otherwise a second run with the same inputs and a matching certificate store reports no changes: OpenTofu plans no change, and the release's description holds a digest of the chart, the prerequisite scripts with their pinned sources, every values file and the certificate request of its last installation.
 The run still applies the prerequisites again and checks the node requirements and the platform's health.
 Where the node proxy answers NotFound for the kubelet configuration, the node check takes the pod process limit of the `system` node pool. It is the node pool's setting; the kubelet's own value is not read.
 An interrupted run can be started again and continues from the state it finds.
 A release that an interrupted run left pending is rolled back to its last deployed revision first, or uninstalled when its first installation did not finish; a run with `--restore` does neither, as [Restore](#restore) describes.
 OpenTofu releases its state lock when it is interrupted; a lock that remains after a machine stopped is released with `tofu force-unlock` and the lock ID from the error.
 `--yes` skips the question.
-`remove` takes the same `--state-prefix`, and stops before it asks when the state under that prefix holds no resource while the cluster exists.
+`remove` takes the same `--state-prefix`, and refuses an existing cluster unless the state owns it and its name, location and cluster CA match. Reconcile a rotated CA with the state before removal.
 
 ### Identity Provider Client Secret
 
@@ -126,14 +127,54 @@ The command requests the Certificate `heartwood-public` in `heartwood-platform` 
 cert-manager renews the certificate before it expires.
 
 The account that runs OpenTofu needs `roles/dns.admin` on the zone to create the records and to grant the zone role; `gke_project.py setup --dns-zone ZONE` grants it to the operator on that zone only.
-Let's Encrypt issues at most five certificates for the same set of host names in seven days.
 For repeated test deployments, `--staging-certificate` requests the certificate from the Let's Encrypt staging environment, whose certificates browsers do not trust.
 
-A later deployment without `--dns-zone` removes the records and the DNS-01 service account, and leaves cert-manager, its ClusterIssuers and the Certificate `heartwood-public` in the cluster until the removal.
+Remove the previous installation when switching between trusted service and staging or internal certificates. The deployment tool refuses a test installation while the trusted Certificate or its Secret remains.
 
 Without a DNS zone, the console host and the session domain come from `--values`, the listeners present certificates of the platform CA, and the operator points those names at the printed address.
 
-### GPU Nodes
+#### Retained Public Certificate
+
+Each project has one trusted public host set.
+Enable the Secret Manager API (`secretmanager.googleapis.com`). Create the Secret Manager secret `heartwood-public-tls` outside the cluster and OpenTofu state and keep it through removal.
+Run the deployment tool with the locked Python environment in `reference-platform/services` for certificate validation.
+The operator and the renewal workload need the project custom role `heartwoodCertificate` bound only on that secret with `secretmanager.secrets.get`, `secretmanager.secrets.update`, `secretmanager.versions.list`, `secretmanager.versions.access` and `secretmanager.versions.add`.
+The update permission lets the writer advance a version alias and also permits other metadata changes.
+The workload uses the GKE workload identity principal for the Kubernetes ServiceAccount `heartwood-platform/heartwood-public-tls`.
+It has no Kubernetes API token.
+Keep secret administration and retirement separate from these grants.
+
+The operator also needs `resourcemanager.projects.get`, `resourcemanager.projects.getIamPolicy`, `serviceusage.services.use` on the project and `secretmanager.secrets.getIamPolicy` on the secret.
+For trusted service, qualification and projects with Secret Manager enabled, the command checks the workload’s direct project and secret grants.
+Check inherited access, the custom role definition and permission changes that are still propagating separately.
+The command refuses trusted deployment while the qualification binding exists.
+
+For the first issuance, check for a retained pair before using `--initialize-certificate` with an empty secret.
+On a rebuild the command validates the public chain, all three host names, key and lifetime before creating the Kubernetes Secret once, ahead of the Certificate.
+A missing or unreadable store stops deployment.
+A certificate in its final third of validity or past expiry needs renewal.
+A running installation keeps its own Secret.
+The operator saves the current pair and checks it again before removing the cluster.
+Each trusted deployment and rollout runs the renewal Job and waits for it to confirm its permissions and the stored pair.
+Use the operator deployment to configure the certificate project before the first continuous rollout.
+
+The `heartwood-public-tls` CronJob checks every ten minutes and saves renewals.
+Each version contains one JSON object with the base64 values of `tls.crt` and `tls.key`.
+The `current` alias selects the accepted version.
+An unchanged pair adds no version.
+An older certificate, an earlier expiry or a concurrent alias change stops the save.
+Check failed Jobs and compare the accepted certificate with the live one before dismantling the installation.
+If the newest version and the alias disagree or versions exist without an alias, validate their host names, public trust, key and dates before assigning `current` to the verified version.
+Never print the payload or key.
+
+Use `--staging-certificate` for tests.
+It selects a separate Certificate and Secret and omits the renewal writer.
+Before switching to fixtures, verify the saved copy, revoke the workload grant and remove the trusted installation.
+The chart refuses a trusted certificate with the cluster test fixtures or the synthetic model. A cluster administrator can act as a workload in its namespaces.
+Keep the grant revoked throughout qualification, including cluster recreation under the same name.
+Remove the qualification binding and verify that its identity no longer has access before restoring the workload grant on a clean trusted installation.
+
+## GPU Nodes
 
 The GPU node pool adds spot nodes in the cluster's zone by default.
 The OpenTofu variable `gpu_provisioning` selects `spot` or `on-demand` nodes, and `gpu_zones` lists the zones of the region in which the pool may add nodes.
@@ -216,12 +257,13 @@ The Job's container receives the commit's record of published images in `HEARTWO
 8. runs `helm upgrade --reset-then-reuse-values --rollback-on-failure` with the chart of its image and one values file with the record's image pins and commit, so the values of the last release stay: the operator's, the cluster facts and the GKE values;
 9. records the commit in the ConfigMap `heartwood-deployment`, because the release runs it from then on;
 10. waits until the platform's deployments are available, its stateful sets are rolled out and the Gateway is programmed;
-11. deletes the hold and records the outcome in the ConfigMap.
+11. checks the renewal Job on a trusted installation and records success before releasing the hold.
 
 Helm runs in the cluster, so the chart's lookups keep the credentials and the certificate authority of the first installation, as in an upgrade by `deploy`.
 A failed upgrade is rolled back to the last deployed revision.
 A rollout whose pod Kubernetes terminates, for example when its node is drained, stops Helm and deletes the hold; the next rollout rolls the pending release back.
 A pod that ends without that, such as one whose node is lost, leaves the hold until it ends two hours after it was taken, or until an operator deletes the ConfigMap.
+An operator installation clears the previous rollout confirmation before it changes the release.
 The ConfigMap keeps the deployed commit in `commit`, the digest of step 4 in `fingerprint`, and the last rollout in `rollout` with its commit, its `outcome` and, after a refusal of steps 1 to 7, the reason; any other failure is in the Job's log.
 A rollout writes the commit only under the hold, and its outcome as a key of its own; the digest is written by `deploy` alone.
 The revision of an upgrade that was interrupted or failed names a commit that Helm did not deploy, so the record keeps the commit of the last deployed revision until an upgrade succeeds.
@@ -270,17 +312,17 @@ The function starts a rollout only after every check passes:
 3. A bundle verifies against Sigstore's public instance, with a signing certificate that names the Native Qualification workflow of the repository on `refs/heads/main` as signer, the repository by name and by identifier, that ref and the commit, and with a statement that names the digest of the record.
 4. No rollout Job runs.
 5. The cluster's ConfigMap `heartwood-deployment` records a deployed commit; the first installation is the operator's.
-6. GitHub compares the requested commit as ahead of the deployed one.
+6. The requested commit matches the deployed one or GitHub compares it as ahead of that commit.
 
 It then deletes a finished Job `heartwood-rollout` by its UID and creates the Job with the deployment image of the record, the record in `HEARTWOOD_ROLLOUT_RECORD`, the deployed commit that it compared in `HEARTWOOD_ROLLOUT_OVER` and the commit as an annotation.
 The Job has one name, so of two requests at once one is refused.
 The function reads the Job before the deployed commit and deletes only the Job it read, so a rollout that ran in between is not replaced by an older commit.
-A request for the deployed commit starts nothing.
+For the deployed commit, the function returns `deployed` only when the last Job succeeded with the requested image record and the cluster recorded success. Otherwise the function starts a new rollout to reconcile the installation, unless the request only validates it.
 
 | Answer | Status | Meaning |
 |---|---|---|
 | `outcome` `started` | 202 | The rollout Job was created |
-| `outcome` `deployed` | 200 | The commit is the deployed one |
+| `outcome` `deployed` | 200 | The last rollout of this commit and image record succeeded |
 | `outcome` `valid` | 200 | With `validate_only`: every check passed |
 | `error` `invalid-request`, `environment`, `invalid-record` | 400 | The request or its record is malformed or for another environment |
 | `error` `invalid-request` | 413 | The request is larger than 1 MiB |
@@ -416,7 +458,7 @@ The command:
 
 Nothing else comes from the backup: no pod, Job, Service, route, policy or cluster-scoped object.
 The chart finds the restored Secrets and keeps their values, so the databases, the platform CA, the actor key and the researcher identifiers stay valid.
-The public certificate is issued again, and Helm's records of the lost release are left out, so the chart is installed anew.
+The tool restores a trusted public certificate separately from Secret Manager. The restore filters exclude both public certificate Secrets and temporary cert-manager private keys. Helm's records of the lost release are left out, so the chart is installed anew.
 
 A run that was interrupted is given again with the same arguments.
 It checks the restored state, restores what is missing, and never uninstalls or rolls back the release: it deletes Helm's records of an unfinished installation and installs again over the restored state.
@@ -461,6 +503,8 @@ python3 reference-platform/tools/gke_deployment.py remove --project PROJECT
 While another command holds the platform with the [update hold](#update-hold), the command stops before it asks and names the holder.
 It shows the project's resources with their estimated cost and asks before it deletes anything.
 After the question it takes the hold itself, with its drain off, when the cluster has an installed release, and keeps it through the final backup of `--keep-backups` and the uninstallation, so no rollout starts the platform's writers again or upgrades the release meanwhile.
+For trusted service the command stops the dedicated cert-manager controller, waits for its pods to exit and confirms the final certificate in Secret Manager before it removes the release.
+If removal fails, the command attempts to restore the controller replicas. Check renewal before returning the cluster to service.
 It then:
 
 1. uninstalls the chart release;
@@ -481,7 +525,8 @@ It ends with an inventory of the project, each resource with its estimated cost.
 When a resource of the deployment is left, the command names it and exits with a non-zero status.
 Unless `--keep-backups` is given, a backup plan or backup of the deployment that is left counts as well.
 The resources of the deployment are the cluster, the VMs and boot disks of its node pools, the disks that the Persistent Disk CSI driver created for volume claims in the platform's namespaces, the address `CLUSTER-gateway`, and the forwarding rules at that address or of the Service `envoy-gateway-system/heartwood-sessions-gateway`.
-A repeated run continues where an interrupted one stopped, and skips the steps in the cluster when the project's cluster list no longer contains the cluster or lists it as provisioning, stopping or failed.
+A repeated run skips the steps in the cluster once the project’s cluster list no longer contains it.
+When the cluster is provisioning, stopping or failed, removal stops until the cluster is gone or its API is accessible for certificate verification.
 What the project setup created stays: the operator, spend limit and deployment service accounts, the state bucket, the budget, the spend limit function, and the workload identity pool and the deployment function of a setup with `--deployment`.
 The Compute Engine and Kubernetes Engine APIs stay enabled, because other resources in the project can depend on them.
 `--yes` skips the question.

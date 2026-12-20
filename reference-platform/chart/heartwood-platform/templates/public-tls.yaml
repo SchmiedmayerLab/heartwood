@@ -1,0 +1,80 @@
+{{- /*
+This source file is part of the Heartwood open-source project
+
+SPDX-FileCopyrightText: 2026 Stanford University and the project authors (see CONTRIBUTORS.md)
+
+SPDX-License-Identifier: MIT
+*/ -}}
+
+{{- if and .Values.deployment.certificateProject (eq .Values.control.gateways.gateway.certificateSecret "heartwood-public-tls") }}
+{{- if or .Values.deployment.testFixtures .Values.inference.syntheticModel.enabled }}
+{{- fail "Use a staging certificate with synthetic fixtures." }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: heartwood-public-tls
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: heartwood-public-tls
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heartwood.labels" . | nindent 4 }}
+spec:
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 86400
+      activeDeadlineSeconds: 300
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            {{- include "heartwood.selector" (dict "context" . "component" "public-tls") | nindent 12 }}
+        spec:
+          serviceAccountName: heartwood-public-tls
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          restartPolicy: Never
+          securityContext:
+            {{- include "heartwood.podSecurityContext" 65532 | nindent 12 }}
+          containers:
+            - name: public-tls
+              image: {{ .Values.images.platformServices | quote }}
+              command: [/opt/heartwood-platform/.venv/bin/python, -EsB, /opt/heartwood-platform/tools/gke_tls_renew.py]
+              args:
+                - {{ .Values.deployment.certificateProject | quote }}
+                - {{ .Values.console.host | quote }}
+              securityContext:
+                {{- include "heartwood.containerSecurityContext" . | nindent 16 }}
+                readOnlyRootFilesystem: true
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
+              volumeMounts:
+                - name: tls
+                  mountPath: /etc/heartwood-public-tls
+                  readOnly: true
+          volumes:
+            - name: tls
+              secret:
+                secretName: heartwood-public-tls
+                defaultMode: 0440
+                items:
+                  - key: tls.crt
+                    path: tls.crt
+                  - key: tls.key
+                    path: tls.key
+{{- end }}

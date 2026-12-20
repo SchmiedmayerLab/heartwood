@@ -220,8 +220,7 @@ console:
     limits:
       memory: 256Mi
 
-# What the console reports about the installation at GET /api/deployment, without a
-# sign-in.
+# The console reports commit and preview at GET /api/deployment without a sign-in.
 deployment:
   # The commit whose published images the installation runs.
   # reference-platform/tools/publish_images.py values writes it next to the image pins.
@@ -229,6 +228,11 @@ deployment:
   # The console shows that the installation is a development preview, for an
   # installation that follows a branch and holds synthetic and open data.
   preview: false
+  # GKE project that stores production certificate renewals in Secret Manager.
+  # Leave empty for staging certificates and installations without public DNS.
+  certificateProject: ""
+  # Cluster qualification fixtures use development certificates only.
+  testFixtures: false
 
 # Synthetic prices of the control service's estimates, for development and tests.
 # They are not the prices of any provider.

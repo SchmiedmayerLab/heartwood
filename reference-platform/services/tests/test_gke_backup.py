@@ -627,6 +627,7 @@ def test_a_restore_selects_claims_secrets_and_the_realm_file_only() -> None:
     left = [
         item("Secret", _PLATFORM, "sh.helm.release.v1.heartwood-platform.v1", owner="helm"),
         item("Secret", _PLATFORM, "heartwood-public-tls"),
+        item("Secret", _PLATFORM, "heartwood-public-tls-staging"),
         item("Secret", _SESSIONS, "hw-gw-0a1b2c"),
         item("ConfigMap", _PLATFORM, "heartwood-control"),
         item("ConfigMap", _SESSIONS, "keycloak-realm"),
@@ -637,6 +638,16 @@ def test_a_restore_selects_claims_secrets_and_the_realm_file_only() -> None:
     ]
     assert all(platform_backup.restored(found) for found in selected)
     assert not any(platform_backup.restored(found) for found in left)
+
+
+@pytest.mark.parametrize("name", ["heartwood-public-x7k2p", "heartwood-public-staging-9fj5r"])
+def test_a_restore_skips_temporary_issuance_keys_by_label(name: str) -> None:
+    secret = _secret(name)
+    labels = {"controller.cert-manager.io/fao": "true"}
+    secret["metadata"]["labels"] = labels
+    assert platform_backup.restored(secret)
+    labels["cert-manager.io/next-private-key"] = "true"
+    assert not platform_backup.restored(secret)
 
 
 def test_the_restore_filter_is_the_selection_in_the_form_of_the_api() -> None:
@@ -662,6 +673,16 @@ def test_the_restore_filter_is_the_selection_in_the_form_of_the_api() -> None:
                 "groupKind": {"resourceKind": "Secret"},
                 "namespace": _PLATFORM,
                 "name": "heartwood-public-tls",
+            },
+            {
+                "groupKind": {"resourceKind": "Secret"},
+                "namespace": _PLATFORM,
+                "name": "heartwood-public-tls-staging",
+            },
+            {
+                "groupKind": {"resourceKind": "Secret"},
+                "namespace": _PLATFORM,
+                "labels": {"cert-manager.io/next-private-key": "true"},
             },
         ],
     }
